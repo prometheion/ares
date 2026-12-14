@@ -115,7 +115,8 @@ GPU tests:
   - what a user sees: `docs/user/`, with one line per feature in `features.md`.
 - After you edit a document, or a citation of one in the code, run
   `python3 tools/check-doc-links.py`.
-- What is open is in the GitHub issues, and in `docs/OPEN.md` until it has moved there.
+- What is open is in the GitHub issues; the order of work is in the roadmap (`ROADMAP.md` on the
+  branch `docs/roadmap`).
 
 ## Commits and pull requests
 

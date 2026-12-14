@@ -1,6 +1,6 @@
 # Experiments: Flash-Next against Strata
 
-Dated measurement logs, moved here verbatim on 2026-11-24 from the architecture document (now [`../architecture/`](../architecture/overview.md)) and from [`OPEN.md`](../../OPEN.md). They are not kept current: each names its date, build and machine.
+Dated measurement logs, moved here verbatim on 2026-11-24 from the architecture document (now [`../architecture/`](../architecture/overview.md)) and from the former `OPEN.md`. They are not kept current: each names its date, build and machine.
 
 ## UD-Q4_K_XL from the SSD on one 16 GB card (2026-11-22)
 
@@ -38,7 +38,7 @@ load average 4 to 11 from other agents' work). Tokens per second by the client:
 - *The second ask* replays the prompt: checkpoints stand on page boundaries (128 cells) and on
   message boundaries 1024 cells apart, and every replayed slice is a wide step that touches most
   experts (a 69-token prompt 3.2 s, 111 rows of an agent turn 18 s). Strata resumes from its
-  newest path. See OPEN.md, "Experts from the SSD".
+  newest path. See #161.
 - Strata 0.2.19 (engine 0.1.65; its notes: decode +47 to 59 %, prefill +42 % on this quant on
   RTX 40) is owed a measurement.
 

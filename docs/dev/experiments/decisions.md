@@ -66,7 +66,7 @@ Decisions per second (questions answered), round 1 and round 2:
   same reason: the slots bound both. With 8 slots the first round reached 13 decisions per
   second; the second round was slower for all modes (other agents' work on the machine), so
   the 8-slot numbers say little beyond that. Forks that need no slot of their own are the
-  lever ("Jev mode" in [`../../OPEN.md`](../../OPEN.md)).
+  lever (#82).
 - Before the fix of 2026-11-26 (a tail of the prompt cache that came back from RAM was taken
   for a full page) the chat completions after a batch of decisions took the engine down at
   `--parallel 2`, every time (`ab1.log`, `modes-2.log` of the first runs); the fixed build ran

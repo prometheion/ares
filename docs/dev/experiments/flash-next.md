@@ -1,6 +1,6 @@
 # Experiments: Flash-Next decode, experts and tiers
 
-Dated measurement logs, moved here verbatim on 2026-11-24 from the architecture document (now [`../architecture/`](../architecture/overview.md)) and from [`OPEN.md`](../../OPEN.md). They are not kept current: each names its date, build and machine.
+Dated measurement logs, moved here verbatim on 2026-11-24 from the architecture document (now [`../architecture/`](../architecture/overview.md)) and from the former `OPEN.md`. They are not kept current: each names its date, build and machine.
 
 ## The MTP block of Flash-Next, measured (2026-11-15)
 
@@ -321,7 +321,7 @@ the decode requests from `/metrics`:
   and 17.0 to 21.9 tokens/s, one round each): on this card the size of VRAM bounds it.
 - What a token waits for is the misses, 26 to 56 ms: on this machine a CPU job takes 170 to 410
   us per expert and row for the types of this file (decoded row by row) and an upload 410 to 490
-  us, so neither side is much faster and the cost model keeps both busy (see OPEN.md).
+  us, so neither side is much faster and the cost model keeps both busy.
 
 *With kernels for the file's types* (2026-11-22, branch `flash/cpu-experts`; the test machine,
 `--ram 40G`, `--context 40960`, no profile, the same bench; the build of before is `verify/stack`;
@@ -355,10 +355,10 @@ client, German / English / code, each asked twice):
   CPU computed, behind the step (118 a step as far as the link had room), raised it to 75 % and
   made the steps slower (42.8 against 40.6 ms at the median, the dense part 19.3 against 15.6
   ms): on this x4 link the uploads hold up what a step reads from the host and the layers'
-  sums. That is not in the engine (OPEN.md).
+  sums. That is not in the engine.
 - Against Strata: its baseline at the same budget (0.2.15, engine 0.1.60, 40 GiB) decoded at 24.2 to
   38.5 tokens/s with drafts (mean 29.9) and read prompts at 198 / 787 / 1192 tokens/s (2k / 8k /
-  32k; Ares 176 / 250 / 281, see OPEN.md); its runs without drafts were disturbed by a build. Strata
+  32k; Ares 176 / 250 / 281); its runs without drafts were disturbed by a build. Strata
   0.2.19 (engine 0.1.65, decode said to be 20 to 59 % faster on RTX 40 cards) was installed during
   this work and is still to be measured against this branch.
 
@@ -540,7 +540,7 @@ the split pinned:
 | 4G | skip | 1 | 0.0516 (0.0495 / 0.0490 / 0.0564) | 91.9 % | 0.00 | 49.0 |
 | 4G | skip, weight below 0.05 | 1 | 0.0073 (0.0076 / 0.0094 / 0.0050) | 96.2 % | 8.75 | 17.1 |
 
-The UD-Q4_K_XL file (as a copy with its float path in F32, see OPEN.md; a range of layers
+The UD-Q4_K_XL file (as a copy with its float path in F32; a range of layers
 per card, 4 344 experts in VRAM and 2 400 in a RAM tier of 8 GiB, 27 % of all, 23 % with 4 GiB;
 a prompt of 32 tokens and 200 tokens one a step per text):
 

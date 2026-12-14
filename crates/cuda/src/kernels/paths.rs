@@ -263,7 +263,7 @@ impl Kernels {
     /// costs nothing more there) and in f16 where they do not. (On a card without the cap
     /// the rule's int8 is within 5 % of f16 at the probe's 512 rows for every type measured
     /// there, and up to 27 % faster: IQ3_S on an RTX 4060 Ti,
-    /// `docs/dev/architecture/kernels.md`.) A model's loader measures every
+    /// `docs/dev/experiments/kernel-measurements.md`.) A model's loader measures every
     /// type it multiplies in the file's layout, so this serves tests and benches, and a type
     /// whose probe found no memory.
     fn kept_path(&self, ty: GgmlType) -> Result<PrefillPath> {

@@ -38,7 +38,7 @@ stand in a section of a preset file; all other options are options of a model.
 | `-h`, `--help` | Print the help and exit. | |
 | `-V`, `--version` | Print what the binary is and exit: `ares <version> (<commit>, <date of the build>)`. The log's first line and `build_info` of `/props` say the same. | |
 | `--list-devices` | Print the devices of the machine and exit, one line each: the name `--devices` takes (`CUDA0`, `Vulkan1`, as llama.cpp names devices), the backend, the GPU, its memory (and what is free, on NVIDIA cards), whether the memory is its own or the system's (unified, an integrated GPU) and the displays it drives. A Vulkan device llama.cpp leaves out (no discrete or integrated GPU, no 16-bit storage, or a GPU another driver lists too) has no name: the line says why and the loader's number `--devices` takes for it. A backend whose driver fails or reports no device says so. | |
-| `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen3.8-27b` or `qwen3.8-flash-next`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
+| `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen4-35b-a3b`, `qwen3.8-27b` or `qwen3.8-flash-next`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
 | `--quant <NAME>` | The quant of a model by name, any that unsloth has of it, in any case of letters (`UD-Q4_K_XL`). With a file it is an error: the file is the quant. | the one Ares recommends for the machine, chosen once and kept |
 | `--models-dir <DIR>` | Where models by name and drafters are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; with neither variable the option is needed |
 | `--models-preset <FILE>` | Server option. Serve several models from a preset file (see [The preset file](#the-preset-file)). | none |
@@ -65,14 +65,25 @@ GGUF files of the model. Files that are not in the models directory are fetched 
   licence, then a line every 10 seconds. With `ares --model` the server answers when the model is
   there; in a preset file the other models are served meanwhile, and a request for this one waits. The
   free space is checked first: too little is refused with the numbers.
-- **Interrupted.** Once a byte is there, an outage is waited out: it tries again after 1 s up to every
-  60 s, and gives up after 30 minutes without a new byte. A drafter (and the self-check's 0.8B) waits so
-  only once a byte of it came since the start: a part of it from an earlier start alone does not hold the
-  model back when the network is gone. A stop, giving up, a kill or a loss of power keeps
-  what came (a `.part` file; after a kill or a loss of power all but the last 256 MiB or 30 s of it, since the
-  rest may not have reached the drive), and the same command goes on from there: `continuing at 7.20 GiB of
-  13.4 GiB`. A file of a split model that is done is never fetched again. A file that arrives with a wrong
-  sha256 is fetched once more from the start by itself.
+- **Interrupted.** Once a byte is there, an outage is waited out (table below). A stop, giving up,
+  a kill or a loss of power keeps what came in a `.part` file, and the same command goes on from
+  there: `continuing at 7.20 GiB of 13.4 GiB`. A file of a split model that is done is never fetched
+  again. A file that arrives with a wrong sha256 is fetched once more from the start by itself.
+
+  | Interruption | Rule |
+  | --- | --- |
+  | retry | after 1 s, slowing to every 60 s |
+  | give up | after 30 minutes without a new byte |
+  | kept after a kill or a loss of power | the `.part` file minus its last 256 MiB or 30 s, which may not have reached the drive |
+
+  <details><summary>Drafters and the self-check's model</summary>
+
+  A drafter (and the self-check's 0.8B) waits out an outage only once a byte of it came since the
+  start. A part of it from an earlier start alone does not hold the model back when the network is
+  gone.
+
+  </details>
+
 - **Without the network** (and nothing there yet) the load fails within seconds and names the file and
   where to place it by hand. A file placed there is checked once (its bytes are read) and then used
   like a fetched one; one that is not the table's file is refused and left alone.
@@ -341,12 +352,14 @@ the server's limit and holds over `ram` in `[*]`.
 a request names it, unloaded when another model needs its room or when it was
 idle for its `idle-unload`, and loaded again by the next request for it. A
 request that waits for a load waits; it is not refused because another model is
-busy. How long that is (measured 2026-11-25 on an RTX 4070 and an RTX 3060, the
-files in the page cache or not): the 27B (Q4_K_S) serves 22 to 44 s after its
-load begins, Flash-Next (IQ2_XS, `--ram` 8 to 16 GiB) 40 to 66 s, its first load
-on a machine longer by the warm-up that writes its usage profile; an unload
-takes 1 to 10 s, more when the prompt cache writes to `--cache` what only RAM
-holds.
+busy. How long that is, on an RTX 4070 and an RTX 3060, the files in the page
+cache or not:
+
+| Step | Time |
+| --- | --- |
+| load of the 27B (Q4_K_S), until it serves | 22 to 44 s |
+| load of Flash-Next (IQ2_XS, `--ram` 8 to 16 GiB), until it serves | 40 to 66 s; its first load on a machine longer by the warm-up that writes its usage profile |
+| unload | 1 to 10 s; more when the prompt cache writes to `--cache` what only RAM holds |
 
 ```ini
 [*]
@@ -396,26 +409,36 @@ Models whose room fits stay loaded side by side and answer in turn, with no load
 their requests. Two mixtures of experts (Flash-Next, Qwen4-35B-A3B) share more than the
 devices:
 
-- **The tiers of experts are one pool.** What each mixture holds of VRAM and RAM for its
-  experts beyond what the model needs to run is divided among them: first each one's hot
-  set (the fewest experts per layer that take half of the layer's use, by its usage
-  profile), the rest by how many steps each has run lately. A mixture that serves alone
-  for a while takes what an idle one does not use, and gives it back as the other is asked
-  again; neither falls below its hot set. The log says who holds what (`expert pool:`).
+- **The tiers of experts are one pool.** The VRAM and RAM each mixture holds for experts,
+  beyond what it needs to run, is divided among them. First each gets its hot set: the
+  fewest experts per layer that take half of the layer's use, by its usage profile. The
+  rest goes by how many steps each has run lately.
+  - A mixture that serves alone takes what an idle one does not use, and gives it back
+    when the other is asked again.
+  - Neither falls below its hot set.
+  - The log says who holds what (`expert pool:`).
 - **A load is planned against what the loaded ones hold.** Before a mixture is planned
   beside loaded ones, their tiers give up what they hold on its devices above their hot
-  sets, between their steps, the coldest experts first; the load waits up to 10 s for it
-  and plans with what is free then. Until the load ends the loaded ones take nothing back
-  and keep their hot sets; the new mixture fills its own slots and measures its steps on
-  them. The log says what they gave (`plan: the tiers of experts of the loaded models gave
-  ...`).
+  sets, coldest experts first, between their steps.
+  - The load waits up to 10 s for that and plans with what is free then.
+  - Until the load ends, the loaded ones take nothing back and keep their hot sets. The
+    new mixture fills its own slots and measures its steps on them.
+  - The log says what they gave (`plan: the tiers of experts of the loaded models gave
+    ...`).
 - **One RAM limit.** With `ram` in `[*]`, the models that name no `ram` of their own share
-  what the parts of the others leave: none of them books it whole, each locks at most that,
-  and their tiers of experts and prompt caches together stay below it, whatever was loaded
-  first. A part a model names is its own whole from the start of its load to its unload.
+  what the parts of the others leave. None of them books it whole, each locks at most
+  that, and their tiers of experts and prompt caches together stay below it, whatever was
+  loaded first. A part a model names is its own whole from the start of its load to its
+  unload.
+
+  <details><summary>The moment a model loads beside others</summary>
+
   The memory a model locks as it loads (its step buffers, its tables) comes out of the
-  others' tiers between their steps (at once where a model is idle): for that moment the
+  others' tiers between their steps, at once where a model is idle. For that moment the
   process can hold more than the limit by what the others still give back.
+
+  </details>
+
 
 A model of the dense pipeline beside a mixture holds what it took at its load; the
 mixture's tiers give way to it as they give way to other programs.

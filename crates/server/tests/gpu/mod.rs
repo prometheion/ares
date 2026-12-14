@@ -25,9 +25,9 @@
 //! the same request may part at a near tie. Flash-Next's are not bit for bit
 //! the same from run to run besides (the CPU computes some of the experts a
 //! step misses, and which ones depends on what the tiers hold; the owner
-//! accepts that, `docs/OPEN.md`). Where a suite compares two replies to the
-//! same request, it compares them when they are the same tokens and checks
-//! each on its own otherwise.
+//! accepts that, `docs/dev/architecture/overview.md`, "Scope"). Where a suite
+//! compares two replies to the same request, it compares them when they are
+//! the same tokens and checks each on its own otherwise.
 //!
 //! The 0.8B and the 27B that the suites build here (`small_model`,
 //! `large_model`) run the exact products instead, which the server never

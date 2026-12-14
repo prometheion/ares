@@ -1,6 +1,6 @@
 # Experiments: speculation
 
-Dated measurement logs, moved here verbatim on 2026-11-24 from the architecture document (now [`../architecture/`](../architecture/overview.md)) and from [`OPEN.md`](../../OPEN.md). They are not kept current: each names its date, build and machine.
+Dated measurement logs, moved here verbatim on 2026-11-24 from the architecture document (now [`../architecture/`](../architecture/overview.md)) and from the former `OPEN.md`. They are not kept current: each names its date, build and machine.
 
 ## The chain in a step of its own, measured (2026-11-15 and 2026-11-16)
 
@@ -165,7 +165,7 @@ there, a step of one row reads 45 to 100 experts from the file, a round with
 drafts 100 to 260, and the block's experts take 675 MiB of the 11 GiB. What
 the conductor's prices do not see is what a window's reads cost the steps
 after it (the experts it brings push out others, and its reads ahead queue
-before theirs); see `docs/OPEN.md`.
+before theirs); see #247.
 
 *How far from Strata.* Strata's log on this machine has 12 to 76 tokens per
 second with drafts, median 55, for 128 tokens (`/var/tmp/ares-survey/strata-speculation.md`).

@@ -1,9 +1,9 @@
 # History
 
-The items of [`OPEN.md`](../OPEN.md) that are done, moved here verbatim on 2026-11-24,
+The items of the former `OPEN.md` that were done, moved here verbatim from 2026-11-24 on,
 newest first. An item stands under the latest date it names (items that name none are at
-the end), below the section of `OPEN.md` it stood in. Branch names, commits and paths are as
-they were written then; an open remainder of an item is listed in `OPEN.md` again.
+the end), below the section of that file it stood in. Branch names, commits and paths are as
+they were written then. That file is retired (2026-12-14); what is open is in the GitHub issues.
 
 ## 2026-11-27
 
@@ -111,14 +111,14 @@ Done on `feat/jev` (2026-11-25 to 2026-11-26), the item verbatim and then what w
       of a probability 0.0064) and greedy generation alone (4 of 4), the 27B and Flash-Next
       against greedy generation alone (4 of 4, 3 of 3). How it works: "Decisions" in
       [`architecture/sequence-state.md`](architecture/sequence-state.md); the numbers in
-      [`experiments/decisions.md`](experiments/decisions.md). What is left stays in `OPEN.md`
+      [`experiments/decisions.md`](experiments/decisions.md). What is left stays in the former `OPEN.md`
       ("Features", "Jev mode").
 
 Done on `chore/leftovers` (2026-11-25), each item verbatim and then what was done:
 
 ### From "Decided by the owner (2026-11-22)"
 
-From the item "Push day done 2026-11-25 ... Left from it" (its other lines stay in `OPEN.md`):
+From the item "Push day done 2026-11-25 ... Left from it" (its other lines stay in the former `OPEN.md`):
 
   - [x] `ares --version` does not exist; a deployed binary is named by its commit only.
         Done: `ares --version` and `-V` print `ares <version> (<commit>, <date>)`, which is
@@ -152,7 +152,7 @@ From the item "Push day done 2026-11-25 ... Left from it" (its other lines stay 
 
 ### Fixed on `fix/flash-crashes` (a report from a user of Flash-Next, 2026-11-25)
 
-The three lines of `OPEN.md`'s "From a user's report" that `main` added while the work ran
+The three lines of the former `OPEN.md`'s "From a user's report" that `main` added while the work ran
 (the fourth, SIGTERM, is `fix/server-sweep`'s); each took the model down for every request in
 flight.
 
@@ -178,7 +178,7 @@ flight.
   gives what its allowance no longer holds after the far K/V too, and saves without room are
   given up before the step (`Cache::fit_saves`). And `fix/model-sweep`'s finding that the
   tier's growth by a piece before a step failed the step when the books refused it (its line in
-  `OPEN.md` came with #63): no error since `StoreError::NoRoom` (a host test in
+  the former `OPEN.md` came with #63): no error since `StoreError::NoRoom` (a host test in
   `tests/expert_store.rs`).
 
 Fixed on `fix/model-sweep` (2026-11-25), one commit per item; each item verbatim, then what fixed it.
@@ -298,10 +298,10 @@ Fixed on `fix/model-sweep` (2026-11-25), one commit per item; each item verbatim
 
 Found done or stale by the triage of 2026-11-25 (branch `docs/triage`, every open item checked
 against `main` 4c834979): each item verbatim, then what did it or what changed. Items that only
-moved or were merged with a twin are not here; what is left of a partly done item is in
-[`OPEN.md`](../OPEN.md) again, in its new section.
+moved or were merged with a twin are not here; what is left of a partly done item went back
+into the former `OPEN.md`, in its new section.
 
-### From the head of `OPEN.md`: "The order of 2026-11-17"
+### From the head of the former `OPEN.md`: "The order of 2026-11-17"
 
 **The order of 2026-11-17 (after the gap study; items 1 to 7 done, the rest is a store)**
 For "CUDA complete", the order in which the items below are taken up; each item stays in its
@@ -317,7 +317,7 @@ decode; measured first (how many picks a token table and route memory predict, h
 tree is accepted than a chain), then built; started when the pieces in work leave room, one
 piece at a time.
 
-*Triage, 2026-11-25:* superseded by the order of 2026-11-23 (no phases; `OPEN.md`, "Why Ares" and "Decided by the owner"); image input pieces 4 to 8 merged 2026-11-23; what is left of item 8 is in `OPEN.md`'s sections. The owner's expectation of the trees is kept with them under "Features".
+*Triage, 2026-11-25:* superseded by the order of 2026-11-23 (no phases; the former `OPEN.md`, "Why Ares" and "Decided by the owner"); image input pieces 4 to 8 merged 2026-11-23; what is left of item 8 is in the former `OPEN.md`'s sections. The owner's expectation of the trees is kept with them under "Features".
 
 ### From "Shared model layer"
 
@@ -325,7 +325,7 @@ piece at a time.
       tower uses the second row source yet; DFlash's newest token and mask rows are still
       decoded on the host for every pass (both models).
 
-  *Triage, 2026-11-25:* Half done: the image tower uses the second row source (`rows::splice`, ae1280ce, 2026-11-22). DFlash's rows are in `OPEN.md`, "Small fixes".
+  *Triage, 2026-11-25:* Half done: the image tower uses the second row source (`rows::splice`, ae1280ce, 2026-11-22). DFlash's rows are in the former `OPEN.md`, "Small fixes".
 
 ### From "Qwen3.8 Flash-Next (`qwen4exp`) / Found against Strata on the test machine"
 
@@ -336,7 +336,7 @@ piece at a time.
       (35-50 s against 96-149), 12 GiB of RAM left free against Strata's 2-3, a long conversation
       turn asked again 2.7-2.9 s against 9.3 s (Strata keeps only the newest path).
 
-  *Triage, 2026-11-25:* Stale: Strata 0.1.65 was measured on 2026-11-23 (the owner's entry "Ares stays", 2026-11-23, in `OPEN.md` under "Decided by the owner": decode 34.4 / 25.3 tokens/s with / without drafts against Strata's 22.0 / 20.2, prompts 178 / 260 / 291 against 241 / 796 / 1159 tokens/s, a cached agent turn 6 to 31 s against 0.3 to 0.5 s); the anchor fix and the passes (2026-11-23) came after it. The comparison with the newest Strata is in `OPEN.md`, "Measurements owed".
+  *Triage, 2026-11-25:* Stale: Strata 0.1.65 was measured on 2026-11-23 (the owner's entry "Ares stays", 2026-11-23, in the former `OPEN.md` under "Decided by the owner": decode 34.4 / 25.3 tokens/s with / without drafts against Strata's 22.0 / 20.2, prompts 178 / 260 / 291 against 241 / 796 / 1159 tokens/s, a cached agent turn 6 to 31 s against 0.3 to 0.5 s); the anchor fix and the passes (2026-11-23) came after it. The comparison with the newest Strata is in the former `OPEN.md`, "Measurements owed".
 
 - [x] Against Strata 0.2.19 (engine 0.1.65, installed 2026-11-22 evening) at 40 GiB: not measured
       yet (the test machine switched off at 21:00); the runs are queued to start when it is back
@@ -344,7 +344,7 @@ piece at a time.
       GiB decoded at 29.9 tokens/s with drafts (mean); Ares now 33.6 to 36.4. Without drafts the
       device's 27 ms a token outside the experts (below) bounds Ares near 30 tokens/s here.
 
-  *Triage, 2026-11-25:* Done 2026-11-23: measured against engine 0.1.65 at 40 GiB (the numbers in the item above, from `OPEN.md`, "Decided by the owner").
+  *Triage, 2026-11-25:* Done 2026-11-23: measured against engine 0.1.65 at 40 GiB (the numbers in the item above, from the former `OPEN.md`, "Decided by the owner").
 
 - [x] Prompts on the test machine at 40 GiB: 3 to 4 times behind Strata 0.1.60 at 8k and 32k
       tokens (Ares 250 and 281 tokens/s, Strata 787 and 1192). A prompt read alone took steps of
@@ -361,7 +361,7 @@ piece at a time.
       predictions) and 28 KiB of page-locked RAM are sized for the widest step for good, which
       bounds `--batch-size` and costs decode its slots.
 
-  *Triage, 2026-11-25:* Stale: the passes (`flash/layer-major`, 2026-11-23) read a long prompt layer by layer, each expert once per pass, and the RAM-held guesses go up into free transit slots (24fc9cd4). Left in `OPEN.md`: the comparison ("Measurements owed"), the CPU's share above 2048 rows and the buffers sized for the widest step ("Store of levers").
+  *Triage, 2026-11-25:* Stale: the passes (`flash/layer-major`, 2026-11-23) read a long prompt layer by layer, each expert once per pass, and the RAM-held guesses go up into free transit slots (24fc9cd4). Left in the former `OPEN.md`: the comparison ("Measurements owed"), the CPU's share above 2048 rows and the buffers sized for the widest step ("Store of levers").
 
 ### From "Qwen3.8 Flash-Next (`qwen4exp`) / Defect seen on the local cards"
 
@@ -388,7 +388,7 @@ piece at a time.
       in. Measure first: how many picks (1) and (2) predict, and how much time a round leaves
       for reads; then decide on trees for Flash-Next again (the gap study put them later).
 
-  *Triage, 2026-11-25:* Measured by the DFlash2 trees study, phase 1 (`flash/trees-study`): reading ahead from token tables or route memory gave +1 % (they name 1.4 to 6 % of a round's missing experts); what to build is the owner's (`OPEN.md`, "Questions to the owner"). The idea stays with the trees in `OPEN.md`, "Features".
+  *Triage, 2026-11-25:* Measured by the DFlash2 trees study, phase 1 (`flash/trees-study`): reading ahead from token tables or route memory gave +1 % (they name 1.4 to 6 % of a round's missing experts); what to build is the owner's (the former `OPEN.md`, "Questions to the owner"). The idea stays with the trees in the former `OPEN.md`, "Features".
 
 ### From "Qwen3.8 Flash-Next (`qwen4exp`) / Experts from the SSD"
 
@@ -402,7 +402,7 @@ piece at a time.
       wide step picks for few rows (Strata's prefill does this up to 3072-token chunks), less
       scratch per row (0.67 MiB), or the layer-major pass below; all model work, the owner's.
 
-  *Triage, 2026-11-25:* Stale: the passes (2026-11-23) are the layer-major form named here, and the RAM-held guesses go up into free transit slots (24fc9cd4). Left in `OPEN.md`: a CPU share of the experts a wide step picks for few rows and less scratch per row ("Store of levers"), the comparison ("Measurements owed").
+  *Triage, 2026-11-25:* Stale: the passes (2026-11-23) are the layer-major form named here, and the RAM-held guesses go up into free transit slots (24fc9cd4). Left in the former `OPEN.md`: a CPU share of the experts a wide step picks for few rows and less scratch per row ("Store of levers"), the comparison ("Measurements owed").
 
 - [x] Passes, what is left: with both devices on every layer the MTP block's chains after a
       pass agree with the reference's for 1 to 3 links where after steps of the own rows 5 to 7
@@ -424,7 +424,7 @@ piece at a time.
       with their own records and plans, and the mixer's and worker's exchanges per
       micro-batch. A step that a request can interrupt between layers needs the same state.
 
-  *Triage, 2026-11-25:* One point done: the next layer's RAM-held guesses go up into free transit slots while a layer's micro-batches run (24fc9cd4, `Flow::guess_layer`); TokenWing's form, read here, is what the passes built. The rest is in `OPEN.md`: the MTP chains after a pass ("Defects"), a pause inside a layer's experts and the lent steps that remain ("Store of levers").
+  *Triage, 2026-11-25:* One point done: the next layer's RAM-held guesses go up into free transit slots while a layer's micro-batches run (24fc9cd4, `Flow::guess_layer`); TokenWing's form, read here, is what the passes built. The rest is in the former `OPEN.md`: the MTP chains after a pass ("Defects"), a pause inside a layer's experts and the lent steps that remain ("Store of levers").
 
 ### From "Qwen3.8 Flash-Next (`qwen4exp`) / Parity with the 27B"
 
@@ -458,7 +458,7 @@ piece at a time.
       step with and without the dense share and keeps the faster; goes to the owner first (it is
       the card-roles design), not built.
 
-  *Triage, 2026-11-25:* Done: 7eff7fcd (2026-11-22, `devices/load-choice`): the plan times both roles at load and keeps the faster, no option (`crates/model/src/qwen4exp/device/roles.rs`); also recorded under 2026-11-23. What the trial costs at load is in `OPEN.md`, "Questions to the owner".
+  *Triage, 2026-11-25:* Done: 7eff7fcd (2026-11-22, `devices/load-choice`): the plan times both roles at load and keeps the faster, no option (`crates/model/src/qwen4exp/device/roles.rs`); also recorded under 2026-11-23. What the trial costs at load is in the former `OPEN.md`, "Questions to the owner".
 
 ### From "Server and API / Claude Code against Ares"
 
@@ -470,7 +470,7 @@ piece at a time.
       fed in that placement; not looked into. The made-up model's MTP test that failed once in
       the merge check of 2026-11-22 drafted badly in the same placement (`Shared`).
 
-  *Triage, 2026-11-25:* Not seen again: on 2026-11-22 evening a server session in that placement accepted 626 of 1078 drafts (2026-11-23 above, "Owed on two cards"). The made-up model's test is in `OPEN.md`, "Defects".
+  *Triage, 2026-11-25:* Not seen again: on 2026-11-22 evening a server session in that placement accepted 626 of 1078 drafts (2026-11-23 above, "Owed on two cards"). The made-up model's test is in the former `OPEN.md`, "Defects".
 
 - [x] A new session on Flash-Next reads the whole 16 thousand tokens again: the root checkpoint
       ("Next", item 2). The template writes the tools first (12.7 thousand tokens) and the
@@ -479,7 +479,7 @@ piece at a time.
       (`66d`, `e64`), so on the 27B a new session took 12672 of 16287 tokens from the cache and
       computed the rest. A stamp that is pinned must include that suffix (item 1).
 
-  *Triage, 2026-11-25:* Stale: the roots at the end of the tool list and of the system prompt are built (19d5dce7, 2026-11-22); the `cc_version` suffix is left as upstream leaves it (2026-11-22 above), only `cch=` is pinned. What is left (with one place the root goes to the drive and is not brought back) is in `OPEN.md`, "Small fixes".
+  *Triage, 2026-11-25:* Stale: the roots at the end of the tool list and of the system prompt are built (19d5dce7, 2026-11-22); the `cc_version` suffix is left as upstream leaves it (2026-11-22 above), only `cch=` is pinned. What is left (with one place the root goes to the drive and is not brought back) is in the former `OPEN.md`, "Small fixes".
 
 - [x] Claude Code gives a tool's input back with the defaults of its schema added
       (`{"replace_all": false, ...}` first, where the model wrote `file_path`, `old_string`,
@@ -491,7 +491,7 @@ piece at a time.
       schema's order, would match what a model usually writes; it changes the history the
       client sent, so it is the owner's decision (not built).
 
-  *Triage, 2026-11-25:* Decided by the owner (`OPEN.md`): the call stays as the client sent it; the checkpoint at every message boundary (19d5dce7) makes that turn 63 to 82 rows on Flash-Next.
+  *Triage, 2026-11-25:* Decided by the owner (the former `OPEN.md`): the call stays as the client sent it; the checkpoint at every message boundary (19d5dce7) makes that turn 63 to 82 rows on Flash-Next.
 
 ### From "Whole features not started": K/V of a running sequence beyond VRAM
 
@@ -506,7 +506,7 @@ piece at a time.
     18 176 tokens of K and V in VRAM and answers a 96k prompt and a short one, where main
     refuses it (no VRAM left for expert slots). Open:
 
-*Triage, 2026-11-25:* built and merged 2026-11-24 (`kv/overflow`; the named context with 28e64535). What is left of it is in `OPEN.md`, "Store of levers", "K and V beyond VRAM".
+*Triage, 2026-11-25:* built and merged 2026-11-24 (`kv/overflow`; the named context with 28e64535). What is left of it is in the former `OPEN.md`, "Store of levers", "K and V beyond VRAM".
 
 - [x] The 27B: not built. Its 16 dense layers read every cell, so K and V in RAM cross the link
       once per token: 5.4 ms per 1000 cells on the test machine's x4 link, about 1.4 ms on a x16
@@ -515,7 +515,7 @@ piece at a time.
       the 3060. Its heads move to the second card first, and with `q4` two cards hold 482 707
       tokens.
 
-  *Triage, 2026-11-25:* Decided by the owner (2026-11-23, `OPEN.md`): K/V beyond VRAM for dense attention (the 27B) is not wanted; the 27B keeps the context its devices hold.
+  *Triage, 2026-11-25:* Decided by the owner (2026-11-23, the former `OPEN.md`): K/V beyond VRAM for dense attention (the 27B) is not wanted; the 27B keeps the context its devices hold.
 
 ### From "Optimising"
 
@@ -554,14 +554,14 @@ piece at a time.
       before, 29 / 31 s now; the generation keeps 14 to 19.5 tokens/s (26 before), its longest gap
       0.7 to 1.2 s. On the two cards at `--ram 8G`: not measured (the local cards were busy).
 
-  *Triage, 2026-11-25:* The prompt's part is built and merged (930d0be7, 2026-11-23; merged 2026-11-24). Left in `OPEN.md`: 3 or 4 sequences at once ("Store of levers") and the run on two cards at `--ram 8G` ("Measurements owed").
+  *Triage, 2026-11-25:* The prompt's part is built and merged (930d0be7, 2026-11-23; merged 2026-11-24). Left in the former `OPEN.md`: 3 or 4 sequences at once ("Store of levers") and the run on two cards at `--ram 8G` ("Measurements owed").
 
 - [x] Flash-Next's greedy text differs from run to run of the same binary (test machine, IQ2_XS: 4
       requests of 4 differed between two runs of main, alone and beside), so a change's text cannot
       be compared by hash on this model; presumably the CPU and GPU paths of the experts, which
       timing chooses.
 
-  *Triage, 2026-11-25:* Decided by the owner (2026-11-23, `OPEN.md`): greedy output need not repeat; the ordered sum is gone (a241dec7, 2026-11-24). The tests that must judge near ties are in `OPEN.md`, "Defects".
+  *Triage, 2026-11-25:* Decided by the owner (2026-11-23, the former `OPEN.md`): greedy output need not repeat; the ordered sum is gone (a241dec7, 2026-11-24). The tests that must judge near ties are in the former `OPEN.md`, "Defects".
 
 ### From "Cleanup"
 
@@ -574,7 +574,7 @@ reader, an independent host oracle); the debt is where the code grew: copied boo
 each new path, replaced designs left behind for a bench or a test, hand-kept lists, test helpers
 copied into every file. About 4,000 to 5,000 lines can go without changing behaviour.
 
-*Triage, 2026-11-25:* done: phases 1 and 2 merged 2026-11-24, the history scrubbed and pushed on 2026-11-25 (push day). What is left of each phase is in `OPEN.md`, "Features", the cleanup.
+*Triage, 2026-11-25:* done: phases 1 and 2 merged 2026-11-24, the history scrubbed and pushed on 2026-11-25 (push day). What is left of each phase is in the former `OPEN.md`, "Features", the cleanup.
 
 - [x] Runtime: the running means of the store (their weights differ: one would change what
       the store decides early on); the transit sizing that lives in the model
@@ -584,7 +584,7 @@ copied into every file. About 4,000 to 5,000 lines can go without changing behav
       record's windows and the text half of `impl Model` in both models (the model's phase
       2); the cache's transfer counter kept twice (a metric's name).
 
-  *Triage, 2026-11-25:* Done parts: the store config built in one place (`open::store_config`, c0a74eaf), the record's windows (3172c036) and the text half (`ModelText`, e68729b5). The rest is in `OPEN.md`: the cleanup under "Features", the host executor's places and the transfer counter under "Small fixes".
+  *Triage, 2026-11-25:* Done parts: the store config built in one place (`open::store_config`, c0a74eaf), the record's windows (3172c036) and the text half (`ModelText`, e68729b5). The rest is in the former `OPEN.md`: the cleanup under "Features", the host executor's places and the transfer counter under "Small fixes".
 
 - [x] Model: the tools (`qwen4exp_run`, `qwen4exp_prune`) measure the session, not the
       runtime (moving them drops `--owners routing` and the host time of a step: the owner's
@@ -597,7 +597,7 @@ copied into every file. About 4,000 to 5,000 lines can go without changing behav
       `open_balanced` went down to 277 and 222 lines in stages) and the names of the audit's
       finding 13.
 
-  *Triage, 2026-11-25:* Done parts: the server's draft vocabulary reader uses the model's (a951a913); the tools stay on `Session` (the owner, 2026-11-25). The rest is in `OPEN.md`, "Features", the cleanup.
+  *Triage, 2026-11-25:* Done parts: the server's draft vocabulary reader uses the model's (a951a913); the tools stay on `Session` (the owner, 2026-11-25). The rest is in the former `OPEN.md`, "Features", the cleanup.
 
 ### From "Defects": "Server, API, cache"
 
@@ -668,7 +668,7 @@ Fixed on `fix/server-sweep`; each item verbatim, then what fixed it (the commit'
       it); the memory a stuck device holds stays taken until the process ends. Files:
       `crates/server/src/options.rs`, `crates/server/src/plan.rs`, `crates/runtime/src/engine.rs`.
 
-  *Fixed, 2026-11-25:* "ares-runtime: the watchdog watches the warm-up, and --watchdog names its limit": `--watchdog <SECONDS>` (0: none, default 600), and the watch begins before the warm-up, whose stuck step now fails the load instead of holding it for ever (tests in `tests/conductor.rs` and `cli.rs`). The memory a stuck device holds is not a defect the process can fix: a context whose kernel never ends cannot be torn down, and the failure says so; whether the server should then exit so that its unit restarts it is a question to the owner (`OPEN.md`).
+  *Fixed, 2026-11-25:* "ares-runtime: the watchdog watches the warm-up, and --watchdog names its limit": `--watchdog <SECONDS>` (0: none, default 600), and the watch begins before the warm-up, whose stuck step now fails the load instead of holding it for ever (tests in `tests/conductor.rs` and `cli.rs`). The memory a stuck device holds is not a defect the process can fix: a context whose kernel never ends cannot be torn down, and the failure says so; whether the server should then exit so that its unit restarts it is a question to the owner (the former `OPEN.md`).
 
 - [x] Router: "no room" for Flash-Next is recognised by the message's text ("does not fit",
       "memory"), not by a kind of error; the load and unload times are not in the user docs. Files:
@@ -828,7 +828,7 @@ Merged 2026-11-24 (verified on the two local cards, every GPU suite they touch):
       `SamplerKind::order_problem` and the limits const-asserted equal; the mask bit through
       `mask_allows`; the runtime's defaults from the sampler's constants; `Breakers::of_tokens`
       the tests' own, `keeps_history` gone, `opens` a test helper. Typed tools, one JSON
-      value type and the mirostat range stay open in `OPEN.md`.
+      value type and the mirostat range stay open in the former `OPEN.md`.
 - [x] Found on the way (main c1927ac8 as well): `ares-tokenizer --test model`
       `renders_the_prompts_of_llama_cpp` fails with `ARES_TEST_QWEN35_0_8B` set (request 26,
       a message of two text parts, renders nothing here where llama.cpp renders them joined);
@@ -926,7 +926,7 @@ Merged 2026-11-24 (verified on the two local cards, every GPU suite they touch):
 ### From "Against the owner's production (2026-11-23, the 27B UD-Q4_K_S on the RTX 4070 + RTX 3060)"
 
 - [x] Long prompts against the fork: the prompt attention kernel (from the open item "Long
-      prompts" of that section, which stays in `OPEN.md`).
+      prompts" of that section, which stays in the former `OPEN.md`).
       Built (`attn/long-context`): a prompt kernel of 128 vectors (`kernels/attn_prompt.cuh`) with
       integer scores over quantized K (and the tile mean's dot products from the same int8
       products), P V summed in f16 per chunk of 32 cells, and phases in which decode and the tensor
@@ -1127,7 +1127,7 @@ the agents' builds):
 
 ## 2026-11-22
 
-### From the head of `OPEN.md`
+### From the head of the former `OPEN.md`
 
 Updated 2026-11-22, `main` at the prefill path measured per type on full-rate cards (after the
 shared layer's steps 5 and 6: one MTP driver, drafter kinds `ngram`, `mtp`, `dflash`; nothing
@@ -1219,7 +1219,7 @@ Merged 2026-11-22 after the test machine's one card passed every GPU suite (`fix
       products start expert by expert. A job of one expert and row now takes 37-45 us on the test
       machine, three experts of a row 97 us (74 GB/s, near the memory's rate); the cost model
       sends nearly every miss to the CPU. See "The kernels for the types of the Flash-Next files"
-      in `architecture/kernels.md`. Decode against the build of before (40G, the bench of the Strata
+      in `experiments/kernel-measurements.md`. Decode against the build of before (40G, the bench of the Strata
       comparison): with the MTP block 33.6 to 36.4 tokens/s against 26.0 to 26.1 (mean of six
       asks), without it 24.9 against 15.0; the wait for misses 18 ms a token against 28 to 41.
 - [x] The agent suite on the test machine (b-a-on, 2026-11-22): a turn whose prompt is almost

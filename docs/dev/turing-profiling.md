@@ -2,12 +2,17 @@
 
 Ares builds for Turing (compute capability 7.5: RTX 20, GTX 16, T4, Quadro RTX) with paths of
 its own where the kernels use what Turing lacks of Ampere (#26; how they work:
-[architecture/devices.md](architecture/devices.md), "Turing"). Those paths were held to the
-reference on an RTX 4070 and an RTX 3060 in a test build that compiles them for those cards, and
-their sm_75 machine code was compiled, but nobody has run it on a Turing card, and nothing of
-them is tuned. This page is for someone with a Turing card: first whether it computes right,
-then where its time goes. 75 joins `TESTED` in `crates/cuda/build.rs` when the suite passes on
-such a card.
+[architecture/devices.md](architecture/devices.md), "Turing").
+
+| | State |
+| --- | --- |
+| Correct | held to the reference on an RTX 4070 and an RTX 3060, in a test build that compiles the Turing paths for those cards |
+| Built | the sm_75 machine code compiles |
+| Run on a Turing card | never |
+| Tuned | not at all |
+
+This page is for someone with a Turing card: first whether it computes right, then where its time
+goes. 75 joins `TESTED` in `crates/cuda/build.rs` when the suite passes on such a card.
 
 ## Build
 
@@ -80,31 +85,16 @@ The decode step runs as a CUDA graph: `--cuda-graph-trace=node` shows its kernel
 
 ## The likely levers
 
-What was replaced on Turing was chosen to be right, not fast:
+What was replaced on Turing was chosen to be right, not fast.
 
-- **The copies in place of `cp.async`** (`ares_turing_copy16` in `kernels/turing.cuh`). A copy
-  now waits for its load before the thread goes on, so the double buffering of the weight
-  kernels (`mm.cuh`, `mmr.cuh`), the many-row experts (`expertrows_*.cuh`), the attention
-  (`attn_kernel.cuh`, `attn_prompt.cuh`), `q4_fused.cuh` and the image tower overlaps less.
-  Loading the next tile into registers before the current one's products and storing it after
-  them is the usual Turing form (llama.cpp's `mmq.cuh` does that).
-- **The products of two and four smaller `mma`**: the f16 products with f32 accumulation run at
-  half the rate of those with f16 accumulation on GeForce Turing as on Ampere; the rate probe of
-  `Kernels::load` measures that on the card and the log says it.
-- **Shared memory**: 64 KiB a block and 64 KiB a multiprocessor (Ampere and Ada: 99 and 100).
-  The large shape of the f16 weight kernels does not fit and its rows go to the medium shape,
-  which holds one block a multiprocessor in f16 on Turing; the attention at a head size of 256
-  takes chunks of 16 cells (`AttnShape::layout`) and cuts the items of wide windows into items of
-  16 vectors, each reading K and V again. Tiles chosen for 64 KiB could beat both.
-- **Registers**: at a head size of 256 the prompt kernel and Decode16 spill more on sm_75 (16
-  and 32 bytes of stack a thread) than on sm_86 (8 and 0); `cuobjdump -res-usage` on a module's
-  fat binary lists them.
-- **Threads**: a Turing multiprocessor holds 1024 threads (Ampere's GeForce cards 1536), so the
-  blocks a launch keeps at once are fewer; what is measured at load (the prompt kernel's blocks,
-  the chunked delta rule's widths) adapts, the fixed shapes do not.
-- **The chunked delta rule** is off by default on Turing, as on every class it was not timed on
-  (`DELTA_CHUNK_CLASSES` in `crates/cuda/src/layers.rs`): `layers_bench` times it against the
-  row walk.
+| Lever | Now | What could beat it |
+| --- | --- | --- |
+| Copies in place of `cp.async` (`ares_turing_copy16`, `kernels/turing.cuh`) | a copy waits for its load before the thread goes on, so the double buffering of the weight kernels (`mm.cuh`, `mmr.cuh`), the many-row experts (`expertrows_*.cuh`), attention (`attn_kernel.cuh`, `attn_prompt.cuh`), `q4_fused.cuh` and the image tower overlaps less | loading the next tile into registers before the current one's products and storing it after them, the usual Turing form (llama.cpp's `mmq.cuh`) |
+| Products of two and four smaller `mma` | f16 products with f32 sums run at half the rate of f16 sums on GeForce Turing, as on Ampere; the rate probe of `Kernels::load` measures it on the card and the log says it | |
+| Shared memory: 64 KiB a block and a multiprocessor (Ampere and Ada: 99 and 100) | the large shape of the f16 weight kernels does not fit, so its rows go to the medium shape, one block a multiprocessor in f16; attention at head size 256 takes chunks of 16 cells (`AttnShape::layout`) and cuts wide windows' items into items of 16 vectors, each reading K and V again | tiles chosen for 64 KiB |
+| Registers | at head size 256 the prompt kernel and Decode16 spill 16 and 32 bytes of stack a thread on sm_75 (8 and 0 on sm_86); `cuobjdump -res-usage` on a module's fat binary lists them | |
+| Threads: 1024 a multiprocessor (Ampere GeForce: 1536) | fewer blocks per launch at once; what is measured at load (the prompt kernel's blocks, the chunked delta rule's widths) adapts, the fixed shapes do not | |
+| The chunked delta rule | off by default on Turing, as on every class it was not timed on (`DELTA_CHUNK_CLASSES` in `crates/cuda/src/layers.rs`) | `layers_bench` times it against the row walk |
 
 ## What to send back
 

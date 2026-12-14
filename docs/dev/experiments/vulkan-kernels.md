@@ -1,0 +1,156 @@
+# Vulkan kernel measurements (2026-11-11 to 2026-12-07)
+
+The per-GPU measurements of the Vulkan backend, moved verbatim from
+[`architecture/vulkan.md`](../architecture/vulkan.md), which keeps the rules, the
+invariants and the design reasons. Each section is a dated record. "Above" and "below" in
+the text refer to the architecture page as it was then. The mixture models' kernels against
+CUDA's: [`vulkan-mixture-kernels.md`](vulkan-mixture-kernels.md); where a step goes:
+[`vulkan-step.md`](vulkan-step.md).
+
+## Batches and submissions (#134, #255)
+
+On the RTX 4070 the device's wait for the host inside a decode
+step of the 27B fell from 0.35 to 0.15 ms, measured with the profile on and
+an earlier rule that restarted at 16 whenever the device had caught up,
+[`vulkan-step.md`](vulkan-step.md) (#134).
+
+Batches of at most 16 commands until a batch of the run under way is measured (review 1 of #255; `tests/gpu.rs`, 128 copies of 64 MiB after light fills): 8
+batches on the RTX 4070 and 3060, 4 without the rule. That costs a few submissions a run
+(2000 small launches: 13 and 16 batches where the growth alone gives 11). A fast device's
+batches keep their sizes otherwise (`tests/gpu.rs`:
+48 copies of 256 MiB in 2 batches as usual, one a batch under a budget of 1 ms, on the RTX
+4070, the RTX 3060 and the Arrow Lake iGPU).
+
+## Memory locked for the device on RADV (#182)
+
+After a long sequence had locked about a GiB of checkpoints, a step of one row on an RX 9070 XT spent 100 ms of the
+host in its ten submissions, until a restart (read from the sources of
+Mesa and Linux and the tester's profile; the RTX 4070's driver shows no
+such cost).
+
+## The Q4_K decode kernel and the device layout (2026-11-11)
+
+- Its Q4_K kernel is not a port of the CUDA baseline but already restructured
+  (a warp reads one block with consecutive weight and activation loads, a
+  workgroup computes four output rows): 17408 x 5120 with one activation row
+  takes 0.14 ms on the RTX 4070 (363 GB/s of weights) and 0.26 ms on the RTX
+  3060 (194 GB/s). The straight port of the CUDA baseline's layout measures
+  69 and 30 GB/s on Vulkan, which points at that layout, not at the backend,
+  as what holds the CUDA baseline back.
+
+Measured 2026-11-11, a pass over all weights of
+Qwen3.8-27B on the two cards (split 0.625 / 0.375), device layout against
+file layout: one row 21.9 against 21.6 ms, eight rows 24.0 against 40.7,
+sixteen 33.6 against 96.8, sixty-four 68.1 against 102.4. CUDA's device
+layout took 23.4, 25.4, 31.0 and 69.7 ms for the same passes (before its
+few-row kernels). At 1024
+rows a Q4_K matrix runs at 88.5 / 39.9 TOPS on the RTX 4070 / RTX 3060
+and Q6_K at 75.5 / 34.3 *(measured by the agent that built the kernels;
+CUDA: 88.8 / 39.3 and 74.5)*.
+
+## Prompts without cooperative matrices (#216, 2026-12-07)
+
+On the Arrow Lake iGPU of the test machine (Mesa's ANV)
+the probe took 210 ms at the engine's required 32, where the compiler
+spilled the 8 x 4 sums, and 19 ms at the 8 it picks, with none spilled.
+
+On the RTX 4070 / 3060 the probe took 0.068 /
+0.19 ms on the tensor cores and 0.33 / 0.72 ms on the port's tiles (6.6 /
+3.0 TFLOPS), so the tensor cores serve there; with
+`ARES_TEST_VULKAN_PLAIN=1` (the test binaries and the server take it) the
+tiles serve and the tests of the prefill and of the model run them. Two
+changes to the port's loop, each measured on the iGPU and on the test
+machine's RTX 5060 Ti with its matrices hidden, best of three, alternating
+(2026-12-07): the words of two pairs of K of a row read together, and the
+next step's data loaded after the products, not before them (which frees
+the registers it held during them). The probe with f32 / f16 sums went
+from 19.3 / 21.3 to 10.7 / 13.6 ms on the iGPU (200 GFLOPS) and from
+0.258 / 0.274 to 0.270 / 0.197 ms on the RTX 5060 Ti, where f16 sums then
+serve; the order of the loads alone was 11.9 against 10.7 ms on the iGPU
+and 0.268 against 0.270 on the RTX.
+
+## Attention against CUDA (2026-11-12)
+
+Measured 2026-11-12 on the shape of Qwen3.8-27B (head size 256, 4 KV heads
+of 6 query heads), one attention layer, the best of two runs, Vulkan next
+to CUDA on the same card, `ARES_LIBCUDA` from the p2p bench:
+
+| case (per layer) | RTX 4070 Vulkan us | RTX 4070 CUDA us | ratio | RTX 3060 Vulkan us | RTX 3060 CUDA us | ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| f16/f16 1 rows over 1024 | 27 | 20 | 1.36 | 41 | 47 | 0.87 |
+| f16/f16 8 rows over 1024 | 62 | 34 | 1.84 | 121 | 109 | 1.11 |
+| f16/f16 64 rows over 1024 | 229 | 174 | 1.32 | 611 | 335 | 1.82 |
+| f16/f16 1 rows over 32768 | 358 | 307 | 1.16 | 494 | 526 | 0.94 |
+| f16/f16 8 rows over 32768 | 943 | 415 | 2.27 | 2,336 | 818 | 2.86 |
+| f16/f16 64 rows over 32768 | 7,023 | 3,229 | 2.17 | 16,779 | 6,101 | 2.75 |
+| f16/f16 1 rows over 262144 | 2,568 | 2,267 | 1.13 | 3,504 | 3,957 | 0.89 |
+| f16/f16 8 rows over 262144 | 7,928 | 2,728 | 2.91 | 18,885 | 5,822 | 3.24 |
+| f16/f16 64 rows over 262144 | 58,219 | 24,983 | 2.33 | 137,887 | 47,610 | 2.90 |
+| f16/f16 list of 2051 over 32768 | 38 | 32 | 1.19 | 76 | 92 | 0.83 |
+| q8/q8 1 rows over 1024 | 55 | 28 | 2.01 | 83 | 49 | 1.68 |
+| q8/q8 8 rows over 1024 | 108 | 40 | 2.74 | 226 | 115 | 1.97 |
+| q8/q8 64 rows over 1024 | 361 | 206 | 1.75 | 1,048 | 382 | 2.75 |
+| q8/q8 1 rows over 32768 | 493 | 217 | 2.27 | 888 | 480 | 1.85 |
+| q8/q8 8 rows over 32768 | 1,776 | 382 | 4.65 | 4,175 | 782 | 5.34 |
+| q8/q8 64 rows over 32768 | 45,696 | 3,378 | 13.53 | 32,521 | 6,335 | 5.13 |
+| q8/q8 1 rows over 262144 | 3,463 | 1,376 | 2.52 | 6,688 | 3,552 | 1.88 |
+| q8/q8 8 rows over 262144 | 15,954 | 2,447 | 6.52 | 32,716 | 5,396 | 6.06 |
+| q8/q8 64 rows over 262144 | 103,061 | 25,989 | 3.97 | 260,029 | 49,401 | 5.26 |
+| q8/q8 list of 2051 over 32768 | 71 | 39 | 1.81 | 147 | 72 | 2.06 |
+| q4/q4 1 rows over 1024 | 60 | 46 | 1.29 | 78 | 74 | 1.05 |
+| q4/q4 8 rows over 1024 | 106 | 41 | 2.55 | 200 | 105 | 1.90 |
+| q4/q4 64 rows over 1024 | 375 | 210 | 1.79 | 860 | 391 | 2.20 |
+| q4/q4 1 rows over 32768 | 426 | 196 | 2.17 | 818 | 445 | 1.84 |
+| q4/q4 8 rows over 32768 | 1,655 | 411 | 4.03 | 4,146 | 934 | 4.44 |
+| q4/q4 64 rows over 32768 | 12,787 | 4,208 | 3.04 | 31,231 | 7,988 | 3.91 |
+| q4/q4 1 rows over 262144 | 3,056 | 930 | 3.29 | 6,193 | 2,587 | 2.39 |
+| q4/q4 8 rows over 262144 | 12,978 | 2,701 | 4.80 | 33,379 | 6,082 | 5.49 |
+| q4/q4 64 rows over 262144 | 102,631 | 33,304 | 3.08 | 251,630 | 63,071 | 3.99 |
+| q4/q4 list of 2051 over 32768 | 80 | 61 | 1.30 | 137 | 117 | 1.17 |
+
+Where Vulkan is behind and what bounds it. With one row of `f16` over
+32768 or more cells it is within 16 % of CUDA on the RTX 4070 (418 GB/s of
+the card's 504 over 262144 cells) and 6 to 11 % faster on the RTX 3060:
+memory bound. With one row of `q8` or `q4` it takes 1.05 to 3.3 times as
+long on both cards: each invocation walks the row of its own cell through
+2-byte loads (the groups of the formats are 2-byte aligned) and unpacks the
+bit planes into `f32` before the products, so the kernel is bound by
+instructions and not by memory (165 and 99 GB/s on the RTX 4070 against
+CUDA's 413 and 321 for one row over 262144 cells). Windows of 8 and 64
+rows take 1.1 to 6.5 times as long, mostly 2 to 5: an item holds 16
+vectors, two rows of six heads, so a window of 8 rows is four items per KV
+head that each read every cell (CUDA: one item of 48 vectors on tensor
+cores), and 64 rows read them 32 times. A kernel for wide windows on the
+cooperative matrices that the weight kernels already use is not built.
+A list of 2051 cells takes 0.83 to 2.1 times as long as CUDA's.
+One entry stands out: `q8`, 64 rows over 32768 cells, on the RTX 4070 takes
+45.7 ms in both runs of the whole table, 13.5 times CUDA's. Alone in a
+process it takes 12.6 ms (3.7 times CUDA's) with a planner target of 78, 121
+or 138 workgroups, as it did in four earlier runs of the whole table, so it
+is not the plan; it depends on what ran before or where the pools lie, and
+the cause is not found.
+
+## The far pool's near-page price (chunk I)
+
+The RTX 4070
+on Vulkan keeps host memory it has read in its L2 of 36 MiB (four copies of the same 2 MiB from
+page-locked RAM ran at 73 GB/s, of 64 MiB at 25 GB/s, the link's rate), where CUDA's mapped
+memory is read over the link every time; a step reads its far cells once, and the weights it
+reads after them leave none in the cache. For Qwen4-35B-A3B (K and V in `q8`) the 4070 measures
+a far cell 107.6 ns more per layer and an expert's upload (2 MiB) 87 us on Vulkan, 63.6 ns and
+87 us on CUDA (14.3 ns and 28 us on Vulkan with the caches holding the host memory); at 128k
+tokens the plan on Vulkan keeps the first 913 of 1028 pages in VRAM. A prompt of 104953 tokens
+at 128k with 711 pages near (a load before the untimed launch was added) read its far pages and
+answered (131 tokens a second for the prompt, 36.7 for 64 tokens after it).
+
+## Other numbers from the architecture page
+
+- Sums between two cards through host pages that both import run at the speed of CUDA's host
+  route: 55 against 47 µs for 10240 values; CUDA's peer route takes 18.
+- The attention planner's concurrent workgroups of 1024 invocations, measured at load: 46 on the
+  RTX 4070 and 27 on the RTX 3060, the same in every load.
+- Before unified memory was recognised (#207), on the Arrow Lake iGPU every allocation of 32 MiB
+  or more waited 0.5 s, was made twice and was warned about.
+- The probe that tells an exported import apart (`Shared::exported`) wrote through the import
+  until chunk F2 and so wrote 256 bytes into whatever the importer held there (a mixture's dense
+  weights under a split by layers, which then differed from the reference).

@@ -1,7 +1,6 @@
 # How Ares works
 
-This page describes Ares without its internals. How each part is built is in
-[the developer documentation](../dev/README.md).
+Ares in plain words. How each part is built is in [the developer documentation](../dev/README.md).
 
 ## Models larger than the card
 
@@ -22,27 +21,27 @@ the prompt cache.
 
 ## Long contexts in RAM
 
-Qwen4's attention reads only the parts of the context that matter for each token. So the context
-can live in RAM, and the VRAM goes to the model's weights. Long contexts fit beside a large model
-on one card.
+The attention of the mixtures (Flash-Next, Qwen4 35B-A3B) reads only the parts of the context
+that matter for each token. So their context can live in RAM, and the VRAM goes to the model's
+weights. Long contexts fit beside a large model on one card.
 
 ## One memory limit
 
-`--ram` is the one limit for the memory Ares locks on the machine. Within it, Ares fills memory in
-a fixed order:
+`--ram` is the one limit for the RAM Ares uses, all models together. Within it, Ares fills memory
+in a fixed order:
 1. the context of running requests;
 2. the experts;
 3. the prompt cache, which gives way first.
 
-When memory runs short, the log says so. A request that cannot get memory ends with a clear
-error, and the model keeps serving.
+When other programs need memory, Ares gives some back, the prompt cache first. A request that
+cannot get memory ends with a clear error, and the model keeps serving.
 
 ## Many requests at once
 
 Several requests run side by side, each with its own context, and a request with a better
 priority goes first. A long prompt is read in pieces beside running answers, so it does not hold
 them up. When a conversation comes back, its next turn starts from where it was. The prompt cache
-holds it in VRAM, RAM or on the SSD.
+holds it in VRAM, in RAM, and with `--cache` on the SSD, where it outlives a restart.
 
 ## Several models at once
 

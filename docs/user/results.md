@@ -1,28 +1,27 @@
 # Results on real machines
 
-What Ares does on the machines it was run on, beside other engines where they ran on the same
-machine with the same model. One row per run. New runs come from testers' hardware reports
-(`ares --self-check`, [self-check.md](self-check.md); the "Hardware report" issue form) and
-from the measurements in [`../dev/experiments/`](../dev/experiments/).
+What Ares does on the machines it ran on, beside other engines run on the same machine with the
+same model. One row per run. New rows come from testers' hardware reports (`ares --self-check`,
+[self-check.md](self-check.md), the "Hardware report" issue form) and from
+[`../dev/experiments/`](../dev/experiments/).
 
-How to read it:
-- **Decode** is tokens per second of one sequence after the prompt, **with** the model's MTP
-  drafter where the row says so, otherwise without a drafter.
-- **Prompt** is tokens per second reading a prompt that is not cached, of the size given.
-- **Next turn** is the time to the first token of a conversation's next turn, from the prompt
-  cache.
-- **Every row names the build's commit** (`ares --version` prints it; the self-check's report holds it). Ares changes fast, and a number belongs to the build it was taken on: a run whose commit is not known does not go in.
-- "–" means not measured.
+| Column | Meaning |
+| --- | --- |
+| Decode | tokens per second of one sequence after the prompt; with the MTP drafter where the column or row says so, else without a drafter |
+| Prompt | tokens per second reading a prompt that is not cached, of the size given |
+| Next turn | time to the first token of a conversation's next turn, from the prompt cache |
+| Commit | the build the run was taken on (`ares --version`, or the self-check's report); a run without one does not go in |
+| – | not measured |
 
 ## The machines
 
-| Id | GPUs (link, peer access) | CPU | RAM | Drive |
-| --- | --- | --- | --- | --- |
-| A | RTX 4080 16 GB (PCIe 4.0 x16; drives the display) | Core i9-11900, 8 cores, AVX-512 | 62.6 GiB | Samsung 980 1 TB, a used drive: 2.4 GB/s in order, 1.6 GB/s at random (the self-check's read test) |
-| B | 2x RTX 3060 12 GB (PCIe 3.0 x4 + x16, no peer access; the x16 card drives a display) | Ryzen 5 3500X, 6 cores | 62 GiB | Kingston NV3 (QLC NVMe) |
-| C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4; peer access through the patched driver) | 16 cores | 31 GiB | NVMe |
-| D | RTX 4060 Ti 16 GB (PCIe 4.0 x4) | Core Ultra 5 235HX | 62 GiB | Samsung 990 |
-| E | RTX 5060 Ti 16 GB, Blackwell (PCIe 4.0 x4 for now, the card is PCIe 5.0 x16; drives a display: 1.17 GiB kept for it); machine D with this card in place of the 4060 Ti | Core Ultra 5 235HX | 62 GiB | Samsung 990 |
+| Id | GPUs (link, peer access) | CPU | RAM | Drive | Source |
+| --- | --- | --- | --- | --- | --- |
+| A | RTX 4080 16 GB (PCIe 4.0 x16; drives the display) | Core i9-11900, 8 cores, AVX-512 | 62.6 GiB | Samsung 980 1 TB, a used drive: 2.4 GB/s in order, 1.6 GB/s at random (the self-check's read test) | a tester's report, #127 |
+| B | 2x RTX 3060 12 GB (PCIe 3.0 x4 + x16, no peer access; the x16 card drives a display) | Ryzen 5 3500X, 6 cores | 62 GiB | Kingston NV3 (QLC NVMe) | a tester's report and [two-small-cards.md](../dev/experiments/two-small-cards.md) (#24, #126) |
+| C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4; peer access through the patched driver) | 16 cores | 31 GiB | NVMe | the development machine: the A/B of #113 at production settings ([kernel-profile.md](../dev/experiments/kernel-profile.md), lever 6); older runs against the llama.cpp fork in [against-the-fork.md](../dev/experiments/against-the-fork.md) |
+| D | RTX 4060 Ti 16 GB (PCIe 4.0 x4) | Core Ultra 5 235HX | 62 GiB | Samsung 990 | the test machine: #123's measurements ([against-strata.md](../dev/experiments/against-strata.md)) |
+| E | RTX 5060 Ti 16 GB, Blackwell (PCIe 4.0 x4, the card is PCIe 5.0 x16; drives a display: 1.17 GiB kept for it); machine D with this card in place of the 4060 Ti | Core Ultra 5 235HX | 62 GiB | Samsung 990 | [blackwell.md](../dev/experiments/blackwell.md) |
 
 ## The 27B (Qwen3.8 27B)
 
@@ -46,10 +45,11 @@ How to read it:
 
 ### Flash-Next against the RAM it gets, machine A, 2026-11-30, 192928b8
 
-Unsloth UD-IQ4_XS (87 GiB), the RTX 4080 at a 14.8 GB VRAM limit, context 90,112, the tester's
-drive (2.4 GB/s); the machine's free RAM held down by a program, `--ram` as the tester's tool
-recommended it. Median of 6 runs (22k and 16k prompts) each; decode in tok/s with Strata's
-`mtp-q2_0` block / without a drafter; prompt in tok/s; next turn from the cache.
+- Unsloth UD-IQ4_XS (87 GiB), the RTX 4080 at a 14.8 GB VRAM limit, context 90,112, the
+  tester's drive (2.4 GB/s).
+- The machine's free RAM held down by a program; `--ram` as the tester's tool recommended it.
+- Median of 6 runs (22k and 16k prompts) each. Decode in tok/s with Strata's `mtp-q2_0` block /
+  without a drafter; prompt in tok/s; next turn from the cache.
 
 | Machine's RAM | `--ram` | Decode, MTP / none | Prompt, MTP / none | Next turn, MTP / none |
 | --- | --- | ---: | ---: | ---: |
@@ -58,11 +58,3 @@ recommended it. Median of 6 runs (22k and 16k prompts) each; decode in tok/s wit
 | 32 GB | 23G | 14.2 / 13.7 | 1,198 / 1,316 | 2.2 / 1.8 s |
 | 24 GB | 16G | 10.7 / 10.4 | 1,020 / 1,148 | 2.8 / 2.3 s |
 | 16 GB | 9G | 9.4 / 8.2 | 910 / 1,012 | 3.9 / 3.3 s |
-
-## Where the numbers come from
-
-- A: a tester's report to the owner, issue #127.
-- B: a tester's report to the owner and the runs behind `docs/dev/experiments/two-small-cards.md` (#24, #126).
-- C: the A/B of #113 at the production settings (`kernel-profile.md`, lever 6). Older comparisons with the llama.cpp fork (2026-11-23, builds long replaced) stay in `docs/dev/experiments/against-the-fork.md`.
-- D: the test machine: #123's measurements (`against-strata.md`).
-

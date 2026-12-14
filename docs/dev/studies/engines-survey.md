@@ -148,10 +148,10 @@ the CPU and upload a mask only when none of them is allowed.
 10. llguidance with candidate validation, and a sort-free sampler with the
     grammar mask applied in the kernel.
 
-## References noted in OPEN.md (moved here on 2026-11-25)
+## References noted in the former OPEN.md (moved here on 2026-11-25)
 
 Engines the owner or an agent pointed to after this survey, as they were noted in
-[`OPEN.md`](../../OPEN.md), verbatim; each is to be read in its code before the piece it names is
+the former `OPEN.md`, verbatim; each is to be read in its code before the piece it names is
 built (the owner's rule of 2026-11-24: take code, not ideas).
 
 ### Strata-HotRod (2026-11-24)

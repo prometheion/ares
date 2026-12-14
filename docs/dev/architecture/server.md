@@ -1,612 +1,420 @@
 # Server
 
-`ares --model <file.gguf>` loads a model on the devices and serves it;
-`ares --models-preset <file.ini>` serves several, each loaded when a request
-names it (see "Several models" below).
-Without options it plans for itself (the 27B here; Flash-Next's plan is at the end of
-[API](api.md)): the first device that holds the weights
-and a context, or else a tensor split over all devices with shares from the
-memory bandwidth each device reports, and the model's own context (its
-file's context length) as far as the VRAM that is left holds it (a tensor
-split moves attention heads with their K and V to the devices with room as
-far as that context needs: see "What the second card is for"); the start-up
-report says what was chosen, why, what context was wanted and how much of it
-is in VRAM, and where the VRAM went. Devices, split, shares, context, K/V format, the model
-drafters that take part (`--drafters`) and the room for their windows
-(`--window`), and the RAM the engine may use (`--ram`) can be given instead. The RAM limit defaults
-to all the machine has, and below any limit the engine holds what the machine
-has available less a headroom (see "Host memory"); the
-engine's step buffers are taken from it, and the rest is the budget of the
-checkpoints that let a conversation continue from what was computed (see
-"Host memory"). `--cache <dir>` gives the prompt cache its level on SSD and
-`--cache-size` the most the directory may take (32G when it is not given);
-without a directory nothing is written to any drive (see "On SSD" under
-"Sequence state"). In a preset file the keys are `cache` and `cache-size`,
-for all models in `[*]` or for one. What a request gets for a sampling field
-it leaves out, and how long a reply may be, are options of the model too
-(`--temperature`, `--top-p`, `--max-tokens` and the others: see "The defaults
-of a model's requests" below).
+`ares` is an HTTP server in front of the engine (`crates/server`). It serves one model
+(`--model`) or several from a preset file (`--models-preset`, see [Several models](#several-models)).
+What a request means, field by field, is in [API](api.md). The options a user sets are in
+[`docs/user/options.md`](../../user/options.md).
 
-It answers `POST /v1/chat/completions` and `/v1/completions`, streamed and
-not, Anthropic's `POST /v1/messages` and `/v1/messages/count_tokens` (see
-"The Messages API" below), OpenAI's `POST /v1/responses` without state, with
-`/v1/responses/input_tokens` and `/v1/chat/completions/input_tokens`, which
-count a request and generate nothing (see "The Responses API" below),
-`GET /v1/models`, `/health` and `/metrics`, `GET /props`, `POST /tokenize` and
-`/detokenize` (see "Tokens and properties" below), with
-timings in every answer of the OpenAI routes
-(prompt tokens and time, generated tokens and time, drafts proposed and
-accepted, and `token_hash`, a hash of the reply's token ids in the final message
-and in the last event of a stream). A request can switch drafting off for itself
-with `"draft": false`; the two replies of one request, with and without drafts,
-are then compared by their hashes over HTTP (they are equal: see
-"The text with drafts is the text without" under [Speculation](speculation.md)).
-The prefix cache is on for both models without a flag: a prompt that
-starts with text the engine has computed reads the cached part from the pages
-and the checkpoint instead of computing it, the answer's `usage` says how much
-(`prompt_tokens_details.cached_tokens`, as OpenAI does), `timings.prompt_n` counts
-the tokens that were computed, and `/metrics` has the counters (starts from the
-cache, cells taken from it, rows replayed, checkpoints saved, restored and
-dropped, pages copied, pages cached, RAM locked for checkpoints). The sampling
-fields of the OpenAI API and of llama.cpp's server are read under their names
-(see [Sampling](sampling.md)), `n` completions of a prompt are `n` requests that
-read the prompt once, and the probabilities of the tokens come back in the
-answer, streamed or not, and `grammar`, `json_schema` and `response_format` make the
-reply follow a GBNF grammar or a JSON schema (see [Sampling](sampling.md), "Structured
-output"; the same fields on chat and on completions, and a model that thinks is free
-while it thinks). A field of a request that the server does not hand to
-the engine is refused by name, not ignored: images without `--mmproj`, and
-the sampler's few limits (a history of more than 1024 tokens for the
-penalties and DRY, a DRY length allowed above 1024, more than 20
-alternatives, `min_keep` above 1, adaptive-p).
-A client that disconnects frees its sequence. The
-first signal lets running requests finish, the second ends them, and the
-devices are released before the process exits.
+## Routes
 
-**Where the server's code is** (`crates/server/src`). Each API has a module
-of its own: `openai.rs` (the chat and completion routes, with
-`openai/request.rs`, the reader of a chat or completion body, which every
-other API writes its body over into, and `openai/reply.rs`, the answers and
-the model list), `anthropic.rs` and `anthropic/` (Messages), `responses.rs`
-and `responses/` (Responses), `systemone.rs` and `props.rs` (`/props`,
-`/tokenize`, `/detokenize`). They share `chat_body.rs` (the toolkit of the
-readers that write a chat body), `generate.rs` (preparing a request for its
-model, its run in the engine, the count of a prompt), `sorter.rs` with
-`reasoning.rs` and `tools.rs` (the reply's text sorted into reasoning,
-content and calls), `answer.rs` (the answer of Messages and Responses, whole
-or streamed), and `bridge.rs` (the hand-over between the engine's threads and
-the handlers). `routes.rs` has the routes that are no API's own (health, the
-model list, the loads and events of router mode) and what every handler
-uses; `metrics.rs` is `/metrics`, with `metrics/latency.rs`. The options are
-`options.rs` (the table), `defaults.rs`, `ini.rs`, `preset.rs` and the
-binary's `cli.rs`; `models.rs` keeps the models of router mode, and `load/`
-with `plan.rs` loads one onto the devices: `load/dense.rs` a dense model (every dense
-architecture: Qwen3.5 and Qwen3.8, and a `qwen4exp` file without experts, which the dispatch
-sends there by the file, `load::dense_qwen4`) and `load/qwen4exp.rs` the mixtures (Flash-Next,
-Qwen4-35B-A3B), each in its phases (what was asked and can be
-refused before a device is touched, the devices and the split, the shares or
-the role of the second device, the context, the rows of a step, the plan in
-the log, the model built, the engine started, what it took), sharing
-`load/drafters.rs` (which file each drafter is, how it is fetched, written smaller and
-chosen, with `load/acceptance.rs`; see [models-by-name.md](models-by-name.md#the-drafters)),
-`load/files.rs` (the drafters' files, the draft vocabulary, the projector, the chat
-template), `load/devices.rs` (the devices and their links), `load/ram.rs` (one
-budget of host RAM for both: the limit, what the engine needs to run, the
-plan's line of the RAM, the machine's memory the engines follow) and
-`load/start.rs` (the runtime's settings, the start, what the engine found).
-What a device takes is the model's to say, not the server's: the 27B's
-estimate is `ares_model::qwen35::device::Estimate` (`plan.rs`, the placement
-`Qwen35::new` makes and each device's `Footprint`), Flash-Next's placement,
-pages, slot floors and lent rows are `ares_model::qwen4exp::device::runtime::plan`.
+| Route | What it does | Where |
+| --- | --- | --- |
+| `POST /v1/chat/completions`, `/v1/completions` | OpenAI chat and completions, streamed or not | `openai.rs` |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages | `anthropic.rs` |
+| `POST /v1/responses` | OpenAI Responses, without state | `responses.rs` |
+| `POST /v1/responses/input_tokens`, `/v1/chat/completions/input_tokens` | count a request's prompt, generate nothing | `responses.rs`, `openai.rs` |
+| `POST /v1/chat/completions/control` | end a running reply's thinking (llama.cpp's `reasoning_control`) | `openai.rs` |
+| `POST /v1/systemone` | Flide's System One decisions (Jev mode, see [Overview](overview.md)) | `systemone.rs` |
+| `GET /v1/models`, `/health`, `/metrics` | the model list, liveness, Prometheus text | `routes.rs`, `metrics.rs` |
+| `GET /props`, `POST /tokenize`, `/detokenize` | llama.cpp's model properties and tokenizer routes | `props.rs` |
+| `POST /models/load`, `/models/unload`, `GET /models/sse` | router mode | `routes.rs` |
+| `GET /slots`, `/tools`, `/v1/stream`, `POST /v1/streams/lookup` | llama.cpp's web UI | `webui.rs`, `replay.rs` |
 
-**Who may use the server** (`crates/server/src/access.rs`). One layer over every
-route looks at a request in this order:
+A client that disconnects frees its sequence. The first signal lets running requests finish;
+the second ends them. The devices are released before the process exits.
 
-1. The name it was sent to (`Host`). A server on a local address without keys
-   answers only to its local names: `localhost` and the names under it, and
-   addresses written as numbers. A web page that rebinds a name of its own to
-   127.0.0.1 sends that name and gets 403 (`forbidden_host`).
-   `--allowed-hosts` adds names (`*` lifts the check); names given that way hold
-   for every address and with keys too. A request without `Host` (HTTP/1.0)
-   passes: no browser sends one.
-2. A browser's preflight (`OPTIONS` with `Access-Control-Request-Method`) from
-   an origin of `--cors-origins` is answered at once, without a key, which a
-   browser does not send with it: `GET, POST` and the headers it asks for.
-3. The page a request comes from (`Origin`). Without keys, or with keys and
-   names of `--allowed-hosts`, a request a browser
-   sent from a page of another site gets 403 (`forbidden_origin`): pages of
-   this machine (`localhost`, a loopback address), of the server's own name, of
-   an allowed host and of `--cors-origins` pass. Programs send no `Origin`.
-4. The key. With keys (`--api-key`, several separated by commas, and
-   `--api-key-file`, one on each line), every route but `/health` wants one,
-   as `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic's header,
-   which its SDKs send). The key of a request is compared with every key in
-   full, so the time says nothing about any of them but its length. Without
-   one: 401 with `WWW-Authenticate: Bearer`, in Anthropic's shape on
-   `/v1/messages`.
+## Where the code is
 
-With keys the key decides, as at strata: a rebound name or a foreign page has
-no key, so the name and the page are not checked unless `--allowed-hosts` says
-so. An answer to an origin of `--cors-origins`, errors included, carries
-`Access-Control-Allow-Origin` (and exposes `Retry-After` and the header of the
-limit of tokens). The methods and headers of CORS are not options: the routes
-take `GET` and `POST`, and a header a preflight asks for is allowed. A server
-that listens beyond this machine without keys says so in the log at start.
+Everything is under `crates/server/src`.
 
-**Where options come from** (`crates/server/src/cli.rs`). One table,
-`options::OPTIONS`, has every option of the server and of a model: its name,
-a shorter spelling of llama-server's (`-rea`, `-b`), whether it takes a value
-or is a switch (and its spelling for off, `--no-reasoning-preserve`), whether
-it is the server's or a model's, whether it may repeat, and its help; a
-default of a request's field also has there how the field is read, shown and
-filled (`defaults::Setting`). `ares --help` is printed from the table, in its
-groups, so it names every option and no other. Every option is also a
-variable of the environment, `ARES_` and its name in capitals with
-underscores (`ARES_TOP_P` for `--top-p`), and a line of the file `--config`
-(or `ARES_CONFIG`) names: `name = value` with the name without the dashes, as
-a key of a preset file is written (a switch takes `true` or `false`, `#` and
-`;` begin a comment, a name stands once unless its option may repeat); the
-file has no sections, the models of several stand in a preset file
-(`models-preset = <file>`). The two files are read by one reader
-(`crates/server/src/ini.rs`), and a key is resolved to its option in one place
-(`options::of_key`), which also answers a name of llama-server's with the
-option of Ares that does its job, on the command line too. The command line
-holds over the environment and the environment over the file; with a preset
-file the three hold over its sections as the command line alone did. Only the
-variables of Ares' options are read (`ARES_LIBCUDA` and the variables of tests
-are other things), never a name without the prefix. An error names the
-variable or the file and its line.
+| Part | Files |
+| --- | --- |
+| One module per API | `openai.rs` with `openai/request.rs` (the chat and completion reader, which every other API writes its body into) and `openai/reply.rs`; `anthropic.rs`, `anthropic/`; `responses.rs`, `responses/`; `systemone.rs`; `props.rs`; `webui.rs`, `replay.rs` |
+| Shared by the APIs | `chat_body.rs` (helpers for readers that write a chat body); `generate.rs` (prepare a request for its model, run it, count a prompt); `sorter.rs` with `reasoning.rs` and `tools.rs` (sort a reply into reasoning, content and calls); `structured.rs`; `documents.rs`, `images.rs`; `answer.rs` (the Messages and Responses answer, whole or streamed); `bridge.rs` (the hand-over between the engine's threads and the handlers); `error.rs` |
+| The process | `main.rs`, `cli.rs`, `listen.rs`, `access.rs`, `restart.rs`, `routes.rs`, `metrics.rs` with `metrics/latency.rs` |
+| Options | `options.rs` (the table), `defaults.rs`, `ini.rs`, `preset.rs` |
+| Models | `models.rs` (router mode), `names.rs`, `recommend.rs`, `setup/` (`ares setup`; see [Models by name](models-by-name.md)) |
+| Loading | `plan.rs` and `load/`: `dense.rs` (every dense model, also a `qwen4exp` file without experts), `qwen4exp.rs` (the mixtures), `drafters.rs` with `acceptance.rs`, `files.rs`, `fetch.rs`, `devices.rs`, `vram.rs`, `ram.rs`, `start.rs`, `host.rs` (the synthetic model for tests without a GPU), `placement.rs` and `products.rs` (log lines) |
+| Self-check | `selfcheck/` |
 
-**What the binary is** (`crates/server/build.rs`). `ares --version` prints
-`ares_server::BUILD_INFO`, `ares <version> (<commit>, <date>)`; the log's first
-line and `build_info` of `/props` (llama-server's name for its build) say the
-same. The build script takes the commit from `git rev-parse --short HEAD` when
-the workspace is the top of a git checkout, else from `ARES_BUILD_COMMIT` (a
-`git archive` snapshot, a copy without `.git`), else `unknown`; the date is
-the UTC day the script ran, or that of `SOURCE_DATE_EPOCH`. It runs again when
-the checkout's HEAD moves, not on every edit.
+Each loader runs in phases: what can be refused before a device is touched, the devices and
+the split, the shares or the second device's role, the context, the rows of a step, the plan
+in the log, the model built, the engine started, what it took.
 
-**Tokens and properties** (`crates/server/src/props.rs`). `POST /tokenize` takes
-`content`, a text, and gives the tokens the engine reads it as when it is the
-prompt of `/v1/completions`; or a chat request (`messages` and the fields of
-`/v1/chat/completions`), and gives the tokens of the prompt it comes to through
-the chat template, with the model's settings and the request's thinking and
-tools, as `/v1/chat/completions/input_tokens` counts them. `with_pieces` adds
-the text of every token, a string where its bytes are whole characters, else
-the bytes (llama.cpp's shape). `POST /detokenize` takes `tokens` and gives the
-text they write in a reply. A control token (`<|im_end|>`) writes nothing in
-both, as in a reply; llama-server writes its text. A text is read the one way
-a prompt of `/v1/completions` is: the text of a control token (`<|im_start|>`)
-is that token, as llama-server reads the prompt of a completion and, by
-default (`parse_special: true`, accepted), of `/tokenize` (until 2026-11-22
-the text of a control token was text here); `parse_special: false` and
-`add_special` are refused by name. The same reading applies to the text keys
-of a logit bias and to DRY's breakers, which llama.cpp reads without control
-tokens: a key `<|im_end|>` is the control token here. The engine
-answers through `Engine::tokenize` and `Engine::pieces` (`Model::encode` and
-`Model::piece` in the runtime). `model` may be left out when the server has one
-model.
+The model decides what a device takes, not the server:
 
-`GET /props` (`?model=<id>` with several models) says what a model is, in
-llama.cpp's shape where it fits, with `"loaded"`; a model that is not loaded is
-not loaded for it (as `/metrics` does not), and is described from its preset
-and its file (`load::read_described`: the metadata and the tokenizer, no
-tensor): its defaults, its chat template and what it declares, and as
-`context_length` the context its preset names or else the longest its file
-declares, since only a load decides what fits the devices. For a loaded model:
-`context_length` (and `default_generation_settings.n_ctx`), what a request
-gets for the fields it leaves out (`default_generation_settings.params`, the
-`defaults` of `/v1/models`, with `max_tokens_limit`), `chat_template` (the
-text of the template in effect, from `Engine::chat_template`),
-`chat_template_caps` (tools and calls, thinking, whether `reasoning_effort` and
-`enable_thinking` change the prompt, whether it thinks by default),
-`reasoning` (its tags) and `modalities`: `vision` when the model reads images
-(`Engine::reads_images`, a model loaded with a projector; for a model that is not
-loaded, a preset that names `mmproj`), as llama-server says it and Open WebUI reads
-it to offer an upload; `audio` is always false.
+- the 27B: `ares_model::qwen35::device::Estimate` (`plan.rs`, the placement `Qwen35::new` makes,
+  each device's `Footprint`);
+- the mixtures: `ares_model::qwen4exp::device::runtime::plan` (placement, pages, slot floors,
+  lent rows).
 
-**The stop string and the thinking of a reply** (`crates/runtime/src/watch.rs`).
-The conductor matches stop strings where it turns tokens into text. It carries
-a `Watch` for every request, built where the request is taken
-(`Runtime::start_request`), and tells it every token it accepts with its bytes
-and every character of their text; the watch is the stop strings' matcher and says which
-of them matched (`FinishReason::StopString`, its place in the request's list),
-counts the tokens of the thinking, and notes when the request left the line.
-The server names the string: `stop_reason` and `stop_sequence` on
-`/v1/messages`, and `stop_reason` next to `finish_reason: "stop"` on the OpenAI
-routes, as vLLM writes it (only when a stop string ended the reply).
+## The plan of a load
 
-Where the thinking is, the engine reads off the prompt: it reads the prompt's
-tokens backwards to the last tag of the thinking the template declares. When
-that is the opening tag (the template opened the thinking, or a continued
-message stands inside it), the reply begins inside it; otherwise the reply may
-open it with its first text, and an answer that begins with anything else has
-none. The thinking ends at the closing tag, whose tokens are the thinking's,
-or at the marker of a call that the model opens inside its thinking (the
-request's rule says it), whose tokens are not. One `watch::Tracker` follows
-that over the bytes of the tokens, for this count and for the guard's budget
-(which does not count the tags). Tokens are counted as the conductor accepts
-them, drafts or not, so the count is exact: every byte carries the number of
-the token it came with, also where a token cuts a tag. The usage has it as
-`completion_tokens_details.reasoning_tokens` (and `output_tokens_details` on
-`/v1/responses`) for a model that thinks; Anthropic's usage has no such field.
+Without options the server plans for itself and the start-up report says what it chose and
+why: the context wanted and how much of it is in VRAM, and where the VRAM went.
 
-**Continuing a message.** A chat request whose last message is the
-assistant's continues it, as llama-server prefills it, unless it says
-`continue_final_message: false` (vLLM's field; `add_generation_prompt: false`,
-which vLLM asks to go with a continuation, says the same). A last message that
-calls tools begins a turn of its own unless the request asks to continue it,
-which is refused: what follows calls are their results. On `/v1/messages` a
-last message of the assistant is Anthropic's prefill and is continued. The
-prompt (`Prompt::Chat::continue_final`, `chat::continued` in `ares-model`) is
-the conversation as the template writes it, up to the end of the last
-message's text: a mark of private use characters is put at the end of that
-text, the conversation rendered, and the rendering cut at the mark, so that the
-template lays the turn out as it does every turn (an empty block of thinking
-before an answer without reasoning, in Qwen3.8's template) and nothing of the
-end of the turn follows. The text is the content, or the reasoning when the
-content is empty and the reasoning is not: the reply then goes on thinking,
-and the server sorts it as reasoning until the closing tag. A template that
-does not write the text as it is given is refused. The reply is what comes
-after the given text; the given text is not repeated.
+| | Dense (the 27B) | Mixture (`qwen4exp`: Flash-Next, Qwen4-35B-A3B) |
+| --- | --- | --- |
+| Split | one device if it holds the weights and the context (8192 tokens without `--context`), else a tensor split over all devices | tensor on two devices that can write each other's memory (one of them the mixer), else a layer split |
+| Shares | from the copy rate each device measures at load, as far as memory allows; `--shares` to set them | none; `--shares` is an error |
+| Context | the model's own, as far as the VRAM left holds it; a tensor split moves attention heads with their K and V to the devices with room ([Devices](devices.md)) | the model's own, as far as the indexer's keys fit in VRAM and the K and V in page-locked RAM beside the tier of experts; a named `--context` is refused when its keys do not fit ([Flash-Next](flash-next.md)) |
+| RAM | step buffers, then checkpoints | step buffers, then the tier of experts, then the prompt cache ([Host memory](host-memory.md)) |
+| Drafters | the MTP block if the file has one; window 8 | `--drafters` by name or file; window 4, at most 8 ([Speculation](speculation.md)) |
 
-**The template of a file.** `--chat-template-file <FILE>` (a key of a preset,
-too) gives a chat template in Jinja that takes the place of the model file's
-for every conversation, with tools or without. It is compiled with the model's
-tokenizer at load (a template that does not compile ends the load with the
-file's name and the reason), and what the server reads off a template (the
-tags of the thinking, the form of the calls) is read off it. It travels in
-`ChatOptions::template` of `ares-tokenizer`, so the models' own code is not
-changed for it.
+Before a mixture listens, its tiers of experts are filled from the usage profile kept for the
+model file (in `--cache`, else the user's cache directory). Without a profile it reads a short
+text of German, English and code, so the first request does not find every slot empty.
 
-**The line and the timeouts.** A request waits for a sequence as long as it
-takes (decision 16 of the feature checklist). `--queue <N>` bounds the line of
-a model: the engine counts the requests it holds (one for every event sink it
-has not let go of) and refuses one more than `--parallel` and N with
-`EngineError::Overloaded`, which is 503 `overloaded` with `Retry-After: 1`.
-`--timeout <SECONDS>` (600, llama-server's name) bounds what a client may take:
-the head of a request (hyper's timer, which also closes a connection that waits
-longer for its next request), its body (408 `request_timeout`), and one write of
-an answer (`listen::Timed`: a write that waits longer for the client to take
-what was sent fails, the connection closes and the request is cancelled). A
-connection that waits for the engine writes nothing and is never cut. The
-server accepts its connections itself (`listen.rs`, hyper's HTTP/1.1 with the
-graceful shutdown of hyper-util) where it used `axum::serve`, which has no
+`--ram` defaults to all the machine has (or the control group's limit). Below any limit the
+engine holds what the machine has available less a headroom. `--cache <dir>` adds the prompt
+cache's level on SSD, at most `--cache-size` (32G); without a directory nothing is written to a
+drive ([Prompt cache](prompt-cache.md)).
+
+## Where options come from
+
+`cli.rs` reads them; `options::OPTIONS` is the one table of every option of the server and of a
+model. An entry has the name, llama-server's short spelling (`-rea`, `-b`), whether it takes a
+value or is a switch (and its off spelling, `--no-reasoning-preserve`), whether it belongs to
+the server or a model, whether it may repeat, and its help. A default of a request field also
+has how the field is read, shown and filled (`defaults::Setting`). `ares --help` is printed from
+the table.
+
+| Source | Form | Precedence |
+| --- | --- | --- |
+| Command line | `--top-p 0.9` | highest |
+| Environment | `ARES_` and the name in capitals (`ARES_TOP_P`) | below the command line |
+| `--config <file>` (or `ARES_CONFIG`) | `top-p = 0.9`, no sections; a switch takes `true` or `false`; `#` and `;` start comments | below the environment |
+| Preset file | sections; see [Several models](#several-models) | the three above hold over its sections |
+
+- One reader (`ini.rs`) reads the config and preset files.
+- One function (`options::of_key`) resolves a key to its option. It also answers a llama-server
+  name with the Ares option that does the job, on the command line too.
+- Only variables of Ares options are read. `ARES_LIBCUDA` and the test variables are other
+  things.
+- An error names the variable, or the file and line.
+
+The set of flags starts from nothing. A flag exists only for a real choice (K/V formats,
+context, the prompt share next to generation, expert pruning) or a fact about the machine. No
+flag is without effect or switches on what is always on. An unknown flag or preset key is an
+error that names it.
+
+## What the binary is
+
+`ares --version` prints `ares_server::BUILD_INFO`: `ares <version> (<commit>, <date>)`. The first
+log line and `build_info` of `/props` say the same. `build.rs` takes the commit from
+`git rev-parse --short HEAD` at the top of a checkout, else from `ARES_BUILD_COMMIT` (for a
+`git archive` snapshot), else `unknown`. The date is the UTC day of the build, or
+`SOURCE_DATE_EPOCH`. The script runs again when HEAD moves, not on every edit.
+
+## Who may use the server
+
+`access.rs` is one layer over every route. It checks in this order:
+
+1. **The name the request was sent to (`Host`).** A server on a local address without keys
+   answers only to local names: `localhost`, names under it, and numeric addresses. A web page
+   that rebinds its own name to 127.0.0.1 gets 403 `forbidden_host`. `--allowed-hosts` adds names
+   (`*` lifts the check); such names hold for every address and with keys too. A request without
+   `Host` (HTTP/1.0) passes: browsers always send one.
+2. **A CORS preflight** (`OPTIONS` with `Access-Control-Request-Method`) from an origin in
+   `--cors-origins` is answered at once without a key: `GET, POST` and the headers asked for.
+3. **The page (`Origin`).** Without keys, or with keys and `--allowed-hosts`, a request a browser
+   sends from another site gets 403 `forbidden_origin`. Pages of this machine, of the server's own
+   name, of an allowed host and of `--cors-origins` pass. Programs send no `Origin`.
+4. **The key.** With `--api-key` (comma-separated) or `--api-key-file` (one per line), every route
+   but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. A key is
+   compared with every key in full, so the timing reveals only its length. Without one: 401 with
+   `WWW-Authenticate: Bearer`, in Anthropic's shape on `/v1/messages`.
+
+With keys the key decides: a rebound name or a foreign page has no key, so name and page are
+checked only when `--allowed-hosts` asks for it. An answer to a `--cors-origins` origin, errors
+included, carries `Access-Control-Allow-Origin` and exposes `Retry-After` and
+`x-ares-max-tokens-limit`. CORS methods and headers are not options. A server that listens
+beyond this machine without keys says so in the log.
+
+## The line and the timeouts
+
+A request waits for a sequence as long as it takes (decision 16 of the
+[feature checklist](../studies/feature-checklist.md)).
+
+| Option | Bounds | Past it |
+| --- | --- | --- |
+| `--queue <N>` | requests waiting beyond `--parallel` (the engine counts every event sink it holds) | 503 `overloaded`, `Retry-After: 1` (`EngineError::Overloaded`), or a worse waiting request is refused in its place |
+| `--timeout <s>` (600) | the head of a request (hyper's timer, also between requests on a connection), its body, and one write of an answer (`listen::Timed`) | 408 `request_timeout` for the body; a stalled write closes the connection and cancels the request |
+
+A connection that waits for the engine writes nothing and is never cut. `listen.rs` accepts the
+connections itself (hyper's HTTP/1.1, hyper-util's graceful shutdown) because `axum::serve` has no
 timeouts.
 
-**Priorities of requests.** A request has a priority, a whole number of 32
-bits, a lower number first, 0 when it says nothing: the member `priority` on
-`/v1/chat/completions`, `/v1/completions` and `/v1/responses` (vLLM's member,
-which SGLang has too), and the header `x-ares-priority` on every route that
-generates, for a client that cannot add a member to a body (Claude Code's
-`ANTHROPIC_CUSTOM_HEADERS`, the `http_headers` of a provider of Codex); the
-Messages API has no such member, so there it is the header alone. Body and
-header that name two different ones are refused. It is always on: a server
-whose requests all say nothing behaves as before. The randomized test of
-admission (`crates/sched/tests/admission.rs`) plays one priority in some runs
-and two or three in others, where it checks that a shortage spills the worst
-priority first, that a running request gives way only to a better one, and that
-a spilled request still in line holds back its own and every worse priority.
+## Priorities of requests
 
-What the others do. llama.cpp's server has no priority of requests (it puts
-only its own tasks, cancels and the like, at the front of its queue). vLLM
-(read in its source, `vllm/v1/core/sched`) has `priority`, lower first, only
-with `--scheduling-policy priority`: its line is a heap by priority and
-arrival, and when a running request finds no blocks the victim is the worst
-priority, latest arrival; a waiting request does not make a running one give
-way. SGLang (`--enable-priority-scheduling`, read in its source through a
-fetch) has `priority`, higher first unless `--schedule-low-priority-values-first`;
-its line is sorted by priority and arrival, a waiting request preempts running
-ones whose priority is worse by more than a threshold (10 by default, strictly) when
-they free enough tokens, and a full line (`--max-queued-requests`) refuses
-its worst waiting request (503) for a better one, or else the new one.
+A priority is a signed 32-bit number; lower runs first; 0 when unset. It comes from the member
+`priority` on chat, completions and Responses (vLLM's and SGLang's member), or the header
+`x-ares-priority` on every generating route (for clients that cannot add a member: Claude Code's
+`ANTHROPIC_CUSTOM_HEADERS`, Codex's `http_headers`). Messages has only the header. Body and header
+that disagree are refused. Requests that all say nothing behave as without priorities.
 
-Here every place where the engine chooses between requests honours it:
+Every place where the engine chooses between requests honours it:
 
-- *The line* (`ares_sched::Admission`) is taken by priority first. Among the
-  requests of one priority the old rules hold: a request that gave way comes
-  back first, a starved one goes first and holds back the others of its
-  priority and of worse ones (never a better one), then the fewest uncached
-  rows.
-- *Giving way.* A request that does not fit, for want of a place on the
-  devices (`--parallel`) or of pages, makes running requests of a worse
-  priority give way: the worst priority first, among those the one a
-  shortage would pick (the fewest generated tokens), as many as it takes, or
-  none when all of them would not make it fit (SGLang's rule, its check that
-  the victims free enough included), and only when the newcomer's priority is
-  better than the victim's by more than `AdmissionConfig::priority_gap` (the
-  difference of the two numbers; `RuntimeConfig::priority_gap`; 10 by default;
-  0: any better one). That is SGLang's rule as it has it:
-  `priority_scheduling_preemption_threshold`, default 10, in
-  `PrefillAdder.preempt_to_schedule` (`python/sglang/srt/managers/schedule_policy.py`, commit
-  703e763d5f3af75ea3587275d79155c28d3c5d4f), where the victim goes only when
-  `priority_diff > threshold`, strictly, so a request 10 better waits and one
-  11 better takes the place. SGLang's direction differs by default (a higher
-  number is better there); Ares keeps its own, the lower number first, which
-  is SGLang's `--schedule-low-priority-values-first`. Until 2026-12-07 the
-  default was 1 and the comparison "reached" (any better request took the
-  place). There is no server option. The cost of the larger gap is the
-  better request's wait: a request that gave way lost only the time of the one
-  that took its place (0.3 s, also in the middle of a 13.2k prompt; "A running
-  request that gives way to a better priority, measured" in
-  `experiments/server.md`), so a gap saves no work; it only keeps requests of
-  close priorities from stopping each other, and the better request waits for a
-  place, 7 to 13 s in that measurement for a difference of 5, as long as the
-  running one has tokens to write. The owner chose the larger gap as the
-  default (2026-12-07), as SGLang has it. The victims are spilled as for a shortage: their pages go to
-  the prefix cache and their state becomes a checkpoint, so they come back as
-  a prefix hit, and they do not come back in the pass that made them give
-  way. What they let go of is room for the newcomer except the pages of its
-  cached prefix that running sequences hold (it takes those again, and its
-  charge left them out; until 2026-11-25 they were counted twice). A shortage
-  of pages spills the worst priority first (vLLM's victim), then by the old
-  rule. The sequence of a step the model paused (a prompt read
-  layer by layer) gives way to neither (`Claims::keep`): its state is neither
-  before nor after its rows.
-- *The rows of a step* (`ares_sched::plan`): the newest tokens, the rows of
-  decisions, the drafts and the prompts go to the better priority first; a
-  starved prompt goes before a shorter one only of its own priority.
-- *Prompts and generation* (`ares_sched::Share`, `Standing`): the best
-  priority of the prompts that have started against the best of the sequences
-  that generate. A started prompt that outranks every sequence that generates
-  (`Ahead`) owes them nothing and is read in pieces at once (the generating
-  sequences ride along with a token each); its pieces are owed all the same, by
-  the prompts after it. A prompt of the same priority (`Level`) takes turns with
-  them at the floor of generation. A prompt of a worse priority than a sequence
-  that generates (`Behind`) takes less: every millisecond of it owes the
-  sequences two (`BEHIND_OWED`), so they get two thirds of the time and about
-  two thirds of their pace, where the floor of 20 tokens a second left them
-  0.38 of it (measured, "A prompt of a worse priority beside generation of a better
-  one, measured" in `experiments/server.md`);
-  the floor still holds when it asks for more, and a request in line for a
-  place asks for half of the time at least, as before.
-- *A full line* (`--queue`): a request that comes when the line is full is
-  decided by the conductor, which knows the line: it takes the place of the
-  worst waiting request of a worse priority that has not started (the latest
-  of them), which is refused as overloaded (503 with `Retry-After`), or is
-  refused itself. A request that ran and gave way has sent its client text
-  and is not refused. The refusal is an event now and no longer the answer of
-  `submit`; the routes give it its 503 all the same.
+| Place | Rule |
+| --- | --- |
+| The line (`ares_sched::Admission`) | by priority first; within one priority: a request that gave way comes back first, a starved one goes first and holds back its own and worse priorities (never better ones), then the fewest uncached rows |
+| Giving way | a request that does not fit (no place under `--parallel`, or no pages) makes running requests of a worse priority give way: worst priority first, then the one a shortage would pick (fewest generated tokens), as many as it takes, or none if all of them would not make it fit. Only when the newcomer is better by more than `priority_gap` (10; `RuntimeConfig::priority_gap`; 0: any better one) |
+| A shortage of pages | spills the worst priority first, then by the usual rule |
+| The rows of a step (`ares_sched::plan`) | newest tokens, decisions, drafts and prompts go to the better priority first; a starved prompt jumps a shorter one only within its own priority |
+| Prompts beside generation (`ares_sched::Share`, `Standing`) | `Ahead`: a started prompt that outranks every generating sequence is read at once in pieces, the generating sequences riding along with a token each. `Level`: takes turns at the generation floor. `Behind`: every millisecond of prompt owes the sequences two (`BEHIND_OWED`), so they keep about two thirds of their pace; the floor holds when it asks for more, and a request in line for a place asks for at least half |
+| A full line (`--queue`) | the conductor decides: the newcomer takes the place of the worst-priority waiting request that is worse than it and has not started (the latest of those), which is refused as overloaded; else the newcomer is refused. A request that ran and gave way has sent text and is never refused. The refusal is an event; the routes turn it into the 503 |
 
-`/metrics` counts the requests that gave way to a better priority
-(`ares_requests_outranked_total`, counted in the requests that gave way too)
-and the ones a better priority took the place of in a full line
-(`ares_requests_displaced_total`). The log line of a request names its
-priority.
+Victims are spilled as for a shortage: their pages go to the prefix cache and their state becomes
+a checkpoint, so they come back as a prefix hit, never in the pass that made them give way. The
+room they free counts for the newcomer except the pages of its cached prefix that running
+sequences hold. A sequence the model paused inside a step (a prompt read layer by layer) gives
+way to nothing (`Claims::keep`): its state is neither before nor after its rows.
 
-Tests: `ares-sched` (the line, giving way for a place and for pages, nobody
-spilled when it would not do, the shortage's victim, the rows of a step, the
-prompt that does not wait for the debt, the prompt of a worse priority that owes
-generation twice its time, the gap of priority, and the randomized test of
-admission with gaps of 0, 1 and 2, and the default of 10 that has to be exceeded), `crates/runtime/tests/priority.rs` (on the
-synthetic model through the conductor: a request of priority 0 takes the one
-place of a long request of priority 5 and ends first, while one of priority 5
-waits; the long one comes back and says what it says alone; with the default gap of
-10 a request 5 or 10 better waits and one 11 better takes the place, and with a
-gap of 0 one that is 1 better does; a full line takes a
-better priority and refuses the worst waiting request),
-`crates/runtime/tests/conductor.rs` (a prompt of a worse priority beside a
-generating sequence is owed twice its time in rounds, one of the same or a
-better priority is not) and `crates/server/tests/priority.rs` (the member and
-the header on all four routes).
+The gap is SGLang's `priority_scheduling_preemption_threshold` (default 10, strictly greater) with
+Ares' direction (lower first, SGLang's `--schedule-low-priority-values-first`). It saves no work
+(a request that gave way loses only the time of the one that took its place); it keeps close
+priorities from stopping each other, at the cost of the better request's wait. There is no
+server option for it. The numbers are in
+[experiments/server.md](../experiments/server.md).
 
-**The watchdog.** A device that never finishes its step leaves every request
-of its engine waiting for ever. The conductor notes when it hands a step to
-the devices and when the step is back (`Heartbeat`), and a thread of the
-runtime looks every second: a step that has run longer than
-`RuntimeConfig::watchdog` (600 s; SGLang's `--watchdog-timeout` is 300 s and
-kills its server) fails the engine as a device error does (`Engine::failure`,
-whose reason names the watchdog, and `Engine::stuck`). A request that waits
-for such an engine looks at the failure every second (`bridge::Run`) and ends
-with it, since the stuck conductor sends nothing more. The limit is above any
-step that works: the widest step of a prompt of Flash-Next with experts from
-the SSD takes tens of seconds. A step is watched from its dispatch to its
-collect, the steps of the warm-up as well (a warm-up that does not come back
-fails the load).
+`/metrics` counts requests that gave way (`ares_requests_outranked_total`, also in the count of
+requests that gave way) and those displaced from a full line (`ares_requests_displaced_total`).
+A request's log line names its priority.
 
-**The restart in place** (the owner, 2026-11-26; `main.rs`, `restart.rs`). A
-stuck engine's threads wait in the step for good and hold the memory of the
-devices, which no unload gives back and the driver may not answer for any
-more (issue 2: device threads parked in libcuda, both cards held until the
-process was killed). So the server replaces its image: the router finds the
-stuck engine (`Models`, whoever holds the model, also every second while one
-is loaded), logs it at ERROR, leaves its unit untouched (a drop would ask the
-driver to free it) and answers every request from then on with 503
-`restarting`, the reason and `Retry-After: 10`; the requests in flight end with
-the same error at once (`bridge::Stop` carries it). Then the other models are
-unloaded in order, for a minute at most, every descriptor is marked
-close-on-exec (`close_range`) but a second one of the listening socket, and
-`execve` of `/proc/self/exe` starts the same program with the same arguments
-and environment, and `ARES_LISTEN_FD` naming the socket (`ARES_RESTARTED` the
-reason). The kernel ends the old image's threads, frees its memory, the
-page-locked RAM among it, and closes the driver's files, which gives the
-devices' memory back. The new image takes the socket over (`restart::inherited`)
-and loads the model as at any start, while connections wait in the socket's
-backlog: the PID and the port stay, and a supervisor sees a short outage.
-When the exec cannot be done, or a thread sits in the kernel without a way
-out (state D) for 5 s, the process exits with 75 for its supervisor to start
-it again (a thread in state D holds an exit as it holds an exec); so does a
-server of one model whose engine is stuck before it served anything (the
-first steps after the load), as a new image would only load again what may
-stick again. Test hooks:
-`ARES_TEST_HOLD_STEPS_WHILE` names a file while which the conductor holds every
-step between its dispatch and its collect, and a model file of architecture
-`ares-host` makes the binary serve the host executor's synthetic model, so
-that `tests/binary.rs` runs the whole restart without a GPU.
+<details><summary>What other servers do</summary>
 
-An engine whose failure took the devices from the process restarts the server the same way
-(`Engine::devices_lost`, #236, as SGLang ends its server when a scheduler fails): a kernel that
-fails with an error the CUDA driver keeps for good (an illegal address, a launch that failed and
-the like, `ares_cuda::devices_lost`) leaves the driver refusing a context of every device to the
-process, also once every handle of the failed one is gone (measured with driver 615:
-`cuDevicePrimaryCtxRetain` after the last release, after `cuDevicePrimaryCtxReset`, and
-`cuCtxCreate` on the other card all fail with the same error). Until 2026-12-07 the server took
-the model down and stayed up, and every later load failed in `cuDevicePrimaryCtxRetain` until the
-process was restarted by hand; a device open says so now (`Error::DevicesLost`) and the router
-restarts in place. A load that fails while `ares_cuda::devices_lost` is set (a kernel of the
-load, the near-page measurement or the experts' upload, ended in such an error) restarts it too:
-the loader says `LoadFailure::DevicesLost`, and the router restarts instead of recording a
-failure that the next request would only meet again. `crates/cuda/tests/fault.rs` causes such an
-error on purpose.
+- **llama.cpp's server**: no request priorities; only its own tasks (cancels and the like) jump
+  the queue.
+- **vLLM** (`vllm/v1/core/sched`): `priority`, lower first, only with
+  `--scheduling-policy priority`. The line is a heap by priority and arrival. When a running
+  request finds no blocks, the victim is the worst priority, latest arrival. A waiting request
+  never preempts a running one.
+- **SGLang** (`--enable-priority-scheduling`): `priority`, higher first unless
+  `--schedule-low-priority-values-first`. The line is sorted by priority and arrival. A waiting
+  request preempts running ones worse by more than the threshold (10) when they free enough
+  tokens (`PrefillAdder.preempt_to_schedule` in `python/sglang/srt/managers/schedule_policy.py`).
+  A full line (`--max-queued-requests`) refuses its worst waiting request (503) for a better one,
+  or else the new one.
 
-**What the server logs and measures** (`crates/server/src/bridge.rs`,
-`generate.rs`, `routes::tell_refusals`; the owner, 2026-11-26: as informative
-as llama.cpp's by default, and for a person). A request's lines are sentences,
-the timings laid out as llama.cpp's `print_timings`, each beginning with
-`request <id>`: when it is taken (its API, model and the parameters it gives);
-when it starts in the engine (at its first progress event: the prompt, what the
-cache gave, the time since the hand-over); how far a long prompt has got
-(`prompt processing, n_tokens = , progress = , t = s / tokens per second`, as
-llama.cpp's `print_timings_pp`: from 3 s into the prompt, when another tenth is
-done or 10 s have passed, never within 3 s of the last line); how fast a long
-reply comes (`n_gen = , tg = t/s, tg_3s = t/s`, as llama.cpp's
-`print_timings_tg`: from the 100th token, at most once in 3 s, the rate of the
-tokens after the first since the first, and over the time since the last line;
-from `Event::Generated`, the reply's tokens so far, which the engine sends with
-every step's text); and at its end the
-reason, the prompt with the cached and replayed tokens apart, the generated and
-thinking tokens and the wait in line, then `prompt eval time` (the engine's
-time of the prompt, `Usage::prompt_time`, over the rows it ran for it: the
-computed and the replayed), `eval time` (the tokens after the first over the
-time after the first token), `total time`, and `draft acceptance` (accepted of
-proposed, the mean length `1 + accepted / windows` and the mean chain
-`proposed / windows`, from the request's own counts, `Usage::drafts`; at trace level
-then one `spec statistics` line for each source that drafted, from `Drafts::by_source`:
-the windows, the mean length, the drafts tested and accepted at each position of a draft
-(a draft is tested when those before it in its window were accepted, so the counts are the
-engine's `drafts_tested_at` and `drafts_accepted_at` for this request alone) and the share
-of the windows that accepted each position, as llama.cpp's `common_speculative_print_stats`
-does; the conductor fills them in `commit.rs` with the engine's own counters). Until
-2026-11-26 the end was one line of fields whose prompt rate divided the
-computed tokens by the time from the hand-over, queue and cache restore
-included (0.6 tokens/s for one token computed of 55). The same fields as
-before are the debug lines `request` and `request finished`. Every refusal and
-failure that a client gets is written by one layer over all routes
-(`tell_refusals`, from the error the response carries, `error::Refused`): the
-method and path, the status, the code, the request's id when the engine had it,
-and the message, a warning (a 500 an error; a path no route has, the fallback's 404, is debug,
-marked by `routes::Unrouted`); a failure inside a stream is
-written where the stream writes it (`ApiError::tell`). An unload after an
-engine failure is an error with the cause. `--log-text` adds the prompt and the reply,
-which a log otherwise never holds. `--log-format json` writes every line as a
-JSON object for collectors, `--log-file <FILE>` appends to a file instead of
-standard error; the level is `RUST_LOG`. `/metrics` has, for every model, the
-histograms of the requests that ended with a reply (`crates/server/src/metrics/latency.rs`):
-the wait in the engine's line (`ares_request_queue_seconds`, from the watch),
-the prompt after it, the time to the first token, the time per token after the
-first, and the whole request, all from the hand-over to the engine.
+</details>
 
-**Prompt progress** (`crates/runtime/src/conductor/progress.rs`,
-`openai/reply.rs`, `responses/reply.rs`; llama.cpp's `return_progress`, taken
-over 2026-11-26). The engine sends `Event::Progress` {total, cached, processed,
-elapsed} to every request whose prompt it reads: when it first starts (the
-cached tokens are done), after every step that ran rows of its prompt (in
-`Conductor::deliver`, before the step's text, so the step that ends the prompt
-reports it whole first), never after the first token; `processed` only rises.
-What is left is counted in the rows still to run for the prompt (the replayed
-ones included), spread over the tokens the cache did not give, so a replay
-moves the count. A long step of one prompt is waited for in slices of a second
-(`Executor::wait_for_step`: the bell's wait with a time limit, only for a step
-whose one part is a prompt that still reports), and after each slice the
-conductor reports the share the model says it has done
-(`Executor::step_share`, from `StepContext::share`, which Flash-Next's pass
-raises after every micro-batch: the micro-batches of the model's layers done;
-and the dense pipeline's part that holds the output head as its wait goes
-through the events it recorded behind each block of a step of a prompt,
-`DeviceModel::wait_sharing` and `dense/part/progress.rs`, #86),
-and again at every pause of the pass. Steps of generation wait as before, and a
-model that says nothing of its steps costs one slice per long step. The bridge
-uses every event for the log and lets one go that finds the queue half full;
-`Generation::reporting` passes them to a stream that asked (`return_progress` on
-chat, completions and Responses, read by the chat reader), which writes
-llama.cpp's `prompt_progress` {total, cache, processed, time_ms}: on a chunk
-with the role and no text on chat, with `text: ""` on completions, in a
-`response.in_progress` event on Responses; Messages has none, as llama.cpp.
-llama.cpp sends one per batch of the prompt and its web UI shows
-`(processed - cache) / (total - cache)`; the same holds here. That web UI also
-sends `sse_ping_interval` with every stream (llama.cpp's seconds of silence
-before a ping, `-1` none; its server's default is 30 s): a stream's pings are
-axum's keep-alive (`routes::pings`), a comment line after 15 s of silence on the
-OpenAI routes and Anthropic's `ping` event on Messages, at the interval the member
-names, and none for `0` or `-1`, on chat, completions, Responses and Messages.
-And it sends `timings_per_token` (llama.cpp: every chunk of a stream carries the
-timings so far): the last chunk of each step with text gets `timings`
-(`Run::timings_now`: the prompt as its last progress event said it, the reply's
-tokens from `Event::Generated` and the time since its first; no drafts and no
-hash before the end), on chat, completions and the data of a Responses event.
-The `timings` of every answer have llama.cpp's fields, `cache_n`,
-`prompt_per_token_ms` and `predicted_per_token_ms` among them, which the web UI
-reads. What else that web UI sends by default (`ChatService.sendMessage` and
-`getApiOptions` at d92ea9b, its settings as they come) is `reasoning_format:
-"auto"`, `reasoning_control: true` (llama.cpp arms its route that ends the
-thinking: here every reply can be ended by `/v1/chat/completions/control`, which
-`Engine::end_thinking` serves by forcing the guard's end of the thinking as a spent
-budget does, so the member is a boolean and says nothing more) and
-`backend_sampling: false` (where llama.cpp's sampler runs, whose draws are the
-same either way: Ares samples on the device, a boolean without effect);
-`server/tests/progress.rs` sends that body. What it sends only when a setting or
-an attachment asks: the sampling fields (served), `typ_p` (the web UI's name for
-typical sampling, which llama.cpp's server does not read and ignores; read here as
-`typical_p`, one more name of it), `samplers` as an array (served),
-`chat_template_kwargs`, `reasoning_effort`, `thinking_budget_tokens`,
-`continue_final_message` and `add_generation_prompt` (served), its `custom` JSON
-(whatever the user writes), and parts `input_audio` and `input_video` (refused:
-there is no audio or video input); the header `X-Conversation-Id` keeps the stream
-(next paragraph). Tests:
-`crates/runtime/tests/cache/prefix.rs` (steps and the cache, the pauses of a
-pass, a long step's share; every test's `Handle::finish` checks the order and
-the rise), `crates/server/tests/progress.rs` (the chunks of the three APIs as
-llama.cpp's test `test_return_progress` checks them, and the log).
+<details><summary>Tests</summary>
 
-**The web UI's other routes** (`webui.rs`, `replay.rs`, `props.rs`;
-`docs/dev/studies/llama-webui-routes.md` lists every route the page calls at llama.cpp's
-`f6d944f6d` and what each answers). *The stream that goes on* is llama.cpp's
-`server-stream.cpp` in Rust: a streamed chat completion whose request has `X-Conversation-Id`
-is run by a task of its own from the start (`openai::try_completion`), and `replay::Keeping::keep`
-writes the response's bytes into a session (a buffer of at most 4 MiB, the oldest bytes first
-out, a condition to wake readers; all sessions share a budget of 64 MiB, `replay::TOTAL_BYTES`, that a
-growing session keeps by dropping its own oldest bytes, and a session gives its bytes back when its last
-hold goes; a new session of an id replaces the old one in the map at once, but the old stream is ended
-only when the new request has a stream (`Keeping::keep`), and comes back if the request fails); the client that sent the request reads the session from its
-first byte like every client
-that comes back (`GET /v1/stream?conv_id=&from=`), so a connection that ends changes nothing
-for the generation; `DELETE /v1/stream` cancels the task, which drops the response body and
-with it the request in the engine (llama.cpp lets it run on); a session is dropped 300 s after
-its stream ended, when the sessions are next looked at, and the server keeps at most 256 (a
-request that finds them all running streams without the header's effect). The lookup answers
-for the ids it is given and their `<id>::<model>` forms only, so live streams cannot be listed.
-`/slots` lists `--parallel` slots with the running ones (`EngineStats::sequences`) as
-`is_processing`; `/tools` is `[]` (the page's agent mode then works with the browser's tools,
-which `/props` `ui_agent` says for a model whose template declares calls of tools);
-downloads of models answer 501. `n_predict: 0` is a request for one token that the answer
-leaves out (`openai::respond`): its prompt and that token are in the prompt cache, its usage
-and timings are those of the prompt. Tests: `crates/server/tests/webui.rs` (the page's calls
-over the runtime with the synthetic model, a reload in the middle of a stream, a stop),
-`replay/tests.rs` (the buffer, the sessions, the task), and `real_webui.rs` on the 0.8B.
+- `ares-sched`: the line, giving way for a place and for pages, nobody spilled when it would not
+  help, the shortage's victim, the rows of a step, a prompt that does not wait for the debt, a
+  worse prompt owing generation twice its time, the gap. `crates/sched/tests/admission.rs` is a
+  randomized test with one, two or three priorities and gaps of 0, 1, 2 and the default 10: a
+  shortage spills the worst priority first, a running request gives way only to a better one, a
+  spilled request still in line holds back its own and every worse priority.
+- `crates/runtime/tests/priority.rs` (synthetic model through the conductor): priority 0 takes
+  the one place of a long priority-5 request and ends first, the long one comes back and says
+  what it says alone; with gap 10 a request 5 or 10 better waits and one 11 better takes the
+  place; with gap 0 one 1 better does; a full line takes a better priority and refuses the worst
+  waiting request.
+- `crates/runtime/tests/conductor.rs`: a worse prompt beside a generating sequence owes twice its
+  time; a same or better one does not.
+- `crates/server/tests/priority.rs`: the member and the header on all four routes.
 
-**Documents** (`documents.rs`): a text file is a `file` part of a chat message, as OpenAI
-writes it, and the Messages `document` block and the Responses `input_file` part are written
-over into it, as images are into `image_url`. The chat reader (`openai::request::content`)
-puts the file's text at its place in the message with a header of the file's name and a line
-that ends it, and a blank line between it and the text around it. A PDF (by its media
-type or its first bytes, never by the file's name) is read by `lopdf` (MIT, the owner's choice
-of 2026-11-29 over a hand-written extractor): the text of each page as the file's text operators
-give it, pages apart by a blank line, in the request's thread as an image is decoded. A PDF
-with a password, one that does not parse, and one without a text layer (a scan: no character
-recognition) are refused, each by its name. A parser panic is caught and refused as an
-unreadable PDF. A document at a URL and one by a file id are refused.
+</details>
 
-**Several models (router mode).** `ares --models-preset <file.ini>` serves the
-models of a preset file. A model is loaded when a request names it, stays
-loaded while the devices and the RAM hold it next to the others, and is
-unloaded when another model needs its room or when it was idle for its time.
-`ares --model <file.gguf>` is the same server with one preset that is loaded
-before the server listens and never unloaded; a load that fails there ends
-the start, as before.
+## The watchdog
 
-*The preset file* is an INI file (`crates/server/src/preset.rs`). The section
-`[*]` holds what is the same for every model; every other section is one
-model, and its name is the id requests use and `/v1/models` lists.
+A device that never finishes its step would leave every request of its engine waiting forever.
+The conductor notes when it hands a step to the devices and when it is back (`Heartbeat`). A
+runtime thread looks every second. A step that runs longer than `--watchdog` (600 s,
+`RuntimeConfig::watchdog`; 0 watches nothing) fails the engine as a device error does
+(`Engine::failure` names the watchdog; `Engine::stuck`). SGLang's `--watchdog-timeout` is 300 s and
+kills its server.
+
+- A waiting request looks at the failure every second (`bridge::Run`) and ends with it, since the
+  stuck conductor sends nothing more.
+- The limit is above any step that works: the widest prompt step of Flash-Next with experts from
+  the SSD takes tens of seconds.
+- Warm-up steps are watched too; a warm-up that does not come back fails the load.
+
+## The restart in place
+
+`main.rs`, `restart.rs`. A stuck engine's threads stay in the step and hold device memory that no
+unload gives back and the driver may no longer answer for. So the server replaces its image:
+
+1. The router finds the stuck engine (`Models`, checked every second while a model is loaded),
+   logs it at ERROR and leaves its unit alone (a drop would ask the driver to free it).
+2. Every request from then on gets 503 `restarting` with the reason and `Retry-After: 10`;
+   requests in flight end with the same error at once (`bridge::Stop`).
+3. The other models are unloaded in order, for a minute at most.
+4. Every descriptor is marked close-on-exec (`close_range`) except a duplicate of the listening
+   socket.
+5. `execve` of `/proc/self/exe` with the same arguments and environment, plus `ARES_LISTEN_FD`
+   (the socket) and `ARES_RESTARTED` (the reason).
+6. The kernel ends the old threads, frees the memory (page-locked RAM included) and closes the
+   driver's files, which frees the devices. The new image takes the socket over
+   (`restart::inherited`) and loads as at any start; connections wait in the backlog.
+
+The PID and port stay; a supervisor sees a short outage. The process exits with 75 instead when
+the exec fails, when a thread sits in the kernel (state D) for 5 s (it would hold an exec as it
+holds an exit), or when a single-model server's engine sticks before it served anything (a new
+image would only load what may stick again).
+
+**Devices lost** (`Engine::devices_lost`, #236). A kernel that fails with an error the CUDA driver
+keeps for good (an illegal address, a failed launch; `ares_cuda::devices_lost`) leaves the driver
+refusing a context on every device to the process, even after every handle is gone (with driver
+615, `cuDevicePrimaryCtxRetain`, `cuDevicePrimaryCtxReset` and `cuCtxCreate` on the other card all
+fail). A device open then says `Error::DevicesLost`, and the router restarts in place. A load that
+fails while `devices_lost` is set says `LoadFailure::DevicesLost`, and the router restarts
+instead of recording a failure the next request would meet again. `crates/cuda/tests/fault.rs`
+causes such an error on purpose.
+
+Test hooks: `ARES_TEST_HOLD_STEPS_WHILE` names a file; while it exists the conductor holds every
+step between dispatch and collect. A model file of architecture `ares-host` makes the binary serve
+the host executor's synthetic model (`load/host.rs`). With both, `tests/binary.rs` runs the whole
+restart without a GPU.
+
+## What the server logs and measures
+
+`bridge.rs`, `generate.rs`, `routes::tell_refusals`. By default the log is as informative as
+llama.cpp's and written for a person. A request's lines begin with `request <id>`:
+
+| When | What |
+| --- | --- |
+| taken | its API, model and the parameters it gives |
+| started (first progress event) | the prompt, what the cache gave, the time since the hand-over |
+| a long prompt | `prompt processing, n_tokens = , progress = , t = s / tokens per second` (llama.cpp's `print_timings_pp`): from 3 s in, at each tenth or every 10 s, never within 3 s of the last |
+| a long reply | `n_gen = , tg = t/s, tg_3s = t/s` (llama.cpp's `print_timings_tg`): from the 100th token, at most every 3 s; the rate since the first token and since the last line, from `Event::Generated` |
+| the end | the reason; prompt, cached and replayed tokens; generated and thinking tokens; the wait in line; `prompt eval time` (`Usage::prompt_time` over the computed and replayed rows), `eval time` (tokens after the first over the time after it), `total time`, `draft acceptance` (accepted of proposed, mean length `1 + accepted / windows`, mean chain `proposed / windows`, from `Usage::drafts`) |
+| the end, trace level | a `spec statistics` line per draft source (`Drafts::by_source`): windows, mean length, drafts tested and accepted at each position and the share of windows that accepted it, as llama.cpp's `common_speculative_print_stats`. A draft counts as tested when the drafts before it in its window were accepted (the engine's `drafts_tested_at`/`drafts_accepted_at` for this request, filled in `conductor/commit.rs`) |
+
+The same fields are the debug lines `request` and `request finished`.
+
+- **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
+  `error::Refused`) writes the method, path, status, code, request id and message: a warning, an
+  error for a 500, debug for a fallback 404 (`routes::Unrouted`). A failure inside a stream is
+  written by the stream (`ApiError::tell`). An unload after an engine failure is an error with
+  the cause.
+- **Options.** `--log-text` adds the prompt and the reply, which the log otherwise never holds.
+  `--log-format json` writes a JSON object per line. `--log-file` appends to a file instead of
+  standard error. The level is `RUST_LOG`.
+- **`/metrics`** has the engine's counters (prefix cache starts, cells taken, rows replayed,
+  checkpoints saved, restored and dropped, pages copied and cached, RAM locked for checkpoints,
+  priorities) and, per model, histograms of requests that ended with a reply
+  (`metrics/latency.rs`): the wait in line (`ares_request_queue_seconds`), the prompt after it,
+  the time to the first token, the time per later token, and the whole request.
+
+## Prompt progress
+
+`conductor/progress.rs` in `ares-runtime`, `openai/reply.rs`, `responses/reply.rs`; llama.cpp's
+`return_progress`.
+
+The engine sends `Event::Progress {total, cached, processed, elapsed}` to every request whose
+prompt it reads: at its start (the cached tokens done), and after every step that ran rows of its
+prompt (in `Conductor::deliver`, before the step's text, so the step that ends the prompt reports
+it whole first). Never after the first token. `processed` only rises. What is left counts the rows
+still to run (replayed rows included), spread over the uncached tokens, so a replay moves it.
+
+A long step of one prompt is waited for in slices of a second (`Executor::wait_for_step`, only
+when the step's one part is a prompt that still reports). After each slice the conductor reports
+the share the model says is done (`Executor::step_share`, from `StepContext::share`):
+
+- Flash-Next's pass raises it after every micro-batch of its layers, and at every pause;
+- the dense pipeline's part with the output head reads the events it recorded behind each block
+  (`DeviceModel::wait_sharing`, `dense/part/progress.rs`, #86).
+
+A model that says nothing of its steps costs one slice per long step. Steps of generation are
+waited for whole.
+
+The bridge uses every event for the log and drops one that finds the queue half full.
+`Generation::reporting` passes them to a stream that asked (`return_progress` on chat, completions
+and Responses), as llama.cpp's `prompt_progress {total, cache, processed, time_ms}`:
+
+| Route | Carrier |
+| --- | --- |
+| chat | a chunk with the role and no text |
+| completions | a chunk with `text: ""` |
+| Responses | a `response.in_progress` event |
+| Messages | none, as in llama.cpp |
+
+llama.cpp's web UI shows `(processed - cache) / (total - cache)`; the same holds here.
+
+Tests: `crates/runtime/tests/cache/prefix.rs` (steps and the cache, pauses, a long step's share;
+every `Handle::finish` checks order and rise), `crates/server/tests/progress.rs` (the chunks of
+the three APIs as llama.cpp's `test_return_progress` checks them, and the log).
+
+## llama.cpp's web UI
+
+`webui.rs`, `replay.rs`, `props.rs`. [`llama-webui-routes.md`](../studies/llama-webui-routes.md)
+lists every route the page calls (llama.cpp `f6d944f6d`) and what each answers.
+
+**What the page sends with a chat request**, read from `ChatService.sendMessage` and
+`getApiOptions` (d92ea9b) with its default settings:
+
+| Member | Here |
+| --- | --- |
+| `return_progress` | served (above) |
+| `sse_ping_interval` | seconds of silence before a ping (`-1` none). Pings are axum's keep-alive (`routes::pings`): a comment line on the OpenAI routes, Anthropic's `ping` event on Messages, every 15 s by default, none for `0` or `-1` |
+| `timings_per_token` | the last chunk of each step with text gets `timings` (`Run::timings_now`: the prompt as the last progress event said, the reply's tokens from `Event::Generated`, no drafts or hash before the end) |
+| `reasoning_format: "auto"` | served |
+| `reasoning_control: true` | accepted; every reply can be ended by `/v1/chat/completions/control`, which `Engine::end_thinking` serves as a spent budget does |
+| `backend_sampling: false` | accepted without effect: Ares samples on the device, and the draws are the same either way |
+| sampling fields, `samplers` as an array, `chat_template_kwargs`, `reasoning_effort`, `thinking_budget_tokens`, `continue_final_message`, `add_generation_prompt` | served |
+| `typ_p` | read as `typical_p` (llama.cpp's server ignores it) |
+| `custom` | the user's JSON, read as any body |
+| parts `input_audio`, `input_video` | refused: no audio or video input |
+
+`server/tests/progress.rs` sends that body. The `timings` of every answer have llama.cpp's
+fields, `cache_n`, `prompt_per_token_ms` and `predicted_per_token_ms` among them.
+
+**The stream that goes on** is llama.cpp's `server-stream.cpp` in Rust:
+
+- A streamed chat completion with `X-Conversation-Id` runs as a task of its own
+  (`openai::try_completion`). `replay::Keeping::keep` writes the response's bytes into a session.
+- A session keeps at most 4 MiB (oldest bytes out) and wakes readers. All sessions share 64 MiB
+  (`replay::TOTAL_BYTES`); a growing session drops its own oldest bytes. A session gives its bytes
+  back when its last hold goes.
+- The sender reads its session from the first byte like any client that comes back
+  (`GET /v1/stream?conv_id=&from=`), so a dropped connection changes nothing for the generation.
+- `DELETE /v1/stream` cancels the task, which drops the request in the engine (llama.cpp lets it
+  run on).
+- A new session of an id replaces the old one in the map at once; the old stream ends only when
+  the new request has a stream, and comes back if it fails.
+- A session is dropped 300 s after its stream ended; at most 256 are kept (a request that finds
+  them all running streams without the header's effect).
+- `POST /v1/streams/lookup` answers only for the ids it is given and their `<id>::<model>` forms,
+  so live streams cannot be listed.
+
+**Other routes.** `/slots` lists `--parallel` slots, the running ones (`EngineStats::sequences`)
+as `is_processing`. `/tools` is `[]`, so the page's agent mode uses the browser's tools, which
+`/props` `ui_agent` offers for a template that declares tool calls. Model downloads answer 501.
+`n_predict: 0` asks for one token the answer leaves out (`openai::respond`): prompt and token go
+into the prompt cache, and the usage and timings are the prompt's.
+
+Tests: `crates/server/tests/webui.rs` (the page's calls over the synthetic model, a reload in the
+middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the 0.8B.
+
+## Documents
+
+`documents.rs`. A text file is a `file` part of a chat message, as OpenAI writes it. The Messages
+`document` block and the Responses `input_file` part are written into it, as images are into
+`image_url`.
+
+- The chat reader (`openai::request::content`) puts the file's text where the part stands, with a
+  header naming the file, a closing line, and a blank line on either side.
+- A PDF is recognised by its media type or first bytes, never by name, and read by `lopdf` (MIT)
+  in the request's thread: the text of each page as its text operators give it, pages separated
+  by a blank line.
+- Refused by name: a PDF with a password, one that does not parse, one without a text layer (no
+  character recognition), a parser panic (caught), a document at a URL or by file id.
+
+## Several models
+
+`ares --models-preset <file.ini>` serves the models of a preset file (`preset.rs`). A model is
+loaded when a request names it, stays loaded while the devices and RAM hold it beside the others,
+and is unloaded when another model needs its room or after its idle time. `ares --model` is the
+same server with one preset that loads before the server listens and is never unloaded; a load
+that fails there ends the start.
+
+### The preset file
+
+`[*]` holds what all models share; every other section is one model, and its name is the id
+requests use and `/v1/models` lists.
 
 ```ini
 [*]
@@ -629,262 +437,195 @@ top-p = 0.8
 max-tokens = 4096
 ```
 
-A key is an option of the command line for one model under its name without
-the dashes, with the value the option takes (`context`, `kv`, `devices`,
-`chat-var`, which may stand several times; a switch such as
-`reasoning-preserve` takes `true` or `false`; `temperature`, `top-p`,
-`max-tokens` and the other defaults of a model's requests). The command line
-and the file
-are read by the same code (`options.rs`), so there is one vocabulary and one
-check of a value. Three keys exist only in the file:
+A key is a model option without the dashes, with the value the option takes (`context`, `kv`,
+`devices`, `chat-var` which may repeat, a switch as `true`/`false`, the request defaults). The
+command line and the file share `options.rs`: one vocabulary, one check. Three keys exist only in
+the file:
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `aliases` | more ids the model answers to, separated by commas | none |
-| `load-on-startup` | `true`: loaded when the server starts, in the background, not at its first request | `false` |
-| `idle-unload` | how long the model stays loaded without a request: seconds, or a number with `s`, `m` or `h`; `never` | `never` |
+| `aliases` | more ids the model answers to, comma-separated | none |
+| `load-on-startup` | `true`: loaded in the background when the server starts | `false` |
+| `idle-unload` | how long the model stays loaded without a request: seconds, or a number with `s`, `m`, `h`; `never` | `never` |
 
-What holds for a model is, from the strongest: the command line (an option of
-a model given next to `--models-preset` holds for every model), the model's
-section, the section `[*]`, the built-in defaults. `ram` is the one key that
-means something else by where it stands: on the command line and in `[*]` it
-is the most RAM of the server, for all loaded models together; in a model's
-section it is that model's part of it, booked whole (`Unit::ram`). Models without
-a part share what the parts leave (`Site::shared`, the server's limit less the parts of
-the loaded models and of the one that loads): each books of it only what it locks to run
-and the ordinary memory of its prompt cache's buffers to SSD (`Budget::takes`,
-`Unit::ordinary`), its engine's own limit is what the others leave at its load and at most
-the shared room, and the engines that share it (`PinnedRam::share_the_cap`) are held below
-it together by the cap of the one watch over the machine (`Machine::set_cap`, which the
-server sets before every load and after every load and unload through
-`Loader::share_room`), below which the tiers of experts and the checkpoints are divided as
-without a limit. Engines with parts of their own stay outside the cap. The fixed bookings
-of a model that loads beside others are checked against its own limit only: the others'
-tiers make room for them at the next look, between their steps. Without a limit of the server there are no
-parts to fit: every model may hold up to its own `ram`, or all the machine
-has, and the loaded models share what the machine has available through the
-one watch over it (see "Host memory": the tiers of experts first, as one pool
-whose hot sets come first and the rest by which model runs,
-the checkpoints with the rest, and all of them give memory back when the
-machine needs it). With a limit, the parts cap the models as before and each
-follows the machine below its part.
+Precedence, strongest first: the command line (a model option there holds for every model), the
+model's section, `[*]`, the built-in defaults. `host` and `port` are command-line only; `--model`
+and `--models-preset` exclude each other.
 
-A load beside loaded mixtures is planned against what they hold (`load/mod.rs`,
-`make_room_beside`): on every CUDA device the load may use where their tiers of experts
-hold more than their hot sets (`ExpertPool::above_floors`), the VRAM watch holds the
-device's elastic users to their hot sets (`VramWatch::make_room`, a `RoomHold`) and waits
-up to 10 s for them to give the rest back, between their steps, the coldest experts first;
-the load plans against what the device has free then. The holds end with the load, and the
-pool divides the device among the tiers again. The model's parts plan the range of their
-slots for what is free plus what the other tiers still hold above their hot sets, and map
-only what is free (`DeviceRegion::within`, `Slots::new`'s `now`): the rest comes as the
-others give it up. Two mixtures loaded at once: `tests/real_two_mixtures.rs`. `host` and `port` are the server's and stand
-on the command line only; `--model` and `--models-preset` exclude each other.
+**`ram` depends on where it stands.** On the command line and in `[*]` it is the most RAM of the
+server, all loaded models together. In a model's section it is that model's part, booked whole
+(`Unit::ram`).
 
-Nothing in the file is ignored. The server does not start, and says the file,
-the line and the reason, for: a key it does not know, a value an option does
-not take, a key before the first section, a key or a section that stands
-twice, a section without `model`, a model file that does not exist, an id or
-alias that two sections answer to, `model` or `aliases` in `[*]`, a
-model's `ram` above the server's, and a `max-tokens` above the
-`max-tokens-limit` that holds for the same model. An option of llama-server is not accepted
-under its name: the error names the option of Ares that does the job where
-there is one (`ctx-size`: `context`; `tensor-split`: `shares`; `ctk` and
-`ctv`: `kv`; `chat-template-kwargs`: `chat-var`; `sleep-idle-seconds`:
-`idle-unload`; `alias`: `aliases`, and the others of `options::other_name`). What only the devices or the model file can say (a split the
-devices cannot do, a context that fits nowhere) is found when the model is
-loaded, and is then the reason of a failed load.
+- Models without a part share what the parts leave (`Site::shared`). Each books only what it
+  locks to run and the ordinary memory of its SSD cache buffers (`Budget::takes`,
+  `Unit::ordinary`). Its engine's limit is what the others leave at its load, at most the shared
+  room.
+- The engines that share it are held below it together by the cap of the one watch over the
+  machine (`PinnedRam::share_the_cap`, `Machine::set_cap`, set by `Loader::share_room` before and
+  after every load and unload). Below the cap the expert tiers and checkpoints divide as without
+  a limit. Engines with their own part stay outside the cap.
+- A model that loads beside others checks its fixed bookings against its own limit only; the
+  others' tiers make room at their next look.
+- Without a server limit there are no parts: every model may hold up to its own `ram` or all the
+  machine has, and loaded models share through the one watch ([Host memory](host-memory.md)).
 
-*A request and its model* (`crates/server/src/models.rs`). The `model` of a
-request is an id or an alias; with several models anything else is a 404
-`model_not_found` that lists the ids. A request that names none (the field missing, null or empty) gets
-the one model of the server, and with several it is a 400 that lists the ids: one
-rule, `routes::wanted`, for every route (the chat reader leaves the name empty,
-`routes::model_of` and the routes that read `?model=` apply the rule). A server
-that serves one model alone serves it under every name (#284): harnesses name
-models as they like, and no other model could be meant, so `Models::acquire` and
-`Models::loaded` take the one entry for a name none has, and the answer says the
-model's id. The loads and unloads (`ask_load`, `ask_unload`) and `Models::preset`
-stay by name. The request takes a hold on the model for as long as it runs.
-If the model is not loaded the request waits until it is, behind a load that
-already runs, and the answer names the model by its id whatever alias the
-request used. A client that goes away while it waits gives its place up: a
-load nobody waits for is not started, and one that has begun is finished (the
-way of the weights to the devices is not interrupted) and leaves the model
-loaded and idle. One task does every load and every unload, one at a time, so
-that what the devices report as free is what the next load is planned
-against.
+**Beside loaded mixtures** (`load/mod.rs`, `make_room_beside`). On every CUDA device the load may
+use where their expert tiers hold more than their hot sets (`ExpertPool::above_floors`), the VRAM
+watch holds those users to their hot sets (`VramWatch::make_room`, a `RoomHold`) and waits up to
+10 s for them to give the rest back between their steps, coldest experts first. The load plans
+against what is free then; the holds end with the load. The new model's slots plan for what is
+free plus what other tiers hold above their hot sets, and map only what is free
+(`DeviceRegion::within`, `Slots::new`'s `now`); the rest comes as the others give it up. Test:
+`tests/real_two_mixtures.rs`.
 
-A model by name may have to be downloaded first. That is a step of its own beside the manager, which
-loads and unloads the other models meanwhile ([`models-by-name.md`](models-by-name.md), "Fetching beside
-the manager").
+**Errors.** Nothing in the file is ignored. The server does not start, and names the file, line
+and reason, for:
 
-*Making room.* Nothing counts models. The loader plans a model as on the
-command line, against what the devices report as free and what the server's
-RAM limit has left, and says "no room" before it reads the weights when the
-plan does not fit: the estimate of the model with the context its preset
-names is more than a device has free; or, for a preset that names no context,
-less than the least context a device is chosen for (8192 tokens, or the
-model's own) fits; or, when the server has a RAM limit, the RAM left is less
-than what the engine needs to run.
-Then the model that has been idle the longest is unloaded and the load is
-planned again, until it fits or no model is left, in which case the load
-fails with the plan's words. A preset that names no context gets what the
-devices have free when it is loaded, as on the command line, which next to
-other models is less than alone: presets that are to share a device name
-their `context`, and their `ram`.
+- an unknown key, a value the option does not take, a key before the first section;
+- a key or section that stands twice, a section without `model`, a model file that does not
+  exist, an id or alias two sections answer to, `model` or `aliases` in `[*]`;
+- a model's `ram` above the server's, a `max-tokens` above the `max-tokens-limit` that holds for
+  the same model;
+- a llama-server name: the error names the Ares option that does the job (`ctx-size`: `context`;
+  `tensor-split`: `shares`; `ctk`/`ctv`: `kv`; `chat-template-kwargs`: `chat-var`;
+  `sleep-idle-seconds`: `idle-unload`; `alias`: `aliases`; the rest in `options::other_name`).
 
-A model that is serving requests is never unloaded under them. When a load
-finds no room and only such models are loaded, the one used least recently
-gives way: it gets no new requests (they wait in line, behind the load, and
-load it again afterwards), and it is unloaded when its running requests have
-ended. The wait of the new request is therefore bounded by the requests that
-run when it arrives, so it waits, and no request is answered 503 because
-another model is busy (open decision 16 of the feature checklist: Ares waits
-here as it does for a full queue). `/v1/models` shows such a model as
-`loading` with the reason `waiting for room: ...`. What this costs: with
-requests for two models that cannot be loaded together arriving all the
-time, the server changes between them at the pace of its loads.
+What only the devices or the file can say (a split the devices cannot do, a context that fits
+nowhere) fails the load.
 
-*Idle unload.* A model whose preset has an `idle-unload` is unloaded when no
-request has held it for that long; the time counts from the end of its last
-request. The next request loads it again. The time is one setting of a
-preset, with `[*]` as the default for all (open decision 19).
+### A request and its model
 
-*What an unload releases.* The engine of the model is shut down (its
-requests ended, its threads joined) and dropped, with the pages of sequence
-state, the weights and the page-locked RAM it holds; a device that no other
-model is on is closed with its driver context, so that a server with nothing
-loaded holds no device memory. What of a model other threads can hold a moment
-longer than the engine (Flash-Next's tiers of experts, which the watches of the
-machine's and the devices' memory reach for each look through a weak handle, and
-the model itself, which the threads that log reach the same way) carries a latch
-that says when it has been dropped (`ares_runtime::DropLatch`): the unload waits
-for it, 30 s at most, and logs the thread it went on ("... went on thread ..."),
-so that the memory is back before the next model is planned (GitHub issue #157;
-`qwen4exp_runtime`'s `the_models_memory_is_back_when_its_watches_say_it_is_gone`
-holds the tiers on another thread after the model has gone, as a look of a
-watch does, and checks that the devices' memory is back when the latch says so).
-It does not wait when the engine's last handle did not go: a request that still
-holds it after the 5 s the unload gives requests (it says so), or a conductor
-left in a step that never ended.
-The unload compares what every device reports
-as free before and after with what the model had taken at its load, logs
-both, and warns when less came back than was taken.
+`models.rs`.
 
-Without `--cache` the prefix cache does not outlive its model. Its cells are
-pages of K and V in VRAM and its checkpoints are page-locked RAM, both the
-engine's, and a checkpoint without the pages it belongs to resumes nothing;
-keeping either across an unload would keep the memory the unload is for. A model
-that is loaded again starts with an empty cache, and the first request of a
-conversation computes its prompt again. With `--cache` the unload writes what is
-worth keeping of RAM and the devices to the store on the SSD before the memory
-goes, and a load of the same model file with the same formats and split resumes
-a conversation from there (see "On SSD" in [Prompt cache](prompt-cache.md)).
+- `model` is an id or alias. With several models anything else is a 404 `model_not_found` that
+  lists the ids. A request that names none (missing, null, empty) gets the server's one model;
+  with several it is a 400 that lists the ids. One rule, `routes::wanted`, for every route: the chat
+  reader leaves the name empty, and `routes::model_of` and the routes that read `?model=` apply it.
+- A server with one model serves it under every name (#284): harnesses name models as they like.
+  `Models::acquire` and `Models::loaded` take the one entry, and the answer gives the model's id.
+  Loads and unloads (`ask_load`, `ask_unload`) and `Models::preset` stay by name.
+- A request holds the model while it runs. If the model is not loaded the request waits, behind a
+  load already running. The answer names the model by its id whatever alias was used.
+- A client that leaves while waiting gives up its place: a load nobody waits for is not started;
+  one that has begun is finished and leaves the model loaded and idle.
+- One task does every load and unload, one at a time, so what the devices report free is what the
+  next load plans against.
+- A model by name may need a download first, a step of its own beside the manager
+  ([Models by name](models-by-name.md)).
 
-*Endpoints.*
+### Making room
+
+Nothing counts models. The loader plans as on the command line, against what the devices report
+free and what the RAM limit leaves, and says "no room" before reading weights when:
+
+- the estimate with the preset's context is more than a device has free; or
+- a preset without a context fits less than the least context a device is chosen for (8192, or
+  the model's own); or
+- with a server RAM limit, the RAM left is less than the engine needs to run.
+
+Then the model idle longest is unloaded and the load planned again, until it fits or no model is
+left; then the load fails with the plan's words. A preset without a context gets what is free at
+its load, less beside other models: presets that share a device should name `context` and `ram`.
+
+A model serving requests is never unloaded under them. When only such models are loaded, the one
+used least recently gives way: it takes no new requests (they wait behind the load and load it
+again after), and it is unloaded when its running requests end. No request gets 503 because
+another model is busy (decision 16 of the feature checklist). `/v1/models` shows it as `loading`
+with `waiting for room: ...`. The cost: with requests for two models that cannot be loaded
+together, the server alternates at the pace of its loads.
+
+**Idle unload.** A model with `idle-unload` is unloaded when no request has held it for that long,
+counted from the end of its last request (decision 19 of the feature checklist).
+
+### What an unload releases
+
+The engine is shut down (requests ended, threads joined) and dropped, with its pages, weights and
+page-locked RAM. A device no other model uses is closed with its driver context, so a server with
+nothing loaded holds no device memory.
+
+- What other threads can hold a moment longer (Flash-Next's expert tiers, reached by the memory
+  watches through a weak handle; the model, reached by the logging threads) carries a
+  `ares_runtime::DropLatch`. The unload waits for it up to 30 s and logs the thread it went on, so
+  the memory is back before the next plan (#157; test
+  `the_models_memory_is_back_when_its_watches_say_it_is_gone` in `qwen4exp_runtime`).
+- It does not wait when the engine's last handle did not go: a request that still holds it after
+  the 5 s the unload gives requests, or a conductor stuck in a step.
+- It compares what every device reports free before and after with what the model took at load,
+  logs both, and warns when less came back.
+
+Without `--cache` the prefix cache does not outlive its model: its cells are VRAM pages and its
+checkpoints page-locked RAM, and keeping them would keep the memory the unload is for. With
+`--cache` the unload writes what is worth keeping to the SSD first, and a load of the same file
+with the same formats and split resumes from there ([Prompt cache](prompt-cache.md)).
+
+### Endpoints
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /v1/models` | every preset in the order of the file: `id`, `aliases`, `status` (`{"value": "unloaded" \| "loading" \| "loaded" \| "unloading" \| "failed", "reason"}`), `defaults` (what a field means that a request to the model leaves out) and `max_tokens_limit` if it has one, and `created` and `context_length` once the model was loaded |
-| `POST /models/load` `{"model": id}` | puts the model in the line of loads and answers `{"success": true}` at once |
-| `POST /models/unload` `{"model": id}` | the model gets no new requests and is unloaded when those that run have ended; answers `{"success": true}` at once |
-| `GET /models/sse` | Server-Sent Events: the state of every model as it is, then every change, as `{"model", "event": "model_status", "data": {"status", "reason"}}` |
-| `GET /metrics?model=id` | the statistics of one loaded model; without `model` when the server has one |
+| `GET /v1/models` | every preset in file order: `id`, `aliases`, `status` (`{"value": "unloaded" \| "loading" \| "loaded" \| "unloading" \| "failed", "reason"}`), `defaults` and `max_tokens_limit` ([API](api.md#the-defaults-of-a-models-requests)), and `created` and `context_length` once loaded |
+| `POST /models/load` `{"model": id}` | queues the load, answers `{"success": true}` at once |
+| `POST /models/unload` `{"model": id}` | no new requests; unloaded when running ones end; answers `{"success": true}` at once |
+| `GET /models/sse` | Server-Sent Events: every model's state, then every change, as `{"model", "event": "model_status", "data": {"status", "reason"}}` |
+| `GET /metrics?model=id` | one loaded model's statistics; `model` may be left out with one model |
 
-The bodies and the answers of the two `POST` routes and the events are
-llama-server's. Where they differ: a failure is a state of its own with its
-reason (llama-server writes `unloaded` with `failed: true` and an exit code,
-since its models are processes); a member of a body other than `model` is
-refused; the event stream begins with the state of every model, so that a
-client that connects late knows where it is; and there are no `args`,
-`progress` or download events. A load asked through the endpoint is not
-waited for by the answer, as in llama-server: whether it succeeded is in the
-list and in the events. An unload does not end running requests; a way to
-end them by force is not built.
+Bodies, answers and events are llama-server's, except:
 
-*Failures and the end.* A load that fails leaves its model `failed` with the
-reason, which every request that waited for it gets as a 503
-`model_load_failed`; the other models are not touched, and the next request
-for the model tries the load again. An engine whose device fails says so
-(`Engine::failure`; the runtime's conductor sets it when a step fails on a
-device): its model gets no new requests, is unloaded when the requests the
-failure ended have let go, and is listed as `failed` with the engine's reason
-until a request loads it again; models on other devices serve on. On the
-first signal the server stops as before, and then unloads every model before
-the process exits; a load that runs then is finished first, but only as far
-as the weights: the loader is told at the first signal (`Loader::stop`,
-`Models::stop_loads`), and the fill of the tiers of experts that follows them
-(from the usage profile, or the warm-up text) ends at its next turn, so that a
-stop does not wait half a minute for the drive (`Qwen4Exp::with_stop`). From
-the first signal on nothing more is loaded, and a request that waits for a
-model that is not loaded is answered that the server stops (`Models::drain`)
-instead of waiting for the load and then running into the end of the drain;
-a loaded model serves the requests that run until the shutdown.
+- a failure is a state of its own with its reason (llama-server writes `unloaded` with
+  `failed: true` and an exit code, since its models are processes);
+- a body member other than `model` is refused;
+- the event stream starts with every model's state, so a late client knows where it is;
+- no `args`, `progress` or download events.
 
-*What is not there.* The plan of a load cannot be asked without the load
-(the mixture-of-experts model's placement reads the devices itself), so the
-router finds the models that have to go by trying: a model that fits
-nowhere has unloaded the idle models, and waited for the busy ones, before
-it fails. A model is planned against free memory only, so a preset without a
-`context` that is loaded next to others gets less than alone. With a RAM
-limit of the server, the limits of loaded models are parts of it that are
-booked at load. What the models really hold they share through the one watch
-over the machine's memory (see "Host memory"): the tiers of experts of all
-loaded models get the same as far as each can use it, the checkpoints what is
-left, and all give memory back when the machine needs it. So a model that is
-loaded next to a tier that had taken what was free gets its share at the next
-look, out of that tier; that is the only way RAM passes from one loaded model
-to another, and nothing moves it by which model is in use. Without a limit of
-the server no model is unloaded for another's RAM: what a second model needs
-to run comes out of the elastic memory of the first. A model option
-given on the command line needs text that is UTF-8, paths included.
+Whether a load succeeded is in the list and the events, not the answer. An unload does not end
+running requests; a forced unload is not built.
 
-The set of flags is the engine's own and starts from nothing. A flag exists
-only for something that is worth setting: a real choice (KV formats, context
-budget, the prompt share next to generation, expert pruning) or a fact about
-the machine. There are no flags without effect and none that switch on what
-is always on; an unknown flag or preset key is an error that names it.
+### Failures and the end
 
-**The self-check** (#111, `crates/server/src/selfcheck/`; for users
-[`../../user/self-check.md`](../../user/self-check.md)). `ares --self-check
-quick|full` is the one mode of the binary that serves nothing, by the owner's
-decision (2026-11-30): a check anyone can run gives reports from machines that
-were never tested here. `cli.rs` parses it as `Command::SelfCheck`; its three
-options are of the command line only (`Scope::Command`), and of the others it
-takes only the facts of the machine (`--ram`, `--vram`, `--devices`) and the
-log, from any place: any other would change what is measured. `main.rs` sets
-the VRAM cap as for a server, sends the log beside the report and runs
-`selfcheck::run`, which goes in five steps:
+- A failed load leaves the model `failed` with its reason; every request that waited gets 503
+  `model_load_failed`. Other models are untouched; the next request tries again.
+- An engine whose device fails (`Engine::failure`, set by the conductor) takes no new requests, is
+  unloaded when the failed requests let go, and is listed `failed` until a request loads it again.
+  Models on other devices serve on. A stuck engine or lost devices restart the server
+  ([above](#the-restart-in-place)).
+- On the first signal the server stops, then unloads every model before exiting. A running load
+  finishes only its weights: the loader is told (`Loader::stop`, `Models::stop_loads`) and the
+  fill of the expert tiers that follows ends at its next turn (`Qwen4Exp::with_stop`). Nothing more
+  is loaded, and a request waiting for an unloaded model is told the server stops
+  (`Models::drain`). Loaded models serve running requests until the shutdown.
 
-- `machine.rs` and `drive.rs` report the machine without opening a device: the
-  CUDA devices and their links as `load/devices.rs` describes them at a load,
-  NVML's display and other processes, `/sys` for the PCIe link and the NVIDIA
-  module, `ares_vulkan::devices` for Vulkan (matched to CUDA by UUID), and two
-  reads of the largest model file with `O_DIRECT`.
-- `kernels.rs` runs the twin tests of the decode kernels (`crates/vulkan/tests/mmvq.rs`)
-  through `ares-gpu` on every CUDA and Vulkan device: the quantized activations bit for
-  bit, and every weight type's product against the CPU's emulation. It needs no model,
-  so a device that serves none yet is checked too; a Vulkan device is never destroyed
-  (the process ends with `_exit`). `ares_vulkan::device_reports` gives the facts of a
-  Vulkan device beyond `DeviceInfo` (its driver by name, subgroup range, f16 and f64,
-  and why the engine cannot use it).
-- `found.rs` tells the models apart by their metadata (`qwen35` with 24 or 64
-  blocks, `qwen4exp`, and Flash-Next's MTP block alone: `qwen4exp-mtp`, or
-  `qwen4exp` that `MtpWeights::is_block_file` takes); a dense `qwen4exp` file
-  (a feed-forward width and no experts) is no mixture's role, whatever its layers
-  and width; the files the user documentation names are tried first.
-- `correct.rs` serves the 0.8B on each device and in both splits, asks
-  `/v1/completions` for a greedy continuation with `n_probs`, and reads the
-  prompt and that continuation through `ares_model::qwen35::Reference` in one
-  window, once the devices are free; a token passes within a near tie and a
-  bound on its log-probability.
-- `bench.rs` serves each model as `ares --model` would, with one sequence and
-  a fixed context, and runs the scenarios over HTTP (`client.rs`, a socket on
-  `127.0.0.1`), reading the `timings` of the replies. The texts are made up
-  (`text.rs`) and cut to their size with `/tokenize` and `/detokenize`.
+### Limits
 
-`serve.rs` is the server of one model: `Models::start` with the
-`DeviceLoader` and `serve_models` on a port the system picks, stopped and
-unloaded with the times taken. Nothing of the check is in the request path of
-a server.
+- The plan cannot be asked without the load (the mixture's placement reads the devices itself),
+  so the router finds the models that must go by trying: a model that fits nowhere has unloaded
+  the idle ones and waited for the busy ones before it fails.
+- Models are planned against free memory only.
+- With a server RAM limit, the models' limits are parts booked at load. What they really hold
+  they share through the one machine watch: expert tiers of all loaded models get the same as far
+  as each can use it, checkpoints get the rest, and all give memory back when the machine needs
+  it. That watch is the only way RAM passes between loaded models; nothing moves it by which model
+  is in use. Without a server limit no model is unloaded for another's RAM.
+- A model option on the command line must be UTF-8, paths included.
+
+## The self-check
+
+`ares --self-check quick|full` (#111, `selfcheck/`; for users
+[self-check.md](../../user/self-check.md)) is the one mode that serves nothing: a check anyone can
+run brings reports from machines never tested here.
+
+`cli.rs` parses it as `Command::SelfCheck`. Its three options are command-line only
+(`Scope::Command`). Of the others it takes only `--models-dir`, the machine's facts (`--ram`,
+`--vram`, `--devices`) and the log options, from any source; any other option would change what is
+measured. `main.rs` sets the VRAM cap as for a server, writes the log beside the report and runs
+`selfcheck::run`:
+
+| Step | File | What |
+| --- | --- | --- |
+| Machine | `machine.rs`, `drive.rs` | without opening a device: CUDA devices and links as `load/devices.rs` describes them, NVML's displays and other processes, `/sys` for the PCIe link and the NVIDIA module, `ares_vulkan::devices` (matched to CUDA by UUID), two `O_DIRECT` reads of the largest model file |
+| Kernels | `kernels.rs` | the twin tests of the decode kernels (`crates/vulkan/tests/mmvq.rs`) through `ares-gpu` on every CUDA and Vulkan device: quantized activations bit for bit, every weight type against the CPU. No model needed. A Vulkan device is never destroyed (the process ends with `_exit`). `ares_vulkan::device_reports` adds the driver, subgroup range, f16 and f64, and why the engine cannot use a device |
+| Models | `found.rs` | by metadata: `qwen35` with 24 or 64 blocks, `qwen4exp`, Flash-Next's MTP block (`qwen4exp-mtp`, or a `qwen4exp` file `MtpWeights::is_block_file` takes). A dense `qwen4exp` file is no mixture's role. The files the user docs name are tried first |
+| Correctness | `correct.rs` | the 0.8B on each device and in both splits: a greedy continuation with `n_probs` from `/v1/completions`, read again through `ares_model::qwen35::Reference` once the devices are free; a token passes within a near tie and a bound on its log-probability |
+| Benchmarks | `bench.rs`, `client.rs`, `text.rs` | each model served as `ares --model` would, one sequence, a fixed context; scenarios over HTTP on `127.0.0.1`, reading the replies' `timings`. Texts are made up and cut to size with `/tokenize` and `/detokenize` |
+
+`serve.rs` serves one model (`Models::start` with the `DeviceLoader`, `serve_models` on a port
+the system picks) and stops and unloads it with the times taken. Nothing of the check is in a
+server's request path.

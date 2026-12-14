@@ -133,23 +133,29 @@ limit, and its response the header `x-ares-max-tokens-limit` with it.
 At temperature 0 the same request gives the same text, with these limits of
 the prompt cache:
 
-- A request that computes its whole prompt itself (nothing of it is in the
-  cache, or `cache_prompt: false`) gives the same text every time, with the
-  cache or without. A page of its text that the cache holds already, because
-  an earlier request generated the same text, does not take the place of the
-  page the request computed (since #140): the cache keeps the request's page
-  instead, or, while another request reads its copy, both. Both cost one
-  page of K and V more while the request runs (about 3 MiB over the two
-  cards for the 27B at `--kv q5`), so identical requests at the same time
-  hold a copy of their shared text each.
-- A request that starts from the cache reads what the cache holds as it is
-  stored: the rows after a checkpoint are computed again in steps of other
-  sizes, which round differently, and with `--kv q7` to `q4` the newest cells
+| Request | Same text every time? |
+| --- | --- |
+| computes its whole prompt itself (nothing of it in the cache, or `cache_prompt: false`) | yes, with the cache or without |
+| starts from the cache | not always: it can part at a near tie from a request that computed everything, and from another request that also starts from the cache |
+
+<details><summary>Why, and what it costs</summary>
+
+- **A request that computes everything.** A page of its text that the cache
+  already holds, because an earlier request generated the same text, does not
+  take the place of the page the request computed. The cache keeps the
+  request's page instead, or, while another request reads its copy, both.
+  That costs one page of K and V more while the request runs (about 3 MiB over
+  the two cards for the 27B at `--kv q5`), so identical requests at the same
+  time hold a copy of their shared text each.
+- **A request that starts from the cache** reads what the cache holds as it is
+  stored. The rows after a checkpoint are computed again in steps of other
+  sizes, which round differently. With `--kv q7` to `q4`, the newest cells
   before the point where it resumes may be read in their converted form where
-  the request that computed them read them exact. Its text can part from the
-  text of a request that computed everything at a near tie, and since the
-  cells' form changes as later requests read on, so can the texts of two
-  requests that both start from the cache.
+  the request that computed them read them exact. The cells' form changes as
+  later requests read on, so two requests that both start from the cache can
+  part too.
+
+</details>
 
 ## Messages
 
@@ -510,20 +516,25 @@ page calls, and what Ares answers, is in
   picked from the list.
 
 - **The stream that goes on.** A streamed `/v1/chat/completions` whose request has the header
-  `X-Conversation-Id: <id>` is kept going when its connection ends (a page that is reloaded or closed), also
-  while its model loads or its prompt is read.
-  The page asks for it again with `GET /v1/stream?conv_id=<id>&from=<byte>`: the bytes of the stream from
-  that byte on, then what follows live, as `text/event-stream`. An id may end in `::<model>`; the lookup of an
-  id finds its streams with a model too. `POST /v1/streams/lookup` takes `{"conversation_ids": [...]}` and
-  answers `[{"conversation_id", "is_done", "total_bytes", "started_at", "completed_at"}]` for those
-  conversations only, so that the streams of others cannot be listed. `DELETE /v1/stream?conv_id=<id>` is
-  the stop: the generation ends and the stream is dropped (204, also for an id that has none). A stream
-  holds its newest 4 MiB, and all streams together at most 64 MiB of ordinary host memory (outside `--ram`;
-  a stream that would go over drops its own oldest bytes), and a request for a byte that is gone is a 400; a
-  stream is kept for 300 seconds after it ended; a new request of the same id ends the old stream once it has
-  a stream of its own; the server keeps at most 256 streams, and one more, when all are running, streams as
-  it would without the header. A request that fails leaves no stream, and the old one goes on.
-  Without the header a stream ends with its connection, as it always did.
+  `X-Conversation-Id: <id>` is kept going when its connection ends (a page that is reloaded or
+  closed), also while its model loads or its prompt is read. Without the header a stream ends with
+  its connection. An id may end in `::<model>`; the lookup of an id finds its streams with a model too.
+
+  | Route | Answer |
+  | --- | --- |
+  | `GET /v1/stream?conv_id=<id>&from=<byte>` | the bytes of the stream from that byte on, then what follows live, as `text/event-stream` |
+  | `POST /v1/streams/lookup` with `{"conversation_ids": [...]}` | `[{"conversation_id", "is_done", "total_bytes", "started_at", "completed_at"}]` for those conversations only, so the streams of others cannot be listed |
+  | `DELETE /v1/stream?conv_id=<id>` | the stop: the generation ends and the stream is dropped; 204, also for an id that has none |
+
+  | Limit | Value |
+  | --- | --- |
+  | one stream | its newest 4 MiB; a request for a byte that is gone is a 400 |
+  | all streams | 64 MiB of ordinary host memory, outside `--ram`; a stream that would go over drops its own oldest bytes |
+  | kept after the end | 300 seconds |
+  | number of streams | 256; one more, when all are running, streams as it would without the header |
+
+  A new request of the same id ends the old stream once it has a stream of its own. A request that
+  fails leaves no stream, and the old one goes on.
 - **A prompt-only request.** `n_predict: 0` (chat and completions, not streamed, one completion) reads the
   prompt into the prompt cache and writes nothing: no content, `completion_tokens` 0,
   `finish_reason: "length"`, and the usage and `timings` of the prompt. The page sends it after a message
@@ -538,13 +549,19 @@ page calls, and what Ares answers, is in
   `cors_proxy_enabled` is false: the browser reaches MCP servers itself.
 - **`typ_p`** is read as `typical_p`. llama.cpp's server reads only `typical_p`, so the page's setting
   never did anything there; here it works, and `1` (the page's default, when it sends it) is off.
-- **The fill after a turn without thinking.** The page's prompt-only request (`n_predict: 0`, above) carries
-  no `chat_template_kwargs`, also when the turn before it was sent with thinking off. The template then
-  writes its system text with its defaults, and the prompt is not the one of the turn: on Flash-Next the
-  fill found 0 of 1548 tokens in the prompt cache and spent 5 s. The next turn is not harmed, since its
-  own request matches what the turn left in the cache. This is the page's request, so Ares does not guess
-  the setting it left out; there is nothing to set on the server, and a client that wants the fill to
-  hit sends the same `chat_template_kwargs` in it as in the turn.
+- **The fill after a turn without thinking.** The page's prompt-only request (`n_predict: 0`, above)
+  carries no `chat_template_kwargs`, also when the turn before it had thinking off. So the fill misses
+  the prompt cache, and the next turn is not harmed. A client that wants the fill to hit sends the same
+  `chat_template_kwargs` in it as in the turn; there is nothing to set on the server.
+
+  <details><summary>Why it misses</summary>
+
+  Without the kwargs the template writes its system text with its defaults, so the prompt is not the
+  one of the turn: on Flash-Next the fill found 0 of 1548 tokens in the prompt cache and spent 5 s.
+  The next turn's own request matches what the turn left in the cache. This is the page's request, so
+  Ares does not guess the setting it left out.
+
+  </details>
 - **Not served, and the page does not offer them:** downloads of models from Hugging Face (`POST` and
   `DELETE /models` answer 501), tools the server runs itself (`/tools` is empty), the proxy for MCP
   servers (`/cors-proxy`), and audio input (the microphone).
