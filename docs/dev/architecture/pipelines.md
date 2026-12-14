@@ -369,7 +369,14 @@ green; a step that moves code changes no arithmetic and no order of launches.
     it got before),
     the conductor's large functions.
 14. **The server's load**: one load per pipeline, the phases written once
-    (`server/src/load/`).
+    (`server/src/load/`). A load planned against what the loaded models hold (done, #120's
+    first step: the loaded mixtures' tiers make room on the load's devices down to their hot
+    sets before it plans, `VramWatch::make_room`; slots planned for more than is free map the
+    rest as the other tiers give it up, `DeviceRegion::within`; models without a part of
+    their own share the server's RAM limit, `Machine::set_cap`); two mixtures loaded at once
+    in one process, sharing the pool and answering in turn with no load between
+    (`server/tests/real_two_mixtures.rs`). The rule across models by value per byte is
+    chunk I's.
 
 ### Qwen4 dense
 

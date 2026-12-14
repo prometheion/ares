@@ -371,7 +371,7 @@ drafters = mtp
 | Key | Meaning | Default |
 | --- | --- | --- |
 | a model option without the dashes (`model`, `context`, `kv`, `drafters`, `temperature`, ...) | as on the command line; `chat-var` may stand several times | as on the command line |
-| `ram` | in `[*]`: the most RAM of the server, for all models together; in a model's section: that model's part of it, and a model without one takes what is left | all the machine has |
+| `ram` | in `[*]`: the most RAM of the server, for all models together; in a model's section: that model's part of it, booked whole. Models without a part of their own share what the parts leave: each takes of it for sure what it locks to run, and their tiers of experts and prompt caches divide the rest as they go (see [Several models at once](#several-models-at-once)) | all the machine has |
 | `aliases` | more ids the model answers to, separated by commas; only in a model's section | none |
 | `load-on-startup` | `true`: loaded when the server starts, not at its first request | `false` |
 | `idle-unload` | how long the model stays loaded without a request: seconds (`600`), a number with `s`, `m` or `h` (`90s`, `30m`, `2h`), or `never` | `never` |
@@ -386,10 +386,32 @@ above the `max-tokens-limit` of the same model. A
 file without a model section is an error too. Paths are taken as in the config
 file.
 
-Presets that share a device should name their `context` and `ram`: a preset
-without them gets what is free when it is loaded, which next to other models is
-less than alone. [api.md](api.md#other-routes) has the routes that load and
-unload models.
+Presets that share a device should name their `context`: a preset without it gets what
+is free when it is loaded, which next to other models is less than alone.
+[api.md](api.md#other-routes) has the routes that load and unload models.
+
+### Several models at once
+
+Models whose room fits stay loaded side by side and answer in turn, with no load between
+their requests. Two mixtures of experts (Flash-Next, Qwen4-35B-A3B) share more than the
+devices:
+
+- **The tiers of experts are one pool.** What each mixture holds of VRAM and RAM for its
+  experts beyond what the model needs to run is divided among them: first each one's hot
+  set (the fewest experts per layer that take half of the layer's use, by its usage
+  profile), the rest by how many steps each has run lately. A mixture that serves alone
+  for a while takes what an idle one does not use, and gives it back as the other is asked
+  again; neither falls below its hot set. The log says who holds what (`expert pool:`).
+- **A load is planned against what the loaded ones hold.** Before a mixture is planned
+  beside loaded ones, their tiers give up what they hold on its devices above their hot
+  sets, between their steps, the coldest experts first; the load waits up to 10 s for it
+  and plans with what is free then. The log says what they gave (`plan: the tiers of
+  experts of the loaded models gave ...`).
+- **One RAM limit.** With `ram` in `[*]` and none in the models' sections, the mixtures
+  share the limit: none of them books it whole, and together they never hold more.
+
+A model of the dense pipeline beside a mixture holds what it took at its load; the
+mixture's tiers give way to it as they give way to other programs.
 
 ## Other environment variables
 

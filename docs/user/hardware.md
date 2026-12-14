@@ -167,6 +167,19 @@ Below the limit the engine holds what the machine has available less a small
 headroom. When other programs need memory, it gives memory back between steps,
 the prompt cache first, and takes it again when it is free.
 
+### Several models
+
+With a preset file (`--models-preset`) several models can be loaded at once. A model whose
+section names its `ram` books that part of the server's limit whole. Models that name none
+share what the parts leave: each takes of it for sure what it needs to run, and the tiers
+of experts and the prompt caches of all of them divide the rest, never more together than
+the limit. Two mixtures of experts divide their tiers, in RAM and in VRAM, as one pool:
+each keeps its hot set (the fewest experts per layer that take half of the layer's use),
+and the rest goes by how much each has run lately. A mixture loaded beside another is
+planned against what the other holds: the loaded one's tiers first give up what they hold
+on the new one's cards above their hot set. How to write the file:
+[options.md](options.md#several-models-at-once).
+
 ## What fits: Qwen4 35B-A3B
 
 Every quant's experts are 256 a layer over 40 layers; the plan puts as many as

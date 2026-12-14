@@ -649,15 +649,30 @@ a model given next to `--models-preset` holds for every model), the model's
 section, the section `[*]`, the built-in defaults. `ram` is the one key that
 means something else by where it stands: on the command line and in `[*]` it
 is the most RAM of the server, for all loaded models together; in a model's
-section it is that model's part of it, and a model without one takes what the
-limit has left when it is loaded. Without a limit of the server there are no
+section it is that model's part of it, booked whole (`Unit::ram`). Models without
+a part share what the parts leave (`Site::shared`): each books of it only what it
+locks to run (`Budget::takes`), its engine's own limit is what the others leave at
+its load, and all engines are held below the server's limit together by the cap of
+the one watch over the machine (`Machine::set_cap`), below which the tiers of experts
+and the checkpoints are divided as without a limit. Without a limit of the server there are no
 parts to fit: every model may hold up to its own `ram`, or all the machine
 has, and the loaded models share what the machine has available through the
 one watch over it (see "Host memory": the tiers of experts first, as one pool
 whose hot sets come first and the rest by which model runs,
 the checkpoints with the rest, and all of them give memory back when the
 machine needs it). With a limit, the parts cap the models as before and each
-follows the machine below its part. `host` and `port` are the server's and stand
+follows the machine below its part.
+
+A load beside loaded mixtures is planned against what they hold (`load/mod.rs`,
+`make_room_beside`): on every CUDA device the load may use where their tiers of experts
+hold more than their hot sets (`ExpertPool::above_floors`), the VRAM watch holds the
+device's elastic users to their hot sets (`VramWatch::make_room`, a `RoomHold`) and waits
+up to 10 s for them to give the rest back, between their steps, the coldest experts first;
+the load plans against what the device has free then. The holds end with the load, and the
+pool divides the device among the tiers again. The model's parts plan the range of their
+slots for what is free plus what the other tiers still hold above their hot sets, and map
+only what is free (`DeviceRegion::within`, `Slots::new`'s `now`): the rest comes as the
+others give it up. Two mixtures loaded at once: `tests/real_two_mixtures.rs`. `host` and `port` are the server's and stand
 on the command line only; `--model` and `--models-preset` exclude each other.
 
 Nothing in the file is ignored. The server does not start, and says the file,
