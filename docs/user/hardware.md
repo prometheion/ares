@@ -161,7 +161,7 @@ container or systemd scope the server runs in (cgroup `memory.max`) where that i
 | --- | --- |
 | What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights in RAM, two checkpoint places as the cards lock them (the newest and the one its request resumed from; place 0 and a chunk of 32 MiB per card where a place is 16 MiB or less, as for the 0.8B split over two cards), and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
 | The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
-| The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state; it takes what the tier leaves. |
+| The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state; it takes what the tier leaves, and where its pages come back often, the room of the tier's experts that are picked more seldom than they are worth (measured while the engine runs). |
 
 Below the limit the engine holds what the machine has available less a small
 headroom. When other programs need memory, it gives memory back between steps,
