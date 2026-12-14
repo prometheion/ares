@@ -155,6 +155,16 @@ impl HostSlots {
         self
     }
 
+    /// The same, with the lowest `without` pieces of every pool without memory at the start,
+    /// as a pool starts that grows into memory another model's tier gives up later.
+    pub fn starting_without(mut self, without: usize) -> Self {
+        for mapped in &mut self.mapped {
+            let n = without.min(mapped.len());
+            mapped[..n].fill(false);
+        }
+        self
+    }
+
     /// Whether piece `piece` of pool `pool` has memory behind it.
     pub fn is_mapped(&self, pool: usize, piece: usize) -> bool {
         self.mapped[pool].get(piece).copied().unwrap_or(self.piece == 0)
@@ -469,5 +479,9 @@ impl SlotDevice for HostSlots {
         }
         self.mapped[pool][piece] = true;
         Ok(true)
+    }
+
+    fn piece_mapped(&self, pool: usize, piece: usize) -> bool {
+        self.is_mapped(pool, piece)
     }
 }

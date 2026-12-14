@@ -80,7 +80,7 @@ pub(super) struct VramPieces {
 impl<D: SlotDevice> ExpertStore<D> {
     /// Learns how the memory of every pool of the VRAM tier is cut: the end of
     /// [`ExpertStore::new`].
-    pub(super) fn settle_vram_pieces(&mut self) {
+    pub(super) fn settle_vram_pieces(&mut self) -> Result<(), StoreError> {
         let mut pools = Vec::with_capacity(self.vram.pools.len());
         for (p, pool) in self.vram.pools.iter().enumerate() {
             let members: Vec<usize> =
@@ -89,12 +89,15 @@ impl<D: SlotDevice> ExpertStore<D> {
                 pools.push(PoolPieces::default());
                 continue;
             };
-            let (piece, n) = self.devices[pool.place].pieces(self.layers[*first].device_pool);
+            let device_pool = self.layers[*first].device_pool;
+            let (piece, n) = self.devices[pool.place].pieces(device_pool);
             let elastic = piece > 0 && n > 0 && pool.slots > 0;
             pools.push(PoolPieces {
                 elastic,
                 piece,
-                mapped: vec![true; if elastic { n } else { 0 }],
+                mapped: (0..if elastic { n } else { 0 })
+                    .map(|k| self.devices[pool.place].piece_mapped(device_pool, k))
+                    .collect(),
                 leaving: Vec::new(),
                 kept: 0,
             });
@@ -104,6 +107,29 @@ impl<D: SlotDevice> ExpertStore<D> {
             target: vec![u64::MAX; self.devices.len()],
             at_floor: vec![false; self.devices.len()],
         };
+        // A pool that starts with pieces without memory (`Slots::new`'s `now`: a range that
+        // grows into memory other models' tiers give up): their slots leave the layers as
+        // those of a piece given back do, and come back when the tier takes the piece.
+        // They go from the low end up, as the tier gives pieces back, each with the slots
+        // that lie in it wholly or in part.
+        for p in 0..self.vram_pieces.pools.len() {
+            let without: Vec<usize> = (0..self.vram_pieces.pools[p].mapped.len())
+                .filter(|k| !self.vram_pieces.pools[p].mapped[*k])
+                .collect();
+            self.vram_pieces.pools[p].mapped.fill(true);
+            for k in without {
+                let device = self.vram.pools[p].place;
+                if !self.give_vram_piece(device, p, k)? {
+                    return Err(StoreError::Plan(format!(
+                        "the expert slots of device {device} start with too little memory for \
+                         the fewest slots each of their layers keeps"
+                    )));
+                }
+                // No memory to give back: the device has none behind it.
+                self.vram_pieces.pools[p].leaving.retain(|(piece, _)| *piece != k);
+            }
+        }
+        Ok(())
     }
 
     /// The bytes of the elastic pools of `device` that have memory behind

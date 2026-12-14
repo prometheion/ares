@@ -1606,6 +1606,7 @@ mod device {
             &plan.device_pools(0),
             LAYERS,
             EXPERTS,
+            u64::MAX,
         )
         .unwrap();
         slots.add_host_shares(&mut vram, &mut pinned, SHAPE.host_share_bytes(MAX_ROWS)).unwrap();
@@ -3242,4 +3243,49 @@ fn a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set() {
     assert!(shares[0].1 > 0.99 && shares[1].1 == 0.0, "{shares:?}");
     drop(idle);
     drop(b);
+}
+
+#[test]
+fn a_vram_tier_that_starts_with_pieces_without_memory_grows_into_them() {
+    let dir = Scratch::new();
+    let gguf = model(&dir);
+    let map =
+        ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
+    let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
+    let layers =
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    let mut config = StoreConfig::new(1, 2, vec![8 * SLOT_BYTES * LAYERS as u64], u64::MAX / 4);
+    config.vram_reserve = 1;
+    config.rebalance_every = 0;
+    let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+    config.ram_bytes = 16 * LAYERS as u64 * probe.ram_slot_bytes(0);
+    let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+    // 24 slots in pieces of 4: the lowest 3 pieces (12 slots) have no memory at the start.
+    let piece = 4 * SLOT_BYTES;
+    let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS)
+        .with_pieces(piece)
+        .starting_without(3);
+    let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+    let mut rig =
+        Rig { store: ExpertStore::new(plan, map, reader, vec![device], region).unwrap(), dir };
+    let (held, most) = rig.store.vram_elastic(0);
+    assert_eq!((held, most), (12 * SLOT_BYTES, 24 * SLOT_BYTES));
+    let slots = |rig: &Rig| (0..LAYERS).map(|l| rig.store.slots(l).0).sum::<usize>();
+    assert_eq!(slots(&rig), 12, "the slots without memory are no layer's");
+    // Every layer is filled as far as its slots go: the device faults on a slot without memory.
+    let in_vram = |rig: &Rig, layer: usize| (0..8).filter(|e| rig.store.in_vram(layer, *e)).count();
+    for layer in 0..LAYERS {
+        rig.fill(layer, &(0..8).collect::<Vec<_>>());
+        assert!(in_vram(&rig, layer) <= 4, "layer {layer}");
+    }
+    // The memory comes free: the tier takes the pieces again, and their slots go back to the
+    // layers, empty, for what comes next.
+    assert_eq!(rig.store.grow_vram(0, 8).unwrap(), 3);
+    assert_eq!(rig.store.vram_elastic(0).0, 24 * SLOT_BYTES);
+    assert_eq!(slots(&rig), 24);
+    for layer in 0..LAYERS {
+        rig.fill(layer, &(0..8).collect::<Vec<_>>());
+        // All but the free slot a layer keeps.
+        assert_eq!(in_vram(&rig, layer), 7, "layer {layer}");
+    }
 }

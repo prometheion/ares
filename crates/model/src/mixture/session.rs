@@ -433,6 +433,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
                 &layout,
                 model.serve,
                 model.part.max_rows.min(MAX_BATCH),
+                u64::MAX,
             )?);
         }
         // The tools' sessions keep no limit of page-locked memory beyond their ledger's

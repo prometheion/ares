@@ -148,6 +148,12 @@ pub trait SlotDevice {
     fn take_piece(&mut self, _pool: usize, _piece: usize) -> Result<bool, StoreError> {
         Ok(false)
     }
+
+    /// Whether piece `piece` of pool `pool` has memory behind it: a pool may start with some
+    /// pieces without, which the store takes when it may hold more ([`Slots::new`]'s `now`).
+    fn piece_mapped(&self, _pool: usize, _piece: usize) -> bool {
+        true
+    }
 }
 
 /// The bytes the memory of a pool of slots is given back and taken in, about
@@ -168,13 +174,25 @@ pub trait SlotMemory: Gpu {
     /// A pool's memory.
     type Pool: Send + Sync + std::fmt::Debug;
 
+    /// Whether a pool's memory is in pieces that can start without memory behind them and
+    /// be taken later ([`SlotMemory::pool`]'s `mapped`).
+    const PIECES: bool = false;
+
     /// A pool of `bytes` on `device`, which the devices of `peers` (the model's others) may
-    /// write into where the backend lets them.
+    /// write into where the backend lets them. Of a pool in pieces, those at its high end that
+    /// hold at most `mapped` bytes have memory behind them at the start, as far as the device
+    /// has room; a pool that stays as it is takes all its memory.
     fn pool(
         device: &Self::Device,
         bytes: u64,
+        mapped: u64,
         peers: &[Self::Device],
     ) -> Result<Self::Pool, StoreError>;
+
+    /// Whether piece `piece` has memory behind it.
+    fn pool_mapped(_pool: &Self::Pool, _piece: usize) -> bool {
+        true
+    }
 
     /// Where the pool begins.
     fn pool_ptr(pool: &Self::Pool) -> DevicePtr;
@@ -197,9 +215,12 @@ pub trait SlotMemory: Gpu {
 impl SlotMemory for Cuda {
     type Pool = DeviceRegion;
 
+    const PIECES: bool = true;
+
     fn pool(
         device: &ares_cuda::Device,
         bytes: u64,
+        mapped: u64,
         peers: &[ares_cuda::Device],
     ) -> Result<DeviceRegion, StoreError> {
         // A peer writes into a pool's memory only over peer access.
@@ -209,7 +230,11 @@ impl SlotMemory for Cuda {
                 writers.push(peer.clone());
             }
         }
-        Ok(DeviceRegion::new(device, bytes, VRAM_PIECE, &writers)?)
+        Ok(DeviceRegion::within(device, bytes, VRAM_PIECE, &writers, mapped)?)
+    }
+
+    fn pool_mapped(pool: &DeviceRegion, piece: usize) -> bool {
+        pool.is_mapped(piece)
     }
 
     fn pool_ptr(pool: &DeviceRegion) -> DevicePtr {
@@ -235,6 +260,7 @@ impl SlotMemory for Vulkan {
     fn pool(
         device: &<Vulkan as Gpu>::Device,
         bytes: u64,
+        _mapped: u64,
         _peers: &[<Vulkan as Gpu>::Device],
     ) -> Result<Self::Pool, StoreError> {
         Ok(<Self::Pool as ares_gpu::DeviceBuffer<Vulkan>>::new(device, bytes)?)
@@ -330,7 +356,12 @@ impl<B: SlotMemory> Slots<B> {
     /// `n_experts` experts, after reserving them in the ledgers: `vram` for
     /// this device, `pinned` for page-locked host memory. `peers` are the
     /// other devices of the model, which may write into the pools' memory
-    /// while it is lent to a step's scratch.
+    /// while it is lent to a step's scratch. Of the pools' bytes, `now` have memory behind
+    /// them at the start (`u64::MAX`: all), divided among the pools by their bytes, and only
+    /// that much is reserved in `vram`: a pool in pieces takes the rest when the store may
+    /// hold more, as the memory other models' tiers give back comes free (the pool of the
+    /// process's expert tiers, `pool.rs`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &B::Device,
         peers: &[B::Device],
@@ -339,6 +370,7 @@ impl<B: SlotMemory> Slots<B> {
         pools: &[(u64, u32)],
         n_layers: usize,
         n_experts: u32,
+        now: u64,
     ) -> Result<Self, StoreError> {
         let stream = B::Stream::new(device)?;
         let table_bytes = 4 * n_layers as u64 * u64::from(n_experts);
@@ -351,10 +383,36 @@ impl<B: SlotMemory> Slots<B> {
         // SAFETY: the whole buffer, on this stream's device.
         unsafe { stream.fill(tables.ptr(), 0xFF, table_bytes as usize)? };
         let mut buffers = Vec::with_capacity(pools.len());
+        let total: u64 = pools.iter().map(|(stride, slots)| stride * u64::from(*slots)).sum();
         for (index, (stride, slots)) in pools.iter().enumerate() {
             let bytes = stride * u64::from(*slots);
-            vram.reserve(format!("expert slots {index} ({slots} of {stride} bytes)"), bytes)?;
-            buffers.push((B::pool(device, bytes.max(16), peers)?, *stride));
+            let share = match now >= total {
+                true => u64::MAX,
+                false => (u128::from(now) * u128::from(bytes) / u128::from(total.max(1))) as u64,
+            };
+            // The most the pool may take now is booked before the device is asked for it.
+            let first = format!("expert slots {index} ({slots} of {stride} bytes)");
+            let reserved = bytes.min(share);
+            vram.reserve(first.clone(), reserved)?;
+            let pool = B::pool(device, bytes.max(16), share, peers)?;
+            let (piece, n) = B::pool_pieces(&pool);
+            let mapped = match n {
+                0 => bytes,
+                n => (0..n)
+                    .filter(|k| B::pool_mapped(&pool, *k))
+                    .map(|k| piece.min(bytes.max(16).saturating_sub(k as u64 * piece)))
+                    .sum::<u64>()
+                    .min(bytes),
+            };
+            if mapped != reserved {
+                vram.release(&first)?;
+                let label = match mapped < bytes {
+                    true => format!("{first}, {mapped} of their {bytes} bytes at the start"),
+                    false => first,
+                };
+                vram.reserve(label, mapped)?;
+            }
+            buffers.push((pool, *stride));
         }
         stream.synchronize()?;
         Self {
@@ -769,6 +827,10 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
 
     fn take_piece(&mut self, pool: usize, piece: usize) -> Result<bool, StoreError> {
         B::take_pool_piece(&mut self.pools[pool].0, piece)
+    }
+
+    fn piece_mapped(&self, pool: usize, piece: usize) -> bool {
+        B::pool_mapped(&self.pools[pool].0, piece)
     }
 
     fn deliver(&mut self, layer: usize, token: u32, sums: &[f32]) -> Result<(), StoreError> {

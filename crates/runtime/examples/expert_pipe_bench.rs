@@ -1088,6 +1088,7 @@ fn main() -> Result<(), AnyError> {
             &plan.device_pools(index),
             LAYERS,
             EXPERTS as u32,
+            u64::MAX,
         )?;
         if options.serve != Serve::Stream {
             device_slots.add_host_shares(

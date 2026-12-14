@@ -1109,7 +1109,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             heat,
         };
         store.settle_pieces()?;
-        store.settle_vram_pieces();
+        store.settle_vram_pieces()?;
         Ok(store)
     }
 

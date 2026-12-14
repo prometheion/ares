@@ -88,6 +88,32 @@ impl DeviceRegion {
     /// behind them, which `device` and `peers` may read and write. The
     /// contents are undefined.
     pub fn new(device: &Device, len: u64, piece: u64, peers: &[Device]) -> Result<Self> {
+        let region = Self::within(device, len, piece, peers, u64::MAX)?;
+        if let Some(k) = (0..region.pieces.len()).find(|k| !region.is_mapped(*k)) {
+            return Err(Error::Driver {
+                call: "cuMemCreate",
+                code: 2,
+                name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                description: format!(
+                    "no room for piece {k} of {} bytes of a region of {len} bytes",
+                    region.span(k).1
+                ),
+            });
+        }
+        Ok(region)
+    }
+
+    /// [`DeviceRegion::new`] with memory behind the pieces at its high end only, as many as
+    /// hold at most `mapped` bytes together and the device has room for now; the others have
+    /// none until [`DeviceRegion::map`] takes it (a range that can grow into memory another
+    /// user of the device gives up later).
+    pub fn within(
+        device: &Device,
+        len: u64,
+        piece: u64,
+        peers: &[Device],
+        mapped: u64,
+    ) -> Result<Self> {
         if len == 0 {
             return Err(invalid("device region", "a region of 0 bytes was requested".into()));
         }
@@ -124,20 +150,16 @@ impl DeviceRegion {
             pieces: Vec::with_capacity(len.div_ceil(piece)),
             access,
         };
-        for k in 0..len.div_ceil(piece) {
-            let done = Arc::new(AtomicBool::new(true));
-            region.pieces.push(Piece::Releasing(done));
-            if !region.map(k)? {
-                return Err(Error::Driver {
-                    call: "cuMemCreate",
-                    code: 2,
-                    name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
-                    description: format!(
-                        "no room for piece {k} of {} bytes of a region of {len} bytes",
-                        region.span(k).1
-                    ),
-                });
+        for _ in 0..len.div_ceil(piece) {
+            region.pieces.push(Piece::Releasing(Arc::new(AtomicBool::new(true))));
+        }
+        let mut left = mapped;
+        for k in (0..region.pieces.len()).rev() {
+            let bytes = region.span(k).1;
+            if bytes > left || !region.map(k)? {
+                break;
             }
+            left -= bytes;
         }
         Ok(region)
     }

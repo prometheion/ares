@@ -402,7 +402,8 @@ fn size_transit(
 /// The slots of one device: its pools and tables, and the host shares that
 /// let the CPU compute what a layer misses, reserved in the device's ledger
 /// and in `pinned`; `devices` are the model's, which may write into the
-/// pools' memory while it is lent.
+/// pools' memory while it is lent. Of the pools' bytes, `now` have memory behind them at
+/// the start ([`Slots::new`]; `u64::MAX`: all of them).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn device_slots<B: MixtureGpu>(
     device: &B::Device,
@@ -413,6 +414,7 @@ pub(super) fn device_slots<B: MixtureGpu>(
     layout: &Layout,
     serve: Serve,
     rows: u32,
+    now: u64,
 ) -> Result<Slots<B>, Error> {
     let mut slots = Slots::<B>::new(
         device,
@@ -422,6 +424,7 @@ pub(super) fn device_slots<B: MixtureGpu>(
         pools,
         layout.shapes.len(),
         layout.shapes[0].n_experts,
+        now,
     )?;
     if serve != Serve::Stream {
         slots.add_host_shares(ledger, pinned, layout.shapes[0].host_share_bytes(rows))?;
