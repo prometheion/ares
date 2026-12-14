@@ -137,6 +137,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.before_step(record)
     }
 
+    fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
+        self.inner.prompt_ahead(slot, position, tokens)
+    }
+
     fn chat_format(&self) -> Option<ares_api::ChatFormat> {
         self.inner.chat_format()
     }

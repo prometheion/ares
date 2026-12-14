@@ -19,6 +19,7 @@ use super::super::part::{Part, StepEnv};
 use super::super::resume::Resume;
 use super::Qwen4Exp;
 use super::pass::PassRun;
+use super::stream::PassClock;
 use crate::blocks::mtp::MtpStep;
 use crate::blocks::rows::{self, HostTable};
 use crate::blocks::step::{self, DrafterIds, Drafters, StepInputs};
@@ -73,6 +74,8 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     /// The pass this part paused, and whether the step that ended last was paused.
     pub(super) pass_run: Option<PassRun<B>>,
     pub(super) paused: bool,
+    /// What a layer of a pass computes, timed by the passes (`stream.rs`), once one ran.
+    pub(super) pass_clock: Option<PassClock<B>>,
     /// The step being run only drafts.
     pub(super) only_drafts: bool,
     /// The record being run has no rows: the commit and the copies alone.
@@ -121,6 +124,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             residual: None,
             picks: None,
             pass_run: None,
+            pass_clock: None,
             paused: false,
             only_drafts: false,
             copies_only: false,
@@ -315,6 +319,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     ngram.hold(slot, tokens);
                 }
             }
+            // The rows of a prompt's next step, behind this step's own.
+            ngram.read_hint()?;
         }
         self.windows.clear();
         self.windows

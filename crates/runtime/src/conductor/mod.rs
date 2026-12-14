@@ -1773,6 +1773,9 @@ impl Conductor {
         if self.parts.is_empty() {
             return;
         }
+        if pass {
+            self.prompt_ahead();
+        }
         let pause_ms =
             if pass && generating > 0 { self.config.piece_ms.max(1.0) as u32 } else { 0 };
         let used = match self.write_record(RecordKind::Round { pause_ms }) {
@@ -1781,6 +1784,24 @@ impl Conductor {
         };
         self.stats.record(Phase::Write, t_write.elapsed().as_nanos() as u64);
         self.run_record(began, used, turn, generating, chain_ms, true);
+    }
+
+    /// Tells the model what the next step of the prompt this step reads in a
+    /// pass will read: as many rows as this one, or what is left of the prompt.
+    fn prompt_ahead(&self) {
+        let Some(part) =
+            self.parts.iter().find(|p| matches!(p.kind, PartKind::Prefill { .. }) && !p.replay)
+        else {
+            return;
+        };
+        let Some(a) = self.slots[part.slot as usize].as_ref().filter(|a| a.seq == part.seq) else {
+            return;
+        };
+        let start = (part.from + u64::from(part.rows)) as usize;
+        let end = (start + part.rows as usize).min(a.known as usize).min(a.tokens.len());
+        if start < end {
+            self.model.prompt_ahead(part.slot, start as u64, &a.tokens[start..end]);
+        }
     }
 
     /// The prompt the planner reads first of those that have rows to read (the

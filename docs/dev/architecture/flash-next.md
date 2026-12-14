@@ -170,7 +170,13 @@ and the host that brings it must still be running.
   whoever does not goes on. A thread serves it whenever it would wait: for the lead, for n-gram
   rows, and for the end of its step (`DeviceModel::wait`; the default blocks). `picked` tells the
   head's device what was picked, so the n-gram rows of the next token are read while the
-  conductor decides.
+  conductor decides. A prompt read in passes has its next pass's rows read behind the rows of
+  the pass it is in, while that one computes: the conductor says the next pass's tokens as it
+  hands a pass over (`Model::prompt_ahead`, `NgramFeed::hint`), and the feed reads them once the
+  pass has asked for its own (`read_hint`). The feed keeps two reads ahead at once, a
+  generating round's and a prompt's; a step that comes out shorter than said takes the start of
+  them. A pass waits for its rows only at the layer that reads them (`fetch_rows`), or before it
+  pauses, since a step between its pieces asks for rows of its own.
 - *Begin and end.* The first part to reach a step begins it for the store, the last ends it. A
   part that fails makes the others give up.
 - *Stalls.* A step that stands still for 30 s ends with an error that says what it waited for

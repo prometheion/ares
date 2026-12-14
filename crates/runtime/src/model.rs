@@ -915,6 +915,16 @@ pub trait Model: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The tokens the next step of a prompt will most likely read: `tokens`
+    /// from cell `position` of the sequence in `slot`, said as the step
+    /// before is handed to the devices. A model that fetches something for
+    /// each token from the drive (the n-gram table of the 35B) starts on them
+    /// behind that step's own, so that they arrive while it computes. Called
+    /// on the conductor's thread while no step runs.
+    fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
+        let _ = (slot, position, tokens);
+    }
+
     /// The steps that measure what a step costs begin (`true`) or have ended
     /// (`false`): the conductor's warm-up, or [`crate::Runtime::measure_prices`]
     /// before the first request. They read a made-up text, token 0 at every
