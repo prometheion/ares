@@ -145,6 +145,13 @@ impl Gguf {
         Self::open_inner(path.as_ref(), None)
     }
 
+    /// Opens exactly the file `path`, as a model of its own whatever its name says of a split:
+    /// the other parts of a split model are not looked for. For what is read from one file of a
+    /// set, such as a table file ([`Gguf::open_replacing`]).
+    pub fn open_alone(path: impl AsRef<Path>) -> Result<Self> {
+        Self::of_first(map_file(path.as_ref())?)
+    }
+
     /// Opens a model whose tensors `names` come from the file `other` (a GGUF of its own, not a
     /// part of the split: its metadata is not read and its name need not say anything). A tensor
     /// of the model's with the same name is replaced; a part of the model whose tensors are all

@@ -418,3 +418,17 @@ fn a_writer_that_does_not_end_leaves_nothing() {
     let odd = Planned { name: "odd".to_owned(), dims, ty: GgmlType::Q4_K };
     assert!(Writer::create(&dir.0.join("odd.gguf"), &meta, &[odd]).is_err());
 }
+
+#[test]
+fn a_file_is_opened_alone_whatever_its_name_says() {
+    let dir = TempDir::new("alone");
+    let part = GgufBuilder::new().u16("split.no", 1).u16("split.count", 2).tensor_f32(
+        "table",
+        &[2],
+        &[3.0, 4.0],
+    );
+    let path = dir.file("m-00002-of-00002.gguf", &part.build());
+    assert!(Gguf::open(&path).is_err(), "its first part is not there");
+    let gguf = Gguf::open_alone(&path).unwrap();
+    assert_eq!((gguf.n_parts(), gguf.tensors().len()), (1, 1));
+}
