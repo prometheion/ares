@@ -4613,9 +4613,9 @@ impl DeviceModel for Misplaced {
 }
 
 /// A sequence that a record puts somewhere else than the model has it is found wrong by the
-/// n-gram feed's check, and only its request ends (#291): the requests beside it answer as the
-/// reference does (up to a near tie), the failed one gets an error, and the engine answers the
-/// next request, in every placement. Until 2026-12-13 the check failed the step and took the
+/// n-gram feed's check, and only its request ends (#291): the requests beside it answer with
+/// exactly the tokens they get alone (and as the reference does, up to a near tie), the failed
+/// one gets an error, and the engine answers the next request as alone, in every placement. Until 2026-12-13 the check failed the step and took the
 /// engine down. `after` 2 moves the sequence in its second window, the step after one with
 /// drafts or without, whose record commits its outcome.
 #[test]
@@ -4672,6 +4672,14 @@ fn a_sequence_the_model_finds_misplaced_ends_its_request_alone() {
         assert_eq!(counters.requests_faulted, 1, "{placement:?}");
         for (i, answer) in got.iter().chain([&next]).enumerate() {
             let prompt = &good[i % 2];
+            // The faulted sequence's step went on beside them (its feed moved, its recent
+            // tokens cleared): nothing of it may reach their tokens.
+            let alone = &alone[i % 2];
+            let first = answer.iter().zip(alone).position(|(a, b)| a != b);
+            assert_eq!(
+                answer, alone,
+                "{placement:?}, request {i}: not its tokens alone, first difference at {first:?}"
+            );
             assert_near_the_reference(
                 &format!("{placement:?}, request {i}"),
                 &path,
