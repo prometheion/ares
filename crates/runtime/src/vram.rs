@@ -301,7 +301,7 @@ impl VramWatch {
     /// while it stands they take nothing back, and once it is dropped they follow the device
     /// again (what the load took of it is no longer free). The hold is on the users that are
     /// on the device now: a model that loads while it stands, the one the room is for, gets
-    /// what the device's target leaves above them ([`divide_device`]), through its own fill.
+    /// what the device's target leaves above them (`divide_device`), through its own fill.
     /// The bytes they gave, as far as the watch saw it.
     pub fn make_room(self: &Arc<Self>, ordinal: u32, keep: u64, wait: Duration) -> (RoomHold, u64) {
         let held_by = |users: &[Arc<dyn VramUser>]| -> Vec<VramHeld> {
