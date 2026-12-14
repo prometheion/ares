@@ -268,16 +268,6 @@ marks a line that only a GPU run can settle or check.
 
 ### Model, runtime, kernels
 Tests that fail:
-- [ ] GPU, #166. `qwen4exp_device`'s `a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name`
-      under `ARES_TEST_SPREAD=tensor` (both local cards, 2026-12-14; main c8eaf754 as well): the wide step
-      "with the CPU's share" ends with "expert 32 of layer 0 ... beyond the range of f16", the
-      worker's first owned expert. Likely cause: the fill puts an expert VRAM holds into no RAM
-      slot, and an expert beyond f16 is in no round of the device, so the CPU's share
-      (`ExpertStore::wide_split`, only experts in the RAM tier) cannot take it; with two cards
-      VRAM holds every owned expert. Fix: keep a RAM copy of every expert of a layer whose
-      float type the store checks (the tier is sized for it, `Layout::ram_wanted`), or read
-      such an expert into RAM on demand. Since f625b29d it ends only the requests that picked
-      it; before, it failed the engine.
 - [ ] GPU. `qwen4exp_runtime`'s `flash_next_writes_with_drafts_what_it_writes_without` fails on
       the two local cards in some runs (2026-11-23, IQ2_XS with the MTP block): the greedy reply
       with drafts parts from the one without at a near tie (token 16, "," against "."), with the
