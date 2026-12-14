@@ -143,7 +143,8 @@ fn qwen4_35b_answers_in_every_placement() {
 /// steps of up to eight rows, its K and V beyond the near pages in page-locked RAM as on CUDA (the
 /// near pages by the price measured at load, which every device logs), and answers in German and
 /// in English and begins the hash table's answer as the reference does, with every pick of an
-/// expert a hit or a miss.
+/// expert a hit or a miss. With `ARES_TEST_VULKAN_MAX_BUFFER` (a driver's small largest buffer)
+/// the log names the buffers the expert slots are cut into (#322).
 #[test]
 fn qwen4_35b_answers_on_vulkan_devices() {
     if std::env::var_os("ARES_TEST_VULKAN").is_none() {
@@ -186,6 +187,14 @@ fn qwen4_35b_answers_on_vulkan_devices() {
         assert!(log.contains("the indexer's keys of every page"), "{devices}: {log}");
         if devices.contains(',') {
             assert!(log.contains("Vulkan devices share no layer"), "{devices}: {log}");
+        }
+        // With a small largest buffer (`ARES_TEST_VULKAN_MAX_BUFFER`, RADV's 4 GiB) the expert
+        // slots lie in several buffers under it (#322).
+        if std::env::var_os("ARES_TEST_VULKAN_MAX_BUFFER").is_some() {
+            assert!(log.contains("the expert slots lie in"), "{devices}: {log}");
+            for line in log.lines().filter(|l| l.contains("the expert slots lie in")) {
+                eprintln!("RES Vulkan {devices}: {line}");
+            }
         }
         let client: &Client = &server;
         let ask = |question: &str| {
