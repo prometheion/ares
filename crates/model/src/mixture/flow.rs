@@ -841,7 +841,7 @@ impl<B: MixtureGpu> Flow<B> {
                 let mut ngram = self.lock_ngram();
                 ngram.poll();
                 if ngram.is_done() {
-                    return Ok(ngram.rows()?.to_vec());
+                    return Ok(ngram.rows()?);
                 }
             }
             self.check(started, "rows of the n-gram table were read")?;

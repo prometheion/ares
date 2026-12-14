@@ -175,7 +175,7 @@ and the host that brings it must still be running.
   hands a pass over (`Model::prompt_ahead`, `NgramFeed::hint`), and the feed reads them once the
   pass has asked for its own (`read_hint`). The feed keeps two reads ahead at once, a
   generating round's and a prompt's; a step that comes out shorter than said takes the start of
-  them. A pass waits for its rows only at the layer that reads them (`fetch_rows`), or before it
+  them, and one that comes out wider takes them and reads only the rows past them. A pass waits for its rows only at the layer that reads them (`fetch_rows`), or before it
   pauses, since a step between its pieces asks for rows of its own.
 - *Begin and end.* The first part to reach a step begins it for the store, the last ends it. A
   part that fails makes the others give up.
