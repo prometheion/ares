@@ -136,6 +136,23 @@ impl Presets {
         Self::parse(&text, file, given, &|path| path.is_file())
     }
 
+    /// [`Presets::read`] with every problem of the file, one for every section that has one
+    /// (`ares --check-preset`), and with the models whose sections have none.
+    pub fn read_all(
+        file: &Path,
+        given: &[(&'static str, String)],
+    ) -> Result<Self, (Self, Vec<PresetError>)> {
+        let text = std::fs::read_to_string(file).map_err(|e| {
+            let error = PresetError {
+                file: file.to_owned(),
+                line: 0,
+                reason: format!("cannot read the preset file: {e}"),
+            };
+            (Self { ram: None, models: Vec::new() }, vec![error])
+        })?;
+        Self::parse_all(&text, file, given, &|path| path.is_file())
+    }
+
     /// [`Presets::read`] over the text of the file. `exists` says whether a
     /// model file is there.
     pub fn parse(
@@ -144,10 +161,27 @@ impl Presets {
         given: &[(&'static str, String)],
         exists: &dyn Fn(&Path) -> bool,
     ) -> Result<Self, PresetError> {
-        let at = |line: usize, reason: String| PresetError { file: file.to_owned(), line, reason };
-        let ini = ini::parse(text).map_err(|(line, reason)| at(line, reason))?;
+        Self::parse_all(text, file, given, exists).map_err(|(_, mut errors)| errors.remove(0))
+    }
+
+    /// [`Presets::parse`] with every problem found, in the order of the file: the first of
+    /// each section (a section's later keys may hang on it), and those of the file as a whole,
+    /// with the models whose sections have none. Never an empty list.
+    pub fn parse_all(
+        text: &str,
+        file: &Path,
+        given: &[(&'static str, String)],
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self, (Self, Vec<PresetError>)> {
+        let at =
+            |line: usize, reason: String| vec![PresetError { file: file.to_owned(), line, reason }];
+        // A file whose sections cannot be told apart has no model to check.
+        let early = |line: usize, reason: String| {
+            (Self { ram: None, models: Vec::new() }, at(line, reason))
+        };
+        let ini = ini::parse(text).map_err(|(line, reason)| early(line, reason))?;
         if let Some(key) = ini.keys.first() {
-            return Err(at(
+            return Err(early(
                 key.line,
                 format!(
                     "the key '{}' stands before the first section: put it in [*] or in the \
@@ -163,7 +197,7 @@ impl Presets {
         for section in &sections {
             if section.name == "*" {
                 if global.line != 0 {
-                    return Err(at(
+                    return Err(early(
                         section.line,
                         format!(
                             "the section [*] stands a second time (first at line {})",
@@ -173,7 +207,7 @@ impl Presets {
                 }
                 global = section.clone();
             } else if let Some(first) = models.iter().find(|m| m.name == section.name) {
-                return Err(at(
+                return Err(early(
                     section.line,
                     format!(
                         "the section [{}] stands a second time (first at line {})",
@@ -185,7 +219,7 @@ impl Presets {
             }
         }
         if models.is_empty() {
-            return Err(at(0, "the file names no model: it has no section but [*]".into()));
+            return Err(early(0, "the file names no model: it has no section but [*]".into()));
         }
 
         // The command line's RAM is the server's, like the one of `[*]`.
@@ -194,7 +228,7 @@ impl Presets {
         for (flag, value) in given {
             if *flag == "--ram" {
                 let mut scratch = ModelOptions::default();
-                options::set(&mut scratch, flag, value).map_err(|e| at(0, e.to_string()))?;
+                options::set(&mut scratch, flag, value).map_err(|e| early(0, e.to_string()))?;
                 ram = scratch.load.ram;
             } else {
                 on_command_line.push((*flag, value.as_str()));
@@ -202,103 +236,119 @@ impl Presets {
         }
 
         let mut presets: Vec<Preset> = Vec::new();
+        let mut errors: Vec<PresetError> = Vec::new();
         // Every id and alias, with the line that gave it.
         let mut names: Vec<(String, usize)> = Vec::new();
         for section in models {
-            let mut preset = Preset {
-                id: section.name.clone(),
-                aliases: Vec::new(),
-                options: ModelOptions::default(),
-                load_on_startup: false,
-                idle_unload: None,
-            };
-            let mut model_line = None;
-            for (within, keys) in [(Within::Global, &global.keys), (Within::Model, &section.keys)] {
-                for key in keys {
-                    let fail = |reason: String| at(key.line, reason);
-                    match apply(&mut preset, within, key).map_err(fail)? {
-                        Applied::Ram(bytes) if within == Within::Global => {
-                            preset.options.load.ram = None;
-                            ram = ram.or(Some(bytes));
+            let mut build = || -> Result<Preset, Vec<PresetError>> {
+                let mut preset = Preset {
+                    id: section.name.clone(),
+                    aliases: Vec::new(),
+                    options: ModelOptions::default(),
+                    load_on_startup: false,
+                    idle_unload: None,
+                };
+                let mut model_line = None;
+                for (within, keys) in
+                    [(Within::Global, &global.keys), (Within::Model, &section.keys)]
+                {
+                    for key in keys {
+                        let fail = |reason: String| at(key.line, reason);
+                        match apply(&mut preset, within, key).map_err(fail)? {
+                            Applied::Ram(bytes) if within == Within::Global => {
+                                preset.options.load.ram = None;
+                                ram = ram.or(Some(bytes));
+                            }
+                            Applied::Model => model_line = Some(key.line),
+                            _ => {}
                         }
-                        Applied::Model => model_line = Some(key.line),
-                        _ => {}
                     }
                 }
-            }
-            let Some(model_line) = model_line else {
-                return Err(at(
-                    section.line,
-                    format!(
-                        "the section [{}] names no model file: add model = <file.gguf>, or a \
-                         model by name ({})",
-                        section.name,
-                        ares_hub::table::names()
-                    ),
-                ));
-            };
-            let load = &preset.options.load;
-            if load.named.is_none() && !exists(&load.model) {
-                return Err(at(
-                    model_line,
-                    format!(
-                        "the model file '{}' does not exist (a path that is not absolute starts \
-                         at the directory the server runs in; the models by name are {})",
-                        load.model.display(),
-                        ares_hub::table::names()
-                    ),
-                ));
-            }
-            let own_ram = preset.options.load.ram;
-            for (flag, value) in &on_command_line {
-                options::set(&mut preset.options, flag, value).map_err(|e| at(0, e.to_string()))?;
-            }
-            preset.options.load.ram = own_ram;
-            // Each value is one its option takes; together they may not hold.
-            // The line is that of a key of the two that is in effect: one of
-            // the model's own section if there is one, else one of [*], and
-            // none if the command line gave both.
-            if let Err(conflict) = preset.options.check() {
-                let given = |flag: &str| on_command_line.iter().any(|(known, _)| *known == flag);
-                let line_in = |keys: &[Key]| {
-                    let flags = conflict.flags.iter().filter(|flag| !given(flag));
-                    let lines = flags.filter_map(|flag| {
-                        let name = flag.trim_start_matches('-');
-                        keys.iter().find(|key| key.name == name).map(|key| key.line)
-                    });
-                    lines.max()
-                };
-                let line = line_in(&section.keys).or_else(|| line_in(&global.keys)).unwrap_or(0);
-                return Err(at(line, format!("[{}]: {}", preset.id, conflict.reason)));
-            }
-            preset.options.load.name = Some(preset.id.clone());
-
-            let ids = std::iter::once((preset.id.clone(), section.line)).chain(
-                preset.aliases.iter().map(|alias| {
-                    let line = section.keys.iter().find(|k| k.name == "aliases").map(|k| k.line);
-                    (alias.clone(), line.unwrap_or(section.line))
-                }),
-            );
-            for (name, line) in ids {
-                if let Some((_, first)) = names.iter().find(|(known, _)| *known == name) {
+                let Some(model_line) = model_line else {
                     return Err(at(
-                        line,
+                        section.line,
                         format!(
-                            "the id '{name}' is taken: line {first} gives it to a model, and a \
-                             request can mean only one"
+                            "the section [{}] names no model file: add model = <file.gguf>, or a \
+                         model by name ({})",
+                            section.name,
+                            ares_hub::table::names()
+                        ),
+                    ));
+                };
+                let load = &preset.options.load;
+                if load.named.is_none() && !exists(&load.model) {
+                    return Err(at(
+                        model_line,
+                        format!(
+                            "the model file '{}' does not exist (a path that is not absolute starts \
+                         at the directory the server runs in; the models by name are {})",
+                            load.model.display(),
+                            ares_hub::table::names()
                         ),
                     ));
                 }
-                names.push((name, line));
+                let own_ram = preset.options.load.ram;
+                for (flag, value) in &on_command_line {
+                    options::set(&mut preset.options, flag, value)
+                        .map_err(|e| at(0, e.to_string()))?;
+                }
+                preset.options.load.ram = own_ram;
+                // Each value is one its option takes; together they may not hold.
+                // The line is that of a key of the two that is in effect: one of
+                // the model's own section if there is one, else one of [*], and
+                // none if the command line gave both.
+                if let Err(conflict) = preset.options.check() {
+                    let given =
+                        |flag: &str| on_command_line.iter().any(|(known, _)| *known == flag);
+                    let line_in = |keys: &[Key]| {
+                        let flags = conflict.flags.iter().filter(|flag| !given(flag));
+                        let lines = flags.filter_map(|flag| {
+                            let name = flag.trim_start_matches('-');
+                            keys.iter().find(|key| key.name == name).map(|key| key.line)
+                        });
+                        lines.max()
+                    };
+                    let line =
+                        line_in(&section.keys).or_else(|| line_in(&global.keys)).unwrap_or(0);
+                    return Err(at(line, format!("[{}]: {}", preset.id, conflict.reason)));
+                }
+                preset.options.load.name = Some(preset.id.clone());
+
+                let ids = std::iter::once((preset.id.clone(), section.line)).chain(
+                    preset.aliases.iter().map(|alias| {
+                        let line =
+                            section.keys.iter().find(|k| k.name == "aliases").map(|k| k.line);
+                        (alias.clone(), line.unwrap_or(section.line))
+                    }),
+                );
+                for (name, line) in ids {
+                    if let Some((_, first)) = names.iter().find(|(known, _)| *known == name) {
+                        return Err(at(
+                            line,
+                            format!(
+                                "the id '{name}' is taken: line {first} gives it to a model, and a \
+                             request can mean only one"
+                            ),
+                        ));
+                    }
+                    names.push((name, line));
+                }
+                Ok(preset)
+            };
+            match build() {
+                Ok(preset) => presets.push(preset),
+                Err(found) => errors.extend(found),
             }
-            presets.push(preset);
         }
         // A part cannot be more than the whole.
         if let Some(total) = ram {
-            for (preset, section) in presets.iter().zip(sections.iter().filter(|s| s.name != "*")) {
+            for preset in &presets {
+                let section = sections.iter().find(|s| s.name == preset.id);
                 if let Some(own) = preset.options.load.ram.filter(|own| *own > total) {
-                    let line = section.keys.iter().find(|k| k.name == "ram").map_or(0, |k| k.line);
-                    return Err(at(
+                    let line = section
+                        .and_then(|s| s.keys.iter().find(|k| k.name == "ram"))
+                        .map_or(0, |k| k.line);
+                    errors.extend(at(
                         line,
                         format!(
                             "ram = {own} bytes for [{}] is more than the {total} bytes the server \
@@ -309,7 +359,12 @@ impl Presets {
                 }
             }
         }
-        Ok(Self { ram, models: presets })
+        let found = Self { ram, models: presets };
+        if !errors.is_empty() {
+            errors.sort_by_key(|error| error.line);
+            return Err((found, errors));
+        }
+        Ok(found)
     }
 }
 
