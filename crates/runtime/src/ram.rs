@@ -1728,6 +1728,24 @@ mod tests {
         assert_eq!(ram.checkpoints(), 5 * MIB);
     }
 
+    /// #305: a place whose chunk the limit has no room for is a lack of room that the part
+    /// (`Places::pointer`) turns into the refusal of that slot's request, not an invalid call; the
+    /// places that fit are not touched, and the refused one locks once room is there.
+    #[test]
+    fn a_place_the_limit_has_no_room_for_is_refused_as_a_lack_of_room() {
+        let ram = PinnedRam::new(10 * MIB);
+        // A place a chunk, 4 MiB each: two fit, the third does not.
+        let places = ram.place_chunks(None, 4 * MIB, 4, 4 * MIB as usize);
+        assert!(places.pointer(0).is_ok());
+        assert!(places.pointer(1).is_ok());
+        let error = places.pointer(2).unwrap_err();
+        assert!(error.is_no_room(), "{error:?}");
+        assert!(places.pointer(1).is_ok(), "a place that is locked stays usable");
+        assert_eq!(ram.checkpoints(), 8 * MIB);
+        // A place that does not exist is the conductor's mistake, not a lack of room.
+        assert!(!places.pointer(9).unwrap_err().is_no_room());
+    }
+
     #[test]
     fn a_place_in_use_whose_chunk_is_not_locked_yet_counts_in_the_sweep() {
         let ram = PinnedRam::new(100 * MIB);

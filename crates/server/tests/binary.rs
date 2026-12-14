@@ -150,6 +150,14 @@ fn help_json_gives_every_option_as_data() {
     );
     assert_eq!(of("--help-json")["scope"], "command");
     assert_eq!(of("--check-preset")["kind"], "path");
+    // The keys only a preset file has, which no option row names.
+    let keys: Vec<&str> = document["preset_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["aliases", "load-on-startup", "idle-unload"]);
 }
 
 /// The preset file `text` in a directory of the test `name`, with the model files it names

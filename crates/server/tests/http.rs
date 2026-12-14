@@ -326,6 +326,49 @@ async fn the_usage_tells_the_context_limit_and_what_is_left() {
     );
 }
 
+/// #287 on the completions route, whole and streamed.
+#[tokio::test]
+async fn a_completion_tells_the_context_limit_and_what_is_left() {
+    let done = || {
+        Step::Send(Event::Done {
+            finish: FinishReason::Length,
+            usage: Usage {
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                context_limit: 40,
+                context_remaining: 8,
+                ..Usage::default()
+            },
+        })
+    };
+    let engine = MockEngine::script(vec![text("Hi"), done()]);
+    let asked = completion_body(json!({}));
+    let (_, body) = json(post(&app(&engine).await, COMPLETIONS, &asked).await).await;
+    assert_eq!(body["usage"]["context_limit"], 40);
+    assert_eq!(body["usage"]["context_remaining"], 8);
+    let engine = MockEngine::script(vec![text("Hi"), done()]);
+    let asked = completion_body(json!({"stream": true, "stream_options": {"include_usage": true}}));
+    let body = body_text(post(&app(&engine).await, COMPLETIONS, &asked).await).await;
+    let stream = parse_sse(&body);
+    let usage = &stream.chunks.last().unwrap()["usage"];
+    assert_eq!(
+        (usage["context_limit"].clone(), usage["context_remaining"].clone()),
+        (40.into(), 8.into())
+    );
+    // An engine that does not say leaves both out.
+    let engine = MockEngine::script(vec![text("Hi"), done_without_limit()]);
+    let (_, body) =
+        json(post(&app(&engine).await, COMPLETIONS, &completion_body(json!({}))).await).await;
+    assert!(body["usage"].get("context_limit").is_none(), "{body}");
+}
+
+fn done_without_limit() -> Step {
+    Step::Send(Event::Done {
+        finish: FinishReason::Length,
+        usage: Usage { prompt_tokens: 30, completion_tokens: 2, ..Usage::default() },
+    })
+}
+
 #[tokio::test]
 async fn usage_chunk_follows_the_last_chunk_when_asked_for() {
     let engine = MockEngine::script(vec![
@@ -933,6 +976,8 @@ async fn metrics_are_the_engines_statistics_as_text() {
         "ares_page_copies_total 4",
         "ares_cached_pages 7",
         "ares_checkpoint_ram_bytes 157286400",
+        // The gauge of all page-locked RAM holds the checkpoints beside the cache's pages.
+        "ares_ram_bytes 249692160",
         "ares_expert_picks_total 480",
         "ares_expert_hits_total 470",
         "ares_expert_misses_ram_total 6",

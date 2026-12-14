@@ -317,10 +317,10 @@ expert figures are not in the fields: the engine counts the experts per model, n
   (`metrics/latency.rs`): the wait in line (`ares_request_queue_seconds`), the prompt after it,
   the time to the first token, the time per later token, and the whole request.
   `/metrics` is answered while a step runs: the conductor keeps a copy of its statistics
-  (`Conductor::publish_due`, at the start of a step with a prompt part and every `progress::LOOK`
-  of it) and `Runtime::snapshot_quick` asks it for fresh ones, waiting at most `MONITOR_WAIT`
-  (250 ms) before it takes the kept copy (at most about a second old). Decode steps, which are
-  short, still answer between steps. The model's own gauges come from the server, not the engine:
+  (`Conductor::publish_due`, at the start of every step and every `progress::LOOK` of it, and
+  every answer the conductor gives itself, so a monitor's counters never fall back) and `Runtime::snapshot_quick` asks it for fresh ones, waiting at most `MONITOR_WAIT`
+  (250 ms) before it takes the kept copy (at most about a second old, or the last answer the conductor gave). A step of any kind
+  that outlasts the wait, a mixture's decode step streaming experts among them, is answered so. The model's own gauges come from the server, not the engine:
   `progress.rs` keeps a load's account (phase, bytes uploaded since it began: `ares_model::
   uploaded_bytes`, a counter of `blocks/arena.rs`'s `Reader::upload`) for `GET /v1/models` and
   `/models/sse`, and at its end the load's time and the VRAM it took of each device
@@ -339,16 +339,16 @@ prompt (in `Conductor::deliver`, before the step's text, so the step that ends t
 it whole first). Never after the first token. `processed` only rises. What is left counts the rows
 still to run (replayed rows included), spread over the uncached tokens, so a replay moves it.
 
-A long step of one prompt is waited for in slices of a second (`Executor::wait_for_step`, only
-when the step's one part is a prompt that still reports). After each slice the conductor reports
-the share the model says is done (`Executor::step_share`, from `StepContext::share`):
+Every step is waited for in slices of a second (`Executor::wait_for_step`; it returns at once
+when the step ends, so a short step costs no slice, but the wake counts of `conductor_wakes` then
+see the step as ended while spinning). After each slice, when the step's one part is a prompt that
+still reports, the conductor reports the share the model says is done (`Executor::step_share`, from `StepContext::share`):
 
 - Flash-Next's pass raises it after every micro-batch of its layers, and at every pause;
 - the dense pipeline's part with the output head reads the events it recorded behind each block
   (`DeviceModel::wait_sharing`, `dense/part/progress.rs`, #86).
 
-A model that says nothing of its steps costs one slice per long step. Steps of generation are
-waited for whole.
+A model that says nothing of its steps costs one slice per long step.
 
 The bridge uses every event for the log and drops one that finds the queue half full.
 `Generation::reporting` passes them to a stream that asked (`return_progress` on chat, completions

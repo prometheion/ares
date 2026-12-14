@@ -380,6 +380,8 @@ struct Told {
     /// The last report of the prompt's progress, and the reply's tokens so far.
     prompt: Option<Progress>,
     generated: u32,
+    /// Whether the log has said how the request ended (`request_finished`).
+    ended: bool,
 }
 
 impl Told {
@@ -426,6 +428,33 @@ const PROGRESS_LINES: Duration = Duration::from_secs(3);
 /// A line of the progress is due when another tenth of the prompt is done or
 /// this time has passed since the last.
 const PROGRESS_SILENCE: Duration = Duration::from_secs(10);
+
+impl Drop for Run {
+    /// A request that is dropped before its end (the client went away, the server stops, a queue
+    /// that overflowed) is told as finished too, so that a supervisor that reads the JSON log
+    /// sees a `request_started` end (#310). The engine's own end of it goes to a sink nobody
+    /// reads.
+    fn drop(&mut self) {
+        if std::mem::replace(&mut self.told.ended, true) {
+            return;
+        }
+        let id = self.guard.id;
+        let (prompt, cached) = self.told.prompt.map_or((0, 0), |p| (p.total, p.cached));
+        let ms = self.marks.started.elapsed().as_secs_f64() * 1e3;
+        tracing::info!(
+            event = "request_finished",
+            request = %id,
+            ended = "cancelled",
+            prompt_tokens = prompt,
+            cached_tokens = cached,
+            generated_tokens = self.told.generated,
+            elapsed_ms = ms,
+            "request {id} finished (cancelled) after {}: prompt of {prompt} tokens read, {} generated",
+            duration(self.marks.started.elapsed()),
+            self.told.generated
+        );
+    }
+}
 
 impl std::fmt::Debug for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -586,6 +615,7 @@ impl Run {
                     .flight
                     .thinking_tokens
                     .fetch_add(u64::from(usage.reasoning_tokens.unwrap_or(0)), Ordering::Relaxed);
+                self.told.ended = true;
                 tell_end(self.guard.id, finish, &usage, &timings);
                 tracing::debug!(
                     id = %self.guard.id,
@@ -628,6 +658,7 @@ impl Run {
                     ares_api::EngineError::Internal(_) => "error",
                     _ => "refused",
                 };
+                self.told.ended = true;
                 tracing::warn!(
                     event = "request_finished",
                     request = %self.guard.id,

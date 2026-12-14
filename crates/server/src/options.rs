@@ -283,6 +283,10 @@ impl Opt {
 /// - `repeats`: whether it may be given several times;
 /// - `group`: the heading of the group it opens in the help, null for the others;
 /// - `help`: the help text.
+///
+/// Beside `options` stands `preset_keys`: the three keys that exist only in a preset file
+/// (`aliases`, `load-on-startup`, `idle-unload`), each with `key`, `kind`, `default` (null where
+/// none, else the value) and `help`; the other keys of a section are the options of scope `model`.
 pub fn help_json() -> String {
     let text = |value: Option<&str>| value.map_or(Json::Null, Json::from);
     let options: Vec<Json> = OPTIONS
@@ -316,10 +320,46 @@ pub fn help_json() -> String {
             ])
         })
         .collect();
-    let document =
-        Json::object([("ares", Json::from(crate::BUILD_INFO)), ("options", Json::Array(options))]);
+    let preset_keys: Vec<Json> = PRESET_KEYS
+        .iter()
+        .map(|&(key, kind, default, help)| {
+            Json::object([
+                ("key", Json::from(key)),
+                ("kind", Json::from(kind)),
+                ("default", text(default)),
+                ("help", Json::from(help)),
+            ])
+        })
+        .collect();
+    let document = Json::object([
+        ("ares", Json::from(crate::BUILD_INFO)),
+        ("options", Json::Array(options)),
+        ("preset_keys", Json::Array(preset_keys)),
+    ]);
     serde_json::to_string_pretty(&document).expect("JSON serializes")
 }
+
+/// The keys only a preset file has, as `ares --help-json` lists them: key, kind, default, help.
+const PRESET_KEYS: &[(&str, &str, Option<&str>, &str)] = &[
+    (
+        "aliases",
+        "list",
+        None,
+        "More ids the model answers to, separated by commas; only in a model's section",
+    ),
+    (
+        "load-on-startup",
+        "switch",
+        Some("false"),
+        "true: the model is loaded when the server starts, not at its first request",
+    ),
+    (
+        "idle-unload",
+        "text",
+        Some("never"),
+        "How long the model stays loaded without a request: seconds, a number with s, m or h, or never",
+    ),
+];
 
 /// The variable of the environment that is an option's: `ARES_` and its name in capitals with
 /// underscores.

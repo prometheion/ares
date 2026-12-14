@@ -1160,8 +1160,15 @@ impl Conductor {
             },
             Command::Stats { reset, reply } => {
                 let copy = self.stats_copy();
+                // What a monitor is told while the next step runs never goes back behind what
+                // it was told here: a counter that falls reads as a reset (#311).
                 if reset {
                     self.stats.reset();
+                    *self.published.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.published_at = None;
+                } else {
+                    *self.published.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy.clone());
+                    self.published_at = Some(Instant::now());
                 }
                 let _ = reply.send(copy);
             }
@@ -1258,7 +1265,7 @@ impl Conductor {
     }
 
     /// Keeps the statistics for those who ask while a step runs, when the copy kept is a
-    /// second old ([`progress::LOOK`]): called before a step that runs a prompt and every
+    /// second old ([`progress::LOOK`]): called before every step and every
     /// second while it runs, a few hundred microseconds each.
     pub(super) fn publish_due(&mut self) {
         if self.published_at.is_some_and(|at| at.elapsed() < progress::LOOK) {

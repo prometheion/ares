@@ -735,6 +735,33 @@ fn the_statistics_are_answered_while_a_long_prompt_step_runs() {
     assert!(after.counters.steps >= snapshot.counters.steps);
 }
 
+/// A monitor never reads a counter that falls: a decode step that outlasts the monitor's wait is
+/// answered from a copy kept while it runs, and that copy is no older than the last answer the
+/// conductor gave between steps (#311). The steps of a reply cost 600 ms, a prompt's almost
+/// nothing, so a scrape lands in the middle of a decode step again and again.
+#[test]
+fn the_statistics_a_monitor_reads_during_decode_steps_never_go_back() {
+    let model = model(repeating);
+    let rt = runtime_with(&model, config(true, 4096), |e| {
+        e.with_step_cost(|rows| {
+            if rows > 2 { Duration::from_millis(1) } else { Duration::from_millis(600) }
+        })
+    });
+    let handle =
+        start(&rt, request("the prompt of a request whose reply takes long steps", Some(4)))
+            .unwrap();
+    let mut seen = 0;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(2600) {
+        let steps = rt.snapshot_quick().expect("answered").counters.steps;
+        assert!(steps >= seen, "the steps fell from {seen} to {steps}");
+        seen = steps;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(seen >= 1, "the request's steps ran meanwhile: {seen}");
+    handle.finish();
+}
+
 #[test]
 fn a_fault_of_one_sequence_in_its_prompt_ends_that_request_alone() {
     one_fault_ends_one_request(0);

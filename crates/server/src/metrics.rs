@@ -490,9 +490,9 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
         (
             "ram_bytes",
             "gauge",
-            "Page-locked RAM the model's engine holds now: the prompt cache's pages and the tier \
-             of experts",
-            ram.bytes + stats.experts.ram_tier_bytes,
+            "Page-locked RAM the model's engine holds now: the prompt cache's pages, the \
+             checkpoints of recurrent state and the tier of experts",
+            ram.bytes + stats.checkpoint_ram + stats.experts.ram_tier_bytes,
         ),
     ];
     let mut text = String::new();
