@@ -23,14 +23,45 @@ OpenAI and Anthropic APIs, so agent tools such as Claude Code work against it.
 
 ## Get started
 
+**You need**
+
+| | |
+|---|---|
+| Linux | with your GPU's driver: NVIDIA's, or a Vulkan 1.2 driver such as Mesa's for AMD and Intel |
+| [Rust](https://rustup.rs) | `rustup`; the repository picks the version |
+| CUDA toolkit 13 | for NVIDIA RTX 30, 40 and 50 cards only; leave it out for any other GPU |
+| `glslc` 2024 or newer | for the Vulkan shaders, from the Vulkan SDK or LunarG's `shaderc` |
+
+**Build, set up and run**
+
 ```sh
-cargo build --release
-target/release/ares setup                       # asks for a model, fetches it, writes ares.ini
-target/release/ares --models-preset ares.ini    # serves on 127.0.0.1:8000
+git clone https://github.com/prometheion/ares.git && cd ares \
+  && cargo build --release \
+  && target/release/ares setup \
+  && target/release/ares --models-preset ares.ini
 ```
 
-What a build needs, a first request and Claude Code are in the
-[quickstart](docs/user/quickstart.md).
+`ares setup` looks at the machine, asks for a model and a quant, fetches them and writes
+`ares.ini`. The server then answers on `127.0.0.1:8000`, over the OpenAI and Anthropic APIs.
+
+<details>
+<summary>No NVIDIA card, or an old <code>glslc</code></summary>
+
+- **AMD, Intel or another GPU:** do not install a CUDA toolkit, not even a distribution's
+  `nvidia-cuda-toolkit`. Without `nvcc` the build makes no CUDA kernels, and Ares runs every
+  GPU through Vulkan.
+- **Ubuntu 24.04** ships a `glslc` that is too old for the shaders. Take LunarG's:
+
+  ```sh
+  sudo curl -sS -o /etc/apt/trusted.gpg.d/lunarg.asc https://packages.lunarg.com/lunarg-signing-key-pub.asc
+  sudo curl -sS -o /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
+  sudo apt update && sudo apt remove glslc && sudo apt install shaderc
+  ```
+
+</details>
+
+The [quickstart](docs/user/quickstart.md) has the rest: the build's settings, a first request,
+models by name and Claude Code.
 
 ## Documentation
 
