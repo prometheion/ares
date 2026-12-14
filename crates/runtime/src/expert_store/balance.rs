@@ -58,6 +58,43 @@ impl<D: SlotDevice> ExpertStore<D> {
         Some((upload, self.read_ms.or(READ_MS_GUESS) / 1e3))
     }
 
+    /// The bytes of the tier in RAM worth more per byte than `per_byte`, what a byte of the
+    /// prompt cache in RAM spares a step (#211): a RAM slot of a layer holds the expert after
+    /// those VRAM holds, whose pick it spares a read from the drive (the layer's share of the
+    /// heat times the experts a row picks), and the slots worth less give their bytes to the
+    /// cache, the layers' fewest slots excepted. `None` where that says nothing: no worth of
+    /// the cache measured, or no heat yet.
+    pub fn ram_reach(&self, per_byte: f64) -> Option<u64> {
+        if per_byte <= 0.0 {
+            return None;
+        }
+        let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
+        let picked = f64::from(self.config.top_k);
+        let mut cut = 0u64;
+        let mut known = false;
+        for layer in (0..self.layers.len()).filter(|l| !self.layers[*l].drafter) {
+            let heat = self.heat.layer(layer);
+            let total: f64 = heat.iter().map(|h| f64::from(h.max(0.0))).sum();
+            if total <= 0.0 {
+                continue;
+            }
+            known = true;
+            let mut shares: Vec<f64> = heat.iter().map(|h| f64::from(h.max(0.0)) / total).collect();
+            shares.sort_by(|a, b| b.total_cmp(a));
+            let skip = self.vram.slots(layer);
+            let stride = self.ram.pools[self.ram.pool_of[layer]].stride;
+            let worth = |slot: usize| {
+                shares.get(skip + slot).copied().unwrap_or(0.0) * picked * read / stride as f64
+            };
+            let mut slots = self.ram.slots(layer);
+            while slots > self.ram.floor[layer] && worth(slots - 1) <= per_byte {
+                slots -= 1;
+                cut += stride;
+            }
+        }
+        known.then(|| (self.region.len() as u64).saturating_sub(cut))
+    }
+
     /// Lets slots pass between the layers of each VRAM pool by what the next slot of a layer
     /// spares per byte against what the last of another does. Between steps only.
     pub(super) fn rebalance(&mut self) -> Result<(), StoreError> {

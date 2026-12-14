@@ -147,6 +147,7 @@ mod measure;
 mod progress;
 mod room;
 mod step_record;
+mod worth;
 
 /// How long the conductor sleeps on its channel when requests wait and none
 /// can start. Admission starts the first in line whenever nothing runs, so
@@ -779,6 +780,8 @@ pub(crate) struct Conductor {
     pool: PagePool,
     /// The prefix cache, for a model that takes part in it.
     cache: Option<Cache>,
+    /// The prompt cache's reads from RAM since its worth was last told (`worth.rs`).
+    cache_tally: worth::CacheTally,
     /// The image tower of a model that reads images, the rows it computed,
     /// the pass under way, and what a unit of a pass took per row of its
     /// image the last time (milliseconds).
@@ -947,6 +950,7 @@ impl Conductor {
                     .with_ram(exec.ram())
                     .with_far(model.far_pages())
             }),
+            cache_tally: worth::CacheTally::default(),
             admission: Admission::new(admission),
             slots: (0..slots).map(|_| None).collect(),
             free_slots: (0..config.max_slots).rev().collect(),

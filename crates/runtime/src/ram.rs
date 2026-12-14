@@ -101,6 +101,13 @@ struct Books {
     /// cannot work without (its staging slots and a few slots per layer).
     experts_want: u64,
     experts_floor: u64,
+    /// The bytes of the tier worth more per byte than the prompt cache's (#211,
+    /// [`PinnedRam::set_experts_worth`]): what it may hold at most beside the cache. `None`
+    /// while that says nothing (the cache's worth not measured yet, or no heat): all it wants.
+    experts_worth: Option<u64>,
+    /// What a byte of the prompt cache in RAM spares a step, as the conductor measured it
+    /// ([`PinnedRam::set_cache_worth`]); 0 before.
+    cache_worth: f64,
     /// What the tier held when it last found nothing more to give (its slots
     /// busy, or at their fewest): its floor until it gives or takes a piece
     /// again, which forgets it. 0: none.
@@ -218,6 +225,16 @@ impl Books {
         (self.place_floor + self.pages_floor).min(self.cache_want)
     }
 
+    /// What the tier of experts can use: all it wants, or where the prompt cache's pages are
+    /// worth more per byte than its coldest slots, the bytes worth more than those (#211), never
+    /// below its floor.
+    fn experts_reach(&self) -> u64 {
+        match self.experts_worth {
+            Some(worth) => self.experts_want.min(worth.max(self.experts_floor())),
+            None => self.experts_want,
+        }
+    }
+
     /// What the tier of experts and the prompt cache may hold now, by rank:
     /// the tier all the room the limit leaves the two but the prompt cache's
     /// floor, the prompt cache what the tier does not want (or holds), at
@@ -226,11 +243,14 @@ impl Books {
     fn allowances(&self) -> (u64, u64) {
         let room = self.elastic_room();
         let cache_floor = self.cache_floor();
-        let experts = self
+        let mut experts = self
             .experts_floor()
             .saturating_add(self.experts_allow)
             .min(room.saturating_sub(cache_floor));
-        let tier = self.experts_want.max(self.experts);
+        if self.experts_worth.is_some() {
+            experts = experts.min(self.experts_reach());
+        }
+        let tier = self.experts_reach().max(self.experts);
         let left = room.saturating_sub(tier).saturating_sub(cache_floor);
         (experts, cache_floor + self.cache_allow.min(left))
     }
@@ -241,7 +261,7 @@ impl Books {
     fn wants(&self) -> (u64, u64) {
         let floors = self.experts_floor() + self.cache_floor();
         let room = self.elastic_room().saturating_sub(floors);
-        let experts = self.experts_want.saturating_sub(self.experts_floor()).min(room);
+        let experts = self.experts_reach().saturating_sub(self.experts_floor()).min(room);
         (experts, self.cache_want.saturating_sub(self.cache_floor()).min(room - experts))
     }
 }
@@ -431,6 +451,8 @@ impl PinnedRam {
             experts: 0,
             experts_want: 0,
             experts_floor: 0,
+            experts_worth: None,
+            cache_worth: 0.0,
             experts_stuck: 0,
             cache_want: 0,
             place_floor: 0,
@@ -591,6 +613,35 @@ impl PinnedRam {
         if let Some(machine) = &self.shared.machine {
             machine.claim();
         }
+    }
+
+    /// The bytes of the tier of experts whose slots spare a step more per byte than the prompt
+    /// cache's pages ([`PinnedRam::cache_worth`]), at least its floor, or `None` where that
+    /// says nothing (#211): the tier then holds no more beside the prompt cache, and the cache
+    /// may have the rest, though the prompt cache still gives way first when required memory
+    /// needs room.
+    pub fn set_experts_worth(&self, bytes: Option<u64>) {
+        let changed = {
+            let mut books = self.books();
+            let changed = books.experts_worth != bytes;
+            books.experts_worth = bytes;
+            changed
+        };
+        if changed && let Some(machine) = &self.shared.machine {
+            machine.claim();
+        }
+    }
+
+    /// What a byte of the prompt cache in RAM spares a step, as measured
+    /// (`ares_runtime::worth::CacheWorth::per_byte`): the hits of its pages and what computing
+    /// them again costs.
+    pub fn set_cache_worth(&self, per_byte: f64) {
+        self.books().cache_worth = per_byte.max(0.0);
+    }
+
+    /// What a byte of the prompt cache in RAM spares a step ([`PinnedRam::set_cache_worth`]).
+    pub fn cache_worth(&self) -> f64 {
+        self.books().cache_worth
     }
 
     /// The tier of experts is a model's in the pool of the process's expert tiers: the
@@ -1594,6 +1645,28 @@ mod tests {
         assert!(refused.contains("the probe"), "{refused}");
         drop(moment);
         assert_eq!(ram.used(), 10 * MIB);
+    }
+
+    /// The tier of experts holds no more beside the prompt cache than its slots that spare a
+    /// step more per byte than the cache's pages (#211), never less than its floor; the cache
+    /// may have the rest. Until the worth says something, the tier takes all it wants as
+    /// before.
+    #[test]
+    fn the_tier_beside_the_prompt_cache_holds_what_is_worth_more_per_byte() {
+        let ram = PinnedRam::new(100 * MIB);
+        ram.want_cache(80 * MIB, MIB, 0);
+        ram.want_experts(90 * MIB, 10 * MIB);
+        assert_eq!(ram.experts_allowance(), 99 * MIB, "all but the cache's floor");
+        assert_eq!(ram.cache_allowance(), 10 * MIB, "what the tier does not want");
+        ram.set_cache_worth(1e-12);
+        assert_eq!(ram.cache_worth(), 1e-12);
+        ram.set_experts_worth(Some(40 * MIB));
+        assert_eq!(ram.experts_allowance(), 40 * MIB);
+        assert_eq!(ram.cache_allowance(), 60 * MIB, "the cache has what the tier leaves");
+        ram.set_experts_worth(Some(MIB));
+        assert_eq!(ram.experts_allowance(), 10 * MIB, "the floor stays");
+        ram.set_experts_worth(None);
+        assert_eq!(ram.experts_allowance(), 99 * MIB);
     }
 
     #[test]
