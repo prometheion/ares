@@ -64,40 +64,35 @@ const ROOM_NOISE: u64 = VRAM_HEADROOM / 8;
 /// verdict for the setup ([`Files::keep_held`]); anything else is tried again at the next load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Blame {
-    /// The drafter's own: the plan's estimate does not fit it, or it fails for a reason tied to it
-    /// on devices that held what the plan assumed.
+    /// The drafter's own: the plan's estimate does not fit it, or it fails on devices that held
+    /// what the plan assumed, or whose room cannot be read.
     Drafter,
     /// Not the drafter's, and why: a device had less room when the load failed than the plan
-    /// assumed when it began (other programs took it), or the error says nothing of the drafter.
+    /// assumed when it began (other programs took it), or a measurement failed after it loaded.
     Other(String),
 }
 
-/// Whose `error`, the failure of a load with a drafter, is: `before` and `after` are the rooms of
-/// its devices when it began and when it had failed, where they can be read.
-fn blame_of(error: &LoadError, before: Option<&Rooms>, after: Option<&Rooms>) -> Blame {
+/// Whose the failure of a load with a drafter is: `before` and `after` are the rooms of its devices
+/// when it began and when it had failed, where they can be read. Any error is the drafter's unless a
+/// device lost room in between: the plan's estimate, its files, or a failure at set-up (a lack of
+/// memory among them). Where the rooms cannot be read (no NVML, Vulkan) it is the drafter's too: a
+/// failure of the moment is caught by the retry at the next start ([`RETRIED`]), and keeping nothing
+/// would load every form again at every load.
+fn blame_of(before: Option<&Rooms>, after: Option<&Rooms>) -> Blame {
     if let (Some(before), Some(after)) = (before, after) {
         for (ordinal, was) in before {
             let now = after.iter().find(|(at, _)| at == ordinal).map(|(_, room)| *room);
             if let Some(now) = now.filter(|now| now.saturating_add(ROOM_NOISE) < *was) {
                 return Blame::Other(format!(
-                    "device {ordinal} had {} of room when the load began and {} when it had                      failed: other programs took the memory the plan counted on",
+                    "device {ordinal} had {} of room when the load began and {} when it had \
+                     failed: other programs took the memory the plan counted on",
                     Bytes(*was),
                     Bytes(now)
                 ));
             }
         }
     }
-    match error {
-        // The plan's estimate, or the drafter's files: the same at every load with this setup.
-        LoadError::Options(_) | LoadError::Model(_) | LoadError::Open(_) => Blame::Drafter,
-        // A failure at set-up, a lack of memory among them, on devices that held their room.
-        _ if before.is_some() && after.is_some() => Blame::Drafter,
-        _ => Blame::Other(
-            "it failed at set-up on devices whose room cannot be read here (no NVML, or Vulkan), \
-             which may be a lack of memory of the moment"
-                .to_owned(),
-        ),
-    }
+    Blame::Drafter
 }
 
 /// The verdicts held for a setup that this process has tried again ([`Files::held`]): each is tried
@@ -1496,10 +1491,10 @@ pub(super) trait Trial {
 
     fn unload(&mut self, loaded: Self::Loaded);
 
-    /// Whose `error` is, the failure of the load just before ([`Blame`]). Without what the devices
-    /// held around it, only the plan's and the files' errors are the drafter's.
-    fn blame(&mut self, error: &LoadError) -> Blame {
-        blame_of(error, None, None)
+    /// Whose the failure of the load just before is ([`Blame`]). Without what the devices held
+    /// around it, the drafter's.
+    fn blame(&mut self) -> Blame {
+        blame_of(None, None)
     }
 
     /// Whether a stop ended it: what it left is no result.
@@ -1555,7 +1550,7 @@ fn decide<T: Trial>(
         // Another model of this server makes room.
         Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
         Err(error) => {
-            let blame = trial.blame(&error);
+            let blame = trial.blame();
             // Smaller, it may fit: the largest that does, without a comparison.
             for (at, candidate) in candidates.iter().enumerate().skip(1).rev() {
                 if let Ok(loaded) = trial.load(candidate) {
@@ -1593,7 +1588,7 @@ fn decide<T: Trial>(
         loaded = match trial.load(candidate) {
             Ok(loaded) => loaded,
             Err(error) => {
-                let blame = trial.blame(&error);
+                let blame = trial.blame();
                 let why = format!("{} does not load: {error}", candidate.title());
                 let loaded = trial.load(&candidates[0])?;
                 return Ok(Decided::Outcome(undecided(loaded, 0, measured, why, blame)));
@@ -1653,9 +1648,9 @@ impl Trial for Real<'_> {
         loaded
     }
 
-    fn blame(&mut self, error: &LoadError) -> Blame {
+    fn blame(&mut self) -> Blame {
         let (before, after) = self.last.take().unwrap_or_default();
-        blame_of(error, before.as_ref(), after.as_ref())
+        blame_of(before.as_ref(), after.as_ref())
     }
 
     fn measure(&mut self, loaded: &Loaded) -> Result<Option<Measured>, LoadError> {

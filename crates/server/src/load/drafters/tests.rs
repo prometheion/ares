@@ -907,35 +907,33 @@ fn a_drafter_none_of_whose_forms_load_is_left_out_where_the_model_loads_without_
     assert_eq!(loaded.drafting().left_out.len(), 1, "still said");
     loaded.unload();
     assert!(!held.exists(), "nothing is kept");
-    // Nor where the devices' room cannot be read (no NVML, Vulkan): it may have been the moment's.
+    assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "the next load tries it");
+    // Where the devices' room cannot be read (no NVML, Vulkan) it is kept: the next start tries it
+    // again, and the loads before it do not try every form each time.
     let loaded = load(&options, Mode::Decide, &STOP, &|_| None, &mut no_drafter_fits).unwrap();
     loaded.unload();
-    assert!(!held.exists(), "nothing is kept");
-    assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "the next load tries it");
+    assert!(fs::read_to_string(&held).unwrap().starts_with("none\n"), "kept");
+    let without = plan_of(&options, Mode::Decide);
+    assert!(without.settled.is_empty() && without.open.is_empty(), "{without:?}");
+    fs::remove_file(&held).unwrap();
 }
 
-/// Whose a failed load with a drafter is (#302): the plan's and the files' errors are its own, and so
-/// is a failure at set-up on devices that held their room; not one on a device with less room when
-/// it had failed than when it began, nor one where that cannot be read.
+/// Whose a failed load with a drafter is (#302): its own, unless a device had less room when it had
+/// failed than when it began; where the room cannot be read, its own too.
 #[test]
-fn a_failure_is_the_drafters_only_where_it_says_something_of_it() {
-    let start = LoadError::Start("cuMemAlloc failed: CUDA_ERROR_OUT_OF_MEMORY".into());
-    let fit = refuse("the model does not fit on the devices");
+fn a_failure_is_the_drafters_unless_its_devices_lost_room() {
     let held: Rooms = vec![(0, 12 << 30), (1, 11 << 30)];
     let less: Rooms = vec![(0, 12 << 30), (1, 10 << 30)];
     let noise: Rooms = vec![(0, (12 << 30) - (8 << 20)), (1, 11 << 30)];
-    assert_eq!(blame_of(&fit, None, None), Blame::Drafter);
-    assert_eq!(
-        blame_of(&LoadError::Model("--drafters x: no block".into()), None, None),
-        Blame::Drafter
-    );
-    assert_eq!(blame_of(&start, Some(&held), Some(&held)), Blame::Drafter);
-    assert_eq!(blame_of(&start, Some(&held), Some(&noise)), Blame::Drafter, "NVML's noise");
-    let Blame::Other(why) = blame_of(&start, Some(&held), Some(&less)) else { panic!("less room") };
+    assert_eq!(blame_of(Some(&held), Some(&held)), Blame::Drafter);
+    assert_eq!(blame_of(Some(&held), Some(&noise)), Blame::Drafter, "NVML's noise");
+    let Blame::Other(why) = blame_of(Some(&held), Some(&less)) else { panic!("less room") };
     assert!(why.starts_with("device 1 had "), "{why}");
-    assert!(matches!(blame_of(&fit, Some(&held), Some(&less)), Blame::Other(_)));
-    assert!(matches!(blame_of(&start, None, None), Blame::Other(_)));
-    assert!(matches!(blame_of(&start, Some(&held), None), Blame::Other(_)));
+    // One sentence, no run of spaces from a wrapped literal.
+    assert!(why.contains(" when it had failed: other programs took "), "{why}");
+    assert!(!why.contains("  "), "{why}");
+    assert_eq!(blame_of(None, None), Blame::Drafter, "no NVML, Vulkan");
+    assert_eq!(blame_of(Some(&held), None), Blame::Drafter);
 }
 
 /// A measurement that fails says nothing of the drafter (the chat template's error of 2026-12-09, which

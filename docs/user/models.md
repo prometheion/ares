@@ -160,8 +160,8 @@ fails), what loaded is kept with the reason for the same devices, limits and con
 drafter loads but the model does without it, later loads with them leave the drafter out: a `.held` file beside it
 says so; another context or other limits measure for themselves. That is kept only where the failure is the
 drafter's own (it does not fit by the plan, or it fails on cards that still had the memory the plan counted on): an
-out-of-memory because another program took memory during the load, a card whose memory Ares cannot read (no NVML,
-Vulkan), or a measurement that fails keep nothing. The first load after every start of the server tries a `.held`
+out-of-memory because another program took memory during the load, or a measurement that fails keep nothing. Where
+Ares cannot read a card's memory (no NVML, Vulkan), a failure is kept as the drafter's. The first load after every start of the server tries a `.held`
 drafter again and removes the file when it loads; deleting the file tries again at once. A model that does not
 load with its drafters is loaded without them, and the log says why; where `--drafters` names the drafter, every
 such load warns, `/props` lists it under `drafters.left_out` with why, and `/metrics` counts it

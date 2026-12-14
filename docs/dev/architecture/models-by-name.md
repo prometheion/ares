@@ -254,7 +254,8 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
   drafter and again once a failed load has given its memory back; a device with less room by more than
   `ROOM_NOISE` (an eighth of the headroom) lost it to other programs, and the out-of-memory says nothing of the
   drafter (#302's case: the desktop's share of a 16 GB card under `--vram 14.8G`). Where the room cannot be read
-  (no NVML, Vulkan), a failure at set-up keeps nothing either. A measurement that fails (the chat template's
+  (no NVML, Vulkan), a failure is the drafter's: the retry at the next start covers a failure of the moment, and
+  keeping nothing would load every form again at every load. A measurement that fails (the chat template's
   error of 2026-12-09) keeps nothing, and the next load measures again.
 - **Held verdicts are tried again once per server start**: the server's loader (`Mode::Decide`) skips a `.held`
   file it has not tried in this process (`RETRIED`) and measures as at a first load; the drafter that loads then
