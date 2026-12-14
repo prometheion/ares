@@ -1540,9 +1540,12 @@ transit):
 | read ahead, 2 (9.4) | 2.79 | 19.98 | 53.32 |
 
 The 121K prompt's later passes waited 18-40 ms for their rows instead of 2.1-3.5 s, and the
-prompt took 51-53 s against 59 s (main's first run, 76 s, waited on the drive throughout). The
-4K and 32K prompts are one pass each (the 32K one and 921 rows), so the read ahead does not
-reach them; their slower runs above waited longer for the first pass's rows (4.9 s and 7.8 s in
-the first run, the drive busy) or ran at a load of 9-24. Streaming with the first round gained
-nothing over the read ahead alone. Streaming is left out; the read ahead and the wait at
-layer 1 stay.
+prompt took 51-53 s against 59 s (main's first run, 76 s, waited on the drive throughout). At 4K
+and 32K the read ahead was slower than main in both turns: 2.79-7.74 s against 2.44 s, and
+19.98-22.79 s against 17.83 s. These prompts are one pass (the 32K one and a pass of 921 rows,
+whose rows are read ahead while the first computes), and their first pass now waits for its rows
+at layer 1 instead of before layer 0. In the first turn the first pass waited 4.9 s and 7.8 s for
+its rows (the drive busy), and the second turn ran at a load of 9-24; neither cause was checked by
+a repeat. The binary of these runs was `sp-v3` with streaming switched off by a knob
+(`ARES_SP_NOSTREAM=1`), not the branch's last commit. Streaming with the first round gained
+nothing over the read ahead alone, and is left out.
