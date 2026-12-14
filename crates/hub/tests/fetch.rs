@@ -50,13 +50,16 @@ fn names_in(dir: &Dir) -> Vec<String> {
     names
 }
 
+/// What a fetch said it kept: how much, of how many bytes, and where.
+type Said = (u64, u64, std::path::PathBuf);
+
 /// What a fetch said as it ended with an error: of how much of the files' bytes it kept, and where.
 fn kept(
     server: &Server,
     dir: &Dir,
     files: &[File],
     pace: Pace,
-) -> (FetchError, Option<(u64, u64, std::path::PathBuf)>) {
+) -> (FetchError, Option<Said>) {
     let mut said = None;
     let hub = Hub::at(&server.origin, pace);
     let never = AtomicBool::new(false);
@@ -75,7 +78,7 @@ fn kept_waiting(
     dir: &Dir,
     files: &[File],
     pace: Pace,
-) -> (FetchError, Option<(u64, u64, std::path::PathBuf)>, Vec<Option<Duration>>) {
+) -> (FetchError, Option<Said>, Vec<Option<Duration>>) {
     let (mut said, mut waits) = (None, Vec::new());
     let hub = Hub::at(&server.origin, pace);
     let never = AtomicBool::new(false);
