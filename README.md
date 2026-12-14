@@ -63,6 +63,10 @@ git clone https://github.com/prometheion/ares.git && cd ares \
 The [quickstart](docs/user/quickstart.md) has the rest: the build's settings, a first request,
 models by name and Claude Code.
 
+**Or with a dashboard:** [Easy-Ares](https://github.com/EssEnn/Easy-Ares), a project of its own,
+runs Ares for you. You pick a model and its settings in a web dashboard or a desktop app; it
+starts Ares, checks that it came up and serves the models on one address.
+
 ## Documentation
 
 - [How Ares works](docs/user/how-it-works.md), in plain words.
