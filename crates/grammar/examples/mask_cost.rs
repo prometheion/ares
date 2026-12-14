@@ -48,8 +48,8 @@ fn calls(text: bool) -> String {
     calls_with(text, r#"{"type": "string"}"#)
 }
 
-/// The same with `content`, the one string argument of the tool of text, held
-/// to the schema `content` (a string with a `maxLength`, for one).
+/// The same with `content`, the second string argument of the tool of text,
+/// held to the schema `content` (a string with a `maxLength`, for one).
 fn calls_with(text: bool, content: &str) -> String {
     let format = ToolFormat {
         call_open: "<tool_call>\n<function=".into(),
@@ -62,7 +62,7 @@ fn calls_with(text: bool, content: &str) -> String {
         between_calls: "\n".into(),
     };
     let write: ares_api::Json = serde_json::from_str(&format!(
-        r#"{{"type": "object", "properties": {{"content": {content}}}, "required": ["content"]}}"#
+        r#"{{"type": "object", "properties": {{"path": {{"type": "string"}}, "content": {content}}}, "required": ["path", "content"]}}"#
     ))
     .unwrap();
     let set: ares_api::Json = serde_json::from_str(

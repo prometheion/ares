@@ -619,3 +619,86 @@ fn what_is_not_a_json_call_is_content_and_a_reply_may_call_once() {
     assert_eq!(calls(&got).len(), 1);
     assert!(got.content.contains("<tool_call>"), "{:?}", got.content);
 }
+
+#[test]
+fn json_arguments_that_are_no_object_make_no_call_and_all_the_text_stays() {
+    // No grammar binds these (a lazy one binds everything after the trigger),
+    // so only a model that slips outside it writes them.
+    for arguments in ["null", "\"{\\\"a\\\": 1}\"", "[1]", "7"] {
+        let text = format!(
+            "Ok.\n<tool_call>\n{{\"name\": \"now\", \"arguments\": {arguments}}}\n</tool_call>"
+        );
+        let cuts: Vec<usize> = (1..text.len()).collect();
+        for cuts in [&[][..], &cuts] {
+            let (got, unread) = json_sorted_in(&text, cuts, true);
+            assert!(got.calls.is_empty(), "{arguments}: {:?}", got.calls);
+            assert_eq!(got.content, text, "{arguments}");
+            assert_eq!(unread, 1, "{arguments}");
+        }
+    }
+    // The name cut before the arguments begin is no call either.
+    let (got, unread) =
+        json_sorted_in("<tool_call>\n{\"name\": \"now\", \"arguments\": ", &[], true);
+    assert_eq!((got.calls.len(), unread), (0, 1));
+}
+
+#[test]
+fn white_space_before_the_end_of_a_json_call_is_still_its_end() {
+    let text =
+        "<tool_call>\n{\"name\": \"now\", \"arguments\": {\"a\": 1} \n }\n  </tool_call>\nDone.";
+    let cuts: Vec<usize> = (1..text.len()).collect();
+    for cuts in [&[][..], &cuts] {
+        let (got, unread) = json_sorted_in(text, cuts, true);
+        assert_eq!(calls(&got), [call("now", "{\"a\": 1}")]);
+        assert_eq!(got.content, "\nDone.");
+        assert_eq!(unread, 0);
+    }
+}
+
+/// What the published templates of Hermes and Qwen2.5 write for the calls of an
+/// earlier turn is what the splitter reads back as the same calls: the format
+/// comes off the template text, the calls from the template's own rendering.
+#[test]
+fn calls_written_by_a_published_template_are_read_back() {
+    use ares_tokenizer::{ChatOptions, ChatTemplate, Message};
+    let call = |name: &str, arguments: &str| ares_api::ToolCall {
+        id: Some(format!("call_{name}")),
+        name: name.to_owned(),
+        arguments: serde_json::from_str(arguments).unwrap(),
+    };
+    let first = r#"{"city":"Köln \"am\" Rhein","days":3,"where":{"lat":[50.9,1]}}"#;
+    for name in [
+        "NousResearch-Hermes-3-Llama-3.1-8B-tool_use",
+        "NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use",
+        "Qwen-Qwen2.5-7B-Instruct",
+        "Qwen-QwQ-32B",
+    ] {
+        let path =
+            format!("{}/../tokenizer/tests/templates/{name}.jinja", env!("CARGO_MANIFEST_DIR"));
+        let template =
+            ChatTemplate::new(&std::fs::read_to_string(path).unwrap(), "<s>", "</s>").unwrap();
+        let format = template.tool_format().unwrap_or_else(|| panic!("no format: {name}"));
+        let mut assistant = Message::new("assistant", "");
+        assistant.tool_calls = vec![call("get_weather", first), call("now", "{}")];
+        let options = ChatOptions { add_generation_prompt: false, ..ChatOptions::default() };
+        let text =
+            template.render(&[Message::new("user", "Hi"), assistant], &[], &options).unwrap();
+        // The system prompts of these templates name the tag too: start after the user's turn.
+        let user = text.rfind("Hi").unwrap();
+        let start = user + text[user..].find(format.trigger()).expect("a call");
+        let end = text.rfind(&format.call_close).unwrap() + format.call_close.len();
+        let (got, unread) = {
+            let mut splitter = splitter_in(format.clone(), true);
+            let mut sorted = Sorted::default();
+            sorted.take(splitter.push(&text[start..end]));
+            sorted.take(splitter.finish());
+            (sorted, splitter.unread())
+        };
+        assert_eq!((got.content.as_str(), unread), ("", 0), "{name}");
+        assert_eq!(got.calls.len(), 2, "{name}: {:?}", got.calls);
+        assert_eq!(got.calls[0].1, "get_weather", "{name}");
+        let read: Value = serde_json::from_str(&got.calls[0].2).unwrap();
+        assert_eq!(read, serde_json::from_str::<Value>(first).unwrap(), "{name}");
+        assert_eq!((got.calls[1].1.as_str(), got.calls[1].2.as_str()), ("now", "{}"), "{name}");
+    }
+}

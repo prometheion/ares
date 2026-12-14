@@ -412,8 +412,23 @@ impl CallSplitter {
             // At the end: the name is cut, and there is no call to return.
             return self.wait();
         };
+        let after = open.len() + len + self.format.name_close.len();
+        if self.format.json_arguments() {
+            // The arguments are an object, or this is no call: the call is
+            // returned only once the bracket is there, so that text that is
+            // none (`"arguments": null`, a string of JSON) can still stay text.
+            match self.buffer[after..].trim_start_matches(is_space).chars().next() {
+                None => return self.wait(),
+                Some('{') => {}
+                Some(_) => {
+                    let seen = format!("{trigger}{}", &self.buffer[..after]);
+                    self.buffer.drain(..after);
+                    return self.not_a_call(parts, &seen);
+                }
+            }
+        }
         let name = self.buffer[open.len()..open.len() + len].to_owned();
-        self.buffer.drain(..open.len() + len + self.format.name_close.len());
+        self.buffer.drain(..after);
         self.schema = self.tools.get(&name).cloned();
         let index = self.calls;
         self.calls += 1;
@@ -441,17 +456,6 @@ impl CallSplitter {
         if depth == 0 {
             let blank = self.buffer.len() - self.buffer.trim_start_matches(is_space).len();
             self.buffer.drain(..blank);
-            match self.buffer.chars().next() {
-                None => return self.wait(),
-                Some('{') => {}
-                Some(_) => {
-                    // No object: the call has no arguments, and what follows is
-                    // read as what follows a call.
-                    self.fragment(parts, "{}");
-                    self.state = State::Text;
-                    return true;
-                }
-            }
         }
         let mut end = None;
         for (at, c) in self.buffer.char_indices() {
@@ -490,11 +494,10 @@ impl CallSplitter {
     /// What closes the call after its arguments: the rest of the format's
     /// end. Anything else ends the call all the same, and is content.
     fn object_end(&mut self) -> bool {
-        let close = self.format.call_close.clone();
-        match self.starts_with(&close) {
-            Some(true) => self.buffer.drain(..close.len()).for_each(drop),
-            Some(false) => {}
-            None => return self.wait(),
+        match loose_prefix(&self.buffer, &self.format.call_close) {
+            Loose::Is(len) => self.buffer.drain(..len).for_each(drop),
+            Loose::Not => {}
+            Loose::More => return self.wait(),
         }
         self.state = State::Text;
         true
@@ -613,4 +616,37 @@ impl CallSplitter {
         self.state = State::Arguments;
         true
     }
+}
+
+/// Whether a text starts with a piece, white space in the piece standing for
+/// any white space in the text.
+enum Loose {
+    /// It does, with this many bytes.
+    Is(usize),
+    /// It does not.
+    Not,
+    /// It is too short to tell.
+    More,
+}
+
+/// Compares `text` with the start of `piece`, a run of white space in `piece`
+/// matching a run of any length (also none) in `text`: the model writes
+/// ` }\n</tool_call>` as often as `}\n</tool_call>`.
+fn loose_prefix(text: &str, piece: &str) -> Loose {
+    // White space before the piece is no part of it.
+    let mut at = text.len() - text.trim_start_matches(is_space).len();
+    let mut want = piece.chars().peekable();
+    while let Some(c) = want.next() {
+        if is_space(c) {
+            while want.next_if(|c| is_space(*c)).is_some() {}
+            at += text[at..].len() - text[at..].trim_start_matches(is_space).len();
+            continue;
+        }
+        match text[at..].chars().next() {
+            None => return Loose::More,
+            Some(t) if t == c => at += t.len_utf8(),
+            Some(_) => return Loose::Not,
+        }
+    }
+    Loose::Is(at)
 }

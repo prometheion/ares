@@ -426,6 +426,19 @@ object. A template in any other form (the arguments as a string of JSON, the nam
 arguments, several calls in one array) has no format here; a request with tools for it gets a 400
 that says so.
 
+Hermes' own templates write no text for an assistant turn that calls tools (the turn is
+`<|im_start|>assistant` and then the calls), so the probe's answer text is not in the rendering.
+Detection then renders once more without the list of tools, so that the names stand only in the
+calls, reads from the start of the conversation, and takes as `before_calls` the white space
+before the first call. Tests read the published templates of Hermes-2-Pro, Hermes-3, Qwen2.5 and
+QwQ (`crates/tokenizer/tests/templates/`, from llama.cpp's `models/templates`) and pass their
+rendered calls through the splitter.
+
+In the JSON form the call is returned once its arguments are seen to begin with a bracket: a
+`"arguments": null` or a string of JSON is no call, and the whole text of it stays content (counted
+as unread). White space before the closing `}` of the call and inside `call_close` is any white
+space.
+
 ### The grammar of calls
 
 The reply is held to the calls by a grammar, not trusted. `ares_grammar::calls` writes it in the

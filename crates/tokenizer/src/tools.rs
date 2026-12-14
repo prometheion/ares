@@ -55,15 +55,55 @@ const LAST_VALUE: &str = "VALUE_PROBE_b59e";
 /// Reads the format off `template`, or `None` if the template writes calls in
 /// another form, or not at all ([`ChatTemplate::tool_format`]).
 pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
-    let text = rendered(template)?;
+    let text = rendered(template, true)?;
     // The names stand in the list of tools too, which comes first.
-    let calls = &text[text.find(ANSWER)? + ANSWER.len()..];
-    tagged(calls).or_else(|| json_object(calls))
+    if let Some(at) = text.find(ANSWER) {
+        let calls = &text[at + ANSWER.len()..];
+        return tagged(calls, false).or_else(|| json_object(calls, false));
+    }
+    // A template that writes no text for an assistant turn that calls tools
+    // (Hermes' does not) has no answer to start from: render again without
+    // the list of tools, so that the names stand only in the calls, and read
+    // from the start of the conversation. The white space before the first
+    // call is the piece that precedes the calls; what comes before that is
+    // the template's own turn start.
+    let text = rendered(template, false)?;
+    tagged(&text, true).or_else(|| json_object(&text, true))
+}
+
+/// What the text before the first call and the text between two calls have
+/// in common, split into the pieces of a format. `bare`: the text before the
+/// first call is the conversation up to it, not only what follows an answer;
+/// `skip` is then how much of the text is the template's own, to cut off
+/// before the pieces are written again.
+fn opening<'a>(lead: &'a str, call_to_call: &'a str, bare: bool) -> Option<Opening<'a>> {
+    let shared = common_suffix(call_to_call, lead);
+    let call_open = shared.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let mut before_calls = lead.strip_suffix(call_open)?;
+    let mut skip = 0;
+    if bare {
+        let white = before_calls.len()
+            - before_calls.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+        skip = before_calls.len() - white;
+        before_calls = &before_calls[skip..];
+    }
+    let closed = call_to_call.strip_suffix(call_open)?;
+    let call_close = closed.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let between_calls = &closed[call_close.len()..];
+    Some(Opening { call_open, before_calls, call_close, between_calls, skip })
+}
+
+struct Opening<'a> {
+    call_open: &'a str,
+    before_calls: &'a str,
+    call_close: &'a str,
+    between_calls: &'a str,
+    skip: usize,
 }
 
 /// The tagged form in `calls`, the text of the rendered message after its
 /// answer.
-fn tagged(calls: &str) -> Option<ToolFormat> {
+fn tagged(calls: &str, bare: bool) -> Option<ToolFormat> {
     let mut rest = calls;
     let mut gaps = Vec::new();
     for probe in
@@ -85,12 +125,8 @@ fn tagged(calls: &str) -> Option<ToolFormat> {
     // of the message to the name of the first: what both end with opens a
     // call, less the white space that separates.
     let call_to_call = value_to_call.strip_prefix(param_close)?;
-    let shared = common_suffix(call_to_call, lead);
-    let call_open = shared.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let before_calls = lead.strip_suffix(call_open)?;
-    let closed = call_to_call.strip_suffix(call_open)?;
-    let call_close = closed.trim_end_matches(|c: char| c.is_ascii_whitespace());
-    let between_calls = &closed[call_close.len()..];
+    let Opening { call_open, before_calls, call_close, between_calls, skip } =
+        opening(lead, call_to_call, bare)?;
 
     let format = ToolFormat {
         call_open: call_open.to_owned(),
@@ -114,7 +150,7 @@ fn tagged(calls: &str) -> Option<ToolFormat> {
         return None;
     }
     // The pieces must write the three calls exactly as the template did.
-    calls.starts_with(&written(&format)).then_some(format)
+    calls[skip..].starts_with(&written(&format)).then_some(format)
 }
 
 /// What the three probe calls have as arguments.
@@ -126,7 +162,7 @@ fn probe_arguments() -> [serde_json::Value; 3] {
 /// The form with the arguments as one JSON object in `calls`: the object is
 /// found by reading it after each name, and what stands around it is the
 /// pieces, found as in the tagged form.
-fn json_object(calls: &str) -> Option<ToolFormat> {
+fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
     let mut rest = calls;
     let (mut gaps, mut closes, mut objects) = (Vec::new(), Vec::new(), Vec::new());
     for (name, arguments) in [FIRST, SECOND, THIRD].iter().zip(probe_arguments()) {
@@ -149,12 +185,8 @@ fn json_object(calls: &str) -> Option<ToolFormat> {
     if call_to_call != again || closes.iter().any(|close| *close != name_close) {
         return None;
     }
-    let shared = common_suffix(call_to_call, lead);
-    let call_open = shared.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let before_calls = lead.strip_suffix(call_open)?;
-    let closed = call_to_call.strip_suffix(call_open)?;
-    let call_close = closed.trim_end_matches(|c: char| c.is_ascii_whitespace());
-    let between_calls = &closed[call_close.len()..];
+    let Opening { call_open, before_calls, call_close, between_calls, skip } =
+        opening(lead, call_to_call, bare)?;
     let format = ToolFormat {
         call_open: call_open.to_owned(),
         name_close: name_close.to_owned(),
@@ -180,7 +212,7 @@ fn json_object(calls: &str) -> Option<ToolFormat> {
         }
         text.extend([&format.call_open, *name, &format.name_close, *object, &format.call_close]);
     }
-    calls.starts_with(&text).then_some(format)
+    calls[skip..].starts_with(&text).then_some(format)
 }
 
 /// The calls of the probe message as the pieces of `format` write them.
@@ -211,7 +243,7 @@ fn written(format: &ToolFormat) -> String {
 }
 
 /// A conversation in which the assistant calls three tools, rendered.
-fn rendered(template: &ChatTemplate) -> Option<String> {
+fn rendered(template: &ChatTemplate, with_tools: bool) -> Option<String> {
     let call = |name: &str, arguments: Json| ToolCall {
         id: Some(format!("call_{name}")),
         name: name.to_owned(),
@@ -239,6 +271,7 @@ fn rendered(template: &ChatTemplate) -> Option<String> {
     }
     let tools: Vec<Tool> = [FIRST, SECOND, THIRD]
         .iter()
+        .take(if with_tools { 3 } else { 0 })
         .map(|name| Tool {
             name: (*name).to_owned(),
             description: "A tool.".to_owned(),
