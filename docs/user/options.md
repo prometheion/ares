@@ -405,10 +405,17 @@ devices:
 - **A load is planned against what the loaded ones hold.** Before a mixture is planned
   beside loaded ones, their tiers give up what they hold on its devices above their hot
   sets, between their steps, the coldest experts first; the load waits up to 10 s for it
-  and plans with what is free then. The log says what they gave (`plan: the tiers of
-  experts of the loaded models gave ...`).
-- **One RAM limit.** With `ram` in `[*]` and none in the models' sections, the mixtures
-  share the limit: none of them books it whole, and together they never hold more.
+  and plans with what is free then. Until the load ends the loaded ones take nothing back
+  and keep their hot sets; the new mixture fills its own slots and measures its steps on
+  them. The log says what they gave (`plan: the tiers of experts of the loaded models gave
+  ...`).
+- **One RAM limit.** With `ram` in `[*]`, the models that name no `ram` of their own share
+  what the parts of the others leave: none of them books it whole, each locks at most that,
+  and their tiers of experts and prompt caches together stay below it, whatever was loaded
+  first. A part a model names is its own whole from the start of its load to its unload.
+  The memory a model locks as it loads (its step buffers, its tables) comes out of the
+  others' tiers between their steps (at once where a model is idle): for that moment the
+  process can hold more than the limit by what the others still give back.
 
 A model of the dense pipeline beside a mixture holds what it took at its load; the
 mixture's tiers give way to it as they give way to other programs.

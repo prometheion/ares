@@ -82,6 +82,7 @@ where
     let gpu = GpuConfig {
         vram_headroom: VRAM_HEADROOM,
         ram_limit: budget.lockable(),
+        ram_shared: site.shared.is_some(),
         profile: options.step_profile.map(|steps| ares_runtime::ProfileLog {
             steps,
             top: 8,

@@ -23,6 +23,7 @@ use ares_core::units::{GIB, MIB};
 
 use super::Shared;
 use super::cgroup::Cgroup;
+use crate::expert_store::Claim;
 
 /// What the machine has available for programs to take without swapping.
 pub trait MemorySource: Send + Sync {
@@ -494,15 +495,22 @@ impl Machine {
         self.look_as(false)
     }
 
-    /// A look for a user that has just said what it can use: what is free
-    /// now is its to take without the wait, which is for memory that others
-    /// have just given up.
-    /// The most all engines of the process may book together (`None`: no more than each one's
-    /// limit and the machine's memory): the server's `--ram` for the models that share it.
-    /// The elastic users of every engine (the tiers of experts, the prompt caches) are held
-    /// below it together, divided as always.
+    /// The most the engines that share it ([`super::PinnedRam::share_the_cap`]) may book
+    /// together (`None`: no more than each one's limit and the machine's memory): the
+    /// server's `--ram` less the parts of the models that name one, for the models that name
+    /// none. Each of them locks at most the cap, and their elastic users (the tiers of
+    /// experts, the prompt caches) are held below it together, divided as always. Engines with
+    /// limits of their own are outside it: their parts are theirs whole.
     pub fn set_cap(&self, cap: Option<u64>) {
-        self.state().cap = cap;
+        let members: Vec<Arc<Shared>> = {
+            let mut state = self.state();
+            state.cap = cap;
+            state.members.iter().filter_map(Weak::upgrade).collect()
+        };
+        for member in members.iter().filter(|m| m.shares()) {
+            member.cap_limit(cap);
+        }
+        self.look();
     }
 
     /// The cap of [`Machine::set_cap`].
@@ -510,6 +518,9 @@ impl Machine {
         self.state().cap
     }
 
+    /// A look for a user that has just said what it can use: what is free
+    /// now is its to take without the wait, which is for memory that others
+    /// have just given up.
     pub(super) fn claim(&self) -> Option<Look> {
         self.look_as(true)
     }
@@ -539,19 +550,22 @@ impl Machine {
                 Verdict::Stay if claim => held + spare.saturating_sub(band / 2),
                 Verdict::Stay => state.target.min(held + spare),
             };
-            // Under the process's cap the elastic users never take the engines' books past it.
-            if let Some(cap) = state.cap {
-                state.target = state.target.min((held + cap).saturating_sub(locked));
-            }
-            // The tiers of experts first, divided as the pool of expert tiers divides
-            // (their hot sets first, the rest by the heat of their models; evenly where no
-            // model has heat), the prompt caches with the rest.
-            let experts = crate::expert_store::divide(
+            // Under the process's cap the elastic users of the engines that share it never
+            // take their books past it together.
+            let marks: Vec<bool> = wants.iter().map(|w| w.shares).collect();
+            let capped = state.cap.map(|cap| {
+                let (held, locked) = wants
+                    .iter()
+                    .filter(|w| w.shares)
+                    .fold((0, 0), |(h, l), w| (h + w.experts_held + w.cache_held, l + w.locked));
+                ((held + cap).saturating_sub(locked), marks.as_slice())
+            });
+            let (experts, caches) = divide_engines(
                 state.target,
                 &wants.iter().map(|w| w.claim).collect::<Vec<_>>(),
+                &wants.iter().map(|w| w.cache_want).collect::<Vec<_>>(),
+                capped,
             );
-            let rest = state.target - experts.iter().sum::<u64>();
-            let caches = share(rest, &wants.iter().map(|w| w.cache_want).collect::<Vec<_>>());
             // How long a release takes is what the headroom is sized by:
             // every engine times its own, from the look that asked for it to
             // the look that finds it holding that much less.
@@ -585,6 +599,50 @@ impl Machine {
         }
         Some(look)
     }
+}
+
+/// Divides `target` among the elastic users of the engines: the tiers of experts first, as the
+/// pool of expert tiers divides (`claims`: their hot sets first, the rest by the heat of their
+/// models, evenly where no model has heat), the prompt caches with the rest (`cache_wants`).
+/// Under a cap (`capped`: the most the engines it marks may hold together, and the marks), the
+/// engines that share it get no more than that together: what they were given is divided among
+/// them again within it, and what they lose goes to the engines with limits of their own.
+fn divide_engines(
+    target: u64,
+    claims: &[Claim],
+    cache_wants: &[u64],
+    capped: Option<(u64, &[bool])>,
+) -> (Vec<u64>, Vec<u64>) {
+    let plain = |target: u64, claims: &[Claim], cache_wants: &[u64]| {
+        let experts = crate::expert_store::divide(target, claims);
+        let rest = target.saturating_sub(experts.iter().sum());
+        (experts, share(rest, cache_wants))
+    };
+    let (mut experts, mut caches) = plain(target, claims, cache_wants);
+    let Some((most, marks)) = capped else { return (experts, caches) };
+    let group = |inside: bool| -> Vec<usize> {
+        (0..claims.len()).filter(|i| marks.get(*i).copied().unwrap_or(false) == inside).collect()
+    };
+    let (inside, outside) = (group(true), group(false));
+    let given = |list: &[usize], experts: &[u64], caches: &[u64]| -> u64 {
+        list.iter().map(|i| experts[*i] + caches[*i]).sum()
+    };
+    let held = given(&inside, &experts, &caches);
+    if held <= most {
+        return (experts, caches);
+    }
+    let outside_given = given(&outside, &experts, &caches) + (held - most);
+    for (list, budget) in [(&inside, most), (&outside, outside_given)] {
+        let (e, c) = plain(
+            budget,
+            &list.iter().map(|i| claims[*i]).collect::<Vec<_>>(),
+            &list.iter().map(|i| cache_wants[*i]).collect::<Vec<_>>(),
+        );
+        for ((i, e), c) in list.iter().zip(e).zip(c) {
+            (experts[*i], caches[*i]) = (e, c);
+        }
+    }
+    (experts, caches)
 }
 
 #[cfg(test)]

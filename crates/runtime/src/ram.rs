@@ -76,8 +76,10 @@ use crate::model::ModelError;
 /// prompt cache (a prompt that finds less of itself there computes more rows,
 /// and nothing else suffers).
 struct Books {
-    /// The most the engine may lock.
+    /// The most the engine may lock: `limit_asked`, or less under the cap of the engines that
+    /// share a limit ([`Machine::set_cap`]).
     limit: u64,
+    limit_asked: u64,
     /// The step record and the read-back buffers.
     required: u64,
     /// The K/V of the context beyond VRAM, and what it will hold once the
@@ -269,6 +271,8 @@ pub(crate) struct Wants {
     /// there (`expert_store/pool.rs`): its hot set in RAM above the tier's floor, and its heat.
     pub seat: Option<Arc<PoolSeat>>,
     pub claim: Claim,
+    /// The engine shares the machine's cap ([`Machine::set_cap`]).
+    pub shares: bool,
 }
 
 pub(crate) struct Shared {
@@ -285,11 +289,23 @@ pub(crate) struct Shared {
     devices: Mutex<Vec<HostDevice>>,
     /// The tier of experts' seat in the pool of the process's expert tiers.
     seat: Mutex<Option<Arc<PoolSeat>>>,
+    /// The engine shares the cap of [`Machine::set_cap`] with the others that share it.
+    shares: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
     fn books(&self) -> MutexGuard<'_, Books> {
         self.books.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn shares(&self) -> bool {
+        self.shares.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The engine may lock at most `cap` (`None`: what it asked for), when it shares the cap.
+    pub(crate) fn cap_limit(&self, cap: Option<u64>) {
+        let mut books = self.books();
+        books.limit = cap.map_or(books.limit_asked, |cap| cap.min(books.limit_asked));
     }
 
     pub(crate) fn wants(&self) -> Wants {
@@ -304,6 +320,7 @@ impl Shared {
             heat: seat.as_ref().map_or(0.0, |seat| seat.heat()),
         };
         Wants {
+            shares: self.shares(),
             locked: books.used(),
             experts_held: books.experts.saturating_sub(books.experts_floor()),
             experts_want,
@@ -404,6 +421,7 @@ impl PinnedRam {
         let allow = if machine.is_some() { 0 } else { u64::MAX };
         let books = Books {
             limit,
+            limit_asked: limit,
             required: 0,
             context: 0,
             context_target: 0,
@@ -430,6 +448,7 @@ impl PinnedRam {
                 chunks: Mutex::new(Vec::new()),
                 devices: Mutex::new(Vec::new()),
                 seat: Mutex::new(None),
+                shares: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -447,6 +466,18 @@ impl PinnedRam {
     /// The most the engine may lock.
     pub fn limit(&self) -> u64 {
         self.books().limit
+    }
+
+    /// The engine shares its machine's cap ([`Machine::set_cap`]) with the other engines that
+    /// share it: the models of a server that name no `ram` of their own share the server's
+    /// limit. From now on it locks at most the cap, and the cap holds what its elastic users
+    /// and theirs may hold together; engines with limits of their own stay outside it.
+    pub fn share_the_cap(&self) {
+        self.shared.shares.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(machine) = &self.shared.machine {
+            self.shared.cap_limit(machine.cap());
+            machine.claim();
+        }
     }
 
     /// Bytes locked now, by everyone.
@@ -1993,10 +2024,12 @@ mod tests {
         machine.set_cap(Some(12 * GIB));
         // Each engine's own limit is the whole cap: the two share it.
         let first = sim.engine(&machine, 12 * GIB, GIB);
+        first.share_the_cap();
         tier(&first, 40 * GIB);
         let alone = first.used();
         assert!(alone <= 12 * GIB && alone + 4 * PIECE >= 12 * GIB, "{alone}");
         let second = sim.engine(&machine, 12 * GIB, 128 * MIB);
+        second.share_the_cap();
         tier(&second, 40 * GIB);
         sim.run(&machine, 2_000);
         let (a, b) = (first.used(), second.used());
@@ -2007,5 +2040,33 @@ mod tests {
         machine.set_cap(None);
         sim.run(&machine, 5_000);
         assert!(first.used() + second.used() > 16 * GIB);
+    }
+
+    #[test]
+    fn a_part_of_its_own_is_kept_from_the_engines_that_share_the_cap() {
+        let (sim, machine) = Sim::new(64 * GIB, 4 * GIB);
+        // A model without a part of its own, loaded first: the whole server limit is its.
+        let shared = sim.engine(&machine, 24 * GIB, GIB);
+        shared.share_the_cap();
+        machine.set_cap(Some(24 * GIB));
+        tier(&shared, 40 * GIB);
+        sim.run(&machine, 2_000);
+        assert!(shared.used() + 4 * PIECE >= 24 * GIB, "{}", shared.used());
+        // A model with a part of 12 GiB loads beside it: the sharing model gets what the part
+        // leaves, and the part is the other's whole, its tier grows into it.
+        machine.set_cap(Some(12 * GIB));
+        let part = sim.engine(&machine, 12 * GIB, GIB);
+        tier(&part, 40 * GIB);
+        sim.run(&machine, 2_000);
+        assert_eq!(shared.limit(), 12 * GIB);
+        assert!(shared.used() <= 12 * GIB, "{}", shared.used());
+        assert!(part.used() + 4 * PIECE >= 12 * GIB, "the part is used whole: {}", part.used());
+        // The part's model is unloaded: the server limit is the sharing model's again.
+        sim.engines.lock().unwrap().pop();
+        drop(part);
+        machine.set_cap(Some(24 * GIB));
+        sim.run(&machine, 5_000);
+        assert_eq!(shared.limit(), 24 * GIB);
+        assert!(shared.used() + 4 * PIECE >= 24 * GIB, "{}", shared.used());
     }
 }

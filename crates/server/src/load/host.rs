@@ -43,5 +43,5 @@ pub(super) fn load(options: &LoadOptions, begun: Instant) -> Result<Loaded, Load
         "the host's model (its text means nothing) started in {:.1} s",
         begun.elapsed().as_secs_f64()
     );
-    Ok(Loaded::new(runtime, name, Vec::new(), 0))
+    Ok(Loaded::new(runtime, name, Vec::new(), (0, 0)))
 }

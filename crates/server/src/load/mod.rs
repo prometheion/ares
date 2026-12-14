@@ -140,8 +140,11 @@ pub struct Loaded {
     runtime: Arc<Runtime>,
     name: String,
     held: Vec<Held>,
-    /// The most RAM the engine may use.
+    /// The most RAM the engine may use, or what it takes of a limit it shares.
     ram: u64,
+    /// Of `ram`, the ordinary memory the engine holds outside its page-locked books
+    /// ([`Unit::ordinary`]).
+    ordinary: u64,
     /// What every device had free when the model was on it, after the load.
     free_loaded: Vec<u64>,
     /// What says when the parts of the model that hold memory beside the runtime have been
@@ -197,7 +200,12 @@ fn watched(held: &[Held]) -> impl Iterator<Item = &Held> {
 }
 
 impl Loaded {
-    pub(crate) fn new(runtime: Runtime, name: String, held: Vec<Held>, ram: u64) -> Self {
+    pub(crate) fn new(
+        runtime: Runtime,
+        name: String,
+        held: Vec<Held>,
+        (ram, ordinary): (u64, u64),
+    ) -> Self {
         let free_loaded =
             held.iter().map(|h| h.device.mem_info().map_or(h.free, |memory| memory.free)).collect();
         // While the model is served, the watch over the devices' memory looks
@@ -208,7 +216,15 @@ impl Loaded {
         for h in watched(&held) {
             watch.hold(h.device.info());
         }
-        Self { runtime: Arc::new(runtime), name, held, ram, free_loaded, gone: Vec::new() }
+        Self {
+            runtime: Arc::new(runtime),
+            name,
+            held,
+            ram,
+            ordinary,
+            free_loaded,
+            gone: Vec::new(),
+        }
     }
 
     /// The unload waits for these, by name, before it counts what came back: parts of the model
@@ -395,6 +411,10 @@ impl Unit for Loaded {
         self.ram
     }
 
+    fn ordinary(&self) -> u64 {
+        self.ordinary
+    }
+
     fn unload(self: Box<Self>) {
         Loaded::unload(*self);
     }
@@ -433,10 +453,6 @@ impl Loader for DeviceLoader {
     ) -> Result<Box<dyn Unit>, LoadFailure> {
         let mut options = preset.options.load.clone();
         options.ram = site.ram;
-        // The engines of the models that share the server's limit hold no more than it together.
-        if let Some(limit) = site.shared {
-            ares_runtime::Machine::system().set_cap(Some(limit));
-        }
         let loaded = crate::names::resolve(&options).and_then(|options| {
             let mut one = |options: &LoadOptions| load_until(options, site, &self.stop);
             drafters::load(&options, self.drafters, &self.stop, &mut one)
@@ -472,6 +488,12 @@ impl Loader for DeviceLoader {
 
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// The engines of the models that share the server's limit lock no more than `room`
+    /// together; engines with parts of their own are outside it.
+    fn share_room(&self, room: Option<u64>) {
+        ram::machine().set_cap(room);
     }
 }
 

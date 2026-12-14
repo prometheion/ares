@@ -173,7 +173,8 @@ With a preset file (`--models-preset`) several models can be loaded at once. A m
 section names its `ram` books that part of the server's limit whole. Models that name none
 share what the parts leave: each takes of it for sure what it needs to run, and the tiers
 of experts and the prompt caches of all of them divide the rest, never more together than
-the limit. Two mixtures of experts divide their tiers, in RAM and in VRAM, as one pool:
+what the parts leave, whatever was loaded first (a load beside them can pass it for the
+moment the others' tiers take to give back, between their steps). Two mixtures of experts divide their tiers, in RAM and in VRAM, as one pool:
 each keeps its hot set (the fewest experts per layer that take half of the layer's use),
 and the rest goes by how much each has run lately. A mixture loaded beside another is
 planned against what the other holds: the loaded one's tiers first give up what they hold

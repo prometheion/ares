@@ -119,6 +119,7 @@ impl<A: DenseArchitecture> Session<A> {
             spin: Duration::from_millis(2),
             vram_headroom: headroom,
             ram_limit: 1 << 30,
+            ram_shared: false,
             pages,
             page_bytes: (0..model.devices())
                 .map(|d| layout.bytes_per_page(d) * u64::from(pages))

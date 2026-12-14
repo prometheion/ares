@@ -70,6 +70,10 @@ pub struct GpuConfig {
     /// limit ([`crate::SsdConfig::transit_ram`]): who names a limit for all
     /// the engine's host memory takes them off it first.
     pub ram_limit: u64,
+    /// The engine shares its machine's cap with the other engines that share it
+    /// ([`crate::Machine::set_cap`], [`PinnedRam::share_the_cap`]): a server's model that names
+    /// no `ram` of its own.
+    pub ram_shared: bool,
     /// The pool's pages, and the bytes of state they take on each device
     /// (the pages times the model's bytes per page there): reserved in the
     /// device's ledger and allocated before the model is built.
@@ -124,6 +128,7 @@ impl GpuConfig {
             spin: Duration::from_millis(2),
             vram_headroom: 256 * MIB,
             ram_limit: required_ram(model, config.max_slots) + cache_ram,
+            ram_shared: false,
             checkpoints,
             pages: config.pages,
             page_bytes: {
@@ -353,6 +358,9 @@ impl<B: Backend> GpuExecutor<B> {
             Some(machine) => PinnedRam::following(config.ram_limit, machine),
             None => PinnedRam::new(config.ram_limit),
         };
+        if config.ram_shared {
+            ram.share_the_cap();
+        }
         ram.require(required_ram(&*model, config.max_slots))?;
         // The pages of the prompt cache in RAM are locked for the device that
         // copies each share of them.

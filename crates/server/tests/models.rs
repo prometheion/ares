@@ -82,6 +82,8 @@ struct Machine {
     /// Models by name that are not there: what their fetch waits for, and how
     /// it ends.
     absent: Mutex<HashMap<String, Absent>>,
+    /// What the models without a part of their own were told they share, in order.
+    rooms: Mutex<Vec<Option<u64>>>,
 }
 
 impl Machine {
@@ -236,6 +238,10 @@ impl Loader for Loads {
 
     fn stop(&self) {
         self.0.log.lock().unwrap().push("stop".into());
+    }
+
+    fn share_room(&self, room: Option<u64>) {
+        self.0.rooms.lock().unwrap().push(room);
     }
 }
 
@@ -543,9 +549,44 @@ context = 1
     drop(w.models.acquire("c").await.unwrap());
     assert_eq!(
         w.machine.site("c"),
-        Site { beside: true, ram: Some(4), ram_is_rest: true, shared: Some(10) }
+        Site { beside: true, ram: Some(4), ram_is_rest: true, shared: Some(4) }
     );
     assert!(w.is("b", "loaded") && w.is("c", "loaded"));
+}
+
+/// A part of the server's limit that a model names is its whole, whatever was loaded first:
+/// the models without a part of their own share what the parts leave, from before the part's
+/// load until its model is unloaded.
+#[tokio::test]
+async fn a_part_of_its_own_is_kept_from_the_models_that_share_the_limit() {
+    let ini = "\
+[*]
+ram = 24
+[a]
+model = /a.gguf
+context = 1
+[b]
+model = /b.gguf
+context = 1
+ram = 12
+";
+    let w = world(ini, &[10]);
+    drop(w.models.acquire("a").await.unwrap());
+    assert_eq!(
+        w.machine.site("a"),
+        Site { beside: false, ram: Some(24), ram_is_rest: false, shared: Some(24) }
+    );
+    drop(w.models.acquire("b").await.unwrap());
+    assert!(w.is("a", "loaded") && w.is("b", "loaded"));
+    // Before b's load its part is out of what a shares.
+    assert_eq!(w.machine.rooms.lock().unwrap()[..3], [Some(24), Some(24), Some(12)]);
+    w.models.ask_unload("b").unwrap();
+    w.until("b", "unloaded").await;
+    // Before a's load and after it, before b's load and after it, after b's unload.
+    assert_eq!(
+        *w.machine.rooms.lock().unwrap(),
+        [Some(24), Some(24), Some(12), Some(12), Some(24)]
+    );
 }
 
 /// Models that name no part of the server's limit share it: each takes of it for sure only

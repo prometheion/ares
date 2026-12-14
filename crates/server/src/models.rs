@@ -76,11 +76,12 @@ pub struct Site {
     /// Whether `ram` is what the server's limit has left next to the loaded
     /// models, and not a number the preset names.
     pub ram_is_rest: bool,
-    /// The server's limit, when the model names no part of it of its own: it shares the
-    /// limit with the loaded models that name none. Their engines hold no more than it
-    /// together (`ares_runtime::Machine::set_cap`), and each takes of it for sure only what it
-    /// locks to run ([`Unit::ram`]): the tiers of experts and the prompt caches divide the rest
-    /// as they divide what the machine has.
+    /// What the models that name no part of the server's limit share of it, when this one
+    /// names none: the limit less the parts of the loaded models that name one
+    /// ([`Loader::share_room`]). Their engines hold no more than it together
+    /// (`ares_runtime::Machine::set_cap`), and each takes of it for sure only what it locks to
+    /// run ([`Unit::ram`]): the tiers of experts and the prompt caches divide the rest as they
+    /// divide what the machine has. The parts stay their models' whole.
     pub shared: Option<u64>,
 }
 
@@ -127,6 +128,15 @@ pub trait Loader: Send + Sync + 'static {
     /// model's caches afterwards is cut short), and so does a fetch. Called
     /// from any thread.
     fn stop(&self) {}
+
+    /// The models that name no `ram` of their own share `room` bytes of the server's limit
+    /// from now on: the limit less the parts of the loaded models that name one, and of the
+    /// model that loads next if it names one (`None`: the server names no limit). Their
+    /// engines lock no more than it together ([`Site::shared`]). Called before every load and
+    /// after every load and unload, from a thread that may block.
+    fn share_room(&self, room: Option<u64>) {
+        let _ = room;
+    }
 }
 
 /// A loaded model.
@@ -136,6 +146,12 @@ pub trait Unit: Send + 'static {
     /// What it takes of the server's limit: the most RAM its engine may use, or for a model
     /// that shares the limit ([`Site::shared`]) what its engine locks to run.
     fn ram(&self) -> u64;
+    /// Of [`Unit::ram`], the ordinary memory its engine holds outside its page-locked books
+    /// (the prompt cache's buffers on their way to SSD), for a model that shares the limit:
+    /// the models that share it lock that much less together.
+    fn ordinary(&self) -> u64 {
+        0
+    }
     /// Ends what still runs and gives back everything the model holds.
     /// Returns when that is done; called from a thread that may block.
     fn unload(self: Box<Self>);
@@ -254,6 +270,7 @@ struct Running {
     engine: Arc<dyn Engine>,
     flight: Arc<Flight>,
     ram: u64,
+    ordinary: u64,
 }
 
 struct Entry {
@@ -568,6 +585,8 @@ impl Shared {
             // The engine's handles above are gone; the unit's is the last.
             let _ = tokio::task::spawn_blocking(move || unit.unload()).await;
         }
+        // Its part of the server's limit, if it named one, is the others' again.
+        self.tell_room().await;
         let mut state = self.lock();
         for entry in &mut state.entries {
             // There is room that was not there: whoever waited for it plans again.
@@ -608,8 +627,43 @@ impl Shared {
             Some(own) => Ok(Site { beside, ram: Some(own), ram_is_rest: false, shared: None }),
             // Alone, the whole of a limit the operator named is as asked; beside others, the
             // model shares it with those that name no part of their own.
-            None => Ok(Site { beside, ram: Some(left), ram_is_rest: beside, shared: Some(limit) }),
+            None => Ok(Site {
+                beside,
+                ram: Some(left),
+                ram_is_rest: beside,
+                shared: self.shared_room(state, Some(index)),
+            }),
         }
+    }
+
+    /// What the models that name no `ram` of their own share of the server's limit: the limit
+    /// less the parts of the loaded models that name one, and of entry `adding` if it names
+    /// one, and less the ordinary memory of those that share it ([`Unit::ordinary`]), which
+    /// their engines' books do not see. `None` without a limit.
+    fn shared_room(&self, state: &State, adding: Option<usize>) -> Option<u64> {
+        let parts: u64 = state
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != adding)
+            .filter_map(|(_, e)| {
+                let loaded = e.loaded.as_ref()?;
+                Some(match e.preset.options.load.ram {
+                    Some(_) => loaded.ram,
+                    None => loaded.ordinary,
+                })
+            })
+            .sum();
+        let adding = adding.and_then(|i| state.entries[i].preset.options.load.ram).unwrap_or(0);
+        self.ram.map(|limit| limit.saturating_sub(parts + adding))
+    }
+
+    /// Tells the loader what the models that name no `ram` of their own share of the server's
+    /// limit now ([`Loader::share_room`]).
+    async fn tell_room(&self) {
+        let room = self.shared_room(&self.lock(), None);
+        let loader = self.loader.clone();
+        let _ = tokio::task::spawn_blocking(move || loader.share_room(room)).await;
     }
 
     /// Starts the fetch of what entry `index` needs, if it needs any: its load
@@ -672,14 +726,22 @@ impl Shared {
         true
     }
 
+    /// Loads entry `index`, and tells the loader afterwards what the models without a part of
+    /// their own share, whatever came of the load.
     async fn load(&self, index: usize) {
-        let (preset, site) = {
+        self.load_entry(index).await;
+        self.tell_room().await;
+    }
+
+    async fn load_entry(&self, index: usize) {
+        let (preset, site, room) = {
             let mut state = self.lock();
             let site = self.site(&state, index);
+            let room = self.shared_room(&state, Some(index));
             let entry = &mut state.entries[index];
             entry.phase = Phase::Loading;
             self.say(entry, None);
-            (entry.preset.clone(), site)
+            (entry.preset.clone(), site, room)
         };
         self.changed();
         let result = match site {
@@ -687,11 +749,13 @@ impl Shared {
             Ok(site) => {
                 let loader = self.loader.clone();
                 let load = move || {
+                    // A part of the limit that this model names is its whole from the start.
+                    loader.share_room(room);
                     let unit = loader.load(&preset, &site)?;
                     let engine = unit.engine();
                     // The engine's totals are read where waiting is allowed.
                     let flight = Arc::new(Flight::new(&*engine));
-                    Ok(Running { ram: unit.ram(), unit, engine, flight })
+                    Ok(Running { ram: unit.ram(), ordinary: unit.ordinary(), unit, engine, flight })
                 };
                 tokio::task::spawn_blocking(load).await.unwrap_or_else(|lost| {
                     Err(LoadFailure::Failed(format!("the load ended without a result: {lost}")))

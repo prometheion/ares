@@ -650,11 +650,17 @@ section, the section `[*]`, the built-in defaults. `ram` is the one key that
 means something else by where it stands: on the command line and in `[*]` it
 is the most RAM of the server, for all loaded models together; in a model's
 section it is that model's part of it, booked whole (`Unit::ram`). Models without
-a part share what the parts leave (`Site::shared`): each books of it only what it
-locks to run (`Budget::takes`), its engine's own limit is what the others leave at
-its load, and all engines are held below the server's limit together by the cap of
-the one watch over the machine (`Machine::set_cap`), below which the tiers of experts
-and the checkpoints are divided as without a limit. Without a limit of the server there are no
+a part share what the parts leave (`Site::shared`, the server's limit less the parts of
+the loaded models and of the one that loads): each books of it only what it locks to run
+and the ordinary memory of its prompt cache's buffers to SSD (`Budget::takes`,
+`Unit::ordinary`), its engine's own limit is what the others leave at its load and at most
+the shared room, and the engines that share it (`PinnedRam::share_the_cap`) are held below
+it together by the cap of the one watch over the machine (`Machine::set_cap`, which the
+server sets before every load and after every load and unload through
+`Loader::share_room`), below which the tiers of experts and the checkpoints are divided as
+without a limit. Engines with parts of their own stay outside the cap. The fixed bookings
+of a model that loads beside others are checked against its own limit only: the others'
+tiers make room for them at the next look, between their steps. Without a limit of the server there are no
 parts to fit: every model may hold up to its own `ram`, or all the machine
 has, and the loaded models share what the machine has available through the
 one watch over it (see "Host memory": the tiers of experts first, as one pool
