@@ -393,7 +393,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
     divides across models by it. With no profile the rules before hold. *Left*: near pages per
     layer (the kernels take one far bit per page for all layers), the locality of the
     indexer's picks measured while running (a page counts as read evenly), near pages moving at
-    run time (they are fixed at load: the far pool's slots are `page - near`), K and V on the
+    run time (they are fixed at load: the far pool's slots are `page - near`), the store planned
+    with the usage profile at open (it opens with an even split, `StorePlan::new(.., None)` in
+    `parts.rs`, and the rebalance moves it to the profile's while the model runs), K and V on the
     SSD (#210). The dense pipeline keeps K and V in VRAM (Q9 not built): it places only the
     prompt cache in RAM, behind its required memory, as before.
 
