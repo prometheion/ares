@@ -701,16 +701,18 @@ token as with every page in VRAM, K and V in `q8` and `q6`; a sequence that star
 MTP drafts over far pages).
 
 The load's near-page price (`near_price` in `crates/model/src/mixture/runtime/near.rs`, which
-decides how many pages stay in VRAM) runs on Vulkan as on CUDA, and it empties the device's
-caches before each timed launch and round of uploads (a write of 128 MiB of VRAM): the RTX 4070
+decides how many pages stay in VRAM) runs on Vulkan as on CUDA, and no timed launch or upload
+finds host memory in the device's caches: each follows a write of 128 MiB of VRAM, and a launch
+then an untimed one over the VRAM pool, which caches all it reads but the far cells. The RTX 4070
 on Vulkan keeps host memory it has read in its L2 of 36 MiB (four copies of the same 2 MiB from
 page-locked RAM ran at 73 GB/s, of 64 MiB at 25 GB/s, the link's rate), where CUDA's mapped
-memory is read over the link every time. A step reads its far cells once and the weights it reads
-after them leave none in the cache. For Qwen4-35B-A3B (K and V in `q8`) the 4070 then measures a
-far cell 82.6 ns more per layer and an expert's upload (2 MiB) 87 us on Vulkan, against 77.2 ns
-and 85 us on CUDA (14.3 ns and 28 us with the caches full); at 128k tokens the plan keeps the
-first 727 of 1028 pages in VRAM (93100 tokens), and K and V of the other 301 in RAM, 399.8 MiB at
-most.
+memory is read over the link every time; a step reads its far cells once, and the weights it
+reads after them leave none in the cache. For Qwen4-35B-A3B (K and V in `q8`) the 4070 measures
+a far cell 107.6 ns more per layer and an expert's upload (2 MiB) 87 us on Vulkan, 63.6 ns and
+87 us on CUDA (14.3 ns and 28 us on Vulkan with the caches holding the host memory); at 128k
+tokens the plan on Vulkan keeps the first 913 of 1028 pages in VRAM. A prompt of 104953 tokens
+at 128k with 711 pages near (a load before the untimed launch was added) read its far pages and
+answered (131 tokens a second for the prompt, 36.7 for 64 tokens after it).
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer

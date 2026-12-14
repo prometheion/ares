@@ -390,9 +390,9 @@ V costs a decode row's attention from page-locked RAM against VRAM (`near_price`
 `runtime/near.rs`: the decode attention of the model's geometry over a context four times
 what a row reads, once with the table naming the pool and once the same bytes in host memory,
 as `crates/cuda/examples/far_attention_bench.rs` does), and what an expert's upload takes
-there; each timed launch and round of uploads finds the device's caches emptied by a write of
-128 MiB of VRAM, as a step's far cells do (Vulkan on NVIDIA caches host memory in L2 and
-measured RAM five times too cheap without it, [vulkan.md](vulkan.md)). `plan::near_pages` weighs them: a page in RAM costs a decode row
+there; no timed launch or upload finds host memory in the device's caches (a write of 128 MiB
+of VRAM before each), as a step's far cells do not (Vulkan on NVIDIA caches host memory in L2
+and measured RAM several times too cheap without it, [vulkan.md](vulkan.md)). `plan::near_pages` weighs them: a page in RAM costs a decode row
 `128 x far_cell x layers` where the row reads all of it (a context within the indexer's dense
 limit, 2051 cells), and `dense_limit / n` of that at a context of `n`; its VRAM as expert
 slots spares a row `page bytes / expert bytes x used / count` misses (a layer's average pick

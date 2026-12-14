@@ -13,10 +13,12 @@
 //! before it where no tier does; the server prices that part (`plan::miss_price`), from what
 //! the RAM holds of the tier's want and the drive's rate.
 //!
-//! A step reads its cells once and the weights it reads after them leave none in the device's
-//! caches, so every timed launch and copy finds the caches empty ([`EVICT`]): a device that
-//! caches host memory (Vulkan on NVIDIA: the RTX 4070's L2 served a copy of 2 MiB it had read
-//! before at 73 GB/s, the link gives 25) would otherwise price RAM as near as VRAM.
+//! A step reads its far cells once and the weights it reads after them leave none in the
+//! device's caches, so no timed launch or copy finds host memory there: each follows a write
+//! of [`EVICT`] bytes of VRAM, and a launch then follows an untimed one over the VRAM pool, which
+//! caches all it reads but the far cells, as launches back to back do. A device that caches
+//! host memory (Vulkan on NVIDIA: the RTX 4070's L2 served a copy of 2 MiB it had read before
+//! at 73 GB/s, the link gives 25) would otherwise price RAM as near as VRAM.
 //!
 //! What the measurement takes: a few MiB of VRAM and of page-locked RAM and [`EVICT`] bytes of
 //! VRAM for a moment, the attention module once more, and some tens of milliseconds per device.
@@ -56,8 +58,9 @@ const ROUNDS: u32 = 3;
 
 /// The VRAM the measurement writes before each timed launch and round of copies, which leaves
 /// nothing it read before in the device's caches: more than the largest last cache of a card
-/// (the RTX 4090's L2 72 MiB, a Radeon RX 7900 XTX's Infinity Cache 96 MiB). Writing it keeps
-/// the device busy while the launch and its events are enqueued, so no gap is timed.
+/// (the RTX 4090's L2 72 MiB, a Radeon RX 7900 XTX's Infinity Cache 96 MiB). Writing it, and
+/// the untimed launch after it, keep the device busy while the timed launch and its events are
+/// enqueued, so no gap is timed.
 const EVICT: u64 = 128 << 20;
 
 /// Measures [`NearPrice`] on `device` for the attention layers of `config` with K and V in `kv`
@@ -145,31 +148,38 @@ pub fn near_price<B: MixtureGpu>(
     // SAFETY: `evict` holds `EVICT` bytes.
     let empty_caches = || unsafe { stream.fill(evict.ptr(), 1, EVICT as usize) };
     let scale = 1.0 / (geo.head_dim as f32).sqrt();
+    let args = |far: bool| AttendBuffers {
+        tables: if far { far_dev.ptr() } else { near_dev.ptr() },
+        exact_pool: DevicePtr::NULL,
+        converted_pool: pool.ptr(),
+        far_pool,
+        q: q.ptr(),
+        gate: None,
+        out: out.ptr(),
+        scratch: scratch.ptr(),
+    };
+    let near_args = args(false);
+    // SAFETY: the plan names the cells of the pages both tables name, which the pool and the
+    // host copy hold; the buffers live until the stream is synchronized.
+    let launch =
+        |args: &AttendBuffers| unsafe { kernels.attend(&stream, &geo, &buffers, args, scale) };
     let time = |far: bool| -> Result<f64, OpenError> {
-        let args = AttendBuffers {
-            tables: if far { far_dev.ptr() } else { near_dev.ptr() },
-            exact_pool: DevicePtr::NULL,
-            converted_pool: pool.ptr(),
-            far_pool,
-            q: q.ptr(),
-            gate: None,
-            out: out.ptr(),
-            scratch: scratch.ptr(),
-        };
-        // SAFETY: the plan names the cells of the pages both tables name, which the pool and
-        // the host copy hold; the buffers live until the stream is synchronized.
-        let launch = || unsafe { kernels.attend(&stream, &geo, &buffers, &args, scale) };
+        let args = args(far);
         let timed = || -> Result<f64, ares_gpu::Error> {
             for _ in 0..3 {
-                launch()?;
+                launch(&args)?;
             }
             let events = (0..LAUNCHES)
                 .map(|_| Ok((B::Event::timed(device)?, B::Event::timed(device)?)))
                 .collect::<Result<Vec<_>, ares_gpu::Error>>()?;
             for (start, stop) in &events {
+                // The caches hold all a launch reads but the far cells, as for a decode step's
+                // attention: the VRAM it reads is cached as in launches back to back, the far
+                // cells it reads once (the step's weights evict them before the next).
                 empty_caches()?;
+                launch(&near_args)?;
                 start.record(&stream)?;
-                launch()?;
+                launch(&args)?;
                 stop.record(&stream)?;
             }
             stream.synchronize()?;
