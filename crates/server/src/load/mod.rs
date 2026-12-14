@@ -655,6 +655,7 @@ pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
     {
         return Err(LoadError::Architecture(architecture));
     }
+    check_ngram_table(&gguf, options, &architecture)?;
     let tokenizer =
         ares_tokenizer::Tokenizer::from_gguf(&gguf).map_err(|e| LoadError::Model(e.to_string()))?;
     chat_options(options, &tokenizer)?;
