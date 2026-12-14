@@ -1,6 +1,6 @@
 //! What the K and V of a page in page-locked RAM cost a decode step on a device, and what an
 //! expert's upload costs there, measured when a model is loaded: the inputs of the rule that
-//! decides how many pages of K and V stay in VRAM (`plan::near_pages` in `ares-server`, #195).
+//! decides how many pages of K and V stay in VRAM (`ares_runtime::worth::near_pages`, #195, #211).
 //!
 //! The attention of an indexed layer reads, per decode row, the cells its indexer picks: up to
 //! `top_k` cells in blocks and the tail. Where those cells lie in page-locked RAM the kernels read
@@ -10,8 +10,8 @@
 //! kept in VRAM saves that for every cell of it a row reads, and takes VRAM the expert slots
 //! would have: a miss they would have spared costs an expert's upload over the same link, which
 //! is timed too, where the tier of experts in RAM holds the expert, and a read from the drive
-//! before it where no tier does; the server prices that part (`plan::miss_price`), from what
-//! the RAM holds of the tier's want and the drive's rate.
+//! before it where no tier does; the server prices that part (`ares_runtime::worth::ExpertPrices`,
+//! its `drive`), from what the RAM holds of the tier's want and the drive's rate.
 //!
 //! A step reads its far cells once and the weights it reads after them leave none in the
 //! device's caches, so no timed launch or copy finds host memory there: each follows a write

@@ -23,8 +23,7 @@
 //! devices stops beating what their VRAM would spare as expert slots there ([`Curve`]: the
 //! best a device's slots spare with so many bytes). With no heat known (a first load) every
 //! expert of a layer counts as picked as often as any, and the rule is the one the load had
-//! before (`plan::near_pages` in `ares-server`, #195): the average pick of a layer against the
-//! page.
+//! before #211 (#195): the average pick of a layer against the page.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;

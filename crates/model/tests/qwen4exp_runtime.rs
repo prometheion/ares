@@ -3813,8 +3813,8 @@ fn drafts_change_no_token_in_any_placement() {
 
 /// [`start_drafting`] (with the MTP block when `draft`, else [`start`]) with page 0 alone in
 /// VRAM: the K and V of every other page, the model's and the block's, lie in page-locked
-/// host memory, as a mixture is served where no page pays to stay in VRAM (`plan::near_pages`
-/// in `ares-server`).
+/// host memory, as a mixture is served where no page pays to stay in VRAM
+/// (`ares_runtime::worth::near_pages`).
 fn start_far(seed: u64, placement: Placement, draft: bool) -> (Runtime, Arc<Qwen4Exp>) {
     start_far_on(open_devices(placement), seed, placement, draft)
 }
