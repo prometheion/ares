@@ -40,6 +40,40 @@ async fn served_thinking(trigger: Option<&str>, close: Option<&str>) -> Router {
 
 /// The same, with a model whose replies end at the character `end`.
 async fn served_ending(trigger: Option<&str>, close: Option<&str>, end: u8) -> Router {
+    served_calling(trigger.map(tagged), close, end).await
+}
+
+/// The format of the tests' model: Qwen3.8's with blanks for its line breaks.
+fn tagged(trigger: &str) -> ToolFormat {
+    ToolFormat {
+        call_open: format!("{trigger} <function="),
+        name_close: "> ".into(),
+        param_open: "<parameter=".into(),
+        key_close: "> ".into(),
+        param_close: " </parameter> ".into(),
+        call_close: "</function> </tool_call>".into(),
+        before_calls: "  ".into(),
+        between_calls: " ".into(),
+    }
+}
+
+/// The format of Hermes' template, with blanks for its line breaks: a call is
+/// one JSON object.
+fn hermes(trigger: &str) -> ToolFormat {
+    ToolFormat {
+        call_open: format!("{trigger} {{\"name\": \""),
+        name_close: "\", \"arguments\": ".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: "} </tool_call>".into(),
+        before_calls: " ".into(),
+        between_calls: " ".into(),
+    }
+}
+
+/// The same, with a model that declares the format `tools` for its calls.
+async fn served_calling(tools: Option<ToolFormat>, close: Option<&str>, end: u8) -> Router {
     let mut config = SyntheticConfig::small(Split::Single, 1);
     config.context_length = 2048;
     config.eos = Some(u32::from(end));
@@ -50,7 +84,7 @@ async fn served_ending(trigger: Option<&str>, close: Option<&str>, end: u8) -> R
     config.context.buckets = 512;
     config.mtp_links = 7;
     config.mtp_accuracy = vec![0.9, 0.85, 0.8, 0.7, 0.6, 0.5, 0.4];
-    config.chat = trigger.map(|trigger| ChatFormat {
+    config.chat = tools.map(|tools| ChatFormat {
         thinking: close.map(|close| ThinkingFormat {
             start: "<think>".into(),
             end: close.into(),
@@ -60,16 +94,7 @@ async fn served_ending(trigger: Option<&str>, close: Option<&str>, end: u8) -> R
             effort: false,
             refused_efforts: Vec::new(),
         }),
-        tools: Some(ToolFormat {
-            call_open: format!("{trigger} <function="),
-            name_close: "> ".into(),
-            param_open: "<parameter=".into(),
-            key_close: "> ".into(),
-            param_close: " </parameter> ".into(),
-            call_close: "</function> </tool_call>".into(),
-            before_calls: "  ".into(),
-            between_calls: " ".into(),
-        }),
+        tools: Some(tools),
         system_first: true,
     });
     let model = Arc::new(SyntheticModel::new(config).unwrap());
@@ -241,6 +266,30 @@ async fn a_required_call_is_a_call_of_the_tools_with_arguments_of_their_schema()
 
     // Several calls when they are allowed: at least one, all of them valid.
     let many = json!({"tools": tools(), "tool_choice": "required", "max_tokens": 300});
+    let got = whole(&app, many).await;
+    assert!(!got.calls.is_empty(), "{got:?}");
+    if got.finish == "tool_calls" {
+        check(&got.calls);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_written_as_a_json_object_is_a_call_of_the_tools_with_arguments_of_their_schema() {
+    let app = served_calling(Some(hermes("<tool_call>")), None, b'~').await;
+    let one = json!({"tools": tools(), "tool_choice": "required", "parallel_tool_calls": false});
+    let got = reply(&app, one).await;
+    assert_eq!((got.content.as_str(), got.finish.as_str()), ("", "tool_calls"), "{got:?}");
+    assert_eq!(got.calls.len(), 1, "{got:?}");
+    check(&got.calls);
+    for name in ["set_volume", "mute"] {
+        let choice = json!({"type": "function", "function": {"name": name}});
+        let named = json!({"tools": tools(), "tool_choice": choice, "parallel_tool_calls": false});
+        let got = reply(&app, named).await;
+        assert_eq!((got.calls.len(), got.calls[0].0.as_str()), (1, name), "{got:?}");
+        check(&got.calls);
+    }
+    // Several calls when they are allowed: all of them valid.
+    let many = json!({"tools": tools(), "tool_choice": "required", "max_tokens": 400});
     let got = whole(&app, many).await;
     assert!(!got.calls.is_empty(), "{got:?}");
     if got.finish == "tool_calls" {
