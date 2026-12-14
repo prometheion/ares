@@ -768,6 +768,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
             (wanted, share),
             (held, heat.as_ref()),
         );
+        // The pool of K/V and keys is one buffer a device, under its largest (#322): the near
+        // pages yield to the keys of the context wanted, and the keys are bound beside them.
+        let largest: Vec<u64> =
+            self.devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
+        let slack = plan::pool_slack(config.n_layer);
+        let near = plan::buffer_near(&largest, &parts, wanted, near, slack);
+        let in_buffer = plan::buffer_key_pages(&largest, &parts, near, slack);
         let ram = match near {
             1 => alone,
             pages => ram_of(pages)?,
@@ -778,7 +785,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .zip(&parts)
             .map(|(floor, (kv, _))| floor + kv * u64::from(near))
             .collect();
-        let fit = plan::key_pages(&slots, &near_floors, &parts, share);
+        let fit = plan::key_pages(&slots, &near_floors, &parts, share).min(in_buffer);
         let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
@@ -798,6 +805,29 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 "; ",
             )
         };
+        if asked.is_some() && in_buffer < wanted {
+            let error = refuse(format!(
+                "--context {}: the indexer's keys of so many tokens and the K and V of the first {} \
+                 pages are one buffer on a device, larger than its largest buffer ({}); name a \
+                 smaller context",
+                plan.wanted,
+                near,
+                join(
+                    self.held
+                        .iter()
+                        .zip(&largest)
+                        .zip(&parts)
+                        .filter(|(_, (_, keys))| *keys > 0)
+                        .map(|((h, largest), _)| format!(
+                            "device {} makes no buffer over {}",
+                            h.device.ordinal(),
+                            Bytes(*largest)
+                        )),
+                    ", "
+                )
+            ));
+            return Err(short(self.site, error));
+        }
         if asked.is_some() && fit < wanted {
             let error = refuse(format!(
                 "--context {}: the devices have no room for the indexer's keys of so many tokens \

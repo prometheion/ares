@@ -179,6 +179,11 @@ that is not enough, it still places the buffer in system memory, and the log say
 
 </details>
 
+A Vulkan driver names the largest buffer it makes (`maxBufferSize`: 4 GiB on AMD's RADV and
+Intel's ANV). The engine keeps every buffer under it: the weights, the K and V, and a mixture's
+expert slots, which then lie in several buffers (the log says how many). A context whose K and V
+would pass it is refused by name.
+
 ## Peer access between cards
 
 At load the log names every link between two devices: `peer access` or `no peer access`.
