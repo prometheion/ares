@@ -1485,3 +1485,64 @@ a step at 124K, 1.49 at 384K, 3.3 ms for a window of four rows at 384K. Decode a
 store computes on the CPU (the window medians of main differ by 3.9 ms between its two runs),
 the device times do not. The reads of the contexts (342 to 427 s for 124K) move the same way and
 say nothing about the kernels.
+
+## Prompt speed: the n-gram rows and streamed experts (2026-12-14, branch `model/prompt-speed`, #304)
+
+UD-Q4_K_XL on the RTX 4070 alone (`--devices 0 --context 131072 --ram 16G`), greedy, prompts of
+4036, 33689 and 121352 tokens after a warm prompt of 5029; each run under the quiet lock
+exclusive, a fresh server and prompt cache each. Crucial P3 (QLC, no DRAM) holds the model.
+
+**Where a 4K prompt's time goes** (nsys, main + the rows' wait at layer 1, exclusive): 2463 ms
+from the first copy to the last kernel; kernels 1295 ms, uploads 643 ms (13.7 GiB at
+21.3 GiB/s), of them 440 ms with no kernel running, 728 ms with neither. About 640 ms of that
+idle time is the wait for the n-gram rows before layer 1: 16 rows a token, each a 4 KiB read
+(43652 reads for 64576 rows). A 32768-row pass waits 2.2-3.5 s for its 524288 rows (275 k
+reads), and every pass of a long prompt waits again: 11.5 s of the 121K prompt's 59.6 s.
+
+**Streaming alone** (layer L+1's RAM-held experts into transit while L computes, consumed by the
+transit rounds after the record), transit of one or two layers' misses (seconds):
+
+| run (load) | 4K | 32K | 121K |
+|---|---:|---:|---:|
+| off, 1 (9.1) | 2.45 | 17.95 | 59.56 |
+| two layers, 1 (1.1) | 2.55 | 18.34 | 58.97 |
+| one layer, 1 (5.0) | 2.45 | 18.24 | 59.99 |
+| off, 2 (7.2) | 2.50 | 17.91 | 59.32 |
+
+It streamed (the 4K prompt's misses from RAM fell from 5421 to 1397) and gained nothing: the
+trace with two layers has the same 474 ms of uploads alone. The streamed experts still waited
+for the transit rounds, each after the host saw the record and the round before had run. Two
+layers of transit took 280 VRAM slots (3640 to 3360) and brought more drive misses (32K: 327
+to 522).
+
+**The row reader's depth** (32 now; Strata reads 256 at once), streaming off, the rows' wait:
+
+| depth | 4K, ms | 32K, ms |
+|---|---:|---:|
+| 32 | 638, 616 | 2209, 2212 |
+| 128 | 491, 3634 | 404, 7950 |
+| 256 | 3244, 1503 | 323, 401 |
+
+Deeper queues are sometimes five times faster and sometimes far slower on this drive; 32 is
+steady. The depth stays.
+
+**Streamed experts in the first round** (the next layer's first round computes what arrived in
+transit, before its record reaches the host) and **the next pass's rows read ahead**, against
+main, in turn (seconds; `read ahead` has streaming off, `both` has it on with two layers of
+transit):
+
+| run (load) | 4K | 32K | 121K |
+|---|---:|---:|---:|
+| main, 1 (5.1) | 2.44 | 17.83 | 75.73 |
+| read ahead, 1 (3.4) | 7.74 | 22.79 | 51.38 |
+| both, 1 (3.3) | 2.50 | 18.29 | 53.07 |
+| main, 2 (1.8) | 2.44 | 17.83 | 59.16 |
+| read ahead, 2 (9.4) | 2.79 | 19.98 | 53.32 |
+
+The 121K prompt's later passes waited 18-40 ms for their rows instead of 2.1-3.5 s, and the
+prompt took 51-53 s against 59 s (main's first run, 76 s, waited on the drive throughout). The
+4K and 32K prompts are one pass each (the 32K one and 921 rows), so the read ahead does not
+reach them; their slower runs above waited longer for the first pass's rows (4.9 s and 7.8 s in
+the first run, the drive busy) or ran at a load of 9-24. Streaming with the first round gained
+nothing over the read ahead alone. Streaming is left out; the read ahead and the wait at
+layer 1 stay.
