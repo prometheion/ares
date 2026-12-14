@@ -385,9 +385,11 @@ green; a step that moves code changes no arithmetic and no order of launches.
     byte of each place spares a step (an expert's picks times the tier below, a page of K and V
     in VRAM by the cells a row reads of it, the prompt cache's pages by their hits and the
     recompute); the load chooses the near pages against the coldest slots of every layer from
-    the usage profile and logs the split per device and layer; the store moves VRAM slots
-    between layers by that value, plans the tier in RAM past what VRAM holds and, every 64
-    steps, gives the prompt cache what its coldest RAM slots are worth less than; the pool
+    the usage profile (each layer's slots at its own expert size) and logs why per device, and
+    the store's split per layer follows the load; the store moves VRAM slots between layers by
+    that value, plans the tier in RAM past what VRAM holds and, every 64 steps, gives the
+    prompt cache the RAM slots whose rank is worth less (the experts a layer picks a step
+    measured, so steps of several rows count); the pool
     divides across models by it. With no profile the rules before hold. *Left*: near pages per
     layer (the kernels take one far bit per page for all layers), the locality of the
     indexer's picks measured while running (a page counts as read evenly), near pages moving at
