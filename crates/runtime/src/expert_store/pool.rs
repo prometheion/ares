@@ -169,7 +169,7 @@ struct State {
 
 type Log = Arc<dyn Fn(String) + Send + Sync>;
 
-/// The pool of a process's expert tiers: see the [module documentation](self).
+/// The pool of a process's expert tiers: see the module documentation of `expert_store::pool`.
 #[derive(Default)]
 pub struct ExpertPool {
     state: Mutex<State>,
@@ -484,7 +484,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         vram.chain(ram).collect()
     }
 
-    /// The store's hot set in bytes per place ([`HOT_SHARE`] of every layer's picks by the
+    /// The store's hot set in bytes per place (`HOT_SHARE` of every layer's picks by the
     /// heat): in VRAM as far as each layer's slots there hold it, the rest in RAM, each in
     /// that tier's slots (a RAM slot with the file's blocks its read covers); at most what
     /// the elastic part of each tier can hold. A drafter's layers are not in it: their pool
