@@ -185,6 +185,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// begins without it would read far pages whose pieces nobody locked.
     pub(super) prepared: AtomicU64,
     pub(super) ram: PinnedRam,
+    /// Where the load's log lines go, when it has a log (#246: what the model says of the RAM
+    /// it gives and takes is never silent).
+    pub(super) log: Option<super::usage::Log>,
     /// Per part: its device's ordinal, and the bytes the tier of experts may
     /// hold of its memory, as the watch over the devices' memory allows
     /// (`ares_runtime::vram`); `u64::MAX` until it says. What the tier held
@@ -281,6 +284,7 @@ impl<B: MixtureGpu> Flow<B> {
             ngram_seen: AtomicU64::new(0),
             totals: Mutex::new(ExpertStats { ram_tier_bytes: ram_bytes, ..Default::default() }),
             wide: Mutex::new(WideStats::default()),
+            log: None,
             own_rows,
             lent: vec![Vec::new(); parts],
             lent_at: vec![None; parts],
@@ -487,7 +491,15 @@ impl<B: MixtureGpu> Flow<B> {
             pages.extend_from_slice(live);
             pages.get(near as usize..).unwrap_or(&[]).to_vec()
         };
-        Ok(self.lock_far(&mut feed, &far, Duration::ZERO)?.unwrap_or(0))
+        let short = self.lock_far(&mut feed, &far, Duration::ZERO)?.unwrap_or(0);
+        if short > 0
+            && let Some(log) = &self.log
+            && let kept = self.ram.context_kept()
+            && kept > 0
+        {
+            log(&kept_given_line(short, kept));
+        }
+        Ok(short)
     }
 
     /// Pool page `page` came in by a transfer: it is in use from now on,
@@ -1295,6 +1307,20 @@ impl<B: MixtureGpu> VramUser for Flow<B> {
     }
 }
 
+/// The log line of the K and V of the conversation used last (which rank above the tier of
+/// experts, #246) that the prompt cache gives up now: running requests lack `short` bytes of
+/// the RAM limit for theirs, and the tier has nothing more to give. The conversation's next turn
+/// reads its history again.
+fn kept_given_line(short: u64, kept: u64) -> String {
+    format!(
+        "running requests need {} more of the RAM limit for K and V beyond VRAM and the tier of \
+         experts has no more to give: the prompt cache gives up the K and V of the conversation \
+         used last ({} in RAM), so its next turn reads its history again",
+        Bytes(short),
+        Bytes(kept)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1323,5 +1349,13 @@ mod tests {
         assert_eq!(at, (8, t0 + s(101)));
         assert_eq!(stood_still(s(50), 8, &mut at, t0 + s(119)), s(18));
         assert_eq!(stood_still(s(70), 8, &mut at, t0 + s(139)), s(38));
+    }
+
+    /// The K and V that rank above the tier of experts are never given up silently (#246).
+    #[test]
+    fn the_line_of_the_kept_conversation_giving_way_says_how_much_and_what_it_costs() {
+        let line = kept_given_line(3 << 30, 5 << 30);
+        assert!(line.contains("3.00 GiB") && line.contains("5.00 GiB"), "{line}");
+        assert!(line.contains("reads its history again"), "{line}");
     }
 }

@@ -597,6 +597,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pass_sizes: std::mem::take(&mut build.pass_sizes),
             far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
             ordinals,
+            log: self.log.clone(),
             seat: Some(seat),
             worker_lag: self.opts.worker_lag,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
