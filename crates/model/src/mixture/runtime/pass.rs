@@ -653,10 +653,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         self.flow.far_reach() > 0
     }
 
-    /// Pauses the pass `run` (between two micro-batches, or before this part's first when the
-    /// device before paused it): it goes on where it stopped in a later step.
-    /// The rows of the n-gram table of every row of the pass, once: they must be here before
-    /// a step between the pieces asks for its own.
+    /// Waits for the rows of the n-gram table of every row of the pass, once, on a part that
+    /// holds the layer that reads them: at that layer, or before the pass pauses, because a
+    /// step between the pieces asks for its own rows.
     fn fetch_rows(&mut self, run: &mut PassRun<B>) -> Result<(), ModelError> {
         if run.fetched.is_none() && self.part.ngram_layer().is_some() {
             run.fetched = Some(self.flow.await_rows()?);
@@ -664,6 +663,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         Ok(())
     }
 
+    /// Pauses the pass `run` (between two micro-batches, or before this part's first when the
+    /// device before paused it): it goes on where it stopped in a later step.
     fn pause_pass(&mut self, mut run: PassRun<B>) -> Result<Option<Logits>, ModelError> {
         self.fetch_rows(&mut run)?;
         self.part.pass_pause();
