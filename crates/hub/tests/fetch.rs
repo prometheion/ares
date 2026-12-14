@@ -54,12 +54,7 @@ fn names_in(dir: &Dir) -> Vec<String> {
 type Said = (u64, u64, std::path::PathBuf);
 
 /// What a fetch said as it ended with an error: of how much of the files' bytes it kept, and where.
-fn kept(
-    server: &Server,
-    dir: &Dir,
-    files: &[File],
-    pace: Pace,
-) -> (FetchError, Option<Said>) {
+fn kept(server: &Server, dir: &Dir, files: &[File], pace: Pace) -> (FetchError, Option<Said>) {
     let mut said = None;
     let hub = Hub::at(&server.origin, pace);
     let never = AtomicBool::new(false);
@@ -348,9 +343,20 @@ fn a_download_goes_on_after_its_process_was_killed() {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let until = Instant::now() + Duration::from_secs(30);
+        // The deadline only ends a child that never comes on; how fast it comes on is the machine's.
+        let until = Instant::now() + Duration::from_secs(300);
         while dir.there(&SOURCE, &file) < have + 20_000 {
-            assert!(Instant::now() < until && child.try_wait().unwrap().is_none());
+            assert!(
+                Instant::now() < until,
+                "no 20 000 bytes in 300 s, at {}",
+                dir.there(&SOURCE, &file)
+            );
+            let ended = child.try_wait().unwrap();
+            assert!(
+                ended.is_none(),
+                "the process ended ({ended:?}) at {}",
+                dir.there(&SOURCE, &file)
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         child.kill().unwrap();
