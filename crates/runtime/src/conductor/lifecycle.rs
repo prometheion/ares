@@ -408,12 +408,13 @@ impl Conductor {
             _ => keep,
         };
         let Some(mut a) = self.slots[slot as usize].take() else { return };
+        let limit = self.request_limit();
         self.by_id.remove(&a.id);
         if !a.sink.is_closed() {
             if !a.emitted.is_empty() {
                 a.sink.send(Event::Text(std::mem::take(&mut a.emitted)));
             }
-            a.sink.send(Event::Done { finish, usage: a.usage() });
+            a.sink.send(Event::Done { finish, usage: a.usage(limit) });
         }
         // A fork of a decision leaves the pages it published and nothing
         // else: its state is its question's, which no later prompt starts from
@@ -458,13 +459,14 @@ impl Conductor {
     /// Ends the waiting request at index `i` of the line.
     pub(super) fn dismiss(&mut self, i: usize, finish: FinishReason) {
         let mut a = self.waiting.swap_remove(i);
+        let limit = self.request_limit();
         self.by_id.remove(&a.id);
         self.admission.remove(a.seq);
         if !a.sink.is_closed() {
             if !a.emitted.is_empty() {
                 a.sink.send(Event::Text(std::mem::take(&mut a.emitted)));
             }
-            a.sink.send(Event::Done { finish, usage: a.usage() });
+            a.sink.send(Event::Done { finish, usage: a.usage(limit) });
         }
         a.cells.release(&mut self.pool);
         self.stats.counters.requests_cancelled += 1;

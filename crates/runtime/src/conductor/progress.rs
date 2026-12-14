@@ -142,6 +142,11 @@ impl Conductor {
         (a.seq == part.seq && a.reports_progress()).then_some((part.slot, part.rows))
     }
 
+    /// Whether the planned step reads rows of a prompt.
+    pub(super) fn runs_prompt(&self) -> bool {
+        self.parts.iter().any(|part| matches!(part.kind, PartKind::Prefill { .. }))
+    }
+
     /// Tells the request of the step in flight how far the step has got, by the
     /// model's share of it, if the model says.
     pub(super) fn report_step_share(&mut self, slot: u32, rows: u32) {

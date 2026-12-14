@@ -248,6 +248,16 @@ pub(crate) struct Reader {
     gathered: Vec<u8>,
 }
 
+/// The bytes of weights the uploads of this process have written to devices ([`uploaded_bytes`]).
+static UPLOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many bytes of weights the loads of this process have uploaded to devices so far: a
+/// counter that only grows, so that a server reads the progress of a load as the difference of
+/// two readings (#312).
+pub fn uploaded_bytes() -> u64 {
+    UPLOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Reader {
     /// The uploads of a load, reading through the file mappings the process
     /// has now.
@@ -265,11 +275,13 @@ impl Reader {
     ) -> Result<(), ModelError> {
         if resident(bytes) {
             arena.write(at, bytes)?;
+            UPLOADED.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         for (i, piece) in bytes.chunks(PIECE).enumerate() {
             let read = self.files.read(piece, &mut self.staging);
             arena.write(at + (i * PIECE) as u64, read)?;
+            UPLOADED.fetch_add(read.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
