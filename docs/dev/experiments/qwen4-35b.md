@@ -1377,3 +1377,111 @@ drive for 2.1 ms a step): an earlier A B A B at loads of 4.7 to 8.5 gave 11.50, 
 (the last with the CPU computing misses at load 8.5) and the same Dense column. Same bits: the
 35B one card and two by layers and Flash-Next IQ2_XS one card, `qwen4exp_bits --serve stream`,
 every step the same bits as main.
+
+## The indexer's kernels (2026-12-13, branch `cuda/qsa-select-faster`)
+
+The selection of the cells a row past the dense limit reads (`Q4Kernels::select`) took a block of
+256 threads per row and eight radix passes of 4-bit digits, each over the row's scores in memory,
+plus a pass for the picks; the block scores (`Q4Kernels::block_scores`) read the pooled keys once
+per row. In a decode step both are latency-bound and run once per attention layer (10 in the 35B)
+and per MTP link. Now, on CUDA (Vulkan keeps its kernels):
+
+- the selection after Strata's `block_topk_reg_kernel` and `block_topk_wide_kernel`
+  (`engine/src/kernels/cuda/qsa_select.cu` at 117c554a, MIT): a block of 1024 threads per row,
+  four passes of 8-bit digits over per-warp histograms, a row's scores in registers up to 32 a
+  thread (past 32 768 blocks read again on each pass), the scores keyed as their bits plus one so
+  that 0 marks a place past the row's end; blocks of 256 threads where the rows outnumber the
+  multiprocessors (a prompt's) or where the stride of the scores is at most 8192 blocks, which 256
+  threads hold in registers (a block of 1024 threads has a floor of about 15 us however short the
+  row; nsys: 15.1 against 6.0 us of kernel time at 1024 blocks);
+- the block scores after Strata's `block_scores_multi_kernel`: a thread block scores a group of up
+  to four consecutive rows (their queries in registers), and the rows of a group that share a table
+  (a draft window's, a prompt's) read each key once; one row alone takes a kernel with one row's
+  queries, which holds more threads on a multiprocessor;
+- the 16 dot products of a key with four rows' heads summed over the warp together, by halving:
+  the same pairs and order as one warp sum at a time, 16 shuffles where there were 80;
+- the wider shapes (the dense default's 16 x 256) stage the queries of a group in shared memory,
+  which halves the thread blocks a multiprocessor holds, so they group rows only past 2^17 block
+  scores a launch; below that one row a thread block is faster on both cards.
+
+The rule, its ties (the lower block first) and the lists of ranges are the kernels' before; every
+score has the bits of one row at a time (`windows_score_and_select_as_one_row_at_a_time` holds
+them to an emulation of the kernels' order of sums, which passes on main's kernels too, at 4 x 128
+and 16 x 256, 4096 to 1 048 576 cells, windows of 1 to 8 rows).
+
+`qsa_select_bench` (in `crates/cuda/examples`), the time per layer of the block scores, the
+selection and both as a step runs them (10 layers, top_k 2048), release builds of main (311d1f15)
+and the branch, A B A B under the exclusive lock, each run started at a load below 1.5 (1.40,
+1.48, 1.41, 1.39). Microseconds, the mean of the two runs of each (they agree within a few per
+cent). The 35B's shape, 4 heads of 128, RTX 4070:
+
+| Cells | Rows | main: scores | select | both | branch: scores | select | both |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 096 | 1 | 5.8 | 14.4 | 20.2 | 5.0 | 6.2 | 11.1 |
+| 4 096 | 4 | 6.3 | 14.7 | 20.9 | 6.5 | 6.2 | 12.7 |
+| 32 768 | 1 | 11.8 | 29.2 | 40.7 | 11.7 | 15.8 | 27.1 |
+| 32 768 | 4 | 23.0 | 30.8 | 53.3 | 17.0 | 15.9 | 32.5 |
+| 131 072 | 1 | 40.3 | 87.9 | 124 | 38.9 | 23.9 | 62.0 |
+| 131 072 | 4 | 78.6 | 87.2 | 161 | 49.5 | 24.1 | 72.5 |
+| 393 216 | 1 | 114 | 224 | 328 | 112 | 77.9 | 188 |
+| 393 216 | 4 | 287 | 244 | 528 | 127 | 76.2 | 201 |
+| 786 432 | 1 | 225 | 438 | 655 | 222 | 133 | 353 |
+| 786 432 | 2 | 447 | 448 | 885 | 234 | 135 | 367 |
+| 786 432 | 4 | 591 | 459 | 1050 | 240 | 135 | 373 |
+| 786 432 | 8 | 865 | 460 | 1328 | 471 | 136 | 606 |
+
+The dense default's shape, 16 heads of 256, RTX 4070 (loads 1.46, 1.45, 1.45, 1.48):
+
+| Cells | Rows | main: scores | select | both | branch: scores | select | both |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 096 | 1 | 21.9 | 15.6 | 37.3 | 20.4 | 6.5 | 26.9 |
+| 4 096 | 4 | 28.1 | 15.7 | 43.8 | 25.3 | 6.6 | 31.9 |
+| 131 072 | 1 | 130 | 84.5 | 211 | 106 | 22.4 | 129 |
+| 131 072 | 4 | 465 | 88.0 | 548 | 382 | 23.1 | 406 |
+| 393 216 | 1 | 358 | 231 | 585 | 298 | 74.7 | 372 |
+| 393 216 | 4 | 1387 | 243 | 1631 | 1126 | 77.2 | 1209 |
+| 786 432 | 1 | 697 | 432 | 1128 | 584 | 134 | 718 |
+| 786 432 | 4 | 2794 | 457 | 3270 | 2249 | 141 | 2396 |
+
+RTX 3060, one run each (loads 1.30; 1.48 and 1.43), both kernels in microseconds:
+
+| Shape | Cells | Rows | main | branch |
+| --- | --- | --- | --- | --- |
+| 4 x 128 | 4 096 | 1 | 30.8 | 15.6 |
+| 4 x 128 | 131 072 | 4 | 292 | 126 |
+| 4 x 128 | 393 216 | 1 | 455 | 260 |
+| 4 x 128 | 393 216 | 4 | 792 | 333 |
+| 16 x 256 | 4 096 | 4 | 74.6 | 54.1 |
+| 16 x 256 | 393 216 | 1 | 1117 | 776 |
+| 16 x 256 | 393 216 | 4 | 3525 | 2685 |
+
+The selection is about three times faster from 131 072 cells on (2.9 to 3.7), the scores of a
+window of four rows 2.3 to 2.5 times at 393 216 cells and more (35B shape). One row's scores barely move: one row
+reads every key once anyway. The one shape not faster is the 35B's scores of two to four rows at
+up to 32 768 cells, 0.2 to 0.5 us slower (the four-row kernel holds fewer threads); the selection
+beside them saves 8 to 15 us. The steps of the commits, each against the one before, are in their
+messages (the scores of four rows at 786 432 cells: 591 us on main, 451 with each key read once,
+240 with the halving sums).
+
+The 35B UD-Q4_K_XL on the RTX 4070 alone, `qwen4exp_run --devices 0 --cells 401408 --ram-gib 16
+--rows 512 --text-file t620.txt --decode-at 126976,393216 --decode-steps 64 --windows 1,4
+--breakdown`, release builds of main (311d1f15) and the branch (36efaeb6; the commit after it
+changes only the wider shapes), A B A B under the exclusive lock, each run started at a load
+below 1.5 (1.02, 1.43, 1.41, 1.42; during the runs about 10, the run's own CPU computing 100 to
+150 experts a step outside VRAM). Milliseconds per step: the median of 64 decode steps, the
+median of 64 verify windows of 4 rows, and the device time of the attention per step (the
+indexer's scores and selection are part of it) in the steps timed by kind:
+
+| Run | 124K: step | attention | window of 4 | attention | 384K: step | attention | window of 4 | attention |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| main | 19.62 | 1.94 | 29.04 | 2.51 | 20.85 | 4.21 | 37.79 | 6.25 |
+| branch | 18.86 | 1.37 | 28.77 | 1.63 | 19.62 | 2.73 | 31.17 | 3.00 |
+| main | 19.79 | 1.94 | 29.74 | 2.53 | 21.25 | 4.23 | 33.91 | 6.33 |
+| branch | 19.11 | 1.37 | 28.87 | 1.64 | 19.74 | 2.73 | 29.69 | 2.95 |
+
+The attention's device time falls by what the bench says the indexer saves in 10 layers: 0.57 ms
+a step at 124K, 1.49 at 384K, 3.3 ms for a window of four rows at 384K. Decode at 384K goes from
+47 and 48 tokens/s to 51 (about 7%), at 124K by about 3.5%; the medians move with the experts the
+store computes on the CPU (the window medians of main differ by 3.9 ms between its two runs),
+the device times do not. The reads of the contexts (342 to 427 s for 124K) move the same way and
+say nothing about the kernels.

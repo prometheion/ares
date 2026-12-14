@@ -30,7 +30,8 @@
 // bits, each over the scores in memory: 0.44 ms for one row of 786 432 cells on an RTX 4070
 // (docs/dev/experiments/qwen4-35b.md, "The indexer's kernels").
 // ares_q4_select takes a block of 1024 threads per row, for a few long rows (a decode step's);
-// ares_q4_select_many 256, so that several rows share a multiprocessor (a prompt's).
+// ares_q4_select_many 256, so that several rows share a multiprocessor (a prompt's), and for
+// rows of up to 8192 blocks, which its threads hold in registers (Q4Kernels::select chooses).
 #define Q4_SEL_THREADS 1024u
 #define Q4_SEL_MANY_THREADS 256u
 #define Q4_SEL_BINS 256u

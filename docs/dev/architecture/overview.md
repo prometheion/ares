@@ -267,9 +267,10 @@ The blocks so far:
   attention's plan). On CUDA the block scores read each key once for up to
   four rows of one sequence (a draft window's, a prompt's), and the selection
   takes a block of 1024 threads per row while the rows fit on the
-  multiprocessors (256 past that), 8-bit digits, and a row's scores in
-  registers up to 32 a thread (Strata's kernels, since 2026-12-13; before, 256
-  threads, 4-bit digits and every pass over the scores in memory). Over the
+  multiprocessors (256 past that, and for rows of up to 8192 blocks), 8-bit
+  digits, and a row's scores in registers up to 32 a thread (Strata's kernels,
+  since 2026-12-13; before, 256 threads, 4-bit digits and every pass over the
+  scores in memory). Over the
   backend's `IndexerKernels`; the mixture's attention layers run on it, and
   the one Qwen4 builder will.
 - **The stream mixer** (`blocks/mixer.rs`): the read of a residual of several
