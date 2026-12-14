@@ -362,6 +362,50 @@ impl Mesh {
         Ok(())
     }
 
+    /// Enqueues on `stream` the sum of device `d`'s partial `own` and the
+    /// others' partials in its inbox, in device order (`((p0 + p1) + p2) + ...`),
+    /// into `out`: every device adds the same values in the same order and so
+    /// gets the bitwise same sum. The region of the first other device holds
+    /// the sum until the last add, which alone writes `out`, so `out` may be
+    /// `own`.
+    ///
+    /// # Safety
+    ///
+    /// `own` and `out` must address `n` f32 values on device `d`, and the
+    /// inbox the others' partials of this sum, once the work enqueued on
+    /// `stream` so far has run.
+    unsafe fn add_in_order(
+        &self,
+        d: usize,
+        stream: &Stream,
+        own: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        let member = &self.members[d];
+        let count = self.members.len();
+        let slot = u64::from(self.max_values) * 4;
+        let value = |r: usize| {
+            if r == d {
+                own
+            } else {
+                // The others in device order, as they were received.
+                let place = if r < d { r } else { r - 1 };
+                member.inbox.ptr().offset(place as u64 * slot)
+            }
+        };
+        let sum = member.inbox.ptr();
+        for r in 1..count {
+            let to = if r + 1 == count { out } else { sum };
+            let from = if r == 1 { value(0) } else { sum };
+            // SAFETY: all ranges hold `n` values on this device; `own` is
+            // written only by the last add, which reads it at most at the
+            // same places.
+            unsafe { member.kernels.add_to_f32(stream, to, from, value(r), n)? };
+        }
+        Ok(())
+    }
+
     /// Enqueues the sum of the devices' partial results: afterwards each
     /// `partials[i]`, `n` f32 values on device `i`, holds the sum of all of
     /// them. `streams[i]` is device `i`'s stream; work enqueued on it later
@@ -509,17 +553,13 @@ impl Mesh {
                 // ...and adds them only after everyone has pulled, because an
                 // add in place overwrites the partial the others pull from,
                 // and so may whatever the stream does next.
-                for (d, (member, stream)) in self.members.iter().zip(streams).enumerate() {
+                for (d, stream) in streams.iter().enumerate() {
                     for s in (0..count).filter(|s| *s != d) {
                         stream.wait_event(&self.members[s].pulled)?;
                     }
-                    let mut own = partials[d];
-                    for k in 0..count - 1 {
-                        let received = member.inbox.ptr().offset(k as u64 * slot);
-                        // SAFETY: all ranges hold `n` values on this device.
-                        unsafe { member.kernels.add_to_f32(stream, outs[d], own, received, n)? };
-                        own = outs[d];
-                    }
+                    // SAFETY: the inbox holds the others' partials; the
+                    // ranges are the caller's guarantee.
+                    unsafe { self.add_in_order(d, stream, partials[d], outs[d], n)? };
                 }
             }
             Route::Host => {
@@ -532,23 +572,20 @@ impl Mesh {
                     unsafe { stream.copy_to_host(staging.ptr, *partial, bytes)? };
                     member.ready.record(stream)?;
                 }
-                // ...and the others fetch it from there and add it.
+                // ...and the others fetch it from there and add them all.
                 for (d, (member, stream)) in self.members.iter().zip(streams).enumerate() {
-                    let mut own = partials[d];
                     for (k, s) in (0..count).filter(|s| *s != d).enumerate() {
                         let source = &self.members[s];
                         let staging = source.staging.as_ref().expect("host route has staging");
                         let received = member.inbox.ptr().offset(k as u64 * slot);
                         stream.wait_event(&source.ready)?;
                         // SAFETY: as above; the staged data is complete once
-                        // `ready` has happened. All device ranges hold `n`
-                        // values on this device.
-                        unsafe {
-                            stream.copy_from_host(received, staging.ptr, bytes)?;
-                            member.kernels.add_to_f32(stream, outs[d], own, received, n)?;
-                        }
-                        own = outs[d];
+                        // `ready` has happened.
+                        unsafe { stream.copy_from_host(received, staging.ptr, bytes)? };
                     }
+                    // SAFETY: the inbox holds the others' partials; the
+                    // ranges are the caller's guarantee.
+                    unsafe { self.add_in_order(d, stream, partials[d], outs[d], n)? };
                     member.pulled.record(stream)?;
                 }
                 // A device's stream goes on only when the others have fetched

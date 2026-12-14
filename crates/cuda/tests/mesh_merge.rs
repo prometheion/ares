@@ -1,7 +1,9 @@
 //! The merges of a tensor split on real devices: the slots and the push of the
 //! mesh with the merge kernels, against the sum computed on the host.
 //!
-//! Needs two GPUs and `ARES_TEST_CUDA=1`:
+//! Needs two GPUs and `ARES_TEST_CUDA=1`. The tests of three devices put the
+//! first card in the mesh twice, as two devices with their own buffers and
+//! streams:
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 cargo test -p ares-cuda --test mesh_merge
@@ -448,6 +450,65 @@ fn a_release_is_repeated_while_the_pushes_the_failed_device_queued_still_write_f
             queue(&mesh, other, 4);
             let ended = wait_idle(other, patience);
             assert!(ended, "device {failed}, round {round}: a push of device {other} waits");
+        }
+    }
+}
+
+/// The first card, the second, and the first again: a mesh of three devices
+/// on two cards. The kernels of the two members on the first card wait for
+/// each other on that card, which holds both (a few blocks each).
+fn three(gpus: &[Device]) -> Vec<Device> {
+    vec![gpus[0].clone(), gpus[1].clone(), gpus[0].clone()]
+}
+
+/// `Mesh::sum_f32` of three devices: every device gets the partials added in
+/// device order, pushed (few values), by the copy engine (more than a push
+/// takes) and through host memory. Before the copy routes added in device
+/// order, the third device added its own partial first and, with these
+/// values, got another sum than the others.
+#[test]
+fn three_devices_sum_in_device_order_on_every_route() {
+    let Some(gpus) = gpus() else { return };
+    let devices = three(&gpus);
+    let peers = peer_access(0, 1).unwrap().0 && peer_access(1, 0).unwrap().0;
+    let mut routes = vec![Route::Host];
+    if peers {
+        routes.push(Route::Peer);
+    }
+    const MAX: u32 = ares_cuda::PUSH_MAX_VALUES + 4096;
+    // (1e8 + 1) - 1e8 is 0 in f32, (-1e8 + 1e8) + 1 is 1: the order shows.
+    let value = |rank: usize, i: usize| match (rank, i % 3) {
+        (0, _) => 1.0e8f32,
+        (1, 0) => 1.0,
+        (1, _) => 2.5,
+        _ => -1.0e8,
+    };
+    for route in routes {
+        let mesh = Mesh::with_route(&devices, MAX, route).unwrap();
+        let streams: Vec<Stream> = devices.iter().map(|d| Stream::new(d, 0).unwrap()).collect();
+        let stream_refs: Vec<&Stream> = streams.iter().collect();
+        for n in [1000u32, MAX] {
+            let buffers: Vec<DeviceBuffer> = devices
+                .iter()
+                .enumerate()
+                .map(|(rank, device)| {
+                    let values: Vec<f32> = (0..n as usize).map(|i| value(rank, i)).collect();
+                    upload_f32(device, &values)
+                })
+                .collect();
+            let pointers: Vec<_> = buffers.iter().map(|b| b.ptr()).collect();
+            // SAFETY: each buffer holds `n` values on its device; one thread
+            // enqueues the sums.
+            unsafe { mesh.sum_f32(&stream_refs, &pointers, n).unwrap() };
+            streams.iter().for_each(|s| s.synchronize().unwrap());
+            let what = format!("{route:?}, {n} values");
+            for (rank, buffer) in buffers.iter().enumerate() {
+                let got = read_f32(buffer, n as usize);
+                for (i, v) in got.iter().enumerate() {
+                    let want = (value(0, i) + value(1, i)) + value(2, i);
+                    assert_eq!(v.to_bits(), want.to_bits(), "{what}: device {rank}, value {i}");
+                }
+            }
         }
     }
 }
