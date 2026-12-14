@@ -485,21 +485,42 @@ impl<D: SlotDevice> ExpertStore<D> {
     }
 
     /// The store's hot set in bytes per place (`HOT_SHARE` of every layer's picks by the
-    /// heat): in VRAM as far as each layer's slots there hold it, the rest in RAM, each in
-    /// that tier's slots (a RAM slot with the file's blocks its read covers); at most what
-    /// the elastic part of each tier can hold. A drafter's layers are not in it: their pool
-    /// never gives memory back.
+    /// heat): in VRAM as far as the slots of the layers' pools there hold it as planned, with
+    /// all their memory (not the slots that have memory now: a squeeze by other programs or
+    /// a load beside does not lower the floor), the rest in RAM, each in that tier's slots (a
+    /// RAM slot with the file's blocks its read covers); at most what the elastic part of
+    /// each tier can hold. A drafter's layers are not in it: their pool never gives memory
+    /// back.
     pub fn hot_set_bytes(&self, ordinals: &[u32]) -> Vec<(Place, u64)> {
         let mut vram = vec![0u64; self.devices.len()];
         let mut ram = 0u64;
+        // Per pool of VRAM: its layers' hot sets.
+        let mut pools = vec![0usize; self.vram.pools.len()];
+        let mut hot = vec![0usize; self.layers.len()];
         for (l, g) in self.layers.iter().enumerate() {
             if g.drafter {
                 continue;
             }
-            let hot = hot_set(self.heat.layer(l));
-            let in_vram = hot.min(self.vram.slots(l));
-            vram[g.device] += in_vram as u64 * self.vram.pools[self.vram.pool_of[l]].stride;
-            ram += (hot - in_vram) as u64 * self.ram.pools[self.ram.pool_of[l]].stride;
+            hot[l] = hot_set(self.heat.layer(l));
+            pools[self.vram.pool_of[l]] += hot[l];
+        }
+        for (l, g) in self.layers.iter().enumerate() {
+            if g.drafter || hot[l] == 0 {
+                continue;
+            }
+            let p = self.vram.pool_of[l];
+            let (pool_hot, pool) = (pools[p], &self.vram.pools[p]);
+            // What of the pool's hot set its slots cannot hold goes to RAM, from each layer by
+            // its part of it.
+            let beyond = pool_hot.saturating_sub(pool.slots as usize);
+            let in_ram = hot[l] as f64 * beyond as f64 / pool_hot as f64;
+            ram += (in_ram * self.ram.pools[self.ram.pool_of[l]].stride as f64) as u64;
+        }
+        for (p, pool) in self.vram.pools.iter().enumerate() {
+            let in_vram = pools[p].min(pool.slots as usize);
+            if let Some(bytes) = vram.get_mut(pool.place) {
+                *bytes += in_vram as u64 * pool.stride;
+            }
         }
         let (_, ram_most) = self.ram_bytes();
         let mut floors =

@@ -3246,6 +3246,30 @@ fn a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set() {
 }
 
 #[test]
+fn a_squeezed_vram_tier_keeps_its_hot_set_there_as_its_floor() {
+    use ares_runtime::expert_store::{ExpertPool, Place};
+    let pool = ExpertPool::new();
+    let mut rig = rig_vram_in_pieces(16, 12, 4 * SLOT_BYTES, |c| c.rebalance_every = 0);
+    // Every layer picks ten experts in every step: five are half of its picks.
+    let picks: Vec<u32> = (0..10).collect();
+    for _ in 0..64 {
+        rig.step(&[&picks, &picks, &picks]);
+    }
+    // Other programs take the device's memory: the tier gives back all it can.
+    rig.store.set_vram_target(0, 0);
+    assert!(rig.store.shrink_vram(0, Duration::from_secs(1)).unwrap() > 0);
+    rig.settle();
+    let slots: Vec<usize> = (0..LAYERS).map(|l| rig.store.slots(l).0).collect();
+    assert!(slots.iter().any(|s| *s < 5), "{slots:?}");
+    // The hot set is five experts a layer; the floor is what the planned slots hold of it,
+    // not what the squeeze left.
+    let a = pool.join("squeezed", rig.store.slot_classes(&[3]));
+    rig.store.join_pool(a.clone(), vec![3]);
+    assert_eq!(a.floor(Place::Device(3)), 5 * LAYERS as u64 * SLOT_BYTES);
+    assert_eq!(a.floor(Place::Ram), 0);
+}
+
+#[test]
 fn a_vram_tier_that_starts_with_pieces_without_memory_grows_into_them() {
     let dir = Scratch::new();
     let gguf = model(&dir);
