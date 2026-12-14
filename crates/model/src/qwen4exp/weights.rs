@@ -979,8 +979,9 @@ impl<'g> Weights<'g> {
     /// The tensors by role of a dense model, which the dense pipeline reads: every layer's
     /// stream mixers, its recurrent or attention part with the indexer, and its dense
     /// feed-forward part, and the mixer in front of the head. A layer with experts, or the
-    /// n-gram block, is refused by name ([`Error::NotDense`]). The MTP block is not among them
-    /// yet: its adapter for the dense pipeline is still to come (pipelines.md, Q7).
+    /// n-gram block, is refused by name ([`Error::NotDense`]). The MTP block is not among them:
+    /// `Architecture::tensors` adds it (`DraftBlock::Streams`), and the dense pipeline runs it as
+    /// a part of one layer of the model's kind (`dense/part/block.rs`, pipelines.md, Q7).
     pub fn dense_tensors(self) -> Result<crate::dense::Tensors<'g>> {
         use crate::dense::Tensors;
         if self.ngram_table.is_some() || self.layers.iter().any(|l| l.ngram.is_some()) {
