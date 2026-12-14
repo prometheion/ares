@@ -578,15 +578,14 @@ product with them decodes each weight as ggml does and sums in f32
   a layer of such types, also for those VRAM holds, and the staging beside them
   (`Layout::ram_wanted`); the floor of 64 MiB hid this for small models until #292 made the
   floor the store's own. Where it cannot (every miss streamed, or the expert only on the
-  drive), a wide step whose rows pick it fails with an error
-  that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
-  where it computed infinities before (#76). The refusal takes the engine down, not only the
-  request: the picks are known only on the device in the middle of the step, and the runtime
-  treats every error of a step as a failure of the devices (`Conductor::fail`: every running
-  and waiting request ends with the error, and every later request is refused with it until
-  the server is restarted). Before, the rows of that request got infinite or NaN logits and
-  the server served on. A path for the rest (the decode kernels eight rows at a time) is not
-  built; no file in use has float experts.
+  drive), no round of the wide step computes the expert, and the sequences whose rows picked
+  it end with an error that names the expert, its layer and its largest weight (`misses.rs`,
+  `Misses::beyond`, a `SequenceFault` each through `Feed::fault`), where it computed
+  infinities before (#76). Only their requests end: the step goes on for the others, and the
+  engine serves on (`a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request`). Until
+  2026-12-14 the refusal failed the step, and the runtime took every error of a step for a
+  failure of the devices (`Conductor::fail`). A path for the rest (the decode kernels eight
+  rows at a time) is not built; no file in use has float experts.
 - *The router* stays F32 as the files store it; a router in another type is decoded to F32
   once at load (the draft block's file has BF16), four bytes a weight.
 - *The n-gram table* may be of any type whose block divides its rows of 160 values (the

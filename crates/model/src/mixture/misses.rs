@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use ares_runtime::SequenceFault;
 use ares_runtime::expert_store::{WideCpu, WidePick};
 
 use super::Error;
@@ -266,33 +267,24 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     rounds_ended: Option<Instant>,
 }
 
-/// Fails the step when one of `experts` of store layer `at` (model layer `layer`) has a weight
-/// the many-row kernels cannot hold: they hold a float expert's weights as f16, and a weight
-/// beyond 65504 would be an infinity there (#76). The store finds such an expert when it reads
-/// it ([`ares_runtime::expert_store::ExpertStore::check_values`]); steps of up to eight rows
-/// (the decode kernels) and the CPU compute it as stored, and a wide step gives it to the CPU's
-/// share where the store has a CPU half and the expert lies in the RAM tier (#166). What is
-/// left is refused: the runtime takes a step's error for a failure of the devices
+/// What a wide step leaves of the experts of store layer `at` (model layer `layer`) that have a
+/// weight the many-row kernels cannot hold: they hold a float expert's weights as f16, and a
+/// weight beyond 65504 would be an infinity there (#76). The store finds such an expert when it
+/// reads it ([`ares_runtime::expert_store::ExpertStore::check_values`]); steps of up to eight
+/// rows (the decode kernels) and the CPU compute it as stored, and a wide step gives it to the
+/// CPU's share where the store has a CPU half and the expert lies in the RAM tier (#166). What
+/// is left is computed by no round, and the sequences whose rows picked it end with an error
+/// that names it (a [`SequenceFault`] each, `Feed::fault`): the step goes on for the others
 /// (`docs/dev/architecture/flash-next.md`, "Experts in a float type").
-fn refuse_beyond<B: MixtureGpu>(
-    feed: &Feed<B>,
-    at: usize,
-    layer: usize,
-    mut experts: impl Iterator<Item = u32>,
-) -> Result<(), Error> {
-    let Some((expert, largest)) =
-        experts.find_map(|e| feed.store.beyond_range(at, e).map(|largest| (e, largest)))
-    else {
-        return Ok(());
-    };
-    Err(Error::invalid(format!(
-        "expert {expert} of layer {layer} has a weight of magnitude {largest:e}, beyond the \
-         range of f16 (65504) in which the many-row kernels of a step of more than {} rows hold \
-         a float expert's weights; steps of up to {} rows compute it as stored, and so does the \
+fn beyond_message(expert: u32, layer: usize, largest: f32) -> String {
+    format!(
+        "expert {expert} of layer {layer} has a weight of magnitude {largest:e}, beyond the range \
+         of f16 (65504) in which the many-row kernels of a step of more than {} rows hold a \
+         float expert's weights; steps of up to {} rows compute it as stored, and so does the \
          CPU where the expert is in the RAM tier",
         ares_gpu::MAX_BATCH,
         ares_gpu::MAX_BATCH,
-    )))
+    )
 }
 
 impl<B: MixtureGpu> Misses<B> {
@@ -435,8 +427,8 @@ impl<B: MixtureGpu> Misses<B> {
                     let picked = |e: &u32| counts[*e as usize] > 0 && owned(*e);
                     let all = 0..counts.len() as u32;
                     // An expert beyond f16 is in no round of the device: the CPU's share takes
-                    // it where it can (`ExpertStore::wide_split`), the rounds that would bring it
-                    // refuse it.
+                    // it where it can (`ExpertStore::wide_split`); the rounds that would bring it
+                    // leave it out and end the sequences that picked it (`Misses::beyond`).
                     self.stats.layers = 1;
                     self.stats.picked = all.clone().filter(picked).count() as u64;
                     self.missing =
@@ -514,10 +506,13 @@ impl<B: MixtureGpu> Misses<B> {
                     }
                     self.stats.bring_wait += self.since.elapsed();
                     let model_layer = part.layer_range().start + self.layer;
-                    refuse_beyond(feed, self.at, model_layer, self.arrived.iter().map(|a| a.0))?;
+                    let left =
+                        self.beyond(feed, env, model_layer, self.arrived.iter().map(|a| a.0));
                     let mut table = vec![0u64; self.resident.len()];
                     for (expert, slot) in self.arrived.drain(..) {
-                        table[expert as usize] = feed.transit_address(self.at, slot);
+                        if !left.contains(&expert) {
+                            table[expert as usize] = feed.transit_address(self.at, slot);
+                        }
                         self.in_round.push(expert);
                     }
                     self.computed += self.in_round.len();
@@ -540,9 +535,9 @@ impl<B: MixtureGpu> Misses<B> {
                     }
                     self.stats.bring_wait += self.since.elapsed();
                     let model_layer = part.layer_range().start + self.layer;
-                    refuse_beyond(feed, self.at, model_layer, batch.iter().copied())?;
+                    let left = self.beyond(feed, env, model_layer, batch.iter().copied());
                     let mut table = vec![0u64; self.resident.len()];
-                    for expert in batch {
+                    for expert in batch.iter().filter(|e| !left.contains(e)) {
                         if let Some(slot) = feed.store.vram_slot(self.at, *expert) {
                             table[*expert as usize] = part.slot_address(self.layer, slot);
                         }
@@ -603,6 +598,44 @@ impl<B: MixtureGpu> Misses<B> {
         feed.layer_done(self.part, self.layer + 1, &self.stats)?;
         self.stage = Stage::Done;
         Ok(Progress::Done)
+    }
+
+    /// Of `experts`, those beyond the range of f16 ([`beyond_message`]): no round computes them,
+    /// and the sequences whose rows picked one end with its error (`Feed::fault`); a row that
+    /// lies in no segment of the step ends every sequence of the step.
+    fn beyond(
+        &self,
+        feed: &Feed<B>,
+        env: &StepEnv<'_, B>,
+        layer: usize,
+        experts: impl Iterator<Item = u32>,
+    ) -> Vec<u32> {
+        let beyond: Vec<(u32, f32)> =
+            experts.filter_map(|e| feed.store.beyond_range(self.at, e).map(|l| (e, l))).collect();
+        if beyond.is_empty() {
+            return Vec::new();
+        }
+        let record = match &self.span {
+            Some(span) => span.record(),
+            None => self.source.record(self.layer),
+        };
+        let top_k = feed.layout().shapes[self.at].top_k as usize;
+        let ids = &record[16..16 + 4 * top_k * self.rows as usize];
+        for (p, id) in ids.as_chunks::<4>().0.iter().enumerate() {
+            let expert = u32::from_le_bytes(*id);
+            let Some((_, largest)) = beyond.iter().find(|(b, _)| *b == expert) else { continue };
+            let row = (p / top_k) as u32;
+            let message = beyond_message(expert, layer, *largest);
+            match env.segments.iter().find(|s| (s.row0..s.row0 + s.n_rows).contains(&row)) {
+                Some(segment) => feed.fault(SequenceFault::new(segment.slot, message)),
+                None => {
+                    for segment in env.segments {
+                        feed.fault(SequenceFault::new(segment.slot, message.clone()));
+                    }
+                }
+            }
+        }
+        beyond.iter().map(|(e, _)| *e).collect()
     }
 
     /// Takes the misses the cost model gives the CPU out of `self.missing` and returns their

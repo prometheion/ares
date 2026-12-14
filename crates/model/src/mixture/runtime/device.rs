@@ -613,6 +613,11 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
     }
 
     fn sequence_faults(&mut self, out: &mut Vec<SequenceFault>) {
+        // The wide steps' faults are the feed's, which every part shares: the first part asked
+        // takes them.
+        for fault in self.flow.lock_feed().take_faults() {
+            SequenceFault::add_to(&mut self.faults, fault);
+        }
         out.append(&mut self.faults);
     }
 

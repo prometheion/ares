@@ -490,6 +490,8 @@ pub(super) struct Feed<B: MixtureGpu = Cuda> {
     layout: Layout,
     used: u32,
     rows: u32,
+    /// The sequences a wide step could not compute as asked ([`Feed::fault`]).
+    faults: std::sync::Mutex<Vec<ares_runtime::SequenceFault>>,
     /// Per part: the layers of the running step whose route records were
     /// handed to the store.
     followed: Vec<usize>,
@@ -548,6 +550,18 @@ struct FeedPrune<B: MixtureGpu = Cuda> {
 }
 
 impl<B: MixtureGpu> Feed<B> {
+    /// Ends the sequence of `fault.slot` after the step, for the first fault found in it
+    /// (`ares_runtime::DeviceModel::sequence_faults`): the step goes on for the others.
+    pub(super) fn fault(&self, fault: ares_runtime::SequenceFault) {
+        let mut faults = self.faults.lock().unwrap_or_else(|e| e.into_inner());
+        ares_runtime::SequenceFault::add_to(&mut faults, fault);
+    }
+
+    /// The faults of [`Feed::fault`] since the last call.
+    pub(super) fn take_faults(&self) -> Vec<ares_runtime::SequenceFault> {
+        std::mem::take(&mut *self.faults.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub(super) fn new(
         store: ExpertStore<Slots<B>>,
         boards: Vec<Arc<Board<B>>>,
@@ -573,6 +587,7 @@ impl<B: MixtureGpu> Feed<B> {
             layout,
             used,
             rows: 0,
+            faults: std::sync::Mutex::new(Vec::new()),
             groups: Vec::new(),
             wide: WideStats::default(),
             mtp: false,

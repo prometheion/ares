@@ -4689,3 +4689,81 @@ fn a_sequence_the_model_finds_misplaced_ends_its_request_alone() {
         }
     }
 }
+
+/// A wide step whose rows pick a float expert beyond the range of f16 where no CPU share can
+/// take it (every miss streamed, `Serve::Stream`) ends the requests whose rows picked it, with
+/// an error that names the expert, and only those (#166, with #291's sequence faults): the
+/// engine goes on, and the next request answers as alone. Until 2026-12-14 the refusal failed
+/// the step and took the engine down. Every expert of layer 0 has a down weight of 70144
+/// (BF16 0x4789), so every row of a wide step picks one: a request beside the wide one either
+/// answers as alone (its steps had up to eight rows) or ends with the same error (its rows
+/// were in the wide step).
+#[test]
+fn a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request() {
+    if !enabled() {
+        return;
+    }
+    let mut synthetic = model(43);
+    synthetic.shape.expert_ff = 64;
+    let mut bytes = synthetic.bytes_with_experts(GgmlType::BF16, GgmlType::BF16);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-beyond.gguf");
+    {
+        std::fs::write(&path, &bytes).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        let info = gguf.tensor("blk.0.ffn_down_exps.weight").expect("layer 0 has experts");
+        let per_expert = (info.size as usize) / c.experts().count;
+        for expert in 0..c.experts().count {
+            let at = info.offset as usize + expert * per_expert;
+            bytes[at..at + 2].copy_from_slice(&0x4789u16.to_le_bytes());
+        }
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let n_layer = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_layer;
+    let short = prompt(6, 31);
+    let wide = prompt(40, 32);
+    for placement in placements() {
+        let devices = open_devices(placement);
+        let mut opts = options(placement, n_layer, 16, MAX_ROWS, 64);
+        opts.part.max_slots = 3;
+        opts.serve = Serve::Stream;
+        let gguf = Gguf::open(&path).unwrap();
+        let inner = Arc::new(
+            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+        );
+        let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: 3,
+            ..RuntimeConfig::default()
+        };
+        let mut gpu = GpuConfig::new(&config, &*model);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom = 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        let alone = ask(&runtime, 1, &short, 8);
+        let beside = submit(&runtime, 10, &short, 8);
+        let failed = submit(&runtime, 11, &wide, 4);
+        let failed = failed.recv_timeout(Duration::from_secs(300)).expect("an end in time");
+        let beside = beside.recv_timeout(Duration::from_secs(300)).expect("an answer");
+        let next = ask(&runtime, 20, &short, 8);
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        assert_eq!(runtime.failure(), None, "{placement:?}: the engine failed");
+        runtime.shutdown();
+        let error = failed.expect_err("the wide request ends");
+        eprintln!("BEYOND {placement:?}: {error}; beside {beside:?}, next {next:?}");
+        assert!(
+            error.contains("of layer 0") && error.contains("beyond the range of f16"),
+            "{error}"
+        );
+        match beside {
+            Ok(beside) => {
+                assert_eq!(beside, alone, "{placement:?}: beside the ended request");
+                assert_eq!(counters.requests_faulted, 1, "{placement:?}");
+            }
+            Err(e) => assert!(e.contains("beyond the range of f16"), "{placement:?}: {e}"),
+        }
+        assert_eq!(next, alone, "{placement:?}: the next request");
+    }
+}
