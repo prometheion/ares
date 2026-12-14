@@ -1,9 +1,9 @@
 # Quickstart
 
-Ares serves GGUF models on one or two NVIDIA cards under Linux, over the OpenAI
-and Anthropic HTTP APIs; other GPUs (AMD, Intel, other NVIDIA classes) run the
-dense `qwen35` models on one device through Vulkan. This page goes from the
-source to a first answer.
+Ares serves GGUF models on one or a few GPUs under Linux, over the OpenAI and
+Anthropic HTTP APIs: NVIDIA cards of the tested classes through CUDA, other GPUs
+(AMD, Intel, other NVIDIA classes) through Vulkan ([hardware.md](hardware.md)).
+This page goes from the source to a first answer.
 
 ## What you need
 
