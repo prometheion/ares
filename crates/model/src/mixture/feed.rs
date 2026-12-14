@@ -280,11 +280,16 @@ impl Layout {
             .zip(&self.shapes)
             .map(|(spec, shape)| ram_slot(shape, block) as f64 / spec.slot_bytes.max(1) as f64)
             .fold(1.0, f64::max);
-        let n_layer = self.model_layers().len() / self.per_layer.max(1);
-        let floats: u64 = (0..n_layer)
-            .map(|layer| &self.shapes[self.store_layer(0, layer)])
-            .filter(|shape| checked_float(shape.gate_ty) || checked_float(shape.down_ty))
-            .map(|shape| shape.n_experts as u64 * ram_slot(shape, block))
+        // Every store layer of such a layer: under a tensor split each device's share of the
+        // layer has its own CPU share, which reads its own slots of the expert.
+        let floats: u64 = self
+            .specs
+            .iter()
+            .zip(&self.shapes)
+            .filter(|(spec, shape)| {
+                !spec.drafter && (checked_float(shape.gate_ty) || checked_float(shape.down_ty))
+            })
+            .map(|(_, shape)| shape.n_experts as u64 * ram_slot(shape, block))
             .sum();
         // Staging comes out of the tier too: beside slots for every float expert it is more
         // than the sixteenth above leaves.
@@ -1449,10 +1454,13 @@ mod tests {
         config.drafter_rounds = layout.per_layer;
         size_transit(&mut config, &layout, &placement, block, 1, None, &[GIB, GIB]);
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None).unwrap();
+        // Under the tensor split each device's share of a layer has its own CPU share, which
+        // reads its own slots: each has a slot for every expert.
         for layer in 0..c.n_layer {
-            let ram: usize =
-                (0..layout.per_layer).map(|d| plan.slots(layout.store_layer(d, layer)).1).sum();
-            assert!(ram >= c.experts().count, "layer {layer}: {ram} slots in RAM");
+            for d in 0..layout.per_layer {
+                let ram = plan.slots(layout.store_layer(d, layer)).1;
+                assert!(ram >= c.experts().count, "layer {layer} device {d}: {ram} slots in RAM");
+            }
         }
     }
 
