@@ -562,7 +562,7 @@ impl Machine {
             });
             let (experts, caches) = divide_engines(
                 state.target,
-                &wants.iter().map(|w| w.claim).collect::<Vec<_>>(),
+                &wants.iter().map(|w| w.claim.clone()).collect::<Vec<_>>(),
                 &wants.iter().map(|w| w.cache_want).collect::<Vec<_>>(),
                 capped,
             );
@@ -635,7 +635,7 @@ fn divide_engines(
     for (list, budget) in [(&inside, most), (&outside, outside_given)] {
         let (e, c) = plain(
             budget,
-            &list.iter().map(|i| claims[*i]).collect::<Vec<_>>(),
+            &list.iter().map(|i| claims[*i].clone()).collect::<Vec<_>>(),
             &list.iter().map(|i| cache_wants[*i]).collect::<Vec<_>>(),
         );
         for ((i, e), c) in list.iter().zip(e).zip(c) {

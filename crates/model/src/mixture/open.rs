@@ -227,6 +227,9 @@ pub struct PartReport {
     /// Bytes of expert slots, and how many slots that is.
     pub slots: u64,
     pub n_slots: usize,
+    /// The VRAM slots the expert store planned for each of the part's layers, from the first:
+    /// the split the load log names.
+    pub layer_slots: Vec<usize>,
     /// Bytes of recurrent state per sequence.
     pub state_per_slot: u64,
     /// Bytes of K, V and pooled keys per 1000 cells, and of the keys alone.
@@ -256,13 +259,13 @@ pub struct PartReport {
 }
 
 impl PartReport {
-    /// The report of `part`, the `index`-th, with `n_slots` expert slots of
-    /// `slots` bytes and what `ledger` has booked on its device.
+    /// The report of `part`, the `index`-th, with expert slots of `slots` bytes, `layer_slots`
+    /// of them for each of its layers, and what `ledger` has booked on its device.
     pub(super) fn of<B: MixtureGpu>(
         part: &Part<B>,
         index: usize,
         slots: u64,
-        n_slots: usize,
+        layer_slots: Vec<usize>,
         ledger: &Ledger,
     ) -> Self {
         let per_1000 = |bytes: u64| bytes * 1000 / u64::from(ENTRY_CELLS);
@@ -273,7 +276,8 @@ impl PartReport {
             layers: part.layer_range(),
             weights: part.weight_bytes(),
             slots,
-            n_slots,
+            n_slots: layer_slots.iter().sum(),
+            layer_slots,
             state_per_slot: part.state_bytes_per_slot(),
             kv_per_1000: per_1000(part.page_bytes()),
             keys_per_1000: per_1000(part.key_page_bytes()),

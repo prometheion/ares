@@ -1328,7 +1328,6 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         _p: DevicePtr,
         _x: DevicePtr,
         _slot: PushSlot,
-        _own_first: bool,
         _n_rows: u32,
         _d: u32,
         _norm: MergeNorm,

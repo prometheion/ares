@@ -65,9 +65,8 @@ fn simulate(
         if pass % 32 == 31 {
             heat.decay();
             if let Some(rule) = by_need.filter(|_| pass % 256 == 255) {
-                let needs: Vec<LayerNeed> = (0..LAYERS)
-                    .map(|l| LayerNeed { heat: heat.layer(l), expert_bytes: 1 })
-                    .collect();
+                let needs: Vec<LayerNeed> =
+                    (0..LAYERS).map(|l| LayerNeed::new(heat.layer(l), 1)).collect();
                 let next = split_slots(&needs, budget, Some(&slots), &rule);
                 moved += next.iter().zip(&slots).map(|(a, b)| a.abs_diff(*b)).sum::<usize>() / 2;
                 resize(&mut tiers, &slots, &next, &heat);
@@ -163,9 +162,8 @@ fn run_with_a_broker(
             // A new budget is acted on at once; the profile is looked at every 256 passes.
             let changed = budget != slots.iter().sum::<usize>() as u64;
             if changed || pass % 256 == 255 {
-                let needs: Vec<LayerNeed> = (0..LAYERS)
-                    .map(|l| LayerNeed { heat: heat.layer(l), expert_bytes: 1 })
-                    .collect();
+                let needs: Vec<LayerNeed> =
+                    (0..LAYERS).map(|l| LayerNeed::new(heat.layer(l), 1)).collect();
                 let next = split_slots(&needs, budget, Some(&slots), &rule);
                 let all = next.iter().zip(&slots).map(|(a, b)| a.abs_diff(*b)).sum::<usize>();
                 let asked = (budget as usize).abs_diff(slots.iter().sum::<usize>());

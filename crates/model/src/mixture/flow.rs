@@ -60,6 +60,10 @@ pub(super) const LEAD_LAYERS: usize = 6;
 /// before the device threads leave it.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// Steps between two weighings of the tier of experts' RAM against the prompt cache's
+/// ([`Flow::weigh_ram`]).
+const WEIGH_EVERY: usize = 64;
+
 /// How often a failed step lets the kernels go that wait for the other device
 /// ([`Flow::release_waiters`]).
 const RELEASE_EVERY: Duration = Duration::from_micros(200);
@@ -118,6 +122,8 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// The step the store has begun, and how many parts have ended it.
     pub(super) begun: AtomicU64,
     pub(super) finished: AtomicUsize,
+    /// Steps since the tier of experts last weighed its RAM against the prompt cache's (#211).
+    pub(super) worth_steps: AtomicUsize,
     /// Set by a part whose step failed, so that the others give up.
     pub(super) failed: AtomicBool,
     /// Uploads and reads the store had finished the last time anyone looked.
@@ -267,6 +273,7 @@ impl<B: MixtureGpu> Flow<B> {
             followed: (0..parts).map(|_| AtomicUsize::new(0)).collect(),
             begun: AtomicU64::new(0),
             finished: AtomicUsize::new(0),
+            worth_steps: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             uploads_seen: AtomicU64::new(0),
             stall,
@@ -926,6 +933,27 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
+    /// Every [`WEIGH_EVERY`] steps, the tier of experts weighs its RAM slots against what a
+    /// byte of the prompt cache spares (#211, `ExpertStore::ram_reach`): the books hold it to
+    /// the slots worth more, and it gives what is above that back at once. The prompt cache
+    /// takes the room; it still gives way first when required memory needs room.
+    fn weigh_ram(&self, feed: &mut Feed<B>) -> Result<(), ModelError> {
+        if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < WEIGH_EVERY {
+            return Ok(());
+        }
+        self.worth_steps.store(0, Ordering::Release);
+        self.ram.set_experts_worth(feed.store.ram_reach(self.ram.cache_worth()));
+        let allowance = self.ram.experts_allowance();
+        if feed.store.ram_bytes().0 > allowance {
+            feed.store.set_ram_target(allowance);
+            feed.store.shrink_ram(Duration::ZERO).map_err(|e| invalid(e.to_string()))?;
+            if feed.store.ram_at_floor() {
+                self.ram.experts_floor(feed.store.ram_bytes().0);
+            }
+        }
+        Ok(())
+    }
+
     /// A part has ended its step on the device: the last of them ends it for
     /// the store, unless it only drafted (`store` false).
     pub(super) fn finish(&self, store: bool) -> Result<(), ModelError> {
@@ -945,6 +973,7 @@ impl<B: MixtureGpu> Flow<B> {
                     feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 }
                 feed.end_step()?;
+                self.weigh_ram(&mut feed)?;
                 // What the tier gave up at the end of this step is unlocked
                 // here, where every device has ended the step and none has
                 // begun the next.

@@ -15,6 +15,7 @@
 //! measures what it must (`ares_model::qwen4exp::device::place`).
 
 mod tiers;
+mod value;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -35,7 +36,8 @@ use ares_model::qwen4exp::device::{
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
-use ares_runtime::expert_store::ExpertNeighbours;
+use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile};
+use ares_runtime::worth::{self, ExpertPrices};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
@@ -84,7 +86,7 @@ const TRIAL_CONTEXT: u32 = 8192;
 
 /// The bytes a load reads of the model's file at random places, where the tier of experts cannot
 /// hold what it wants, to price an expert read from the drive for the near pages of K and V
-/// ([`plan::miss_price`]): 32 reads of 1 MiB from four threads, about 10 ms on an NVMe drive and
+/// (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four threads, about 10 ms on an NVMe drive and
 /// 0.2 s on a slow one.
 const NEAR_DRIVE_READ: u64 = 32 << 20;
 
@@ -757,8 +759,16 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let held = alone.tier_held(in_ram);
         // The first pages of K and V that pay to stay in VRAM, measured on the devices, in room
         // the keys of the context wanted leave above the slots' floors as they are fitted.
-        let near = self.near(config, &placement, (&slots, &floors), &parts, (wanted, share), held);
-        let ram = match near.pages {
+        let heat = value::usage_heat(self.options, &gguf, config);
+        let near = self.near(
+            (config, &gguf),
+            &placement,
+            (&slots, &floors),
+            &parts,
+            (wanted, share),
+            (held, heat.as_ref()),
+        );
+        let ram = match near {
             1 => alone,
             pages => ram_of(pages)?,
         };
@@ -766,7 +776,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let near_floors: Vec<u64> = floors
             .iter()
             .zip(&parts)
-            .map(|(floor, (kv, _))| floor + kv * u64::from(near.pages))
+            .map(|(floor, (kv, _))| floor + kv * u64::from(near))
             .collect();
         let fit = plan::key_pages(&slots, &near_floors, &parts, share);
         let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
@@ -833,7 +843,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             Some(Ok(verdict)) => tracing::info!("plan: {}", verdict.said),
             None => {}
         }
-        let near_pages = kind.near_pages(near.pages, all);
+        let near_pages = kind.near_pages(near, all);
         let near = near_pages.unwrap_or(all);
         let far_most = far_page * u64::from(all - near);
         tracing::info!(
@@ -869,26 +879,33 @@ impl<B: MixtureGpu> Planning<'_, B> {
         })
     }
 
-    /// The first pages of K and V that stay in VRAM ([`plan::near_pages`]): measured on every
-    /// device with attention layers of the trial `placement` (`slots` and `floors` per device,
-    /// `parts` what a page takes there in K and V and in the indexer's keys), at most page 0 and
-    /// half of the room the indexer's keys of `wanted` pages leave above the slots' floors, the
-    /// keys counted at the `share` they are fitted with ([`plan::near_room`]), and logged. A
-    /// miss of the slots is priced where it is served from: the tier of experts holds `held` of
-    /// what it wants ([`plan::KvRam::tier_held`]), and where it holds less than all the drive's
-    /// rate is measured too ([`plan::miss_price`]). A device whose measurement fails keeps page
-    /// 0 alone near, and the log says why.
+    /// The first pages of K and V that stay in VRAM, by value per byte (#211,
+    /// [`ares_runtime::worth::near_pages`]): what a page spares a decode step in VRAM (measured
+    /// on every device with attention layers of the trial `placement`) against what its VRAM
+    /// spares as expert slots there, layer by layer by the usage profile's `heat` (`slots` and
+    /// `floors` per device, `parts` what a page takes there in K and V and in the indexer's
+    /// keys). At most page 0 and half of the room the indexer's keys of `wanted` pages leave
+    /// above the slots' floors, the keys counted at the `share` they are fitted with
+    /// ([`plan::near_room`]). A slot spares a pick from the tier in RAM, which holds `held` of
+    /// what it wants ([`plan::KvRam::tier_held`]); where it holds less than all, the drive's rate
+    /// is measured too and the picks it pushes out to the drive count. A slot of a layer takes
+    /// that layer's expert size in the file ([`value::layer_experts`]), and a layer keeps a
+    /// row's picks. The log says why per device, with what the last slot of a layer spares in
+    /// this model of the slots; the store's own split per layer follows the load
+    /// (`log_taken`). A device whose measurement fails keeps page 0 alone near, and the log
+    /// says why.
     fn near(
         &self,
-        config: &Config,
+        (config, gguf): (&Config, &Gguf),
         placement: &Placement,
         (slots, floors): (&[u64], &[u64]),
         parts: &[(u64, u64)],
         (wanted, share): (u32, u64),
-        held: f64,
-    ) -> plan::NearPlan {
+        (held, heat): (f64, Option<&ExpertProfile>),
+    ) -> u32 {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
         let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
+        let units = value::layer_experts(gguf, config, expert);
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
@@ -918,109 +935,93 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 ),
             ),
         };
-        let mut prices = Vec::new();
+        let read = config.indexer.dense_limit() as u32;
+        let mut devices = Vec::new();
+        let mut asks = Vec::new();
         let mut said = Vec::new();
         for (d, (kv, keys)) in parts.iter().enumerate().filter(|(_, (kv, _))| *kv > 0) {
             let ordinal = self.held[d].device.ordinal();
-            match near_price::<B>(&self.devices[d], config, self.asked.kv, expert) {
-                Ok(price) => {
-                    let layers = (*kv / price.layer_bytes.max(1)) as u32;
-                    let miss = plan::miss_price(price.upload, expert, held, drive_rate);
-                    // The pages whose VRAM no slot needs: the room for slots beside page 0 and
-                    // the keys holds every expert of the device's layers.
-                    let beside = slots[d].saturating_sub(kv + keys * u64::from(wanted));
-                    let free_pages = match beside.checked_sub(placement.devices[d].experts) {
-                        Some(more) => u32::try_from(1 + more / kv).unwrap_or(u32::MAX),
-                        None => 0,
-                    };
-                    said.push(format!(
-                        "device {ordinal}: a cell read from RAM costs a decode row {:.1} ns more \
-                         per layer than from VRAM ({layers} attention layers, measured over \
-                         {} cells), an expert's upload ({}) {:.0} us (measured in {} ms), a \
-                         miss {:.0} us{}",
-                        price.far_cell * 1e9,
-                        price.cells,
-                        Bytes(expert),
-                        price.upload * 1e6,
-                        price.took.as_millis(),
-                        miss * 1e6,
-                        match free_pages {
-                            0 => String::new(),
-                            n => format!(
-                                ", its slots hold every expert beside {n} pages of K and V"
-                            ),
-                        }
-                    ));
-                    prices.push(plan::NearPrice {
-                        far_cell: price.far_cell,
-                        layers,
-                        page_bytes: *kv,
-                        expert_bytes: expert,
-                        miss,
-                        free_pages,
-                    });
-                }
+            let price = match near_price::<B>(&self.devices[d], config, self.asked.kv, expert) {
+                Ok(price) => price,
                 Err(e) => {
                     tracing::warn!(
                         "plan: the price of K and V in RAM could not be measured on device \
                          {ordinal} ({e}); K and V of page 0 alone stay in VRAM"
                     );
-                    return plan::NearPlan {
-                        pages: 1,
-                        cost: 0.0,
-                        gain: 0.0,
-                        free: 0,
-                        pays_to: Some(0),
-                    };
+                    return 1;
                 }
-            }
+            };
+            let layers = (*kv / price.layer_bytes.max(1)) as u32;
+            let prices = ExpertPrices {
+                ram: price.upload,
+                drive: drive_rate.map(|rate| price.upload + expert as f64 / rate),
+            };
+            said.push(format!(
+                "device {ordinal}: a cell read from RAM costs a decode row {:.1} ns more per layer \
+                 than from VRAM ({layers} attention layers, measured over {} cells), an \
+                 expert's upload ({}) {:.0} us (measured in {} ms)",
+                price.far_cell * 1e9,
+                price.cells,
+                Bytes(expert),
+                price.upload * 1e6,
+                price.took.as_millis(),
+            ));
+            let own =
+                value::slot_asks(config, placement, d, heat, (prices, held), (expert, &units));
+            let only: Vec<_> = own.iter().map(|(_, ask)| ask.clone()).collect();
+            // The room of the slots beside page 0 and the keys of the context wanted.
+            let room = slots[d].saturating_sub(kv + keys * u64::from(wanted));
+            let kv_pages = worth::KvPages {
+                page_cells: plan::CELLS_PER_PAGE,
+                read_cells: read,
+                far_cell: price.far_cell,
+                layers,
+            };
+            devices.push(worth::NearDevice {
+                kv: kv_pages,
+                page_bytes: *kv,
+                room,
+                slots: worth::Curve::of(&only),
+            });
+            asks.push((ordinal, own, room, *kv, kv_pages));
         }
-        let pick_share = config.experts().used as f64 / config.experts().count.max(1) as f64;
-        let read = config.indexer.dense_limit() as u32;
-        let near = plan::near_pages(&prices, read, pick_share, most);
-        let free = match near.free {
-            0 | 1 => String::new(),
-            n => format!(" ({n} of them where the slots hold every expert beside them)"),
-        };
-        let verdict = match near.pays_to {
-            Some(0) if near.pages <= 1 => "so no page pays to stay in VRAM: K and V of page 0 \
-                                           alone, which the page tables name before a sequence \
-                                           writes them, stay there"
-                .to_owned(),
-            Some(0) => format!(
-                "so no page pays to stay in VRAM where the slots need its room: K and V of the \
-                 first {} pages stay there{free}",
-                near.pages
-            ),
-            Some(tokens) if near.pages < most => format!(
-                "so a page in VRAM pays up to a context of {tokens} tokens: K and V of the first \
-                 {} pages stay there{free}",
-                near.pages
-            ),
-            Some(tokens) => format!(
-                "so a page in VRAM pays up to a context of {tokens} tokens; K and V of the first \
-                 {} pages stay there{free}, {}",
-                near.pages,
+        let choice = worth::near_pages(&devices, most);
+        let verdict = if choice.pages >= most {
+            format!(
+                "K and V of the first {} pages stay in VRAM, {}",
+                choice.pages,
                 if most == wanted {
                     "all the pages of the pool"
                 } else {
                     "as many as half of the room above the slots' floors beside the indexer's \
                      keys holds"
                 }
-            ),
-            None => format!("K and V of the first {} pages stay in VRAM", near.pages),
+            )
+        } else {
+            format!(
+                "K and V of the first {} pages stay in VRAM: the next would spare a decode step \
+                 {:.1} us of attention and cost the slots {:.1} us of misses",
+                choice.pages,
+                choice.next_gain * 1e6,
+                choice.next_loss * 1e6,
+            )
         };
+        let splits = asks.iter().map(|(ordinal, own, room, kv, kv_pages)| {
+            let gain = kv_pages.gain(choice.pages.saturating_sub(1));
+            value::split_line(*ordinal, own, *room, (choice.pages, *kv, gain))
+        });
         tracing::info!(
-            "plan: near pages of K and V: {}; {drive_said}; a page in RAM costs a decode row up \
-             to {:.1} us of attention (where the row reads all of it, within {read} cells), its \
-             VRAM as expert slots spares up to {:.1} us of misses ({:.3} of a layer's experts \
-             picked a row), {verdict}",
+            "plan: near pages of K and V by value per byte: {}; {drive_said}; the slots' worth \
+             from {}; {verdict}; per device: {}",
             join(said.iter(), "; "),
-            near.cost * 1e6,
-            near.gain * 1e6,
-            pick_share,
+            if heat.is_some() {
+                "the usage profile's heat per layer"
+            } else {
+                "no usage profile yet (every expert of a layer counts as picked as often as any)"
+            },
+            join(splits, "; "),
         );
-        near
+        choice.pages
     }
 
     /// The rows of the steps for `longest` tokens in `pages` pages: a prompt
@@ -1466,6 +1467,16 @@ fn log_taken<B: MixtureGpu>(
             Bytes(h.free.saturating_sub(free)),
             Bytes(free),
         );
+        if !report.layer_slots.is_empty() {
+            // The split the store planned (`Tier::plan`: by the usage profile's heat, value per
+            // byte where a pool's slots cost the same upload), not the plan's model of it.
+            tracing::info!(
+                "device {}: the expert store's VRAM slots per layer, layers {} on: [{}]",
+                h.device.ordinal(),
+                report.layers.start,
+                join(report.layer_slots.iter().map(|n| n.to_string()), " "),
+            );
+        }
         tracing::info!(
             "device {}: {}",
             h.device.ordinal(),

@@ -77,6 +77,7 @@ mod text;
 mod timing;
 pub mod vram;
 mod watch;
+pub mod worth;
 
 pub use ares_state::Boundary;
 pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, TransferCounters};

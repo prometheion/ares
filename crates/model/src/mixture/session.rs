@@ -563,12 +563,12 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             .iter()
             .enumerate()
             .map(|(index, part)| {
-                let n_slots = part
+                let layer_slots = part
                     .layer_range()
                     .map(|l| feed.store.slots(layout.store_layer(index, l)).0)
-                    .sum();
+                    .collect();
                 let slots = self.placement.devices[index].slots;
-                PartReport::of(part, index, slots, n_slots, &self.ledgers[index])
+                PartReport::of(part, index, slots, layer_slots, &self.ledgers[index])
             })
             .collect()
     }

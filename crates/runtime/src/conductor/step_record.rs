@@ -116,6 +116,7 @@ impl Conductor {
         if observe && !self.output.paused {
             self.prices.observe(load, step_ms);
         }
+        self.tally_cache_worth();
         // The round took its chains and its rows.
         let step_ms = step_ms + chain_ms;
         let waiting = self.prompt_rows.iter().any(|rows| *rows > 0);

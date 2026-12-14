@@ -547,6 +547,7 @@ pub struct LayerKernels {
     partial_to_wire: Function,
     merge_wire: Function,
     merge_push: Function,
+    merge_push2: Function,
     conv_window: Function,
     conv_commit: Function,
     delta: DeltaKernels,
@@ -601,6 +602,7 @@ impl LayerKernels {
             partial_to_wire: module.function("ares_partial_to_wire")?,
             merge_wire: module.function("ares_merge_wire")?,
             merge_push: module.function("ares_merge_push")?,
+            merge_push2: module.function("ares_merge_push2")?,
             conv_window: module.function("ares_conv_window")?,
             conv_commit: module.function("ares_conv_commit")?,
             delta,
@@ -1709,17 +1711,18 @@ impl LayerKernels {
         unsafe { self.merge_wire.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 
-    /// `x += p + ` the peer's `p`, both rounded as the wire form `form` rounds,
-    /// then what `norm` says: the merge of two devices with peer access in one
-    /// kernel per device, for up to [`PUSH_MAX_ROWS`] rows. `slot` is this
-    /// device's [`Mesh::push`](crate::Mesh::push) of the sum and `own_first`
-    /// whether this device is the first of the two.
+    /// `x += ` the sum of every device's `p` in device order, each rounded as
+    /// the wire form `form` rounds, then what `norm` says: the merge of
+    /// devices with peer access between every two, in one kernel per device,
+    /// for up to [`PUSH_MAX_ROWS`] rows. `slot` is this device's
+    /// [`Mesh::push`](crate::Mesh::push) of the sum, which says its place.
     ///
     /// # Safety
     ///
     /// `p` and `x` must address `n_rows * d` f32 values and the buffers of
-    /// `norm` what it says, all 16-byte aligned, on the stream's device. The
-    /// peer must enqueue the same merge with its push of the same number.
+    /// `norm` what it says, all 16-byte aligned, on the stream's device. Every
+    /// other device must enqueue the same merge with its push of the same
+    /// number.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn merge_push(
         &self,
@@ -1728,14 +1731,17 @@ impl LayerKernels {
         p: DevicePtr,
         x: DevicePtr,
         slot: PushSlot,
-        own_first: bool,
         n_rows: u32,
         d: u32,
         norm: MergeNorm,
         eps: f32,
     ) -> Result<()> {
         let threads = merge_threads("merge push", d)?;
-        if n_rows > PUSH_MAX_ROWS || partial_wire_bytes(form, n_rows, d) > slot.bytes {
+        if n_rows > PUSH_MAX_ROWS
+            || n_rows > slot.n_flags
+            || threads < slot.n_flags
+            || partial_wire_bytes(form, n_rows, d) > slot.bytes
+        {
             return Err(invalid(
                 "merge push",
                 format!(
@@ -1754,13 +1760,14 @@ impl LayerKernels {
         let args = Args::new()
             .ptr(p)
             .ptr(x)
-            .ptr(slot.peer_recv)
-            .ptr(slot.peer_flags)
+            .ptr(slot.peers)
             .ptr(slot.own_recv)
             .ptr(slot.own_flags)
-            .u32(PUSH_MAX_ROWS)
+            .u64(slot.bytes)
+            .u32(slot.n_flags)
+            .u32(slot.n_peers)
+            .u32(slot.rank)
             .u32(slot.token)
-            .u32(u32::from(own_first))
             .u32(n_rows)
             .u32(d)
             .ptr(weight)
@@ -1768,9 +1775,12 @@ impl LayerKernels {
             .ptr(act)
             .f32(eps)
             .u32(mode);
-        // SAFETY: the argument list matches ares_merge_push; the slot's
-        // pointers are the mesh's buffers on this device and its peer.
-        unsafe { self.merge_push.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
+        // Two devices take the kernel whose loops over the devices are unrolled.
+        let function = if slot.n_peers == 1 { &self.merge_push2 } else { &self.merge_push };
+        // SAFETY: the argument list matches ares_merge_push and
+        // ares_merge_push2; the slot's pointers are the mesh's buffers on this
+        // device and the others.
+        unsafe { function.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 }
 

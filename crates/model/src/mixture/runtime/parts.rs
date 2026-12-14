@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use ares_core::Ledger;
 use ares_gpu::{ENTRY_CELLS, MAX_BATCH};
 use ares_runtime::expert_store::{
-    ExpertPool, ExpertStore, HostRegion, PIECE, Place, RamShrink, Serve, SlotMemory, Slots,
-    StoreError, StorePlan, VRAM_PIECE, VramShrink,
+    Balanced, ExpertPool, ExpertStore, HostRegion, PIECE, Place, RamShrink, Serve, SlotMemory,
+    Slots, StoreError, StorePlan, VRAM_PIECE, VramShrink,
 };
 use ares_runtime::{DeviceContext, DeviceModel, Model, ModelError, PinnedRam};
 
@@ -57,7 +57,7 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     slots: Vec<Option<Slots<B>>>,
     places: Vec<Vec<ExpertAt>>,
     /// Per part: the expert slots it has in VRAM, and their bytes.
-    n_slots: Vec<usize>,
+    layer_slots: Vec<Vec<usize>>,
     slot_bytes: Vec<u64>,
     flow: Option<Arc<Flow<B>>>,
     /// Whether a part holds the MTP block, and where its experts are.
@@ -105,7 +105,7 @@ impl<B: MixtureGpu> Build<B> {
             plan: None,
             slots: (0..n).map(|_| None).collect(),
             places: vec![Vec::new(); n],
-            n_slots: vec![0; n],
+            layer_slots: vec![Vec::new(); n],
             slot_bytes: vec![0; n],
             flow: None,
             mtp: false,
@@ -242,7 +242,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         )?;
 
         // This part learns where its experts are, and its peers' ports.
-        let (flow, places, lendable, mask, peers, slots, n_slots) = {
+        let (flow, places, lendable, mask, peers, slots, layer_slots) = {
             let build = self.meeting.lock();
             let build = &build.value;
             if let Some(block) = &mut block {
@@ -268,7 +268,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 build.prune_mask.clone(),
                 peers,
                 build.slot_bytes[index],
-                build.n_slots[index],
+                build.layer_slots[index].clone(),
             )
         };
         part.set_experts(places)?;
@@ -288,7 +288,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Some(peers) = peers {
             open::connect(&mut part, &self.placement, c, index, &peers)?;
         }
-        let report = PartReport::of(&part, index, slots, n_slots, cx.ledger);
+        let report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
         // The checkpoints of this device: what the model said it keeps of a
         // sequence here is what it copies.
@@ -538,7 +538,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             let PartPlan { first, shares, .. } = self.placement.part(c, d);
             let layers = first..first + shares.len();
             build.places[d] = places(&store, layers.clone(), layout, d);
-            build.n_slots[d] = layers.map(|l| store.slots(layout.store_layer(d, l)).0).sum();
+            build.layer_slots[d] =
+                layers.map(|l| store.slots(layout.store_layer(d, l)).0).collect();
         }
         let boards = build
             .boards
@@ -567,11 +568,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         feed.store.join_pool(seat.clone(), ordinals.clone());
         ram.join_pool(seat.clone());
         if let Some(log) = self.log.clone() {
-            let vram_log = log.clone();
+            let (vram_log, balance_log) = (log.clone(), log.clone());
             feed.store.on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink))));
             let names = ordinals.clone();
             feed.store.on_vram_shrink(Box::new(move |shrink| {
                 vram_log(&vram_shrink_line(&shrink, names.get(shrink.device).copied()))
+            }));
+            let names = ordinals.clone();
+            feed.store.on_balance(Box::new(move |moved| {
+                balance_log(&balance_line(&moved, names.get(moved.device).copied()))
             }));
         }
         if build.mtp {
@@ -743,6 +748,31 @@ fn vram_shrink_line(shrink: &VramShrink, ordinal: Option<u32>) -> String {
         Bytes(bytes),
         Bytes(held),
         Bytes(target),
+    )
+}
+
+/// The log line of the expert slots moved between the layers of a device's VRAM by value per
+/// byte (#211).
+fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
+    let layers = |list: &[(usize, u64)]| {
+        list.iter().map(|(l, n)| format!("{n} of layer {l}")).collect::<Vec<_>>().join(", ")
+    };
+    let by = match moved.prices {
+        Some((upload, read)) => format!(
+            "a pick from RAM at an upload of {:.0} us and one the RAM does not hold at a read of \
+             {:.1} ms more",
+            upload * 1e6,
+            read * 1e3
+        ),
+        None => "the heat alone (the link was not timed yet)".to_owned(),
+    };
+    format!(
+        "device {}: {} expert slot(s) moved between layers by value per byte, priced by {by}: \
+         given up most by {}, taken most by {}",
+        ordinal.unwrap_or(moved.device as u32),
+        moved.moved,
+        layers(&moved.gave),
+        layers(&moved.took),
     )
 }
 

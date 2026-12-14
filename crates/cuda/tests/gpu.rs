@@ -669,3 +669,51 @@ fn a_lane_delivers_every_parcel_once_while_the_sender_runs_ahead() {
         assert!(Lane::new(&mesh, 0, 1, 0, N).is_err());
     }
 }
+
+/// A mesh's lanes take the route of their pair: through host memory where the
+/// pair has no peer access, directly where it has. Three devices on two cards
+/// (the first card twice), of which the first two are given no peer access:
+/// every lane delivers what was sent, on its pair's route.
+#[test]
+fn a_lane_takes_the_route_of_its_pair() {
+    use ares_cuda::{Lane, Mesh, Route};
+    let Some(gpus) = gpus() else { return };
+    if gpus.len() < 2 {
+        eprintln!("skipped: needs two devices");
+        return;
+    }
+    const N: u32 = 4096;
+    let peers = peer_access(0, 1).unwrap().0 && peer_access(1, 0).unwrap().0;
+    let devices = [gpus[0].clone(), gpus[1].clone(), gpus[0].clone()];
+    let between = |a: usize, b: usize| match (a.min(b), a.max(b)) {
+        (0, 1) => Route::Host,
+        (0, 2) => Route::Peer,
+        _ if peers => Route::Peer,
+        _ => Route::Host,
+    };
+    let pairs = (0..3).flat_map(|a| (0..3).map(move |b| between(a, b))).collect();
+    let mesh = Mesh::with_pairs(&devices, N, pairs).unwrap();
+    assert_eq!(mesh.route(), Route::Host, "a pair without peer access: the sums go through host");
+    assert!(Mesh::with_pairs(&devices, N, vec![Route::Peer; 4]).is_err());
+    for (from, to) in [(0usize, 1usize), (1, 0), (1, 2), (2, 1), (0, 2), (2, 0)] {
+        let lane = Lane::new(&mesh, from, to, 2, N).unwrap();
+        assert_eq!(lane.route(), between(from, to), "{from}->{to}");
+        let values: Vec<f32> = (0..N).map(|i| (i + 7 * from as u32 + to as u32) as f32).collect();
+        let src = upload_f32(&devices[from], &values);
+        let out = upload_f32(&devices[to], &vec![0.0f32; N as usize]);
+        let kernels = Kernels::load(&devices[to]).unwrap();
+        let (sender, receiver) =
+            (Stream::new(&devices[from], 0).unwrap(), Stream::new(&devices[to], 0).unwrap());
+        // SAFETY: the buffers hold N values on the device of the stream they
+        // are used with and outlive the synchronisation.
+        unsafe {
+            let parcel = lane.send_f32(&sender, src.ptr(), N).unwrap();
+            let received = lane.receive(&receiver, &parcel).unwrap();
+            kernels.add_f32(&receiver, out.ptr(), received, N).unwrap();
+            lane.release(&receiver, parcel).unwrap();
+        }
+        sender.synchronize().unwrap();
+        receiver.synchronize().unwrap();
+        assert_eq!(read_f32(&out, N as usize), values, "{from}->{to} on {:?}", lane.route());
+    }
+}

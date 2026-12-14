@@ -160,8 +160,17 @@ beside the CPU where that is sooner:
   local cards (2026-11-29, [`kernel-profile.md`](../experiments/kernel-profile.md), "Lever 6").
 - *At the start and while nothing runs* the fill makes VRAM the hottest of every layer
   without that margin (see the usage profile above): no step waits then.
-- *Slots between layers* (`ExpertStore::rebalance`, `Tier::move_slot`): the slots of a pool
-  pass from layer to layer by the heat, and the number a layer gave its slot up by has no
+- *Slots between layers* (`ExpertStore::rebalance`, `expert_store/balance.rs`, `Tier::move_slot`):
+  the slots of a pool pass from layer to layer by value per byte (#211, `ares_weights::LayerNeed`):
+  a slot spares the picks of the expert it holds times an upload, and where the layer's RAM slots
+  hold fewer than its other experts, the pick of the one it would push out of RAM to the drive
+  besides; until the device's uploads were timed by the heat alone, as before. What moved is
+  logged at most every 10 s (`device N: ... expert slot(s) moved between layers by value per
+  byte ...`). The tier in RAM is planned by the experts VRAM does not hold (`Tier::plan`'s
+  `skip`): with a profile it gave a layer's hottest experts RAM slots too, though VRAM held them
+  (copies of those now come last, where room is left). Beside the prompt cache the tier holds
+  its RAM slots worth more per byte than the cache's pages (see host-memory.md). The slots of a pool
+  pass from layer to layer, and the number a layer gave its slot up by has no
   memory behind it until it takes one again. With every miss uploaded (`Serve::Stream`) a
   layer keeps free slots between steps (`refill_reserve`): it frees its coldest members and
   takes exactly those slots again (`Tier::retake`). Until 2026-12-03 it took the lowest
@@ -196,9 +205,16 @@ together, and the pool divides it (`divide`):
   of one claim is the claim. The log says what each model holds in each place, its hot set there
   and its share of the steps, when its allowance moved by more than an eighth (at most every 10 s).
 
-Not in the pool yet: the rule across models by value per byte (an expert's expected picks times
-what the tier below costs, #211, in chunk I), K and V on the SSD (#210), and K and V shared
-between models of one shape (#43). Tests: `pool.rs`'s (the division, the heat on one clock, the
+*By value per byte across models* (#211, chunk I): above the floors a byte goes to the model
+where it spares the process most a step (`divide`'s `by_worth`): what the model's next slot there
+spares its step times the model's share of the steps. Each store tells the pool with its floors
+what its bytes spare (`ExpertStore::worth_curves`, a `Worth` of at most 64 steps: in VRAM the
+picks a step of the expert a slot holds (its share of the heat times the experts a layer picks a
+step, measured over the steps, `ExpertStore::picks_per_step`: a step of several rows picks more
+than a row's `top_k`) times an upload, once the device's uploads were timed; in RAM the
+slots past what VRAM holds, times a read from the drive), only while models share the pool. What
+no model measured goes by heat as before. Not in the pool yet: K and V on the SSD (#210), and K
+and V shared between models of one shape (#43). Tests: `pool.rs`'s (the division, the heat on one clock, the
 hot set), `ram.rs`'s `two_models_in_one_pool_divide_the_tiers_by_their_hot_sets_and_their_steps`,
 `tests/expert_store.rs`'s `a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set`.
 

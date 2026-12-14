@@ -279,7 +279,6 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     p,
                     x,
                     push,
-                    self.index == 0,
                     n,
                     self.d,
                     norm,

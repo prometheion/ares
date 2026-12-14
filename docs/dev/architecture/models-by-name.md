@@ -236,17 +236,33 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
   the second and the third draft are tested by fewer chains, and the number is less sure; the log says how many.
 - Fewer than 100 chains say nothing: the baseline is kept, so that it is not tried at every start. A baseline that
   does not load (too large for the cards), a candidate that does not load, and a measurement that fails leave it
-  undecided: the model is served with what loaded, and that is kept with the reason in a `.held` file of the
-  setup (the devices, the limits, the context and the options of drafting, as the weigh's `.pays` files are,
-  `setup`), so the next load with that setup takes it without measuring (#231: measured again at every load, two
-  minutes each). Another setup decides for itself (the drafter as it is that did not fit at 262,144 tokens may
-  at 131,072), and nothing is removed. A stop is no result: nothing is written, and the next load measures.
+  undecided: the model is served with what loaded. Where why is the drafter's own (`Blame`, below), that is kept
+  with the reason in a `.held` file of the setup (the devices, the limits, the context and the options of
+  drafting, as the weigh's `.pays` files are, `setup`), so the next load with that setup takes it without
+  measuring (#231: measured again at every load, two minutes each). Another setup decides for itself (the drafter
+  as it is that did not fit at 262,144 tokens may at 131,072), and nothing is removed. A stop is no result:
+  nothing is written, and the next load measures.
 - A load that fails with its drafters, whatever the reason, is loaded again without them, with the error in the
   log (`load`): a drafter is never the reason a model is not served. A load that fails without them fails (the
   trunk is at fault, and nothing of the drafter is written), and a lack of room beside another model is made
   room for, as before. Where no form of a drafter loaded and the model then loads without it, `none` is held for
-  the setup, and later loads with it leave the drafter out and say so. A baseline that loaded and was measured
-  and then does not load again writes nothing. Deleting a `.held` file measures again.
+  the setup where the failure is the drafter's own, and later loads with it leave the drafter out and say so. A
+  baseline that loaded and was measured and then does not load again writes nothing.
+- **Whose a failure is** (`Blame`, #302). Only the drafter's own failure keeps a verdict: the plan's estimate does
+  not fit it, its files are refused, or it fails at set-up on devices that held what the plan assumed. The room a
+  plan may take of each device (`vram::rooms`, by NVML, as the plan reads it) is read before every load with a
+  drafter and again once a failed load has given its memory back; a device with less room by more than
+  `ROOM_NOISE` (an eighth of the headroom) lost it to other programs, and the out-of-memory says nothing of the
+  drafter (#302's case: the desktop's share of a 16 GB card under `--vram 14.8G`). Where the room cannot be read
+  (no NVML, Vulkan), a failure is the drafter's: the retry at the next start covers a failure of the moment, and
+  keeping nothing would load every form again at every load. A measurement that fails (the chat template's
+  error of 2026-12-09) keeps nothing, and the next load measures again.
+- **Held verdicts are tried again once per server start**: the server's loader (`Mode::Decide`) skips a `.held`
+  file it has not tried in this process (`RETRIED`) and measures as at a first load; the drafter that loads then
+  removes it. One kept in this process counts as tried. Deleting a `.held` file tries again at once.
+- **What a load left out is said**: `Loaded::drafting` lists the drafters the model drafts with and those left
+  out with why (a dense file's block under a layer split, which the load takes as it is, among the first); `/props` shows them (`drafters`), `/metrics` counts them (`ares_drafters_active`,
+  `ares_drafters_left_out` for those `--drafters` names), and every load that leaves out a named drafter warns.
 
 With `mtp` and `dflash` both open each is chosen by itself, and then both are loaded. The self-check and
 `ares_server::load` (tests, examples) use what was kept (of a download that

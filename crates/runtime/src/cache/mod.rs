@@ -542,6 +542,11 @@ impl Cache {
         self
     }
 
+    /// The engine's RAM books the cache keeps to, if any.
+    pub(crate) fn books(&self) -> Option<&PinnedRam> {
+        self.books.as_ref()
+    }
+
     /// The places and the pages in RAM lie in the page-locked memory of
     /// `books`: the cache keeps to its allowance and tells them which places
     /// are in use. Without books of the executor's, pages in RAM are booked
