@@ -1523,3 +1523,37 @@ save. The copies hold 74 to 80 % of a row's far picks at 124K and 60 to 65 % at 
 more from step to step in a longer context), which is `worth::FAR_KEPT` (0.62, the lower). A window of
 four rows reads 2 000 picks and more a layer: with 1 024 copies 75 to 98 % of its resolves had
 more misses than slots (the rest read in place), and still 77 to 83 % came from copies.
+
+**The load's choice.** With no usage profile of the experts the load of the 35B on the RTX 4070
+(`--ram 14G --context 262144 --parallel 1`) took no copies: 1 024 a layer would spare a decode row
+at 262 144 tokens 745 us of reads from RAM and cost the expert slots 1 611 us (every expert counted
+as hot as any, so the last slot of a layer was worth 65 to 78 us a step). With the profile of one
+warm-up run it took them: 762 against 695 us, "with them 23 near pages pay instead of 61"
+(45.2 MiB of copies; main kept 55 and 56 pages in two runs, 19 in a third).
+
+**The server, A B A B, #245** (`srv-245.sh`: `ares --devices 0 --ram 14G --context 262144
+--parallel 1 --drafters none`, every start from the same usage profile; a 1k and a 32k request, a
+128k one that then stays in the prompt cache, a 1k and a 32k again, each its own text, greedy, 256
+tokens; main at a64bdeff against the branch at a2c20c9e; `quiet.sh exclusive`, 20:35 to 21:00,
+loads 3.3 to 5.3 at the starts; decode tokens/s):
+
+| Run | near pages | 1k | 32k | 128k | 1k after | 32k after |
+| --- | --- | --- | --- | --- | --- | --- |
+| main | 55 | 93.6 | (58.0, 146 tokens) | 64.6 | 80.2 | 71.7 |
+| branch | 23 + copies | 93.7 | 72.2 | 69.4 | 86.4 | 76.3 |
+| main | 19 | 92.8 | (60.5, 194 tokens) | refused (507) | | |
+| branch | 24 + copies | 93.0 | (67.4, 204 tokens) | 70.5 | 85.9 | 76.2 |
+| main | 56 | 76.1 | (63.0, 219 tokens) | 66.5 | 82.4 | 70.6 |
+| branch | 24 + copies | 92.8 | (64.2, 147 tokens) | 69.8 | 80.7 | 77.0 |
+
+(Replies that ended before 256 tokens are in brackets: the misses the CPU computes make greedy
+replies differ from run to run.) The 128k decodes 6 % faster (69.4 to 70.5 against 64.6 and 66.5),
+the 32k after it 8 % (76.2 to 77.0 against 70.6 and 71.7). #245, the requests after the 128k one,
+whose pages now lie in the far pool: the 1k decodes 80.7 to 86.4 against 80.2 and 82.4 on main, 7
+to 13 % below the 1k before the 128k (main 14 %; its third run's first 1k was slow, 76.1). So
+the copies take part of #245's loss, not all of it; what is left was not looked into (at `--ram
+14G` the 128k's K and V in RAM take memory from the tier of experts). `/metrics` after a branch
+run: 4.1 to 4.7 million far blocks read, 82 to 84 % from copies, 0.72 to 0.77 million copied, no
+resolve short of slots. Main's second run refused the 128k request: "the tier of experts 12.99 GiB
+(it cannot give up 48.6 MiB)", with 19 near pages; not looked into either (main's code, not the
+branch's).
