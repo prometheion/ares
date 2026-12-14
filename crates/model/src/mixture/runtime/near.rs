@@ -49,6 +49,9 @@ pub struct NearPrice {
     pub layer_bytes: u64,
     /// How long the measurement took.
     pub took: Duration,
+    /// Whether the device's attention keeps copies of the far blocks it reads in VRAM (#318,
+    /// `AttentionKernels::far_blocks`).
+    pub far_blocks: bool,
 }
 
 /// The launches timed per side and round, and the rounds, of which the fastest counts: other
@@ -201,7 +204,14 @@ pub fn near_price<B: MixtureGpu>(
     let far_cell = (far - near).max(0.0) / f64::from(cells);
     let upload = upload_time::<B>(device, &stream, expert_bytes, &empty_caches).map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
-    Ok(NearPrice { far_cell, upload, cells, layer_bytes: entry, took: started.elapsed() })
+    Ok(NearPrice {
+        far_cell,
+        upload,
+        cells,
+        layer_bytes: entry,
+        took: started.elapsed(),
+        far_blocks: kernels.far_blocks(),
+    })
 }
 
 /// Seconds an upload of `bytes` from page-locked RAM to `device` takes on `stream`: the fastest

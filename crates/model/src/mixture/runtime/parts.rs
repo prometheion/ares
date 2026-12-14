@@ -33,7 +33,7 @@ use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
 use super::{Qwen4Exp, pass, widest_rows};
-use crate::blocks::far::FarPool;
+use crate::blocks::far::{FarPool, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
@@ -90,6 +90,8 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     /// The K and V of the MTP block beyond VRAM, if any: the flow locks its
     /// pieces with the parts'.
     mtp_far: Option<Arc<Mutex<FarPool>>>,
+    /// Per part: the counters of its copies of far blocks, if any.
+    far_totals: Vec<Option<FarTotals<B>>>,
 }
 
 impl<B: MixtureGpu> Build<B> {
@@ -123,6 +125,7 @@ impl<B: MixtureGpu> Build<B> {
             pass_sizes: Vec::new(),
             far: vec![None; n],
             mtp_far: None,
+            far_totals: (0..n).map(|_| None).collect(),
         }
     }
 }
@@ -186,12 +189,14 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         let (peer, board, holds_mtp) = (Peer::of(&part), part.board(), block.is_some());
         let lent = part.lent_bytes();
+        let far_totals = part.far_totals();
         let plan = (B::multiprocessors(cx.device), B::frame_plan(cx.device)?);
         self.meeting.meet(
             n,
             |build| {
                 build.lent[index] = lent;
                 build.far[index] = far.clone();
+                build.far_totals[index] = far_totals.clone();
                 if mtp_far.is_some() {
                     build.mtp_far = mtp_far.clone();
                 }
@@ -593,6 +598,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pass_rows: build.pass_rows,
             pass_sizes: std::mem::take(&mut build.pass_sizes),
             far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
+            far_totals: build.far_totals.iter().flatten().cloned().collect(),
             ordinals,
             seat: Some(seat),
             worker_lag: self.opts.worker_lag,

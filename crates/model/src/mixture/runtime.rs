@@ -823,6 +823,23 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         Some(*totals)
     }
 
+    fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {
+        let flow = self.flow.get()?;
+        if flow.far_totals.is_empty() {
+            return None;
+        }
+        let mut sum = ares_gpu::FarCounters::default();
+        for totals in &flow.far_totals {
+            sum += totals.read();
+        }
+        Some(ares_api::FarBlockStats {
+            reads: sum.lookups,
+            hits: sum.hits(),
+            copies: sum.copied,
+            short: u64::from(sum.short),
+        })
+    }
+
     fn max_rows(&self) -> u32 {
         // Once the parts are open: the rows the slots can lend for, a prompt read layer by
         // layer's or a lent step's.

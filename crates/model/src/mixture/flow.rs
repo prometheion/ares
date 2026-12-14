@@ -36,7 +36,7 @@ use super::placement::Placement;
 use super::runtime::{PassKey, PassLoan};
 use super::yielding::Yielding;
 use crate::blocks::PAGE_ENTRY;
-use crate::blocks::far::FarPool;
+use crate::blocks::far::{FarPool, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use ares_gpu::Cuda;
@@ -177,6 +177,8 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// The far pools of the parts (`blocks/far.rs`), the far slots their
     /// pieces cover now, and the engine's RAM, which books them.
     pub(super) far: Vec<Arc<Mutex<FarPool>>>,
+    /// The counters of the parts' copies in VRAM of far blocks (#318), where they keep some.
+    pub(super) far_totals: Vec<FarTotals<B>>,
     pub(super) far_live: Mutex<Vec<bool>>,
     /// Per pool page: the tables name it or a transfer brought it in, and the
     /// pool has not freed it since (kept for the far pools only).
@@ -300,6 +302,7 @@ impl<B: MixtureGpu> Flow<B> {
             pass_reads: Mutex::new((0, Vec::new())),
             worker_lag: None,
             far: Vec::new(),
+            far_totals: Vec::new(),
             far_live: Mutex::new(Vec::new()),
             pages_live: Mutex::new(Vec::new()),
             prepared: AtomicU64::new(0),

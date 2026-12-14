@@ -772,6 +772,7 @@ impl Engine for Runtime {
             graph_pieces: c.graphs.pieces,
             graph_instances: c.graphs.instantiated,
             graph_failures: c.graphs.failed,
+            far_blocks: self.model.far_block_stats().unwrap_or_default(),
         })
     }
 }
