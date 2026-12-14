@@ -100,20 +100,33 @@ pub enum Route {
 }
 
 impl Route {
-    /// The route of `devices`, the one rule of every exchange between devices (the mesh's sums,
-    /// the mixture's exchange of two devices on every layer): directly when every pair has peer
-    /// access both ways, otherwise through page-locked host memory. One device has no route to
-    /// take; it is given the host's.
+    /// The route of `devices`, the one rule of every exchange among all of them (the mesh's
+    /// sums and slots, the mixture's exchange of the devices on every layer): directly when
+    /// every pair has peer access both ways ([`Route::pair`]), otherwise through page-locked
+    /// host memory. One device has no route to take; it is given the host's.
     pub fn between(devices: &[Device]) -> Result<Self> {
         let mut all_peers = devices.len() > 1;
         for a in devices {
             for b in devices {
-                if a.ordinal() != b.ordinal() && !peer_access(a.ordinal(), b.ordinal())?.0 {
+                if Route::pair(a, b)? == Route::Host {
                     all_peers = false;
                 }
             }
         }
         Ok(if all_peers { Route::Peer } else { Route::Host })
+    }
+
+    /// The route between two devices: directly when each has peer access to the other's
+    /// memory, otherwise through page-locked host memory. A device is its own peer. What
+    /// goes from one device to one other (a [`Lane`] of a split by layers) takes the route of
+    /// its pair, so that three cards of which two reach each other directly use that link.
+    pub fn pair(a: &Device, b: &Device) -> Result<Self> {
+        let (a, b) = (a.ordinal(), b.ordinal());
+        Ok(if a == b || (peer_access(a, b)?.0 && peer_access(b, a)?.0) {
+            Route::Peer
+        } else {
+            Route::Host
+        })
     }
 }
 
@@ -244,7 +257,11 @@ fn write_push_tables(members: &[Member], region_bytes: u64) -> Result<()> {
 /// A group of devices that exchange partial results.
 pub struct Mesh {
     members: Vec<Member>,
+    /// The route of the exchanges among all devices.
     route: Route,
+    /// The route of each pair, `count * count`, by the index of the device
+    /// that sends and then the one that receives: for the lanes.
+    pairs: Vec<Route>,
     max_values: u32,
     push_values: u32,
     /// The bytes of a slot; the slots themselves are in the members.
@@ -266,14 +283,45 @@ impl std::fmt::Debug for Mesh {
 
 impl Mesh {
     /// A mesh over `devices` for sums of up to `max_values` f32 values, on the
-    /// fastest route all of them support.
+    /// fastest route all of them support ([`Route::between`]); its lanes take
+    /// the route of their pair ([`Route::pair`]).
     pub fn new(devices: &[Device], max_values: u32) -> Result<Self> {
-        Self::with_route(devices, max_values, Route::between(devices)?)
+        let mut pairs = Vec::with_capacity(devices.len() * devices.len());
+        for a in devices {
+            for b in devices {
+                pairs.push(Route::pair(a, b)?);
+            }
+        }
+        Self::with_pairs(devices, max_values, pairs)
     }
 
-    /// A mesh on a given route. [`Route::Peer`] fails when a pair of devices
-    /// has no peer access.
+    /// A mesh whose pair `(a, b)` takes `pairs[a * count + b]` (`count` the
+    /// devices): for a machine whose links are known, and for tests. Its
+    /// exchanges among all devices go directly when every pair does.
+    pub fn with_pairs(devices: &[Device], max_values: u32, pairs: Vec<Route>) -> Result<Self> {
+        if pairs.len() != devices.len() * devices.len() {
+            return Err(Error::Invalid {
+                what: "mesh",
+                detail: format!("{} routes for {} devices", pairs.len(), devices.len()),
+            });
+        }
+        let route = if devices.len() > 1 && pairs.iter().all(|r| *r == Route::Peer) {
+            Route::Peer
+        } else {
+            Route::Host
+        };
+        Self::build(devices, max_values, route, pairs)
+    }
+
+    /// A mesh on a given route, for every exchange and every lane.
+    /// [`Route::Peer`] fails when a pair of devices has no peer access.
     pub fn with_route(devices: &[Device], max_values: u32, route: Route) -> Result<Self> {
+        Self::build(devices, max_values, route, vec![route; devices.len() * devices.len()])
+    }
+
+    /// A mesh whose exchanges among all devices take `route` and whose pair
+    /// `(a, b)` takes `pairs[a * count + b]`.
+    fn build(devices: &[Device], max_values: u32, route: Route, pairs: Vec<Route>) -> Result<Self> {
         if devices.is_empty() || max_values == 0 {
             return Err(Error::Invalid {
                 what: "mesh",
@@ -281,12 +329,13 @@ impl Mesh {
             });
         }
         let max_bytes = u64::from(max_values) * 4;
-        if route == Route::Peer {
-            for a in devices {
-                for b in devices {
-                    if a.ordinal() != b.ordinal() {
-                        a.enable_peer_access(b)?;
-                    }
+        let count = devices.len();
+        for (i, a) in devices.iter().enumerate() {
+            for (j, b) in devices.iter().enumerate() {
+                if a.ordinal() != b.ordinal()
+                    && (route == Route::Peer || pairs[i * count + j] == Route::Peer)
+                {
+                    a.enable_peer_access(b)?;
                 }
             }
         }
@@ -334,7 +383,7 @@ impl Mesh {
             write_push_tables(&members, u64::from(push_values) * 4)?;
         }
         let tokens = devices.iter().map(|_| AtomicU32::new(0)).collect();
-        Ok(Self { members, route, max_values, push_values, slot_bytes: 0, tokens })
+        Ok(Self { members, route, pairs, max_values, push_values, slot_bytes: 0, tokens })
     }
 
     /// Gives the mesh `slots` slots for parcels of up to `slot_bytes` bytes:
@@ -378,8 +427,16 @@ impl Mesh {
         Ok(self)
     }
 
+    /// The route of the exchanges among all devices: the sums and the slots.
     pub fn route(&self) -> Route {
         self.route
+    }
+
+    /// The route from device `from` to device `to` (indices in the order the
+    /// mesh was built with): the one of their [`Lane`]s.
+    pub fn pair_route(&self, from: usize, to: usize) -> Route {
+        let count = self.members.len();
+        self.pairs.get(from * count + to).copied().unwrap_or(self.route)
     }
 
     pub fn devices(&self) -> impl Iterator<Item = &Device> {
@@ -938,9 +995,15 @@ impl Parcel {
 }
 
 impl Lane {
+    /// The route the lane takes: its pair's.
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
     /// A lane from device `from` to device `to` of `mesh` (indices in the
     /// order the mesh was built with), with a ring of `slots` parcels of up
-    /// to `max_values` f32 values. It uses the mesh's route.
+    /// to `max_values` f32 values. It takes the route of its pair
+    /// ([`Mesh::pair_route`]).
     pub fn new(mesh: &Mesh, from: usize, to: usize, slots: u32, max_values: u32) -> Result<Self> {
         let count = mesh.members.len();
         if from >= count || to >= count || from == to || slots == 0 || max_values == 0 {
@@ -951,9 +1014,10 @@ impl Lane {
                 ),
             });
         }
+        let route = mesh.pair_route(from, to);
         let (from, to) = (mesh.members[from].device.clone(), mesh.members[to].device.clone());
         let slot_bytes = u64::from(max_values) * 4;
-        let staging = match mesh.route {
+        let staging = match route {
             Route::Host => (0..slots)
                 .map(|_| Staging::new(&from, slot_bytes as usize))
                 .collect::<Result<Vec<_>>>()?,
@@ -966,7 +1030,7 @@ impl Lane {
             consumed: (0..slots).map(|_| Event::new(&to)).collect::<Result<Vec<_>>>()?,
             from,
             to,
-            route: mesh.route,
+            route,
             max_values,
             sent_count: AtomicU32::new(0),
             released_count: AtomicU32::new(0),

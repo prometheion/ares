@@ -142,10 +142,18 @@ Peer transfers are not a CUDA matter alone. The Vulkan backend, which is
 what AMD and Intel cards run on, has no mesh yet; it gets the same two
 things with the routes Vulkan offers (memory of one device imported by
 another, device groups, shared page-locked host memory), chosen by probing.
-Still to do on the CUDA side: a route per pair of devices instead of one for
-the whole mesh, the kind of link in the start-up report, and a probe of
-whether kernels can read peer memory (they can with real peer-to-peer, which
-would allow pulling instead of pushing).
+A mesh has a route per pair of devices as well (`Route::pair`, since
+2026-12-14): its lanes, what a split by layers hands from one device to the
+next, take the route of their pair, so three cards of which two reach each
+other directly use that link. The exchanges among all devices (the sums and
+slots of a tensor split, the mixture's exchange) still take one route for
+all, the host's when one pair has no peer access.
+
+Still to do on the CUDA side: the sums and slots of a tensor split per pair
+(peer copies where a pair has peer access, staging where not), the mixture's
+exchange per pair (the plan of N devices), the kind of link in the start-up
+report, and a probe of whether kernels can read peer memory (they can with
+real peer-to-peer, which would allow pulling instead of pushing).
 
 Measured on RTX 4070 (PCIe x16) + RTX 3060 (PCIe 3.0 x4), `examples/linkbench`,
 2026-11-09:

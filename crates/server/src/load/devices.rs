@@ -1184,18 +1184,22 @@ pub(crate) fn describe(held: &Held) {
 }
 
 /// Says how the devices of a split reach each other. This is the rule of
-/// `ares_cuda::Mesh::new`: the direct route when every pair has peer access.
+/// `ares_cuda::Mesh::new`: the exchanges among all devices go directly when every pair has
+/// peer access, and what goes from one device to one other (a split by layers) takes its
+/// pair's route.
 pub(crate) fn describe_links(held: &[Held]) -> Result<(), LoadError> {
     if held.len() < 2 {
         return Ok(());
     }
     let mut all = true;
+    let mut some = false;
     for a in held {
         for b in held {
             let (from, to) = (a.device.ordinal(), b.device.ordinal());
             if from != to {
                 let (access, rank) = ares_cuda::peer_access(from, to)?;
                 all &= access;
+                some |= access;
                 tracing::info!(
                     "link {from} -> {to}: {}",
                     if access {
@@ -1209,6 +1213,12 @@ pub(crate) fn describe_links(held: &[Held]) -> Result<(), LoadError> {
     }
     if all {
         tracing::info!("the devices exchange directly, from device to device");
+    } else if some {
+        tracing::warn!(
+            "only some pairs of the devices have peer access: a split by layers hands rows over \
+             directly between those, and every exchange among all devices (a tensor split) goes \
+             through page-locked host memory, which is slower"
+        );
     } else {
         tracing::warn!(
             "the devices exchange through page-locked host memory, which is slower for a tensor \
