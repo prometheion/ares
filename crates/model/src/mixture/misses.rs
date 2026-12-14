@@ -265,6 +265,13 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     cpu: Option<WideCpu>,
     cpu_sums: Option<(u32, Vec<f32>)>,
     rounds_ended: Option<Instant>,
+    /// The (expert, row) pairs of the first round, once the record has come, and an event to
+    /// record behind the first round when it is enqueued (a pass times it, `runtime/stream.rs`).
+    first_pairs: u64,
+    first_mark: Option<Arc<B::Event>>,
+    /// Streamed experts the first round computes in their transit slots, given back once
+    /// it has run.
+    claimed: Vec<u32>,
 }
 
 /// What a wide step leaves of the experts of store layer `at` (model layer `layer`) that have a
@@ -301,7 +308,7 @@ impl<B: MixtureGpu> Misses<B> {
         source: Option<Arc<Board<B>>>,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
-        Self::begin_with(part, env, feed, index, layer, source, None, owned)
+        Self::begin_with(part, env, feed, index, layer, source, None, owned, Vec::new())
     }
 
     /// [`Misses::begin`] for a layer of a pass: the picks of all its rows reach the host in
@@ -311,7 +318,7 @@ impl<B: MixtureGpu> Misses<B> {
     pub(super) fn begin_pass(
         part: &mut Part<B>,
         env: &StepEnv<'_, B>,
-        feed: &Feed<B>,
+        feed: &mut Feed<B>,
         index: usize,
         layer: usize,
         span: Arc<SpanPicks<B>>,
@@ -319,7 +326,16 @@ impl<B: MixtureGpu> Misses<B> {
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
         let board = relay.then(|| part.board());
-        Self::begin_with(part, env, feed, index, layer, board, Some(span), owned)
+        // What the pass streamed of the layer and has arrived is computed in the first round,
+        // with the members of the VRAM tier, before the layer's record reaches the host.
+        let at = feed.layout().store_layer(index, part.layer_range().start + layer);
+        let streamed: Vec<u32> = (0..feed.layout().shapes[at].n_experts)
+            .filter(|e| owned(*e) && feed.store.vram_slot(at, *e).is_none())
+            .filter(|e| feed.store.beyond_range(at, *e).is_none())
+            .collect();
+        let claimed =
+            if streamed.is_empty() { Vec::new() } else { feed.store.transit_claim(at, &streamed) };
+        Self::begin_with(part, env, feed, index, layer, board, Some(span), owned, claimed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -332,18 +348,22 @@ impl<B: MixtureGpu> Misses<B> {
         source: Option<Arc<Board<B>>>,
         span: Option<Arc<SpanPicks<B>>>,
         owned: &dyn Fn(u32) -> bool,
+        claimed: Vec<(u32, u32)>,
     ) -> Result<Self, Error> {
         let at = feed.layout().store_layer(index, part.layer_range().start + layer);
         let n_experts = feed.layout().shapes[at].n_experts;
         // An expert the many-row kernels cannot hold is in no round (#76): the record refuses
         // it if the rows picked it.
-        let resident: Vec<u64> = (0..n_experts)
+        let mut resident: Vec<u64> = (0..n_experts)
             .map(|expert| match feed.store.vram_slot(at, expert).filter(|_| owned(expert)) {
                 Some(_) if feed.store.beyond_range(at, expert).is_some() => 0,
                 Some(slot) => part.slot_address(layer, slot),
                 None => 0,
             })
             .collect();
+        for &(expert, slot) in &claimed {
+            resident[expert as usize] = feed.transit_address(at, slot);
+        }
         let relay = source.is_some();
         if !relay {
             part.experts_round(env, layer, &resident, None)?;
@@ -370,6 +390,9 @@ impl<B: MixtureGpu> Misses<B> {
             cpu: None,
             cpu_sums: None,
             rounds_ended: None,
+            first_pairs: 0,
+            first_mark: None,
+            claimed: claimed.into_iter().map(|(expert, _)| expert).collect(),
         })
     }
 
@@ -409,6 +432,9 @@ impl<B: MixtureGpu> Misses<B> {
                     };
                     if std::mem::take(&mut self.relay) {
                         part.experts_round(env, self.layer, &self.resident, Some(record))?;
+                        if let Some(mark) = self.first_mark.take() {
+                            mark.record(env.stream)?;
+                        }
                     }
                     let counts = part.picked_counts(self.layer, self.rows, record);
                     // The heat counts an expert once a step of the part's own
@@ -435,6 +461,10 @@ impl<B: MixtureGpu> Misses<B> {
                         all.filter(picked).filter(|e| self.resident[*e as usize] == 0).collect();
                     self.missing.sort_by_key(|e| std::cmp::Reverse(counts[*e as usize]));
                     self.stats.missing = self.missing.len() as u64;
+                    self.first_pairs = (0..counts.len())
+                        .filter(|e| self.resident[*e] != 0)
+                        .map(|e| u64::from(counts[e]))
+                        .sum();
                     self.stage = Stage::Split;
                 }
                 Stage::Split => {
@@ -487,6 +517,9 @@ impl<B: MixtureGpu> Misses<B> {
                         self.since = Instant::now();
                         feed.store.transit_release(self.at, &self.in_round)?;
                         self.in_round.clear();
+                    }
+                    if !self.claimed.is_empty() {
+                        feed.store.transit_release(self.at, &std::mem::take(&mut self.claimed))?;
                     }
                     if self.computed == self.missing.len() {
                         self.stage = Stage::Cpu;
@@ -562,6 +595,27 @@ impl<B: MixtureGpu> Misses<B> {
         }
     }
 
+    /// The (expert, row) pairs the first round computed, those of the experts that had a slot
+    /// (0 before the record has come).
+    pub(super) fn first_pairs(&self) -> u64 {
+        self.first_pairs
+    }
+
+    /// Records `mark` on `stream` behind the first round: now when it is enqueued, else when
+    /// it is (a part that does not route enqueues it once the picks have come).
+    pub(super) fn mark_first_round(
+        &mut self,
+        stream: &B::Stream,
+        mark: Arc<B::Event>,
+    ) -> Result<(), Error> {
+        if self.relay {
+            self.first_mark = Some(mark);
+        } else {
+            mark.record(stream)?;
+        }
+        Ok(())
+    }
+
     /// Asks the store for the next batch of misses: as many as the layer has slots, which no
     /// kernel reads any more.
     fn bring(&mut self, feed: &mut Feed<B>) -> Result<(), Error> {
@@ -590,6 +644,13 @@ impl<B: MixtureGpu> Misses<B> {
         let ended = *self.rounds_ended.get_or_insert_with(Instant::now);
         if !self.serve_cpu(part, env, feed)? {
             return Ok(Progress::Waiting);
+        }
+        // The first round read the streamed experts it computed in their transit slots.
+        if !self.claimed.is_empty() {
+            if !part.rounds_done()? {
+                return Ok(Progress::Waiting);
+            }
+            feed.store.transit_release(self.at, &std::mem::take(&mut self.claimed))?;
         }
         if self.stats.cpu_experts > 0 {
             self.stats.cpu_wait = ended.elapsed();

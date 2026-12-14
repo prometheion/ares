@@ -574,9 +574,10 @@ impl<B: MixtureGpu> Part<B> {
         // A micro-batch of a pass copies its rows where they are among the pass's, whose
         // experts the CPU takes part in when the pass has few enough rows.
         let (first, all) = self.pass_rows().unwrap_or((0, rows));
+        let streams = self.streams();
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         wide.act_pending = false;
-        if all > wide.cpu_rows {
+        if all > wide.cpu_rows || streams {
             return Ok(());
         }
         wide.act_ready.record(stream)?;

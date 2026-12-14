@@ -511,6 +511,30 @@ impl<D: SlotDevice> ExpertStore<D> {
         out[first..].sort_unstable();
     }
 
+    /// Takes those of `experts` of `layer` that a pass streamed and that have arrived in
+    /// transit, before the layer's record names any: a round that runs before the record
+    /// computes them where they are, as it does the members of the VRAM tier. Returns them
+    /// with their slots; [`ExpertStore::transit_release`] gives them back.
+    pub fn transit_claim(&mut self, layer: usize, experts: &[u32]) -> Vec<(u32, u32)> {
+        let device = self.layers[layer].device;
+        let mut claimed = Vec::new();
+        for &expert in experts {
+            let Some(entry) = self.transit.entries.get_mut(&(layer, expert)) else { continue };
+            if let (true, false, State::Ready { slot, stage }) =
+                (entry.streamed, entry.wanted, entry.state)
+            {
+                entry.wanted = true;
+                entry.dropped = false;
+                entry.state = State::Taken { slot, stage };
+                self.transit.slot_streamed[device] =
+                    self.transit.slot_streamed[device].saturating_sub(1);
+                self.stats.transit_streamed_used += 1;
+                claimed.push((expert, slot));
+            }
+        }
+        claimed
+    }
+
     /// Experts of `layer` a record named that have not arrived in transit yet.
     pub fn transit_pending(&self, layer: usize) -> usize {
         self.transit
@@ -1229,7 +1253,13 @@ impl StoreConfig {
                     .sum();
                 let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(device).max(1);
                 let most = most.min(u64::from(u32::MAX)) as u32;
-                let wanted = (n_experts / plan.per_layer as f64 * outside_vram / 2.0).ceil() as u32;
+                // EXPERIMENT: layers of misses transit holds.
+                let layers: f64 = std::env::var("ARES_SP_TRANSIT_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.5);
+                let wanted =
+                    (n_experts / plan.per_layer as f64 * outside_vram * layers).ceil() as u32;
                 let slots = plan.slots.unwrap_or(wanted.max(floor)).min(most);
                 if slots < 2 { 0 } else { slots }
             })

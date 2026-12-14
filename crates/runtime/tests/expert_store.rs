@@ -2219,6 +2219,48 @@ fn a_pass_streams_what_ram_holds_of_a_layer_into_transit_ahead_of_its_record() {
     rig.store.end_step().unwrap();
 }
 
+/// A pass's first round takes what was streamed of its layer and has arrived, before the
+/// record names any of it; the slots come back with the release, and a claim takes nothing
+/// twice.
+#[test]
+fn a_layers_first_round_claims_what_was_streamed_into_transit() {
+    let mut rig = transit_rig(8, 8);
+    rig.fill(1, &(1..=8).collect::<Vec<u32>>());
+    let streamed = only_in_ram(&rig, 1);
+    assert!((2..=4).contains(&streamed.len()), "the RAM tier holds {streamed:?}");
+    rig.store.take_stats();
+
+    rig.store.begin_step().unwrap();
+    let all: Vec<u32> = (0..EXPERTS).collect();
+    rig.store.transit_stream(1, &all).unwrap();
+    rig.settle_guesses(|store| store.stats().transit_uploads >= streamed.len() as u64);
+    let claimed = rig.store.transit_claim(1, &all);
+    let mut experts: Vec<u32> = claimed.iter().map(|c| c.0).collect();
+    experts.sort_unstable();
+    assert_eq!(experts, streamed);
+    let (pool, _, _) = rig.store.transit_pool(1).unwrap();
+    for (expert, slot) in &claimed {
+        assert_eq!(rig.store.device(0).slot(pool, *slot), expert_bytes(1, *expert));
+    }
+    assert!(rig.store.transit_claim(1, &all).is_empty(), "nothing is claimed twice");
+    assert!(rig.take_transit(1).is_empty(), "a claimed expert is not handed over again");
+    rig.store.transit_release(1, &experts).unwrap();
+    rig.store.transit_forget(1).unwrap();
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let stats = rig.store.take_stats();
+    assert_eq!(stats.transit_streamed_used, streamed.len() as u64);
+    assert_eq!(stats.transit_streamed_unused, 0);
+    // Every slot is free again.
+    rig.store.begin_step().unwrap();
+    let eight: Vec<u32> = (8..16).collect();
+    rig.store.transit_want(0, &eight).unwrap();
+    rig.settle();
+    assert_eq!(rig.take_transit(0), eight);
+    rig.store.transit_release(0, &eight).unwrap();
+    rig.store.end_step().unwrap();
+}
+
 /// The next layer's streams hold at most half of the transit slots: a read from the file of
 /// the layer before whose expert found every slot held by the next layer's experts would wait
 /// for a layer that runs after its own.
