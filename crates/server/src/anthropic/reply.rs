@@ -246,6 +246,12 @@ struct UsageBody {
     cache_creation_input_tokens: u32,
     cache_read_input_tokens: u32,
     output_tokens: u32,
+    /// The most context the request could hold and what it had left when it ended (#287); the
+    /// `message_start` of a stream, which knows neither, leaves them out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_remaining: Option<u32>,
 }
 
 impl From<Usage> for UsageBody {
@@ -255,6 +261,8 @@ impl From<Usage> for UsageBody {
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: usage.cached_prompt_tokens,
             output_tokens: usage.completion_tokens,
+            context_limit: (usage.context_limit > 0).then_some(usage.context_limit),
+            context_remaining: (usage.context_limit > 0).then_some(usage.context_remaining),
         }
     }
 }
