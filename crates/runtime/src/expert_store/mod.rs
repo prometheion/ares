@@ -572,6 +572,12 @@ pub struct StoreStats {
     pub transit_guess_uploads: u64,
     pub transit_guess_uploads_used: u64,
     pub transit_guess_uploads_unused: u64,
+    /// Experts the RAM tier held that a pass streamed into transit ahead of their layer's
+    /// record (`ExpertStore::transit_stream`), those the record then named, and those it did
+    /// not.
+    pub transit_streamed: u64,
+    pub transit_streamed_used: u64,
+    pub transit_streamed_unused: u64,
     /// Experts that came from the file through staging and were kept in the
     /// RAM tier afterwards, by their heat.
     pub transit_admitted: u64,
