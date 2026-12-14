@@ -440,7 +440,8 @@ mod tests {
         let without = DeviceLoader::default();
         assert_eq!(without.fetches(&preset), None);
         without.fetch(&preset, None).unwrap();
-        let site = crate::models::Site { beside: false, ram: None, ram_is_rest: false };
+        let site =
+            crate::models::Site { beside: false, ram: None, ram_is_rest: false, shared: None };
         match without.load(&preset, &site) {
             Err(crate::models::LoadFailure::Failed(why)) => {
                 assert!(why.contains("tiny is not downloaded yet"), "{why}");

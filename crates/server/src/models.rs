@@ -76,6 +76,12 @@ pub struct Site {
     /// Whether `ram` is what the server's limit has left next to the loaded
     /// models, and not a number the preset names.
     pub ram_is_rest: bool,
+    /// The server's limit, when the model names no part of it of its own: it shares the
+    /// limit with the loaded models that name none. Their engines hold no more than it
+    /// together (`ares_runtime::Machine::set_cap`), and each takes of it for sure only what it
+    /// locks to run ([`Unit::ram`]): the tiers of experts and the prompt caches divide the rest
+    /// as they divide what the machine has.
+    pub shared: Option<u64>,
 }
 
 /// Why a model was not loaded.
@@ -127,7 +133,8 @@ pub trait Loader: Send + Sync + 'static {
 pub trait Unit: Send + 'static {
     /// The engine that serves it.
     fn engine(&self) -> Arc<dyn Engine>;
-    /// The most RAM its engine may use: what it takes of the server's limit.
+    /// What it takes of the server's limit: the most RAM its engine may use, or for a model
+    /// that shares the limit ([`Site::shared`]) what its engine locks to run.
     fn ram(&self) -> u64;
     /// Ends what still runs and gives back everything the model holds.
     /// Returns when that is done; called from a thread that may block.
@@ -590,7 +597,7 @@ impl Shared {
         // engine follows the memory the machine has, and they share it
         // through the one watch over it.
         let Some(limit) = self.ram else {
-            return Ok(Site { beside, ram: own, ram_is_rest: false });
+            return Ok(Site { beside, ram: own, ram_is_rest: false, shared: None });
         };
         let left = limit.saturating_sub(booked);
         match own {
@@ -598,9 +605,10 @@ impl Shared {
                 "its {own} bytes of RAM do not fit in the {left} bytes that the server's limit \
                  of {limit} bytes has left"
             )),
-            Some(own) => Ok(Site { beside, ram: Some(own), ram_is_rest: false }),
-            // Alone, the whole of a limit the operator named is as asked.
-            None => Ok(Site { beside, ram: Some(left), ram_is_rest: beside }),
+            Some(own) => Ok(Site { beside, ram: Some(own), ram_is_rest: false, shared: None }),
+            // Alone, the whole of a limit the operator named is as asked; beside others, the
+            // model shares it with those that name no part of their own.
+            None => Ok(Site { beside, ram: Some(left), ram_is_rest: beside, shared: Some(limit) }),
         }
     }
 

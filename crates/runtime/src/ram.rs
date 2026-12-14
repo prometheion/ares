@@ -1986,4 +1986,26 @@ mod tests {
         sim.run(&machine, 5_000);
         assert!(first.experts() + 4 * PIECE >= alone, "{} {alone}", first.experts());
     }
+
+    #[test]
+    fn engines_under_one_cap_book_no_more_than_it_together() {
+        let (sim, machine) = Sim::new(32 * GIB, 10 * GIB);
+        machine.set_cap(Some(12 * GIB));
+        // Each engine's own limit is the whole cap: the two share it.
+        let first = sim.engine(&machine, 12 * GIB, GIB);
+        tier(&first, 40 * GIB);
+        let alone = first.used();
+        assert!(alone <= 12 * GIB && alone + 4 * PIECE >= 12 * GIB, "{alone}");
+        let second = sim.engine(&machine, 12 * GIB, 128 * MIB);
+        tier(&second, 40 * GIB);
+        sim.run(&machine, 2_000);
+        let (a, b) = (first.used(), second.used());
+        assert!(a + b <= 12 * GIB, "{a} {b}");
+        assert!(a + b + 8 * PIECE >= 12 * GIB, "the cap is used: {a} {b}");
+        assert!(second.experts() > 4 * GIB, "{}", second.experts());
+        // Without the cap the machine's memory is theirs again.
+        machine.set_cap(None);
+        sim.run(&machine, 5_000);
+        assert!(first.used() + second.used() > 16 * GIB);
+    }
 }

@@ -279,7 +279,7 @@ pub(super) fn load<A: DenseArchitecture>(
         "context: {context} tokens of sequence state, all of it in VRAM (state is not moved to \
          RAM yet, so a context that does not fit is refused at load)"
     );
-    Ok(Loaded::new(runtime, name, held, budget.ram))
+    Ok(Loaded::new(runtime, name, held, budget.takes(site)))
 }
 
 /// What the operator asked for, read and checked before a device is touched.
@@ -909,7 +909,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         _ => devices.to_vec(),
     };
     let room = on.iter().map(|device| device.room.saturating_sub(VRAM_HEADROOM)).sum();
-    let site = Site { beside: false, ram: None, ram_is_rest: false };
+    let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
     let mut outlook = Outlook {
         split,
         devices: on.iter().map(|device| device.ordinal).collect(),

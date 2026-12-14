@@ -331,7 +331,7 @@ where
         ),
     }
     let gone = model.gone();
-    Ok(Loaded::new(runtime, name, held, budget.ram).waiting_for(gone))
+    Ok(Loaded::new(runtime, name, held, budget.takes(site)).waiting_for(gone))
 }
 
 /// What the operator asked for, read and checked before a device is touched.

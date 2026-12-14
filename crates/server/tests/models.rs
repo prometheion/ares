@@ -208,7 +208,12 @@ impl Loader for Loads {
             DecisionPlan::Reject(refusal),
         );
         machine.engines.lock().unwrap().insert(id.clone(), engine.clone());
-        let ram = site.ram.unwrap_or(0);
+        // A model that shares the server's limit takes of it for sure what it locks to run:
+        // a byte here.
+        let ram = match site.shared {
+            Some(_) => site.ram.unwrap_or(0).min(1),
+            None => site.ram.unwrap_or(0),
+        };
         Ok(Box::new(Running { machine: machine.clone(), id, engine, taken, ram }))
     }
 
@@ -527,14 +532,57 @@ context = 1
 ";
     let w = world(ini, &[10]);
     drop(w.models.acquire("a").await.unwrap());
-    assert_eq!(w.machine.site("a"), Site { beside: false, ram: Some(6), ram_is_rest: false });
+    assert_eq!(
+        w.machine.site("a"),
+        Site { beside: false, ram: Some(6), ram_is_rest: false, shared: None }
+    );
     // The device has room for both; the server's RAM has not.
     drop(w.models.acquire("b").await.unwrap());
     assert_eq!(w.machine.log(), ["load a", "unload a", "load b"]);
     // A model without a part of its own takes what the limit has left.
     drop(w.models.acquire("c").await.unwrap());
-    assert_eq!(w.machine.site("c"), Site { beside: true, ram: Some(4), ram_is_rest: true });
+    assert_eq!(
+        w.machine.site("c"),
+        Site { beside: true, ram: Some(4), ram_is_rest: true, shared: Some(10) }
+    );
     assert!(w.is("b", "loaded") && w.is("c", "loaded"));
+}
+
+/// Models that name no part of the server's limit share it: each takes of it for sure only
+/// what it locks to run, and none is unloaded for another while that fits.
+#[tokio::test]
+async fn models_without_a_part_of_their_own_share_the_ram_limit() {
+    let ini = "\
+[*]
+ram = 10
+[a]
+model = /a.gguf
+context = 1
+[b]
+model = /b.gguf
+context = 1
+[c]
+model = /c.gguf
+context = 1
+ram = 9
+";
+    let w = world(ini, &[10]);
+    drop(w.models.acquire("a").await.unwrap());
+    assert_eq!(
+        w.machine.site("a"),
+        Site { beside: false, ram: Some(10), ram_is_rest: false, shared: Some(10) }
+    );
+    drop(w.models.acquire("b").await.unwrap());
+    assert_eq!(
+        w.machine.site("b"),
+        Site { beside: true, ram: Some(9), ram_is_rest: true, shared: Some(10) }
+    );
+    assert_eq!(w.machine.log(), ["load a", "load b"]);
+    assert!(w.is("a", "loaded") && w.is("b", "loaded"));
+    // A part of its own is booked whole: 9 do not fit beside what the two lock.
+    drop(w.models.acquire("c").await.unwrap());
+    assert!(w.is("c", "loaded"));
+    assert_eq!(w.machine.log()[2], "unload a");
 }
 
 /// Without a limit of the server there are no parts of a limit to fit into:
@@ -559,9 +607,18 @@ context = 1
     for model in ["a", "b", "c"] {
         drop(w.models.acquire(model).await.unwrap());
     }
-    assert_eq!(w.machine.site("a"), Site { beside: false, ram: None, ram_is_rest: false });
-    assert_eq!(w.machine.site("b"), Site { beside: true, ram: Some(6), ram_is_rest: false });
-    assert_eq!(w.machine.site("c"), Site { beside: true, ram: None, ram_is_rest: false });
+    assert_eq!(
+        w.machine.site("a"),
+        Site { beside: false, ram: None, ram_is_rest: false, shared: None }
+    );
+    assert_eq!(
+        w.machine.site("b"),
+        Site { beside: true, ram: Some(6), ram_is_rest: false, shared: None }
+    );
+    assert_eq!(
+        w.machine.site("c"),
+        Site { beside: true, ram: None, ram_is_rest: false, shared: None }
+    );
     assert_eq!(w.machine.log(), ["load a", "load b", "load c"]);
 }
 
@@ -776,7 +833,10 @@ load-on-startup = true
     let models =
         Models::start(Presets::single(options), Arc::new(Loads(machine.clone())), clock.clone());
     models.wait_loaded("only").await.unwrap();
-    assert_eq!(machine.site("only"), Site { beside: false, ram: None, ram_is_rest: false });
+    assert_eq!(
+        machine.site("only"),
+        Site { beside: false, ram: None, ram_is_rest: false, shared: None }
+    );
     clock.advance(1_000_000);
     drop(models.acquire("only").await.unwrap());
     assert_eq!(machine.log(), ["load only"]);

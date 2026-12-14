@@ -103,6 +103,31 @@ struct Watched {
     short: bool,
 }
 
+/// A hold of [`VramWatch::make_room`]: dropped, the elastic users of its device follow the
+/// device again.
+pub struct RoomHold {
+    watch: Arc<VramWatch>,
+    id: u64,
+}
+
+impl std::fmt::Debug for RoomHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomHold").field("id", &self.id).finish()
+    }
+}
+
+impl Drop for RoomHold {
+    fn drop(&mut self) {
+        let mut state = self.watch.state();
+        let Some(at) = state.holds.iter().position(|(id, _, _)| *id == self.id) else { return };
+        let (_, ordinal, _) = state.holds.remove(at);
+        // What the users may hold is decided afresh from what the device has free now.
+        if let Some(device) = state.devices.iter_mut().find(|d| d.ordinal == ordinal) {
+            device.target = u64::MAX;
+        }
+    }
+}
+
 /// What one look at a device found and decided, for logs and tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VramLook {
@@ -119,6 +144,10 @@ pub struct VramLook {
 struct State {
     devices: Vec<Watched>,
     members: Vec<Weak<dyn VramUser>>,
+    /// Holds for loads beside the loaded models ([`VramWatch::make_room`]): per device, the
+    /// most its elastic users may hold together while the hold stands.
+    holds: Vec<(u64, u32, u64)>,
+    next_hold: u64,
     log: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// The log said that the devices are not watched.
     blind: bool,
@@ -148,6 +177,8 @@ impl VramWatch {
             state: Mutex::new(State {
                 devices: Vec::new(),
                 members: Vec::new(),
+                holds: Vec::new(),
+                next_hold: 0,
                 log: None,
                 blind: false,
             }),
@@ -245,6 +276,49 @@ impl VramWatch {
         state.devices.retain(|d| d.users > 0);
     }
 
+    /// Makes room on device `ordinal` for a load beside the loaded models: their elastic users
+    /// (the expert tiers) give up what they hold there above `keep` bytes together, the hot
+    /// sets of their models as the pool divides it (`expert_store::divide`), as they give memory
+    /// back to other programs: between their steps, the coldest experts first, at once where a
+    /// model is idle. Waits up to `wait` for them to have given it, and returns the hold:
+    /// while it stands they take nothing back, and once it is dropped they follow the device
+    /// again (what the load took of it is no longer free). The bytes they gave, as far as the
+    /// watch saw it.
+    pub fn make_room(self: &Arc<Self>, ordinal: u32, keep: u64, wait: Duration) -> (RoomHold, u64) {
+        let held = |watch: &Self| -> u64 {
+            let members: Vec<Arc<dyn VramUser>> =
+                watch.state().members.iter().filter_map(Weak::upgrade).collect();
+            members
+                .iter()
+                .flat_map(|m| m.vram())
+                .filter(|h| h.ordinal == ordinal)
+                .map(|h| h.held)
+                .sum()
+        };
+        let before = held(self);
+        let id = {
+            let mut state = self.state();
+            let id = state.next_hold;
+            state.next_hold += 1;
+            state.holds.push((id, ordinal, keep.min(before)));
+            id
+        };
+        let begun = Instant::now();
+        loop {
+            self.look();
+            let members: Vec<Arc<dyn VramUser>> =
+                self.state().members.iter().filter_map(Weak::upgrade).collect();
+            let list: Vec<VramHeld> =
+                members.iter().flat_map(|m| m.vram()).filter(|h| h.ordinal == ordinal).collect();
+            let now: u64 = list.iter().map(|h| h.held).sum();
+            let stuck = list.iter().all(|h| h.held == 0 || h.at_floor);
+            if now <= keep || stuck || begun.elapsed() >= wait {
+                return (RoomHold { watch: self.clone(), id }, before.saturating_sub(now));
+            }
+            std::thread::sleep(Rule::default().period / 10);
+        }
+    }
+
     /// `member` gives way when the devices it uses need memory.
     pub fn admit(&self, member: Weak<dyn VramUser>) {
         self.state().members.push(member);
@@ -264,6 +338,7 @@ impl VramWatch {
             let held: Vec<Vec<VramHeld>> = members.iter().map(|m| m.vram()).collect();
             let seats: Vec<Option<Arc<PoolSeat>>> = members.iter().map(|m| m.seat()).collect();
             let mut lines = Vec::new();
+            let holds = state.holds.clone();
             for device in &mut state.devices {
                 let Ok(seen) = ares_cuda::device_use(device.pci) else { continue };
                 let limit = vram_limit(device.ordinal);
@@ -303,6 +378,10 @@ impl VramWatch {
                 // Under a cap the users never grow the process beyond it.
                 if let Some(VramLimit::Cap(cap)) = limit {
                     target = target.min(held_here + cap.saturating_sub(seen.own));
+                }
+                // A load beside the loaded models holds them to less while it plans.
+                for (_, _, most) in holds.iter().filter(|(_, o, _)| *o == device.ordinal) {
+                    target = target.min(*most);
                 }
                 device.target = target;
                 if let Verdict::Give(missing) = verdict {

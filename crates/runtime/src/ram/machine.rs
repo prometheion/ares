@@ -365,6 +365,8 @@ struct State {
     target: u64,
     members: Vec<Weak<Shared>>,
     available: Option<u64>,
+    /// The most all engines of the process may book together ([`Machine::set_cap`]).
+    cap: Option<u64>,
 }
 
 /// What one look found and decided, for logs and tests.
@@ -416,6 +418,7 @@ impl Machine {
                 target: 0,
                 members: Vec::new(),
                 available: None,
+                cap: None,
             }),
             watching: AtomicBool::new(false),
         })
@@ -494,6 +497,19 @@ impl Machine {
     /// A look for a user that has just said what it can use: what is free
     /// now is its to take without the wait, which is for memory that others
     /// have just given up.
+    /// The most all engines of the process may book together (`None`: no more than each one's
+    /// limit and the machine's memory): the server's `--ram` for the models that share it.
+    /// The elastic users of every engine (the tiers of experts, the prompt caches) are held
+    /// below it together, divided as always.
+    pub fn set_cap(&self, cap: Option<u64>) {
+        self.state().cap = cap;
+    }
+
+    /// The cap of [`Machine::set_cap`].
+    pub fn cap(&self) -> Option<u64> {
+        self.state().cap
+    }
+
     pub(super) fn claim(&self) -> Option<Look> {
         self.look_as(true)
     }
@@ -523,6 +539,10 @@ impl Machine {
                 Verdict::Stay if claim => held + spare.saturating_sub(band / 2),
                 Verdict::Stay => state.target.min(held + spare),
             };
+            // Under the process's cap the elastic users never take the engines' books past it.
+            if let Some(cap) = state.cap {
+                state.target = state.target.min((held + cap).saturating_sub(locked));
+            }
             // The tiers of experts first, divided as the pool of expert tiers divides
             // (their hot sets first, the rest by the heat of their models; evenly where no
             // model has heat), the prompt caches with the rest.

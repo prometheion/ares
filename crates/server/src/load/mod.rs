@@ -123,7 +123,7 @@ pub(crate) fn short(site: &Site, error: LoadError) -> LoadError {
 
 /// The site of a model that is loaded alone, with the RAM its options name.
 fn alone(options: &LoadOptions) -> Site {
-    Site { beside: false, ram: options.ram, ram_is_rest: false }
+    Site { beside: false, ram: options.ram, ram_is_rest: false, shared: None }
 }
 
 pub(crate) fn refuse(message: impl Into<String>) -> LoadError {
@@ -433,6 +433,10 @@ impl Loader for DeviceLoader {
     ) -> Result<Box<dyn Unit>, LoadFailure> {
         let mut options = preset.options.load.clone();
         options.ram = site.ram;
+        // The engines of the models that share the server's limit hold no more than it together.
+        if let Some(limit) = site.shared {
+            ares_runtime::Machine::system().set_cap(Some(limit));
+        }
         let loaded = crate::names::resolve(&options).and_then(|options| {
             let mut one = |options: &LoadOptions| load_until(options, site, &self.stop);
             drafters::load(&options, self.drafters, &self.stop, &mut one)
@@ -617,6 +621,8 @@ fn load_until(
         "opened the model file"
     );
     let architecture = architecture.ok_or(LoadError::NoArchitecture)?;
+    // Planned against what the loaded models hold: their tiers of experts make room first.
+    let _holds = make_room_beside(options);
     match architecture.as_str() {
         ares_model::qwen35::config::ARCHITECTURE => {
             dense::load::<ares_model::qwen35::Architecture>(
@@ -644,6 +650,51 @@ fn load_until(
         host::ARCHITECTURE => host::load(options, begun),
         _ => Err(LoadError::Architecture(architecture)),
     }
+}
+
+/// How long a load waits for the loaded models' tiers of experts to make room on a device.
+const ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A load beside loaded models is planned against what they hold (#120's first step): on every
+/// CUDA device the load may use (`--devices`, or all), the tiers of experts of the loaded
+/// mixtures give up what they hold above their hot sets (`ares_runtime::expert_store`'s pool),
+/// between their steps, the coldest experts first, and the load plans against what the device
+/// then has free. The holds keep them from taking it back until they are dropped, at the end
+/// of the load; then the pool divides the device among the tiers again, by the models' hot sets
+/// and their steps. Vulkan devices have no elastic tiers.
+fn make_room_beside(options: &LoadOptions) -> Vec<ares_runtime::vram::RoomHold> {
+    use ares_runtime::expert_store::{ExpertPool, Place};
+    let pool = ExpertPool::system();
+    if pool.models() == 0 || options.backend == Some(crate::plan::Backend::Vulkan) {
+        return Vec::new();
+    }
+    let ordinals: Vec<u32> = match &options.devices {
+        Some(devices) => devices.clone(),
+        None => ares_cuda::devices()
+            .map_or_else(|_| Vec::new(), |d| d.iter().map(|i| i.ordinal).collect()),
+    };
+    let watch = ares_runtime::vram::VramWatch::system();
+    let mut holds = Vec::new();
+    for ordinal in ordinals {
+        let place = Place::Device(ordinal);
+        let above = pool.above_floors(place);
+        if above == 0 {
+            continue;
+        }
+        let keep = pool.held(place).saturating_sub(above);
+        let begun = Instant::now();
+        let (hold, gave) = watch.make_room(ordinal, keep, ROOM_WAIT);
+        tracing::info!(
+            "plan: the tiers of experts of the loaded models gave {} of CUDA{ordinal} for this \
+             load in {:.1} s (they keep their hot sets, {}); the load is planned against what is \
+             free then",
+            Bytes(gave),
+            begun.elapsed().as_secs_f64(),
+            Bytes(keep),
+        );
+        holds.push(hold);
+    }
+    holds
 }
 
 /// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
