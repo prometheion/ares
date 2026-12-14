@@ -203,7 +203,7 @@ where
         Some(rows) => rows,
         None if !wide => MAX_ROWS,
         None => step_rows::<D::Gpu>(
-            &Gguf::open(&options.model)?,
+            &options.open_model()?,
             &devices,
             &Options {
                 kv: asked.kv,
@@ -408,8 +408,7 @@ impl Asked {
                 if gguf.is_hollow() {
                     None
                 } else {
-                    let file =
-                        Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
+                    let file = gguf.reopen().map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
                     Some((path, file))
                 }
             }
@@ -675,7 +674,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// Where the model opened with `opts` goes, and what a page takes on each
     /// device ([`place`]).
     fn place(&self, opts: &ModelOptions) -> Result<(Placement, Vec<u64>), LoadError> {
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         place::<B>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
     }
 
@@ -700,7 +699,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
         let trial = TRIAL_CONTEXT.min(model_context);
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         let kind = plan::AttentionKind::of(&gguf);
         if !kind.kv_in_ram() {
             return Err(refuse(
@@ -1060,7 +1059,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         } else {
             let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
             let max_rows = batch_rows::<B>(
-                &Gguf::open(&self.options.model)?,
+                &self.options.open_model()?,
                 self.devices,
                 &own,
                 &placement,

@@ -268,6 +268,10 @@ The 35B's n-gram table is the second part of every quant:
 | `UD-Q6_K` and up | 20.3 GiB in Q8_0 |
 | `BF16` | 38.1 GiB in BF16 |
 
+`--ngram-table` reads another of these in place of the quant's own, and the quant's own file need
+not be there. The table takes no VRAM and no RAM beyond its row cache of 16 MiB in any type: a row
+(128 values, 72 bytes in IQ4_NL, 136 in Q8_0, 256 in BF16) is read from the file as a token needs it.
+
 ## CPU
 
 The CPU computes the experts of Flash-Next that are missing on the card, from their bytes in RAM.

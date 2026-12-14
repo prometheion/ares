@@ -661,6 +661,7 @@ fn load_until(
         "opened the model file"
     );
     let architecture = architecture.ok_or(LoadError::NoArchitecture)?;
+    check_ngram_table(&gguf, options, &architecture)?;
     // Planned against what the loaded models hold: their tiers of experts make room first.
     let _holds = make_room_beside(options);
     match architecture.as_str() {
@@ -737,6 +738,30 @@ fn make_room_beside(options: &LoadOptions) -> Vec<ares_runtime::vram::RoomHold> 
     holds
 }
 
+/// Refuses `--ngram-table` for a model that has no n-gram table to replace: a file of another
+/// architecture, or a `qwen4exp` one without the n-gram block (the table would be read by no one).
+fn check_ngram_table(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    architecture: &str,
+) -> Result<(), LoadError> {
+    let Some(table) = &options.ngram_table else { return Ok(()) };
+    let named = match table {
+        crate::plan::NgramTable::File(file) => format!("--ngram-table {}", file.display()),
+        crate::plan::NgramTable::Type(ty) => format!("--ngram-table {ty}"),
+    };
+    let has = architecture == ares_model::qwen4exp::config::ARCHITECTURE
+        && ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?.ngram.is_some();
+    if has {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "{named}: this model has no n-gram table to replace (the {architecture} file {} has no \
+         n-gram block; Qwen4 35B-A3B has one)",
+        options.model.display()
+    )))
+}
+
 /// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
 /// (Q8 of `docs/dev/architecture/pipelines.md`), decided by the file, never by its name.
 pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
@@ -748,7 +773,7 @@ pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
 
 /// Opens the model file of `options`; one that is not there may have been meant as a model by name.
 fn open(options: &LoadOptions) -> Result<Gguf, LoadError> {
-    match Gguf::open(&options.model) {
+    match options.open_model() {
         Err(error) if !options.model.exists() => Err(refuse(format!(
             "cannot open the model: {error} (the models by name are {})",
             ares_hub::table::names()

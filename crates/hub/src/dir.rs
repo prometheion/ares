@@ -160,8 +160,14 @@ impl Dir {
     /// The bytes of a quant whose download was begun and is not done, files of it that are whole
     /// counted; `None` where nothing of it is there, and where all of it is.
     pub fn begun(&self, model: &Named, quant: &Quant) -> Option<u64> {
-        let there = quant.files.iter().map(|file| self.there(&model.source, file)).sum();
-        (there > 0 && there < quant.bytes()).then_some(there)
+        self.begun_of(&model.source, &quant.files.iter().collect::<Vec<_>>())
+    }
+
+    /// [`Dir::begun`] for these files of `source`.
+    pub fn begun_of(&self, source: &Source, files: &[&File]) -> Option<u64> {
+        let there: u64 = files.iter().map(|file| self.there(source, file)).sum();
+        let bytes: u64 = files.iter().map(|file| file.bytes).sum();
+        (there > 0 && there < bytes).then_some(there)
     }
 
     fn marker(&self, source: &Source, file: &File) -> PathBuf {
@@ -188,7 +194,12 @@ impl Dir {
 
     /// Whether every file of a quant is ready.
     pub fn has(&self, model: &Named, quant: &Quant) -> bool {
-        quant.files.iter().all(|file| self.kept(&model.source, file) == Kept::Ready)
+        self.has_files(&model.source, &quant.files.iter().collect::<Vec<_>>())
+    }
+
+    /// Whether every one of these files of `source` is ready.
+    pub fn has_files(&self, source: &Source, files: &[&File]) -> bool {
+        files.iter().all(|file| self.kept(source, file) == Kept::Ready)
     }
 
     /// The path a quant is loaded by: its first file.

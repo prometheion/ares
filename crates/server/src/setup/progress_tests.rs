@@ -30,14 +30,14 @@ fn the_line_names_the_quant_and_the_part_being_fetched() {
     let time = Duration::from_secs(10);
 
     // Nothing there yet: the first of four.
-    let line = progress(&dir, named, quant, 0, time);
+    let line = progress(&dir, named, quant, TableChoice::Own, 0, time);
     assert!(line.starts_with("Qwen3.8 Flash-Next UD-IQ3_XXS, file 1 of 4   0 %   "), "{line}");
     assert!(line.ends_with("   0 B/s   waiting"), "{line}");
 
     // The first part is whole and the second goes on: the third of four is not named yet.
     leave(&dir, named, &quant.files[0], quant.files[0].bytes);
     leave(&dir, named, &quant.files[1], quant.files[1].bytes / 2);
-    let line = progress(&dir, named, quant, 1 << 30, time);
+    let line = progress(&dir, named, quant, TableChoice::Own, 1 << 30, time);
     assert!(line.starts_with("Qwen3.8 Flash-Next UD-IQ3_XXS, file 2 of 4   "), "{line}");
     assert!(line.contains("   102.4 MiB/s   "), "{line}");
     assert!(line.contains(" left"), "{line}");
@@ -48,7 +48,7 @@ fn the_line_names_the_quant_and_the_part_being_fetched() {
     for file in quant.files {
         leave(&dir, named, file, file.bytes);
     }
-    let line = progress(&dir, named, quant, 0, time);
+    let line = progress(&dir, named, quant, TableChoice::Own, 0, time);
     assert!(line.starts_with("Qwen3.8 Flash-Next UD-IQ3_XXS, file 4 of 4   100 %   "), "{line}");
     let _ = std::fs::remove_dir_all(dir.root());
 
@@ -56,7 +56,7 @@ fn the_line_names_the_quant_and_the_part_being_fetched() {
     let named = ares_hub::table::named("qwen3.8-27b").unwrap();
     let single = named.quants.iter().find(|quant| quant.files.len() == 1).unwrap();
     let dir = Dir::new(scratch("setup-progress-single"));
-    let line = progress(&dir, named, single, 0, time);
+    let line = progress(&dir, named, single, TableChoice::Own, 0, time);
     assert!(line.starts_with(&format!("Qwen3.8 27B {}, 1 file   0 %", single.name)), "{line}");
     let _ = std::fs::remove_dir_all(dir.root());
 }
@@ -123,11 +123,12 @@ fn fetch_the_drafter(
         architecture: "qwen4exp",
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
-        quants: Box::leak(Box::new([Quant { name: "Q", files }])),
+        quants: Box::leak(Box::new([Quant { name: "Q", files, table: false }])),
         mtp: single("MTP/mtp.gguf", &block),
         mtp_by_default: true,
         older_mtp: &[],
         dflash: None,
+        tables: &[],
         family: &[],
         shape: "",
         types: "",

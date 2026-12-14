@@ -8,8 +8,10 @@
 use std::path::PathBuf;
 
 use ares_api::Json;
+use ares_core::GgmlType;
 use ares_core::units::Bytes;
 use ares_cuda::{CacheFormat, PruneRule};
+use ares_gguf::Gguf;
 
 /// The cells of a page of sequence state: what the attention kernels store
 /// per page-table entry.
@@ -253,6 +255,20 @@ pub struct LoadOptions {
     /// The most rows (tokens) one image becomes; a larger image is shrunk to
     /// fit ([`IMAGE_MAX_TOKENS`] by default, as llama.cpp).
     pub image_max_tokens: u32,
+    /// The n-gram table of the model (`--ngram-table`), in place of the table its own files
+    /// hold. `None`: the model's own.
+    pub ngram_table: Option<NgramTable>,
+}
+
+/// Where the n-gram table of a model comes from when it is not the model's own
+/// (`--ngram-table`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum NgramTable {
+    /// A GGUF file that holds the table (`per_layer_token_embd.weight`) and nothing else.
+    File(PathBuf),
+    /// The model's table of this type, which a model by name has in its list
+    /// (`ares_hub::Named::tables`) and which is fetched with it.
+    Type(GgmlType),
 }
 
 /// The fewest and the most rows an image becomes: llama.cpp's limits for this
@@ -308,6 +324,24 @@ impl LoadOptions {
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
             image_max_tokens: IMAGE_MAX_TOKENS,
+            ngram_table: None,
+        }
+    }
+
+    /// Opens the model file, with the n-gram table `--ngram-table` names in place of its own.
+    pub fn open_model(&self) -> Result<Gguf, ares_gguf::Error> {
+        match &self.ngram_table {
+            None => Gguf::open(&self.model),
+            Some(NgramTable::File(file)) => {
+                Gguf::open_replacing(&self.model, file, &[ares_model::qwen4exp::NGRAM_TABLE])
+            }
+            Some(NgramTable::Type(ty)) => Err(ares_gguf::Error::Invalid {
+                path: self.model.clone(),
+                what: format!(
+                    "--ngram-table {ty} is a table by type, and only a model by name has those \
+                     (one that is fetched with it): name the file of a table"
+                ),
+            }),
         }
     }
 }
