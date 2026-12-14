@@ -9,7 +9,7 @@
 Ares is a local inference server for GGUF models on one to a few consumer GPUs. It speaks the
 OpenAI and Anthropic APIs, so agent tools such as Claude Code work against it.
 
-- **Little memory, little speed lost.** A mixture of experts far larger than the VRAM keeps its
+- **Less memory, same speed.** A mixture of experts far larger than the VRAM keeps its
   experts in VRAM, RAM and on the SSD, each byte where it gains most. The goal is the speed of
   engines that hold the whole model in RAM, in a fraction of that RAM, under one limit you set.
 - **Many requests at once.** Agents and users run side by side, each with its own context. A
