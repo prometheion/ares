@@ -863,7 +863,7 @@ mod tests {
             [("q8_0", GgmlType::Q8_0), ("BF16", GgmlType::BF16), ("Iq4_Nl", GgmlType::IQ4_NL)]
         {
             assert_eq!(
-                run(&["--model=m", "--ngram-table", name]).model.load.ngram_table,
+                run(&["--model=qwen4-35b-a3b", "--ngram-table", name]).model.load.ngram_table,
                 Some(NgramTable::Type(ty)),
                 "{name}"
             );
