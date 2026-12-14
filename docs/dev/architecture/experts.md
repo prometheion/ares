@@ -126,6 +126,10 @@ slowly and by heat. Misses are served by the CPU or over the link, whichever end
     step ([`kernel-profile.md`](../experiments/kernel-profile.md), "Lever 6").
 - *At the start and while nothing runs*, the fill makes VRAM every layer's hottest without the
   margin (see the usage profile above): no step waits then.
+- *Pools* (`Tier::plan`). The layers whose slots have one size on one device share a pool, as
+  many whole layers as the device's largest buffer holds (Vulkan's `maxBufferSize`, 4 GiB on AMD
+  and Intel; [`vulkan.md`](vulkan.md), "The largest buffer", #322), so a model may have several
+  pools of one size there. Each layer still points at one pool.
 - *Slots between layers* (`ExpertStore::rebalance`, `expert_store/balance.rs`, `Tier::move_slot`).
   A pool's slots pass between layers by value per byte (#211, `ares_weights::LayerNeed`): a slot
   spares the picks of the expert it holds times an upload, plus, where the layer's RAM slots hold

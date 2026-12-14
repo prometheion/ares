@@ -465,6 +465,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             vram,
             ram_start,
             &build.room,
+            build
+                .devices
+                .iter()
+                .map(|d| d.as_ref().map_or(u64::MAX, ares_gpu::Device::max_buffer_bytes))
+                .collect(),
         );
         config.ram_bytes = reach;
         config.ram_piece = self.opts.ram_piece.unwrap_or(PIECE) as u64;
@@ -484,6 +489,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 e.to_string()
             })
         })?;
+        if let Some(log) = &self.log {
+            let ordinals: Vec<Option<u32>> =
+                build.devices.iter().map(|d| d.as_ref().map(|d| d.ordinal())).collect();
+            for line in buffer_lines(&plan, layout, &ordinals) {
+                log(&line);
+            }
+        }
         build.plan = Some(PlanBox { plan, map, reader, ram_start });
         Ok(())
     }
@@ -728,6 +740,59 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         Ok(())
     }
+}
+
+/// The log lines of the buffers the expert slots of `plan` take where a device's largest buffer
+/// cuts them (#322): the buffers of each such device, and each layer whose slots alone pass it
+/// and that has fewer than the others of its device. `ordinals[d]` names device `d`.
+fn buffer_lines(
+    plan: &StorePlan,
+    layout: &super::super::feed::Layout,
+    ordinals: &[Option<u32>],
+) -> Vec<String> {
+    use ares_core::units::Bytes;
+    let name = |d: usize| ordinals.get(d).copied().flatten().unwrap_or(d as u32);
+    let mut lines = Vec::new();
+    for (d, largest) in plan.config().largest_buffer.iter().enumerate() {
+        let mut pools = plan.device_pools(d);
+        if plan.transit_slots(d).0 > 0 {
+            pools.pop();
+        }
+        let mut strides: Vec<u64> = pools.iter().map(|(stride, _)| *stride).collect();
+        strides.dedup();
+        if pools.len() == strides.len() {
+            continue;
+        }
+        lines.push(format!(
+            "device {}: the expert slots lie in {} buffers ({}), none larger than the device's \
+             largest buffer of {}",
+            name(d),
+            pools.len(),
+            pools
+                .iter()
+                .map(|(stride, slots)| Bytes(stride * u64::from(*slots)).to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            Bytes(*largest)
+        ));
+    }
+    for cut in plan.vram_cut() {
+        let spec = &layout.specs[cut.layer];
+        let layer = match cut.layer.checked_sub(layout.base) {
+            Some(l) => format!("layer {}", l / layout.per_layer.max(1)),
+            None => "the MTP block's layer".to_owned(),
+        };
+        lines.push(format!(
+            "device {}: {layer} has {} expert slots in VRAM, not the {} the others of the device \
+             have: one buffer of {} holds no more of its slots of {}",
+            name(spec.device),
+            cut.slots,
+            cut.wanted,
+            Bytes(plan.config().largest_buffer(spec.device)),
+            Bytes(spec.slot_bytes)
+        ));
+    }
+    lines
 }
 
 /// The log line of a shrink of the tier of experts in VRAM, on the device of

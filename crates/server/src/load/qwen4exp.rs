@@ -1223,9 +1223,12 @@ pub(super) fn outlook(
         drafter_bytes,
         ..Options::default()
     };
-    let total: Vec<u64> = devices
+    let total: Vec<(u64, u64)> = devices
         .iter()
-        .map(|device| memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal)))
+        .map(|device| {
+            let total = memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal));
+            (total, device.largest_buffer)
+        })
         .collect();
     let rows = match options.ubatch {
         Some(rows) => rows,

@@ -373,8 +373,10 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let ram_bytes = ram_tier_bytes(opts.ram_tier, wanted);
         let room: Vec<u64> =
             ledgers.iter().map(|l| open::slot_room(l.free(), &layout, c, model)).collect();
-        let config =
-            open::store_config(c, model, &layout, &placement, &reader, vram, ram_bytes, &room);
+        let largest = devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
+        let config = open::store_config(
+            c, model, &layout, &placement, &reader, vram, ram_bytes, &room, largest,
+        );
         let reserve = config.vram_reserve;
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None)?;
         if let Some((times, mixer)) = speeds

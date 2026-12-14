@@ -112,8 +112,8 @@ pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, Worth, divid
 pub use profile::{ExpertProfile, Ignored, PROFILE_FORMAT, ProfileKey};
 pub use region::{HostRegion, Locker, PIECE, Released};
 pub use scratch::ScratchLoan;
-pub use tier::Pool;
 use tier::Tier;
+pub use tier::{Cut, Pool, cut_pools};
 pub use transit::{Named, TransitSizing};
 use transit::{Transit, TransitPlan};
 pub use vram::VramShrink;
@@ -239,6 +239,11 @@ pub struct StoreConfig {
     /// on one device. So the drafter keeps the share of its experts in VRAM that the model's
     /// layers have.
     pub drafter_rounds: usize,
+    /// The most bytes of one buffer each device makes (`ares_gpu::Device::max_buffer_bytes`:
+    /// Vulkan's `maxBufferSize`, 4 GiB on AMD's RADV and Intel's ANV); a device that is not
+    /// named has no limit. A pool of slots is one buffer, so the tier cuts the layers of one
+    /// slot size into several pools under it, and the transit pool stays under it (#322).
+    pub largest_buffer: Vec<u64>,
 }
 
 impl StoreConfig {
@@ -272,7 +277,13 @@ impl StoreConfig {
             read_left: true,
             cpu_serves: false,
             drafter_rounds: 1,
+            largest_buffer: Vec::new(),
         }
+    }
+
+    /// The most bytes of one buffer on `device` ([`StoreConfig::largest_buffer`]).
+    pub fn largest_buffer(&self, device: usize) -> u64 {
+        self.largest_buffer.get(device).copied().unwrap_or(u64::MAX)
     }
 
     /// The slots `layer` takes in each round of a slot per layer.
@@ -339,6 +350,17 @@ impl StorePlan {
         tier.map(|p| (p.stride, p.slots))
             .chain(transit.map(|(_, stride, slots)| (stride, slots)))
             .collect()
+    }
+
+    /// The configuration the plan was made with.
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
+    }
+
+    /// The layers whose slots in VRAM alone would pass their device's largest buffer and
+    /// have fewer than the others of their device: the most one buffer holds (#322).
+    pub fn vram_cut(&self) -> &[Cut] {
+        &self.vram.cut
     }
 
     /// Bytes of the expert slots of the tier on `device`.
@@ -987,6 +1009,9 @@ impl StorePlan {
                 .map(|s| s.slot_bytes)
                 .max();
             if let (true, Some(stride)) = (slots > 0, stride) {
+                // The transit pool is one buffer, under the device's largest (#322).
+                let most = config.largest_buffer(device) / stride.max(1);
+                let slots = u32::try_from(u64::from(slots).min(most)).unwrap_or(slots);
                 *budget = budget.checked_sub(stride * u64::from(slots)).ok_or_else(|| {
                     plan_error(format!(
                         "the VRAM budget of device {device} does not hold {slots} transit slots"
@@ -1012,17 +1037,23 @@ impl StorePlan {
             })?;
         let floors = Floors::new(&config, layers, &vram_budget, n_experts);
         let weights: Vec<usize> = layers.iter().map(|s| config.weight(s)).collect();
-        let vram =
-            Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &weights, (&heat, &[]))
-                .ok_or_else(|| {
-                    plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts))
-                })?;
+        let vram = Tier::plan(
+            n_experts,
+            &vram_layers,
+            &vram_budget,
+            &config.largest_buffer,
+            &floors.vram,
+            &weights,
+            (&heat, &[]),
+        )
+        .ok_or_else(|| plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts)))?;
         // The tier in RAM by the experts VRAM does not hold (#211).
         let above: Vec<usize> = (0..layers.len()).map(|l| vram.slots(l)).collect();
         let ram = Tier::plan(
             n_experts,
             &ram_layers,
             &[ram_budget],
+            &[],
             &floors.ram,
             &weights,
             (&heat, &above),
