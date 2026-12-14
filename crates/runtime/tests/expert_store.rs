@@ -3211,3 +3211,35 @@ fn a_loan_takes_the_last_slots_of_every_pool_it_asks_and_gives_them_back() {
         mixed_step(&mut store, &picks).unwrap();
     }
 }
+
+#[test]
+fn a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set() {
+    use ares_runtime::expert_store::{ExpertPool, Place, SlotClass};
+    let pool = ExpertPool::new();
+    // The floor counts what the elastic part of a tier can give: VRAM in pieces of 4 slots.
+    let mut busy = rig_vram_in_pieces(8, 12, 4 * SLOT_BYTES, |c| c.rebalance_every = 0);
+    let idle = rig(8, 12, |c| c.rebalance_every = 0);
+    let classes = busy.store.slot_classes(&[3]);
+    assert_eq!(
+        classes[0],
+        SlotClass { place: Place::Device(3), slot_bytes: SLOT_BYTES, slots: 24 }
+    );
+    assert!(classes.iter().any(|c| c.place == Place::Ram && c.slot_bytes >= SLOT_BYTES));
+    let a = pool.join("busy", classes);
+    let b = pool.join("idle", idle.store.slot_classes(&[3]));
+    busy.store.join_pool(a.clone(), vec![3]);
+    // Without heat nothing is hot.
+    assert_eq!(a.floor(Place::Device(3)), 0);
+    // Every layer picks experts 0 and 1 in every step, and 2 to 5 now and then: two of them
+    // take half of a layer's picks once the heat has aged.
+    for step in 0..64u32 {
+        let rare = 2 + step % 4;
+        busy.step(&[&[0, 1, rare], &[0, 1, rare], &[0, 1, rare]]);
+    }
+    assert_eq!(a.floor(Place::Device(3)), 2 * LAYERS as u64 * SLOT_BYTES);
+    assert_eq!(a.floor(Place::Ram), 0, "the hot set fits in VRAM");
+    let shares = pool.heat_shares();
+    assert!(shares[0].1 > 0.99 && shares[1].1 == 0.0, "{shares:?}");
+    drop(idle);
+    drop(b);
+}

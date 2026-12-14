@@ -653,7 +653,8 @@ section it is that model's part of it, and a model without one takes what the
 limit has left when it is loaded. Without a limit of the server there are no
 parts to fit: every model may hold up to its own `ram`, or all the machine
 has, and the loaded models share what the machine has available through the
-one watch over it (see "Host memory": the tiers of experts first and evenly,
+one watch over it (see "Host memory": the tiers of experts first, as one pool
+whose hot sets come first and the rest by which model runs,
 the checkpoints with the rest, and all of them give memory back when the
 machine needs it). With a limit, the parts cap the models as before and each
 follows the machine below its part. `host` and `port` are the server's and stand

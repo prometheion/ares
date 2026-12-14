@@ -37,7 +37,8 @@ use ares_core::units::Bytes;
 use ares_cuda::vram::{Display, RESERVE_SHARE, VramLimit, displays, reserve, vram_limit};
 use ares_cuda::{DeviceInfo, PciAddress};
 
-use crate::ram::{Follow, Rule, Verdict, share};
+use crate::expert_store::{Claim, Held, Place, PoolSeat, divide};
+use crate::ram::{Follow, Rule, Verdict};
 
 /// What an elastic user holds of one device's memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,14 @@ pub trait VramUser: Send + Sync {
     /// what is above that between steps, and takes what it may when there is
     /// room.
     fn allow_vram(&self, ordinal: u32, bytes: u64);
+
+    /// Its model's seat in the pool of the process's expert tiers: the users of a device are
+    /// given its memory by the pool's rule ([`crate::expert_store::divide`]), each its hot set
+    /// there first and the rest by the heat of its model. A user without one claims no floor
+    /// and no heat.
+    fn seat(&self) -> Option<Arc<PoolSeat>> {
+        None
+    }
 }
 
 /// The rule of the watch over a device of `total` bytes: the RAM watch's,
@@ -253,6 +262,7 @@ impl VramWatch {
                 state.members.iter().filter_map(Weak::upgrade).collect();
             state.members.retain(|m| m.strong_count() > 0);
             let held: Vec<Vec<VramHeld>> = members.iter().map(|m| m.vram()).collect();
+            let seats: Vec<Option<Arc<PoolSeat>>> = members.iter().map(|m| m.seat()).collect();
             let mut lines = Vec::new();
             for device in &mut state.devices {
                 let Ok(seen) = ares_cuda::device_use(device.pci) else { continue };
@@ -321,8 +331,29 @@ impl VramWatch {
                 } else if seen.free >= headroom + band {
                     device.short = false;
                 }
-                let wants: Vec<u64> = on_device.iter().map(|(_, h)| h.most).collect();
-                for ((m, _), bytes) in on_device.iter().zip(share(target, &wants)) {
+                // Divided as the pool of expert tiers divides: each user's hot set on the
+                // device first, the rest by the heat of its model (evenly without heat).
+                let place = Place::Device(device.ordinal);
+                let claims: Vec<Claim> = on_device
+                    .iter()
+                    .map(|(m, h)| match &seats[*m] {
+                        Some(seat) => Claim {
+                            want: h.most,
+                            floor: seat.floor(place).min(h.most),
+                            heat: seat.heat(),
+                        },
+                        None => Claim { want: h.most, ..Claim::default() },
+                    })
+                    .collect();
+                for (((m, h), claim), bytes) in
+                    on_device.iter().zip(&claims).zip(divide(target, &claims))
+                {
+                    if let Some(seat) = &seats[*m] {
+                        seat.saw(
+                            place,
+                            Held { held: h.held, most: h.most, allowed: bytes, floor: claim.floor },
+                        );
+                    }
                     allowed.push((members[*m].clone(), device.ordinal, bytes));
                 }
                 looks.push(VramLook {

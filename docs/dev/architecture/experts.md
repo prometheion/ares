@@ -169,6 +169,39 @@ beside the CPU where that is sooner:
   `u32::MAX` of the pool: a fault in the driver's copy as soon as a second text moved slots
   between layers (seen with `Session` running texts one after the other, #73).
 
+**One pool for several models** (`expert_store/pool.rs`, #120, since 2026-12-14). The tiers of
+every mixture a process has loaded are one pool. Each model keeps its own store and its own
+slots, so the pool has slot classes of different sizes (a slot follows its model's quant and
+the width of its experts, a RAM slot with the blocks of the file its read covers: the log names
+them when a model joins, "expert pool: <name> joins with slots of ..."). What passes between the
+models is memory, in the pieces each tier already gives back and takes again: the watch over the
+machine's RAM and the one over the devices' memory decide what all the tiers of a place may hold
+together, and the pool divides it (`divide`):
+
+- *The floor of a model* is its hot set: per layer, the fewest experts that took half of the
+  layer's picks by the store's heat (seeded from the usage profile at the start, #282, and
+  following the model's picks after; the store tells it at every ageing of its heat). It lies in
+  VRAM as far as the layer's slots there hold it and the rest in RAM, each counted in that tier's
+  slots. Floors are served first, so two models used in turn keep their hot sets.
+- *The heat of a model* is its steps, aged on one clock for all models: every 32 steps of any
+  model all of them times 0.9, as the store ages the heat of its experts; nothing ages while no
+  model runs. What is above the floors goes by it: the model in use gets nearly all of it, an
+  idle one keeps its floor. Where no model has run a step the rest is divided evenly.
+- *Loans across models.* What a model holds above an even share is on loan from the others.
+  When one of them is asked again its share grows with its steps (half of the pool above the
+  floors after some 200 of them when the other stops), and the model that holds the loan gives
+  it back between its steps, its coldest experts first, the way a tier gives memory back to the
+  machine; the one asked takes it into its own slots.
+- *One model* gets what it can use of what the watches allow, as before the pool: the division
+  of one claim is the claim. The log says what each model holds in each place, its hot set there
+  and its share of the steps, when its allowance moved by more than an eighth (at most every 10 s).
+
+Not in the pool yet: the rule across models by value per byte (an expert's expected picks times
+what the tier below costs, #211, in chunk I), K and V on the SSD (#210), and K and V shared
+between models of one shape (#43). Tests: `pool.rs`'s (the division, the heat on one clock, the
+hot set), `ram.rs`'s `two_models_in_one_pool_divide_the_tiers_by_their_hot_sets_and_their_steps`,
+`tests/expert_store.rs`'s `a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set`.
+
 **Where the CPU workers run** (`expert_store/cpu/pool.rs`, `Placement::for_machine`). The
 store's CPU workers are bound one to a core: to the first thread of every performance core but
 those of the threads that drive the step (the conductor and one per device, which spin through

@@ -362,7 +362,11 @@ green; a step that moves code changes no arithmetic and no order of launches.
     the mixture calls with its layout of the experts), the store's running means (done: one
     `Mean`, `expert_store/mean.rs`, a plain average of its first ten samples and a tenth for each
     later one; the reads ahead and the price of a demand read took a tenth from the start;
-    measuring the first requests after a cold start is owed),
+    measuring the first requests after a cold start is owed), the expert store as one pool for
+    several models (done, #120's frame: `expert_store/pool.rs`; slot classes per model, the
+    hot set from the usage profile as each model's floor, the rest by the models' heat on one
+    clock, what a model holds above an even share on loan from the others; one model gets what
+    it got before),
     the conductor's large functions.
 14. **The server's load**: one load per pipeline, the phases written once
     (`server/src/load/`).

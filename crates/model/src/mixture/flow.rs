@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use ares_api::ExpertStats;
 use ares_core::units::Bytes;
 use ares_gpu::DevicePtr;
+use ares_runtime::expert_store::PoolSeat;
 use ares_runtime::vram::{VramHeld, VramUser};
 use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView, SequenceFault};
 
@@ -183,6 +184,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// (`ares_runtime::vram`); `u64::MAX` until it says. What the tier held
     /// there when someone last looked, for a look that finds the store busy.
     pub(super) ordinals: Vec<u32>,
+    /// The model's seat in the pool of the process's expert tiers, which the watch over the
+    /// devices' memory divides each device's memory by.
+    pub(super) seat: Option<Arc<PoolSeat>>,
     pub(super) vram_allowed: Vec<AtomicU64>,
     pub(super) vram_seen: Mutex<Vec<VramHeld>>,
     /// Both devices on every layer: per part, the way out of its kernels that
@@ -294,6 +298,7 @@ impl<B: MixtureGpu> Flow<B> {
             prepared: AtomicU64::new(0),
             ram,
             ordinals: Vec::new(),
+            seat: None,
             vram_allowed: (0..parts).map(|_| AtomicU64::new(u64::MAX)).collect(),
             vram_seen: Mutex::new(Vec::new()),
             exits: (0..parts).map(|_| Mutex::new(None)).collect(),
@@ -1243,6 +1248,10 @@ impl<B: MixtureGpu> VramUser for Flow<B> {
             // A step holds the store: what it held when last seen.
             _ => self.vram_seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
+    }
+
+    fn seat(&self) -> Option<Arc<PoolSeat>> {
+        self.seat.clone()
     }
 
     fn allow_vram(&self, ordinal: u32, bytes: u64) {

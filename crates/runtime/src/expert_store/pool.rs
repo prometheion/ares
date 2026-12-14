@@ -1,0 +1,634 @@
+//! The expert pool: the memory of the expert tiers of every mixture a process has loaded,
+//! as one pool (#120).
+//!
+//! Each loaded mixture has its own store, with its own slots: a slot follows its model's
+//! quant and the width of its experts, so the stores of two models have slot classes of
+//! different sizes ([`SlotClass`]), and a store's RAM slots are counted with the file's
+//! blocks its reads cover. What passes between the models is memory, in the pieces both
+//! tiers already give back and take again (the RAM tier's pieces, `elastic.rs`; the VRAM
+//! tier's, `vram.rs`): the watch over the machine's memory (`ram/machine.rs`) and the one over
+//! the devices' (`crate::vram`) decide what all the tiers of a place may hold together, and
+//! this pool divides it among them ([`divide`]). A model takes what another gives where both
+//! have their slots (the same device, or RAM), each into slots of its own sizes.
+//!
+//! - **The floor of a model** is its hot set: per layer, the fewest experts that took half of
+//!   the layer's picks by the store's heat (seeded from the usage profile at the start, #282,
+//!   and following the model's own picks after). It lies in VRAM as far as the layer's slots
+//!   there hold it, and the rest in RAM, each counted in that tier's slots (a RAM slot with
+//!   the blocks of the file its read covers). The floors are served first: a model that is
+//!   used in turn with another keeps its hot set and finds it again when it is asked.
+//! - **The heat of a model** is the steps it ran, aged on one clock for all: every 32 steps of
+//!   any model all heat is multiplied by 0.9, as the store ages the heat of its experts
+//!   ([`StoreConfig::HEAT_DECAY`](super::StoreConfig::HEAT_DECAY)). Nothing ages while no
+//!   model runs. What is above the floors is divided by it: the model in use gets nearly all of
+//!   it, an idle one keeps its floor.
+//! - **Loans across models.** What a model holds above its even share (what each would hold
+//!   with the same heat) is on loan from the others: when one of them is asked again its heat
+//!   grows with its steps, its share with it, and the model that holds the loan gives it back
+//!   the way a tier gives memory back to the machine, between its steps, its coldest experts
+//!   first.
+//!
+//! One model is the case that runs today: then [`divide`] gives it what it can use of the
+//! target, as before. The rule across models by value per byte (an expert's expected picks
+//! times what the tier below would cost it, #211) replaces the heat of a model in a later
+//! round.
+
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use ares_core::units::Bytes;
+
+use super::{ExpertStore, SlotDevice};
+
+/// Where a tier holds memory: host RAM, or a device by its driver's ordinal (as the watch over
+/// the devices names them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Place {
+    Ram,
+    Device(u32),
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ram => write!(f, "RAM"),
+            Self::Device(ordinal) => write!(f, "device {ordinal}"),
+        }
+    }
+}
+
+/// Slots of one size that a model holds in one place: its experts' bytes in the layout of
+/// that tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotClass {
+    pub place: Place,
+    pub slot_bytes: u64,
+    pub slots: u32,
+}
+
+/// What one model asks of a place, for [`divide`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Claim {
+    /// The most it can use above what it never gives up.
+    pub want: u64,
+    /// Its hot set above that: served before any heat counts.
+    pub floor: u64,
+    /// Its heat across models.
+    pub heat: f64,
+}
+
+/// Divides `target` bytes of a place among the models of `claims`: each its floor first, as
+/// far as it wants it (evenly where the floors do not fit), then the rest by heat, each at
+/// most what it wants and what one cannot use going to the others; by even shares where no
+/// model has heat. A model alone gets what it wants of `target`.
+pub fn divide(target: u64, claims: &[Claim]) -> Vec<u64> {
+    let floors: Vec<u64> = claims.iter().map(|c| c.floor.min(c.want)).collect();
+    let floors_sum: u64 = floors.iter().sum();
+    if floors_sum >= target {
+        return crate::ram::share(target, &floors);
+    }
+    let mut given = floors;
+    let mut left = target - floors_sum;
+    loop {
+        let open: Vec<usize> = (0..claims.len()).filter(|i| given[*i] < claims[*i].want).collect();
+        if open.is_empty() || left == 0 {
+            return given;
+        }
+        let heat: f64 = open.iter().map(|i| claims[*i].heat.max(0.0)).sum();
+        let weight = |i: usize| {
+            if heat > 0.0 { claims[i].heat.max(0.0) / heat } else { 1.0 / open.len() as f64 }
+        };
+        let mut moved = 0;
+        let start = left;
+        for i in &open {
+            let portion = ((start as f64 * weight(*i)) as u64).min(left);
+            let more = portion.min(claims[*i].want - given[*i]);
+            given[*i] += more;
+            left -= more;
+            moved += more;
+        }
+        if moved == 0 {
+            // What rounding left: to the hottest open model, as far as it can use it.
+            let i = open
+                .iter()
+                .copied()
+                .max_by(|a, b| weight(*a).total_cmp(&weight(*b)).then(b.cmp(a)))
+                .unwrap_or(open[0]);
+            let more = left.min(claims[i].want - given[i]);
+            given[i] += more;
+            left -= more;
+        }
+    }
+}
+
+/// How the heat of a model ages: by [`StoreConfig::HEAT_DECAY`](super::StoreConfig::HEAT_DECAY)
+/// every [`StoreConfig::DECAY_EVERY`](super::StoreConfig::DECAY_EVERY) steps of the pool's
+/// models together.
+const DECAY: f64 = super::StoreConfig::HEAT_DECAY as f64;
+const DECAY_EVERY: u64 = super::StoreConfig::DECAY_EVERY;
+
+/// The least time between two lines of the log about one model, unless it joins or leaves.
+const LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// What a model has of one place, as the watches last saw it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Bytes it holds there that can go, and the most it can hold.
+    pub held: u64,
+    pub most: u64,
+    /// What it may hold now, and its floor.
+    pub allowed: u64,
+    pub floor: u64,
+}
+
+#[derive(Debug)]
+struct Member {
+    id: u64,
+    name: String,
+    heat: f64,
+    classes: Vec<SlotClass>,
+    floors: Vec<(Place, u64)>,
+    held: Vec<(Place, Held)>,
+    /// When the log last named it, and what it was allowed then.
+    logged: Option<(Instant, Vec<(Place, u64)>)>,
+}
+
+impl Member {
+    fn floor(&self, place: Place) -> u64 {
+        self.floors.iter().find(|(p, _)| *p == place).map_or(0, |(_, b)| *b)
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    members: Vec<Member>,
+    next: u64,
+    /// Steps of all models, the clock heat ages by.
+    steps: u64,
+}
+
+type Log = Arc<dyn Fn(String) + Send + Sync>;
+
+/// The pool of a process's expert tiers: see the [module documentation](self).
+#[derive(Default)]
+pub struct ExpertPool {
+    state: Mutex<State>,
+    log: Mutex<Option<Log>>,
+}
+
+impl std::fmt::Debug for ExpertPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpertPool").field("state", &*self.state()).finish_non_exhaustive()
+    }
+}
+
+impl ExpertPool {
+    /// A pool of its own (for tests and tools); the engine's models share [`ExpertPool::system`].
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// The pool every model of this process joins.
+    pub fn system() -> Arc<Self> {
+        static POOL: OnceLock<Arc<ExpertPool>> = OnceLock::new();
+        POOL.get_or_init(Self::new).clone()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where the pool writes who holds what: the server's log.
+    pub fn on_log(&self, log: Log) {
+        *self.log.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
+    }
+
+    fn say(&self, line: String) {
+        if let Some(log) = self.log.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            log(line);
+        }
+    }
+
+    /// A model named `name` with slots of `classes` joins the pool; it leaves when the seat
+    /// is dropped.
+    pub fn join(self: &Arc<Self>, name: &str, classes: Vec<SlotClass>) -> Arc<PoolSeat> {
+        let id = {
+            let mut state = self.state();
+            let id = state.next;
+            state.next += 1;
+            state.members.push(Member {
+                id,
+                name: name.to_owned(),
+                heat: 0.0,
+                classes,
+                floors: Vec::new(),
+                held: Vec::new(),
+                logged: None,
+            });
+            id
+        };
+        let seat = Arc::new(PoolSeat { pool: self.clone(), id });
+        self.say(format!(
+            "expert pool: {name} joins with slots of {}{}",
+            seat.classes_text(),
+            match self.models() {
+                1 => String::new(),
+                n => format!("; {n} models share the pool"),
+            }
+        ));
+        seat
+    }
+
+    /// The models in the pool.
+    pub fn models(&self) -> usize {
+        self.state().members.len()
+    }
+
+    /// What the models hold in `place` above their floors, as the watches last saw it: what a
+    /// load of another model can count on there once they have given it.
+    pub fn above_floors(&self, place: Place) -> u64 {
+        self.state()
+            .members
+            .iter()
+            .filter_map(|m| m.held.iter().find(|(p, _)| *p == place))
+            .map(|(_, h)| h.held.saturating_sub(h.floor))
+            .sum()
+    }
+
+    /// What the models hold in `place`, as the watches last saw it.
+    pub fn held(&self, place: Place) -> u64 {
+        self.state()
+            .members
+            .iter()
+            .filter_map(|m| m.held.iter().find(|(p, _)| *p == place))
+            .map(|(_, h)| h.held)
+            .sum()
+    }
+
+    /// The share of each model's heat in the pool, by name, for logs and tests.
+    pub fn heat_shares(&self) -> Vec<(String, f64)> {
+        let state = self.state();
+        let total: f64 = state.members.iter().map(|m| m.heat).sum();
+        state
+            .members
+            .iter()
+            .map(|m| {
+                let share = if total > 0.0 { m.heat / total } else { 0.0 };
+                (m.name.clone(), share)
+            })
+            .collect()
+    }
+}
+
+/// A model's place in the pool: its heat, its floors and what it holds, which the store and
+/// the watches tell it.
+#[derive(Debug)]
+pub struct PoolSeat {
+    pool: Arc<ExpertPool>,
+    id: u64,
+}
+
+impl Drop for PoolSeat {
+    fn drop(&mut self) {
+        let gone = {
+            let mut state = self.pool.state();
+            let at = state.members.iter().position(|m| m.id == self.id);
+            at.map(|at| state.members.remove(at).name)
+        };
+        if let Some(name) = gone {
+            let left = self.pool.models();
+            self.pool.say(format!(
+                "expert pool: {name} leaves{}",
+                match left {
+                    0 => String::new(),
+                    n => format!("; {n} {} the pool", if n == 1 { "model holds" } else { "share" }),
+                }
+            ));
+        }
+    }
+}
+
+impl PoolSeat {
+    fn with<T>(&self, f: impl FnOnce(&mut Member, u64) -> T) -> Option<T> {
+        let mut state = self.pool.state();
+        let steps = state.steps;
+        state.members.iter_mut().find(|m| m.id == self.id).map(|m| f(m, steps))
+    }
+
+    /// The pool the seat is in.
+    pub fn pool(&self) -> &Arc<ExpertPool> {
+        &self.pool
+    }
+
+    /// The model ran a step: its heat grows, and every model's ages on the pool's clock.
+    pub fn stepped(&self) {
+        let mut state = self.pool.state();
+        state.steps += 1;
+        let age = state.steps.is_multiple_of(DECAY_EVERY);
+        for member in &mut state.members {
+            if member.id == self.id {
+                member.heat += 1.0;
+            }
+            if age {
+                member.heat *= DECAY;
+            }
+        }
+    }
+
+    /// The model's heat across models.
+    pub fn heat(&self) -> f64 {
+        self.with(|m, _| m.heat).unwrap_or(0.0)
+    }
+
+    /// The model's hot set from now on, in bytes per place.
+    pub fn set_floors(&self, floors: Vec<(Place, u64)>) {
+        self.with(|m, _| m.floors = floors);
+    }
+
+    /// The model's floor in `place`.
+    pub fn floor(&self, place: Place) -> u64 {
+        self.with(|m, _| m.floor(place)).unwrap_or(0)
+    }
+
+    /// The model's slot classes, changed (a slot class of a place the model gave up).
+    pub fn set_classes(&self, classes: Vec<SlotClass>) {
+        self.with(|m, _| m.classes = classes);
+    }
+
+    /// A watch saw what the model holds in `place` and decided what it may hold: the pool
+    /// keeps it, and says in the log when a model's allowance moved much since it last did.
+    pub fn saw(&self, place: Place, held: Held) {
+        let line = self.with(|m, _| {
+            match m.held.iter_mut().find(|(p, _)| *p == place) {
+                Some((_, h)) => *h = held,
+                None => m.held.push((place, held)),
+            }
+            let allowed: Vec<(Place, u64)> = m.held.iter().map(|(p, h)| (*p, h.allowed)).collect();
+            let moved = match &m.logged {
+                None => true,
+                Some((at, before)) => {
+                    at.elapsed() >= LOG_EVERY
+                        && allowed.iter().any(|(p, now)| {
+                            let was = before.iter().find(|(q, _)| q == p).map_or(0, |(_, b)| *b);
+                            now.abs_diff(was) > was.max(1) / 8
+                        })
+                }
+            };
+            if !moved {
+                return None;
+            }
+            m.logged = Some((Instant::now(), allowed));
+            Some(m.name.clone())
+        });
+        if let Some(Some(name)) = line {
+            self.pool.say(self.held_text(&name));
+        }
+    }
+
+    fn classes_text(&self) -> String {
+        self.with(|m, _| {
+            let mut parts: Vec<String> = Vec::new();
+            for c in &m.classes {
+                parts.push(format!("{} x {} in {}", c.slots, Bytes(c.slot_bytes), c.place));
+            }
+            if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+        })
+        .unwrap_or_default()
+    }
+
+    /// One line of the log: what the model holds in every place, its floor there, and why.
+    fn held_text(&self, name: &str) -> String {
+        let shares = self.pool.heat_shares();
+        let share = shares.iter().find(|(n, _)| n == name).map_or(0.0, |(_, s)| *s);
+        let many = shares.len() > 1;
+        let places = self
+            .with(|m, _| {
+                let mut held = m.held.clone();
+                held.sort_by_key(|(p, _)| *p);
+                held.iter()
+                    .map(|(p, h)| {
+                        format!(
+                            "{p} {} of {} (may hold {}, its hot set {})",
+                            Bytes(h.held),
+                            Bytes(h.most),
+                            Bytes(h.allowed),
+                            Bytes(h.floor)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if many {
+            format!(
+                "expert pool: {name} holds {places}; {:.0} % of the recent steps of the pool's \
+                 models are its, and what is above the hot sets goes by them",
+                share * 100.0
+            )
+        } else {
+            format!("expert pool: {name} holds {places}; it is the pool's only model")
+        }
+    }
+}
+
+/// The share of a layer's picks that its hot set takes: the floor of a model in the pool.
+pub const HOT_SHARE: f32 = 0.5;
+
+/// The fewest experts of a layer whose heat, `heat`, takes [`HOT_SHARE`] of the layer's: 0
+/// when the layer has none.
+pub fn hot_set(heat: &[f32]) -> usize {
+    let total: f32 = heat.iter().filter(|h| **h > 0.0).sum();
+    if total <= 0.0 {
+        return 0;
+    }
+    let mut sorted: Vec<f32> = heat.iter().copied().filter(|h| *h > 0.0).collect();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let mut sum = 0.0;
+    for (n, h) in sorted.iter().enumerate() {
+        sum += h;
+        if sum >= HOT_SHARE * total {
+            return n + 1;
+        }
+    }
+    sorted.len()
+}
+
+impl<D: SlotDevice> ExpertStore<D> {
+    /// The store's model takes `seat` in its pool; `ordinals` are the driver's ordinals of the
+    /// store's devices, in the store's order. The store tells the seat its slot classes, its
+    /// steps ([`ExpertStore::end_step`]) and its hot set whenever its heat ages.
+    pub fn join_pool(&mut self, seat: Arc<PoolSeat>, ordinals: Vec<u32>) {
+        seat.set_classes(self.slot_classes(&ordinals));
+        self.seat = Some((seat, ordinals));
+        self.tell_floors();
+    }
+
+    /// The store's seat in the pool, once it has joined one.
+    pub fn pool_seat(&self) -> Option<&Arc<PoolSeat>> {
+        self.seat.as_ref().map(|(seat, _)| seat)
+    }
+
+    /// The store's slot classes: one per pool of each tier, the devices named by `ordinals`.
+    pub fn slot_classes(&self, ordinals: &[u32]) -> Vec<SlotClass> {
+        let place = |d: usize| Place::Device(ordinals.get(d).copied().unwrap_or(d as u32));
+        let vram = self.vram.pools.iter().filter(|p| p.slots > 0).map(|p| SlotClass {
+            place: place(p.place),
+            slot_bytes: p.stride,
+            slots: p.slots,
+        });
+        let ram = self.ram.pools.iter().filter(|p| p.slots > 0).map(|p| SlotClass {
+            place: Place::Ram,
+            slot_bytes: p.stride,
+            slots: p.slots,
+        });
+        vram.chain(ram).collect()
+    }
+
+    /// The store's hot set in bytes per place ([`HOT_SHARE`] of every layer's picks by the
+    /// heat): in VRAM as far as each layer's slots there hold it, the rest in RAM, each in
+    /// that tier's slots (a RAM slot with the file's blocks its read covers); at most what
+    /// the elastic part of each tier can hold. A drafter's layers are not in it: their pool
+    /// never gives memory back.
+    pub fn hot_set_bytes(&self, ordinals: &[u32]) -> Vec<(Place, u64)> {
+        let mut vram = vec![0u64; self.devices.len()];
+        let mut ram = 0u64;
+        for (l, g) in self.layers.iter().enumerate() {
+            if g.drafter {
+                continue;
+            }
+            let hot = hot_set(self.heat.layer(l));
+            let in_vram = hot.min(self.vram.slots(l));
+            vram[g.device] += in_vram as u64 * self.vram.pools[self.vram.pool_of[l]].stride;
+            ram += (hot - in_vram) as u64 * self.ram.pools[self.ram.pool_of[l]].stride;
+        }
+        let (_, ram_most) = self.ram_bytes();
+        let mut floors =
+            vec![(Place::Ram, ram.min(ram_most.saturating_sub(self.ram_fixed_bytes())))];
+        for (d, bytes) in vram.into_iter().enumerate() {
+            let ordinal = ordinals.get(d).copied().unwrap_or(d as u32);
+            floors.push((Place::Device(ordinal), bytes.min(self.vram_elastic(d).1)));
+        }
+        floors
+    }
+
+    /// Tells the store's seat its hot set as the heat has it now.
+    pub(super) fn tell_floors(&self) {
+        if let Some((seat, ordinals)) = &self.seat {
+            seat.set_floors(self.hot_set_bytes(ordinals));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(want: u64, floor: u64, heat: f64) -> Claim {
+        Claim { want, floor, heat }
+    }
+
+    #[test]
+    fn the_hot_set_is_the_fewest_experts_that_take_half_of_the_picks() {
+        assert_eq!(hot_set(&[0.0; 8]), 0);
+        assert_eq!(hot_set(&[1.0; 8]), 4);
+        assert_eq!(hot_set(&[9.0, 1.0, 0.0, 5.0, 5.0]), 2);
+        assert_eq!(hot_set(&[0.0, 30.0, 1.0, 1.0]), 1);
+    }
+
+    #[test]
+    fn one_model_gets_what_it_wants_of_the_target() {
+        assert_eq!(divide(100, &[claim(60, 30, 0.0)]), [60]);
+        assert_eq!(divide(100, &[claim(160, 30, 5.0)]), [100]);
+        assert_eq!(divide(0, &[claim(160, 30, 5.0)]), [0]);
+        assert_eq!(divide(7, &[]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn without_heat_or_floors_the_division_is_the_even_share() {
+        for (target, wants) in
+            [(90, vec![100, 100, 100]), (90, vec![10, 100, 100]), (5, vec![3, 3])]
+        {
+            let claims: Vec<Claim> = wants.iter().map(|w| claim(*w, 0, 0.0)).collect();
+            assert_eq!(divide(target, &claims), crate::ram::share(target, &wants));
+        }
+    }
+
+    #[test]
+    fn floors_come_first_and_the_rest_goes_by_heat() {
+        // The busy model gets the rest above both floors; the idle one keeps its floor.
+        assert_eq!(divide(100, &[claim(100, 20, 99.0), claim(100, 10, 0.0)]), [90, 10]);
+        // Shares of heat: 3 to 1 of the 60 above the floors.
+        assert_eq!(divide(100, &[claim(100, 20, 3.0), claim(100, 20, 1.0)]), [65, 35]);
+        // What the busy one cannot use goes to the other.
+        assert_eq!(divide(100, &[claim(40, 20, 99.0), claim(100, 10, 1.0)]), [40, 60]);
+        // A floor above what a model wants counts as what it wants.
+        assert_eq!(divide(100, &[claim(5, 20, 0.0), claim(100, 10, 1.0)]), [5, 95]);
+    }
+
+    #[test]
+    fn floors_that_do_not_fit_are_shared_evenly() {
+        assert_eq!(divide(30, &[claim(100, 40, 99.0), claim(100, 40, 0.0)]), [15, 15]);
+        assert_eq!(divide(30, &[claim(100, 10, 99.0), claim(100, 40, 0.0)]), [10, 20]);
+    }
+
+    #[test]
+    fn the_division_gives_out_the_whole_target_it_can() {
+        let claims = [claim(1000, 3, 1.0), claim(1000, 0, 1.0), claim(1000, 1, 1.0)];
+        for target in [0, 1, 2, 7, 100, 2999, 3000, 5000] {
+            let given = divide(target, &claims);
+            assert_eq!(given.iter().sum::<u64>(), target.min(3000), "{target}: {given:?}");
+            assert!(given.iter().zip(&claims).all(|(g, c)| *g <= c.want));
+        }
+    }
+
+    #[test]
+    fn heat_follows_the_steps_on_one_clock_and_ages_while_others_run() {
+        let pool = ExpertPool::new();
+        let a = pool.join("a", Vec::new());
+        let b = pool.join("b", Vec::new());
+        assert_eq!(pool.models(), 2);
+        for _ in 0..64 {
+            b.stepped();
+        }
+        // a runs alone for long: b's heat ages with a's steps, and a's grows to nearly all.
+        for _ in 0..(DECAY_EVERY * 40) {
+            a.stepped();
+        }
+        let shares = pool.heat_shares();
+        assert!(shares[0].1 > 0.97 && shares[1].1 < 0.03, "{shares:?}");
+        // Nothing ages while no model runs.
+        let before = b.heat();
+        assert_eq!(b.heat(), before);
+        // b asked again: its share comes back with its steps.
+        for _ in 0..(DECAY_EVERY * 10) {
+            b.stepped();
+        }
+        let shares = pool.heat_shares();
+        assert!(shares[1].1 > 0.5, "{shares:?}");
+        drop(a);
+        assert_eq!(pool.models(), 1);
+    }
+
+    #[test]
+    fn a_seat_says_what_its_model_holds_above_its_floor() {
+        let pool = ExpertPool::new();
+        let a = pool.join("a", vec![SlotClass { place: Place::Ram, slot_bytes: 4, slots: 10 }]);
+        let b = pool.join("b", Vec::new());
+        a.set_floors(vec![(Place::Ram, 12), (Place::Device(1), 8)]);
+        assert_eq!(a.floor(Place::Device(1)), 8);
+        assert_eq!(b.floor(Place::Ram), 0);
+        a.saw(Place::Ram, Held { held: 40, most: 40, allowed: 40, floor: 12 });
+        b.saw(Place::Ram, Held { held: 10, most: 80, allowed: 10, floor: 0 });
+        a.saw(Place::Device(1), Held { held: 30, most: 30, allowed: 30, floor: 8 });
+        assert_eq!(pool.above_floors(Place::Ram), 28 + 10);
+        assert_eq!(pool.above_floors(Place::Device(1)), 22);
+        assert_eq!(pool.above_floors(Place::Device(0)), 0);
+        assert_eq!(pool.held(Place::Ram), 50);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        pool.on_log(Arc::new(move |line| sink.lock().unwrap().push(line)));
+        drop(b);
+        let lines = lines.lock().unwrap();
+        assert!(lines.iter().any(|l| l.contains("b leaves; 1 model holds the pool")), "{lines:?}");
+    }
+}

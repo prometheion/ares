@@ -177,8 +177,14 @@ machine has.
   once and up more and more slowly. Memory that is free when a model is
   loaded is taken at the load without the wait.
 - *Dividing.* What the elastic users may hold is divided by rank: the tiers
-  of experts of all loaded models first, each the same as far as it can use
-  it, then the checkpoints with what is left.
+  of experts of all loaded models first, then the checkpoints with what is left.
+  The tiers are one pool (`expert_store/pool.rs`, #120, since 2026-12-14): each
+  model's hot set first (the fewest experts of every layer that took half of its
+  picks, in RAM what its VRAM slots do not hold), then the rest by the heat of the
+  models, their steps aged on one clock, each as far as it can use it; where no
+  model has run a step the rest goes evenly, as before the pool. The watch over
+  the devices' memory divides a device among the tiers on it by the same rule
+  (["Experts"](experts.md), "One pool for several models").
 
 **What is built.** The books are `PinnedRam` (`crates/runtime/src/ram.rs`),
 shared by the executor and the device threads. An engine with a fixed limit

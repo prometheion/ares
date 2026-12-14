@@ -66,7 +66,7 @@ pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::error::RuntimeError;
-use crate::expert_store::{Locker, StoreError};
+use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError};
 use crate::model::ModelError;
 
 /// Who holds the engine's page-locked memory, by rank: what the executor
@@ -265,6 +265,10 @@ pub(crate) struct Wants {
     /// The prompt cache, above its floor.
     pub cache_held: u64,
     pub cache_want: u64,
+    /// The model's seat in the pool of expert tiers, and its claim on the machine's memory
+    /// there (`expert_store/pool.rs`): its hot set in RAM above the tier's floor, and its heat.
+    pub seat: Option<Arc<PoolSeat>>,
+    pub claim: Claim,
 }
 
 pub(crate) struct Shared {
@@ -279,6 +283,8 @@ pub(crate) struct Shared {
     /// per device part; none for an executor without devices, whose pages
     /// are ordinary memory, booked all the same.
     devices: Mutex<Vec<HostDevice>>,
+    /// The tier of experts' seat in the pool of the process's expert tiers.
+    seat: Mutex<Option<Arc<PoolSeat>>>,
 }
 
 impl Shared {
@@ -287,14 +293,24 @@ impl Shared {
     }
 
     pub(crate) fn wants(&self) -> Wants {
+        let seat = self.seat.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let books = self.books();
         let (experts_want, cache_want) = books.wants();
+        let claim = Claim {
+            want: experts_want,
+            floor: seat.as_ref().map_or(0, |seat| {
+                seat.floor(Place::Ram).saturating_sub(books.experts_floor()).min(experts_want)
+            }),
+            heat: seat.as_ref().map_or(0.0, |seat| seat.heat()),
+        };
         Wants {
             locked: books.used(),
             experts_held: books.experts.saturating_sub(books.experts_floor()),
             experts_want,
             cache_held: books.cache_usage().saturating_sub(books.cache_floor()),
             cache_want,
+            seat,
+            claim,
         }
     }
 
@@ -413,6 +429,7 @@ impl PinnedRam {
                 live: Mutex::new(Vec::new()),
                 chunks: Mutex::new(Vec::new()),
                 devices: Mutex::new(Vec::new()),
+                seat: Mutex::new(None),
             }),
         }
     }
@@ -543,6 +560,14 @@ impl PinnedRam {
         if let Some(machine) = &self.shared.machine {
             machine.claim();
         }
+    }
+
+    /// The tier of experts is a model's in the pool of the process's expert tiers: the
+    /// machine divides what the tiers of all engines may hold by the pool's rule
+    /// ([`crate::expert_store::divide`]), with the hot set `seat` names as the tier's floor
+    /// and its heat.
+    pub fn join_pool(&self, seat: Arc<PoolSeat>) {
+        *self.shared.seat.lock().unwrap_or_else(|e| e.into_inner()) = Some(seat);
     }
 
     /// The tier of experts found nothing more to give at `floor` bytes: that
@@ -1900,6 +1925,43 @@ mod tests {
         assert_eq!(ram.experts(), 8 * GIB);
         fill(&ram);
         assert!(ram.checkpoints() > PIECE);
+    }
+
+    #[test]
+    fn two_models_in_one_pool_divide_the_tiers_by_their_hot_sets_and_their_steps() {
+        use crate::expert_store::{ExpertPool, Place};
+        let (sim, machine) = Sim::new(32 * GIB, 10 * GIB);
+        let pool = ExpertPool::new();
+        let (a, b) = (pool.join("a", Vec::new()), pool.join("b", Vec::new()));
+        let first = sim.engine(&machine, 64 * GIB, GIB);
+        let second = sim.engine(&machine, 64 * GIB, 128 * MIB);
+        first.join_pool(a.clone());
+        second.join_pool(b.clone());
+        // b's hot set is 3 GiB of RAM; a's 1 GiB.
+        a.set_floors(vec![(Place::Ram, GIB)]);
+        b.set_floors(vec![(Place::Ram, 3 * GIB)]);
+        tier(&first, 40 * GIB);
+        tier(&second, 40 * GIB);
+        sim.run(&machine, 2_000);
+        // Neither has run a step: the hot sets, and even shares of the rest.
+        let (even_a, even_b) = (first.experts(), second.experts());
+        assert!((even_a + 2 * GIB).abs_diff(even_b) <= 2 * PIECE, "{even_a} {even_b}");
+        let both = even_a + even_b;
+        // a serves alone for long: it takes all but b's hot set, which b keeps.
+        for _ in 0..4096 {
+            a.stepped();
+        }
+        sim.run(&machine, 2_000);
+        let (busy, idle) = (first.experts(), second.experts());
+        assert!((3 * GIB..=3 * GIB + 2 * PIECE).contains(&idle), "{busy} {idle}");
+        assert!(busy + idle + 4 * PIECE >= both, "{busy} {idle} {both}");
+        // b is asked again: the loan comes back as its steps come in.
+        for _ in 0..4096 {
+            b.stepped();
+        }
+        sim.run(&machine, 2_000);
+        assert!(second.experts() > first.experts(), "{} {}", first.experts(), second.experts());
+        assert!(first.experts() >= GIB, "a keeps its hot set: {}", first.experts());
     }
 
     #[test]

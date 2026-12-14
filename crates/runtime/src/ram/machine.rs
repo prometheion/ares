@@ -523,9 +523,13 @@ impl Machine {
                 Verdict::Stay if claim => held + spare.saturating_sub(band / 2),
                 Verdict::Stay => state.target.min(held + spare),
             };
-            // The tiers of experts first, the prompt caches with the rest.
-            let experts =
-                share(state.target, &wants.iter().map(|w| w.experts_want).collect::<Vec<_>>());
+            // The tiers of experts first, divided as the pool of expert tiers divides
+            // (their hot sets first, the rest by the heat of their models; evenly where no
+            // model has heat), the prompt caches with the rest.
+            let experts = crate::expert_store::divide(
+                state.target,
+                &wants.iter().map(|w| w.claim).collect::<Vec<_>>(),
+            );
             let rest = state.target - experts.iter().sum::<u64>();
             let caches = share(rest, &wants.iter().map(|w| w.cache_want).collect::<Vec<_>>());
             // How long a release takes is what the headroom is sized by:
@@ -539,6 +543,17 @@ impl Machine {
                 let holds = wants[i].experts_held + wants[i].cache_held;
                 if let Some(took) = member.allow(experts[i], caches[i], now, holds, over) {
                     state.follow.released(took);
+                }
+                if let Some(seat) = &wants[i].seat {
+                    seat.saw(
+                        crate::expert_store::Place::Ram,
+                        crate::expert_store::Held {
+                            held: wants[i].experts_held,
+                            most: wants[i].experts_want,
+                            allowed: experts[i],
+                            floor: wants[i].claim.floor,
+                        },
+                    );
                 }
             }
             let look = Look { available, headroom, verdict, held, target: state.target, owed };

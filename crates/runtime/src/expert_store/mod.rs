@@ -82,6 +82,7 @@ mod fill;
 mod hybrid;
 mod mean;
 mod near;
+mod pool;
 mod profile;
 mod region;
 mod scratch;
@@ -91,6 +92,7 @@ mod vram;
 mod windows;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use ares_core::LedgerError;
@@ -105,6 +107,7 @@ use elastic::{Layout, Pieces};
 pub use fill::{FillOrder, FillPace, FillStats, FillTier, TierFill};
 pub use hybrid::{CostModel, ExpertTypes, Miss, Serve, WideCpu, WidePick};
 pub use near::{ExpertNeighbours, NEAR_FORMAT, Near};
+pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, divide};
 pub use profile::{ExpertProfile, Ignored, PROFILE_FORMAT, ProfileKey};
 pub use region::{HostRegion, Locker, PIECE, Released};
 pub use scratch::ScratchLoan;
@@ -242,6 +245,13 @@ impl StoreConfig {
     /// ([`StoreConfig::vram_reserve`]).
     pub const VRAM_RESERVE: usize = 8;
 
+    /// How heat ages unless a store is told otherwise ([`StoreConfig::heat_decay`],
+    /// [`StoreConfig::decay_every`]): times 0.9 every 32 steps, so half of it is from the last
+    /// 210 steps or so. The pool of the process's tiers ages the heat of its models the same
+    /// way (`pool.rs`).
+    pub const HEAT_DECAY: f32 = 0.9;
+    pub const DECAY_EVERY: u64 = 32;
+
     /// The rules the engine uses, for steps of up to `max_rows` rows of
     /// `top_k` experts and the given budgets.
     pub fn new(max_rows: u32, top_k: u32, vram_bytes: Vec<u64>, ram_bytes: u64) -> Self {
@@ -252,8 +262,8 @@ impl StoreConfig {
             ram_bytes,
             vram_reserve: Self::VRAM_RESERVE,
             read_lanes: 8,
-            heat_decay: 0.9,
-            decay_every: 32,
+            heat_decay: Self::HEAT_DECAY,
+            decay_every: Self::DECAY_EVERY,
             rebalance_every: 256,
             transit_slots: Vec::new(),
             staging_slots: 0,
@@ -675,6 +685,9 @@ pub struct ExpertStore<D: SlotDevice> {
     /// The pieces of the VRAM tier's pools and what the tier may hold (`vram.rs`).
     vram_pieces: vram::VramPieces,
     on_vram_shrink: Option<Box<dyn FnMut(VramShrink) + Send>>,
+    /// The store's model in the pool of the process's expert tiers, and the driver's
+    /// ordinals of the store's devices (`pool.rs`).
+    seat: Option<(Arc<PoolSeat>, Vec<u32>)>,
 }
 
 impl<D: SlotDevice> std::fmt::Debug for ExpertStore<D> {
@@ -1083,6 +1096,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             on_shrink: None,
             vram_pieces: vram::VramPieces::default(),
             on_vram_shrink: None,
+            seat: None,
             block,
             config,
             map,
@@ -1407,11 +1421,17 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.shrink_vram(device, elastic::STEP_WAIT)?;
         }
         if self.learning
+            && let Some((seat, _)) = &self.seat
+        {
+            seat.stepped();
+        }
+        if self.learning
             && self.config.decay_every > 0
             && self.step.is_multiple_of(self.config.decay_every)
         {
             self.heat.decay();
             self.worth_stale.fill(true);
+            self.tell_floors();
         }
         if self.config.rebalance_every > 0 && self.step.is_multiple_of(self.config.rebalance_every)
         {

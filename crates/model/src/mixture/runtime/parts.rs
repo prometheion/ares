@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use ares_core::Ledger;
 use ares_gpu::{ENTRY_CELLS, MAX_BATCH};
 use ares_runtime::expert_store::{
-    ExpertStore, HostRegion, PIECE, RamShrink, Serve, Slots, StoreError, StorePlan, VRAM_PIECE,
-    VramShrink,
+    ExpertPool, ExpertStore, HostRegion, PIECE, RamShrink, Serve, Slots, StoreError, StorePlan,
+    VRAM_PIECE, VramShrink,
 };
 use ares_runtime::{DeviceContext, DeviceModel, Model, ModelError, PinnedRam};
 
@@ -542,6 +542,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             open::open_feed(store, boards, &self.placement, layout, c, &self.opts, device)?;
         build.prune_mask = mask;
         let ordinals: Vec<u32> = build.devices.iter().flatten().map(|d| d.ordinal()).collect();
+        // The tiers are the model's part of the pool of the process's expert tiers: the
+        // watches over the machine's and the devices' memory divide what all the tiers may hold
+        // by its rule.
+        let seat = ExpertPool::system().join(&self.text.name, feed.store.slot_classes(&ordinals));
+        feed.store.join_pool(seat.clone(), ordinals.clone());
+        ram.join_pool(seat.clone());
         if let Some(log) = self.log.clone() {
             let vram_log = log.clone();
             feed.store.on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink))));
@@ -565,6 +571,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pass_sizes: std::mem::take(&mut build.pass_sizes),
             far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
             ordinals,
+            seat: Some(seat),
             worker_lag: self.opts.worker_lag,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
         });
