@@ -252,12 +252,11 @@ impl Tier {
         step: u64,
         worth: impl Fn(usize) -> &'w [f32],
     ) -> Vacated {
-        let mut vacated = Vacated::default();
         let spare: Vec<usize> =
             members.iter().zip(floor).map(|(l, f)| self.slots(*l).saturating_sub(*f)).collect();
         let total: usize = spare.iter().sum();
         if total < slots.len() {
-            return vacated;
+            return Vacated::default();
         }
         let is_first = |i: usize| first.get(i).copied().unwrap_or(false);
         // The first members give what they can, up to all that is wanted.
@@ -279,9 +278,26 @@ impl Tier {
                 .expect("the layers have the spare slots that were counted");
             quota[most] += 1;
         }
+        self.vacate_by(members, slots, &quota, step, worth)
+    }
+
+    /// [`Tier::vacate`] where `quota[i]` says how many slots `members[i]` gives (no more
+    /// than it has above its floor; the caller chose them, `balance::give_by_worth`).
+    pub fn vacate_by<'w>(
+        &mut self,
+        members: &[usize],
+        slots: &[u32],
+        quota: &[usize],
+        step: u64,
+        worth: impl Fn(usize) -> &'w [f32],
+    ) -> Vacated {
+        let mut vacated = Vacated::default();
+        if quota.iter().sum::<usize>() < slots.len() {
+            return vacated;
+        }
         // Every layer gives its coldest.
         let mut given: Vec<(usize, u32)> = Vec::with_capacity(slots.len());
-        for (layer, n) in members.iter().zip(&quota) {
+        for (layer, n) in members.iter().zip(quota) {
             if *n == 0 {
                 continue;
             }

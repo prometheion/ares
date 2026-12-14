@@ -550,6 +550,8 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     config.rebalance_every = 0;
     let probe = StorePlan::new(config.clone(), &map, &reader, &layers, Some(&heat)).unwrap();
     config.ram_bytes = 4 * LAYERS as u64 * probe.ram_slot_bytes(0);
+    // Pieces of two slots, so that the tier can give some of them up.
+    config.ram_piece = 2 * probe.ram_slot_bytes(0);
     let plan = StorePlan::new(config, &map, &reader, &layers, Some(&heat)).unwrap();
     let ram: Vec<usize> = (0..LAYERS).map(|l| plan.slots(l).1).collect();
     let vram: Vec<usize> = (0..LAYERS).map(|l| plan.slots(l).0).collect();
@@ -577,6 +579,34 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     let flat = 2.0 / 16.0 * 3e-3 / stride as f64;
     assert_eq!(store.ram_reach(flat * 0.9), Some(len));
     assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
+
+    // Held to that reach, the tier gives up the flat layer's slots, and the reach stays where
+    // it was: it goes by rank, not by the slots the tier holds now. It used to count only the
+    // slots held, find none to cut at the next look and give the tier all it wants again, so
+    // the tier shrank and grew every 64 steps (review of #211).
+    store.set_ram_target(all_cut);
+    store.shrink_ram(Duration::from_secs(1)).unwrap();
+    assert!(store.ram_bytes().0 <= all_cut, "{:?} for {all_cut}", store.ram_bytes());
+    assert_eq!(store.slots(2).1, 2, "the flat layer gave its slots above its floor");
+    assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
+    assert_eq!(store.ram_reach(flat * 0.9), Some(len));
+}
+
+/// A layer's picks a step follow what the steps pick (review of #211): steps of several rows
+/// pick four experts of a layer where a row picks two, so an expert's share of the heat counts
+/// for four picks a step when the tier in RAM is weighed against the prompt cache and the pool
+/// divides by value; it counted a row's two, whatever the rows.
+#[test]
+fn the_picks_a_step_follow_the_rows_of_the_steps() {
+    let mut rig = rig(8, 8, |_| {});
+    assert_eq!(rig.store.picks_per_step(), 2.0, "a row's picks before the first step");
+    for i in 0..400u32 {
+        let e = i % 4;
+        let picks = [e, e + 4, e + 8, e + 12];
+        rig.step(&[&picks[..], &picks[..], &picks[..]]);
+    }
+    let picks = rig.store.picks_per_step();
+    assert!((picks - 4.0).abs() < 0.05, "{picks}");
 }
 
 /// A slot that a layer gave to another (`rebalance`) leaves the number it had with no memory

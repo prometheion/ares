@@ -209,7 +209,9 @@ together, and the pool divides it (`divide`):
 where it spares the process most a step (`divide`'s `by_worth`): what the model's next slot there
 spares its step times the model's share of the steps. Each store tells the pool with its floors
 what its bytes spare (`ExpertStore::worth_curves`, a `Worth` of at most 64 steps: in VRAM the
-picks of the expert a slot holds times an upload, once the device's uploads were timed; in RAM the
+picks a step of the expert a slot holds (its share of the heat times the experts a layer picks a
+step, measured over the steps, `ExpertStore::picks_per_step`: a step of several rows picks more
+than a row's `top_k`) times an upload, once the device's uploads were timed; in RAM the
 slots past what VRAM holds, times a read from the drive), only while models share the pool. What
 no model measured goes by heat as before. Not in the pool yet: K and V on the SSD (#210), and K
 and V shared between models of one shape (#43). Tests: `pool.rs`'s (the division, the heat on one clock, the

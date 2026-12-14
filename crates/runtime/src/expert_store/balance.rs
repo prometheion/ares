@@ -18,6 +18,35 @@ use super::{ExpertStore, Place, READ_MS_GUESS, SlotDevice, StoreError, Worth};
 /// The most steps of a [`Worth`] the store tells the pool.
 const WORTH_STEPS: usize = 64;
 
+/// The steps the mean of a layer's picks a step follows ([`ExpertStore::tally_picks`]): as
+/// many as the prompt cache's worth is measured over (`conductor/worth.rs`).
+const PICKS_SPAN: f64 = 64.0;
+
+/// Which of a pool's layers give `need` slots by value per byte (#211): each next slot the one
+/// worth least, the last slot a layer holds now. `held[i]` is what layer `i` holds,
+/// `spare[i]` how many of them it may give (those above its floor), `worth[i][k]` what its
+/// `k`th slot spares per byte (not growing with `k`). `None` when the layers have fewer spare
+/// slots than `need`.
+pub(super) fn give_by_worth(
+    need: usize,
+    held: &[usize],
+    spare: &[usize],
+    worth: &[Vec<f64>],
+) -> Option<Vec<usize>> {
+    let mut quota = vec![0usize; held.len()];
+    for _ in 0..need {
+        let last = |i: usize| {
+            let k = held[i] - quota[i] - 1;
+            worth[i].get(k).copied().unwrap_or(0.0)
+        };
+        let i = (0..held.len())
+            .filter(|i| quota[*i] < spare[*i].min(held[*i]))
+            .min_by(|a, b| last(*a).total_cmp(&last(*b)).then(a.cmp(b)))?;
+        quota[i] += 1;
+    }
+    Some(quota)
+}
+
 /// `units` of `(bytes, per byte)` as a [`Worth`]: the most worth first, in at most
 /// [`WORTH_STEPS`] steps of about equal bytes, each worth what its units spare together.
 fn steps_of(mut units: Vec<(u64, f64)>) -> Worth {
@@ -83,39 +112,67 @@ impl<D: SlotDevice> ExpertStore<D> {
         Some((upload, self.read_ms.or(READ_MS_GUESS) / 1e3))
     }
 
+    /// Folds the picks of the step that ended into the mean of a layer's picks a step.
+    pub(super) fn tally_picks(&mut self) {
+        if self.picks_now == 0 {
+            return;
+        }
+        let layers = self.layers.iter().filter(|g| !g.drafter).count().max(1);
+        let now = self.picks_now as f64 / layers as f64;
+        self.picks_per_step += (now - self.picks_per_step) / PICKS_SPAN;
+        self.picks_now = 0;
+    }
+
+    /// The experts a layer picks a step, as the steps measured them (the experts a row picks
+    /// before the first step): an expert's share of the heat times this is its picks a step.
+    pub fn picks_per_step(&self) -> f64 {
+        self.picks_per_step
+    }
+
+    /// What each RAM slot of `layer` that the plan gave it spares per byte a step, from the
+    /// first (#211): the `k`th holds the `k`th hottest expert after those VRAM holds, whose
+    /// picks a step it spares a read from the drive. By rank, not by what the slots hold or
+    /// whether the tier gave them up: the same heat gives the same values. `None` while the
+    /// layer has no heat.
+    pub(super) fn ram_slot_worth(&self, layer: usize) -> Option<Vec<f64>> {
+        let heat = self.heat.layer(layer);
+        let total: f64 = heat.iter().map(|h| f64::from(h.max(0.0))).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let mut shares: Vec<f64> = heat.iter().map(|h| f64::from(h.max(0.0)) / total).collect();
+        shares.sort_by(|a, b| b.total_cmp(a));
+        let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
+        let per_byte = self.picks_per_step * read / self.ram_slot_stride(layer) as f64;
+        let skip = self.vram.slots(layer);
+        let planned = self.ram.locals(layer).len();
+        Some(
+            (0..planned).map(|k| shares.get(skip + k).copied().unwrap_or(0.0) * per_byte).collect(),
+        )
+    }
+
+    fn ram_slot_stride(&self, layer: usize) -> u64 {
+        self.ram.pools[self.ram.pool_of[layer]].stride
+    }
+
     /// The bytes of the tier in RAM worth more per byte than `per_byte`, what a byte of the
-    /// prompt cache in RAM spares a step (#211): a RAM slot of a layer holds the expert after
-    /// those VRAM holds, whose pick it spares a read from the drive (the layer's share of the
-    /// heat times the experts a row picks), and the slots worth less give their bytes to the
-    /// cache, the layers' fewest slots excepted. `None` where that says nothing: no worth of
-    /// the cache measured, or no heat yet.
+    /// prompt cache in RAM spares a step (#211): of the slots the plan gave each layer, those
+    /// whose rank is worth more ([`ExpertStore::ram_slot_worth`]), never fewer than the layer's
+    /// floor, with the tier's staging. The answer depends on the heat and the prices, not on
+    /// what the tier gave up before: held to it, the tier stays where it is. `None` where that
+    /// says nothing: no worth of the cache measured, or no heat yet.
     pub fn ram_reach(&self, per_byte: f64) -> Option<u64> {
         if per_byte <= 0.0 {
             return None;
         }
-        let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
-        let picked = f64::from(self.config.top_k);
         let mut cut = 0u64;
         let mut known = false;
         for layer in (0..self.layers.len()).filter(|l| !self.layers[*l].drafter) {
-            let heat = self.heat.layer(layer);
-            let total: f64 = heat.iter().map(|h| f64::from(h.max(0.0))).sum();
-            if total <= 0.0 {
-                continue;
-            }
+            let Some(worth) = self.ram_slot_worth(layer) else { continue };
             known = true;
-            let mut shares: Vec<f64> = heat.iter().map(|h| f64::from(h.max(0.0)) / total).collect();
-            shares.sort_by(|a, b| b.total_cmp(a));
-            let skip = self.vram.slots(layer);
-            let stride = self.ram.pools[self.ram.pool_of[layer]].stride;
-            let worth = |slot: usize| {
-                shares.get(skip + slot).copied().unwrap_or(0.0) * picked * read / stride as f64
-            };
-            let mut slots = self.ram.slots(layer);
-            while slots > self.ram.floor[layer] && worth(slots - 1) <= per_byte {
-                slots -= 1;
-                cut += stride;
-            }
+            let floor = self.ram.floor[layer].min(worth.len());
+            let keep = (floor..worth.len()).find(|k| worth[*k] <= per_byte).unwrap_or(worth.len());
+            cut += (worth.len() - keep) as u64 * self.ram_slot_stride(layer);
         }
         known.then(|| (self.region.len() as u64).saturating_sub(cut))
     }
@@ -127,7 +184,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// most [`WORTH_STEPS`] steps. Empty while the store has no heat.
     pub(super) fn worth_curves(&self, ordinals: &[u32]) -> Vec<(Place, Worth)> {
         let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
-        let picked = f64::from(self.config.top_k);
+        let picked = self.picks_per_step;
         let mut ram = Vec::new();
         let mut vram: Vec<Vec<(u64, f64)>> = vec![Vec::new(); ordinals.len()];
         for layer in (0..self.layers.len()).filter(|l| !self.layers[*l].drafter) {
@@ -270,5 +327,22 @@ mod tests {
         let gain: f64 = worth.iter().map(|(b, v)| *b as f64 * v).sum();
         assert!((gain - 10.0 * (0..1000).map(|i| f64::from(i % 7)).sum::<f64>()).abs() < 1e-6);
         assert!(steps_of(Vec::new()).is_empty());
+    }
+
+    /// The RAM tier gives the slots worth least, whichever layers hold them (review of #211:
+    /// every layer gave in proportion to its slots above the floor, also those worth more
+    /// than the prompt cache's pages), and none below a floor.
+    #[test]
+    fn the_slots_worth_least_go_first_and_no_layer_below_its_floor() {
+        let worth =
+            vec![vec![9.0, 8.0, 7.0, 6.0], vec![5.0, 4.0, 3.0, 2.0], vec![9.0, 9.0, 9.0, 1.0]];
+        let (held, spare) = ([4, 4, 4], [2, 2, 2]);
+        assert_eq!(give_by_worth(3, &held, &spare, &worth), Some(vec![0, 2, 1]));
+        assert_eq!(give_by_worth(5, &held, &spare, &worth), Some(vec![2, 2, 1]));
+        assert_eq!(give_by_worth(6, &held, &spare, &worth), Some(vec![2, 2, 2]));
+        assert_eq!(give_by_worth(7, &held, &spare, &worth), None);
+        // A layer that holds fewer slots than its rank list gives from the last it holds.
+        assert_eq!(give_by_worth(1, &[2, 4, 4], &spare, &worth), Some(vec![0, 0, 1]));
+        assert_eq!(give_by_worth(2, &[2, 4, 4], &spare, &worth), Some(vec![0, 1, 1]));
     }
 }

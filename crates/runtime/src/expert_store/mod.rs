@@ -687,6 +687,12 @@ pub struct ExpertStore<D: SlotDevice> {
     on_vram_shrink: Option<Box<dyn FnMut(VramShrink) + Send>>,
     /// The slots moved between layers by value per byte, told now and then (`balance.rs`).
     balance: balance::BalanceLog,
+    /// The experts the routers of the layers that are no drafter's picked in the running step,
+    /// each counted once a layer, and their mean per layer and step: what an expert's share of
+    /// the heat is multiplied by to give its picks a step (#211, `balance.rs`). A step of
+    /// several rows picks more than a row's `top_k`.
+    picks_now: u64,
+    picks_per_step: f64,
     /// The store's model in the pool of the process's expert tiers, and the driver's
     /// ordinals of the store's devices (`pool.rs`).
     seat: Option<(Arc<PoolSeat>, Vec<u32>)>,
@@ -1107,6 +1113,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             vram_pieces: vram::VramPieces::default(),
             on_vram_shrink: None,
             balance: balance::BalanceLog::default(),
+            picks_now: 0,
+            picks_per_step: f64::from(config.top_k),
             seat: None,
             block,
             config,
@@ -1303,6 +1311,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         if self.learning {
             self.heat.record(layer, picks);
         }
+        if !self.layers[layer].drafter {
+            self.picks_now += picks.len() as u64;
+        }
         self.guesses.forget_layer(layer);
         self.ahead_routed(layer, picks);
         self.worth_stale[layer] = true;
@@ -1416,6 +1427,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.ahead_end_step(step_ms);
         self.step += 1;
         self.stats.steps += 1;
+        self.tally_picks();
         // Memory the machine wants back goes before anything new is started
         // (unlocked once the step has ended on every device). What the tier
         // may take again its owner locks between steps ([`ExpertStore::grow_ram`]):
