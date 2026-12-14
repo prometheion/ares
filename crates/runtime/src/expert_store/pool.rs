@@ -89,7 +89,7 @@ pub struct Claim {
 
 /// Divides `target` bytes of a place among the models of `claims`: each its floor first, as
 /// far as it wants it (evenly where the floors do not fit), then by value per byte across the
-/// models where they measured it (#211, [`by_worth`]), then the rest by heat, each at most what
+/// models where they measured it (#211, `by_worth`), then the rest by heat, each at most what
 /// it wants and what one cannot use going to the others; by even shares where no model has
 /// heat. A model alone gets what it wants of `target`.
 pub fn divide(target: u64, claims: &[Claim]) -> Vec<u64> {
