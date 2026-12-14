@@ -74,6 +74,7 @@
 //! at a time, stopped by the next step.
 
 mod ahead;
+mod balance;
 pub mod cpu;
 mod device;
 mod elastic;
@@ -97,10 +98,9 @@ use std::time::Instant;
 
 use ares_core::LedgerError;
 use ares_io::{Buffer, Class, Completion, ExpertMap, Read, Reader};
-use ares_weights::{
-    ExpertHeat, GuessQueue, LayerNeed, SlotSet, SplitRule, Start, Swap, Want, split_slots,
-};
+use ares_weights::{ExpertHeat, GuessQueue, SlotSet, Start, Swap, Want};
 
+pub use balance::Balanced;
 pub use device::{CudaSlots, SlotDevice, SlotMemory, Slots, VRAM_PIECE};
 pub use elastic::RamShrink;
 use elastic::{Layout, Pieces};
@@ -685,6 +685,8 @@ pub struct ExpertStore<D: SlotDevice> {
     /// The pieces of the VRAM tier's pools and what the tier may hold (`vram.rs`).
     vram_pieces: vram::VramPieces,
     on_vram_shrink: Option<Box<dyn FnMut(VramShrink) + Send>>,
+    /// The slots moved between layers by value per byte, told now and then (`balance.rs`).
+    balance: balance::BalanceLog,
     /// The store's model in the pool of the process's expert tiers, and the driver's
     /// ordinals of the store's devices (`pool.rs`).
     seat: Option<(Arc<PoolSeat>, Vec<u32>)>,
@@ -1003,14 +1005,22 @@ impl StorePlan {
             })?;
         let floors = Floors::new(&config, layers, &vram_budget, n_experts);
         let weights: Vec<usize> = layers.iter().map(|s| config.weight(s)).collect();
-        let vram = Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &weights, &heat)
-            .ok_or_else(|| {
-                plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts))
-            })?;
-        let ram = Tier::plan(n_experts, &ram_layers, &[ram_budget], &floors.ram, &weights, &heat)
-            .ok_or_else(|| {
-            plan_error(floors.ram_short(&config, layers, &ram_layers, ram_budget))
-        })?;
+        let vram =
+            Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &weights, (&heat, &[]))
+                .ok_or_else(|| {
+                    plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts))
+                })?;
+        // The tier in RAM by the experts VRAM does not hold (#211).
+        let above: Vec<usize> = (0..layers.len()).map(|l| vram.slots(l)).collect();
+        let ram = Tier::plan(
+            n_experts,
+            &ram_layers,
+            &[ram_budget],
+            &floors.ram,
+            &weights,
+            (&heat, &above),
+        )
+        .ok_or_else(|| plan_error(floors.ram_short(&config, layers, &ram_layers, ram_budget)))?;
         let mut vram = vram;
         for set in &mut vram.sets {
             set.keep_picks();
@@ -1096,6 +1106,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             on_shrink: None,
             vram_pieces: vram::VramPieces::default(),
             on_vram_shrink: None,
+            balance: balance::BalanceLog::default(),
             seat: None,
             block,
             config,
@@ -1945,43 +1956,6 @@ impl<D: SlotDevice> ExpertStore<D> {
         let slots: Vec<u32> = given.iter().map(|slot| self.vram.slot(layer, slot.slot)).collect();
         self.vram.retake(layer, &slots);
         self.worth_stale[layer] = true;
-        Ok(())
-    }
-
-    /// Lets slots pass between the layers of each VRAM pool by what the heat
-    /// says they need. Between steps only.
-    fn rebalance(&mut self) -> Result<(), StoreError> {
-        for pool in 0..self.vram.pools.len() {
-            let members: Vec<usize> =
-                (0..self.layers.len()).filter(|l| self.vram.pool_of[*l] == pool).collect();
-            let current: Vec<usize> = members.iter().map(|l| self.vram.slots(*l)).collect();
-            let needs: Vec<LayerNeed<'_>> = members
-                .iter()
-                .map(|l| LayerNeed { heat: self.heat.layer(*l), expert_bytes: 1 })
-                .collect();
-            let total: usize = current.iter().sum();
-            let target = split_slots(&needs, total as u64, Some(&current), &SplitRule::default());
-            let mut takers: Vec<usize> = (0..members.len())
-                .flat_map(|i| std::iter::repeat_n(i, target[i].saturating_sub(current[i])))
-                .collect();
-            for (i, layer) in members.iter().enumerate() {
-                for _ in target[i]..current[i] {
-                    if self.vram.slots(*layer) <= self.vram.floor[*layer] {
-                        break;
-                    }
-                    let Some(to) = takers.pop() else { break };
-                    let given =
-                        self.vram.sets[*layer].give_back(1, self.step, self.heat.layer(*layer));
-                    let Some(slot) = given.first() else { break };
-                    if let Some(evicted) = slot.evicted {
-                        self.evict_vram(*layer, evicted, self.vram.slot(*layer, slot.slot))?;
-                    }
-                    self.vram.move_slot(*layer, slot.slot, members[to]);
-                    self.worth_stale[*layer] = true;
-                    self.stats.moved_slots += 1;
-                }
-            }
-        }
         Ok(())
     }
 }

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use ares_core::Ledger;
 use ares_gpu::{ENTRY_CELLS, MAX_BATCH};
 use ares_runtime::expert_store::{
-    ExpertPool, ExpertStore, HostRegion, PIECE, Place, RamShrink, Serve, SlotMemory, Slots,
-    StoreError, StorePlan, VRAM_PIECE, VramShrink,
+    Balanced, ExpertPool, ExpertStore, HostRegion, PIECE, Place, RamShrink, Serve, SlotMemory,
+    Slots, StoreError, StorePlan, VRAM_PIECE, VramShrink,
 };
 use ares_runtime::{DeviceContext, DeviceModel, Model, ModelError, PinnedRam};
 
@@ -567,11 +567,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         feed.store.join_pool(seat.clone(), ordinals.clone());
         ram.join_pool(seat.clone());
         if let Some(log) = self.log.clone() {
-            let vram_log = log.clone();
+            let (vram_log, balance_log) = (log.clone(), log.clone());
             feed.store.on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink))));
             let names = ordinals.clone();
             feed.store.on_vram_shrink(Box::new(move |shrink| {
                 vram_log(&vram_shrink_line(&shrink, names.get(shrink.device).copied()))
+            }));
+            let names = ordinals.clone();
+            feed.store.on_balance(Box::new(move |moved| {
+                balance_log(&balance_line(&moved, names.get(moved.device).copied()))
             }));
         }
         if build.mtp {
@@ -743,6 +747,31 @@ fn vram_shrink_line(shrink: &VramShrink, ordinal: Option<u32>) -> String {
         Bytes(bytes),
         Bytes(held),
         Bytes(target),
+    )
+}
+
+/// The log line of the expert slots moved between the layers of a device's VRAM by value per
+/// byte (#211).
+fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
+    let layers = |list: &[(usize, u64)]| {
+        list.iter().map(|(l, n)| format!("{n} of layer {l}")).collect::<Vec<_>>().join(", ")
+    };
+    let by = match moved.prices {
+        Some((upload, read)) => format!(
+            "a pick from RAM at an upload of {:.0} us and one the RAM does not hold at a read of \
+             {:.1} ms more",
+            upload * 1e6,
+            read * 1e3
+        ),
+        None => "the heat alone (the link was not timed yet)".to_owned(),
+    };
+    format!(
+        "device {}: {} expert slot(s) moved between layers by value per byte, priced by {by}: \
+         given up most by {}, taken most by {}",
+        ordinal.unwrap_or(moved.device as u32),
+        moved.moved,
+        layers(&moved.gave),
+        layers(&moved.took),
     )
 }
 

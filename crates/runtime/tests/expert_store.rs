@@ -497,6 +497,9 @@ fn slots_follow_the_heat_between_layers() {
         config.rebalance_every = 4;
         config.decay_every = 0;
     });
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let tell = told.clone();
+    rig.store.on_balance(Box::new(move |balanced| tell.lock().unwrap().push(balanced)));
     // Layer 0 uses many experts, layer 2 always the same two.
     for step in 0..8u32 {
         let a = [step % 8, (step + 3) % 8 + 8];
@@ -507,10 +510,51 @@ fn slots_follow_the_heat_between_layers() {
     let (wide, _) = rig.store.slots(0);
     let (narrow, _) = rig.store.slots(2);
     assert!(wide > 5 && narrow < 5, "layer 0 has {wide} slots, layer 2 {narrow}");
+    // What moved is told: to layer 0, from layer 2, by the heat alone (no link was timed).
+    let told = told.lock().unwrap();
+    let first = told.first().expect("the moves are told");
+    assert_eq!((first.device, first.prices), (0, None), "{told:?}");
+    assert!(first.took.iter().any(|(l, _)| *l == 0), "{told:?}");
+    assert!(first.gave.iter().any(|(l, _)| *l == 2), "{told:?}");
     assert_eq!((0..LAYERS).map(|l| rig.store.slots(l).0).sum::<usize>(), 15);
     // The layers still work with their new slots.
     rig.step(&[&[0, 9][..], &[1, 2][..], &[4, 5][..]]);
     rig.step(&[&[14, 15][..], &[3, 2][..], &[5, 6][..]]);
+}
+
+/// The tier in RAM is divided by the experts VRAM does not hold (#211): two layers pick the
+/// same four experts, two of which VRAM holds; RAM gives them slots for the other two and the
+/// rest to the layer whose picks VRAM does not hold. By the heat alone each took four, for
+/// the two VRAM holds as well ([4, 4, 4]).
+#[test]
+fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
+    let dir = Scratch::new();
+    let gguf = model(&dir);
+    let map =
+        ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
+    let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
+    let layers =
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    let mut heat = ares_weights::ExpertHeat::new(LAYERS, EXPERTS as usize, 0.9);
+    for _ in 0..50 {
+        for pair in [[0, 1], [2, 3]] {
+            heat.record(0, &pair);
+            heat.record(1, &pair);
+        }
+    }
+    for e in 0..EXPERTS {
+        heat.record(2, &[e]);
+    }
+    let mut config = StoreConfig::new(1, 2, vec![2 * SLOT_BYTES * LAYERS as u64], u64::MAX / 4);
+    config.vram_reserve = 0;
+    config.rebalance_every = 0;
+    let probe = StorePlan::new(config.clone(), &map, &reader, &layers, Some(&heat)).unwrap();
+    config.ram_bytes = 4 * LAYERS as u64 * probe.ram_slot_bytes(0);
+    let plan = StorePlan::new(config, &map, &reader, &layers, Some(&heat)).unwrap();
+    let ram: Vec<usize> = (0..LAYERS).map(|l| plan.slots(l).1).collect();
+    let vram: Vec<usize> = (0..LAYERS).map(|l| plan.slots(l).0).collect();
+    assert_eq!(vram, [2, 2, 2]);
+    assert_eq!(ram, [2, 2, 8], "VRAM {vram:?}");
 }
 
 /// A slot that a layer gave to another (`rebalance`) leaves the number it had with no memory
