@@ -91,6 +91,10 @@ struct Books {
     context: u64,
     context_target: u64,
     context_cached: u64,
+    /// Of `context_cached`, the pages of the conversation used last: the owner's rule of
+    /// 2026-12-09 (#246) ranks them above the tier of experts, so its next turn resumes from the
+    /// cache. They count like the K/V of running sequences: in neither share of the elastic users.
+    context_kept: u64,
     /// The prompt cache in RAM: checkpoints of recurrent state and pages.
     cache: u64,
     /// The bytes of `cache` that are pages; the rest are checkpoints.
@@ -183,10 +187,12 @@ impl Books {
     fn holders(&self) -> String {
         format!(
             "the step record and read-back hold {}, the K/V beyond VRAM {} (of which the prompt \
-             cache's {}), the tier of experts {} (it cannot give up {}), the prompt cache {}",
+             cache's {}, and of that the conversation used last {}), the tier of experts {} (it \
+             cannot give up {}), the prompt cache {}",
             Bytes(self.required),
             Bytes(self.context),
             Bytes(self.context_cached),
+            Bytes(self.context_kept),
             Bytes(self.experts),
             Bytes(self.experts_floor()),
             Bytes(self.cache),
@@ -198,14 +204,14 @@ impl Books {
     /// cache holds is the prompt cache's.
     fn elastic_room(&self) -> u64 {
         let context = self.context.max(self.context_target);
-        let running = context.saturating_sub(self.context_cached);
+        let running = context.saturating_sub(self.context_cached - self.context_kept);
         self.limit.saturating_sub(self.required + running)
     }
 
     /// What the prompt cache holds: its own bookings and the K/V beyond
     /// VRAM of the pages only it holds.
     fn cache_usage(&self) -> u64 {
-        self.cache + self.context_cached
+        self.cache + self.context_cached - self.context_kept
     }
 
     /// What the tier of experts cannot give up now: the part it cannot work
@@ -453,6 +459,7 @@ impl PinnedRam {
             context: 0,
             context_target: 0,
             context_cached: 0,
+            context_kept: 0,
             cache: 0,
             pages: 0,
             experts: 0,
@@ -560,7 +567,23 @@ impl PinnedRam {
     /// and give way first when memory is short (the conductor takes them
     /// off the devices, to the level on SSD or nowhere).
     pub fn set_context_cached(&self, bytes: u64) {
-        self.books().context_cached = bytes;
+        let mut books = self.books();
+        books.context_cached = bytes;
+        books.context_kept = books.context_kept.min(bytes);
+    }
+
+    /// Of those, `bytes` are the pages of the conversation used last: they rank above the tier
+    /// of experts, with the K/V of running sequences, so that its next turn finds its history
+    /// (#246). Never more than [`PinnedRam::context_cached`].
+    pub fn set_context_kept(&self, bytes: u64) {
+        let mut books = self.books();
+        books.context_kept = bytes.min(books.context_cached);
+    }
+
+    /// Bytes of the K/V beyond VRAM that only the prompt cache holds and that rank above the
+    /// tier of experts ([`PinnedRam::set_context_kept`]).
+    pub fn context_kept(&self) -> u64 {
+        self.books().context_kept
     }
 
     /// `len` bytes of address space for the K/V of the context beyond VRAM

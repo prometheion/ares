@@ -15,6 +15,7 @@ memory back in time when another program grows, with or without a named limit.
 | --- | --- | --- |
 | What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (two checkpoint places, and with `--cache` 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
 | K and V of running sequences beyond VRAM (a mixture: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
+| K and V beyond VRAM of the one conversation used last, once its request is over (#246) | Above the tier | The tier gives way for it. Only a running sequence takes it ("Room before a step"). |
 | RAM tier of MoE experts | Elastic, highest | Gets all that is not required, as far as it can use it and as far as its slots spare a step more per byte than the prompt cache's pages (below). Shrinks last: only when the prompt cache has nothing left in RAM. |
 | Staging of experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up. |
 | Prompt cache in RAM: checkpoints of recurrent state, pages that left the devices, and the far K and V of pages only the prompt cache holds on the devices | Elastic, lowest | Goes first (below). |
@@ -29,7 +30,8 @@ what the tier gave up. Until the cache's worth is measured, the tier holds all i
 **How the prompt cache gives way.**
 
 - Far pages only it holds leave the devices first: into RAM when its allowance has room,
-  otherwise nowhere. They never wait for the drive.
+  otherwise nowhere. They never wait for the drive. The exception is the conversation used
+  last: its far pages stay (below).
 - What the devices or the drive also hold goes at once.
 - What only RAM holds: with `--cache` it is written to the drive first and goes when written;
   without `--cache` it goes at once.
@@ -37,6 +39,20 @@ what the tier gave up. Until the cache's worth is measured, the tier holds all i
   went reads its history again, or from the drive with `--cache`. What that costs is in
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
 - Of its checkpoints, the one used last goes last (`give_up_index_checkpoint`).
+
+**The conversation used last** (#246, the owner, 2026-12-09). The far K and V of the one most
+recently used conversation outrank the tier of experts: its next turn finds its history in the
+cache instead of reading it again (at `--ram 24G` the 35B's tier left the newest 512k
+conversation 298k of 524k tokens, and the next turn took 593 s). The conversation is the chain of
+the index that ends at the most recently used page or tail with a far page
+(`PrefixIndex::newest_chain`), whichever request made it; older conversations stay prompt cache.
+The books count its bytes in neither elastic share (`PinnedRam::set_context_kept`), like the K/V
+of running sequences, so the tier's allowance leaves them, and the cache's trim does not take
+them (`Cache::evict_far_unkept`); a running sequence that needs the room does (`Cache::give_way`).
+When the tier gives up pieces, its log line says how much the conversation holds (`shrink_line`).
+The cost on a tight `--ram` is more misses from the drive while it is kept. Where another program
+takes the machine's memory, the machine takes the tier and the prompt cache first; this K/V is
+given back only to a running sequence.
 
 <details>
 <summary>Far pages of a finished request, dead far pages, and the checkpoint budget</summary>

@@ -369,7 +369,7 @@ impl Cache {
             self.count_far(pool);
         }
         let target = self.allowance();
-        while self.held() > target && self.far_held > 0 && self.evict_far(pool) {}
+        while self.held() > target && self.far_held > 0 && self.evict_far_unkept(pool) {}
         // The far pages the cut left beyond the deepest checkpoint it kept lead nowhere.
         if self.far_held > 0 && self.evict_dead_far(pool, exec) {
             self.count_far(pool);

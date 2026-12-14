@@ -569,7 +569,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         ram.join_pool(seat.clone());
         if let Some(log) = self.log.clone() {
             let (vram_log, balance_log) = (log.clone(), log.clone());
-            feed.store.on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink))));
+            let books = ram.clone();
+            feed.store
+                .on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink, books.context_kept()))));
             let names = ordinals.clone();
             feed.store.on_vram_shrink(Box::new(move |shrink| {
                 vram_log(&vram_shrink_line(&shrink, names.get(shrink.device).copied()))
@@ -777,13 +779,25 @@ fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
 }
 
 /// The log line of a shrink of the tier of experts in RAM.
-fn shrink_line(shrink: &RamShrink) -> String {
+///
+/// `kept` is what the K and V of the conversation used last hold in RAM: they rank above the
+/// tier, so it gives way for them (#246).
+fn shrink_line(shrink: &RamShrink, kept: u64) -> String {
     use ares_core::units::Bytes;
     let RamShrink { pieces, bytes, held, target, at_floor } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
+    let conversation = if kept > 0 {
+        format!(
+            "; the K and V of the conversation used last, {} of them in RAM, rank above the tier \
+             and stay, so that its next turn finds its history in the prompt cache",
+            Bytes(kept)
+        )
+    } else {
+        String::new()
+    };
     format!(
         "the tier of experts in RAM gave {pieces} piece(s), {}, back to the machine: it holds {} \
-         and may hold {}{floor}",
+         and may hold {}{floor}{conversation}",
         Bytes(bytes),
         Bytes(held),
         Bytes(target),

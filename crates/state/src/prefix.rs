@@ -493,6 +493,56 @@ impl PrefixIndex {
         tails.into_iter().map(|(_, tail)| tail).collect()
     }
 
+    /// What the index is now, for a caller that keeps what it worked out from its pages: it
+    /// changes whenever a page or tail is added, used or given up.
+    pub fn version(&self) -> (u64, usize) {
+        (self.clock, self.len())
+    }
+
+    /// The pages of the conversation used last: the chain that ends at the most recently used
+    /// page or tail among those whose chain holds a page that `wanted` takes (a model that
+    /// keeps some of its pages in slower memory asks for those: a conversation that lies
+    /// wholly on the devices has none to keep). Its pages from its start to its end, wanted or
+    /// not (but not the first ones where a chain walked before them held none wanted, which
+    /// are the same pages); empty where no chain has a wanted page.
+    pub fn newest_chain(&self, wanted: impl Fn(PageId) -> bool) -> Vec<PageId> {
+        // Every end of a chain by use, newest first: the page or tail, and where it hangs.
+        let ends: Vec<(u64, ChainHash, Option<PageId>)> = self
+            .entries
+            .iter()
+            .map(|(hash, entry)| (entry.last_used, *hash, None))
+            .chain(self.tails.iter().flat_map(|(prior, tails)| {
+                tails.iter().map(move |tail| (tail.last_used, *prior, Some(tail.page)))
+            }))
+            .collect();
+        // As a heap: the newest is nearly always the one (no sort of every page of the index).
+        let mut ends = std::collections::BinaryHeap::from(ends);
+        // Chains already walked without a wanted page: their pages lead nowhere new.
+        let mut without: std::collections::HashSet<ChainHash> = std::collections::HashSet::new();
+        while let Some((_, hash, tail)) = ends.pop() {
+            if without.contains(&hash) && tail.is_none() {
+                continue;
+            }
+            let mut pages: Vec<PageId> = tail.into_iter().collect();
+            let mut walked = Vec::new();
+            let mut at = hash;
+            while let Some(entry) = self.entries.get(&at) {
+                if !walked.is_empty() && without.contains(&at) {
+                    break;
+                }
+                pages.push(entry.page);
+                walked.push(at);
+                at = entry.parent;
+            }
+            if pages.iter().any(|page| wanted(*page)) {
+                pages.reverse();
+                return pages;
+            }
+            without.extend(walked);
+        }
+        Vec::new()
+    }
+
     /// Whether the index holds a page or a tail of this name.
     pub fn holds(&self, hash: ChainHash) -> bool {
         self.entries.contains_key(&hash) || self.tail_prior.contains_key(&hash)
@@ -1242,6 +1292,31 @@ mod tests {
         assert_eq!(index.evict(&mut pool).map(|e| e.page), Some(a_pages[0]));
         assert_eq!(index.evict(&mut pool), None);
         assert_eq!(pool.free_pages(), 16);
+    }
+
+    #[test]
+    fn the_newest_chain_ends_at_the_page_used_last_that_has_a_wanted_page_on_it() {
+        let mut pool = PagePool::new(16, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"m");
+        let (old, new): (Vec<u64>, Vec<u64>) = ((0..12).collect(), (50..58).collect());
+        let (mut a, mut b) = (Sequence::new(), Sequence::new());
+        cache(&mut pool, &mut index, root, &mut a, &old);
+        cache(&mut pool, &mut index, root, &mut b, &new);
+        let (a_pages, b_pages) = (a.pages().to_vec(), b.pages().to_vec());
+        assert_eq!(index.newest_chain(|_| true), b_pages);
+        // Only the pages that a model keeps in slower memory count: the newest chain with one.
+        assert_eq!(index.newest_chain(|page| a_pages.contains(&page)), a_pages);
+        assert_eq!(index.newest_chain(|_| false), Vec::<PageId>::new());
+        // Using the older chain makes it the newest, as far as the page it used.
+        a.release(&mut pool);
+        b.release(&mut pool);
+        assert_eq!(index.lookup(root, &old[..8], PER_PAGE).pages.len(), 2);
+        assert_eq!(index.newest_chain(|_| true), a_pages[..2]);
+        // The version moves with every change.
+        let version = index.version();
+        index.evict(&mut pool).unwrap();
+        assert_ne!(index.version(), version);
     }
 
     #[test]

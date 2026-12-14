@@ -405,6 +405,12 @@ pub(crate) struct Cache {
     /// [`Model::far_pages`]: crate::Model::far_pages
     far: Option<FarPages>,
     far_held: u64,
+    /// The far pages of the conversation used last, which rank above the tier of experts
+    /// (#246): the pool pages on its chain, and of them the bytes that only the index holds
+    /// (counted in `far_held` as well, but not in what the cache holds: [`Cache::held`]).
+    far_newest: HashSet<PageId>,
+    far_newest_at: Option<(u64, usize)>,
+    far_kept: u64,
     /// The cache gives way to running sequences ([`Cache::give_way`]): what
     /// leaves the devices finds no buffer in RAM.
     giving_way: bool,
@@ -509,6 +515,9 @@ impl Cache {
             transfers: TransferCounters::default(),
             far: None,
             far_held: 0,
+            far_newest: HashSet::new(),
+            far_newest_at: None,
+            far_kept: 0,
             giving_way: false,
             yielding: false,
         }
@@ -605,7 +614,7 @@ impl Cache {
     /// they use it or not.
     fn held(&self) -> u64 {
         let pages = self.in_ram.as_ref().map_or(0, RamLevel::bytes);
-        self.places_held() + pages.max(self.page_floor) + self.far_held
+        self.places_held() + pages.max(self.page_floor) + self.far_held - self.far_kept
     }
 
     /// The bytes of the places in use as the books count them: the chunks of
@@ -644,16 +653,37 @@ impl Cache {
         with.saturating_sub(now)
     }
 
-    /// Counts the far pages only the index holds and tells the books.
+    /// Counts the far pages only the index holds and tells the books, and which of them are
+    /// the conversation used last: they rank above the tier of experts, so that its next turn
+    /// finds its history in the cache (the owner, 2026-12-09, #246). Pages that lead nowhere
+    /// ([`Cache::dead_far`]) go first and leave it ([`Cache::evict_dead_far`]).
     fn count_far(&mut self, pool: &PagePool) {
         let Some(far) = self.far else { return };
-        let cached = (far.first..pool.capacity())
-            .map(PageId)
-            .filter(|page| pool.refcount(*page) == 1 && pool.is_cached(*page))
-            .count() as u64;
-        self.far_held = cached * far.page_bytes;
+        let only_index = |page: PageId| pool.refcount(page) == 1 && pool.is_cached(page);
+        let cached = (far.first..pool.capacity()).map(PageId).filter(|page| only_index(*page));
+        self.far_held = cached.count() as u64 * far.page_bytes;
+        // The chain is looked for when the index has been used since (it looks at every page). A
+        // page that leads nowhere is no conversation to keep: it goes first ([`Cache::dead_far`]).
+        if self.far_newest_at != Some(self.index.version()) {
+            self.far_newest_at = Some(self.index.version());
+            let dead = self.dead_far(pool);
+            self.far_newest = self
+                .index
+                .newest_chain(|page| page.0 >= far.first && !dead.contains(&page))
+                .into_iter()
+                .collect();
+        }
+        let kept =
+            self.far_newest.iter().filter(|page| page.0 >= far.first && only_index(**page)).count();
+        self.far_kept = kept as u64 * far.page_bytes;
+        self.tell_far();
+    }
+
+    /// Tells the books how much the cache holds on the far side.
+    fn tell_far(&self) {
         if let Some(books) = &self.books {
             books.set_context_cached(self.far_held);
+            books.set_context_kept(self.far_kept);
         }
     }
 
@@ -670,6 +700,15 @@ impl Cache {
         self.evict_far_where(pool, |_| true)
     }
 
+    /// [`Cache::evict_far`] of a page that is not the conversation used last's: those rank
+    /// above the tier of experts and only a running sequence takes them ([`Cache::give_way`]).
+    fn evict_far_unkept(&mut self, pool: &mut PagePool) -> bool {
+        let newest = std::mem::take(&mut self.far_newest);
+        let went = self.evict_far_where(pool, |page| !newest.contains(&page));
+        self.far_newest = newest;
+        went
+    }
+
     /// [`Cache::evict_far`] of a far page that `which` takes.
     fn evict_far_where(&mut self, pool: &mut PagePool, which: impl Fn(PageId) -> bool) -> bool {
         let Some(far) = self.far else { return false };
@@ -678,12 +717,14 @@ impl Cache {
         else {
             return false;
         };
+        let page = evicted.page;
         self.leave_cards(evicted, &left_behind);
         self.evictions += 1;
         self.far_held = self.far_held.saturating_sub(far.page_bytes);
-        if let Some(books) = &self.books {
-            books.set_context_cached(self.far_held);
+        if self.far_newest.remove(&page) {
+            self.far_kept = self.far_kept.saturating_sub(far.page_bytes);
         }
+        self.tell_far();
         true
     }
 
