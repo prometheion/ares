@@ -584,7 +584,16 @@ impl Cache {
         };
         let (hash, parent, depth) = job.pages[index];
         let with_state = job.state == Some(index);
-        let came = ok && !job.failed;
+        // The page before it can have left the index since the run was started (only the run's
+        // own pages are held): a page that enters under a hash the index does not know counts
+        // as the first of a chain and leaves the page before it a leaf that can go while the
+        // page lives, which cuts the chain (#260). The run ends there: what follows hangs on
+        // nothing.
+        let follows = parent == self.root || self.index.page(parent).is_some();
+        let came = ok && !job.failed && follows;
+        if !follows {
+            job.failed = true;
+        }
         // The run's last entry may be a tail: its cells and the state at its
         // end, which the index holds as a tail under the page before it.
         let tail = job.tail.clone().filter(|_| index + 1 == job.pages.len());

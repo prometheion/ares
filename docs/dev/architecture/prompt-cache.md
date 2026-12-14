@@ -13,7 +13,10 @@ A model takes part when its device side moves its state to the host and back
 
 A run that comes back from either level enters the index through the same helpers
 (`run_of`, `deepest`, `run_pages`, `take_page`, `keeps_form`, `Cache::hang`): RAM's at once
-inside the look, the drive's across the pump's rounds.
+inside the look, the drive's across the pump's rounds. A page of a run enters the index only where
+the page before it is in the index: while a run was on its way the page before the first could
+leave it, and a page entered under a name the index does not know would count as the first of a
+chain and leave its parent a leaf that goes while it lives (`Cache::page_in`, #260).
 
 **Who takes part.** Every request unless it says `cache_prompt: false`
 (`GenerateRequest::cache`). Such a sequence asks the cache nothing, publishes no pages, tails
