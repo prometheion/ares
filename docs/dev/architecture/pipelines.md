@@ -353,8 +353,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
     by a split of the step at each layer's experts (#214, chunk F2; uploads and the CPU's share,
     `experts_*_change_nothing_on_vulkan`), split by layers over Vulkan devices
     (`every_layer_matches_the_reference_on_vulkan_devices_split_by_layers`), with the MTP block;
-    *left*: the host gate on unified memory, many-row expert kernels, K and V beyond VRAM. The
-    server's load runs it on one Vulkan device or split by layers over several (chunk F2).
+    *left*: the host gate on unified memory, many-row expert kernels. The server's load runs
+    it on one Vulkan device or split by layers over several (chunk F2), with K and V beyond
+    VRAM in the far pool (chunk I, [vulkan.md](vulkan.md)).
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.

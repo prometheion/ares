@@ -19,7 +19,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | DFlash2 drafts | chains, one card or tensor split | chains, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj` | with `--mmproj` |
-| Vulkan (`--backend vulkan`) | one card; no image tower and no DFlash2 drafter yet | one card, or a range of layers on each of several; its K and V in VRAM, steps of up to eight rows (a prompt eight tokens a step), the MTP block; no tensor split, no DFlash2 drafter and no image tower yet |
+| Vulkan (`--backend vulkan`) | one card; no image tower and no DFlash2 drafter yet | one card, or a range of layers on each of several; its K and V in RAM beyond the first pages, as on CUDA, steps of up to eight rows (a prompt eight tokens a step), the MTP block; no tensor split, no DFlash2 drafter and no image tower yet |
 
 ## Speed
 

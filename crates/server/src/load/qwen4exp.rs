@@ -723,9 +723,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let floors = slot_floors(config, &placement);
         let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
             .map_err(model_error)?;
-        if !B::KV_IN_RAM {
-            return self.context_in_vram((&slots, &floors), &parts, spread);
-        }
         // The MTP block's K and V of a far page lie in host memory beside the model's.
         let block = match self.asked.mtp {
             Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
@@ -867,89 +864,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
             near: near_pages,
             far_most,
             far_page,
-            why: plan.why(),
-            spread,
-        })
-    }
-
-    /// [`Planning::context`] on devices whose attention reads no K and V in RAM
-    /// ([`MixtureGpu::KV_IN_RAM`]: Vulkan's has no far pool yet): the K and V of every page lie
-    /// in VRAM beside the indexer's keys, in the room above the slots' floors (`slots` and
-    /// `floors` per device of the trial placement, `parts` what a page takes there in K and V
-    /// and in keys), at the share the keys alone take elsewhere; the RAM holds none of them.
-    fn context_in_vram(
-        &self,
-        (slots, floors): (&[u64], &[u64]),
-        parts: &[(u64, u64)],
-        spread: Spread,
-    ) -> Result<Context, LoadError> {
-        let (parallel, model_context) = (self.asked.parallel, self.model_context);
-        let asked = self.options.context;
-        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
-        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
-        let whole: Vec<(u64, u64)> = parts.iter().map(|(kv, keys)| (*kv, kv + keys)).collect();
-        let fit = plan::key_pages(slots, floors, &whole, share);
-        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, None);
-        let numbers = || {
-            join(
-                self.held.iter().zip(slots.iter().zip(floors)).zip(&whole).map(
-                    |((h, (room, floor)), (_, page))| {
-                        format!(
-                            "device {} has {} for expert slots, K, V and keys, of which the \
-                             fewest slots its layers need take {} and K, V and keys {}",
-                            h.device.ordinal(),
-                            Bytes(*room),
-                            Bytes(*floor),
-                            Bytes(page * u64::from(wanted))
-                        )
-                    },
-                ),
-                "; ",
-            )
-        };
-        if asked.is_some() && fit < wanted {
-            let error = refuse(format!(
-                "--context {}: the devices have no room for the K, V and keys of so many tokens \
-                 next to the experts' slots, all in VRAM on {} ({}); name a smaller context",
-                plan.wanted,
-                B::NAME,
-                numbers()
-            ));
-            return Err(short(self.site, error));
-        }
-        if let Some(least) = plan.too_short() {
-            let error = refuse(format!(
-                "the devices have room for the K, V and keys of {} tokens beside the experts' \
-                 slots, all in VRAM on {}, fewer than the {least} a model is served with; name a \
-                 smaller context with --context to take it all the same ({})",
-                plan.context(),
-                B::NAME,
-                numbers()
-            ));
-            return Err(short(self.site, error));
-        }
-        let all = plan::pool_pages(plan.context(), parallel);
-        tracing::info!(
-            "plan: the context takes {} of the bytes for expert slots (K, V and the indexer's \
-             keys of every page, all in VRAM: {} reads no K and V in RAM yet; at least {} stay \
-             for the fewest slots each layer needs)",
-            join(
-                whole.iter().zip(slots).map(|((_, page), room)| format!(
-                    "{} of {}",
-                    Bytes(page * u64::from(all)),
-                    Bytes(*room)
-                )),
-                " and "
-            ),
-            B::NAME,
-            join(floors.iter().map(|b| Bytes(*b).to_string()), " and "),
-        );
-        Ok(Context {
-            tokens: plan.context(),
-            pages: all,
-            near: None,
-            far_most: 0,
-            far_page: 0,
             why: plan.why(),
             spread,
         })
