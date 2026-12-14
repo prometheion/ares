@@ -45,6 +45,7 @@ mod ram;
 mod start;
 mod vram;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -750,9 +751,20 @@ fn check_ngram_table(
         crate::plan::NgramTable::File(file) => format!("--ngram-table {}", file.display()),
         crate::plan::NgramTable::Type(ty) => format!("--ngram-table {ty}"),
     };
-    let has = architecture == ares_model::qwen4exp::config::ARCHITECTURE
-        && ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?.ngram.is_some();
-    if has {
+    let config = match architecture == ares_model::qwen4exp::config::ARCHITECTURE {
+        true => Some(ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?),
+        false => None,
+    };
+    if let Some(ngram) = config.as_ref().and_then(|config| config.ngram.as_ref()) {
+        let file = gguf.replacing().map_or(options.model.clone(), Path::to_path_buf);
+        tracing::info!(
+            "the n-gram table is read from {}: {} rows of {} values as {}, in place of the \
+             model's own",
+            file.display(),
+            ngram.table_rows,
+            ngram.row_dim,
+            ngram.table_type
+        );
         return Ok(());
     }
     Err(refuse(format!(

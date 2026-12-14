@@ -489,7 +489,7 @@ fn qwen4_35b_reads_its_table_from_another_file() {
             );
             client.post("/v1/chat/completions", &body)
         };
-        let replies = [ask(HASH_TABLE), ask(GERMAN), ask(HASH_TABLE)];
+        let replies = [ask(HASH_TABLE), ask(GERMAN), ask(HASH_TABLE), ask(GERMAN)];
         let texts: Vec<String> = replies.iter().map(answer).collect();
         let tokens: Vec<_> = replies.iter().map(tokens).collect();
         server.stop();
@@ -504,12 +504,14 @@ fn qwen4_35b_reads_its_table_from_another_file() {
     let mut by_file = flags(&["--ngram-table"]);
     by_file.push(table_text.to_owned());
     let (log, text, text_tokens) = run(&alone, &by_file, port(8));
-    assert!(log.contains("opened the model file") && log.contains("parts = 2"), "{log}");
+    assert!(log.contains("opened the model file") && log.contains("parts=2"), "{log}");
+    assert!(log.contains("the n-gram table is read from") && log.contains("in place of"), "{log}");
     eprintln!("RES a table of another file: {:?}", text[0]);
     assert!(mentions(&text[1], GERMAN_WORDS), "{:?}", text[1]);
-    // The first and the third reply are of one prompt, the noise of the run.
+    // The first and the third reply are of one prompt, the second and the fourth of another: the
+    // other of a pair is the noise of the run.
     for (at, (got, want)) in text.iter().zip(&whole).enumerate() {
-        match parting(&text_tokens[at], &whole_tokens[at], &whole_tokens[(at + 2) % 3]) {
+        match parting(&text_tokens[at], &whole_tokens[at], &whole_tokens[(at + 2) % 4]) {
             None => assert_eq!(got, want, "reply {at}"),
             Some((near, said)) => {
                 eprintln!("RES a table of another file, reply {at} parts at {said}");
