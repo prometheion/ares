@@ -752,7 +752,9 @@ impl PinnedRam {
     }
 
     pub(crate) fn book_checkpoints(&self, bytes: u64) -> Result<(), ModelError> {
-        self.book_cache(bytes, "checkpoints").map_err(ModelError::Invalid)
+        // A lack of room, not an invalid request: the request that needs the place ends with
+        // its memory named, and the model stays up (#305).
+        self.book_cache(bytes, "checkpoints").map_err(ModelError::NoRoom)
     }
 
     /// Locks `bytes` of RAM for `device` on behalf of the checkpoint cache,
@@ -1650,6 +1652,15 @@ mod tests {
         ram.release_checkpoints(40 * MIB);
         ram.book_experts(90 * MIB).unwrap();
         assert!(ram.book_checkpoints(20 * MIB).is_err());
+    }
+
+    #[test]
+    fn checkpoints_without_room_are_a_lack_of_memory_and_not_an_invalid_request() {
+        let ram = PinnedRam::new(100 * MIB);
+        ram.book_checkpoints(80 * MIB).unwrap();
+        let error = ram.book_checkpoints(40 * MIB).unwrap_err();
+        assert!(error.is_no_room(), "{error:?}");
+        assert!(error.to_string().contains("has no room for"), "{error}");
     }
 
     #[test]

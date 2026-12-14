@@ -126,6 +126,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.places.locked()
     }
 
+    /// The requests whose places found no room in the RAM limit.
+    pub fn take_refused(&mut self, out: &mut Vec<ares_runtime::SequenceFault>) {
+        self.places.take_refused(out);
+    }
+
     /// Copies the checkpoint state of `slot` into `place` on the host: the
     /// slot's recurrent state and the MTP block's carry row of the slot.
     /// Queued on `stream`; the place is not read before the stream has passed.
