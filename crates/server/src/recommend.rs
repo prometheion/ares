@@ -122,18 +122,22 @@ impl Machine {
     }
 }
 
-/// The CUDA devices a load would use, by what the driver and NVML report of them.
+/// The CUDA devices a load would use, by what the driver and NVML report of them; of several,
+/// the copy rate a load measures, for the shares of a split (`load::cuda_rates`).
 fn cuda(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
-    let of = |info: &ares_cuda::DeviceInfo| DeviceFacts {
+    let used = crate::load::usable_cuda(options)?;
+    let rates = crate::load::cuda_rates(&used);
+    let of = |(i, info): (usize, &ares_cuda::DeviceInfo)| DeviceFacts {
         ordinal: info.ordinal,
         room: crate::load::room_before(info).saturating_sub(CONTEXT),
         multiprocessors: info.multiprocessors,
-        bandwidth: crate::load::bandwidth(info),
+        bandwidth: rates.as_ref().map_or_else(|| crate::load::bandwidth(info), |r| r[i]),
+        rate_measured: rates.is_some(),
         total: info.total_memory,
         others: None,
         largest_buffer: u64::MAX,
     };
-    Ok(crate::load::usable_cuda(options)?.iter().map(of).collect())
+    Ok(used.iter().enumerate().map(of).collect())
 }
 
 /// The largest of the Vulkan devices a load would use: the engine runs on one.
@@ -148,6 +152,7 @@ fn vulkan(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
         room: largest.total_memory.saturating_sub(CONTEXT),
         multiprocessors: UNKNOWN_MULTIPROCESSORS,
         bandwidth: 0.0,
+        rate_measured: false,
         total: largest.total_memory,
         others: None,
         // Not opened, so not known: a recommendation's context may be longer than a load's
@@ -523,6 +528,7 @@ mod tests {
             room: (gib * GIB as f64) as u64,
             multiprocessors: sms,
             bandwidth: f64::from(bus) * f64::from(mhz) * 1e6,
+            rate_measured: false,
             total: total * GIB,
             others: None,
             largest_buffer: u64::MAX,

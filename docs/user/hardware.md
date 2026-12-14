@@ -67,7 +67,7 @@ included ([#25](https://github.com/prometheion/ares/issues/25)).
 | --- | --- |
 | `--devices CUDA0,CUDA1` | the devices to use and their order, by name (`ares --list-devices`) or by the driver's number (`0,1`); default all, the fastest first |
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
-| `--shares 0.625,0.375` | each device's share of the weights under a split (27B only); default by the memory bandwidth each device reports |
+| `--shares 0.625,0.375` | each device's share of the weights under a split (27B only); default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured) |
 
 The defaults are in [options.md](options.md#where-the-model-goes). On
 Flash-Next, `--split tensor` takes exactly two devices, and how the two share a
@@ -91,7 +91,9 @@ card the main device). Without it the devices are ordered by a measurement at lo
 weights and its K and V at about that rate. Two cards within 5 % of each other keep the
 driver's order. `--shares` without `--devices` keeps the driver's order too, since each share
 belongs to the device at its place in that order (as llama.cpp's `-ts`): name the order with
-`--devices` to have both. The load log names the order, each device's measured rate and why:
+`--devices` to have both. The same measured rates give a dense model's shares under a split
+where `--shares` does not (`ares setup`'s estimate measures them the same way before a load).
+The load log names the order, each device's measured rate and why:
 
 ```
 device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate measured at load first); CUDA0 is the main device (...

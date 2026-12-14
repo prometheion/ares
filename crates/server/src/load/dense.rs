@@ -670,9 +670,10 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         }
     }
 
-    /// The shares of the weights by the memory bandwidth the devices report,
-    /// lowered where a device's memory is too small for its share of a model
-    /// that is shared out evenly in everything: weights, state and context.
+    /// The shares of the weights by the copy rate measured at load where every device has one
+    /// (`devices::copy_rate`), else by the memory bandwidth the devices report, lowered where a
+    /// device's memory is too small for its share of a model that is shared out evenly in
+    /// everything: weights, state and context.
     fn shares_by_bandwidth(
         &self,
         site: &Site,
@@ -694,10 +695,19 @@ impl<A: DenseArchitecture> Planning<'_, A> {
                 usable as f64 / whole.shared.max(1) as f64
             })
             .collect();
+        let measured = devices.iter().all(|d| d.rate_measured);
         match fit_shares(&wanted, &most) {
+            Some(shares) if shares == wanted && measured => {
+                Ok((shares, "by the copy rate measured at load"))
+            }
             Some(shares) if shares == wanted => {
                 Ok((shares, "by the memory bandwidth the devices report"))
             }
+            Some(shares) if measured => Ok((
+                shares,
+                "by the copy rate measured at load, lowered where a device's memory is too small \
+                 for its share",
+            )),
             Some(shares) => Ok((
                 shares,
                 "by the memory bandwidth the devices report, lowered where a device's memory is \
@@ -1130,6 +1140,7 @@ mod tests {
             room: 9 << 30,
             multiprocessors: 32,
             bandwidth: 1.0,
+            rate_measured: false,
             total: 16 << 30,
             others,
             largest_buffer: u64::MAX,

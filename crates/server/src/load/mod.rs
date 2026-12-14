@@ -57,7 +57,7 @@ use ares_runtime::{DropWatch, Runtime};
 
 pub use devices::list_devices;
 pub(crate) use devices::{
-    DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
+    DeviceFacts, Held, bandwidth, cuda_rates, default_backend, usable_cuda, usable_vulkan,
 };
 pub(crate) use drafters::chosen_since as drafters_chosen;
 pub(crate) use drafters::downloading as drafters_downloading;

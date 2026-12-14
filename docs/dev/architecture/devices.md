@@ -207,8 +207,13 @@ Prompt processing is bound by the tensor cores now (76 to 79 % of each
 card's time at 0.7 / 0.3); the link carries 1.9 of about 3.3 GB/s. Without
 peer access prompts are as fast (1213 and 1461 tokens per second through
 host memory) and a decode step takes 26.8 ms. One share has to serve both:
-0.625 costs prompts 17 %, 0.7 costs decode 6 %. The shares are parameters;
-choosing them from a measurement at load is not built.
+0.625 costs prompts 17 %, 0.7 costs decode 6 %. The shares are parameters
+(`--shares`); without them the dense pipeline shares by the copy rate each
+device measured at load (`load/devices.rs` `copy_rate`, the rate the roles
+are ordered by), and by the bandwidth the devices report where one device has
+none; `ares setup`'s estimate measures the same rates before a load
+(`load::cuda_rates`). The rate is of copies inside a card's memory, which
+bounds decode; the tensor cores that bound prompts are not measured.
 
 **A decode step** without drafts is 24.8 ms, of which the weight products
 are 21 (the floor the memory bandwidth of the two cards sets is 22.0 ms for

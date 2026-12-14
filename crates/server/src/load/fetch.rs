@@ -272,6 +272,7 @@ mod tests {
             room: 23 << 29,
             multiprocessors: 40,
             bandwidth: 1.5e12,
+            rate_measured: false,
             total: 12 << 30,
             others: None,
             largest_buffer: u64::MAX,

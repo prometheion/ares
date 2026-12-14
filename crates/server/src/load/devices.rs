@@ -412,6 +412,9 @@ pub(crate) struct Held {
     /// What was held of the device's heap when it was opened, by other programs and by this
     /// process, where the driver says ([`Elsewhere`]).
     pub(crate) others: Option<Elsewhere>,
+    /// The bytes it copies inside its memory a second, measured at load ([`copy_rate`]) where
+    /// the load holds several devices.
+    pub(crate) rate: Option<f64>,
 }
 
 impl Held {
@@ -679,6 +682,12 @@ fn order_by_role(fixed: Option<&str>, ordinals: &mut [u32], held: &mut [Held]) {
     apply_order(&order, ordinals);
     apply_order(&order, held);
     let rates: Vec<Option<f64>> = order.iter().map(|&i| rates[i]).collect();
+    for (h, rate) in held.iter_mut().zip(&rates) {
+        h.rate = *rate;
+        if let (Some(rate), Opened::Cuda(device)) = (rate, &h.device) {
+            remember_cuda_rate(device.info().ordinal, *rate);
+        }
+    }
     tracing::info!(
         "device order: {} ({why}); {} is the main device (a model on one device goes there, a \
          split by layers follows the order)",
@@ -691,6 +700,42 @@ fn order_by_role(fixed: Option<&str>, ordinals: &mut [u32], held: &mut [Held]) {
         ),
         held[0].name()
     );
+}
+
+/// The copy rates of CUDA devices measured in this process, by ordinal: a load measures them
+/// ([`order_by_role`]), and the estimate before a load ([`cuda_rates`]) takes them from here.
+static CUDA_RATES: std::sync::Mutex<Vec<(u32, f64)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_cuda_rate(ordinal: u32, rate: f64) {
+    let mut rates = CUDA_RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rates.retain(|(o, _)| *o != ordinal);
+    rates.push((ordinal, rate));
+}
+
+/// The copy rates of `used` for the estimate before a load (`crate::recommend`), as a load of
+/// several devices measures them ([`copy_rate`]): from an earlier load of this process, or
+/// measured now on a device opened for it; `None` for fewer than two devices or where one is
+/// not measured (the estimate then goes by the bandwidth the devices report, [`bandwidth`]).
+pub(crate) fn cuda_rates(used: &[DeviceInfo]) -> Option<Vec<f64>> {
+    if used.len() < 2 {
+        return None;
+    }
+    used.iter()
+        .map(|info| {
+            let known = CUDA_RATES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|(o, _)| *o == info.ordinal)
+                .map(|(_, rate)| *rate);
+            known.or_else(|| {
+                let device = Device::open(info.ordinal, Wait::Block).ok()?;
+                let rate = copy_rate::<ares_gpu::Cuda>(&device).ok().filter(|r| *r > 0.0)?;
+                remember_cuda_rate(info.ordinal, rate);
+                Some(rate)
+            })
+        })
+        .collect()
 }
 
 /// Two devices whose copy rates differ by less than this share of the faster one's are a tie.
@@ -930,7 +975,16 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             others: held_by_others(memory.total, memory.free, own),
             process: own,
         });
-        held.push(Held { device, free: memory.free, room, limit, own: None, usage, others });
+        held.push(Held {
+            device,
+            free: memory.free,
+            room,
+            limit,
+            own: None,
+            usage,
+            others,
+            rate: None,
+        });
         describe(&held[held.len() - 1]);
     }
     Ok((ordinals, held))
@@ -995,6 +1049,7 @@ fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), Loa
             own,
             usage: None,
             others: None,
+            rate: None,
         });
         describe(&held[held.len() - 1]);
     }
@@ -1177,8 +1232,12 @@ pub(crate) struct DeviceFacts {
     /// What a plan may take of it.
     pub(crate) room: u64,
     pub(crate) multiprocessors: u32,
-    /// The bound on its memory bandwidth ([`bandwidth`]).
+    /// What its share of a split goes by: its copy rate measured at load where every device of
+    /// the plan has one ([`copy_rate`], `rate_measured`), else the bound on its memory bandwidth
+    /// it reports ([`bandwidth`]).
     pub(crate) bandwidth: f64,
+    /// Whether `bandwidth` is the measured copy rate.
+    pub(crate) rate_measured: bool,
     /// All the memory it has.
     pub(crate) total: u64,
     /// What other programs and this process held of it, where the driver says ([`Held::others`]).
@@ -1190,24 +1249,49 @@ pub(crate) struct DeviceFacts {
 
 /// The facts of each of `held`, in their order.
 pub(crate) fn facts(held: &[Held]) -> Vec<DeviceFacts> {
-    let of = |h: &Held| {
+    let (rates, measured) = split_rates(
+        &held.iter().map(|h| h.rate).collect::<Vec<_>>(),
+        &held.iter().map(|h| bandwidth(h.device.info())).collect::<Vec<_>>(),
+    );
+    let of = |(h, rate): (&Held, &f64)| {
         let info = h.device.info();
         DeviceFacts {
             ordinal: info.ordinal,
             room: h.room,
             multiprocessors: info.multiprocessors,
-            bandwidth: bandwidth(info),
+            bandwidth: *rate,
+            rate_measured: measured,
             total: info.total_memory,
             others: h.others,
             largest_buffer: h.device.largest_buffer(),
         }
     };
-    held.iter().map(of).collect()
+    held.iter().zip(&rates).map(of).collect()
+}
+
+/// What the shares of a split go by, of devices with the copy rates `measured` at load and the
+/// bounds `reported` ([`bandwidth`]): the measured rates where every device of several has one,
+/// else the reported ones (the two are not of one scale); and whether they are the measured.
+fn split_rates(measured: &[Option<f64>], reported: &[f64]) -> (Vec<f64>, bool) {
+    match measured.iter().copied().collect::<Option<Vec<f64>>>() {
+        Some(rates) if rates.len() > 1 => (rates, true),
+        _ => (reported.to_vec(), false),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 4 of chunk G2: a split's shares go by the copy rates measured at load where every
+    /// device of several has one, else by the bandwidth the devices report.
+    #[test]
+    fn a_splits_shares_go_by_the_measured_copy_rate_where_every_device_has_one() {
+        let reported = [3.0e12, 2.0e12];
+        assert_eq!(split_rates(&[Some(430e9), Some(330e9)], &reported), (vec![430e9, 330e9], true));
+        assert_eq!(split_rates(&[Some(430e9), None], &reported), (reported.to_vec(), false));
+        assert_eq!(split_rates(&[Some(430e9)], &[3.0e12]), (vec![3.0e12], false));
+    }
 
     /// RADV's budget of the video memory heap of a discrete card (Mesa's
     /// `radv_get_memory_budget_properties`): the heap less the larger of the process's own count

@@ -320,8 +320,8 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--shares",
         "<LIST>",
-        "Each device's share of the weights under a split: 0.625,0.375 [default: by the \
-         memory bandwidth the devices report, as far as their memory allows]",
+        "Each device's share of the weights under a split: 0.625,0.375 [default: by the copy \
+         rate measured at load, as far as their memory allows]",
     ),
     Opt::model(
         "--context",
