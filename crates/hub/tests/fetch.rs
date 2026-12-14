@@ -68,6 +68,25 @@ fn kept(
     (error.unwrap_err(), said)
 }
 
+/// [`kept`], and what each wait of the fetch said it had left of its patience: `Some` where the
+/// download counts as begun and waits out its patience, `None` where it gives up after its tries.
+fn kept_waiting(
+    server: &Server,
+    dir: &Dir,
+    files: &[File],
+    pace: Pace,
+) -> (FetchError, Option<(u64, u64, std::path::PathBuf)>, Vec<Option<Duration>>) {
+    let (mut said, mut waits) = (None, Vec::new());
+    let hub = Hub::at(&server.origin, pace);
+    let never = AtomicBool::new(false);
+    let error = fetch(&hub, dir, &SOURCE, files, &never, &mut |progress| match progress {
+        Progress::Kept { path, have, bytes } => said = Some((have, bytes, path.to_owned())),
+        Progress::Waits { left, .. } => waits.push(left),
+        _ => {}
+    });
+    (error.unwrap_err(), said, waits)
+}
+
 fn header(name: &str, value: &str) -> (String, String) {
     (name.to_owned(), value.to_owned())
 }
@@ -296,7 +315,16 @@ fn the_process_another_test_kills() {
     let Ok(named) = std::env::var("ARES_HUB_TEST_CHILD") else { return };
     let (origin, root) = named.split_once(' ').unwrap();
     let (file, _) = file("model.gguf", 400_000, 29);
-    let hub = Hub::at(origin, Pace { sync_bytes: 5000, ..pace() });
+    // Patient: the test kills this process, and a machine under load must not end it first by
+    // an answer that came late or a try that found no byte new (#301).
+    let patient = Pace {
+        answer: Duration::from_secs(30),
+        patience: Duration::from_secs(60),
+        tries: 50,
+        sync_bytes: 5000,
+        ..pace()
+    };
+    let hub = Hub::at(origin, patient);
     let never = AtomicBool::new(false);
     fetch(&hub, &Dir::new(root), &SOURCE, &[file], &never, &mut |_| {}).unwrap();
 }
@@ -378,16 +406,14 @@ fn an_outage_too_long_ends_it_and_says_what_is_kept() {
     server.then([Act::Serve, Act::Serve, Act::Cut(300)]);
     server.always(Act::Cut(0));
     let begun = Instant::now();
-    let (error, said) = kept(&server, &dir, &files, pace());
+    let (error, said, waits) = kept_waiting(&server, &dir, &files, pace());
     assert!(matches!(error, FetchError::NoNetwork { .. }), "{error}");
-    // It waited for its patience at least; how many tries that made depends on the machine, and
-    // only more than the tries of a download that never began say that it was patient.
+    // It waited for its patience at least. How many tries that made depends on the machine's
+    // load, so it is not counted: a download that never began gives up after its tries and its
+    // waits say nothing of patience left, while every wait of this one counts it down.
     let took = begun.elapsed();
     assert!(took >= Duration::from_millis(400), "{took:?}");
-    assert!(
-        server.requests().len() > pace().tries as usize,
-        "no more than a download that never began"
-    );
+    assert!(waits.iter().all(Option::is_some), "a wait that gives up after tries: {waits:?}");
     assert_eq!(said, Some((900 + 1300, 900 + 2500, dir.part(&SOURCE, &two))));
     // A part of an earlier start is waited for as well.
     let begun = Instant::now();
