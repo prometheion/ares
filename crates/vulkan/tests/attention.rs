@@ -1135,8 +1135,6 @@ fn attention_with_a_head_size_of_128_equals_the_reference() {
     }
 }
 
-/// The planner aims for as many workgroups as the device runs at once, which is measured at
-/// load: the number must not depend on the moment (a first version gave 78 and 121 on one card).
 /// The far pool of K and V beyond VRAM ([`FAR_ENTRY`]): converted slots in host memory locked
 /// in pieces, each an import at an address of its own, which the kernels find through a
 /// [`FarTable`] (`ares_model`'s `blocks/far.rs` keeps it so). Appending (straight into the format
@@ -1213,6 +1211,8 @@ fn a_far_pool_in_pieces_holds_the_bytes_of_the_pool_in_vram_and_reads_the_same()
     }
 }
 
+/// The planner aims for as many workgroups as the device runs at once, which is measured at
+/// load: the number must not depend on the moment (a first version gave 78 and 121 on one card).
 #[test]
 fn the_workgroups_the_device_runs_at_once_are_measured_the_same_every_time() {
     let Some(devices) = gpus() else { return };

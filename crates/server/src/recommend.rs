@@ -757,9 +757,19 @@ mod tests {
         let vulkan =
             Machine { backend: Backend::Vulkan, ..machine(vec![rtx_4060_ti(0)], false, 62) };
         assert!(of(MODEL, &vulkan).quant.is_some());
-        // The mixture on one Vulkan device, its K and V in VRAM.
-        let found = of(MIXTURE, &vulkan);
-        assert!(found.quant.is_some(), "{}", found.why);
+        // The mixtures on one Vulkan device keep their K and V beyond page 0 in RAM, as on CUDA:
+        // the plan by numbers gives the context a CUDA device of the same room gives.
+        let cuda = machine(vec![rtx_4060_ti(0)], false, 62);
+        let context = |found: &Recommendation, quant: &str| {
+            let text = &view(found, quant).text;
+            let at = text.find("context ").unwrap_or_else(|| panic!("{text}"));
+            text[at..].split(',').next().unwrap().to_owned()
+        };
+        for model in [MIXTURE, QWEN4] {
+            let (on_vulkan, on_cuda) = (of(model, &vulkan), of(model, &cuda));
+            let quant = on_vulkan.quant.unwrap_or_else(|| panic!("{}", on_vulkan.why));
+            assert_eq!(context(&on_vulkan, quant), context(&on_cuda, quant), "{model}");
+        }
     }
 
     #[test]

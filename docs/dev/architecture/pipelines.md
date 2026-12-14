@@ -34,7 +34,8 @@ changes the same files.
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
   on CUDA, and on one Vulkan device or several split by layers, with its experts beyond VRAM
   handed over by a split of the step at each layer's experts (steps of up to eight rows, K and V
-  in VRAM, the MTP block but no DFlash drafter; the server loads it there, [vulkan.md](vulkan.md)).
+  beyond the near pages in page-locked RAM as on CUDA, the MTP block but no DFlash drafter; the
+  server loads it there, [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 

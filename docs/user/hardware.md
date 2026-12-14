@@ -28,7 +28,7 @@ logs why, and the load fails only when no device is left. Code for 8.6 does not
 run an 8.7 device. Every other GPU runs through the Vulkan backend (`--backend`,
 [options.md](options.md)): the 27B and the smaller `qwen35` models on one device, without
 the image tower so far; Flash-Next and Qwen4 35B-A3B on one device or a range of layers on each
-of several, with their experts in VRAM, RAM and the SSD as on CUDA, but with K and V in VRAM, steps of up to eight rows (a prompt
+of several, with their experts in VRAM, RAM and the SSD and their K and V beyond VRAM in RAM as on CUDA, but with steps of up to eight rows (a prompt
 is read eight tokens a step, much slower than on CUDA), and no DFlash2 drafter so far. Without `--backend` the server
 takes CUDA when its driver reports a device of a class this build runs, and Vulkan when
 there is no CUDA driver, no CUDA device or none of such a class; the log says which and why.

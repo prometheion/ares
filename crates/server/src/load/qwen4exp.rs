@@ -1193,7 +1193,8 @@ pub(super) fn outlook(
         false => LoadError::Model(e.to_string()),
     };
     // On Vulkan as a load there: a range of layers on each device (no device reaches
-    // another's memory); steps of at most `MAX_ROWS` rows; K and V in VRAM.
+    // another's memory); steps of at most `MAX_ROWS` rows; K and V beyond the near pages in
+    // page-locked RAM, as on CUDA.
     let vulkan = backend == Backend::Vulkan;
     if vulkan && options.split == Some(SplitKind::Tensor) {
         return Err(refuse("--split tensor: a mixture's tensor split is not built on Vulkan"));
@@ -1256,12 +1257,10 @@ pub(super) fn outlook(
         .collect();
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
-    // On Vulkan a page's K and V lie in VRAM with its keys.
-    let in_vram: Vec<(u64, u64)> = parts.iter().map(|(kv, keys)| (*kv, kv + keys)).collect();
-    let fit = plan::key_pages(&slots, &floors, if vulkan { &in_vram } else { &parts }, share);
+    let fit = plan::key_pages(&slots, &floors, &parts, share);
     // Without a limit named the outlook knows no RAM of the machine it describes: the keys in
     // VRAM alone bound its context.
-    let ram = options.ram.filter(|_| !vulkan).map(|_| {
+    let ram = options.ram.map(|_| {
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
         let context = options.context.unwrap_or(model_context);
         // The drafters' files are not open here: the MTP block's experts count in
@@ -1284,7 +1283,7 @@ pub(super) fn outlook(
         return Err(LoadError::NoRoom(why));
     }
     let kv_ram = ram.map_or(0, |ram| ram.bytes(all));
-    let near = if vulkan { all } else { 1.min(all) };
+    let near = 1.min(all);
     let opts = Options {
         cells: context.context().min(model_context),
         pool_pages: all,

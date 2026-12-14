@@ -230,7 +230,6 @@ impl MixtureGpu for Vulkan {
     const PAGEABLE_COPIES: bool = false;
     // The exchange's kernels and a route into a peer's memory are not built on Vulkan (#42).
     const EXCHANGE: bool = false;
-    // Vulkan's attention has no far pool (`ares_vulkan` refuses one by name).
     // DFlash's kernels are CUDA's.
     const DFLASH: bool = false;
     // `ares_gpu::NoExpertRows`: refused by name at load.

@@ -140,9 +140,10 @@ fn qwen4_35b_answers_in_every_placement() {
 /// Vulkan devices (`ARES_TEST_VULKAN=1`): one (`ARES_TEST_DEVICE`), and the devices
 /// `ARES_TEST_DEVICES` names split by layers when it names two. The model loads with its
 /// experts beyond VRAM handed over by a split of the step at each layer's experts (#214), in
-/// steps of up to eight rows, its K and V in VRAM, and answers in German and in English and
-/// begins the hash table's answer as the reference does, with every pick of an expert a hit or a
-/// miss.
+/// steps of up to eight rows, its K and V beyond the near pages in page-locked RAM as on CUDA (the
+/// near pages by the price measured at load, which every device logs), and answers in German and
+/// in English and begins the hash table's answer as the reference does, with every pick of an
+/// expert a hit or a miss.
 #[test]
 fn qwen4_35b_answers_on_vulkan_devices() {
     if std::env::var_os("ARES_TEST_VULKAN").is_none() {
@@ -180,7 +181,9 @@ fn qwen4_35b_answers_on_vulkan_devices() {
         assert!(log.contains("40 layers of width 2048"), "{devices}: {log}");
         assert!(log.contains("handed over by a split at the layer"), "{devices}: {log}");
         assert!(log.contains("steps of up to 8 rows"), "{devices}: {log}");
-        assert!(log.contains("all in VRAM"), "{devices}: {log}");
+        // The far pool is planned: each device measures what a cell read from RAM costs.
+        assert!(log.contains("a cell read from RAM costs a decode row"), "{devices}: {log}");
+        assert!(log.contains("the indexer's keys of every page"), "{devices}: {log}");
         if devices.contains(',') {
             assert!(log.contains("Vulkan devices share no layer"), "{devices}: {log}");
         }

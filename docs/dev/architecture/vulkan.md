@@ -648,7 +648,7 @@ false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V 
 pages in RAM as on CUDA (the far pool below; the near pages by the price measured at load), the
 MTP block as on CUDA, and no DFlash drafter
 (`MixtureGpu::DFLASH` false: `--drafters dflash` refused by name). The plan by numbers (`outlook`, `ares setup`'s recommendation) plans the
-same. The 35B on the RTX 4070 through Vulkan: [qwen4-35b-vulkan.md](../experiments/qwen4-35b-vulkan.md).
+same, with page 0 alone near as on CUDA (it measures no price). The 35B on the RTX 4070 through Vulkan: [qwen4-35b-vulkan.md](../experiments/qwen4-35b-vulkan.md).
 Held to the reference by `qwen4exp_device`'s `every_layer_matches_the_reference_on_vulkan`; the
 server by `real_qwen4`'s `qwen4_35b_answers_on_vulkan_devices` (one device and two split by
 layers) and `qwen4_35b_drafts_with_its_block_on_one_vulkan_device`.
