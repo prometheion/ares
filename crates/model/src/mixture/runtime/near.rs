@@ -78,8 +78,10 @@ pub fn near_price<B: MixtureGpu>(
     unsafe { stream.copy_to_host(host.as_mut_ptr(), pool.ptr(), bytes as usize) }.map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
     // The kernels find the host copy as they find a far pool's slots: on Vulkan through the
-    // table of its pieces, here one (`ares_gpu::FarTable`).
+    // table of its pieces, here one, which is the host copy (`ares_gpu::FarTable`).
     let far_table = device.host().far_table(&[at], &[entry], 1, pages).map_err(cuda)?;
+    far_table.set(0, 0, Some(at)).map_err(cuda)?;
+    far_table.publish().map_err(cuda)?;
     let far_pool = far_table.kernels(0).map_err(cuda)?;
     let table = |far: bool| -> Vec<u32> {
         (0..pages).map(|page| converted_entry(far.then_some(0), page)).collect()

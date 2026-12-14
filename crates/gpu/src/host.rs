@@ -101,7 +101,9 @@ impl HostDevice {
 
     /// The table of a far pool of K and V beyond VRAM on this device ([`FarTable`]): layers whose
     /// slots take `entries[l]` bytes, cut into `pieces` pieces of `piece_slots` slots, layer `l`
-    /// at `starts[l]` for the host (one range per layer, of which pieces are locked).
+    /// at `starts[l]` for the host (one range per layer, of which pieces are locked). On Vulkan
+    /// no piece is locked yet: each is [`FarTable::set`] where its lock puts it, and
+    /// [`FarTable::publish`]ed, before a kernel reads it.
     pub fn far_table(
         &self,
         starts: &[DevicePtr],
