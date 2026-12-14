@@ -639,12 +639,14 @@ into `StepOutput::faults`). The conductor then ends that request alone
 it is committed with one row accepted, the outcome every device waits for),
 gives up its paused step if the step was one, drops its drafts, tells the cache
 to forget it (`Cache::forget_slot`: a restore it waited for, and every checkpoint
-of its state queued or written in the step that found it wrong), frees its
+of its state that no step with rows of it has checked yet, queued or written,
+the one a step that only drafted carried among them), frees its
 pages and state, and sends that request an error ("a check found the state of
 request N's sequence wrong in a step, and the request ended (the engine goes
 on): ..."), a 500 to its client or an error object at the end of its stream.
-The counters say how many requests ended so (`requests_faulted`), and how many
-faults named a slot whose request had not run in the step (`faults_passed_over`).
+The counters say how many requests ended so (`requests_faulted`), how many
+checkpoints went with them (`checkpoints_forgotten`), and how many faults named a
+slot whose request had not run in the step (`faults_passed_over`).
 A check whose failure would leave other sequences' state wrong stays an error of
 the engine: the page tables (the dense pipeline's checks are of this kind) and
 anything shared. Until 2026-12-13 every check failed the step: one sequence whose

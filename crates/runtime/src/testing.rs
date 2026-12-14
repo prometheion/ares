@@ -216,17 +216,38 @@ pub struct HostExecutor {
 pub struct FaultWatch {
     token: u32,
     after: u32,
+    /// The fault comes in the round after a step that only drafted whose record carried a
+    /// checkpoint of the sequence ([`FaultWatch::after_drafted_save`]).
+    drafted_save: bool,
     /// The sequences that hold it, by slot, with the steps of theirs left until the fault.
     left: std::collections::HashMap<u32, u32>,
 }
 
 impl FaultWatch {
     pub fn new(token: u32, after: u32) -> Self {
-        Self { token, after, left: std::collections::HashMap::new() }
+        Self { token, after, drafted_save: false, left: std::collections::HashMap::new() }
+    }
+
+    /// Finds the sequences whose first rows hold `token` wrong in the first round after a
+    /// step that only drafted and whose record carried the copy of a checkpoint of them: the
+    /// check runs in steps with rows, as the mixture's n-gram feed does, and the checkpoint
+    /// copied the state the check finds wrong.
+    pub fn after_drafted_save(token: u32) -> Self {
+        Self { drafted_save: true, ..Self::new(token, u32::MAX) }
     }
 
     /// The faults of the step of `view`, appended to `faults`.
     pub fn step(&mut self, view: &RecordView<'_>, faults: &mut Vec<crate::SequenceFault>) {
+        if self.drafted_save && view.drafts_only() {
+            for copy in (0..view.state_copies()).map(|i| view.state_copy(i)) {
+                if let (StateCopyKind::Save, Some(left)) =
+                    (copy.kind, self.left.get_mut(&copy.slot))
+                {
+                    *left = 0;
+                }
+            }
+            return;
+        }
         let mut seen: Vec<u32> = Vec::new();
         for i in 0..view.segments() {
             let segment = view.segment(i);
@@ -542,6 +563,13 @@ impl HostExecutor {
     /// the sequence's slot ([`StepOutput::faults`]) with picks for its rows as for any other.
     pub fn faulting_on(mut self, token: u32, after: u32) -> Self {
         self.fault_watch = Some(FaultWatch::new(token, after));
+        self
+    }
+
+    /// As [`HostExecutor::faulting_on`], in the round after a step that only drafted and
+    /// carried a checkpoint of the sequence ([`FaultWatch::after_drafted_save`]).
+    pub fn faulting_after_drafted_save(mut self, token: u32) -> Self {
+        self.fault_watch = Some(FaultWatch::after_drafted_save(token));
         self
     }
 

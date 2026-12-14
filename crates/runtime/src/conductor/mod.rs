@@ -118,7 +118,7 @@ use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
 };
 
-use crate::cache::Cache;
+use crate::cache::{Cache, Checks};
 use crate::config::RuntimeConfig;
 use crate::exec::{Clock, ExecError, Executor, SequenceFault, StepMeta, StepOutput};
 use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};

@@ -1822,6 +1822,29 @@ fn a_sequence_that_a_check_finds_wrong_leaves_no_checkpoint_of_that_state() {
     e.consistent();
 }
 
+/// As above with a model that drafts with its own drafter (#291): the copy of a checkpoint
+/// of the reply goes out with the record of the step that only drafts, and the check runs in
+/// the round after it, as the mixture's n-gram feed does. That checkpoint goes all the same.
+/// Until 2026-12-14 the cache kept the saves of the record written last only, the round's,
+/// and the checkpoint stayed.
+#[test]
+fn a_sequence_found_wrong_after_its_drafts_leaves_no_checkpoint_of_that_state() {
+    let model = model(Some(CHECKPOINT), repeating);
+    let config = RuntimeConfig { window_rows: 8, ..config(256, 16) };
+    let e = engine_with(&model, config, |host| {
+        host.faulting_after_drafted_save(1).with_delay(Duration::from_micros(200))
+    });
+    let prompt = format!("\u{1}{}", text_of(41, 100));
+    let failed = start(&e.rt, request(&prompt, Some(300))).unwrap().failure();
+    assert!(failed.to_string().contains("hold token 1"), "{failed}");
+    let s = e.snapshot();
+    assert!(s.counters.model_draft_steps >= 1 && s.counters.requests_faulted == 1, "{s}");
+    assert!(s.counters.checkpoints_forgotten >= 1, "the drafts' checkpoint stayed: {s}");
+    let next = format!("{prompt}{}", text_of(42, 7));
+    assert_eq!(e.ask(&next, 12).run.text, fresh_run(repeating, &next, 12).text);
+    e.consistent();
+}
+
 /// A step that a model pauses between two of its pieces, whose sequence a check finds wrong,
 /// is given up with its request (#291): the next record says so, and a request beside it and
 /// the same prompt read afresh afterwards answer as without a cache.

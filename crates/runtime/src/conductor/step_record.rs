@@ -547,7 +547,12 @@ impl Conductor {
             writer.images(&self.image_runs).map_err(full)?;
         }
         if let Some(cache) = &mut self.cache {
-            cache.write_copies(&mut writer).map_err(full)?;
+            // The checks of a sequence run in a step with rows of it, not in one that only
+            // drafts (#291).
+            let parts = &self.parts;
+            let has_rows_of = |slot: u32| !drafts_only && parts.iter().any(|p| p.slot == slot);
+            let checks = if resuming { Checks::Resumed } else { Checks::Step(&has_rows_of) };
+            cache.write_copies(&mut writer, checks).map_err(full)?;
         }
         let used = writer.finish().map_err(full)?;
         self.fill_stage();

@@ -342,6 +342,9 @@ pub struct Counters {
     pub checkpoints_saved: u64,
     pub checkpoints_restored: u64,
     pub checkpoints_dropped: u64,
+    /// Checkpoints given up because a check found the state they copied wrong (#291): the
+    /// request whose sequence it was ended.
+    pub checkpoints_forgotten: u64,
     /// Cached pages given up because a step needed the room, and of them the
     /// pages given up late: a claim the accounting had granted found the pool
     /// short, because it had counted pages as evictable that a sequence held.
@@ -644,7 +647,7 @@ impl fmt::Display for Snapshot {
             f,
             "prefix cache: {} starts took {} cells, {} rows replayed, {} requests held back, \
              {} pages copied, {} pages evicted ({} late); checkpoints: {} saved, {} restored, \
-             {} dropped",
+             {} dropped, {} forgotten for a wrong sequence",
             c.prefix_hits,
             c.cached_cells,
             c.replay_rows,
@@ -654,7 +657,8 @@ impl fmt::Display for Snapshot {
             c.cache_pages_evicted_late,
             c.checkpoints_saved,
             c.checkpoints_restored,
-            c.checkpoints_dropped
+            c.checkpoints_dropped,
+            c.checkpoints_forgotten
         )?;
         if c.graphs.pieces > 0 || c.graphs.failed > 0 {
             writeln!(

@@ -289,6 +289,33 @@ impl FreePlaces {
     }
 }
 
+/// A save a record carried, until the step that checks the state it copied has run without
+/// a fault ([`Cache::write_copies`], [`Cache::forget_slot`]).
+#[derive(Clone, Copy, Debug)]
+struct Written {
+    slot: u32,
+    place: u32,
+    /// Whose state it copied.
+    owner: Owner,
+    /// The page or tail it names.
+    hash: ChainHash,
+    /// A record whose step checks the slot's state carried it or came after it: the next
+    /// record that does not resume that step lets it go.
+    checked: bool,
+}
+
+/// The sequences whose state the step of a record checks ([`Cache::write_copies`]). The checks
+/// that name one slot run in a step with rows of it (#291): the n-gram feed's position and the
+/// pass loan.
+#[derive(Clone, Copy)]
+pub(crate) enum Checks<'a> {
+    /// A step: whether it has rows of a slot. A step that only drafts has none.
+    Step(&'a dyn Fn(u32) -> bool),
+    /// The rest of a step that paused: its faults belong to that step, so the saves it
+    /// checks wait for its end.
+    Resumed,
+}
+
 pub(crate) struct Cache {
     pub index: PrefixIndex,
     policy: CheckpointPolicy,
@@ -320,10 +347,11 @@ pub(crate) struct Cache {
     saves: Vec<StateCopy>,
     /// Whose state each save of `saves` copies, by its place.
     save_owners: HashMap<u32, Owner>,
-    /// The saves the record written last carried, as (slot, place, owner, the
-    /// page or tail named): the checkpoints a fault of that slot's sequence in
-    /// the record's step gives up ([`Cache::forget_slot`]).
-    written: Vec<(u32, u32, Owner, ChainHash)>,
+    /// The saves records carried whose state no step has checked yet without a fault: the
+    /// checkpoints a fault of their slot's sequence gives up ([`Cache::forget_slot`]). A save
+    /// stays until a record after the step with rows of its slot is written: a step that
+    /// only drafts checks nothing, and the rest of a paused step belongs to the step.
+    written: Vec<Written>,
     /// The places taken for saves inside a step ([`Cache::reserve`]) until the commit names
     /// or frees them: their memory is locked when the step begins, as a save's.
     reserved: Vec<u32>,
@@ -955,7 +983,14 @@ impl Cache {
 
     /// Writes the copies for this record and starts the next ones afresh.
     /// What is leaving must have left before ([`Cache::settle_leaving`]).
-    pub(crate) fn write_copies(&mut self, writer: &mut RecordWriter<'_>) -> Result<(), RecordFull> {
+    /// `checks` says which sequences the record's step checks: the saves it carries for them,
+    /// and the ones earlier records carried that no check has passed yet, are given up if
+    /// the step finds a sequence wrong ([`Cache::forget_slot`]).
+    pub(crate) fn write_copies(
+        &mut self,
+        writer: &mut RecordWriter<'_>,
+        checks: Checks<'_>,
+    ) -> Result<(), RecordFull> {
         debug_assert!(self.leaving.is_empty() && self.states_out.is_empty());
         // The record before this one has run.
         self.settle();
@@ -963,12 +998,26 @@ impl Cache {
         self.scratch.extend_from_slice(&self.saves);
         self.scratch.extend_from_slice(&self.restores);
         writer.copies(&self.scratch, &self.page_copies)?;
-        self.written.clear();
+        // The step before ended without a fault of the saves it checked (or `forget_slot`
+        // took them), and a place given up since names something else by now.
+        let (resumed, placed) = (matches!(checks, Checks::Resumed), &self.placed);
+        self.written.retain(|w| (resumed || !w.checked) && placed.get(&w.place) == Some(&w.hash));
         for copy in &self.saves {
             if let (Some(owner), Some(hash)) =
                 (self.save_owners.get(&copy.place), self.placed.get(&copy.place))
             {
-                self.written.push((copy.slot, copy.place, *owner, *hash));
+                self.written.push(Written {
+                    slot: copy.slot,
+                    place: copy.place,
+                    owner: *owner,
+                    hash: *hash,
+                    checked: false,
+                });
+            }
+        }
+        if let Checks::Step(has_rows_of) = checks {
+            for w in &mut self.written {
+                w.checked |= has_rows_of(w.slot);
             }
         }
         self.save_owners.clear();

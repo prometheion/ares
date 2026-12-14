@@ -33,16 +33,54 @@ fn three_pages(cache: &mut Cache, pool: &mut PagePool) -> Vec<ChainHash> {
     chain.hashes().to_vec()
 }
 
+/// Writes a record of a step with rows of every slot and returns its copies.
 fn written(cache: &mut Cache) -> (Vec<StateCopy>, Vec<PageCopy>) {
+    written_with(cache, Checks::Step(&|_| true))
+}
+
+fn written_with(cache: &mut Cache, checks: Checks<'_>) -> (Vec<StateCopy>, Vec<PageCopy>) {
     let mut buffer = vec![0u8; 1024];
     let mut writer = RecordWriter::new(&mut buffer, 1, 0, 0).unwrap();
-    cache.write_copies(&mut writer).unwrap();
+    cache.write_copies(&mut writer, checks).unwrap();
     let used = writer.finish().unwrap();
     let record = crate::RecordView::new(&buffer[..used]).unwrap();
     (
         (0..record.state_copies()).map(|i| record.state_copy(i)).collect(),
         (0..record.page_copies()).map(|i| record.page_copy(i)).collect(),
     )
+}
+
+/// A fault of a sequence gives up the checkpoints of it that no check has passed (#291): the
+/// one the record of a step that only drafted carried before the round that found it wrong,
+/// and the one the first piece of a paused step checked, whose rest found it. Once a step
+/// with rows of the slot has run without a fault, its checkpoints are sound.
+#[test]
+fn a_fault_gives_up_the_checkpoints_no_check_has_passed() {
+    let mut pool = PagePool::new(8, PER_PAGE);
+    let mut cache = cache(4);
+    let hashes = three_pages(&mut cache, &mut pool);
+    let (round, drafts, beside) = (|_: u32| true, |_: u32| false, |slot: u32| slot == 1);
+    // The drafts' step carries the copy, and the round after it finds the sequence wrong.
+    assert!(cache.save(0, hashes[0], Owner(1), false).taken);
+    written_with(&mut cache, Checks::Step(&drafts));
+    written_with(&mut cache, Checks::Step(&round));
+    cache.forget_slot(0, Owner(1));
+    assert_eq!(cache.index.checkpoint(hashes[0]), None);
+    // A round passed it: a fault in a later step leaves it.
+    assert!(cache.save(0, hashes[1], Owner(1), false).taken);
+    written_with(&mut cache, Checks::Step(&round));
+    written_with(&mut cache, Checks::Step(&drafts));
+    cache.forget_slot(0, Owner(1));
+    assert!(cache.index.checkpoint(hashes[1]).is_some());
+    // A round of other slots checks nothing of it, and the rest of a paused step belongs to
+    // that step.
+    assert!(cache.save(0, hashes[2], Owner(1), false).taken);
+    written_with(&mut cache, Checks::Step(&beside));
+    written_with(&mut cache, Checks::Step(&round));
+    written_with(&mut cache, Checks::Resumed);
+    cache.forget_slot(0, Owner(1));
+    assert_eq!(cache.index.checkpoint(hashes[2]), None);
+    assert!(cache.index.checkpoint(hashes[1]).is_some());
 }
 
 #[test]
