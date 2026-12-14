@@ -160,6 +160,34 @@ fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
     assert!(i.0 <= 1e-2 * i.1.max(1.0), "{backend}: the input {i:?}");
     assert!(o.0 <= 3e-2 * o.1.max(1.0), "{backend}: the residual after the layer {o:?}");
     assert!(m.0 <= 3e-2 * m.1.max(1.0), "{backend}: the final mix {m:?}");
+    // What the device says the block takes: its weights among the device's (the block's part
+    // keeps its own), and a page of its own cells, which the model's pages hold behind the
+    // model's own cells.
+    let bytes = harness.part().mtp_bytes().expect("the part holds the block");
+    let plain = Harness::<D::Gpu, Architecture>::open_placed(
+        device,
+        &shape,
+        &tensors,
+        &Placement::single(&shape),
+        &opts,
+        1,
+        512,
+    )
+    .unwrap();
+    let (with, without) = (harness.part(), plain.part());
+    eprintln!(
+        "RES {backend} block bytes: weights {} of the device's {} ({} without the block), a \
+         page {} B of the model's {} B ({} B without the block)",
+        bytes.weights,
+        with.weight_bytes(),
+        without.weight_bytes(),
+        bytes.page,
+        with.page_bytes(),
+        without.page_bytes()
+    );
+    assert!(with.weight_bytes() >= without.weight_bytes() + bytes.weights, "{backend}: weights");
+    assert!(bytes.page > 0, "{backend}: the block's cells take room in the pages");
+    assert!(with.page_bytes() >= without.page_bytes() + bytes.page, "{backend}: a page");
 }
 
 /// Tokens of the made-up vocabulary for the pieces' test.

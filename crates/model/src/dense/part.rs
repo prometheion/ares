@@ -735,6 +735,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let cells = table_stride.saturating_mul(ENTRY_CELLS);
         let mut survey =
             Survey::of(c, &w, opts, pages, exact_slots, max_slots, cells, indexer, plan_config);
+        // A draft block's own cells, before they move behind the model's in the model's pages:
+        // what a page holds of its own.
+        let own_pool = block.map(|_| survey.pool);
         if let Some(block) = &block {
             block.place(&mut survey)?;
         }
@@ -777,7 +780,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
             _ => None,
         };
-        let page_bytes = survey.pool / u64::from(pages.max(1));
+        let page_bytes = own_pool.unwrap_or(survey.pool) / u64::from(pages.max(1));
 
         // The rows of the embedding table the host staged (`blocks/rows.rs`).
         // A part that stages none has no such buffer: nothing in front of the
@@ -972,9 +975,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     // --- facts -------------------------------------------------------------
 
-    /// Bytes of weights on the device.
+    /// Bytes of weights on the device, the MTP block's included: a draft block of the model's
+    /// kind keeps its weights in a part of its own (`part/block.rs`).
     pub fn weight_bytes(&self) -> u64 {
-        self.w.bytes()
+        self.w.bytes() + self.mtp.as_ref().and_then(|m| m.block()).map_or(0, Part::weight_bytes)
     }
 
     /// How long the upload of the weights took.
@@ -1010,7 +1014,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.rec.kept_bytes()
     }
 
-    /// Bytes of K and V per page (128 cells) on this device.
+    /// Bytes of K and V per page (128 cells) on this device; for a draft block of the model's
+    /// kind, what a page of the model's holds of the block's own (its K and V and keys).
     pub fn page_bytes(&self) -> u64 {
         self.page_bytes
     }
