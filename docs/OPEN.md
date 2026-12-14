@@ -269,7 +269,7 @@ marks a line that only a GPU run can settle or check.
 ### Model, runtime, kernels
 Tests that fail:
 - [ ] GPU, #166. `qwen4exp_device`'s `a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name`
-      under `ARES_TEST_SPREAD=tensor` (both local cards, 2026-12-14, at cadd99c6; main not run): the wide step
+      under `ARES_TEST_SPREAD=tensor` (both local cards, 2026-12-14; main c8eaf754 as well): the wide step
       "with the CPU's share" ends with "expert 32 of layer 0 ... beyond the range of f16", the
       worker's first owned expert. Likely cause: the fill puts an expert VRAM holds into no RAM
       slot, and an expert beyond f16 is in no round of the device, so the CPU's share
