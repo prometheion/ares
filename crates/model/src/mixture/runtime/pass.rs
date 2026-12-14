@@ -1085,7 +1085,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 let position = key.pos0 as u32 + row;
                 let bytes =
                     self.flow.lock_ngram().saved_at(position, &self.inputs.tokens[..row as usize]);
-                self.resume.save_host(place, &bytes)?;
+                self.resume.save_host(key.slot, place, &bytes)?;
             }
         }
         Ok(PassRun {

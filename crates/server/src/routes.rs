@@ -149,11 +149,19 @@ pub(crate) async fn unload_model(State(app): State<App>, request: Request) -> Re
     asked.await.unwrap_or_else(IntoResponse::into_response)
 }
 
-fn status_event(model: &str, status: &str, reason: Option<&str>) -> Result<SseEvent, Infallible> {
+fn status_event(
+    model: &str,
+    status: &str,
+    reason: Option<&str>,
+    load: Option<&crate::progress::Load>,
+) -> Result<SseEvent, Infallible> {
     use ares_api::Json;
     let mut data = Json::object([("status", status.into())]);
     if let Some(reason) = reason {
         data.insert("reason", reason.into());
+    }
+    if let Some(load) = load {
+        data.insert("load", crate::openai::reply::load_json(load));
     }
     let event =
         Json::object([("model", model.into()), ("event", "model_status".into()), ("data", data)]);
@@ -163,15 +171,40 @@ fn status_event(model: &str, status: &str, reason: Option<&str>) -> Result<SseEv
 /// `GET /models/sse`: the state of every model as it is, then every change.
 pub(crate) async fn model_events(State(app): State<App>) -> Response {
     let (now, changes) = app.models.watch();
-    let first = now.into_iter().map(|Listed { status, .. }| {
+    let first = now.into_iter().map(|Listed { status, load, .. }| {
         let ModelEvent { model, status, reason } = status;
-        status_event(&model, status, reason.as_deref())
+        status_event(&model, status, reason.as_deref(), load.as_ref())
     });
+    // While a model loads its progress is told every two seconds, as events of its status.
+    let models = app.models.clone();
+    let progress = futures_util::stream::unfold(
+        tokio::time::interval(std::time::Duration::from_secs(2)),
+        move |mut tick| {
+            let models = models.clone();
+            async move {
+                loop {
+                    tick.tick().await;
+                    let loading: Vec<_> = models
+                        .list()
+                        .into_iter()
+                        .filter_map(|m| m.load.map(|load| (m.status, load)))
+                        .map(|(ModelEvent { model, status, reason }, load)| {
+                            status_event(&model, status, reason.as_deref(), Some(&load))
+                        })
+                        .collect();
+                    if !loading.is_empty() {
+                        return Some((futures_util::stream::iter(loading), tick));
+                    }
+                }
+            }
+        },
+    )
+    .flatten();
     let later = futures_util::stream::unfold(changes, |mut changes| async move {
         loop {
             match changes.recv().await {
                 Ok(ModelEvent { model, status, reason }) => {
-                    return Some((status_event(&model, status, reason.as_deref()), changes));
+                    return Some((status_event(&model, status, reason.as_deref(), None), changes));
                 }
                 // A reader too slow for the changes misses some; the next
                 // ones are still true.
@@ -180,6 +213,7 @@ pub(crate) async fn model_events(State(app): State<App>) -> Response {
             }
         }
     });
+    let later = futures_util::stream::select(later, progress);
     sse_response(futures_util::stream::iter(first).chain(later), Some(KeepAlive::default()))
 }
 

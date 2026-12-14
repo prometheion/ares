@@ -454,6 +454,11 @@ A failure is the engine's or one sequence's; only the engine's takes the engine 
   pass read its rows). The part records a `SequenceFault` naming the slot, puts the sequence
   where the step says (its rows are wrong and unused; the others are right) and reports it
   after the step (`DeviceModel::sequence_faults`, gathered into `StepOutput::faults`).
+- **One sequence's, for lack of memory:** the place of a checkpoint (`Places::pointer`) whose
+  chunk the RAM limit has no room to lock (`PinnedRam::book_checkpoints` says `NoRoom`, #305).
+  The part skips the copies into and out of that place and reports a `SequenceFault::no_memory`
+  for the slots that named it; the conductor ends their requests with `EngineError::NoMemory`
+  (a 507 with `Retry-After`, counted in `requests_no_memory`), as for the K and V beyond VRAM.
 
 The conductor then ends that request alone (`conductor/faults.rs`):
 

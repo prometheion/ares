@@ -69,8 +69,13 @@ impl<B: MixtureGpu> Resume<B> {
     /// Locks the memory of `place` now, before a pass saves into it between its micro-batches:
     /// a lock of page-locked memory waits for the device's work, and in a pass on both devices
     /// that work waits for the other device's exchanges, which wait for this thread.
-    pub(super) fn hold(&mut self, place: u32) -> Result<(), ModelError> {
-        self.places.hold(place)
+    pub(super) fn hold(&mut self, slot: u32, place: u32) -> Result<(), ModelError> {
+        self.places.hold(slot, place)
+    }
+
+    /// The requests whose places found no room in the RAM limit ([`Places::take_refused`]).
+    pub(super) fn take_refused(&mut self, out: &mut Vec<ares_runtime::SequenceFault>) {
+        self.places.take_refused(out);
     }
 
     /// A save inside a pass: copies the state of layer `i` of `part` in `slot` into `place`,
@@ -102,8 +107,13 @@ impl<B: MixtureGpu> Resume<B> {
 
     /// A save inside a pass: what the host keeps of the sequence at the position (the n-gram
     /// feed's), into `place`.
-    pub(super) fn save_host(&mut self, place: u32, host: &[u8]) -> Result<(), ModelError> {
-        self.places.save_host(&self.checkpoint, place, host)
+    pub(super) fn save_host(
+        &mut self,
+        slot: u32,
+        place: u32,
+        host: &[u8],
+    ) -> Result<(), ModelError> {
+        self.places.save_host(&self.checkpoint, slot, place, host)
     }
 
     /// Enqueues the copies of `record` (after the commit of the step before

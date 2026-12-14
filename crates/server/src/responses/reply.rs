@@ -287,6 +287,12 @@ struct UsageBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     output_tokens_details: Option<OutputDetails>,
     total_tokens: u64,
+    /// The most context the request could hold and what it had left when it ended (#287); left
+    /// out by an engine that does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_remaining: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -309,6 +315,8 @@ impl From<Usage> for UsageBody {
                 .reasoning_tokens
                 .map(|reasoning_tokens| OutputDetails { reasoning_tokens }),
             total_tokens: u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens),
+            context_limit: (usage.context_limit > 0).then_some(usage.context_limit),
+            context_remaining: (usage.context_limit > 0).then_some(usage.context_remaining),
         }
     }
 }

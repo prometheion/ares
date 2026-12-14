@@ -203,7 +203,7 @@ async fn read(
     let mut parsed = from_json(Endpoint::Chat, &chat, id).map_err(request::renamed)?;
     parsed.take_priority(priority)?;
     let (sorter, lease) =
-        generate::prepare(app, &mut parsed, Some(ReasoningFormat::Auto), "responses")
+        generate::prepare(app, &mut parsed, Some(ReasoningFormat::Auto), "responses", purpose)
             .await
             .map_err(request::renamed)?;
     echo.applied(&parsed.request);

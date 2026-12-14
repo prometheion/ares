@@ -709,6 +709,24 @@ context = 4
     assert_eq!(w.machine.log(), ["load a", "load b", "unload a", "load a"]);
 }
 
+#[tokio::test]
+async fn reading_a_loaded_model_does_not_postpone_its_idle_unload() {
+    let w = world("[a]\nmodel = /a.gguf\ncontext = 4\nidle-unload = 60\n", &[10]);
+    drop(w.models.acquire("a").await.unwrap());
+    // A monitor that reads statistics every ten seconds.
+    for _ in 0..5 {
+        w.clock.advance(10);
+        drop(w.models.loaded("a").await.unwrap());
+        assert!(w.is("a", "loaded"));
+    }
+    // A read that is open when the time runs out does not hold the clock either.
+    let reading = w.models.loaded("a").await.unwrap();
+    w.clock.advance(10);
+    drop(reading);
+    w.until("a", "unloaded").await;
+    assert_eq!(w.machine.log(), ["load a", "unload a"]);
+}
+
 // --- failures -------------------------------------------------------------------
 
 #[tokio::test]

@@ -27,7 +27,7 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 | `POST` | `/tokenize`, `/detokenize` | text to tokens and back (llama.cpp's shapes) |
 | `GET` | `/metrics` | counters and histograms in the Prometheus text format; `?model=<id>` with several models |
 | `POST` | `/models/load`, `/models/unload` | `{"model": "<id>"}`: load or unload a model; answers `{"success": true}` at once |
-| `GET` | `/models/sse` | Server-Sent Events: the state of every model, then every change (`{"model", "event": "model_status", "data": {"status", "reason"}}`) |
+| `GET` | `/models/sse` | Server-Sent Events: the state of every model, then every change (`{"model", "event": "model_status", "data": {"status", "reason", "load"}}`; while a model loads its `load` (`phase`, `bytes_done`, `bytes_total`) comes again every two seconds) |
 | `POST` | `/v1/systemone` | decisions (Jev mode): questions about a state answered by choosing among options, see [Decisions](#decisions) |
 
 Every request that needs a model names it in `model`: an id or an alias. One rule
@@ -61,7 +61,7 @@ refuse with the same code and are logged as refusals, a warning).
 | 404 / 405 | an unknown route, or a model no model has (with several models served) / a wrong method |
 | 408 / 413 | the body did not arrive within `--timeout` / the body is larger than 64 MiB |
 | 503 | `overloaded` with `Retry-After: 1` (the `--queue` is full), `model_load_failed`, `model_not_loaded` (`/tokenize` and `/detokenize` without a `model`, when the model is not loaded), the server is stopping, `restarting` with `Retry-After: 10` (an engine was stuck in a step and the server restarts in place, `--watchdog`) |
-| 507 | `insufficient_memory` with `Retry-After: 1`: the RAM limit (`--ram`) had no room for the request's state beyond VRAM while it ran, with the prompt cache given up; the request ended (in a stream, as an error event), the model serves on |
+| 507 | `insufficient_memory` with `Retry-After: 1`: the RAM limit (`--ram`) had no room for the request's state while it ran, its K and V beyond VRAM or the place of a checkpoint of its recurrent state, with the prompt cache given up; the request ended (in a stream, as an error event), the model serves on |
 
 Errors have OpenAI's shape `{"error": {"message", "type", "param", "code"}}`,
 and Anthropic's `{"type": "error", "error": {"type", "message"}}` on `/v1/messages`.
@@ -120,6 +120,10 @@ no chat template.
 
 The answer has OpenAI's shape and more: `usage.prompt_tokens_details.cached_tokens`
 (the part of the prompt the prompt cache gave), `usage.completion_tokens_details.reasoning_tokens`,
+`usage.context_limit` and `usage.context_remaining` (the most context the request could hold,
+the model's own, the pool's and `--max-request-context`'s, whichever is smallest, and what it had
+left when it ended: 0 for a reply that ended at the limit; a client can compact its conversation
+at a share of the limit; in a stream they come with the usage chunk),
 `timings` (llama.cpp's fields: `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
 `predicted_ms`, their milliseconds per token and rates,
 `draft_n` and `draft_n_accepted`, the request's own drafts, and `token_hash`, a
@@ -183,7 +187,9 @@ Refused: `document` blocks at a URL or with citations (a text document and a PDF
 `defer_loading: true`, images from a URL, and other edits of `context_management`.
 The usage has `input_tokens` (the prompt less what the prompt cache gave),
 `cache_read_input_tokens` (from the prompt cache), `cache_creation_input_tokens`
-(always 0) and `output_tokens`.
+(always 0), `output_tokens`, and at the end of a message (`message_delta` of a stream)
+`context_limit` and `context_remaining`: the most context the request could hold and what it
+had left, as on the chat route.
 
 ## Responses
 
@@ -208,7 +214,8 @@ state: every response says `"store": false`.
 
 The usage has `input_tokens` (the whole prompt), `input_tokens_details.cached_tokens`,
 `output_tokens`, `output_tokens_details.reasoning_tokens` for a model that thinks,
-and `total_tokens`; the response carries `timings` as on the chat route.
+`total_tokens`, `context_limit` and `context_remaining` (as on the chat route); the response
+carries `timings` as on the chat route.
 
 Refused: `previous_response_id`, `conversation`, `item_reference`, `prompt`
 templates, `top_logprobs`, `max_tool_calls`, tools that are not functions,
@@ -489,11 +496,11 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 
 | Route | Fields and answer |
 | --- | --- |
-| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
+| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning" or "uploading", "bytes_done", "bytes_total"}`, the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
 | `/props` | `model`, `build_info` (what the binary is, as `ares --version` prints it), `loaded`, `context_length`, `default_generation_settings` (`params`, `n_ctx`), `chat_template`, `chat_template_caps` (tools, reasoning, effort, `enable_thinking`, thinks by default), `reasoning` (its tags), `modalities` (`vision` true when the model was loaded with `--mmproj`, or its preset names one; `audio` false), `drafters` (Ares' own: `active`, the drafters the model drafts with, and `left_out`, each with `name`, `why` and `named`, true where `--drafters` named it); a model that is not loaded is described from its file without a load |
 | `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters) |
 | `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing |
-| `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); `ares_drafters_active` (the drafters the model drafts with) and `ares_drafters_left_out` (those `--drafters` names that the load left out, with why in `/props`); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, Flash-Next's experts, and the pieces of steps that ran as CUDA graphs (`ares_graph_pieces_total`, `ares_graph_instances_total`, `ares_graph_failures_total`) |
+| `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); `ares_drafters_active` (the drafters the model drafts with) and `ares_drafters_left_out` (those `--drafters` names that the load left out, with why in `/props`); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, Flash-Next's experts, and the pieces of steps that ran as CUDA graphs (`ares_graph_pieces_total`, `ares_graph_instances_total`, `ares_graph_failures_total`); `ares_requests_waiting` (the requests in line for a sequence now); `ares_thinking_tokens_total` (generated tokens that were thinking, over the replies that ended); `ares_vram_bytes{device="N"}` (what the model took of each device when its load ended), `ares_ram_bytes` (page-locked RAM its engine holds now: the prompt cache's pages, the checkpoints of recurrent state and the tier of experts) and `ares_ram_limit_bytes` (its share of `--ram`), `ares_expert_total_experts` (the experts the model has, beside `ares_expert_vram_experts` and `ares_expert_ram_experts`) and `ares_last_load_seconds`. It is answered while a long step runs, from the statistics the engine kept when the step began and at every second of it (at most a second old, and never behind a figure it gave before), not after the step |
 | `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
 
 ## llama.cpp's web UI

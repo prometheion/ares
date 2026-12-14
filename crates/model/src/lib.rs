@@ -16,6 +16,7 @@
 //! (`docs/dev/architecture/pipelines.md`).
 
 mod blocks;
+pub use blocks::arena::uploaded_bytes;
 pub mod chat;
 pub mod dense;
 pub mod dflash;

@@ -201,6 +201,15 @@ pub struct Usage {
     /// them per request.
     #[serde(default)]
     pub drafts: Option<Drafts>,
+    /// The most context this request could hold, prompt and reply together: the model's own,
+    /// the pool's and `--max-request-context`, whichever is smallest. 0 from an engine that
+    /// does not say.
+    #[serde(default)]
+    pub context_limit: u32,
+    /// `context_limit` less the tokens the request held when it ended; 0 for a reply that
+    /// ended at the limit.
+    #[serde(default)]
+    pub context_remaining: u32,
 }
 
 impl PartialEq for Usage {

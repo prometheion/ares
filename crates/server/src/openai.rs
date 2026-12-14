@@ -23,6 +23,7 @@ use futures_util::StreamExt;
 use self::reply::{Call, Choice, Head};
 use self::request::{Endpoint, Parsed};
 use crate::bridge::Timings;
+use crate::chat_body::Purpose;
 use crate::error::ApiError;
 use crate::generate::{End, Generation, Step, count_prompt, prepare};
 use crate::reasoning::Split;
@@ -121,7 +122,7 @@ pub(crate) async fn chat_input_tokens(State(app): State<App>, request: Request) 
 async fn try_chat_input_tokens(app: App, request: Request) -> Result<Response, ApiError> {
     let body = read_body(request, &app.config).await?;
     let mut parsed = request::parse(Endpoint::Chat, &body, next_request_id())?;
-    let (_, lease) = prepare(&app, &mut parsed, None, "chat").await?;
+    let (_, lease) = prepare(&app, &mut parsed, None, "chat", Purpose::Count).await?;
     let tokens = count_prompt(&lease, parsed.request).await?;
     Ok(json_response(reply::input_tokens(tokens)))
 }
@@ -177,7 +178,7 @@ async fn respond(
     endpoint: Endpoint,
     id: RequestId,
 ) -> Result<Response, ApiError> {
-    let (sorter, lease) = prepare(app, &mut parsed, None, endpoint.api()).await?;
+    let (sorter, lease) = prepare(app, &mut parsed, None, endpoint.api(), Purpose::Reply).await?;
     // A request for no tokens (`n_predict: 0`) reads its prompt, which the
     // cache keeps, and answers with the usage and the timings of that. The
     // engine runs it as a request for one token, which is not written.
@@ -428,6 +429,8 @@ fn add_completion(sum: Usage, more: Usage) -> Usage {
     };
     Usage {
         completion_tokens: sum.completion_tokens + more.completion_tokens,
+        // Each completion of a prompt runs in a context of its own: the room left is the least.
+        context_remaining: sum.context_remaining.min(more.context_remaining),
         reasoning_tokens: reasoning,
         ..sum
     }
