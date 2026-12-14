@@ -6,8 +6,8 @@
   Linux · NVIDIA (CUDA 13) · AMD and Intel (Vulkan) · Apache 2.0
 </p>
 
-Ares is a local inference server for GGUF models on one to a few consumer GPUs. It speaks the
-OpenAI and Anthropic APIs, so agent tools such as Claude Code work against it.
+Ares is a local inference server for GGUF models on one to a few consumer GPUs. It is compatible
+with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it.
 
 - **Less memory, same speed.** A mixture of experts far larger than the VRAM keeps its
   experts in VRAM, RAM and on the SSD, each byte where it gains most. The goal is the speed of
