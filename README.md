@@ -29,7 +29,7 @@ with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it.
 |---|---|
 | Linux | with your GPU's driver: NVIDIA's, or a Vulkan 1.2 driver such as Mesa's for AMD and Intel |
 | [Rust](https://rustup.rs) | `rustup`; the repository picks the version |
-| CUDA toolkit 13 | for NVIDIA RTX 30, 40 and 50 cards only; leave it out for any other GPU |
+| CUDA toolkit 13 | for NVIDIA RTX 30, 40 and 50 cards; RTX 20 and GTX 16 with `ARES_CUDA_ARCHS=75,86,89,120` (not yet tested on a real card); leave it out for any other GPU |
 | `glslc` 2024 or newer | for the Vulkan shaders, from the Vulkan SDK or LunarG's `shaderc` |
 
 **Build, set up and run**
