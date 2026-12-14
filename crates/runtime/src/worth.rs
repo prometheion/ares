@@ -343,12 +343,20 @@ pub struct NearChoice {
 /// How many of the first pages of K and V stay in VRAM: page 0 always, and each next page while
 /// what it spares a step over all `devices` ([`KvPages::gain`]) beats what its VRAM spares as
 /// slots there ([`Curve`]), at most `most`. A device whose slots already hold everything worth
-/// something loses nothing to a page until its room runs out. The gain of the pages falls and
-/// the loss of the slots grows with the page, so the pages that pay are the first ones.
+/// something loses nothing to a page until its room runs out, and a page that costs the slots
+/// nothing stays near whatever it spares (the free pages of the rule before #211: a link whose
+/// measured extra cost of a cell came out as 0 does not send them to RAM). The gain of the
+/// pages falls and the loss of the slots grows with the page, so the pages that pay are the
+/// first ones.
 pub fn near_pages(devices: &[NearDevice], most: u32) -> NearChoice {
     let gain = |page: u32| devices.iter().map(|d| d.kv.gain(page)).sum::<f64>();
     let loss = |page: u32| devices.iter().map(|d| d.loss(page)).sum::<f64>();
-    let pays = |pages: u32| pages <= 1 || gain(pages - 1) > loss(pages - 1);
+    let pays = |pages: u32| {
+        pages <= 1 || {
+            let loss = loss(pages - 1);
+            loss <= 0.0 || gain(pages - 1) > loss
+        }
+    };
     let most = most.max(1);
     let (mut lo, mut hi) = (1, most);
     while lo < hi {
@@ -482,8 +490,13 @@ mod tests {
         assert_eq!(all.pages, 50);
         // The pages never take more than the room.
         assert!(near_pages(&[device(&flat, unit, 40, 4 << 20, 1.0)], 1000).pages <= 11);
-        // A device that measured no cost of RAM keeps page 0 alone.
+        // A device that measured no cost of RAM keeps page 0 alone where a page costs slots,
+        // and the free pages where its room holds every expert beside them (review of #211:
+        // they went to RAM).
         assert_eq!(near_pages(&[device(&flat, unit, 256, 4 << 20, 0.0)], 100).pages, 1);
+        assert_eq!(near_pages(&[device(&flat, unit, 4 * 128 + 400, 4 << 20, 0.0)], 50).pages, 50);
+        let roomy = near_pages(&[device(&flat, unit, 4 * 128 + 400, 4 << 20, 0.0)], 1000);
+        assert_eq!(roomy.pages, 101, "the pages that fit beside every expert: {roomy:?}");
     }
 
     /// The 35B on one card (40 layers of 256 experts of 1.74 MB, 8 picked a row; 10 attention
