@@ -53,7 +53,7 @@ impl Cache {
         notes: &mut Vec<Note>,
     ) -> Option<Vec<TransitPart>> {
         let begun = Instant::now();
-        let patience = if self.draining { DRAIN_LIMIT } else { PATIENCE };
+        let patience = self.writer_patience();
         loop {
             if let Some(parts) = self.ssd.as_mut()?.state_buffer() {
                 return Some(parts);
@@ -84,12 +84,23 @@ impl Cache {
         }
     }
 
+    /// How long to wait for the writer: [`SsdConfig::patience`] while the engine runs, as long as
+    /// the drive takes when it ends.
+    fn writer_patience(&self) -> std::time::Duration {
+        if self.draining { DRAIN_LIMIT } else { self.patience() }
+    }
+
+    /// [`SsdConfig::patience`].
+    fn patience(&self) -> std::time::Duration {
+        self.ssd.as_ref().map_or(PATIENCE, |ssd| ssd.patience())
+    }
+
     /// Waits a moment for the writer to finish a record, which gives its
     /// buffer back: [`PATIENCE`] while the engine runs, as long as the drive
     /// takes when it ends. `false` when it holds none or does not finish one
     /// in time.
     pub(in crate::cache) fn wait_for_writer(&mut self) -> bool {
-        let patience = if self.draining { DRAIN_LIMIT } else { PATIENCE };
+        let patience = self.writer_patience();
         let Some(ssd) = &mut self.ssd else { return false };
         if ssd.writing == 0 {
             return false;
@@ -119,7 +130,7 @@ impl Cache {
                 .any(|(hash, entry)| {
                     entry.parts.is_none() && ssd.queued.contains(&(Kind::Page, *hash))
                 });
-            let left = PATIENCE.saturating_sub(begun.elapsed());
+            let left = self.patience().saturating_sub(begun.elapsed());
             if !away || left.is_zero() {
                 return;
             }
@@ -144,6 +155,7 @@ impl Cache {
     /// ([`Cache::hold_writes`]): this one waits for them, so they go now.
     pub(in crate::cache) fn await_states(&mut self, hashes: &[ChainHash]) {
         let begun = Instant::now();
+        let patience = self.patience();
         loop {
             self.collect();
             let Some(ssd) = &mut self.ssd else { return };
@@ -151,7 +163,7 @@ impl Cache {
             if away {
                 ssd.hold(false);
             }
-            let left = PATIENCE.saturating_sub(begun.elapsed());
+            let left = patience.saturating_sub(begun.elapsed());
             if !away || left.is_zero() || ssd.writing == 0 {
                 return;
             }

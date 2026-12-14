@@ -109,9 +109,7 @@ const STATE_BUFFERS: usize = 3;
 /// The most runs whose import was cut that the level remembers ([`Ssd::cut`]).
 const CUT_RUNS: usize = 64;
 
-/// How long the step loop waits for the writer to give a buffer back, for a
-/// checkpoint that must leave its place now or a page that would be lost
-/// otherwise, before it gives that up.
+/// [`SsdConfig::patience`] unless the config says another.
 const PATIENCE: Duration = Duration::from_millis(250);
 /// Threads that read from the drive.
 const READERS: usize = 4;
@@ -139,6 +137,12 @@ pub struct SsdConfig {
     /// The settled cells a sequence must hold before anything of it is
     /// written.
     pub min_cells: u32,
+    /// How long the step loop waits for the writer to give a buffer back, for a checkpoint that
+    /// must leave its place now or a page that would be lost otherwise, before it gives that up
+    /// ([`SsdConfig::new`]: a quarter of a second). A drive that keeps up never makes it wait;
+    /// the tests of the level, which count what was written, give it a time that a loaded
+    /// machine does not exhaust.
+    pub patience: Duration,
 }
 
 impl SsdConfig {
@@ -168,6 +172,7 @@ impl SsdConfig {
             max_bytes,
             segment_bytes: ares_store::Config::default().segment_bytes,
             min_cells: 2048,
+            patience: PATIENCE,
         }
     }
 }
@@ -512,6 +517,7 @@ pub(crate) struct Ssd {
     shared: Arc<Shared>,
     durable: Durable,
     min_cells: u64,
+    patience: Duration,
     /// The model resumes only from a checkpoint.
     recurrent: bool,
     pub(super) free_states: Vec<Vec<TransitPart>>,
@@ -693,6 +699,7 @@ impl Ssd {
             shared,
             durable: durable.clone(),
             min_cells: u64::from(config.min_cells),
+            patience: config.patience,
             recurrent,
             free_states: Vec::new(),
             made_states: 0,
@@ -717,6 +724,11 @@ impl Ssd {
     /// The settled cells a text must hold before anything of it is written.
     pub(super) fn min_cells(&self) -> u64 {
         self.min_cells
+    }
+
+    /// How long to wait for the writer ([`SsdConfig::patience`]).
+    pub(super) fn patience(&self) -> Duration {
+        self.patience
     }
 
     /// What the level has done and holds.

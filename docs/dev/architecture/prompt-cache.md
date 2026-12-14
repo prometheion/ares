@@ -145,7 +145,7 @@ state checkpoint at its end, in one directory per fingerprint.
 | The conductor (`Cache::pump`, top of its loop) | moves what was read to the devices between steps |
 
 The step loop waits for the drive in two cases only: a checkpoint that must leave its place
-while the writer holds every buffer (up to 250 ms, then given up and counted), and a page worth
+while the writer holds every buffer (up to 250 ms, `SsdConfig::patience`, then given up and counted), and a page worth
 keeping that leaves the devices when RAM has nothing else to give room. The store's index is
 locked to reserve or find a record, never while bytes move.
 
@@ -203,7 +203,7 @@ checkpoints up before their pages, so without this a conversation whose pages st
 devices found nothing on the drive.)
 
 1. **Pages with the writer.** A prompt page that RAM has handed the writer is in neither level.
-   The probe waits up to 250 ms for the writer to give it back, and RAM brings it back
+   The probe waits up to 250 ms (`SsdConfig::patience`) for the writer to give it back, and RAM brings it back
    (`Cache::await_transit`).
 2. **Where the run ends.** With recurrent state, at its deepest checkpoint in the store; pages
    behind it would be replayed row by row, as slow as computing them. No checkpoint, nothing

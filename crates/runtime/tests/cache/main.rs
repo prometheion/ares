@@ -75,7 +75,14 @@ impl Drop for TempDir {
 /// A level on SSD in `dir` that writes texts of [`MIN_CELLS`] and more, in
 /// small segments.
 fn store(dir: &Path) -> SsdConfig {
-    SsdConfig { min_cells: MIN_CELLS, segment_bytes: 64 << 10, ..SsdConfig::new(dir, 1 << 30) }
+    SsdConfig {
+        min_cells: MIN_CELLS,
+        segment_bytes: 64 << 10,
+        // The tests count what the writer wrote: a machine under load that makes the engine wait
+        // a quarter of a second for it must not make the engine skip a checkpoint (#235).
+        patience: Duration::from_secs(2),
+        ..SsdConfig::new(dir, 1 << 30)
+    }
 }
 
 /// An engine on the host executor with the pool of `config`, and what its
