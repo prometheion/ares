@@ -456,6 +456,16 @@ impl<B: Gpu> Group<B> {
         converted_entry(self.near(), page)
     }
 
+    /// Whether the group keeps copies of far blocks and `entries` (the conductor's, a
+    /// sequence's first pages) name a far page: from the last, where far pages are likeliest
+    /// (the pool hands out its lowest pages first).
+    pub(crate) fn copies_serve(&self, entries: &[u32]) -> bool {
+        let (Some(_), Some(near)) = (&self.copies, self.near()) else {
+            return false;
+        };
+        entries.iter().rev().any(|&e| e & PAGE_ENTRY != 0 && e & !PAGE_ENTRY >= near)
+    }
+
     /// The device's entry for an entry the conductor wrote (a page with
     /// [`PAGE_ENTRY`]).
     pub(crate) fn device_entry(&self, entry: u32) -> u32 {

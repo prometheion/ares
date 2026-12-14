@@ -86,13 +86,18 @@ static __device__ int far_block_scan(int v, int* warp_sums, int& total) {
 }
 
 // The resolve of the far blocks the rows of a step read. One block of 1024 threads.
-//   rows    the plan's rows (their `table`), n_rows of them
-//   lists   [row][cap] triples (start, end, before) of ares_q4_select, the converted list first
-//   counts  [row][4], counts[0] the triples of the converted list
+//   rows    the plan's rows (their `table`, and `pos` for rows without lists), n_rows of them
+//   lists   [row][cap] triples (start, end, before) of ares_q4_select, the converted list first;
+//           null for rows that read every cell they see (cells 0 ..= pos: a dense plan's)
+//   counts  [row][4], counts[0] the triples of the converted list (null with the lists)
 //   tables  the attention tables: a cell's entry, with ATTN_FAR_BIT for a far slot
+//   totals  null, or 4 u64 in host memory mapped for the device that get the counters after
+//           the call (lookups, misses placed, calls, short calls), for the host to read
+//           without waiting for the device
 extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_resolve(
     int* map, int* state, uint32_t n_map, uint32_t n_slots, const AttnRow* rows, uint32_t n_rows,
-    const uint32_t* lists, const uint32_t* counts, uint32_t cap, const uint32_t* tables) {
+    const uint32_t* lists, const uint32_t* counts, uint32_t cap, const uint32_t* tables,
+    unsigned long long* totals) {
     const AttnFarState m = far_state(map, state, n_map, n_slots);
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
@@ -105,12 +110,17 @@ extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_res
     // 1. a hit takes this call's stamp and its reference bit; a missing block is claimed once
     //    (-1 -> -2) into the list of misses. A thread takes a range at a time.
     int lookups = 0;
+    const bool dense = lists == nullptr;
     for (uint32_t row = 0; row < n_rows; ++row) {
-        const uint32_t n = min(counts[(size_t)row * 4], cap);
-        const uint32_t* list = lists + (size_t)row * cap * 3;
-        const uint32_t table = rows[row].table;
+        const AttnRow r = rows[row];
+        // A thread takes a range of the lists at a time, or a block of the cells a row sees.
+        const uint32_t n = dense ? (r.pos + ATTN_FAR_BLOCK_CELLS) / ATTN_FAR_BLOCK_CELLS
+                                 : min(counts[(size_t)row * 4], cap);
+        const uint32_t* list = dense ? nullptr : lists + (size_t)row * cap * 3;
+        const uint32_t table = r.table;
         for (uint32_t i = threadIdx.x; i < n; i += ATTN_FAR_THREADS) {
-            const uint32_t start = list[3 * i], end = list[3 * i + 1];
+            const uint32_t start = dense ? i * ATTN_FAR_BLOCK_CELLS : list[3 * i];
+            const uint32_t end = dense ? min(start + ATTN_FAR_BLOCK_CELLS, r.pos + 1) : list[3 * i + 1];
             for (uint32_t cell = start - start % ATTN_FAR_BLOCK_CELLS; cell < end; cell += ATTN_FAR_BLOCK_CELLS) {
                 const uint32_t ent = tables[table + cell / ATTN_TILE_CELLS];
                 if ((ent & ATTN_CONVERTED_BIT) == 0 || (ent & ATTN_FAR_BIT) == 0) continue;
@@ -190,6 +200,13 @@ extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_res
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long)placed;
         c[1] += (unsigned long long)s_lookups;
+        if (totals != nullptr) {
+            volatile unsigned long long* t = totals;
+            t[0] = c[1];
+            t[1] = c[0];
+            t[2] = (unsigned long long)(unsigned)m.ctl[0];
+            t[3] = (unsigned long long)(unsigned)m.ctl[3];
+        }
     }
 }
 

@@ -12,7 +12,8 @@
 //!     [--decode-steps 64] [--every 64]
 //!     [--prefill 2048] [--breakdown] [--serve model|stream|cpu] [--transit 32]
 //!     [--read-ahead on|off] [--predict 2] [--fingerprint FILE] [--kv q8,q8]
-//!     [--near-pages N] [--cpu-workers N] [--windows 1,8] [--in-ram on|off|measured]
+//!     [--near-pages N] [--far-copies N] [--cpu-workers N] [--windows 1,8]
+//!     [--in-ram on|off|measured]
 //! ```
 //!
 //! - `--spread`: how two devices share the model: a range of layers each
@@ -73,6 +74,9 @@
 //!   host memory, read over the link (the K and V of a context beyond VRAM,
 //!   `blocks/far.rs`); every page of a sequence slot is its own here, so with
 //!   two slots the second's pages are all far.
+//! - `--far-copies N`: with `--near-pages`, each attention layer keeps copies of `N` blocks
+//!   of 4 cells of the far pages in VRAM, the blocks the indexer picks (#318); the decode
+//!   lines then say how many of the far blocks the rows read were there.
 //! - `--fingerprint FILE`: the logits of fixed steps over the first 600
 //!   tokens of the text (a prompt, generated tokens, windows of drafts), a line
 //!   per row with the pick, its logit's bits and a hash of the row, to compare
@@ -142,6 +146,7 @@ struct Args {
     fingerprint: Option<String>,
     kv: (CacheFormat, CacheFormat),
     near_pages: Option<u32>,
+    far_copies: u32,
     cpu_workers: Option<usize>,
     windows: Vec<u32>,
 }
@@ -185,6 +190,7 @@ fn parse() -> Result<Args, AnyError> {
         fingerprint: None,
         kv: (CacheFormat::Q8, CacheFormat::Q8),
         near_pages: None,
+        far_copies: 0,
         cpu_workers: None,
         windows: Vec::new(),
     };
@@ -250,6 +256,7 @@ fn parse() -> Result<Args, AnyError> {
             }
             "--breakdown" => args.breakdown = true,
             "--near-pages" => args.near_pages = Some(value()?.parse()?),
+            "--far-copies" => args.far_copies = value()?.parse()?,
             "--stall-s" => args.stall_s = value()?.parse()?,
             "--transit" => args.transit = Some(value()?.parse()?),
             "--read-ahead" => {
@@ -333,6 +340,36 @@ fn routing(path: &str, counts: &mut [Vec<u32>]) -> Result<usize, AnyError> {
         }
     }
     Ok(given)
+}
+
+/// What the parts' copies of far blocks counted so far (#318); `None` where they keep none.
+fn far_counters(session: &Session<'_>) -> Result<Option<ares_cuda::FarCounters>, AnyError> {
+    let mut sum = None;
+    for part in session.parts() {
+        if let Some(counters) = part.far_counters()? {
+            *sum.get_or_insert_with(ares_cuda::FarCounters::default) += counters;
+        }
+    }
+    Ok(sum)
+}
+
+/// A line of what the copies of far blocks did since `before` (#318), where the parts keep
+/// some, and `before` set to now.
+fn far_line(session: &Session<'_>, before: &mut ares_cuda::FarCounters) -> Result<(), AnyError> {
+    let Some(now) = far_counters(session)? else {
+        return Ok(());
+    };
+    let lookups = now.lookups - before.lookups;
+    let copied = now.copied - before.copied;
+    println!(
+        "  far blocks: {lookups} read in {} resolves, {:.1} % from their copies, {copied} \
+         copied over the link, {} resolves short of slots",
+        now.calls - before.calls,
+        100.0 * lookups.saturating_sub(copied) as f64 / lookups.max(1) as f64,
+        now.short - before.short,
+    );
+    *before = now;
+    Ok(())
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -652,6 +689,7 @@ fn run() -> Result<(), AnyError> {
             max_rows: args.rows,
             kv: args.kv,
             near_pages: args.near_pages,
+            far_copies: args.far_copies,
             profile: profile.clone(),
             // The fingerprint verifies windows of four rows of drafts, `--windows`
             // windows of its rows.
@@ -1105,6 +1143,7 @@ fn run() -> Result<(), AnyError> {
         }
     }
     let mut at = if args.prefill > 0 { args.prefill } else { 0 };
+    let mut far_before = ares_cuda::FarCounters::default();
     for &context in &args.decode_at {
         if text.len() < context {
             return Err(format!("--text has {} tokens, --decode-at {context}", text.len()).into());
@@ -1136,6 +1175,7 @@ fn run() -> Result<(), AnyError> {
                 profile.pause(!timed);
             }
             session.take_store_stats();
+            far_before = far_counters(&session)?.unwrap_or_default();
             let mut host = [Duration::ZERO; 10];
             let mut ms = Vec::new();
             let mut kinds: Vec<StepKind> = Vec::new();
@@ -1229,6 +1269,7 @@ fn run() -> Result<(), AnyError> {
                 if timed { ", with timed events" } else { "" },
             );
             println!("  store: {}", store_line(&stats, ms.len()));
+            far_line(&session, &mut far_before)?;
             println!("  {}", wait_line(&stats, ms.len()));
             println!("  drive: {}", drive_line(&stats, &session));
             println!("{}", step_classes(&kinds));
@@ -1241,7 +1282,8 @@ fn run() -> Result<(), AnyError> {
         let text_out = String::from_utf8_lossy(&text_out);
         println!("  text: {:?}", text_out.chars().take(200).collect::<String>());
         if !args.windows.is_empty() {
-            windows(&mut session, &args, profile.as_deref(), &text, tokens[tokens.len() - 1])?;
+            let last = tokens[tokens.len() - 1];
+            windows(&mut session, &args, profile.as_deref(), &text, last, &mut far_before)?;
             at = session.position(0) as usize;
         }
     }
@@ -1266,6 +1308,7 @@ fn windows(
     profile: Option<&Profile>,
     text: &[u32],
     first: u32,
+    far_before: &mut ares_cuda::FarCounters,
 ) -> Result<(), AnyError> {
     let mut token = first;
     let mut one_row = None;
@@ -1274,6 +1317,7 @@ fn windows(
         std::thread::sleep(Duration::from_millis(300));
         let mut ms = Vec::new();
         let mut host = [Duration::ZERO; 7];
+        *far_before = far_counters(session)?.unwrap_or_default();
         for step in 0..args.decode_steps + 4 {
             let position = session.position(0) as usize;
             let mut window = vec![token];
@@ -1335,6 +1379,7 @@ fn windows(
              {:.3} ms",
             host[0], host[1], host[2], host[3], host[4], host[5], host[6]
         );
+        far_line(session, far_before)?;
         breakdown(profile, session);
     }
     Ok(())

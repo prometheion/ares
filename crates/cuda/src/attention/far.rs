@@ -44,6 +44,10 @@ pub struct FarBlocks {
     pub far_slots: u32,
     /// The copies it holds, at least [`FAR_MIN_SLOTS`].
     pub slots: u32,
+    /// Null, or 4 u64 of host memory mapped for the device where every resolve leaves the
+    /// counters ([`FarCounters::from_totals`]), for the host to read without waiting for the
+    /// device.
+    pub totals: DevicePtr,
 }
 
 impl FarBlocks {
@@ -103,6 +107,16 @@ impl FarCounters {
         Self { lookups: long(6), copied: long(4), calls: int(0), short: int(3) }
     }
 
+    /// The counters as a resolve left them in [`FarBlocks::totals`].
+    pub fn from_totals(totals: [u64; 4]) -> Self {
+        Self {
+            lookups: totals[0],
+            copied: totals[1],
+            calls: totals[2] as u32,
+            short: totals[3] as u32,
+        }
+    }
+
     /// The hits: lookups served by a copy that was there.
     pub fn hits(&self) -> u64 {
         self.lookups.saturating_sub(self.copied)
@@ -148,9 +162,10 @@ impl AttentionKernels {
 
     /// Brings the far blocks the rows of a step read into `far`'s copies: `n_rows` rows of the
     /// plan (`rows`, their `table`), each with its lists at `lists + row * cap` triples as
-    /// `ares_q4_select` wrote them and their counts at `counts + row * 16` bytes; `tables` are
-    /// the attention tables and `far_pool` the layer's far pool. Copies only blocks of far
-    /// entries; a block the copies have no slot for this time stays where it is.
+    /// `ares_q4_select` wrote them and their counts at `counts + row * 16` bytes, or, with null
+    /// lists, every cell it sees (`pos` and those before: a plan for rows within the dense
+    /// limit); `tables` are the attention tables and `far_pool` the layer's far pool. Copies only
+    /// blocks of far entries; a block the copies have no slot for this time stays where it is.
     ///
     /// # Safety
     ///
@@ -181,8 +196,14 @@ impl AttentionKernels {
                 ),
             });
         }
-        let args =
-            Self::far_args(far)?.ptr(rows).u32(n_rows).ptr(lists).ptr(counts).u32(cap).ptr(tables);
+        let args = Self::far_args(far)?
+            .ptr(rows)
+            .u32(n_rows)
+            .ptr(lists)
+            .ptr(counts)
+            .u32(cap)
+            .ptr(tables)
+            .ptr(far.totals);
         let copy = Args::new()
             .ptr(far.state)
             .u32(far.slots)

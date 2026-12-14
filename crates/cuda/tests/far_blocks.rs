@@ -149,6 +149,7 @@ struct Copies {
     map: DeviceBuffer,
     state: DeviceBuffer,
     _blocks: DeviceBuffer,
+    totals: PinnedBuffer,
     far: FarBlocks,
 }
 
@@ -158,18 +159,28 @@ impl Copies {
         let state = DeviceBuffer::new(device, FarBlocks::state_bytes(slots)).unwrap();
         let blocks =
             DeviceBuffer::new(device, FarBlocks::block_bytes(geo) * u64::from(slots)).unwrap();
+        let (totals, at) = PinnedBuffer::mapped(device, 32).unwrap();
         let far = FarBlocks {
             map: map.ptr(),
             state: state.ptr(),
             blocks: blocks.ptr(),
             far_slots: TILES,
             slots,
+            totals: at,
         };
-        Self { map, state, _blocks: blocks, far }
+        Self { map, state, _blocks: blocks, totals, far }
     }
 
+    /// The counters in the state, which the host's mirror must have too once the stream is idle.
     fn counters(&self) -> FarCounters {
-        FarCounters::from_bytes(&download(&self.state, FarCounters::BYTES))
+        let counters = FarCounters::from_bytes(&download(&self.state, FarCounters::BYTES));
+        let words: Vec<u64> = self
+            .totals
+            .chunks_exact(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert_eq!(FarCounters::from_totals(words.try_into().unwrap()), counters, "the mirror");
+        counters
     }
 
     fn map(&self) -> Vec<i32> {
@@ -201,12 +212,12 @@ fn picks(pos: u32, blocks: usize, rng: &mut Rng) -> Vec<Range<u32>> {
 }
 
 /// A step of `rows` rows at the sequence's last cell, each with picks of its own, as the plan
-/// and as the select kernel's lists.
+/// and as the select kernel's lists; or of rows that read every cell they see ([`Step::dense`]).
 struct Step {
     plan: ares_cuda::PlanBuffers,
     state_bytes: u64,
-    lists: DeviceBuffer,
-    counts: DeviceBuffer,
+    /// The lists and their counts; none for dense rows.
+    lists: Option<(DeviceBuffer, DeviceBuffer)>,
     cap: u32,
     rows: u32,
     q: DeviceBuffer,
@@ -247,9 +258,35 @@ impl Step {
         Self {
             state_bytes: plan.state_bytes(geo),
             plan: plan.upload(device).unwrap(),
-            lists: upload(device, &u32_bytes(&lists)),
-            counts: upload(device, &u32_bytes(&counts)),
+            lists: Some((upload(device, &u32_bytes(&lists)), upload(device, &u32_bytes(&counts)))),
             cap,
+            rows,
+            q: upload(device, &f32_bytes(&q)),
+            blocks,
+        }
+    }
+
+    /// `rows` consecutive rows of the sequence that end at cell `last` and read every cell they
+    /// see: a dense plan, which has no lists.
+    fn dense(device: &Device, geo: &CacheGeometry, rows: u32, last: u32, seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let entries: Vec<u32> = (0..TILES).map(|t| t | CONVERTED | FAR_ENTRY).collect();
+        let mut planner = Planner::new(
+            *geo,
+            PlanConfig::for_multiprocessors(device.info().multiprocessors),
+            rows,
+        );
+        let pos0 = last + 1 - rows;
+        planner.dense(0, &entries, 0, rows, pos0);
+        let plan = planner.finish();
+        let q_len = (rows * geo.kv_heads * geo.q_per_kv * D) as usize;
+        let q: Vec<f32> = (0..q_len).map(|_| rng.normal()).collect();
+        let blocks = (pos0..=last).map(|pos| (0..(pos + 4) / 4).collect()).collect();
+        Self {
+            state_bytes: plan.state_bytes(geo),
+            plan: plan.upload(device).unwrap(),
+            lists: None,
+            cap: 0,
             rows,
             q: upload(device, &f32_bytes(&q)),
             blocks,
@@ -288,7 +325,9 @@ impl Step {
                         &c.far,
                         seq.far_pool(),
                         (self.plan.rows(), self.rows),
-                        (self.lists.ptr(), self.counts.ptr(), self.cap),
+                        self.lists.as_ref().map_or((DevicePtr::NULL, DevicePtr::NULL, 0), |l| {
+                            (l.0.ptr(), l.1.ptr(), self.cap)
+                        }),
                         seq.table.ptr(),
                     )
                     .unwrap();
@@ -382,6 +421,27 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
                 copies.counters().copied < second.copied + other.distinct(),
                 "{what}: some hits"
             );
+            // Rows within the dense limit, which have no lists: every block they see. Three
+            // rows of a window and a row alone, near the sequence's start (the tensor cores
+            // take the window where its vectors are many).
+            for (rows, last) in [(3, 1500), (1, 2000)] {
+                let dense = Step::dense(device, &geo, rows, last, 11);
+                let in_place = dense.attend(&kernels, &stream, &seq, None);
+                let before = copies.counters();
+                assert_eq!(
+                    dense.attend(&kernels, &stream, &seq, Some(&copies)),
+                    in_place,
+                    "{what}: {rows} dense rows"
+                );
+                let after = copies.counters();
+                assert_eq!(after.lookups - before.lookups, dense.lookups(), "{what}: dense");
+                assert_eq!(
+                    dense.attend(&kernels, &stream, &seq, Some(&copies)),
+                    in_place,
+                    "{what}: {rows} dense rows, hits"
+                );
+                assert_eq!(copies.counters().copied, after.copied, "{what}: dense hits");
+            }
         }
     }
 }
