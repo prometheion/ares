@@ -180,6 +180,8 @@ one of the keys.
 | --- | --- |
 | `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_queue_seconds` | histograms: time to the first token, per token after it, and in the line |
 | `ares_prompt_tokens_total`, `ares_generated_tokens_total` | prompt tokens computed, tokens generated |
+| `ares_thinking_tokens_total` | the generated tokens that were thinking, counted over the replies that ended |
+| `ares_requests_waiting`, `ares_sequences` | requests in line for a sequence, and sequences running; `/metrics` answers while a long prompt's step runs |
 | `ares_cached_cells_total`, `ares_prefix_hits_total` | prompt tokens taken from the prompt cache, and how often |
 | `ares_drafts_proposed_total`, `ares_drafts_accepted_total` | draft tokens tried and accepted |
 | `ares_expert_hits_total`, `ares_expert_misses_ram_total`, `ares_expert_misses_disk_total` | mixtures: picked experts found in VRAM, in RAM, only on the SSD |

@@ -186,6 +186,8 @@ pub(crate) struct Flight {
     last: Mutex<Option<(u64, EngineStats)>>,
     /// How long the requests of the engine took.
     pub latency: Latency,
+    /// The tokens of the replies' thinking, over the requests that ended.
+    thinking_tokens: AtomicU64,
 }
 
 impl Flight {
@@ -196,7 +198,23 @@ impl Flight {
             started: AtomicU64::new(0),
             last: Mutex::new(engine.stats().map(|stats| (0, stats))),
             latency: Latency::default(),
+            thinking_tokens: AtomicU64::new(0),
         }
+    }
+
+    /// The counters of what the server saw of the replies, in the text of `/metrics`.
+    pub(crate) fn counters_text(&self) -> String {
+        let counter = |name: &str, help: &str, value: &AtomicU64| {
+            format!(
+                "# HELP ares_{name} {help}\n# TYPE ares_{name} counter\nares_{name} {}\n",
+                value.load(Ordering::Relaxed)
+            )
+        };
+        counter(
+            "thinking_tokens_total",
+            "Tokens of replies that were thinking, of the generated tokens",
+            &self.thinking_tokens,
+        )
     }
 
     fn last(&self) -> std::sync::MutexGuard<'_, Option<(u64, EngineStats)>> {
@@ -564,6 +582,10 @@ impl Run {
                         tokens: usage.completion_tokens,
                     });
                 }
+                self.seat
+                    .flight
+                    .thinking_tokens
+                    .fetch_add(u64::from(usage.reasoning_tokens.unwrap_or(0)), Ordering::Relaxed);
                 tell_end(self.guard.id, finish, &usage, &timings);
                 tracing::debug!(
                     id = %self.guard.id,
@@ -602,6 +624,18 @@ impl Run {
             }
             Event::Error(error) => {
                 self.guard.disarm();
+                let ended = match &error {
+                    ares_api::EngineError::Internal(_) => "error",
+                    _ => "refused",
+                };
+                tracing::warn!(
+                    event = "request_finished",
+                    request = %self.guard.id,
+                    ended,
+                    error = %error,
+                    "request {} finished ({ended}): {error}",
+                    self.guard.id
+                );
                 Err(ApiError::from_engine(&*self.engine, error))
             }
         }
@@ -668,6 +702,12 @@ impl Run {
         if !std::mem::replace(&mut self.told.started, true) {
             let waited = self.marks.started.elapsed().saturating_sub(progress.elapsed);
             tracing::info!(
+                event = "request_started",
+                request = %id,
+                waited_ms = waited.as_secs_f64() * 1e3,
+                prompt_tokens = progress.total,
+                cached_tokens = progress.cached,
+                compute_tokens = progress.total.saturating_sub(progress.cached),
                 "request {id} started after {}: prompt of {} tokens, {} from the cache, {} to compute",
                 duration(waited),
                 progress.total,
@@ -743,7 +783,23 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
     if let Some(queued) = usage.queued.filter(|q| *q >= Duration::from_millis(1)) {
         made.push_str(&format!(", {} in line", duration(queued)));
     }
+    let ended = match finish {
+        FinishReason::Stop | FinishReason::StopString(_) => "stop",
+        FinishReason::Length => "length",
+        FinishReason::Cancelled => "cancelled",
+    };
     tracing::info!(
+        event = "request_finished",
+        request = %id,
+        ended,
+        prompt_tokens = usage.prompt_tokens,
+        cached_tokens = usage.cached_prompt_tokens,
+        replayed_tokens = usage.replayed_prompt_tokens,
+        generated_tokens = usage.completion_tokens,
+        reasoning_tokens = u64::from(usage.reasoning_tokens.unwrap_or(0)),
+        queued_ms = usage.queued.map_or(0.0, |queued| queued.as_secs_f64() * 1e3),
+        prompt_ms = timings.prompt_ms,
+        generated_ms = timings.generated_ms,
         "request {id} finished ({reason}): prompt of {} tokens ({cache}), {made}",
         usage.prompt_tokens
     );
@@ -773,6 +829,11 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
     if let Some(drafts) = usage.drafts.as_ref().filter(|d| d.proposed > 0) {
         let windows = f64::from(drafts.windows.max(1));
         tracing::info!(
+            event = "request_drafts",
+            request = %id,
+            accepted = u64::from(drafts.accepted),
+            proposed = u64::from(drafts.proposed),
+            windows = u64::from(drafts.windows),
             "request {id} draft acceptance = {:.5} ({:5} accepted / {:5} proposed), mean len = {:5.2}, mean chain = {:5.2}",
             f64::from(drafts.accepted) / f64::from(drafts.proposed),
             drafts.accepted,
@@ -785,6 +846,10 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
         && let Some((proposed, accepted)) = timings.drafts.filter(|d| d.0 > 0)
     {
         tracing::info!(
+            event = "request_drafts",
+            request = %id,
+            accepted,
+            proposed,
             "request {id} draft acceptance = {:.5} ({accepted:5} accepted / {proposed:5} proposed)",
             accepted as f64 / proposed as f64,
         );

@@ -1332,6 +1332,9 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Resul
 /// The plan's line of the split: where the layers go.
 fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
     tracing::info!(
+        event = "load_plan",
+        split = if placement.tensor.is_some() { "tensor" } else { "layer" },
+        devices = %ordinals(held),
         "plan: {} ({why_split})",
         match &placement.tensor {
             Some(tensor) => format!(
@@ -1449,7 +1452,16 @@ fn log_taken<B: MixtureGpu>(
 ) -> Result<(), LoadError> {
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
+        crate::progress::took(h.device.ordinal(), h.free.saturating_sub(free));
         tracing::info!(
+            event = "device_loaded",
+            device = h.device.ordinal(),
+            weight_bytes = report.weights,
+            upload_ms = u64::try_from(report.upload.as_millis()).unwrap_or(u64::MAX),
+            expert_slots = report.n_slots,
+            expert_slot_bytes = report.slots,
+            taken_bytes = h.free.saturating_sub(free),
+            free_bytes = free,
             "device {} ({}): {:?} of layers {:?}, dense weights {} in {:.1} s, {} slots for \
              experts in {}, recurrent state {} per sequence, K and V {} per 1000 tokens, step \
              buffers {}; taken {}, free {}",
