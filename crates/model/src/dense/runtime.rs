@@ -266,7 +266,7 @@ impl<A: DenseArchitecture> Dense<A> {
         reports
     }
 
-    /// The newest chains the MTP block made, oldest first (the last [`KEPT_CHAINS`]), which
+    /// The newest chains the MTP block made, oldest first (the last 1024), which
     /// this call takes: what a test compares with the reference's chains.
     pub fn take_mtp_chains(&self) -> Vec<MtpDrafted> {
         self.mtp_chains.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
