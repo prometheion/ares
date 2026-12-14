@@ -145,7 +145,10 @@ peer access`. With peer access on every pair, data goes directly from device to
 device. Without it, the devices exchange through page-locked host memory, which
 is slower for a tensor split, and Flash-Next takes a range of layers on each
 device by default instead of both devices on every layer; `--split tensor` puts
-both on every layer through host memory as well.
+both on every layer through host memory as well. Where only some pairs have
+peer access (three cards, two of which reach each other), a split by layers
+hands its rows over directly between those two and through host memory
+elsewhere; a tensor split goes through host memory.
 
 Peer access between consumer cards needs a driver build that allows it: its
 library and its kernel modules. `ARES_LIBCUDA=<path>` loads such a library in
