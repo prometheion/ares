@@ -542,6 +542,11 @@ impl Cache {
         self
     }
 
+    /// The engine's RAM books the cache keeps to, if any.
+    pub(crate) fn books(&self) -> Option<&PinnedRam> {
+        self.books.as_ref()
+    }
+
     /// The places and the pages in RAM lie in the page-locked memory of
     /// `books`: the cache keeps to its allowance and tells them which places
     /// are in use. Without books of the executor's, pages in RAM are booked
@@ -553,11 +558,6 @@ impl Cache {
     /// checkpoint it resumed from (#198). With the level on SSD in use,
     /// [`RESERVE`] pages are kept as well: state passes through them to the
     /// drive and back.
-    /// The engine's RAM books the cache keeps to, if any.
-    pub(crate) fn books(&self) -> Option<&PinnedRam> {
-        self.books.as_ref()
-    }
-
     pub(crate) fn with_ram(mut self, books: Option<PinnedRam>) -> Self {
         let through = self.ssd.is_some();
         // The places of the floor as the books lock them: place 0 alone and, where places share
