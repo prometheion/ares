@@ -67,8 +67,9 @@ template <int D, int MT, int CG, int CHUNK, int XW, int NVW>
 static __device__ void attn_body(
     const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids,
     const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,
-    const uint8_t* far_pool, const float* q, const float* gate, float* out, float* st_acc,
-    float* st_lse, uint64_t cfg, float scale_log2, uint32_t rawcap) {
+    const uint8_t* far_pool, const int* far_map, const uint8_t* far_blocks, const float* q,
+    const float* gate, float* out, float* st_acc, float* st_lse, uint64_t cfg, float scale_log2,
+    uint32_t rawcap) {
     constexpr int W = MT * CG;       // warps that run the mma
     constexpr int WT = W + XW;       // all warps: the others only load and decode
     constexpr int NT = WT * 32;
@@ -185,9 +186,9 @@ static __device__ void attn_body(
     auto row_src = [&](uint32_t slot, uint32_t cell, int side) -> const uint8_t* {
         const uint32_t r = cell % ATTN_TILE_CELLS;
         if (conv) {
-            const uint8_t* head = conv_entry(conv_pool, far_pool, slot, g.entry_c) + head_c;
-            return side == 0 ? head + g.k_rows_off + (size_t)r * g.rbk
-                             : head + g.v_rows_off + (size_t)r * g.rbv;
+            const uint8_t *kp, *vp;
+            conv_rows(g, conv_pool, far_pool, far_map, far_blocks, slot, r, (int)it.kv_head, kp, vp);
+            return side == 0 ? kp : vp;
         }
         return exact_pool + (size_t)slot * g.entry_e + head_e + (size_t)side * ATTN_TILE_CELLS * 2 * D +
                (size_t)r * 2 * D;
@@ -740,11 +741,12 @@ static __device__ void attn_merge_body(
     extern "C" __global__ void __launch_bounds__(32 * ((MT) * (CG) + (XW)), 1) NAME(                  \
         const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids, \
         const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,                 \
-        const uint8_t* far_pool, const float* q, const float* gate, float* out, float* st_acc,       \
-        float* st_lse, uint64_t cfg, float scale_log2, uint32_t rawcap) {                             \
+        const uint8_t* far_pool, const int* far_map, const uint8_t* far_blocks, const float* q,      \
+        const float* gate, float* out, float* st_acc, float* st_lse, uint64_t cfg, float scale_log2, \
+        uint32_t rawcap) {                                                                            \
         attn_body<D, MT, CG, CHUNK, XW, NVW>(                                                                  \
-            items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, q, gate, out,      \
-            st_acc, st_lse, cfg, scale_log2, rawcap);                                                 \
+            items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, far_map,           \
+            far_blocks, q, gate, out, st_acc, st_lse, cfg, scale_log2, rawcap);                       \
     }
 
 #define ARES_ATTN_MERGE(NAME, D)                                                                       \

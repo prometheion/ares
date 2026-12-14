@@ -2293,6 +2293,7 @@ fn lists_reach_the_attention(
                     exact_pool.ptr(),
                     conv_pool.ptr(),
                     ares_cuda::DevicePtr::NULL,
+                    ares_cuda::DevicePtr::NULL,
                     status.ptr(),
                 )
                 .unwrap();
@@ -2455,6 +2456,8 @@ fn lists_reach_the_attention(
                         exact_pool: exact_pool.ptr(),
                         converted_pool: conv_pool.ptr(),
                         far_pool: ares_cuda::DevicePtr::NULL,
+                        far_map: ares_cuda::DevicePtr::NULL,
+                        far_blocks: ares_cuda::DevicePtr::NULL,
                         q: q_b.ptr(),
                         gate: None,
                         out: out.ptr(),

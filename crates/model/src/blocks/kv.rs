@@ -44,7 +44,7 @@ use ares_gpu::{
 };
 use ares_runtime::ModelError;
 
-use super::far::{FarLayers, converted_entry};
+use super::far::{FarCopies, FarLayers, converted_entry};
 use super::forms::{Ahead, Convert, Exhausted, Forms, Reach, exact_slots, window_limit};
 use super::{PAGE_ENTRY, invalid};
 
@@ -244,6 +244,8 @@ pub(crate) struct Group<B: Gpu = Cuda> {
     /// Where the converted entries of the pages from `near` on are, when the
     /// pages do not all fit in VRAM.
     far: Option<FarLayers>,
+    /// The copies in VRAM of the far blocks the steps read, when the part keeps some.
+    copies: Option<FarCopies<B>>,
 }
 
 impl<B: Gpu> Group<B> {
@@ -314,6 +316,7 @@ impl<B: Gpu> Group<B> {
             sending: [false; 3],
             windows: Vec::new(),
             far: None,
+            copies: None,
         })
     }
 
@@ -330,6 +333,82 @@ impl<B: Gpu> Group<B> {
         }
         self.far = Some(far);
         Ok(())
+    }
+
+    /// The copies in VRAM of the far blocks the steps read (`blocks/far/copies.rs`), with the
+    /// layers of the group in their order.
+    pub(crate) fn set_copies(&mut self, copies: FarCopies<B>) {
+        self.copies = Some(copies);
+    }
+
+    /// The copies of the far blocks, when the group keeps some.
+    pub(crate) fn copies(&self) -> Option<&FarCopies<B>> {
+        self.copies.as_ref()
+    }
+
+    /// The map of `layer`'s copies of far blocks as the writers take it (null without copies).
+    fn far_map_of(&self, layer: &Layer) -> DevicePtr {
+        match (&self.copies, self.index_of(layer)) {
+            (Some(copies), Some(i)) => copies.map(i),
+            _ => DevicePtr::NULL,
+        }
+    }
+
+    /// Brings the far blocks the rows of a step read in `layer` into its copies (when the group
+    /// keeps some): `rows` the plan's rows, `lists` the lists of the indexer's selection as the
+    /// select kernel wrote them for `rows.1` rows with `cap` triples a row, and their counts.
+    ///
+    /// # Safety
+    ///
+    /// As for `ares_cuda::AttentionKernels::far_resolve`: the lists, counts and tables are the
+    /// step's, and the far pool holds every far slot the tables name.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn resolve_far(
+        &self,
+        kernels: &B::AttentionKernels,
+        stream: &B::Stream,
+        layer: &Layer,
+        rows: (DevicePtr, u32),
+        lists: (DevicePtr, DevicePtr, u32),
+        step_table: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let (Some(copies), Some(i)) = (&self.copies, self.index_of(layer)) else {
+            return Ok(());
+        };
+        let far_pool = self.far_of(layer)?;
+        // SAFETY: the caller's contract; the copies live as long as the group.
+        unsafe {
+            kernels.far_resolve(
+                stream,
+                &layer.geo,
+                copies.layer(i),
+                far_pool,
+                rows,
+                lists,
+                self.table(step_table),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the copies of the blocks of `page` where it is far: the host fills it by a copy
+    /// of its own on `stream`.
+    fn forget_far(
+        &self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        page: u32,
+    ) -> Result<(), ModelError> {
+        let (Some(copies), Some(far)) = (&self.copies, &self.far) else {
+            return Ok(());
+        };
+        if page < far.near {
+            return Ok(());
+        }
+        let kernels = kernels.ok_or_else(|| {
+            invalid("a far page is filled without the attention kernels, which forget its copies")
+        })?;
+        copies.forget(kernels, stream, page - far.near)
     }
 
     /// The first page whose converted entry is far, when some are.
@@ -694,6 +773,7 @@ impl<B: Gpu> Group<B> {
                     self.exact().offset(layer.exact),
                     pages.offset(layer.pool),
                     far,
+                    self.far_map_of(layer),
                     status,
                 )?;
             }
@@ -730,7 +810,7 @@ impl<B: Gpu> Group<B> {
                     }
                 }
             }
-            return Ok(());
+            return self.forget_far(Some(kernels), stream, to);
         };
         let source = forms.slot_of(from).ok_or_else(|| {
             invalid(format!(
@@ -892,6 +972,7 @@ impl<B: Gpu> Group<B> {
                     exact,
                     pool,
                     far,
+                    self.far_map_of(layer),
                     status,
                 )?;
             }
@@ -925,15 +1006,22 @@ impl<B: Gpu> Group<B> {
         scale: f32,
         far: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
-        let far_pool = match far {
-            Some(far) => far,
-            None => self.far_of(layer)?,
+        // A copy of the far slots in VRAM is read whole; else the far blocks' copies where the
+        // map names them, the far pool where it names none.
+        let (far_pool, copies) = match far {
+            Some(far) => (far, None),
+            None => (
+                self.far_of(layer)?,
+                self.copies.as_ref().zip(self.index_of(layer)).map(|(c, i)| *c.layer(i)),
+            ),
         };
         let buffers = AttendBuffers {
             tables: self.table(step_table),
             exact_pool: self.exact_pool(layer),
             converted_pool: pages.offset(layer.pool),
             far_pool,
+            far_map: copies.map_or(DevicePtr::NULL, |c| c.map),
+            far_blocks: copies.map_or(DevicePtr::NULL, |c| c.blocks),
             q,
             gate,
             out,
@@ -1061,6 +1149,9 @@ impl<B: Gpu> Group<B> {
                 }
             }
             at += bytes;
+        }
+        if slot.is_none() {
+            self.forget_far(kernels, stream, page)?;
         }
         if exact && !keep && !tail {
             let jobs = self.convert_page(page);

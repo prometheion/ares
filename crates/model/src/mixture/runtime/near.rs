@@ -153,6 +153,8 @@ pub fn near_price<B: MixtureGpu>(
         exact_pool: DevicePtr::NULL,
         converted_pool: pool.ptr(),
         far_pool,
+        far_map: DevicePtr::NULL,
+        far_blocks: DevicePtr::NULL,
         q: q.ptr(),
         gate: None,
         out: out.ptr(),

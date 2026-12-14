@@ -87,7 +87,7 @@ use super::load::{
     DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
-use crate::blocks::far::FarPool;
+use crate::blocks::far::{FarCopies, FarPool};
 use crate::blocks::indexer::{self, Carry, Indexer};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use ares_gpu::Cuda;
@@ -159,6 +159,11 @@ pub struct Options {
     /// (`blocks/far.rs`, [`Part::open_far`]); the indexer's keys of every
     /// page stay in VRAM. `None`: every page is in VRAM.
     pub near_pages: Option<u32>,
+    /// The blocks of 4 cells of the far pages that each attention layer keeps copies of in
+    /// VRAM (`blocks/far/copies.rs`, #318): the blocks the indexer picks, from step to step.
+    /// 0 for none; otherwise at least [`ares_gpu::FAR_MIN_SLOTS`], and only where some pages
+    /// are far and the backend keeps such copies.
+    pub far_copies: u32,
     /// The precision of the products with the dense weights in wide steps. The
     /// server always runs [`Precision::Fast`]; the exact products are a tool of
     /// the tests.
@@ -213,6 +218,7 @@ impl Default for Options {
             cells: 4096,
             pool_pages: 0,
             near_pages: None,
+            far_copies: 0,
             precision: Precision::Fast,
             host_logits: true,
             profile: None,
@@ -266,6 +272,12 @@ impl Options {
     /// names before a driver writes it.
     pub fn near_pages(&self) -> u32 {
         self.near_pages.map_or(self.pages(), |near| near.clamp(1, self.pages()))
+    }
+
+    /// The copies of far blocks each attention layer keeps ([`Options::far_copies`]): none
+    /// where every page is near.
+    pub fn far_copies(&self) -> u32 {
+        if self.near_pages() >= self.pages() { 0 } else { self.far_copies }
     }
 }
 
@@ -971,6 +983,24 @@ impl<B: MixtureGpu> Part<B> {
                 group.written(0, &entries);
                 group
             });
+        // The copies in VRAM of the far blocks the steps read (#318), where some pages are far.
+        let mut kv = kv;
+        if let (Some(group), Some(kernels)) = (kv.as_mut(), attention.as_ref())
+            && opts.far_copies() > 0
+            && kernels.far_blocks()
+        {
+            let geos: Vec<_> =
+                f.attention.iter().flatten().map(|at| kv_layer(&f, at).geo).collect();
+            let far_slots = opts.pages() - opts.near_pages();
+            group.set_copies(FarCopies::new(
+                device,
+                ledger,
+                &format!("{label} attention layers"),
+                &geos,
+                far_slots,
+                opts.far_copies().max(ares_gpu::FAR_MIN_SLOTS),
+            )?);
+        }
         let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         let kernels = B::Kernels::load(device)?;
         let wide_state = (opts.max_rows > MAX_BATCH)

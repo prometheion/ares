@@ -71,8 +71,11 @@ Used in: crates/quant/src/encode.rs (the encoder of Q2_0 with its search for the
 `q2_0` of tools/mtp_pack.py, at 504b1433); crates/cuda/kernels/q4_select.cuh (the selection of the
 indexer: a block of 1024 threads per row, 8-bit digits, the scores in registers, after
 `block_topk_reg_kernel` and `block_topk_wide_kernel` of engine/src/kernels/cuda/qsa_select.cu, at
-117c554a) and crates/cuda/kernels/q4_indexer.cuh (the block scores of several rows from one read
-of each key, after `block_scores_multi_kernel` of the same file).
+117c554a), crates/cuda/kernels/q4_indexer.cuh (the block scores of several rows from one read
+of each key, after `block_scores_multi_kernel` of the same file) and crates/cuda/kernels/attn_far.cuh
+with crates/cuda/src/attention/far.rs (the copies in VRAM of the far blocks a step reads: the
+resolve with its clock sweep and the copy of the misses, after `kv_stream_resolve` of
+engine/src/kernels/cuda/kv_stream.cu and engine/include/strata/kernels/kv_stream.hpp, at 117c554a).
 
 MIT License
 

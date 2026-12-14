@@ -200,6 +200,7 @@ fn build(
                     exact.ptr(),
                     converted.ptr(),
                     ares_cuda::DevicePtr::NULL,
+                    ares_cuda::DevicePtr::NULL,
                     status.ptr(),
                 )?;
                 if let Some((jobs, n)) = &st.jobs {
@@ -210,6 +211,7 @@ fn build(
                         *n,
                         exact.ptr(),
                         converted.ptr(),
+                        ares_cuda::DevicePtr::NULL,
                         ares_cuda::DevicePtr::NULL,
                         status.ptr(),
                     )?;
@@ -298,6 +300,8 @@ fn time_step(
             exact_pool: layer.exact.ptr(),
             converted_pool: layer.converted.ptr(),
             far_pool: ares_cuda::DevicePtr::NULL,
+            far_map: ares_cuda::DevicePtr::NULL,
+            far_blocks: ares_cuda::DevicePtr::NULL,
             q: q_dev.ptr(),
             gate: None,
             out: out.ptr(),

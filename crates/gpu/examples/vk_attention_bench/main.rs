@@ -133,7 +133,9 @@ mod cuda {
     ) -> Result<()> {
         let far = DevicePtr::NULL;
         // SAFETY: the caller's contract.
-        unsafe { kernels.append(stream, geo, rows, n, k, v, tables, exact, converted, far, status) }
+        unsafe {
+            kernels.append(stream, geo, rows, n, k, v, tables, exact, converted, far, far, status)
+        }
     }
 
     /// The conversion of the backend, with no pages in a far pool.
@@ -150,7 +152,7 @@ mod cuda {
     ) -> Result<()> {
         let far = DevicePtr::NULL;
         // SAFETY: the caller's contract.
-        unsafe { kernels.convert(stream, geo, jobs, n, exact, converted, far, status) }
+        unsafe { kernels.convert(stream, geo, jobs, n, exact, converted, far, far, status) }
     }
 
     fn attend_buffers(
@@ -162,7 +164,18 @@ mod cuda {
         scratch: DevicePtr,
     ) -> AttendBuffers {
         let far_pool = DevicePtr::NULL;
-        AttendBuffers { tables, exact_pool, converted_pool, far_pool, q, gate: None, out, scratch }
+        AttendBuffers {
+            tables,
+            exact_pool,
+            converted_pool,
+            far_pool,
+            far_map: far_pool,
+            far_blocks: far_pool,
+            q,
+            gate: None,
+            out,
+            scratch,
+        }
     }
 
     include!("core.rs");

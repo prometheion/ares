@@ -442,6 +442,20 @@ impl<B: MixtureGpu> Ops for Part<B> {
         // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.
         unsafe {
             let buffers = step_plan.plan.on_device(self.inbox_at(self.f.inbox.plan));
+            // Rows that read lists in place bring the far blocks they pick into the copies
+            // (`blocks/far/copies.rs`); a step that reads a copy of the far slots does not.
+            if stage.is_none() && step_plan.hands.is_some() {
+                let (s, base) = (self.f.s, self.inbox_at(self.f.inbox.plan));
+                let (_, ranges) = step_plan.plan.list_arrays();
+                self.group()?.resolve_far(
+                    &kernels,
+                    env.stream,
+                    &layer,
+                    (buffers.rows(), env.record.dims().n_rows),
+                    (base.offset(ranges), self.at(s.counts), self.f.indexer.list_cap()),
+                    self.tables.ptr(),
+                )?;
+            }
             self.group()?.attend(
                 &kernels,
                 env.stream,

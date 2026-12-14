@@ -125,8 +125,10 @@
 //! costs up to 3e-2, and for the output it is slower than f32 accumulation (those kernels are
 //! not bound by the tensor cores), so they have no such path.
 
+mod far;
 mod plan;
 
+pub use far::{FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters};
 pub use plan::{
     AttnItem, AttnShape, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanConfig, Planner,
 };
@@ -331,6 +333,10 @@ pub struct AttentionKernels {
     /// The direct kernels by head size and the vectors their registers hold.
     direct: Vec<(u32, u32, Function)>,
     merge: Vec<(u32, Function)>,
+    far_resolve: Function,
+    far_copy: Function,
+    far_reset: Function,
+    far_forget: Function,
 }
 
 /// A plan on the device.
@@ -492,6 +498,10 @@ pub struct AttendBuffers {
     pub converted_pool: DevicePtr,
     /// The converted slots of entries with [`FAR_ENTRY`] (null when no entry has it).
     pub far_pool: DevicePtr,
+    /// The copies in VRAM of the far pool's blocks a step reads, [`FarBlocks::map`] and
+    /// [`FarBlocks::blocks`] (null when the layer has none or the step reads them elsewhere).
+    pub far_map: DevicePtr,
+    pub far_blocks: DevicePtr,
     /// `[row][q_heads_of_model][head_dim]` f32, scaled by nothing (the kernel applies `scale`).
     pub q: DevicePtr,
     /// The gate (same layout as `q`), applied as `out * sigmoid(gate)` when present.
@@ -588,6 +598,10 @@ impl AttentionKernels {
             held_vecs,
             direct,
             merge,
+            far_resolve: module.function("ares_attn_far_resolve")?,
+            far_copy: module.function("ares_attn_far_copy")?,
+            far_reset: module.function("ares_attn_far_reset")?,
+            far_forget: module.function("ares_attn_far_forget")?,
         })
     }
 
@@ -640,6 +654,8 @@ impl AttentionKernels {
                     .ptr(buffers.tables)
                     .ptr(buffers.converted_pool)
                     .ptr(buffers.far_pool)
+                    .ptr(buffers.far_map)
+                    .ptr(buffers.far_blocks)
                     .ptr(buffers.q)
                     .ptr(gate)
                     .ptr(buffers.out)
@@ -704,6 +720,8 @@ impl AttentionKernels {
                 .ptr(buffers.exact_pool)
                 .ptr(buffers.converted_pool)
                 .ptr(buffers.far_pool)
+                .ptr(buffers.far_map)
+                .ptr(buffers.far_blocks)
                 .ptr(buffers.q)
                 .ptr(gate)
                 .ptr(buffers.out)
@@ -802,8 +820,10 @@ impl AttentionKernels {
     /// Appends the K and V rows of a step. `rows[i]` says where row `i` goes;
     /// `k` and `v` are `[row][kv_total][head_dim]` f32; `tables` is the u32
     /// entry array the rows' `table` fields index; `far_pool` holds the slots
-    /// of entries with [`FAR_ENTRY`] (null when none has it); `status` is one
-    /// u32 the kernel or-s the `ATTN_STATUS_*` bits into.
+    /// of entries with [`FAR_ENTRY`] (null when none has it) and `far_map` the map of
+    /// their blocks' copies in VRAM ([`FarBlocks::map`], null when there are none), which
+    /// forgets every block written; `status` is one u32 the kernel or-s the `ATTN_STATUS_*`
+    /// bits into.
     ///
     /// # Safety
     ///
@@ -822,6 +842,7 @@ impl AttentionKernels {
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
         geo.check()?;
@@ -836,6 +857,7 @@ impl AttentionKernels {
             .ptr(exact_pool)
             .ptr(converted_pool)
             .ptr(far_pool)
+            .ptr(far_map)
             .u64(geo.config())
             .ptr(status);
         // SAFETY: the caller's contract.
@@ -843,7 +865,8 @@ impl AttentionKernels {
     }
 
     /// Converts exact slots into converted ones: `jobs` is `n_jobs` pairs of u32
-    /// (exact slot, converted slot; with [`FAR_ENTRY`] a slot of `far_pool`).
+    /// (exact slot, converted slot; with [`FAR_ENTRY`] a slot of `far_pool`, whose blocks'
+    /// copies `far_map` forgets, as in [`AttentionKernels::append`]).
     ///
     /// # Safety
     ///
@@ -858,6 +881,7 @@ impl AttentionKernels {
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
         geo.check()?;
@@ -869,6 +893,7 @@ impl AttentionKernels {
             .ptr(exact_pool)
             .ptr(converted_pool)
             .ptr(far_pool)
+            .ptr(far_map)
             .u64(geo.config())
             .ptr(status);
         let slices = convert_slices(n_jobs * geo.kv_heads * 2, self.convert_blocks);

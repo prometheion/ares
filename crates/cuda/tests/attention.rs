@@ -374,6 +374,7 @@ impl DevSeq {
                     pools.exact.ptr(),
                     pools.converted.ptr(),
                     ares_cuda::DevicePtr::NULL,
+                    ares_cuda::DevicePtr::NULL,
                     status.ptr(),
                 )
                 .unwrap();
@@ -435,6 +436,7 @@ impl DevSeq {
                     (jobs.len() / 2) as u32,
                     pools.exact.ptr(),
                     pools.converted.ptr(),
+                    ares_cuda::DevicePtr::NULL,
                     ares_cuda::DevicePtr::NULL,
                     status.ptr(),
                 )
@@ -772,6 +774,8 @@ fn attend_many_q(
         exact_pool: pools.exact.ptr(),
         converted_pool: pools.converted.ptr(),
         far_pool: ares_cuda::DevicePtr::NULL,
+        far_map: ares_cuda::DevicePtr::NULL,
+        far_blocks: ares_cuda::DevicePtr::NULL,
         q: q_dev.ptr(),
         gate: gated.then(|| gate_dev.ptr()),
         out: out_dev.ptr(),
@@ -1197,6 +1201,8 @@ fn attend_planned(
         exact_pool: pools.exact.ptr(),
         converted_pool: pools.converted.ptr(),
         far_pool: ares_cuda::DevicePtr::NULL,
+        far_map: ares_cuda::DevicePtr::NULL,
+        far_blocks: ares_cuda::DevicePtr::NULL,
         q: q_dev.ptr(),
         gate: Some(gate_dev.ptr()),
         out: out_dev.ptr(),
@@ -1605,6 +1611,7 @@ fn a_window_reads_a_swapped_tile_as_if_the_table_named_it() {
                         1,
                         pools.exact.ptr(),
                         pools.converted.ptr(),
+                        ares_cuda::DevicePtr::NULL,
                         ares_cuda::DevicePtr::NULL,
                         status.ptr(),
                     )

@@ -14,12 +14,21 @@
 // A converted entry with bit 30 set lies in the far pool: the same slots in
 // page-locked host memory, which the device reads and writes over its link (the
 // K/V of a context beyond VRAM). Bits 0-29 are then the slot in that pool.
+//
+// The far blocks in VRAM (attn_far.cuh): a layer may keep copies of blocks of 4
+// cells of its far slots in VRAM. `far_map` has 32 ints per far slot, the copy's
+// place for each block of the slot or -1; a copy holds, for each of the H heads,
+// [K rows of the 4 cells][V rows of the 4 cells]. A reader takes a far cell's rows
+// from the copy where the map names one and from the far pool otherwise: the same
+// bytes either way. Every writer of a far slot forgets its copies first.
 #pragma once
 
 #include "attn_codec.cuh"
 
 #define ATTN_CONVERTED_BIT 0x80000000u
 #define ATTN_FAR_BIT 0x40000000u
+#define ATTN_FAR_BLOCK_CELLS 4u
+#define ATTN_FAR_BLOCKS (ATTN_TILE_CELLS / ATTN_FAR_BLOCK_CELLS)
 
 // Where converted slot `slot` (bit 31 cleared) starts: in the pool in VRAM, or in
 // the far pool when bit 30 is set.
@@ -48,6 +57,8 @@ struct AttnGeo {
     int k_rows_off, v_mean_off, v_rows_off;
     int head_c;
     size_t head_e, entry_e, entry_c;
+    int far_head_c;   // bytes of one head of a far block's copy: 4 rows of K, 4 of V
+    size_t far_block_c;  // bytes of a far block's copy: H heads
 };
 
 static __device__ __forceinline__ AttnGeo attn_geo(uint64_t cfg) {
@@ -71,5 +82,27 @@ static __device__ __forceinline__ AttnGeo attn_geo(uint64_t cfg) {
     g.head_e = (size_t)ATTN_TILE_CELLS * 2 * g.D * 2;
     g.entry_e = g.head_e * g.H;
     g.entry_c = (size_t)g.head_c * g.H;
+    g.far_head_c = (int)ATTN_FAR_BLOCK_CELLS * (g.rbk + g.rbv);
+    g.far_block_c = (size_t)g.far_head_c * g.H;
     return g;
+}
+
+// Where the K and V rows of cell `r` (of 128) of converted entry `ent` (bit 31
+// cleared) lie for KV head `h` of the pools: in the copy of its far block in VRAM
+// when the entry is far and `far_map` names one, else in its pool.
+static __device__ __forceinline__ void conv_rows(
+    const AttnGeo& g, const uint8_t* conv_pool, const uint8_t* far_pool, const int* far_map,
+    const uint8_t* far_blocks, uint32_t ent, uint32_t r, int h, const uint8_t*& kp, const uint8_t*& vp) {
+    if ((ent & ATTN_FAR_BIT) && far_map != nullptr) {
+        const int at = __ldg(far_map + (size_t)(ent & ~ATTN_FAR_BIT) * ATTN_FAR_BLOCKS + r / ATTN_FAR_BLOCK_CELLS);
+        if (at >= 0) {
+            const uint8_t* b = far_blocks + (size_t)at * g.far_block_c + (size_t)h * g.far_head_c;
+            kp = b + (size_t)(r % ATTN_FAR_BLOCK_CELLS) * g.rbk;
+            vp = b + (size_t)ATTN_FAR_BLOCK_CELLS * g.rbk + (size_t)(r % ATTN_FAR_BLOCK_CELLS) * g.rbv;
+            return;
+        }
+    }
+    const uint8_t* head = conv_entry(conv_pool, far_pool, ent, g.entry_c) + (size_t)h * g.head_c;
+    kp = head + g.k_rows_off + (size_t)r * g.rbk;
+    vp = head + g.v_rows_off + (size_t)r * g.rbv;
 }
