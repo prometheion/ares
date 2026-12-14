@@ -570,8 +570,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Some(log) = self.log.clone() {
             let (vram_log, balance_log) = (log.clone(), log.clone());
             let books = ram.clone();
-            feed.store
-                .on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink, books.context_kept()))));
+            feed.store.on_shrink(Box::new(move |shrink| {
+                log(&shrink_line(&shrink, books.context_kept()))
+            }));
             let names = ordinals.clone();
             feed.store.on_vram_shrink(Box::new(move |shrink| {
                 vram_log(&vram_shrink_line(&shrink, names.get(shrink.device).copied()))

@@ -249,7 +249,10 @@ fn a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier() {
     let again = e.ask(&one, 10);
     assert_eq!(again.run.text, a.run.text);
     let s = snapshot(&e.rt);
-    assert!(s.counters.ssd.imports_cut <= 2, "the older run was not asked for again and again: {s}");
+    assert!(
+        s.counters.ssd.imports_cut <= 2,
+        "the older run was not asked for again and again: {s}"
+    );
     e.consistent();
 }
 

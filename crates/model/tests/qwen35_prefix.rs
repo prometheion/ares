@@ -880,7 +880,10 @@ fn the_checkpoints_give_their_memory_back_when_the_machine_runs_short() {
         cached.snapshot().checkpoint_ram
     );
     assert_same("the answer after the checkpoints went", &cold, &again);
-    assert!(cached.snapshot().checkpoint_ram <= place, "the floor's places alone while memory is short");
+    assert!(
+        cached.snapshot().checkpoint_ram <= place,
+        "the floor's places alone while memory is short"
+    );
 
     // Memory is free again, and after a while checkpoints are kept again.
     available.store(64 << 30, Ordering::SeqCst);
