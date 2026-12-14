@@ -15,7 +15,7 @@ without a limit that was named.
 | --- | --- | --- |
 | What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the floor of the prompt cache for a model with recurrent state (two checkpoint places, the newest and the one its request resumed from, and with `--cache` 16 pages); with `--cache` the buffers that checkpoints pass through on their way to the drive and back (ordinary memory) | Required | Never gives way. A limit below it is refused at load |
 | K and V of running sequences beyond VRAM (a mixture of experts: every page but page 0, `blocks/far.rs`) | Required, as it is used | Never gives way. It grows in pieces (about 64 MiB over all attention layers) as the sequences reach far pages and shrinks when no page in use lies in a piece; before a step that needs a piece the tier of experts gives what its allowance no longer holds, then the prompt cache all it holds but its two checkpoint places, and when that is not enough one request ends with an error (507) and the model serves on (see "K and V beyond VRAM") |
-| RAM tier of MoE experts | Elastic, the highest | Gets all that is not required, as far as it can use it, and is the last to shrink: it gives pieces back only when the prompt cache has nothing left in RAM |
+| RAM tier of MoE experts | Elastic, the highest | Gets all that is not required, as far as it can use it and its slots spare a step more per byte than the prompt cache's pages (#211: every 64 steps the conductor measures what a byte of the prompt cache spares, `conductor/worth.rs`, and the tier holds its RAM slots worth more, `ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`: by the rank of each slot the plan gave a layer, the heat's share times the experts a layer picks a step as the steps measured them, so the reach does not move with what the tier gave up; until the cache's worth is measured, all it can use), and is the last to shrink: it gives pieces back only when the prompt cache has nothing left in RAM |
 | Staging of the experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up |
 | Prompt cache in RAM (checkpoints of recurrent state, the pages that left the devices, and the K and V beyond VRAM of pages that only the prompt cache holds on the devices) | Elastic, the lowest | Goes first: the far pages only it holds leave the devices first (into RAM when its allowance has room, otherwise nowhere: they never wait for the drive); what the devices or the drive also hold goes at once; what only RAM holds is written to the drive first with `--cache` and goes when it is written, down to the floor above; without `--cache` it goes at once, down to its two checkpoint places. The floor keeps no far pages (#200, 2026-12-06): a conversation whose far pages went reads its history again, or from the drive with `--cache` |
 
@@ -223,9 +223,11 @@ look by look. The users:
   to 20 ms for what is on its way and tries again after the next step
   otherwise; an idle engine gives them up on the watch's thread). A piece is
   a range of addresses whose slots belong to a few layers and hold whatever
-  was read into them, so it is not given up as it lies: every layer of the
-  pool gives slots in proportion to what it has above the two a layer keeps,
-  each layer gives its coldest (the copies of experts that VRAM holds first),
+  was read into them, so it is not given up as it lies: the layers of the
+  pool give the slots worth least per byte, by the rank of each layer's last
+  slot (#211, `ExpertStore::ram_slot_worth`; without heat every layer in
+  proportion to what it has above the two a layer keeps), each layer its
+  coldest (the copies of experts that VRAM holds first),
   and the experts that lie in the piece and stay are copied into the slots
   that were given (`expert_store/elastic.rs`; the bookkeeping, `Tier::vacate`,
   is the one the loans of VRAM to a step's scratch use). The driver's unlock waits for

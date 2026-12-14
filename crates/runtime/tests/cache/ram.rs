@@ -92,6 +92,27 @@ fn a_conversation_resumes_from_ram_after_the_devices_gave_it_up() {
     e.consistent();
 }
 
+/// What a byte of the prompt cache in RAM spares a step is measured while the engine runs and
+/// told to its RAM books (#211): the pages prompts took back from RAM, times what computing a
+/// page again costs by the price of a step, over the bytes the cache holds there. Before a page
+/// came back it is worth nothing.
+#[test]
+fn the_prompt_cache_in_ram_is_worth_its_pages_that_came_back() {
+    let model = model();
+    let ram = PinnedRam::new(1 << 30);
+    let books = ram.clone();
+    let e = engine_with(&model, config(32, 64, None), move |host| host.with_ram(books));
+    let (one, two) = (text_of(1, 300), text_of(2, 300));
+    let a = e.ask(&one, 80);
+    e.ask(&two, 10);
+    assert_eq!(ram.cache_worth(), 0.0, "no page came back yet");
+    let second = format!("{one}{}{}", a.run.text, text_of(3, 40));
+    e.ask(&second, 80);
+    let s = snapshot(&e.rt);
+    assert!(s.counters.ram.pages_read > 0, "{s}");
+    assert!(ram.cache_worth() > 0.0, "the pages that came back are worth something: {s}");
+}
+
 #[test]
 fn nothing_is_written_while_ram_holds_a_conversation_and_all_of_it_when_the_engine_ends() {
     let dir = TempDir::new("held");

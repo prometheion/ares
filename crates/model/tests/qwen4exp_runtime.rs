@@ -904,12 +904,30 @@ fn start_near(
 fn start_near_serving(
     path: &std::path::Path,
     placement: Placement,
-    (rows, own): (u32, u32),
+    rows: (u32, u32),
     kv: CacheFormat,
     near: Option<u32>,
     serve: Serve,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+    start_near_on(open_devices(placement), path, placement, rows, kv, near, serve, CELLS)
+}
+
+/// [`start_near_serving`] on `devices` of any backend, the ones `placement` names, with
+/// sequences of up to `cells` cells.
+#[allow(clippy::too_many_arguments)]
+fn start_near_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    placement: Placement,
+    (rows, own): (u32, u32),
+    kv: CacheFormat,
+    near: Option<u32>,
+    serve: Serve,
+    cells: u32,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
@@ -917,9 +935,10 @@ fn start_near_serving(
     opts.part.own_rows = own;
     opts.part.near_pages = near;
     opts.part.kv = (kv, kv);
+    opts.part.cells = cells;
     opts.serve = serve;
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap());
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
@@ -1054,7 +1073,7 @@ fn k_and_v_beyond_vram_change_no_token() {
 }
 
 /// Fills the tiers as [`warm`] does; whether every expert has a slot in VRAM.
-fn fill_every_slot(model: &Qwen4Exp) -> bool {
+fn fill_every_slot<B: MixtureGpu>(model: &Qwen4Exp<B>) -> bool {
     let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
@@ -1063,6 +1082,56 @@ fn fill_every_slot(model: &Qwen4Exp) -> bool {
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     model.take_store_stats();
     vram_slots >= model.config().n_layer * model.config().experts().count
+}
+
+/// [`k_and_v_beyond_vram_change_no_token`] on one Vulkan device (`ARES_TEST_VULKAN`): each
+/// locked piece of the far pool is an import at an address of its own there, which the shaders
+/// find through a table of the pieces (`ares_vulkan::FarTable`). In steps of the decode kernels
+/// (Vulkan has no many-row expert kernels), with K and V in `q8` (rows written straight into the
+/// far pool) and `q6` (tiles converted into it), and every expert in a slot, a prompt of three
+/// pages answers token for token as with every page in VRAM, as CUDA's far pool does; and so
+/// does a prompt of twelve pages, whose far pages lie in several pieces of the pool.
+#[test]
+fn k_and_v_beyond_vram_change_no_token_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    for (tokens, cells) in [(300, CELLS), (1500, 2048)] {
+        let prompt = prompt(tokens, 7);
+        let reference = (tokens == 300).then(|| reference_answer_at(&gguf_path(1), &prompt, 16));
+        for kv in [CacheFormat::Q8, CacheFormat::Q6] {
+            let mut answers = Vec::new();
+            for near in [None, Some(1)] {
+                let (runtime, model) = start_near_on(
+                    vec![device.clone()],
+                    &gguf_path(1),
+                    Placement::One,
+                    (MAX_ROWS, 0),
+                    kv,
+                    near,
+                    Serve::Measured,
+                    cells,
+                );
+                let _ = ask(&runtime, 1, &prompt, 24);
+                assert!(fill_every_slot(&model), "every expert has a slot on one device");
+                let got = ask(&runtime, 2, &prompt, 24);
+                assert_nothing_missed(&model, "the answer with filled tiers");
+                runtime.shutdown();
+                answers.push(got);
+            }
+            eprintln!(
+                "FAR on Vulkan, a prompt of {tokens}, K and V {kv:?}: {} of {} tokens as with \
+                 every page in VRAM{}",
+                leading(&answers[0], &answers[1]),
+                answers[0].len(),
+                reference.as_ref().map_or(String::new(), |r| format!(
+                    ", {} of {} as the reference",
+                    leading(&answers[1], r),
+                    r.len()
+                ))
+            );
+            assert_eq!(answers[1], answers[0], "Vulkan, a prompt of {tokens}, K and V {kv:?}");
+        }
+    }
 }
 
 /// A prompt read in slices of up to 64 rows, on the many-row kernels, with every expert
@@ -1432,6 +1501,41 @@ fn a_sequence_that_starts_beyond_vram_answers_as_in_vram() {
     }
 }
 
+/// [`a_sequence_that_starts_beyond_vram_answers_as_in_vram`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`): a sequence that begins on a far page, and the cache's copy of a page
+/// into a far page, which on Vulkan goes to the piece's own address (`ares_gpu::FarTable::slot`).
+#[test]
+fn a_sequence_that_starts_beyond_vram_answers_as_in_vram_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let (first, next) = (prompt(300, 7), prompt(40, 11));
+    let shared: Vec<u32> = first[..50].iter().copied().chain(prompt(30, 13)).collect();
+    let mut answers = Vec::new();
+    for near in [None, Some(1)] {
+        let (runtime, model) = start_passing_near_on(
+            vec![device.clone()],
+            &gguf_path(1),
+            Placement::One,
+            0,
+            MAX_ROWS,
+            near,
+            RuntimeConfig::default(),
+        );
+        let _ = ask(&runtime, 1, &first, 8);
+        assert!(fill_every_slot(&model), "every expert has a slot on one device");
+        let mut got = ask(&runtime, 2, &next, 16);
+        got.extend(ask(&runtime, 3, &shared, 16));
+        runtime.shutdown();
+        answers.push(got);
+    }
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    eprintln!(
+        "FAR START on Vulkan: {} of {} tokens as with every page in VRAM",
+        leading(&answers[1], &answers[0]),
+        answers[0].len()
+    );
+    assert_eq!(answers[1], answers[0]);
+}
+
 /// [`start_passing`] on 16 pages with the K and V of the pages from `near` on in host memory.
 fn start_passing_near(
     path: &std::path::Path,
@@ -1454,6 +1558,22 @@ fn start_passing_near_with(
     config: RuntimeConfig,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
+    start_passing_near_on(devices, path, placement, pass_rows, own, near, config)
+}
+
+/// [`start_passing_near_with`] on `devices` of any backend, the ones `placement` names.
+fn start_passing_near_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    placement: Placement,
+    pass_rows: u32,
+    own: u32,
+    near: Option<u32>,
+    config: RuntimeConfig,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
@@ -3696,7 +3816,19 @@ fn drafts_change_no_token_in_any_placement() {
 /// host memory, as a mixture is served where no page pays to stay in VRAM (`plan::near_pages`
 /// in `ares-server`).
 fn start_far(seed: u64, placement: Placement, draft: bool) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+    start_far_on(open_devices(placement), seed, placement, draft)
+}
+
+/// [`start_far`] on `devices` of any backend, the ones `placement` names.
+fn start_far_on<D: GpuDevice>(
+    devices: Vec<D>,
+    seed: u64,
+    placement: Placement,
+    draft: bool,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
@@ -3732,57 +3864,78 @@ fn drafts_with_the_blocks_k_and_v_in_ram_change_no_token() {
     if !enabled() {
         return;
     }
-    let first = prompt(300, 7);
     let mut failures = Vec::new();
     for placement in placements() {
-        let mut replies = Vec::new();
-        for draft in [false, true] {
-            let (runtime, model) = start_far(2, placement, draft);
-            warm(&model);
-            let answer = ask(&runtime, 1, &first, 40);
-            let again = ask(&runtime, 2, &first, 40);
-            let mut next = first.clone();
-            next.extend_from_slice(&answer);
-            next.extend(prompt(20, 9));
-            let resumed = ask(&runtime, 3, &next, 40);
-            assert_nothing_missed(&model, "the answers with filled tiers");
-            let counters = runtime.snapshot().expect("the runtime is running").counters;
-            runtime.shutdown();
-            eprintln!(
-                "FAR MTP {placement:?}, drafts {draft}: {}, {} and {} tokens; draft rows {}, \
-                 accepted {}, rejected {}, the block made {} links; prefix hits {}, rows \
-                 replayed {}",
-                answer.len(),
-                again.len(),
-                resumed.len(),
-                counters.draft_rows,
-                counters.drafts_accepted,
-                counters.drafts_rejected,
-                counters.model_draft_links,
-                counters.prefix_hits,
-                counters.replay_rows,
-            );
-            assert!(answer.len() > 12, "{placement:?}: the answer is {} tokens", answer.len());
-            assert!(counters.prefix_hits >= 2, "{placement:?}: a turn found no prefix");
-            if draft {
-                assert!(counters.model_draft_links > 0, "{placement:?}: the block drafted nothing");
-                assert!(counters.drafts_accepted > 0, "{placement:?}: no draft was accepted");
-                assert!(counters.drafts_rejected > 0, "{placement:?}: no draft was rejected");
-            }
-            replies.push([answer, again, resumed]);
-        }
-        for (i, what) in
-            ["the first turn", "the same prompt again", "the next turn"].iter().enumerate()
-        {
-            let (plain, drafted) = (&replies[0][i], &replies[1][i]);
-            if plain != drafted {
-                failures.push(format!(
-                    "{placement:?}: {what} with drafts is {drafted:?} and not {plain:?}"
-                ));
-            }
-        }
+        failures.extend(far_drafts_change_no_token(&format!("{placement:?}"), |draft| {
+            start_far(2, placement, draft)
+        }));
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// [`drafts_with_the_blocks_k_and_v_in_ram_change_no_token`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`), whose far pool the shaders read through a table of its pieces: the
+/// block's far pool too.
+#[test]
+fn drafts_with_the_blocks_k_and_v_in_ram_change_no_token_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let failures = far_drafts_change_no_token("Vulkan", |draft| {
+        start_far_on(vec![device.clone()], 2, Placement::One, draft)
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The replies of a model `start` opens (with its MTP block when asked) with page 0 alone in
+/// VRAM, without drafts and with: what differs.
+fn far_drafts_change_no_token<B: MixtureGpu>(
+    what: &str,
+    start: impl Fn(bool) -> (Runtime, Arc<Qwen4Exp<B>>),
+) -> Vec<String> {
+    let first = prompt(300, 7);
+    let mut failures = Vec::new();
+    let mut replies = Vec::new();
+    for draft in [false, true] {
+        let (runtime, model) = start(draft);
+        warm(&model);
+        let answer = ask(&runtime, 1, &first, 40);
+        let again = ask(&runtime, 2, &first, 40);
+        let mut next = first.clone();
+        next.extend_from_slice(&answer);
+        next.extend(prompt(20, 9));
+        let resumed = ask(&runtime, 3, &next, 40);
+        assert_nothing_missed(&model, "the answers with filled tiers");
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.shutdown();
+        eprintln!(
+            "FAR MTP {what}, drafts {draft}: {}, {} and {} tokens; draft rows {}, accepted {}, \
+             rejected {}, the block made {} links; prefix hits {}, rows replayed {}",
+            answer.len(),
+            again.len(),
+            resumed.len(),
+            counters.draft_rows,
+            counters.drafts_accepted,
+            counters.drafts_rejected,
+            counters.model_draft_links,
+            counters.prefix_hits,
+            counters.replay_rows,
+        );
+        assert!(answer.len() > 12, "{what}: the answer is {} tokens", answer.len());
+        assert!(counters.prefix_hits >= 2, "{what}: a turn found no prefix");
+        if draft {
+            assert!(counters.model_draft_links > 0, "{what}: the block drafted nothing");
+            assert!(counters.drafts_accepted > 0, "{what}: no draft was accepted");
+            assert!(counters.drafts_rejected > 0, "{what}: no draft was rejected");
+        }
+        replies.push([answer, again, resumed]);
+    }
+    for (i, turn) in ["the first turn", "the same prompt again", "the next turn"].iter().enumerate()
+    {
+        let (plain, drafted) = (&replies[0][i], &replies[1][i]);
+        if plain != drafted {
+            failures.push(format!("{what}: {turn} with drafts is {drafted:?} and not {plain:?}"));
+        }
+    }
+    failures
 }
 
 /// The log-probability `probs` reports for `token`: its own or an alternative's.

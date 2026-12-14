@@ -34,7 +34,8 @@ changes the same files.
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
   on CUDA, and on one Vulkan device or several split by layers, with its experts beyond VRAM
   handed over by a split of the step at each layer's experts (steps of up to eight rows, K and V
-  in VRAM, the MTP block but no DFlash drafter; the server loads it there, [vulkan.md](vulkan.md)).
+  beyond the near pages in page-locked RAM as on CUDA, the MTP block but no DFlash drafter; the
+  server loads it there, [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 
@@ -75,7 +76,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
 | Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline. One route rule since step 9 (`ares_cuda::Route::between`): peer writes with peer access, page-locked host memory without, in both (the mixture's mailbox and relay, `mixture/part/mailbox.rs`) |
 | Profile of a step's kernels | `part/profile.rs` (6 phases) | `part.rs` (8 phases) | One since step 9: `pipeline/profile.rs` (`Profile<N>`, `Marks<B, N>`); the phases are each pipeline's table |
-| K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
+| K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far, by value per byte against the expert slots, #211) is the mixture's alone today |
 | The RAM books | `Model::pinned_ram`: the embedding table, the text; checkpoints | the expert tier, far pages, the n-gram table, checkpoints (`runtime/parts.rs`, `feed.rs`) | Pipeline in a model |
 | Drafting: MTP | `mtp.rs` (`Mtp`, `PartLayer` for `blocks/mtp.rs`) | `mtp.rs` (`MtpBlock`, `BlockLayer` for `blocks/mtp.rs`), `part/mtp.rs` | Shared driver, two adapters. The adapter is the architecture's layer; where the block lives and what it costs is the pipeline's |
 | Drafting: DFlash | `part/dflash.rs` | `part/dflash.rs` | The hooks are one since step 9 (`pipeline/dflash.rs`: `Hooks`, begin, tap, inject, no pass, the pass's two halves); each part says where its residual is, how a token's row is decoded and its draft head |
@@ -353,8 +354,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
     by a split of the step at each layer's experts (#214, chunk F2; uploads and the CPU's share,
     `experts_*_change_nothing_on_vulkan`), split by layers over Vulkan devices
     (`every_layer_matches_the_reference_on_vulkan_devices_split_by_layers`), with the MTP block;
-    *left*: the host gate on unified memory, many-row expert kernels, K and V beyond VRAM. The
-    server's load runs it on one Vulkan device or split by layers over several (chunk F2).
+    *left*: the host gate on unified memory, many-row expert kernels. The server's load runs
+    it on one Vulkan device or split by layers over several (chunk F2), with K and V beyond
+    VRAM in the far pool (chunk I, [vulkan.md](vulkan.md)).
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
@@ -379,8 +381,25 @@ green; a step that moves code changes no arithmetic and no order of launches.
     rest as the other tiers give it up, `DeviceRegion::within`; models without a part of
     their own share the server's RAM limit, `Machine::set_cap`); two mixtures loaded at once
     in one process, sharing the pool and answering in turn with no load between
-    (`server/tests/real_two_mixtures.rs`). The rule across models by value per byte is
-    chunk I's.
+    (`server/tests/real_two_mixtures.rs`). The rule across models by value per byte: done in
+    chunk I (#211, `expert_store/pool.rs`'s `by_worth`).
+15. **#211, one placement by value per byte** (chunk I): `ares_runtime::worth` prices what a
+    byte of each place spares a step (an expert's picks times the tier below, a page of K and V
+    in VRAM by the cells a row reads of it, the prompt cache's pages by their hits and the
+    recompute); the load chooses the near pages against the coldest slots of every layer from
+    the usage profile (each layer's slots at its own expert size) and logs why per device, and
+    the store's split per layer follows the load; the store moves VRAM slots between layers by
+    that value, plans the tier in RAM past what VRAM holds and, every 64 steps, gives the
+    prompt cache the RAM slots whose rank is worth less (the experts a layer picks a step
+    measured, so steps of several rows count); the pool
+    divides across models by it. With no profile the rules before hold. *Left*: near pages per
+    layer (the kernels take one far bit per page for all layers), the locality of the
+    indexer's picks measured while running (a page counts as read evenly), near pages moving at
+    run time (they are fixed at load: the far pool's slots are `page - near`), the store planned
+    with the usage profile at open (it opens with an even split, `StorePlan::new(.., None)` in
+    `parts.rs`, and the rebalance moves it to the profile's while the model runs), K and V on the
+    SSD (#210). The dense pipeline keeps K and V in VRAM (Q9 not built): it places only the
+    prompt cache in RAM, behind its required memory, as before.
 
 ### Qwen4 dense
 

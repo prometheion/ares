@@ -131,6 +131,19 @@ impl crate::Stream<Cuda> for ares_cuda::Stream {
         // SAFETY: as above.
         Ok(unsafe { ares_cuda::Stream::copy_any(self, dst, src, len) }?)
     }
+
+    /// Page-locked host memory is at its host address for a CUDA device.
+    unsafe fn copy_any_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()> {
+        let dst = DevicePtr::NULL.offset(dst as u64);
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Stream::copy_any(self, dst, src, len) }?)
+    }
+
+    unsafe fn copy_any_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
+        let src = DevicePtr::NULL.offset(src as u64);
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Stream::copy_any(self, dst, src, len) }?)
+    }
 }
 
 impl crate::Event<Cuda> for ares_cuda::Event {
@@ -892,7 +905,6 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         p: DevicePtr,
         x: DevicePtr,
         slot: PushSlot,
-        own_first: bool,
         n_rows: u32,
         d: u32,
         norm: MergeNorm,
@@ -901,7 +913,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::merge_push(
-                self, stream, form, p, x, slot, own_first, n_rows, d, norm, eps,
+                self, stream, form, p, x, slot, n_rows, d, norm, eps,
             )
         }?)
     }

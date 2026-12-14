@@ -12,9 +12,10 @@
 //! There are three ways for a partial to cross, and the mesh picks the
 //! fastest that applies:
 //!
-//! - **Push** (two devices with peer access, sums up to [`PUSH_MAX_VALUES`]):
-//!   one kernel per device writes its partial straight into the other
-//!   device's memory, waits for the other's, and adds. No copy, no event.
+//! - **Push** (devices with peer access between every two, sums up to
+//!   [`PUSH_MAX_VALUES`]): one kernel per device writes its partial straight
+//!   into every other device's memory, waits for the others', and adds them
+//!   in device order. No copy, no event.
 //! - **Peer copy** (peer access, any size or number of devices): each device
 //!   pulls the others' partials over PCIe with the copy engine.
 //! - **Host**: through a page-locked host buffer.
@@ -61,19 +62,30 @@ pub const PUSH_MAX_ROWS: u32 = 64;
 const STAGE_CHUNK: usize = 512 << 10;
 
 /// Where one device's kernel of a pushed sum writes and reads: see
-/// [`Mesh::push`] and `kernels/layer_merge.cuh`.
+/// [`Mesh::push`], `kernels/push_peer.cuh` and `kernels/layer_merge.cuh`.
+///
+/// A device of N has a receive area of N - 1 regions and N - 1 groups of
+/// flags, one per other device in device order; device `s` writes into
+/// region `s < r ? s : s - 1` of device `r`.
 #[derive(Clone, Copy, Debug)]
 pub struct PushSlot {
-    /// The peer's receive area for this sum (peer memory: write only).
-    pub peer_recv: DevicePtr,
-    /// The peer's flags, [`PUSH_MAX_ROWS`] of them (peer memory: write only).
-    pub peer_flags: DevicePtr,
-    /// This device's receive area for this sum.
+    /// The other devices, in device order: on this device, `n_peers` pairs of
+    /// pointers (`AresPushPeer` of `push_peer.cuh`), this device's region of
+    /// that device's receive area for this sum and its group of that device's
+    /// flags (peer memory: write only).
+    pub peers: DevicePtr,
+    /// This device's receive area for this sum: `n_peers` regions of `bytes`.
     pub own_recv: DevicePtr,
-    /// This device's flags.
+    /// This device's flags: `n_peers` groups of `n_flags`.
     pub own_flags: DevicePtr,
-    /// The bytes of a receive area.
+    /// The bytes of a region, which is also what one device may write.
     pub bytes: u64,
+    /// The flags of a group: at least [`PUSH_MAX_ROWS`].
+    pub n_flags: u32,
+    /// The other devices: one less than the devices of the mesh.
+    pub n_peers: u32,
+    /// This device's place in the device order.
+    pub rank: u32,
     /// The number of this sum.
     pub token: u32,
 }
@@ -88,20 +100,33 @@ pub enum Route {
 }
 
 impl Route {
-    /// The route of `devices`, the one rule of every exchange between devices (the mesh's sums,
-    /// the mixture's exchange of two devices on every layer): directly when every pair has peer
-    /// access both ways, otherwise through page-locked host memory. One device has no route to
-    /// take; it is given the host's.
+    /// The route of `devices`, the one rule of every exchange among all of them (the mesh's
+    /// sums and slots, the mixture's exchange of the devices on every layer): directly when
+    /// every pair has peer access both ways ([`Route::pair`]), otherwise through page-locked
+    /// host memory. One device has no route to take; it is given the host's.
     pub fn between(devices: &[Device]) -> Result<Self> {
         let mut all_peers = devices.len() > 1;
         for a in devices {
             for b in devices {
-                if a.ordinal() != b.ordinal() && !peer_access(a.ordinal(), b.ordinal())?.0 {
+                if Route::pair(a, b)? == Route::Host {
                     all_peers = false;
                 }
             }
         }
         Ok(if all_peers { Route::Peer } else { Route::Host })
+    }
+
+    /// The route between two devices: directly when each has peer access to the other's
+    /// memory, otherwise through page-locked host memory. A device is its own peer. What
+    /// goes from one device to one other (a [`Lane`] of a split by layers) takes the route of
+    /// its pair, so that three cards of which two reach each other directly use that link.
+    pub fn pair(a: &Device, b: &Device) -> Result<Self> {
+        let (a, b) = (a.ordinal(), b.ordinal());
+        Ok(if a == b || (peer_access(a, b)?.0 && peer_access(b, a)?.0) {
+            Route::Peer
+        } else {
+            Route::Host
+        })
     }
 }
 
@@ -125,14 +150,26 @@ impl Staging {
     }
 }
 
-/// What the push kernel needs on a device: where the peer writes.
+/// The flags of one group of a push: one per kernel block of
+/// [`Mesh::sum_f32`] or per row of [`Mesh::push`].
+const PUSH_FLAGS: u32 =
+    if SUM_PEER_BLOCKS > PUSH_MAX_ROWS { SUM_PEER_BLOCKS } else { PUSH_MAX_ROWS };
+
+/// The bytes of one entry of a push's table of peers (`AresPushPeer`).
+const PUSH_PEER_BYTES: usize = 16;
+
+/// What the push kernel needs on a device: where the others write, and where
+/// it writes on them.
 struct PushTarget {
-    /// Two slots of `push_values` f32 values; consecutive sums alternate, so
-    /// the peer can write the next sum while this device still reads the last.
+    /// Two slots of N - 1 regions of `push_values` f32 values, one region per
+    /// other device; consecutive sums alternate between the slots, so the
+    /// others can write the next sum while this device still reads the last.
     recv: DeviceBuffer,
-    /// One token per kernel block of [`Mesh::sum_f32`] or per row of
-    /// [`Mesh::push`].
+    /// N - 1 groups of [`PUSH_FLAGS`] tokens, one group per other device.
     flags: DeviceBuffer,
+    /// Per slot, the table of the other devices (`AresPushPeer`, N - 1 each):
+    /// this device's region and flags on each of them.
+    peers: DeviceBuffer,
 }
 
 /// What the slots of a mesh need on one device.
@@ -181,10 +218,50 @@ struct Member {
     pulled: Event,
 }
 
+/// The region of device `from` in the receive area (and its group of flags)
+/// of device `to`: the others in device order (`ares_push_region` of
+/// `kernels/push_peer.cuh`).
+fn push_region(from: usize, to: usize) -> usize {
+    if from < to { from } else { from - 1 }
+}
+
+/// Writes every member's tables of the others (`AresPushPeer` of
+/// `kernels/push_peer.cuh`): per slot of two, for each other device in device
+/// order, where in its receive area and its flags this member writes.
+/// `region_bytes` are the bytes of a region.
+fn write_push_tables(members: &[Member], region_bytes: u64) -> Result<()> {
+    let n_peers = members.len() - 1;
+    for rank in 0..members.len() {
+        let mut table = Vec::with_capacity(2 * n_peers * PUSH_PEER_BYTES);
+        for parity in 0..2u64 {
+            for other in (0..members.len()).filter(|o| *o != rank) {
+                let target = members[other].push.as_ref().expect("every member has push targets");
+                let region = push_region(rank, other) as u64;
+                let recv =
+                    target.recv.ptr().offset((parity * n_peers as u64 + region) * region_bytes);
+                let flags = target.flags.ptr().offset(region * u64::from(PUSH_FLAGS) * 4);
+                table.extend_from_slice(&recv.as_raw().to_le_bytes());
+                table.extend_from_slice(&flags.as_raw().to_le_bytes());
+            }
+        }
+        members[rank]
+            .push
+            .as_ref()
+            .expect("every member has push targets")
+            .peers
+            .write(0, &table)?;
+    }
+    Ok(())
+}
+
 /// A group of devices that exchange partial results.
 pub struct Mesh {
     members: Vec<Member>,
+    /// The route of the exchanges among all devices.
     route: Route,
+    /// The route of each pair, `count * count`, by the index of the device
+    /// that sends and then the one that receives: for the lanes.
+    pairs: Vec<Route>,
     max_values: u32,
     push_values: u32,
     /// The bytes of a slot; the slots themselves are in the members.
@@ -206,14 +283,45 @@ impl std::fmt::Debug for Mesh {
 
 impl Mesh {
     /// A mesh over `devices` for sums of up to `max_values` f32 values, on the
-    /// fastest route all of them support.
+    /// fastest route all of them support ([`Route::between`]); its lanes take
+    /// the route of their pair ([`Route::pair`]).
     pub fn new(devices: &[Device], max_values: u32) -> Result<Self> {
-        Self::with_route(devices, max_values, Route::between(devices)?)
+        let mut pairs = Vec::with_capacity(devices.len() * devices.len());
+        for a in devices {
+            for b in devices {
+                pairs.push(Route::pair(a, b)?);
+            }
+        }
+        Self::with_pairs(devices, max_values, pairs)
     }
 
-    /// A mesh on a given route. [`Route::Peer`] fails when a pair of devices
-    /// has no peer access.
+    /// A mesh whose pair `(a, b)` takes `pairs[a * count + b]` (`count` the
+    /// devices): for a machine whose links are known, and for tests. Its
+    /// exchanges among all devices go directly when every pair does.
+    pub fn with_pairs(devices: &[Device], max_values: u32, pairs: Vec<Route>) -> Result<Self> {
+        if pairs.len() != devices.len() * devices.len() {
+            return Err(Error::Invalid {
+                what: "mesh",
+                detail: format!("{} routes for {} devices", pairs.len(), devices.len()),
+            });
+        }
+        let route = if devices.len() > 1 && pairs.iter().all(|r| *r == Route::Peer) {
+            Route::Peer
+        } else {
+            Route::Host
+        };
+        Self::build(devices, max_values, route, pairs)
+    }
+
+    /// A mesh on a given route, for every exchange and every lane.
+    /// [`Route::Peer`] fails when a pair of devices has no peer access.
     pub fn with_route(devices: &[Device], max_values: u32, route: Route) -> Result<Self> {
+        Self::build(devices, max_values, route, vec![route; devices.len() * devices.len()])
+    }
+
+    /// A mesh whose exchanges among all devices take `route` and whose pair
+    /// `(a, b)` takes `pairs[a * count + b]`.
+    fn build(devices: &[Device], max_values: u32, route: Route, pairs: Vec<Route>) -> Result<Self> {
         if devices.is_empty() || max_values == 0 {
             return Err(Error::Invalid {
                 what: "mesh",
@@ -221,36 +329,37 @@ impl Mesh {
             });
         }
         let max_bytes = u64::from(max_values) * 4;
-        if route == Route::Peer {
-            for a in devices {
-                for b in devices {
-                    if a.ordinal() != b.ordinal() {
-                        a.enable_peer_access(b)?;
-                    }
+        let count = devices.len();
+        for (i, a) in devices.iter().enumerate() {
+            for (j, b) in devices.iter().enumerate() {
+                if a.ordinal() != b.ordinal()
+                    && (route == Route::Peer || pairs[i * count + j] == Route::Peer)
+                {
+                    a.enable_peer_access(b)?;
                 }
             }
         }
-        let push_values = if route == Route::Peer && devices.len() == 2 {
+        let push_values = if route == Route::Peer && devices.len() >= 2 {
             max_values.min(PUSH_MAX_VALUES)
         } else {
             0
         };
         let others = devices.len().saturating_sub(1).max(1) as u64;
+        let group_flags = PUSH_FLAGS as usize * (others as usize);
         let members = devices
             .iter()
             .map(|device| {
                 let push = if push_values > 0 {
-                    let n_flags = SUM_PEER_BLOCKS.max(PUSH_MAX_ROWS) as usize;
-                    let flags = DeviceBuffer::new(device, n_flags as u64 * 4)?;
-                    flags.write(0, &vec![0u8; n_flags * 4])?;
-                    let recv = DeviceBuffer::new(device, 2 * u64::from(push_values) * 4)?;
-                    Some(PushTarget { recv, flags })
+                    let flags = DeviceBuffer::new(device, group_flags as u64 * 4)?;
+                    flags.write(0, &vec![0u8; group_flags * 4])?;
+                    let recv = DeviceBuffer::new(device, 2 * others * u64::from(push_values) * 4)?;
+                    let peers = DeviceBuffer::new(device, 2 * others * PUSH_PEER_BYTES as u64)?;
+                    Some(PushTarget { recv, flags, peers })
                 } else {
                     None
                 };
                 let escape = if push.is_some() {
-                    let n_flags = SUM_PEER_BLOCKS.max(PUSH_MAX_ROWS) as usize;
-                    Some(Mutex::new(Escape::new(device, n_flags)?))
+                    Some(Mutex::new(Escape::new(device, group_flags)?))
                 } else {
                     None
                 };
@@ -270,8 +379,11 @@ impl Mesh {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if push_values > 0 {
+            write_push_tables(&members, u64::from(push_values) * 4)?;
+        }
         let tokens = devices.iter().map(|_| AtomicU32::new(0)).collect();
-        Ok(Self { members, route, max_values, push_values, slot_bytes: 0, tokens })
+        Ok(Self { members, route, pairs, max_values, push_values, slot_bytes: 0, tokens })
     }
 
     /// Gives the mesh `slots` slots for parcels of up to `slot_bytes` bytes:
@@ -315,8 +427,16 @@ impl Mesh {
         Ok(self)
     }
 
+    /// The route of the exchanges among all devices: the sums and the slots.
     pub fn route(&self) -> Route {
         self.route
+    }
+
+    /// The route from device `from` to device `to` (indices in the order the
+    /// mesh was built with): the one of their [`Lane`]s.
+    pub fn pair_route(&self, from: usize, to: usize) -> Route {
+        let count = self.members.len();
+        self.pairs.get(from * count + to).copied().unwrap_or(self.route)
     }
 
     pub fn devices(&self) -> impl Iterator<Item = &Device> {
@@ -358,6 +478,44 @@ impl Mesh {
             // SAFETY: the escape was made for as many flags as the member has
             // (one u32 per kernel block or row), which live as long as it.
             unsafe { escape.write(push.flags.ptr(), ahead)? };
+        }
+        Ok(())
+    }
+
+    /// Enqueues on `stream` the sum of device `d`'s partial `own` and the
+    /// others' partials in its inbox, in device order (`((p0 + p1) + p2) + ...`,
+    /// as the push kernels add), into `out`: every device adds the same
+    /// values in the same order and so gets the bitwise same sum. The region
+    /// of the first other device holds the sum until the last add, which
+    /// alone writes `out`, so `out` may be `own`.
+    ///
+    /// # Safety
+    ///
+    /// `own` and `out` must address `n` f32 values on device `d`, and the
+    /// inbox the others' partials of this sum, once the work enqueued on
+    /// `stream` so far has run.
+    unsafe fn add_in_order(
+        &self,
+        d: usize,
+        stream: &Stream,
+        own: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        let member = &self.members[d];
+        let count = self.members.len();
+        let slot = u64::from(self.max_values) * 4;
+        let value = |r: usize| {
+            if r == d { own } else { member.inbox.ptr().offset(push_region(r, d) as u64 * slot) }
+        };
+        let sum = member.inbox.ptr();
+        for r in 1..count {
+            let to = if r + 1 == count { out } else { sum };
+            let from = if r == 1 { value(0) } else { sum };
+            // SAFETY: all ranges hold `n` values on this device; `own` is
+            // written only by the last add, which reads it at most at the
+            // same places.
+            unsafe { member.kernels.add_to_f32(stream, to, from, value(r), n)? };
         }
         Ok(())
     }
@@ -449,33 +607,16 @@ impl Mesh {
         }
 
         if self.route == Route::Peer && n <= self.push_values {
-            // One kernel per device. Each writes into the other's receive
-            // slot and flags, then waits on its own.
-            let token = self.tokens[0].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            self.tokens[1].fetch_add(1, Ordering::Relaxed);
-            let slot_offset = u64::from(token % 2) * u64::from(self.push_values) * 4;
-            for d in 0..2 {
-                let own = self.members[d].push.as_ref().expect("push route has targets");
-                let peer = self.members[1 - d].push.as_ref().expect("push route has targets");
-                // SAFETY: the receive buffers hold two slots of
-                // `push_values >= n` values and the flags one value per
-                // block, on this device and on its peer, to which it has
-                // peer access; the peer's half with the same token is
-                // enqueued in this same loop. Data ranges are the caller's
-                // guarantee.
-                unsafe {
-                    self.members[d].kernels.sum_peer_f32(
-                        streams[d],
-                        partials[d],
-                        outs[d],
-                        peer.recv.ptr().offset(slot_offset),
-                        peer.flags.ptr(),
-                        own.recv.ptr().offset(slot_offset),
-                        own.flags.ptr(),
-                        n,
-                        token,
-                    )?;
-                }
+            // One kernel per device. Each writes into every other device's
+            // receive region and flags, then waits on its own.
+            for (d, member) in self.members.iter().enumerate() {
+                let slot = self.push(d).expect("push route has targets");
+                // SAFETY: the receive regions hold `push_values >= n` values
+                // and the flags one value per block, on this device and on
+                // the others, to which it has peer access; the others' parts
+                // with the same token are enqueued in this same loop. Data
+                // ranges are the caller's guarantee.
+                unsafe { member.kernels.sum_peer_f32(streams[d], partials[d], outs[d], &slot, n)? };
             }
             return Ok(());
         }
@@ -509,17 +650,13 @@ impl Mesh {
                 // ...and adds them only after everyone has pulled, because an
                 // add in place overwrites the partial the others pull from,
                 // and so may whatever the stream does next.
-                for (d, (member, stream)) in self.members.iter().zip(streams).enumerate() {
+                for (d, stream) in streams.iter().enumerate() {
                     for s in (0..count).filter(|s| *s != d) {
                         stream.wait_event(&self.members[s].pulled)?;
                     }
-                    let mut own = partials[d];
-                    for k in 0..count - 1 {
-                        let received = member.inbox.ptr().offset(k as u64 * slot);
-                        // SAFETY: all ranges hold `n` values on this device.
-                        unsafe { member.kernels.add_to_f32(stream, outs[d], own, received, n)? };
-                        own = outs[d];
-                    }
+                    // SAFETY: the inbox holds the others' partials; the
+                    // ranges are the caller's guarantee.
+                    unsafe { self.add_in_order(d, stream, partials[d], outs[d], n)? };
                 }
             }
             Route::Host => {
@@ -532,23 +669,20 @@ impl Mesh {
                     unsafe { stream.copy_to_host(staging.ptr, *partial, bytes)? };
                     member.ready.record(stream)?;
                 }
-                // ...and the others fetch it from there and add it.
+                // ...and the others fetch it from there and add them all.
                 for (d, (member, stream)) in self.members.iter().zip(streams).enumerate() {
-                    let mut own = partials[d];
                     for (k, s) in (0..count).filter(|s| *s != d).enumerate() {
                         let source = &self.members[s];
                         let staging = source.staging.as_ref().expect("host route has staging");
                         let received = member.inbox.ptr().offset(k as u64 * slot);
                         stream.wait_event(&source.ready)?;
                         // SAFETY: as above; the staged data is complete once
-                        // `ready` has happened. All device ranges hold `n`
-                        // values on this device.
-                        unsafe {
-                            stream.copy_from_host(received, staging.ptr, bytes)?;
-                            member.kernels.add_to_f32(stream, outs[d], own, received, n)?;
-                        }
-                        own = outs[d];
+                        // `ready` has happened.
+                        unsafe { stream.copy_from_host(received, staging.ptr, bytes)? };
                     }
+                    // SAFETY: the inbox holds the others' partials; the
+                    // ranges are the caller's guarantee.
+                    unsafe { self.add_in_order(d, stream, partials[d], outs[d], n)? };
                     member.pulled.record(stream)?;
                 }
                 // A device's stream goes on only when the others have fetched
@@ -617,7 +751,7 @@ impl Mesh {
     }
 
     /// The bytes one pushed sum may write per device, or 0 when the mesh has
-    /// no push path (no peer access, or not two devices).
+    /// no push path (a pair of devices without peer access, or one device).
     pub fn push_bytes(&self) -> u64 {
         u64::from(self.push_values) * 4
     }
@@ -628,20 +762,22 @@ impl Mesh {
     /// nothing else is needed between the devices, the kernels wait for each
     /// other on the devices. `None` when the mesh has no push path.
     pub fn push(&self, rank: usize) -> Option<PushSlot> {
-        if self.push_values == 0 || rank >= 2 {
+        if self.push_values == 0 || rank >= self.members.len() {
             return None;
         }
         let token = self.tokens[rank].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let bytes = self.push_bytes();
-        let offset = u64::from(token % 2) * bytes;
+        let n_peers = self.members.len() as u64 - 1;
+        let parity = u64::from(token % 2);
         let own = self.members[rank].push.as_ref()?;
-        let peer = self.members[1 - rank].push.as_ref()?;
         Some(PushSlot {
-            peer_recv: peer.recv.ptr().offset(offset),
-            peer_flags: peer.flags.ptr(),
-            own_recv: own.recv.ptr().offset(offset),
+            peers: own.peers.ptr().offset(parity * n_peers * PUSH_PEER_BYTES as u64),
+            own_recv: own.recv.ptr().offset(parity * n_peers * bytes),
             own_flags: own.flags.ptr(),
             bytes,
+            n_flags: PUSH_FLAGS,
+            n_peers: n_peers as u32,
+            rank: rank as u32,
             token,
         })
     }
@@ -859,9 +995,15 @@ impl Parcel {
 }
 
 impl Lane {
+    /// The route the lane takes: its pair's.
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
     /// A lane from device `from` to device `to` of `mesh` (indices in the
     /// order the mesh was built with), with a ring of `slots` parcels of up
-    /// to `max_values` f32 values. It uses the mesh's route.
+    /// to `max_values` f32 values. It takes the route of its pair
+    /// ([`Mesh::pair_route`]).
     pub fn new(mesh: &Mesh, from: usize, to: usize, slots: u32, max_values: u32) -> Result<Self> {
         let count = mesh.members.len();
         if from >= count || to >= count || from == to || slots == 0 || max_values == 0 {
@@ -872,9 +1014,10 @@ impl Lane {
                 ),
             });
         }
+        let route = mesh.pair_route(from, to);
         let (from, to) = (mesh.members[from].device.clone(), mesh.members[to].device.clone());
         let slot_bytes = u64::from(max_values) * 4;
-        let staging = match mesh.route {
+        let staging = match route {
             Route::Host => (0..slots)
                 .map(|_| Staging::new(&from, slot_bytes as usize))
                 .collect::<Result<Vec<_>>>()?,
@@ -887,7 +1030,7 @@ impl Lane {
             consumed: (0..slots).map(|_| Event::new(&to)).collect::<Result<Vec<_>>>()?,
             from,
             to,
-            route: mesh.route,
+            route,
             max_values,
             sent_count: AtomicU32::new(0),
             released_count: AtomicU32::new(0),

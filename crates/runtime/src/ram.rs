@@ -66,7 +66,7 @@ pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::error::RuntimeError;
-use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError};
+use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
 
 /// Who holds the engine's page-locked memory, by rank: what the executor
@@ -98,9 +98,17 @@ struct Books {
     /// The tier of experts.
     experts: u64,
     /// The most the tier of experts can use, and the part of it the tier
-    /// cannot work without (its staging slots and a few slots per layer).
+    /// never gives up (its staging slots; the slots it holds when it finds
+    /// nothing more to give are `experts_stuck`).
     experts_want: u64,
     experts_floor: u64,
+    /// The bytes of the tier worth more per byte than the prompt cache's (#211,
+    /// [`PinnedRam::set_experts_worth`]): what it may hold at most beside the cache. `None`
+    /// while that says nothing (the cache's worth not measured yet, or no heat): all it wants.
+    experts_worth: Option<u64>,
+    /// What a byte of the prompt cache in RAM spares a step, as the conductor measured it
+    /// ([`PinnedRam::set_cache_worth`]); 0 before.
+    cache_worth: f64,
     /// What the tier held when it last found nothing more to give (its slots
     /// busy, or at their fewest): its floor until it gives or takes a piece
     /// again, which forgets it. 0: none.
@@ -218,6 +226,16 @@ impl Books {
         (self.place_floor + self.pages_floor).min(self.cache_want)
     }
 
+    /// What the tier of experts can use: all it wants, or where the prompt cache's pages are
+    /// worth more per byte than its coldest slots, the bytes worth more than those (#211), never
+    /// below its floor.
+    fn experts_reach(&self) -> u64 {
+        match self.experts_worth {
+            Some(worth) => self.experts_want.min(worth.max(self.experts_floor())),
+            None => self.experts_want,
+        }
+    }
+
     /// What the tier of experts and the prompt cache may hold now, by rank:
     /// the tier all the room the limit leaves the two but the prompt cache's
     /// floor, the prompt cache what the tier does not want (or holds), at
@@ -226,11 +244,14 @@ impl Books {
     fn allowances(&self) -> (u64, u64) {
         let room = self.elastic_room();
         let cache_floor = self.cache_floor();
-        let experts = self
+        let mut experts = self
             .experts_floor()
             .saturating_add(self.experts_allow)
             .min(room.saturating_sub(cache_floor));
-        let tier = self.experts_want.max(self.experts);
+        if self.experts_worth.is_some() {
+            experts = experts.min(self.experts_reach());
+        }
+        let tier = self.experts_reach().max(self.experts);
         let left = room.saturating_sub(tier).saturating_sub(cache_floor);
         (experts, cache_floor + self.cache_allow.min(left))
     }
@@ -241,7 +262,7 @@ impl Books {
     fn wants(&self) -> (u64, u64) {
         let floors = self.experts_floor() + self.cache_floor();
         let room = self.elastic_room().saturating_sub(floors);
-        let experts = self.experts_want.saturating_sub(self.experts_floor()).min(room);
+        let experts = self.experts_reach().saturating_sub(self.experts_floor()).min(room);
         (experts, self.cache_want.saturating_sub(self.cache_floor()).min(room - experts))
     }
 }
@@ -318,6 +339,12 @@ impl Shared {
                 seat.floor(Place::Ram).saturating_sub(books.experts_floor()).min(experts_want)
             }),
             heat: seat.as_ref().map_or(0.0, |seat| seat.heat()),
+            // The worth counts from the first RAM slot past VRAM, the claim above the books'
+            // floor: where the tier found nothing more to give, that floor holds slots beside
+            // the staging, and the worth goes past them (review of #211).
+            worth: seat.as_ref().and_then(|seat| seat.worth(Place::Ram)).map(|worth| {
+                worth_past(&worth, books.experts_floor().saturating_sub(books.experts_floor))
+            }),
         };
         Wants {
             shares: self.shares(),
@@ -431,6 +458,8 @@ impl PinnedRam {
             experts: 0,
             experts_want: 0,
             experts_floor: 0,
+            experts_worth: None,
+            cache_worth: 0.0,
             experts_stuck: 0,
             cache_want: 0,
             place_floor: 0,
@@ -591,6 +620,35 @@ impl PinnedRam {
         if let Some(machine) = &self.shared.machine {
             machine.claim();
         }
+    }
+
+    /// The bytes of the tier of experts whose slots spare a step more per byte than the prompt
+    /// cache's pages ([`PinnedRam::cache_worth`]), at least its floor, or `None` where that
+    /// says nothing (#211): the tier then holds no more beside the prompt cache, and the cache
+    /// may have the rest, though the prompt cache still gives way first when required memory
+    /// needs room.
+    pub fn set_experts_worth(&self, bytes: Option<u64>) {
+        let changed = {
+            let mut books = self.books();
+            let changed = books.experts_worth != bytes;
+            books.experts_worth = bytes;
+            changed
+        };
+        if changed && let Some(machine) = &self.shared.machine {
+            machine.claim();
+        }
+    }
+
+    /// What a byte of the prompt cache in RAM spares a step, as measured
+    /// (`ares_runtime::worth::CacheWorth::per_byte`): the hits of its pages and what computing
+    /// them again costs.
+    pub fn set_cache_worth(&self, per_byte: f64) {
+        self.books().cache_worth = per_byte.max(0.0);
+    }
+
+    /// What a byte of the prompt cache in RAM spares a step ([`PinnedRam::set_cache_worth`]).
+    pub fn cache_worth(&self) -> f64 {
+        self.books().cache_worth
     }
 
     /// The tier of experts is a model's in the pool of the process's expert tiers: the
@@ -1070,8 +1128,10 @@ impl ContextRegion {
     /// Books, locks and maps `len` bytes at `at` (whole pages of the
     /// region). `Err(Ok(short))` when the limit has no room for them now
     /// (the tier of experts may give it up), `Err(Err(_))` when the
-    /// device cannot take them or reads them at another address than the
-    /// host's.
+    /// device cannot take them, or is a CUDA device that reads them at
+    /// another address than the host's (CUDA's kernels read the region as
+    /// one range; a Vulkan device reads each piece at an address of its own,
+    /// [`ContextLock::device_ptr`], through a table: `ares_gpu::FarTable`).
     pub fn lock(
         &self,
         at: usize,
@@ -1092,7 +1152,7 @@ impl ContextRegion {
         // SAFETY: as above.
         let (registration, device) =
             unsafe { self.device.mapped(ptr, len) }.map_err(|e| Err(e.into()))?;
-        if device.as_raw() != ptr as u64 {
+        if matches!(self.device, HostDevice::Cuda(_)) && device.as_raw() != ptr as u64 {
             return Err(Err(ModelError::Invalid(format!(
                 "{} reads page-locked host memory at another address than the host's: \
                  K/V beyond VRAM is not built for it",
@@ -1104,6 +1164,7 @@ impl ContextRegion {
             booking: Some(booking),
             map: self.map.clone(),
             ptr,
+            device,
             len,
         })
     }
@@ -1117,6 +1178,8 @@ pub struct ContextLock {
     booking: Option<Booking>,
     map: Arc<Mapping>,
     ptr: *mut u8,
+    /// Where the device reads and writes the piece.
+    device: DevicePtr,
     len: usize,
 }
 
@@ -1132,6 +1195,12 @@ impl std::fmt::Debug for ContextLock {
 impl ContextLock {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Where the device reads and writes the piece: its host address on CUDA, the address of
+    /// its import on Vulkan.
+    pub fn device_ptr(&self) -> DevicePtr {
+        self.device
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1596,6 +1665,28 @@ mod tests {
         assert_eq!(ram.used(), 10 * MIB);
     }
 
+    /// The tier of experts holds no more beside the prompt cache than its slots that spare a
+    /// step more per byte than the cache's pages (#211), never less than its floor; the cache
+    /// may have the rest. Until the worth says something, the tier takes all it wants as
+    /// before.
+    #[test]
+    fn the_tier_beside_the_prompt_cache_holds_what_is_worth_more_per_byte() {
+        let ram = PinnedRam::new(100 * MIB);
+        ram.want_cache(80 * MIB, MIB, 0);
+        ram.want_experts(90 * MIB, 10 * MIB);
+        assert_eq!(ram.experts_allowance(), 99 * MIB, "all but the cache's floor");
+        assert_eq!(ram.cache_allowance(), 10 * MIB, "what the tier does not want");
+        ram.set_cache_worth(1e-12);
+        assert_eq!(ram.cache_worth(), 1e-12);
+        ram.set_experts_worth(Some(40 * MIB));
+        assert_eq!(ram.experts_allowance(), 40 * MIB);
+        assert_eq!(ram.cache_allowance(), 60 * MIB, "the cache has what the tier leaves");
+        ram.set_experts_worth(Some(MIB));
+        assert_eq!(ram.experts_allowance(), 10 * MIB, "the floor stays");
+        ram.set_experts_worth(None);
+        assert_eq!(ram.experts_allowance(), 99 * MIB);
+    }
+
     #[test]
     fn places_without_a_device_are_booked_a_chunk_at_a_time_and_kept_until_the_sweep() {
         let ram = PinnedRam::new(100 * MIB);
@@ -1672,6 +1763,26 @@ mod tests {
         ram.release_context(30 * MIB);
         ram.set_context_target(0);
         assert_eq!((ram.context(), ram.experts_allowance()), (0, 90 * MIB));
+    }
+
+    /// The claim on the machine counts the tier above the books' floor and its worth from the
+    /// first RAM slot past VRAM: where the tier found nothing more to give, that floor holds
+    /// its hottest slots beside the staging, and the worth in the claim starts past them (review
+    /// of #211: the pool valued the model's next byte at a hotter step than the one it holds).
+    #[test]
+    fn the_worth_in_the_tiers_claim_starts_past_the_slots_its_floor_holds() {
+        use crate::expert_store::{ExpertPool, Place};
+        let ram = PinnedRam::new(100 * MIB);
+        let pool = ExpertPool::new();
+        let seat = pool.join("a", Vec::new());
+        ram.join_pool(seat.clone());
+        ram.want_experts(80 * MIB, 4 * MIB);
+        seat.set_worth(vec![(Place::Ram, vec![(10 * MIB, 3.0), (60 * MIB, 1.0)].into())]);
+        let worth = || ram.shared.wants().claim.worth.unwrap();
+        assert_eq!(&*worth(), &[(10 * MIB, 3.0), (60 * MIB, 1.0)], "the staging is no slot");
+        // Nothing more to give at 20 MiB: 16 MiB of slots beside the 4 of staging.
+        ram.experts_floor(20 * MIB);
+        assert_eq!(&*worth(), &[(54 * MIB, 1.0)]);
     }
 
     #[test]

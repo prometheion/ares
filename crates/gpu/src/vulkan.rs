@@ -176,6 +176,17 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
         // SAFETY: as above.
         Ok(unsafe { ares_vulkan::Stream::copy(self, vk(dst), vk(src), len) }?)
     }
+
+    /// Mapped host memory is a buffer of the device, at its own address: a copy from the device.
+    unsafe fn copy_any_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::copy_to_host(self, dst, vk(src), len) }?)
+    }
+
+    unsafe fn copy_any_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::copy_from_host(self, vk(dst), src, len) }?)
+    }
 }
 
 impl crate::Event<Vulkan> for ares_vulkan::Event {
@@ -1317,7 +1328,6 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         _p: DevicePtr,
         _x: DevicePtr,
         _slot: PushSlot,
-        _own_first: bool,
         _n_rows: u32,
         _d: u32,
         _norm: MergeNorm,
@@ -1355,18 +1365,6 @@ fn geometry(g: &CacheGeometry) -> ares_vulkan::CacheGeometry {
     }
 }
 
-/// Refuses a far pool, which this backend does not have.
-fn no_far_pool(far_pool: DevicePtr) -> Result<()> {
-    if far_pool != DevicePtr::NULL {
-        return Err(ares_vulkan::Error::Invalid {
-            what: "attention",
-            detail: "the far pool of K and V beyond VRAM is not built on Vulkan".into(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
 impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
     fn load(device: &ares_vulkan::Device) -> Result<Self> {
         Ok(ares_vulkan::AttentionKernels::load(device)?)
@@ -1388,11 +1386,11 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         buffers: &AttendBuffers,
         scale: f32,
     ) -> Result<()> {
-        no_far_pool(buffers.far_pool)?;
         let buffers = ares_vulkan::AttendBuffers {
             tables: vk(buffers.tables),
             exact_pool: vk(buffers.exact_pool),
             converted_pool: vk(buffers.converted_pool),
+            far_pool: vk(buffers.far_pool),
             q: vk(buffers.q),
             gate: buffers.gate.map(vk),
             out: vk(buffers.out),
@@ -1425,7 +1423,6 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        no_far_pool(far_pool)?;
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::AttentionKernels::append(
@@ -1439,6 +1436,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
                 vk(tables),
                 vk(exact_pool),
                 vk(converted_pool),
+                vk(far_pool),
                 vk(status),
             )
         }?)
@@ -1455,7 +1453,6 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
-        no_far_pool(far_pool)?;
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::AttentionKernels::convert(
@@ -1466,6 +1463,7 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
                 n_jobs,
                 vk(exact_pool),
                 vk(converted_pool),
+                vk(far_pool),
                 vk(status),
             )
         }?)
@@ -2079,8 +2077,6 @@ mod tests {
             let error = vk_merge_norm(f16).unwrap_err();
             assert!(error.to_string().contains("f16"), "{error}");
         }
-        assert!(no_far_pool(DevicePtr::NULL).is_ok());
-        assert!(no_far_pool(at(0x1000)).unwrap_err().to_string().contains("far pool"));
     }
 }
 

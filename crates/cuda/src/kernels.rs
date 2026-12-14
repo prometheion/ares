@@ -356,6 +356,7 @@ pub struct Kernels {
     add_f32: Function,
     add_to_f32: Function,
     sum_peer_f32: Function,
+    sum_peer2_f32: Function,
     rms_norm_f32: Function,
     quantize_act: Function,
     /// The decode kernel of each type of [`TYPES`].
@@ -490,6 +491,7 @@ impl Kernels {
             add_f32: module.function("ares_add_f32")?,
             add_to_f32: module.function("ares_add_to_f32")?,
             sum_peer_f32: module.function("ares_sum_peer_f32")?,
+            sum_peer2_f32: module.function("ares_sum_peer2_f32")?,
             rms_norm_f32: module.function("ares_rms_norm_f32")?,
             quantize_act: module.function("ares_quantize_act")?,
             decode,
@@ -547,42 +549,40 @@ impl Kernels {
         unsafe { self.add_to_f32.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
     }
 
-    /// One device's half of a sum over peer access: writes `data` into the
-    /// peer's receive buffer and `token` into the peer's flags, waits for the
-    /// peer's token in its own flags, and writes `data + received` to `out`.
-    /// See `kernels/sum_peer.cuh`. [`Mesh`](crate::Mesh) is the caller.
+    /// One device's part of a sum over peer access: writes `data` into every other device's
+    /// receive area of `slot` and `slot.token` into its flags, waits for the others' tokens in
+    /// its own flags, and writes the sum of all devices' data, in device order, to `out`. See
+    /// `kernels/sum_peer.cuh`. [`Mesh`](crate::Mesh) is the caller.
     ///
     /// # Safety
     ///
-    /// `data`, `out` and `own_recv` must address `n` f32 values and
-    /// `own_flags` [`SUM_PEER_BLOCKS`] u32 values on the stream's device;
-    /// `peer_recv` and `peer_flags` the same on a device this one has peer
-    /// access to. The peer must launch its half with the same `token`, or
-    /// this kernel waits until it gives up and writes NaN.
-    #[allow(clippy::too_many_arguments)]
+    /// `data` and `out` must address `n` f32 values on the stream's device, and `slot` must be
+    /// this device's push of a mesh whose regions hold `n` values. Every other device must launch
+    /// its part with the same token, or this kernel waits until it gives up and writes NaN.
     pub(crate) unsafe fn sum_peer_f32(
         &self,
         stream: &Stream,
         data: DevicePtr,
         out: DevicePtr,
-        peer_recv: DevicePtr,
-        peer_flags: DevicePtr,
-        own_recv: DevicePtr,
-        own_flags: DevicePtr,
+        slot: &crate::PushSlot,
         n: u32,
-        token: u32,
     ) -> Result<()> {
         let args = Args::new()
             .ptr(data)
             .ptr(out)
-            .ptr(peer_recv)
-            .ptr(peer_flags)
-            .ptr(own_recv)
-            .ptr(own_flags)
+            .ptr(slot.peers)
+            .ptr(slot.own_recv)
+            .ptr(slot.own_flags)
+            .u64(slot.bytes)
+            .u32(slot.n_flags)
+            .u32(slot.n_peers)
+            .u32(slot.rank)
             .u32(n)
-            .u32(token);
-        // SAFETY: the argument list matches ares_sum_peer_f32.
-        unsafe { self.sum_peer_f32.launch(stream, [SUM_PEER_BLOCKS, 1, 1], [256, 1, 1], 0, args) }
+            .u32(slot.token);
+        // Two devices take the kernel whose loops over the devices are unrolled.
+        let function = if slot.n_peers == 1 { &self.sum_peer2_f32 } else { &self.sum_peer_f32 };
+        // SAFETY: the argument list matches ares_sum_peer_f32 and ares_sum_peer2_f32.
+        unsafe { function.launch(stream, [SUM_PEER_BLOCKS, 1, 1], [256, 1, 1], 0, args) }
     }
 
     /// RMS normalisation of `rows` rows of `n` values:

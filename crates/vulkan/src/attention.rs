@@ -13,7 +13,9 @@
 //!
 //! A sequence is a **table of entries**, one `u32` per [`ENTRY_CELLS`] (128) cells, which is
 //! one tile of the formats with a mean. Bit 31 of an entry says which pool it is in (set: the
-//! converted pool), the low 31 bits are the slot in that pool. The table is the same for every
+//! converted pool), the low 31 bits are the slot in that pool. A converted entry with bit 30 too
+//! ([`FAR_ENTRY`]) lies in the far pool, page-locked host memory the device reads over its link
+//! ([`AttendBuffers::far_pool`], [`FarTable`]), at the slot in the bits below. The table is the same for every
 //! attention layer; each layer and device has its own pair of pools, indexed by the slot,
 //! holding only the KV heads of that device.
 //!
@@ -81,12 +83,18 @@ use crate::module::{Args, Function, Lazy, Module};
 use crate::stream::{Event, Stream};
 use crate::weights::image;
 
+mod far;
 mod plan;
 
+pub use far::FarTable;
 pub use plan::{AttnItem, AttnShape, Plan, PlanConfig, Planner};
 
 /// Cells per table entry: one tile.
 pub const ENTRY_CELLS: u32 = 128;
+
+/// The bit of a converted entry that lies in the far pool, page-locked host memory the device
+/// reads over its link ([`AttendBuffers::far_pool`], [`FarTable`]): `ares_cuda::FAR_ENTRY`.
+pub const FAR_ENTRY: u32 = 1 << 30;
 
 /// Bits of the status word of the writing kernels.
 pub const ATTN_STATUS_NONFINITE: u32 = 1;
@@ -410,6 +418,9 @@ pub struct AttendBuffers {
     pub tables: DevicePtr,
     pub exact_pool: DevicePtr,
     pub converted_pool: DevicePtr,
+    /// The converted slots of entries with `FAR_ENTRY` (null when no entry has it): a layer's
+    /// [`FarTable::layer`], or a copy of its far slots in one range.
+    pub far_pool: DevicePtr,
     /// `[row][q_heads_of_model][head_dim]` f32, scaled by nothing (the kernel applies `scale`).
     pub q: DevicePtr,
     /// The gate (same layout as `q`), applied as `out * sigmoid(gate)` when present.
@@ -569,6 +580,7 @@ impl AttentionKernels {
                 .ptr(buffers.tables)
                 .ptr(buffers.exact_pool)
                 .ptr(buffers.converted_pool)
+                .ptr(buffers.far_pool)
                 .ptr(buffers.q)
                 .ptr(gate)
                 .ptr(buffers.out)
@@ -603,7 +615,9 @@ impl AttentionKernels {
 
     /// Appends the K and V rows of a step. `rows[i]` says where row `i` goes; `k` and `v` are
     /// `[row][kv_total][head_dim]` f32; `tables` is the u32 entry array the rows' `table` fields
-    /// index; `status` is one u32 the kernel or-s the `ATTN_STATUS_*` bits into.
+    /// index; `far_pool` holds the converted slots of entries with `FAR_ENTRY`
+    /// ([`AttendBuffers::far_pool`]); `status` is one u32 the kernel or-s the `ATTN_STATUS_*`
+    /// bits into.
     ///
     /// # Safety
     ///
@@ -621,6 +635,7 @@ impl AttentionKernels {
         tables: DevicePtr,
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
+        far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
         geo.check()?;
@@ -634,6 +649,7 @@ impl AttentionKernels {
             .ptr(tables)
             .ptr(exact_pool)
             .ptr(converted_pool)
+            .ptr(far_pool)
             .u64(geo.config())
             .ptr(status);
         let grid = [n_rows, geo.kv_heads, 1];
@@ -641,7 +657,7 @@ impl AttentionKernels {
     }
 
     /// Converts exact slots into converted ones: `jobs` is `n_jobs` pairs of u32
-    /// (exact slot, converted slot).
+    /// (exact slot, converted slot; with `FAR_ENTRY` a slot of `far_pool`).
     ///
     /// # Safety
     ///
@@ -655,14 +671,20 @@ impl AttentionKernels {
         n_jobs: u32,
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
+        far_pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
         geo.check()?;
         if n_jobs == 0 {
             return Ok(());
         }
-        let args =
-            Args::new().ptr(jobs).ptr(exact_pool).ptr(converted_pool).u64(geo.config()).ptr(status);
+        let args = Args::new()
+            .ptr(jobs)
+            .ptr(exact_pool)
+            .ptr(converted_pool)
+            .ptr(far_pool)
+            .u64(geo.config())
+            .ptr(status);
         let grid = [n_jobs, geo.kv_heads, 2];
         self.launch_checked("convert", self.0.convert.get()?, grid, args, stream)
     }

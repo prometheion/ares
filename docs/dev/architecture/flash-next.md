@@ -311,7 +311,7 @@ costs slots; without `--context` it is the model's own (the owner's rule of
 2026-11-22, for both models; 262 144 cells for Flash-Next) as far as its keys
 fit, see below. Its K and V lie
 in page-locked RAM as sequences grow into them, all but those of the first pages that pay to
-stay in VRAM by a measurement at load (see "K and V beyond VRAM" below, `plan::near_pages`), and
+stay in VRAM by a measurement at load (see "K and V beyond VRAM" below, `worth::near_pages`), and
 the indexer's keys of
 every page in VRAM. A context named with `--context` (for all sequences
 together, so it may be larger than the model's own: four sequences of 131 072
@@ -390,12 +390,14 @@ V costs a decode row's attention from page-locked RAM against VRAM (`near_price`
 `runtime/near.rs`: the decode attention of the model's geometry over a context four times
 what a row reads, once with the table naming the pool and once the same bytes in host memory,
 as `crates/cuda/examples/far_attention_bench.rs` does), and what an expert's upload takes
-there. `plan::near_pages` weighs them: a page in RAM costs a decode row
+there; no timed launch or upload finds host memory in the device's caches (a write of 128 MiB
+of VRAM before each), as a step's far cells do not (Vulkan on NVIDIA caches host memory in L2
+and measured RAM several times too cheap without it, [vulkan.md](vulkan.md)). `ares_runtime::worth::near_pages` weighs them (since 2026-12-14 by value per byte, #211: see the next paragraph): a page in RAM costs a decode row
 `128 x far_cell x layers` where the row reads all of it (a context within the indexer's dense
 limit, 2051 cells), and `dense_limit / n` of that at a context of `n`; its VRAM as expert
 slots spares a row `page bytes / expert bytes x used / count` misses (a layer's average pick
 rate, more than the coldest slot's), each at the price of a miss where it is served from
-(`plan::miss_price`, review 1): an upload where the tier of experts in RAM holds all it wants,
+(`worth::vram_gains`, review 1): an upload where the tier of experts in RAM holds all it wants,
 and for the share of its want the RAM does not hold (`KvRam::tier_held`, beside the K and V of
 the context) a read of the expert from the drive besides, at the rate the load measures on the
 model's file where the tier is short (32 MiB at random places from four threads, as the
@@ -403,7 +405,7 @@ self-check reads; a read of 2 MiB at 3 GB/s is about 0.7 ms against an upload's 
 machine short of RAM, #194, a slot spares several times more and fewer pages stay near). The
 heat of the experts counts as even, so the drive's share of the misses is not understated, nor
 the gain. Where a device's slots beside page 0 and the keys hold every expert of its layers,
-the VRAM of its first pages spares no miss (`NearPrice::free_pages`), and those stay near. A
+the VRAM of its first pages spares no miss (its slots' `worth::Curve` is flat there), and those stay near. A
 page in VRAM pays at contexts up to `dense_limit x cost / gain` tokens, and that many of the
 first pages stay near, at least page 0 and at most half of what is left above the slots' floors
 once page 0 and the indexer's keys of the context wanted have their room, the keys counted at
@@ -417,6 +419,31 @@ and keeps as many as it has room for (the dense pipeline takes the same call onc
 pools). The load says what it measured and decided (`plan: near pages of K and V: ...`, with
 what the tier holds and the drive's rate); the outlook (`ares setup`, the self-check) measures
 nothing and counts page 0 alone.
+
+**By value per byte** (#211, chunk I, 2026-12-14; `crates/runtime/src/worth.rs`,
+`server/src/load/qwen4exp/value.rs`). The load reads the usage profile before it plans
+(`value::usage_heat`) and prices each device's expert slots layer by layer: a slot holds the
+`n`th hottest expert the device owns of a layer and spares its expected picks a decode step
+(the layer's share of the heat times the experts a row picks) times an upload, and on a machine
+whose RAM holds only part of what the tier wants also the pick of the expert it would push out
+of RAM to the drive (`worth::vram_gains`). The slots of all layers of a device make one curve
+(`worth::Curve`: what the best bytes of slots spare), and a near page beyond page 0 takes its
+VRAM from the coldest of them; it stays near while what it spares in attention over all devices
+(`worth::KvPages::gain`: the cells a row reads of it, all within the indexer's dense limit and
+`read / length` of it beyond) beats what its bytes spare as slots (`worth::near_pages`, one
+number for the pool, since the page tables are shared by all layers and devices). With no profile
+yet every expert of a layer counts as picked as often as any: the coldest slot is then the
+average one and the pages near are those of the rule before. With a profile the coldest slots
+of peaked layers spare little, and more pages stay near. A slot of a layer takes that layer's
+expert size in the file (`value::layer_experts`; the 35B's are of three sizes), and a layer keeps
+a row's picks, which the curve holds first. The load logs per device the pages near and what the
+last page and, in this model of the slots, the last slot of a layer spare (`plan: near pages of K
+and V by value per byte: ...; per device: ...`); the split the store planned per layer follows
+the load (`device N: the expert store's VRAM slots per layer, layers F on: [...]`). Near pages per layer
+would need the attention kernels to take a near per layer instead of the table's far bit: not
+built. The locality of the indexer's picks (page 0 and the system prompt read more than the
+rest, the picks a step repeats) is not measured yet: a page counts as read evenly with its
+sequence, so the near pages are a measurement of the prices with an assumption of the reads.
 
 - *Where a page is.* The K/V group of the attention layers keeps the converted
   entries of pages `0..near` in the pool on the device as before, those of the
@@ -439,7 +466,7 @@ nothing and counts page 0 alone.
 - *Which pages are far.* The pool hands out its lowest free page first
   (`PagePool`), so a sequence's cells lie in VRAM up to the `near`-th page of
   the pool and in RAM from there on: the first sequence of a fresh pool has its
-  first `near` pages in VRAM (`plan::near_pages`). Where only page 0 is near,
+  first `near` pages in VRAM (`worth::near_pages`). Where only page 0 is near,
   every sequence's K and V lie in RAM, and its newest cells are written over
   the link (12 x 1088 bytes a decode row: nothing).
 - *Memory.* The far pool is address space (`MAP_NORESERVE`), of which pieces

@@ -497,6 +497,9 @@ fn slots_follow_the_heat_between_layers() {
         config.rebalance_every = 4;
         config.decay_every = 0;
     });
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let tell = told.clone();
+    rig.store.on_balance(Box::new(move |balanced| tell.lock().unwrap().push(balanced)));
     // Layer 0 uses many experts, layer 2 always the same two.
     for step in 0..8u32 {
         let a = [step % 8, (step + 3) % 8 + 8];
@@ -507,10 +510,103 @@ fn slots_follow_the_heat_between_layers() {
     let (wide, _) = rig.store.slots(0);
     let (narrow, _) = rig.store.slots(2);
     assert!(wide > 5 && narrow < 5, "layer 0 has {wide} slots, layer 2 {narrow}");
+    // What moved is told: to layer 0, from layer 2, by the heat alone (no link was timed).
+    let told = told.lock().unwrap();
+    let first = told.first().expect("the moves are told");
+    assert_eq!((first.device, first.prices), (0, None), "{told:?}");
+    assert!(first.took.iter().any(|(l, _)| *l == 0), "{told:?}");
+    assert!(first.gave.iter().any(|(l, _)| *l == 2), "{told:?}");
     assert_eq!((0..LAYERS).map(|l| rig.store.slots(l).0).sum::<usize>(), 15);
     // The layers still work with their new slots.
     rig.step(&[&[0, 9][..], &[1, 2][..], &[4, 5][..]]);
     rig.step(&[&[14, 15][..], &[3, 2][..], &[5, 6][..]]);
+}
+
+/// The tier in RAM is divided by the experts VRAM does not hold (#211): two layers pick the
+/// same four experts, two of which VRAM holds; RAM gives them slots for the other two and the
+/// rest to the layer whose picks VRAM does not hold. By the heat alone each took four, for
+/// the two VRAM holds as well ([4, 4, 4]).
+#[test]
+fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
+    let dir = Scratch::new();
+    let gguf = model(&dir);
+    let map =
+        ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
+    let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
+    let layers =
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    let mut heat = ares_weights::ExpertHeat::new(LAYERS, EXPERTS as usize, 0.9);
+    for _ in 0..50 {
+        for pair in [[0, 1], [2, 3]] {
+            heat.record(0, &pair);
+            heat.record(1, &pair);
+        }
+    }
+    for e in 0..EXPERTS {
+        heat.record(2, &[e]);
+    }
+    let mut config = StoreConfig::new(1, 2, vec![2 * SLOT_BYTES * LAYERS as u64], u64::MAX / 4);
+    config.vram_reserve = 0;
+    config.rebalance_every = 0;
+    let probe = StorePlan::new(config.clone(), &map, &reader, &layers, Some(&heat)).unwrap();
+    config.ram_bytes = 4 * LAYERS as u64 * probe.ram_slot_bytes(0);
+    // Pieces of two slots, so that the tier can give some of them up.
+    config.ram_piece = 2 * probe.ram_slot_bytes(0);
+    let plan = StorePlan::new(config, &map, &reader, &layers, Some(&heat)).unwrap();
+    let ram: Vec<usize> = (0..LAYERS).map(|l| plan.slots(l).1).collect();
+    let vram: Vec<usize> = (0..LAYERS).map(|l| plan.slots(l).0).collect();
+    assert_eq!(vram, [2, 2, 2]);
+    assert_eq!(ram, [2, 2, 8], "VRAM {vram:?}");
+
+    // Beside a prompt cache worth something, the tier holds the RAM slots worth more per byte
+    // (#211): none of the flat layer's when the cache is worth more than any slot, all of them
+    // when it is worth less than the coldest; nothing is said while the cache is worth nothing.
+    let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
+    let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+    let (len, stride) = (plan.ram_bytes() as u64, plan.ram_slot_bytes(0));
+    let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
+    assert_eq!(store.ram_reach(1e-30), None, "no heat yet");
+    for layer in 0..LAYERS {
+        store.set_heat(layer, heat.layer(layer));
+    }
+    assert_eq!(store.ram_reach(0.0), None);
+    assert_eq!(store.ram_reach(1e-30), Some(len), "every slot is worth more");
+    let all_cut = store.ram_reach(1.0).unwrap();
+    assert_eq!(len - all_cut, 6 * stride, "down to the floors of 2 a layer: {ram:?}");
+    // A RAM slot of the flat layer spares a step its expert's picks (2 of 16 a step) times a
+    // read from the drive (the store's guess of 3 ms until one was timed), per byte of the
+    // slot; layers 0 and 1 are at their floors.
+    let flat = 2.0 / 16.0 * 3e-3 / stride as f64;
+    assert_eq!(store.ram_reach(flat * 0.9), Some(len));
+    assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
+
+    // Held to that reach, the tier gives up the flat layer's slots, and the reach stays where
+    // it was: it goes by rank, not by the slots the tier holds now. It used to count only the
+    // slots held, find none to cut at the next look and give the tier all it wants again, so
+    // the tier shrank and grew every 64 steps (review of #211).
+    store.set_ram_target(all_cut);
+    store.shrink_ram(Duration::from_secs(1)).unwrap();
+    assert!(store.ram_bytes().0 <= all_cut, "{:?} for {all_cut}", store.ram_bytes());
+    assert_eq!(store.slots(2).1, 2, "the flat layer gave its slots above its floor");
+    assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
+    assert_eq!(store.ram_reach(flat * 0.9), Some(len));
+}
+
+/// A layer's picks a step follow what the steps pick (review of #211): steps of several rows
+/// pick four experts of a layer where a row picks two, so an expert's share of the heat counts
+/// for four picks a step when the tier in RAM is weighed against the prompt cache and the pool
+/// divides by value; it counted a row's two, whatever the rows.
+#[test]
+fn the_picks_a_step_follow_the_rows_of_the_steps() {
+    let mut rig = rig(8, 8, |_| {});
+    assert_eq!(rig.store.picks_per_step(), 2.0, "a row's picks before the first step");
+    for i in 0..400u32 {
+        let e = i % 4;
+        let picks = [e, e + 4, e + 8, e + 12];
+        rig.step(&[&picks[..], &picks[..], &picks[..]]);
+    }
+    let picks = rig.store.picks_per_step();
+    assert!((picks - 4.0).abs() < 0.05, "{picks}");
 }
 
 /// A slot that a layer gave to another (`rebalance`) leaves the number it had with no memory

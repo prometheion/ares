@@ -311,7 +311,8 @@ fn without_the_network_the_model_is_loaded_without_the_drafter() {
     assert_eq!(plan.options.window, None, "it would be refused without a drafter");
     let gguf = Gguf::open(&w.options.model).unwrap();
     let wanted = wanted(&w.options, &gguf).unwrap().0.remove(0);
-    let State::Missing(why) = state(&w.options, &gguf, &wanted, Mode::Decide, &STOP).unwrap()
+    let State::Missing(why) =
+        state(&w.options, &gguf, &wanted, Mode::Decide, &STOP, &mut Vec::new()).unwrap()
     else {
         panic!("it is not there");
     };
@@ -472,10 +473,20 @@ fn a_model_the_table_does_not_know_has_no_official_drafter() {
     // Named by nobody, nothing drafts.
     let options = by_path(&root, &trunk(&model), None);
     assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none());
-    // What is no drafter is the load's to refuse.
+    // What is no drafter is the load's to refuse: it is loaded once, as the options name it.
     let itself = Drafter::File(root.join("model-by-path.gguf"));
-    let options = by_path(&root, &trunk(&model), Some(vec![itself]));
-    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none());
+    let options = by_path(&root, &trunk(&model), Some(vec![itself.clone()]));
+    let left = plan_of(&options, Mode::Decide);
+    assert!(left.as_is && left.settled == [itself] && left.open.is_empty(), "{left:?}");
+    let loads = std::cell::Cell::new(0);
+    let mut refusing = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        loads.set(loads.get() + 1);
+        Err(refuse("this file is no drafter"))
+    };
+    let error =
+        load(&options, Mode::Decide, &STOP, &|_| None, &mut refusing).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("no drafter"), "{error}");
+    assert_eq!(loads.get(), 1, "refused, not loaded without it");
 }
 
 #[test]
@@ -571,8 +582,24 @@ fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_blo
     assert_eq!(of(false, None, layer), Ok((0, vec![])));
     let error = of(false, mtp(), layer).unwrap_err();
     assert!(error.contains("none is fetched for a layer split"), "{error}");
+    // The load takes the block as it is, and says that the model drafts with it (`/props`).
     let options = LoadOptions { split: layer, ..by_path(&root, &dense(true), None) };
-    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none(), "the load as it was");
+    let left = plan_of(&options, Mode::Decide);
+    assert_eq!((left.settled.as_slice(), left.open.len()), ([Drafter::Mtp].as_slice(), 0));
+    assert!(left.as_is && left.weigh.is_none() && left.left_out.is_empty(), "{left:?}");
+    let asked = std::cell::RefCell::new(Vec::new());
+    let mut one = |options: &LoadOptions| {
+        asked.borrow_mut().push(options.drafters.clone());
+        super::super::host::load(options, Instant::now())
+    };
+    let loaded = load(&options, Mode::Decide, &STOP, &|_| None, &mut one).unwrap();
+    let drafting = loaded.drafting().clone();
+    loaded.unload();
+    assert_eq!(*asked.borrow(), [None], "loaded once, as it was asked");
+    assert_eq!(drafting.active, ["mtp"], "{drafting:?}");
+    assert!(drafting.left_out.is_empty(), "{drafting:?}");
+    let without = LoadOptions { split: layer, ..by_path(&root, &dense(false), None) };
+    assert!(plan(&without, Mode::Decide, &STOP).unwrap().is_none(), "nothing drafts");
 }
 
 /// Loads a test scripts: what each candidate does, and what was done in which order.
@@ -584,6 +611,8 @@ struct Scripted {
     stop_at: usize,
     /// The first load that fails, whatever is loaded (the memory went to another program).
     fails_from: usize,
+    /// Every measurement fails, as one on the chat template's error did.
+    measure_fails: bool,
     loads: usize,
     done: Vec<String>,
 }
@@ -596,6 +625,7 @@ impl Scripted {
             chains: 6000,
             stop_at: usize::MAX,
             fails_from: usize::MAX,
+            measure_fails: false,
             loads: 0,
             done: Vec::new(),
         }
@@ -623,6 +653,9 @@ impl Trial for Scripted {
     fn measure(&mut self, loaded: &Choice) -> Result<Option<Measured>, LoadError> {
         if self.loads >= self.stop_at {
             return Ok(None);
+        }
+        if self.measure_fails {
+            return Err(LoadError::Start("measuring a drafter: chat template: it failed".into()));
         }
         let at = [FILE, Q4, Q2].iter().position(|choice| choice == loaded).unwrap();
         let right = self.right[at].expect("it was loaded");
@@ -686,7 +719,7 @@ fn what_cannot_be_compared_is_not_decided() {
     let (kept, sure, _) = decided(&there, Scripted::new(&[None, None, Some(0.8)]));
     assert_eq!((kept, sure), (Q2, false));
     let mut trial = Scripted::new(&[None, None, None]);
-    let Ok(Decided::NoForm(error)) = decide(&candidates(&there), &mut trial) else {
+    let Ok(Decided::NoForm(error, _)) = decide(&candidates(&there), &mut trial) else {
         panic!("no form loads");
     };
     assert!(error.to_string().contains("file is too large"), "the baseline's: {error}");
@@ -819,9 +852,10 @@ fn what_could_not_be_decided_is_kept_with_its_reason_for_its_setup_alone() {
     let mut trial = Scripted::new(&[None, None, None]);
     let error = choose(wanted, files, candidates, &mut trial, &mut unloadable).map(|_| ());
     assert!(error.unwrap_err().to_string().contains("file is too large"));
-    let [(left, why)] = unloadable.as_slice() else { panic!("{unloadable:?}") };
-    assert_eq!(left.held_file(), files.held_file());
-    assert!(why.starts_with("no form of it loads: "), "{why}");
+    let [left] = unloadable.as_slice() else { panic!("{unloadable:?}") };
+    assert_eq!(left.files.held_file(), files.held_file());
+    assert!(left.why.starts_with("no form of it loads: "), "{}", left.why);
+    assert_eq!(left.blame, Blame::Drafter, "the plan refused it");
     assert!(!files.held_file().exists() && !files.choice().exists());
     // The baseline measured and not loaded again: nothing of the forms is known.
     let mut unloadable = Vec::new();
@@ -846,28 +880,38 @@ fn a_drafter_none_of_whose_forms_load_is_left_out_where_the_model_loads_without_
     let mut shorter = options.clone();
     shorter.context = Some(131_072);
     let held = plan_of(&options, Mode::Decide).open[0].1.held_file();
+    // The devices hold the same room before and after every load.
+    let steady = |_: &LoadOptions| Some(vec![(0, 10 << 30)]);
 
     // Nothing loads, the model without it neither: the trunk does not fit, and nothing is kept.
     let mut trunk_too_large = |_: &LoadOptions| -> Result<Loaded, LoadError> {
         Err(LoadError::Start("out of memory".into()))
     };
-    let error = load(&options, Mode::Decide, &STOP, &mut trunk_too_large).map(|_| ()).unwrap_err();
+    let error =
+        load(&options, Mode::Decide, &STOP, &steady, &mut trunk_too_large).map(|_| ()).unwrap_err();
     assert!(error.to_string().contains("out of memory"), "{error}");
     assert!(!held.exists());
     assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "measured again");
 
     // No form loads, the model without it does: left out with this setup alone.
-    let mut asked = Vec::new();
+    let asked = std::cell::RefCell::new(Vec::new());
     let mut no_drafter_fits = |options: &LoadOptions| {
         let drafters = options.drafters.as_ref().map_or(0, Vec::len);
-        asked.push(drafters);
+        asked.borrow_mut().push(drafters);
         if drafters > 0 {
             return Err(LoadError::Start("out of memory".into()));
         }
         super::super::host::load(options, Instant::now())
     };
-    load(&options, Mode::Decide, &STOP, &mut no_drafter_fits).unwrap().unload();
-    assert_eq!(asked, [1, 1, 1, 0], "every form, then the model without them");
+    let loaded = load(&options, Mode::Decide, &STOP, &steady, &mut no_drafter_fits).unwrap();
+    let drafting = loaded.drafting().clone();
+    loaded.unload();
+    assert_eq!(*asked.borrow(), [1, 1, 1, 0], "every form, then the model without them");
+    // Named, it is said: nothing drafts, and why.
+    assert!(drafting.active.is_empty(), "{drafting:?}");
+    let [out] = drafting.left_out.as_slice() else { panic!("{drafting:?}") };
+    assert_eq!((out.name.as_str(), out.named), ("mtp", true));
+    assert!(out.why.contains("out of memory"), "{}", out.why);
     let text = fs::read_to_string(&held).unwrap();
     assert!(text.starts_with("none\nsetup ares "), "{text}");
     assert!(text.contains("no form of it loads: "), "{text}");
@@ -877,6 +921,99 @@ fn a_drafter_none_of_whose_forms_load_is_left_out_where_the_model_loads_without_
     assert_eq!(other.open.len(), 1, "another context tries it: {other:?}");
     fs::remove_file(&held).unwrap();
     assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "deleted, it is tried again");
+
+    // The same while other programs take memory: that says nothing of the drafter, and nothing is
+    // kept (#302). Each read of the devices finds a GiB less than the one before.
+    let room = std::cell::Cell::new(10u64 << 30);
+    let shrinking = |_: &LoadOptions| {
+        room.set(room.get() - (1 << 30));
+        Some(vec![(0, room.get())])
+    };
+    let loaded = load(&options, Mode::Decide, &STOP, &shrinking, &mut no_drafter_fits).unwrap();
+    assert_eq!(loaded.drafting().left_out.len(), 1, "still said");
+    loaded.unload();
+    assert!(!held.exists(), "nothing is kept");
+    assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "the next load tries it");
+    // Where the devices' room cannot be read (no NVML, Vulkan) it is kept: the next start tries it
+    // again, and the loads before it do not try every form each time.
+    let loaded = load(&options, Mode::Decide, &STOP, &|_| None, &mut no_drafter_fits).unwrap();
+    loaded.unload();
+    assert!(fs::read_to_string(&held).unwrap().starts_with("none\n"), "kept");
+    let without = plan_of(&options, Mode::Decide);
+    assert!(without.settled.is_empty() && without.open.is_empty(), "{without:?}");
+    fs::remove_file(&held).unwrap();
+}
+
+/// Whose a failed load with a drafter is (#302): its own, unless a device had less room when it had
+/// failed than when it began; where the room cannot be read, its own too.
+#[test]
+fn a_failure_is_the_drafters_unless_its_devices_lost_room() {
+    let held: Rooms = vec![(0, 12 << 30), (1, 11 << 30)];
+    let less: Rooms = vec![(0, 12 << 30), (1, 10 << 30)];
+    let noise: Rooms = vec![(0, (12 << 30) - (8 << 20)), (1, 11 << 30)];
+    assert_eq!(blame_of(Some(&held), Some(&held)), Blame::Drafter);
+    assert_eq!(blame_of(Some(&held), Some(&noise)), Blame::Drafter, "NVML's noise");
+    let Blame::Other(why) = blame_of(Some(&held), Some(&less)) else { panic!("less room") };
+    assert!(why.starts_with("device 1 had "), "{why}");
+    // One sentence, no run of spaces from a wrapped literal.
+    assert!(why.contains(" when it had failed: other programs took "), "{why}");
+    assert!(!why.contains("  "), "{why}");
+    assert_eq!(blame_of(None, None), Blame::Drafter, "no NVML, Vulkan");
+    assert_eq!(blame_of(Some(&held), None), Blame::Drafter);
+}
+
+/// A measurement that fails says nothing of the drafter (the chat template's error of 2026-12-09, which
+/// an earlier build kept as `file` for good): nothing is kept, and a verdict held from before goes,
+/// since the drafter loaded.
+#[test]
+fn a_measurement_that_fails_keeps_nothing() {
+    let root = scratch("drafters-measuring");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source.clone())]));
+    let plan = plan_of(&options, Mode::Decide);
+    let [(wanted, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+    let why =
+        "nothing was decided: measuring a drafter: chat template: Conflicting thinking settings";
+    files.keep_held(FILE, why).unwrap();
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    trial.measure_fails = true;
+    let (loaded, drafter) = choose(wanted, files, candidates, &mut trial, &mut Vec::new()).unwrap();
+    assert_eq!((loaded, drafter), (FILE, Drafter::File(source)));
+    assert!(!files.held_file().exists() && !files.choice().exists(), "nothing is kept");
+}
+
+/// A verdict held for a setup is tried again at the first load after the server starts, once, and
+/// goes once the drafter loads (#302). One kept in this process holds until the next start; the
+/// default loader, which chooses nothing, takes it as it is.
+#[test]
+fn a_held_verdict_is_tried_again_once_per_server_start() {
+    let root = scratch("drafters-retried");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source)]));
+    let files = plan_of(&options, Mode::Decide).open[0].1.clone();
+    files.keep_held(Choice::Without, "no form of it loads: out of memory").unwrap();
+    let left_out = |plan: &Plan| plan.open.is_empty() && plan.settled.is_empty();
+    let kept = plan_of(&options, Mode::Decide);
+    assert!(left_out(&kept) && kept.retried.is_empty(), "kept in this process: {kept:?}");
+
+    // The server starts again: the first load tries it, until a load with it has ended.
+    RETRIED.lock().unwrap().remove(&files.held_file());
+    assert!(left_out(&plan_of(&options, Mode::UseKept)), "the default loader takes it as it is");
+    let again = plan_of(&options, Mode::Decide);
+    assert_eq!((again.open.len(), again.retried.len()), (1, 1), "{again:?}");
+    assert!(!again.retried[0].1, "chosen again, not settled");
+    files.mark_retried();
+    assert!(left_out(&plan_of(&options, Mode::Decide)), "once per server start");
+
+    // It loads now: what is chosen is kept, and the held verdict goes.
+    let [(wanted, files, candidates)] = again.open.as_slice() else { panic!("{again:?}") };
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    choose(wanted, files, candidates, &mut trial, &mut Vec::new()).unwrap();
+    assert!(!files.held_file().exists() && files.choice().exists());
 }
 
 /// A load that fails with its drafters is loaded without them, and says why: a drafter is never
@@ -899,19 +1036,19 @@ fn a_model_that_does_not_load_with_its_drafters_is_loaded_without_them() {
         }
         super::super::host::load(options, Instant::now())
     };
-    let loaded = load(&options, Mode::UseKept, &STOP, &mut one).unwrap();
+    let loaded = load(&options, Mode::UseKept, &STOP, &|_| None, &mut one).unwrap();
     loaded.unload();
     assert_eq!(asked, [(1, Some(4)), (0, None)]);
 
     let mut full = |_: &LoadOptions| -> Result<Loaded, LoadError> {
         Err(LoadError::NoRoom("beside the other".into()))
     };
-    let error = load(&options, Mode::UseKept, &STOP, &mut full).unwrap_err();
+    let error = load(&options, Mode::UseKept, &STOP, &|_| None, &mut full).unwrap_err();
     assert!(matches!(error, LoadError::NoRoom(_)), "{error}");
     let mut broken = |_: &LoadOptions| -> Result<Loaded, LoadError> {
         Err(LoadError::Model("a broken file".into()))
     };
-    let error = load(&options, Mode::UseKept, &STOP, &mut broken).unwrap_err();
+    let error = load(&options, Mode::UseKept, &STOP, &|_| None, &mut broken).unwrap_err();
     assert!(error.to_string().contains("a broken file"), "{error}");
 }
 

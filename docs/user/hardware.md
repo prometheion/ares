@@ -28,7 +28,7 @@ logs why, and the load fails only when no device is left. Code for 8.6 does not
 run an 8.7 device. Every other GPU runs through the Vulkan backend (`--backend`,
 [options.md](options.md)): the 27B and the smaller `qwen35` models on one device, without
 the image tower so far; Flash-Next and Qwen4 35B-A3B on one device or a range of layers on each
-of several, with their experts in VRAM, RAM and the SSD as on CUDA, but with K and V in VRAM, steps of up to eight rows (a prompt
+of several, with their experts in VRAM, RAM and the SSD and their K and V beyond VRAM in RAM as on CUDA, but with steps of up to eight rows (a prompt
 is read eight tokens a step, much slower than on CUDA), and no DFlash2 drafter so far. Without `--backend` the server
 takes CUDA when its driver reports a device of a class this build runs, and Vulkan when
 there is no CUDA driver, no CUDA device or none of such a class; the log says which and why.
@@ -145,7 +145,10 @@ peer access`. With peer access on every pair, data goes directly from device to
 device. Without it, the devices exchange through page-locked host memory, which
 is slower for a tensor split, and Flash-Next takes a range of layers on each
 device by default instead of both devices on every layer; `--split tensor` puts
-both on every layer through host memory as well.
+both on every layer through host memory as well. Where only some pairs have
+peer access (three cards, two of which reach each other), a split by layers
+hands its rows over directly between those two and through host memory
+elsewhere; a tensor split goes through host memory.
 
 Peer access between consumer cards needs a driver build that allows it: its
 library and its kernel modules. `ARES_LIBCUDA=<path>` loads such a library in
@@ -161,7 +164,7 @@ container or systemd scope the server runs in (cgroup `memory.max`) where that i
 | --- | --- |
 | What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights in RAM, two checkpoint places as the cards lock them (the newest and the one its request resumed from; place 0 and a chunk of 32 MiB per card where a place is 16 MiB or less, as for the 0.8B split over two cards), and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
 | The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
-| The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state; it takes what the tier leaves. |
+| The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state; it takes what the tier leaves, and where its pages come back often, the room of the tier's experts that are picked more seldom than they are worth (measured while the engine runs). |
 
 Below the limit the engine holds what the machine has available less a small
 headroom. When other programs need memory, it gives memory back between steps,

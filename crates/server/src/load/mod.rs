@@ -150,6 +150,8 @@ pub struct Loaded {
     /// What says when the parts of the model that hold memory beside the runtime have been
     /// dropped, by name ([`Loaded::waiting_for`]).
     gone: Vec<(&'static str, DropWatch)>,
+    /// What it drafts with, and what its load left out ([`drafters::load`]).
+    drafting: crate::models::Drafting,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -224,6 +226,7 @@ impl Loaded {
             ordinary,
             free_loaded,
             gone: Vec::new(),
+            drafting: crate::models::Drafting::default(),
         }
     }
 
@@ -232,6 +235,17 @@ impl Loaded {
     /// (`Qwen4Exp::gone`).
     pub(crate) fn waiting_for(mut self, gone: Vec<(&'static str, DropWatch)>) -> Self {
         self.gone = gone;
+        self
+    }
+
+    /// What the model drafts with, and what its load left out.
+    pub fn drafting(&self) -> &crate::models::Drafting {
+        &self.drafting
+    }
+
+    /// The model with what it drafts with and what its load left out ([`drafters::load`]).
+    pub(crate) fn with_drafting(mut self, drafting: crate::models::Drafting) -> Self {
+        self.drafting = drafting;
         self
     }
 
@@ -415,6 +429,10 @@ impl Unit for Loaded {
         self.ordinary
     }
 
+    fn drafting(&self) -> crate::models::Drafting {
+        self.drafting.clone()
+    }
+
     fn unload(self: Box<Self>) {
         Loaded::unload(*self);
     }
@@ -455,7 +473,7 @@ impl Loader for DeviceLoader {
         options.ram = site.ram;
         let loaded = crate::names::resolve(&options).and_then(|options| {
             let mut one = |options: &LoadOptions| load_until(options, site, &self.stop);
-            drafters::load(&options, self.drafters, &self.stop, &mut one)
+            drafters::load(&options, self.drafters, &self.stop, &vram::rooms, &mut one)
         });
         match loaded {
             Ok(loaded) => Ok(Box::new(loaded)),

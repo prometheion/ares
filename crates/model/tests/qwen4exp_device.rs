@@ -31,7 +31,7 @@ use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
     InRam, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup,
-    RoleMemory, Rows, Session, SessionOptions, Spread, Wanted,
+    RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
 };
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
@@ -365,6 +365,44 @@ fn every_layer_matches_the_reference_on_vulkan() {
 fn every_layer_matches_the_reference_on_vulkan_devices_split_by_layers() {
     let Some(devices) = common::gpu::vulkan_list().filter(|d| d.len() >= 2) else { return };
     every_layer_matches(devices, None);
+}
+
+/// The load's price of K and V in RAM (`near_price`, the input of how many pages stay in VRAM)
+/// is measured on either backend. Its host copy is found as a far pool's slots are: on Vulkan
+/// through a table of the pool's pieces, here one, which the measurement first left empty, so
+/// that the kernels read at address 0 and the device never answered.
+#[test]
+fn the_price_of_k_and_v_in_ram_is_measured_on_cuda_and_on_vulkan() {
+    let synthetic = model(11);
+    let gguf = open("near", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    if let Some(devices) = devices() {
+        near_price_on(&devices[0], &c, "CUDA");
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        near_price_on(device, &c, "Vulkan");
+    }
+}
+
+/// Measures the price of K and V in RAM on `device` for `config` and checks what it gave.
+fn near_price_on<D: GpuDevice>(device: &D, config: &Config, backend: &str)
+where
+    D::Gpu: MixtureGpu<Device = D>,
+{
+    for kv in [CacheFormat::Q8, CacheFormat::Q6] {
+        let price = near_price::<D::Gpu>(device, config, (kv, kv), 1 << 20).unwrap();
+        eprintln!(
+            "{backend}, K and V {kv:?}: a cell from RAM {:.2} ns more over {} cells, an upload of \
+             1 MiB {:.1} us, measured in {} ms",
+            price.far_cell * 1e9,
+            price.cells,
+            price.upload * 1e6,
+            price.took.as_millis()
+        );
+        assert!(price.cells > 0 && price.layer_bytes > 0, "{backend} {kv:?}: {price:?}");
+        assert!(price.far_cell.is_finite() && price.far_cell >= 0.0, "{backend}: {price:?}");
+        assert!(price.upload > 0.0 && price.upload < 1.0, "{backend} {kv:?}: {price:?}");
+    }
 }
 
 /// [`every_layer_matches_the_reference`] on `devices`, which on CUDA reach each other by `route`.

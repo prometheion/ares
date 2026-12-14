@@ -26,7 +26,7 @@ use ares_quant::kvhead::OUTPUT_TOLERANCE;
 use ares_quant::{KvFormat, KvHead, KvPolicy, encode_row, encode_tile};
 use ares_vulkan::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    PlanConfig, Planner, Stream, test_devices,
+    DevicePtr, FAR_ENTRY, FarTable, HostRegistration, PlanConfig, Planner, Stream, test_devices,
 };
 
 const TILE: usize = 128;
@@ -354,6 +354,8 @@ struct Pools {
     geo: CacheGeometry,
     exact: DeviceBuffer,
     converted: DeviceBuffer,
+    /// Where the converted slots are far ([`FAR_ENTRY`]): all of them, here.
+    far: Option<FarHost>,
     free_exact: Vec<u32>,
     free_converted: Vec<u32>,
 }
@@ -364,8 +366,100 @@ impl Pools {
             geo,
             exact: zeroed(device, n_exact as u64 * geo.exact_entry_bytes()),
             converted: zeroed(device, n_converted as u64 * geo.converted_entry_bytes()),
+            far: None,
             free_exact: (0..n_exact).rev().collect(),
             free_converted: (0..n_converted).rev().collect(),
+        }
+    }
+
+    /// The pools with every converted slot in a far pool of host memory locked in pieces of
+    /// `piece_slots` slots, handed out in the order [`Pools::new`] hands out its slots.
+    fn with_far(
+        device: &Device,
+        geo: CacheGeometry,
+        n_exact: u32,
+        n_far: u32,
+        piece_slots: u32,
+    ) -> Self {
+        let mut pools = Self::new(device, geo, n_exact, 1);
+        pools.far = Some(FarHost::new(device, &geo, n_far, piece_slots));
+        pools.free_converted = (0..n_far).rev().map(|s| s | FAR_ENTRY).collect();
+        pools
+    }
+
+    /// What the kernels take as the far pool: its table, or a copy of its slots in one range.
+    fn far_pool(&self) -> DevicePtr {
+        match &self.far {
+            Some(FarHost { stage: Some(stage), .. }) => stage.ptr(),
+            Some(far) => far.table.layer(0).unwrap(),
+            None => DevicePtr::NULL,
+        }
+    }
+
+    /// The bytes of converted slot `slot` (far: of far slot `slot`).
+    fn converted_slot(&self, slot: u32) -> Vec<u8> {
+        let entry = self.geo.converted_entry_bytes() as usize;
+        match &self.far {
+            Some(far) => far.slot(slot).to_vec(),
+            None => {
+                let mut out = vec![0u8; entry];
+                self.converted.read(u64::from(slot) * entry as u64, &mut out).unwrap();
+                out
+            }
+        }
+    }
+}
+
+/// The far pool of a layer as the engine keeps it (`ares_model`'s `blocks/far.rs`): host
+/// memory locked in pieces, each an import at an address of its own (here also apart on the
+/// host), which the kernels find through a [`FarTable`].
+struct FarHost {
+    /// Each piece's memory, its layout and its import.
+    pieces: Vec<(*mut u8, std::alloc::Layout, Option<HostRegistration>)>,
+    table: FarTable,
+    piece_slots: u32,
+    entry: usize,
+    /// A copy of the far slots in one range of VRAM, which the kernels read instead when set
+    /// (as a step on lent VRAM reads its stage).
+    stage: Option<DeviceBuffer>,
+}
+
+impl FarHost {
+    fn new(device: &Device, geo: &CacheGeometry, slots: u32, piece_slots: u32) -> Self {
+        let entry = geo.converted_entry_bytes() as usize;
+        let n = slots.div_ceil(piece_slots);
+        let table = FarTable::new(device, 1, n, piece_slots).unwrap();
+        let mut pieces = Vec::new();
+        for piece in 0..n {
+            let len = (piece_slots as usize * entry).next_multiple_of(4096);
+            let layout = std::alloc::Layout::from_size_align(len, 4096).unwrap();
+            // SAFETY: the layout is not empty; the memory is freed in `drop`, after its import.
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!ptr.is_null());
+            // SAFETY: the range is whole pages that stay allocated until the import is dropped.
+            let (lock, at) = unsafe { HostRegistration::mapped(device, ptr, len).unwrap() };
+            table.set(0, piece, Some(at)).unwrap();
+            pieces.push((ptr, layout, Some(lock)));
+        }
+        table.publish().unwrap();
+        Self { pieces, table, piece_slots, entry, stage: None }
+    }
+
+    /// The bytes of far slot `slot`, once the stream that wrote them has finished.
+    fn slot(&self, slot: u32) -> &[u8] {
+        let (ptr, _, _) = self.pieces[(slot / self.piece_slots) as usize];
+        let at = (slot % self.piece_slots) as usize * self.entry;
+        // SAFETY: the slot lies inside its piece, which lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(ptr.add(at), self.entry) }
+    }
+}
+
+impl Drop for FarHost {
+    fn drop(&mut self) {
+        for (ptr, layout, lock) in &mut self.pieces {
+            drop(lock.take());
+            // SAFETY: allocated with this layout in `new`; its import is gone.
+            unsafe { std::alloc::dealloc(*ptr, *layout) };
         }
     }
 }
@@ -459,6 +553,7 @@ impl DevSeq {
                     self.table_dev.ptr(),
                     pools.exact.ptr(),
                     pools.converted.ptr(),
+                    pools.far_pool(),
                     status.ptr(),
                 )
                 .unwrap();
@@ -520,6 +615,7 @@ impl DevSeq {
                     (jobs.len() / 2) as u32,
                     pools.exact.ptr(),
                     pools.converted.ptr(),
+                    pools.far_pool(),
                     status.ptr(),
                 )
                 .unwrap();
@@ -723,9 +819,25 @@ fn build(
     geo: &CacheGeometry,
     rng: &mut Rng,
 ) -> (Pools, DevSeq) {
+    build_in(kernels, stream, case, geo, rng, None)
+}
+
+/// [`build`] with the converted slots in a far pool of pieces of `far` slots when given.
+fn build_in(
+    kernels: &AttentionKernels,
+    stream: &Stream,
+    case: &Case,
+    geo: &CacheGeometry,
+    rng: &mut Rng,
+    far: Option<u32>,
+) -> (Pools, DevSeq) {
     let device = kernels.device();
     let entries = (case.hist + case.rows).div_ceil(TILE) + 2;
-    let mut pools = Pools::new(device, *geo, entries as u32 + 6, entries as u32 + 2);
+    let (n_exact, n_converted) = (entries as u32 + 6, entries as u32 + 2);
+    let mut pools = match far {
+        Some(piece) => Pools::with_far(device, *geo, n_exact, n_converted, piece),
+        None => Pools::new(device, *geo, n_exact, n_converted),
+    };
     let status = zeroed(device, 4);
     let mut seq = DevSeq::new(device, geo, KvPolicy::new(case.k, case.v), entries + 2);
     let total = geo.kv_total as usize;
@@ -854,6 +966,7 @@ fn attend_many_q(
         tables: table_dev.ptr(),
         exact_pool: pools.exact.ptr(),
         converted_pool: pools.converted.ptr(),
+        far_pool: pools.far_pool(),
         q: q_dev.ptr(),
         gate: gated.then(|| gate_dev.ptr()),
         out: out_dev.ptr(),
@@ -1019,6 +1132,82 @@ fn attention_with_a_head_size_of_128_equals_the_reference() {
             worst.rms_rel
         );
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+/// The far pool of K and V beyond VRAM ([`FAR_ENTRY`]): converted slots in host memory locked
+/// in pieces, each an import at an address of its own, which the kernels find through a
+/// [`FarTable`] (`ares_model`'s `blocks/far.rs` keeps it so). Appending (straight into the format
+/// where it has no mean), converting (where it has one) and attending write and read there the
+/// bytes they write and read in VRAM, and give the same bits, also through a copy of the far
+/// slots in one range of VRAM (the stage a step on lent VRAM reads).
+#[test]
+fn a_far_pool_in_pieces_holds_the_bytes_of_the_pool_in_vram_and_reads_the_same() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device).unwrap();
+        let pairs = [
+            (KvFormat::Q8, KvFormat::Q8),
+            (KvFormat::F16, KvFormat::Q8),
+            (KvFormat::Q6, KvFormat::Q4),
+        ];
+        for (k, v) in pairs {
+            for d in [128usize, 256] {
+                let what = format!("{} {k}/{v} d={d}", device.info().name);
+                let case = Case { k, v, d, hist: 900, rows: 4 };
+                let geo = test_geometry(k, v, d);
+                let (near, near_seq) = build_in(&kernels, &stream, &case, &geo, &mut Rng(7), None);
+                let (mut far, far_seq) =
+                    build_in(&kernels, &stream, &case, &geo, &mut Rng(7), Some(3));
+                let mut stored = 0;
+                for (a, b) in near_seq.table.iter().zip(&far_seq.table) {
+                    if a & CONVERTED == 0 {
+                        assert_eq!(a, b, "{what}: an exact entry");
+                        continue;
+                    }
+                    assert_eq!(a | FAR_ENTRY, *b, "{what}: the far entry names the slot");
+                    let slot = a & !CONVERTED;
+                    assert_eq!(
+                        near.converted_slot(slot),
+                        far.converted_slot(slot),
+                        "{what}: slot {slot}"
+                    );
+                    stored += 1;
+                }
+                assert!(stored > 3, "{what}: the far pool holds {stored} entries, over pieces");
+                let attend = |pools: &Pools, seq: &DevSeq| {
+                    attend_many_q(
+                        &kernels,
+                        &stream,
+                        &geo,
+                        pools,
+                        &[seq],
+                        &[Look::Window(case.rows)],
+                        true,
+                        16,
+                        None,
+                        &mut Rng(9),
+                    )
+                };
+                let in_vram = attend(&near, &near_seq);
+                assert!(in_vram.max_rel < OUTPUT_TOLERANCE, "{what}: {in_vram:?}");
+                let same = |e: Error| {
+                    (e.max_rel.to_bits(), e.rms_rel.to_bits())
+                        == (in_vram.max_rel.to_bits(), in_vram.rms_rel.to_bits())
+                };
+                let in_ram = attend(&far, &far_seq);
+                assert!(same(in_ram), "{what}: through the table {in_ram:?}, in VRAM {in_vram:?}");
+                let host = far.far.as_ref().unwrap();
+                let entry = geo.converted_entry_bytes() as usize;
+                let slots = host.pieces.len() * host.piece_slots as usize;
+                let copy: Vec<u8> = (0..slots as u32).flat_map(|s| host.slot(s).to_vec()).collect();
+                assert_eq!(copy.len(), slots * entry);
+                far.far.as_mut().unwrap().stage = Some(upload(device, &copy));
+                let staged = attend(&far, &far_seq);
+                assert!(same(staged), "{what}: through a copy {staged:?}, in VRAM {in_vram:?}");
+            }
+        }
     }
 }
 
@@ -1260,6 +1449,7 @@ fn attend_planned(
         tables: table_dev.ptr(),
         exact_pool: pools.exact.ptr(),
         converted_pool: pools.converted.ptr(),
+        far_pool: pools.far_pool(),
         q: q_dev.ptr(),
         gate: Some(gate_dev.ptr()),
         out: out_dev.ptr(),
@@ -1421,6 +1611,7 @@ fn a_window_reads_a_swapped_tile_as_if_the_table_named_it() {
                         1,
                         pools.exact.ptr(),
                         pools.converted.ptr(),
+                        pools.far_pool(),
                         status.ptr(),
                     )
                     .unwrap();

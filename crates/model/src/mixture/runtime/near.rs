@@ -13,8 +13,15 @@
 //! before it where no tier does; the server prices that part (`plan::miss_price`), from what
 //! the RAM holds of the tier's want and the drive's rate.
 //!
-//! What the measurement takes: a few MiB of VRAM and of page-locked RAM for a moment, the
-//! attention module once more, and some milliseconds per device.
+//! A step reads its far cells once and the weights it reads after them leave none in the
+//! device's caches, so no timed launch or copy finds host memory there: each follows a write
+//! of [`EVICT`] bytes of VRAM, and a launch then follows an untimed one over the VRAM pool, which
+//! caches all it reads but the far cells, as launches back to back do. A device that caches
+//! host memory (Vulkan on NVIDIA: the RTX 4070's L2 served a copy of 2 MiB it had read before
+//! at 73 GB/s, the link gives 25) would otherwise price RAM as near as VRAM.
+//!
+//! What the measurement takes: a few MiB of VRAM and of page-locked RAM and [`EVICT`] bytes of
+//! VRAM for a moment, the attention module once more, and some tens of milliseconds per device.
 //! `crates/cuda/examples/far_attention_bench.rs` is the same measurement as a bench, over
 //! contexts and shapes.
 
@@ -49,6 +56,13 @@ pub struct NearPrice {
 const LAUNCHES: u32 = 16;
 const ROUNDS: u32 = 3;
 
+/// The VRAM the measurement writes before each timed launch and round of copies, which leaves
+/// nothing it read before in the device's caches: more than the largest last cache of a card
+/// (the RTX 4090's L2 72 MiB, a Radeon RX 7900 XTX's Infinity Cache 96 MiB). Writing it, and
+/// the untimed launch after it, keep the device busy while the timed launch and its events are
+/// enqueued, so no gap is timed.
+const EVICT: u64 = 128 << 20;
+
 /// Measures [`NearPrice`] on `device` for the attention layers of `config` with K and V in `kv`
 /// and experts of `expert_bytes` bytes. Nothing stays on the device.
 pub fn near_price<B: MixtureGpu>(
@@ -73,10 +87,16 @@ pub fn near_price<B: MixtureGpu>(
     let pool = B::DeviceBuffer::new(device, bytes).map_err(cuda)?;
     // SAFETY: the pool holds `bytes`; zeros are valid entries (scales of 0).
     unsafe { stream.fill(pool.ptr(), 0, bytes as usize) }.map_err(cuda)?;
-    let mut host = B::PinnedBuffer::new(device, bytes as usize).map_err(cuda)?;
+    let (mut host, at) = B::mapped_pinned(device, bytes as usize)?;
     // SAFETY: both hold `bytes`, and the copy has run when `synchronize` returns.
     unsafe { stream.copy_to_host(host.as_mut_ptr(), pool.ptr(), bytes as usize) }.map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
+    // The kernels find the host copy as they find a far pool's slots: on Vulkan through the
+    // table of its pieces, here one, which is the host copy (`ares_gpu::FarTable`).
+    let far_table = device.host().far_table(&[at], &[entry], 1, pages).map_err(cuda)?;
+    far_table.set(0, 0, Some(at)).map_err(cuda)?;
+    far_table.publish().map_err(cuda)?;
+    let far_pool = far_table.kernels(0).map_err(cuda)?;
     let table = |far: bool| -> Vec<u32> {
         (0..pages).map(|page| converted_entry(far.then_some(0), page)).collect()
     };
@@ -124,33 +144,52 @@ pub fn near_price<B: MixtureGpu>(
     unsafe { stream.fill(q.ptr(), 0, q_bytes as usize) }.map_err(cuda)?;
     let out = B::DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
     let scratch = B::DeviceBuffer::new(device, plan.state_bytes(&geo).max(16)).map_err(cuda)?;
+    let evict = B::DeviceBuffer::new(device, EVICT).map_err(cuda)?;
+    // SAFETY: `evict` holds `EVICT` bytes.
+    let empty_caches = || unsafe { stream.fill(evict.ptr(), 1, EVICT as usize) };
     let scale = 1.0 / (geo.head_dim as f32).sqrt();
+    let args = |far: bool| AttendBuffers {
+        tables: if far { far_dev.ptr() } else { near_dev.ptr() },
+        exact_pool: DevicePtr::NULL,
+        converted_pool: pool.ptr(),
+        far_pool,
+        q: q.ptr(),
+        gate: None,
+        out: out.ptr(),
+        scratch: scratch.ptr(),
+    };
+    let near_args = args(false);
+    // SAFETY: the plan names the cells of the pages both tables name, which the pool and the
+    // host copy hold; the buffers live until the stream is synchronized.
+    let launch =
+        |args: &AttendBuffers| unsafe { kernels.attend(&stream, &geo, &buffers, args, scale) };
     let time = |far: bool| -> Result<f64, OpenError> {
-        let args = AttendBuffers {
-            tables: if far { far_dev.ptr() } else { near_dev.ptr() },
-            exact_pool: DevicePtr::NULL,
-            converted_pool: pool.ptr(),
-            far_pool: DevicePtr::NULL.offset(host.as_ptr() as u64),
-            q: q.ptr(),
-            gate: None,
-            out: out.ptr(),
-            scratch: scratch.ptr(),
+        let args = args(far);
+        let timed = || -> Result<f64, ares_gpu::Error> {
+            for _ in 0..3 {
+                launch(&args)?;
+            }
+            let events = (0..LAUNCHES)
+                .map(|_| Ok((B::Event::timed(device)?, B::Event::timed(device)?)))
+                .collect::<Result<Vec<_>, ares_gpu::Error>>()?;
+            for (start, stop) in &events {
+                // The caches hold all a launch reads but the far cells, as for a decode step's
+                // attention: the VRAM it reads is cached as in launches back to back, the far
+                // cells it reads once (the step's weights evict them before the next).
+                empty_caches()?;
+                launch(&near_args)?;
+                start.record(&stream)?;
+                launch(&args)?;
+                stop.record(&stream)?;
+            }
+            stream.synchronize()?;
+            let mut ms = 0.0;
+            for (start, stop) in &events {
+                ms += f64::from(stop.elapsed_ms_since(start)?);
+            }
+            Ok(ms / 1e3 / f64::from(LAUNCHES))
         };
-        // SAFETY: the plan names the cells of the pages both tables name, which the pool and
-        // the host copy hold; the buffers live until the stream is synchronized.
-        let launch = || unsafe { kernels.attend(&stream, &geo, &buffers, &args, scale) };
-        for _ in 0..3 {
-            launch().map_err(cuda)?;
-        }
-        let (start, stop) =
-            (B::Event::timed(device).map_err(cuda)?, B::Event::timed(device).map_err(cuda)?);
-        start.record(&stream).map_err(cuda)?;
-        for _ in 0..LAUNCHES {
-            launch().map_err(cuda)?;
-        }
-        stop.record(&stream).map_err(cuda)?;
-        stop.synchronize().map_err(cuda)?;
-        Ok(f64::from(stop.elapsed_ms_since(&start).map_err(cuda)?) / 1e3 / f64::from(LAUNCHES))
+        timed().map_err(cuda)
     };
     let (mut near, mut far) = (f64::MAX, f64::MAX);
     for _ in 0..ROUNDS {
@@ -158,29 +197,31 @@ pub fn near_price<B: MixtureGpu>(
         far = far.min(time(true)?);
     }
     let far_cell = (far - near).max(0.0) / f64::from(cells);
-    let upload = upload_time::<B>(device, &stream, expert_bytes).map_err(cuda)?;
+    let upload = upload_time::<B>(device, &stream, expert_bytes, &empty_caches).map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
     Ok(NearPrice { far_cell, upload, cells, layer_bytes: entry, took: started.elapsed() })
 }
 
 /// Seconds an upload of `bytes` from page-locked RAM to `device` takes on `stream`: the fastest
-/// of [`ROUNDS`] rounds of four.
+/// of [`ROUNDS`] rounds of four, each of other bytes and after `empty_caches`.
 fn upload_time<B: MixtureGpu>(
     device: &B::Device,
     stream: &B::Stream,
     bytes: u64,
+    empty_caches: &dyn Fn() -> Result<(), ares_gpu::Error>,
 ) -> Result<f64, ares_gpu::Error> {
     let len = bytes.max(4096) as usize;
-    let host = B::PinnedBuffer::new(device, len)?;
+    let host = B::PinnedBuffer::new(device, 4 * len)?;
     let target = B::DeviceBuffer::new(device, len as u64)?;
     let mut best = f64::MAX;
     for _ in 0..ROUNDS {
         let (start, stop) = (B::Event::timed(device)?, B::Event::timed(device)?);
+        empty_caches()?;
         start.record(stream)?;
-        for _ in 0..4 {
-            // SAFETY: both buffers hold `len` bytes and outlive the copies, which have run when
-            // `stop` is waited for.
-            unsafe { stream.copy_from_host(target.ptr(), host.as_ptr(), len)? };
+        for k in 0..4 {
+            // SAFETY: the host buffer holds four times `len` bytes, the target `len`; both
+            // outlive the copies, which have run when `stop` is waited for.
+            unsafe { stream.copy_from_host(target.ptr(), host.as_ptr().add(k * len), len)? };
         }
         stop.record(stream)?;
         stop.synchronize()?;

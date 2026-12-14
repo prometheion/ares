@@ -11,6 +11,27 @@ pub struct LayerNeed<'a> {
     /// model usually have the same size; the tier's budget may also be given
     /// in slots by setting this to 1.
     pub expert_bytes: u64,
+    /// The layer's hottest experts that a tier above this one holds: the slots hold the experts
+    /// after them (0 for the highest tier). A tier in RAM behind VRAM gains from the experts
+    /// VRAM does not hold, not from the hottest (#211).
+    pub skip: usize,
+    /// What a pick costs from the tier below this one, in one unit for all the layers of a
+    /// split (1 where they all pay alike): a slot gains its share of the layer's picks times it.
+    pub price: f64,
+    /// Where the tier below holds fewer than all the experts after this tier's: the expert at
+    /// `beyond` ranks after a slot's is pushed out of it when the slot gives its own back, and
+    /// costs `pushed` more a pick (the drive's read: 0 where nothing is pushed out). A slot
+    /// gains that pick too.
+    pub beyond: usize,
+    pub pushed: f64,
+}
+
+impl<'a> LayerNeed<'a> {
+    /// A layer with `heat` whose slots take `expert_bytes`, priced alike with every other
+    /// layer, in the highest tier.
+    pub fn new(heat: &'a [f32], expert_bytes: u64) -> Self {
+        Self { heat, expert_bytes, skip: 0, price: 1.0, beyond: 0, pushed: 0.0 }
+    }
 }
 
 /// How slots are divided over the layers, and what keeps them from moving.
@@ -44,6 +65,21 @@ fn gains(heat: &[f32]) -> Vec<f64> {
     };
     gains.sort_by(|a, b| b.total_cmp(a));
     gains
+}
+
+/// What each slot of a layer gains, in order ([`LayerNeed`]): the share of the layer's picks
+/// of the expert it holds (past the `skip` hottest) times `price`, and of the expert `beyond`
+/// ranks after it times `pushed`; then nothing for copies of the `skip` hottest.
+fn priced(need: &LayerNeed<'_>) -> Vec<f64> {
+    let shares = gains(need.heat);
+    let at = |rank: usize| shares.get(rank).copied().unwrap_or(0.0);
+    let skip = need.skip.min(shares.len());
+    // Copies of what the tier above holds gain nothing while it holds them, but serve when it
+    // gives them up: last, where room is left.
+    (skip..shares.len())
+        .map(|rank| at(rank) * need.price + at(rank + need.beyond) * need.pushed)
+        .chain(std::iter::repeat_n(0.0, skip))
+        .collect()
 }
 
 /// Divides a tier's memory over the layers, so that the slots go where the
@@ -102,7 +138,7 @@ pub fn split_slots(
     assert!(rule.margin >= 1.0, "margin must be at least 1");
     assert!(layers.iter().all(|l| l.expert_bytes > 0), "a slot takes memory");
     let bytes: Vec<u64> = layers.iter().map(|l| l.expert_bytes).collect();
-    let gains: Vec<Vec<f64>> = layers.iter().map(|l| gains(l.heat)).collect();
+    let gains: Vec<Vec<f64>> = layers.iter().map(priced).collect();
     let mut slots: Vec<usize> = match current {
         Some(current) => {
             assert_eq!(current.len(), layers.len(), "one number of slots per layer");
@@ -171,7 +207,7 @@ mod tests {
     }
 
     fn need(heat: &[f32]) -> LayerNeed<'_> {
-        LayerNeed { heat, expert_bytes: 1 }
+        LayerNeed::new(heat, 1)
     }
 
     #[test]
@@ -198,10 +234,7 @@ mod tests {
 
         // The second layer's slots take twice the memory: at equal gains the
         // cheaper slots are filled first, and the budget is never exceeded.
-        let layers = [
-            LayerNeed { heat: &nothing, expert_bytes: 1 },
-            LayerNeed { heat: &nothing, expert_bytes: 2 },
-        ];
+        let layers = [LayerNeed::new(&nothing, 1), LayerNeed::new(&nothing, 2)];
         let slots = split_slots(&layers, 21, None, &SplitRule::default());
         assert_eq!(slots, [16, 2]);
         assert!(slots[0] + 2 * slots[1] <= 21);
@@ -298,5 +331,37 @@ mod tests {
         let cut =
             split_slots(&[need(&small), need(&big)], 100, Some(&[9, 0]), &SplitRule::default());
         assert_eq!(cut, [4, 64]);
+    }
+    /// A tier behind another gains from what the other does not hold (#211): RAM behind VRAM
+    /// that holds a peaked layer's four hot experts gives that layer nothing for them, and the
+    /// flat layer's experts are worth more there.
+    #[test]
+    fn a_tier_behind_another_divides_by_the_experts_the_other_does_not_hold() {
+        let peaked = profile(32, 4, 400.0);
+        let flat = vec![10.0; 32];
+        let rule = SplitRule::default();
+        let by_heat = split_slots(&[need(&peaked), need(&flat)], 16, None, &rule);
+        assert_eq!(by_heat, [4, 12]);
+        let behind = [LayerNeed { skip: 4, ..need(&peaked) }, LayerNeed { skip: 4, ..need(&flat) }];
+        let split = split_slots(&behind, 16, None, &rule);
+        assert_eq!(split, [0, 16], "the peaked layer's tail is worth less than the flat layer's");
+        // Room for more than the experts after the skipped ones holds copies of those too.
+        assert_eq!(split_slots(&behind, 60, None, &rule), [30, 30]);
+        assert_eq!(split_slots(&behind, 64, None, &rule), [32, 32]);
+    }
+
+    /// A slot whose layer's tier below is short also spares the pick of the expert it would
+    /// push out of that tier: of two flat layers alike, the one whose tier below holds nothing
+    /// more gets the slots first.
+    #[test]
+    fn a_slot_spares_the_pick_it_would_push_out_of_a_short_tier_below() {
+        let flat = vec![10.0; 32];
+        let rule = SplitRule::default();
+        let covered = LayerNeed { price: 1.0, beyond: 32, pushed: 9.0, ..need(&flat) };
+        let short = LayerNeed { price: 1.0, beyond: 2, pushed: 9.0, ..need(&flat) };
+        assert_eq!(split_slots(&[covered, short], 24, None, &rule), [0, 24]);
+        // Prices scale the gains across layers alike: the split is the one of the heat.
+        let alike = LayerNeed { price: 5.0, ..need(&flat) };
+        assert_eq!(split_slots(&[alike, alike], 24, None, &rule), [12, 12]);
     }
 }

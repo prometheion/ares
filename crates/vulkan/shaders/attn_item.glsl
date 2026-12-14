@@ -52,6 +52,7 @@ layout(push_constant, std430) uniform Push {
     uint64_t tables;
     uint64_t exact_pool;
     uint64_t conv_pool;
+    uint64_t far_pool;
     uint64_t q;
     uint64_t gate;
     uint64_t dst;
@@ -332,18 +333,19 @@ void main() {
             + (jj - ld4(pc.ranges + 4ul * (ranges_off + 3u * r + 2u)));
         const uint entry = (cell >> 7) + 1u == swap_tile
             ? swap_entry : ld4(pc.tables + 4ul * (it_table + (cell >> 7)));
-        const uint64_t slot = entry & ~CONVERTED_BIT;
+        const uint slot = entry & ~CONVERTED_BIT;
         const uint rr = cell & 127u;
         uint64_t krow, kmean = 0ul;
         if (conv) {
-            const uint64_t head = pc.conv_pool + slot * g.entry_c + uint64_t(kv_head) * g.head_c;
+            const uint64_t head = conv_slot(pc.conv_pool, pc.far_pool, slot, g.entry_c)
+                + uint64_t(kv_head) * g.head_c;
             krow = head + g.k_rows_off + uint64_t(rr) * g.rbk;
             kmean = head;
             VRow[tid] = head + g.v_rows_off + uint64_t(rr) * g.rbv;
             VMean[tid] = head + g.v_mean_off;
         } else {
             const uint64_t head =
-                pc.exact_pool + slot * g.entry_e + uint64_t(kv_head) * g.head_e;
+                pc.exact_pool + uint64_t(slot) * g.entry_e + uint64_t(kv_head) * g.head_e;
             krow = head + uint64_t(rr) * (2u * D);
             VRow[tid] = head + uint64_t(TILE_CELLS * 2u * D) + uint64_t(rr) * (2u * D);
             VMean[tid] = 0ul;

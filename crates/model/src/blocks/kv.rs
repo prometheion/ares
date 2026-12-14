@@ -318,13 +318,13 @@ impl<B: Gpu> Group<B> {
     }
 
     /// The converted entries of the pages from `far.near` on lie in a far pool
-    /// ([`super::far::FarPool`]), at `far.layers` for the group's layers in
+    /// ([`super::far::FarPool`]), whose table holds the group's layers in
     /// their order.
     pub(crate) fn set_far(&mut self, far: FarLayers) -> Result<(), ModelError> {
-        if far.layers.len() != self.layers.len() {
+        if far.table.layers() != self.layers.len() {
             return Err(invalid(format!(
                 "a far pool of {} layers for a group of {}",
-                far.layers.len(),
+                far.table.layers(),
                 self.layers.len()
             )));
         }
@@ -349,8 +349,9 @@ impl<B: Gpu> Group<B> {
         to: DevicePtr,
     ) -> Result<(), ModelError> {
         let Some(far) = &self.far else { return Ok(()) };
-        let (from, entry) = (self.far_of(layer), layer.geo.converted_entry_bytes());
-        let piece = far.piece_slots.max(1);
+        let Some(i) = self.index_of(layer) else { return Ok(()) };
+        let entry = layer.geo.converted_entry_bytes();
+        let piece = far.piece_slots().max(1);
         let mut slot = slots.start;
         while slot < slots.end {
             let n = (slot / piece + 1) * piece - slot;
@@ -360,7 +361,11 @@ impl<B: Gpu> Group<B> {
             // holds them all (the caller's stage), and the copy stays inside
             // one piece.
             unsafe {
-                stream.copy_any(to.offset(at), from.offset(at), (u64::from(n) * entry) as usize)?
+                stream.copy_any(
+                    to.offset(at),
+                    far.slot(i, slot),
+                    (u64::from(n) * entry) as usize,
+                )?
             };
             slot += n;
         }
@@ -378,13 +383,18 @@ impl<B: Gpu> Group<B> {
         if entry & PAGE_ENTRY != 0 { self.converted_entry(entry & !PAGE_ENTRY) } else { entry }
     }
 
-    /// The far pool of `layer` (null when no page is far).
-    pub(crate) fn far_of(&self, layer: &Layer) -> DevicePtr {
-        let Some(far) = &self.far else { return DevicePtr::NULL };
-        self.layers
-            .iter()
-            .position(|l| l.pool == layer.pool && l.exact == layer.exact)
-            .map_or(DevicePtr::NULL, |i| far.layers[i])
+    /// Which of the group's layers `layer` is.
+    fn index_of(&self, layer: &Layer) -> Option<usize> {
+        self.layers.iter().position(|l| l.pool == layer.pool && l.exact == layer.exact)
+    }
+
+    /// The far pool of `layer` as the kernels take it (null when no page is
+    /// far).
+    pub(crate) fn far_of(&self, layer: &Layer) -> Result<DevicePtr, ModelError> {
+        match (&self.far, self.index_of(layer)) {
+            (Some(far), Some(i)) => far.kernels(i),
+            _ => Ok(DevicePtr::NULL),
+        }
     }
 
     /// Where the converted entry of `page` lies in `layer` (`i`-th of the
@@ -393,9 +403,7 @@ impl<B: Gpu> Group<B> {
         let layer = &self.layers[i];
         let entry = layer.geo.converted_entry_bytes();
         match &self.far {
-            Some(far) if page >= far.near => {
-                (far.layers[i].offset(u64::from(page - far.near) * entry), true)
-            }
+            Some(far) if page >= far.near => (far.slot(i, page - far.near), true),
             _ => (pages.offset(layer.pool + u64::from(page) * entry), false),
         }
     }
@@ -673,6 +681,7 @@ impl<B: Gpu> Group<B> {
         let kernels = kernels.ok_or_else(|| invalid("attention kernels"))?;
         let device_jobs = self.upload(stream, jobs, region)?;
         for layer in &self.layers {
+            let far = self.far_of(layer)?;
             // SAFETY: the jobs name exact slots and pages of the pools of this
             // layer, which hold `capacity` and `pages` entries, the far ones in
             // its far pool; the status word is in the part's scratch.
@@ -684,7 +693,7 @@ impl<B: Gpu> Group<B> {
                     jobs.len() as u32,
                     self.exact().offset(layer.exact),
                     pages.offset(layer.pool),
-                    self.far_of(layer),
+                    far,
                     status,
                 )?;
             }
@@ -865,7 +874,7 @@ impl<B: Gpu> Group<B> {
         let geo = &layer.geo;
         let (tables, exact, pool) =
             (self.table(step_table), self.exact_pool(layer), pages.offset(layer.pool));
-        let far = self.far_of(layer);
+        let far = self.far_of(layer)?;
         let kv_row = u64::from(geo.kv_total) * u64::from(geo.head_dim) * 4;
         for run in writing_rows(replay, first, n) {
             let at = u64::from(run.start);
@@ -916,11 +925,15 @@ impl<B: Gpu> Group<B> {
         scale: f32,
         far: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
+        let far_pool = match far {
+            Some(far) => far,
+            None => self.far_of(layer)?,
+        };
         let buffers = AttendBuffers {
             tables: self.table(step_table),
             exact_pool: self.exact_pool(layer),
             converted_pool: pages.offset(layer.pool),
-            far_pool: far.unwrap_or_else(|| self.far_of(layer)),
+            far_pool,
             q,
             gate,
             out,
@@ -973,8 +986,7 @@ impl<B: Gpu> Group<B> {
             // waits for the stream before it reads.
             unsafe {
                 if far {
-                    let to = DevicePtr::NULL.offset(dst.add(at) as u64);
-                    stream.copy_any(to, src, bytes)?;
+                    stream.copy_any_to_host(dst.add(at), src, bytes)?;
                 } else {
                     stream.copy_to_host(dst.add(at), src, bytes)?;
                 }
@@ -1043,8 +1055,7 @@ impl<B: Gpu> Group<B> {
             // and stays as it is until the caller has waited for the stream.
             unsafe {
                 if far {
-                    let from = DevicePtr::NULL.offset(src.add(at) as u64);
-                    stream.copy_any(dst, from, bytes)?;
+                    stream.copy_any_from_host(dst, src.add(at), bytes)?;
                 } else {
                     stream.copy_from_host(dst, src.add(at), bytes)?;
                 }

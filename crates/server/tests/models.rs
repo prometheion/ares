@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ares_api::{Engine, EngineError, FinishReason, ModelCard};
-use ares_server::models::{AcquireError, Clock, Lease, LoadFailure, Loader, Models, Site, Unit};
+use ares_server::models::{
+    AcquireError, Clock, Drafting, Lease, LeftOut, LoadFailure, Loader, Models, Site, Unit,
+};
 use ares_server::preset::{Preset, Presets};
 use ares_server::{Config, router_over};
 use common::{DecisionPlan, Gate, MockEngine, Plan, Step, done, eventually, get, json, post, text};
@@ -84,6 +86,8 @@ struct Machine {
     absent: Mutex<HashMap<String, Absent>>,
     /// What the models without a part of their own were told they share, in order.
     rooms: Mutex<Vec<Option<u64>>>,
+    /// What a model drafts with and what its load left out, where it is not nothing.
+    drafting: Mutex<HashMap<String, Drafting>>,
 }
 
 impl Machine {
@@ -132,6 +136,7 @@ struct Running {
     engine: Arc<MockEngine>,
     taken: Vec<(usize, u64)>,
     ram: u64,
+    drafting: Drafting,
 }
 
 impl Unit for Running {
@@ -141,6 +146,10 @@ impl Unit for Running {
 
     fn ram(&self) -> u64 {
         self.ram
+    }
+
+    fn drafting(&self) -> Drafting {
+        self.drafting.clone()
     }
 
     fn unload(self: Box<Self>) {
@@ -216,7 +225,8 @@ impl Loader for Loads {
             Some(_) => site.ram.unwrap_or(0).min(1),
             None => site.ram.unwrap_or(0),
         };
-        Ok(Box::new(Running { machine: machine.clone(), id, engine, taken, ram }))
+        let drafting = machine.drafting.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        Ok(Box::new(Running { machine: machine.clone(), id, engine, taken, ram, drafting }))
     }
 
     fn fetches(&self, preset: &Preset) -> Option<String> {
@@ -1152,6 +1162,39 @@ async fn the_routes_list_load_and_unload_models_and_a_request_loads_its_own() {
     let text = common::body_text(response).await;
     assert!(text.ends_with("ares_model_loaded 0\n"), "{text}");
     assert_eq!(text.lines().filter(|line| !line.starts_with('#')).count(), 1, "{text}");
+}
+
+/// A model loaded without a drafter `--drafters` names says so in `/props` and `/metrics` (#302),
+/// so that a client sees that speculation it asked for is off; one that drafts says what with.
+#[tokio::test]
+async fn a_drafter_left_out_is_said_in_props_and_metrics() {
+    let w = world(THREE, &[10, 10]);
+    let why = "the load with it failed: out of memory";
+    let left_out = vec![LeftOut { name: "mtp".into(), why: why.into(), named: true }];
+    let drafting = Drafting { active: Vec::new(), left_out };
+    w.machine.drafting.lock().unwrap().insert("a".into(), drafting);
+    let drafts = Drafting { active: vec!["dflash".into()], left_out: Vec::new() };
+    w.machine.drafting.lock().unwrap().insert("b".into(), drafts);
+    let app = router_over(w.models.clone(), Config::default());
+    for model in ["a", "b"] {
+        let body = format!(r#"{{"model": "{model}", "prompt": "hi"}}"#);
+        assert_eq!(post(&app, "/v1/completions", &body).await.status(), 200);
+        w.machine.engine(model).set_stats(ares_api::EngineStats::default());
+    }
+    let (status, props) = json(get(&app, "/props?model=a").await).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        props["drafters"],
+        serde_json::json!({ "active": [], "left_out": [{ "name": "mtp", "why": why, "named": true }] })
+    );
+    let text = common::body_text(get(&app, "/metrics?model=a").await).await;
+    assert!(text.contains("\nares_drafters_active 0\n"), "{text}");
+    assert!(text.contains("\nares_drafters_left_out 1\n"), "{text}");
+    let (_, props) = json(get(&app, "/props?model=b").await).await;
+    assert_eq!(props["drafters"], serde_json::json!({ "active": ["dflash"], "left_out": [] }));
+    let text = common::body_text(get(&app, "/metrics?model=b").await).await;
+    assert!(text.contains("\nares_drafters_active 1\n"), "{text}");
+    assert!(text.contains("\nares_drafters_left_out 0\n"), "{text}");
 }
 
 #[tokio::test]

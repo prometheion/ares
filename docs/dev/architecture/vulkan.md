@@ -509,7 +509,7 @@ GPU that CUDA 13 does not run on.
   (`ares_gpu::gate`), so an import is never freed under a step that reads it.
   What is CUDA's only: the CUDA graphs (a part on Vulkan launches kernel by
   kernel), the image tower and the DFlash drafter's kernels (refused by name),
-  the far pool of K and V, the slots of a mesh and the pushed sums (so the
+  the slots of a mesh and the pushed sums (so the
   tensor split's merges, and the server refuses a split on Vulkan), the expert
   and `qwen4exp` kernels. The facts the server's plan reads of a Vulkan device
   are the loader's, with the work-groups the attention kernels measured to run
@@ -564,7 +564,7 @@ same references.
 | Pointwise (`Kernels`) | `add_f32`, `rms_norm_f32` | the wide part's residual adds (`part/wide.rs`) and the MTP block's norm (`part/mtp.rs`) | has (the dense model's) |
 | Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant`, `gated_norm_f16`, `swiglu_f16` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
 | Step record (`StepRecord`) | `new`, `set_accepted`, `accepted_offset`, `mark_replay`, `tokens_offset` | the rows of a step by sequence; a replay segment writes no cells (the indexer reads the bit) | has |
-| Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
+| Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, with the far pool (`FAR_ENTRY`, K and V in RAM) through a table of its pieces (below) |
 | Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
 | A drafter's expert layers (`ExpertKernels`) | `present`, `count_picks` | the bytes of the experts in VRAM, which a drafter's layer prunes by, and the router's picks counted for the host | has (`shaders/expert_drafter.comp`) |
 | Experts in RAM (`ExpertKernels`) | `experts` with `far`, `price_in_ram` | an expert read where it lies in page-locked RAM, and what that costs a step | missing: refused by name (#214) |
@@ -631,8 +631,8 @@ the same. The split by layers over Vulkan devices holds to the reference in both
 RTX 4070 and RTX 3060 and with the bounds at every layer from 1 to 4
 (`every_layer_matches_the_reference_on_vulkan_devices_split_by_layers`; the difference of
 chunk F was the mesh's probe, see the mesh above). Refused by name: the exchange of devices on
-every layer (a tensor split; two devices by default split by layers), K and V beyond VRAM, the
-image tower. The
+every layer (a tensor split; two devices by default split by layers), the image tower. K and V
+beyond VRAM: the far pool below (chunk I). The
 MTP block's kept rows of the embedding table lie in host-visible memory of the device that the
 host maps and the kernels read over the bus at its device address (`MixtureGpu::mapped_pinned`,
 `PinnedBuffer::for_device` and `PinnedBuffer::device_ptr`, chunk F2); a link leaves out a pick
@@ -644,14 +644,75 @@ unified memory (#214).
 *The server's load* (`load/qwen4exp.rs`, chunk F2) is generic over the backend (`load_on`):
 one Vulkan device, or several split by layers (the default where several are held; `--split
 tensor` refused by name; the plan by numbers splits by layers too, with no peer route), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
-false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V of every page in
-VRAM beside the indexer's keys (`MixtureGpu::KV_IN_RAM` false: the context plan fits them above
-the slots' floors, `Planning::context_in_vram`), the MTP block as on CUDA, and no DFlash drafter
+false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V beyond the near
+pages in RAM as on CUDA (the far pool below; the near pages by the price measured at load), the
+MTP block as on CUDA, and no DFlash drafter
 (`MixtureGpu::DFLASH` false: `--drafters dflash` refused by name). The plan by numbers (`outlook`, `ares setup`'s recommendation) plans the
-same. The 35B on the RTX 4070 through Vulkan: [qwen4-35b-vulkan.md](../experiments/qwen4-35b-vulkan.md).
+same, with page 0 alone near as on CUDA (it measures no price). The 35B on the RTX 4070 through Vulkan: [qwen4-35b-vulkan.md](../experiments/qwen4-35b-vulkan.md).
 Held to the reference by `qwen4exp_device`'s `every_layer_matches_the_reference_on_vulkan`; the
 server by `real_qwen4`'s `qwen4_35b_answers_on_vulkan_devices` (one device and two split by
 layers) and `qwen4_35b_drafts_with_its_block_on_one_vulkan_device`.
+
+**The far pool: K and V beyond VRAM** (`src/attention/far.rs`, `ares_gpu::FarTable`, chunk I).
+A mixture keeps the K and V of every page but the near ones (page 0, and those the near-page
+price at load keeps) in page-locked RAM, which the attention reads over the link
+(`crates/model/src/blocks/far.rs`, [host-memory.md](host-memory.md)); the indexer's keys stay in
+VRAM, as on CUDA (#201). The pool is one range of address space per device part, locked in
+pieces of about 64 MiB over all attention layers as the sequences reach far pages and given back
+when no page in use lies in a piece. CUDA reads registered memory at its host address, so a
+layer's far slots are one range there and its kernels read slot `s` at `far + s * entry`. On
+Vulkan each locked piece of each layer is an import (`HostRegistration::mapped`) at an address of
+its own. Of the two ways to make that one range for the device, the far pool takes **a table of
+the pieces that the shaders index**, and not one import of the whole region at load:
+
+- The kernels' `far_pool` on Vulkan is the address of the layer's table in VRAM with bit 0 set:
+  the slots of a piece, then each piece's address (0 while it is not locked). `conv_slot` in
+  `shaders/attn_common.glsl` reads a far slot at `table[1 + s / piece] + (s % piece) * entry`:
+  one load of the table (in VRAM, cached) and a division per far cell, beside a read of the cell
+  over the link. Without bit 0 the address is a copy of the far slots in one range (the stage a
+  step on lent VRAM or a pass reads), which the shaders read as CUDA's do. `attn_item.glsl` (decode,
+  windows and prompts alike), `attn_append.comp` (rows written straight into a format without a
+  mean) and `attn_convert.comp` (tiles converted into the far pool) take it; `q4_select.comp`
+  needs nothing, as it reads only bit 31 of an entry.
+- The table changes between steps, where the far pool locks and unlocks its pieces:
+  `FarTable::set` per piece and layer, then `publish`, which writes what changed and waits for it
+  (a write of a few hundred bytes per piece of 64 MiB). A step names only pages of pieces that
+  were locked before it was enqueued, and a piece is given back only when no page in use lies in
+  it, so no step in flight reads an entry that changes. The copies of far slots (the stage, a page
+  copied, a page to and from the prompt cache) take the piece's address from the same table
+  (`FarTable::slot`), and stay inside one piece, as CUDA's copies already do.
+- Why not one import of the whole region at load: it locks the K and V of the whole context at
+  load, where [host-memory.md](host-memory.md) has them "required, as it is used" and nothing
+  reserved. For Qwen4-35B-A3B (K and V in q8: about 9.7 KiB a token over its attention layers,
+  2.43 GiB at its own 262144 tokens, [qwen4-35b.md](../experiments/qwen4-35b.md)) that is about
+  0.3 GiB at 32k tokens and 1.2 GiB at 128k, taken from the tier of experts from the first
+  second whatever the requests use. An import
+  of host pages also costs every submission on RADV in proportion to its bytes (#182, above):
+  the table imports only the pieces in use. And it is one buffer, which Mesa ANV's maxBufferSize
+  of 4 GiB refuses at 512k tokens, where the pieces stay at about 64 MiB.
+
+Held by `tests/attention.rs`'s
+`a_far_pool_in_pieces_holds_the_bytes_of_the_pool_in_vram_and_reads_the_same` (appending and
+converting into far pieces leave the bytes they leave in VRAM, and attention through the table
+and through a copy in one range gives the same bits, on both cards), and by
+`crates/model/tests/qwen4exp_runtime.rs`'s `_on_vulkan` far tests (a made-up mixture whose
+prompts of 300 and 1500 tokens reach far pages in one and in up to six pieces answers token for
+token as with every page in VRAM, K and V in `q8` and `q6`; a sequence that starts beyond VRAM;
+MTP drafts over far pages).
+
+The load's near-page price (`near_price` in `crates/model/src/mixture/runtime/near.rs`, which
+decides how many pages stay in VRAM) runs on Vulkan as on CUDA, and no timed launch or upload
+finds host memory in the device's caches: each follows a write of 128 MiB of VRAM, and a launch
+then an untimed one over the VRAM pool, which caches all it reads but the far cells. The RTX 4070
+on Vulkan keeps host memory it has read in its L2 of 36 MiB (four copies of the same 2 MiB from
+page-locked RAM ran at 73 GB/s, of 64 MiB at 25 GB/s, the link's rate), where CUDA's mapped
+memory is read over the link every time; a step reads its far cells once, and the weights it
+reads after them leave none in the cache. For Qwen4-35B-A3B (K and V in `q8`) the 4070 measures
+a far cell 107.6 ns more per layer and an expert's upload (2 MiB) 87 us on Vulkan, 63.6 ns and
+87 us on CUDA (14.3 ns and 28 us on Vulkan with the caches holding the host memory); at 128k
+tokens the plan on Vulkan keeps the first 913 of 1028 pages in VRAM. A prompt of 104953 tokens
+at 128k with 711 pages near (a load before the untimed launch was added) read its far pages and
+answered (131 tokens a second for the prompt, 36.7 for 64 tokens after it).
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer

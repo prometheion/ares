@@ -77,6 +77,20 @@ pub(crate) fn room_before(info: &ares_cuda::DeviceInfo) -> u64 {
     }
 }
 
+/// What a plan may take of each CUDA device a load with `options` would use, read now by NVML
+/// without opening a device ([`room_before`]): ordinals and bytes. `None` where it cannot be read:
+/// a load on Vulkan, or no NVML. A failed load with a drafter is set against what its devices held
+/// before it (`drafters::Blame`, #302).
+pub(crate) fn rooms(options: &crate::plan::LoadOptions) -> Option<Vec<(u32, u64)>> {
+    let (backend, _) = super::devices::backend_of(options).ok()?;
+    if backend != crate::plan::Backend::Cuda {
+        return None;
+    }
+    ares_cuda::nvml_available().ok()?;
+    let used = super::devices::usable_cuda(options).ok()?;
+    Some(used.iter().map(|info| (info.ordinal, room_before(info))).collect())
+}
+
 /// Sets what the engine leaves on `device`, its cap or the reserve its state
 /// asks for now, and returns the words of the log for it.
 pub(crate) fn limit(device: &Device) -> Result<String, ares_cuda::Error> {

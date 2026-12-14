@@ -43,6 +43,30 @@ const uint FMT_F16 = 0u;
 const uint FMT_Q8 = 1u;
 const uint TILE_CELLS = 128u;
 const uint CONVERTED_BIT = 0x80000000u;
+// A converted slot with this bit lies in the far pool (`ares_cuda::FAR_ENTRY`, page-locked host
+// memory that the device reads over its link).
+const uint FAR_BIT = 0x40000000u;
+
+// The address of converted slot `slot` (an entry less CONVERTED_BIT) of `entry_c` bytes: in the
+// pool on the device `pool`, or, with FAR_BIT, in the far pool `far`. CUDA's far pool is one
+// range of addresses (`conv_entry` in `attn_layout.cuh`); here each locked piece of it is an
+// import at an address of its own, so `far` is the address of the layer's table of pieces with
+// bit 0 set (`src/attention/far.rs`: the slots of a piece, then each piece's address). Without
+// bit 0, `far` is a copy of the far slots in one range (the stage of a step on lent VRAM).
+uint64_t conv_slot(uint64_t pool, uint64_t far, uint slot, uint64_t entry_c) {
+    if ((slot & FAR_BIT) == 0u) {
+        return pool + uint64_t(slot) * entry_c;
+    }
+    const uint s = slot & ~FAR_BIT;
+    if ((far & 1ul) == 0ul) {
+        return far + uint64_t(s) * entry_c;
+    }
+    const uint64_t table = far & ~1ul;
+    const uint per = ld4(table);
+    const uint piece = s / per;
+    const uvec2 at = ld8(table + 8ul * (1ul + uint64_t(piece)));
+    return (uint64_t(at.y) << 32 | uint64_t(at.x)) + uint64_t(s - piece * per) * entry_c;
+}
 
 // Bits of the status word the writing kernels or-in.
 const uint STATUS_NONFINITE = 1u;

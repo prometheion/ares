@@ -44,11 +44,6 @@ pub trait MixtureGpu: SlotMemory {
     /// ([`MixtureGpu::route_between`]).
     const EXCHANGE: bool;
 
-    /// Whether the attention reads K and V where they lie in page-locked RAM (the far pool,
-    /// `blocks/far.rs`, [`Options::near_pages`](super::Options::near_pages)); where not, the K
-    /// and V of every page lie in VRAM.
-    const KV_IN_RAM: bool;
-
     /// Whether a DFlash drafter runs on devices of this backend (the MTP block runs on both).
     const DFLASH: bool;
 
@@ -139,7 +134,6 @@ impl MixtureGpu for Cuda {
     const READS_IN_RAM: bool = true;
     const PAGEABLE_COPIES: bool = true;
     const EXCHANGE: bool = true;
-    const KV_IN_RAM: bool = true;
     const DFLASH: bool = true;
     const EXPERT_ROWS: bool = true;
 
@@ -236,8 +230,6 @@ impl MixtureGpu for Vulkan {
     const PAGEABLE_COPIES: bool = false;
     // The exchange's kernels and a route into a peer's memory are not built on Vulkan (#42).
     const EXCHANGE: bool = false;
-    // Vulkan's attention has no far pool (`ares_vulkan` refuses one by name).
-    const KV_IN_RAM: bool = false;
     // DFlash's kernels are CUDA's.
     const DFLASH: bool = false;
     // `ares_gpu::NoExpertRows`: refused by name at load.

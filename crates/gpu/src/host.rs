@@ -9,6 +9,7 @@
 //! one backend.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{DevicePtr, Result};
 
@@ -98,6 +99,43 @@ impl HostDevice {
         })
     }
 
+    /// The table of a far pool of K and V beyond VRAM on this device ([`FarTable`]): layers whose
+    /// slots take `entries[l]` bytes, cut into `pieces` pieces of `piece_slots` slots, layer `l`
+    /// at `starts[l]` for the host (one range per layer, of which pieces are locked). On Vulkan
+    /// no piece is locked yet: each is [`FarTable::set`] where its lock puts it, and
+    /// [`FarTable::publish`]ed, before a kernel reads it.
+    pub fn far_table(
+        &self,
+        starts: &[DevicePtr],
+        entries: &[u64],
+        pieces: u32,
+        piece_slots: u32,
+    ) -> Result<FarTable> {
+        if starts.len() != entries.len() || entries.is_empty() || pieces == 0 || piece_slots == 0 {
+            return Err(crate::Error::from(ares_cuda::Error::Invalid {
+                what: "far pool",
+                detail: format!(
+                    "{} starts and {} entry sizes of {pieces} pieces of {piece_slots} slots",
+                    starts.len(),
+                    entries.len()
+                ),
+            }));
+        }
+        let addresses = match self {
+            HostDevice::Cuda(_) => Addresses::Cuda(starts.to_vec()),
+            HostDevice::Vulkan(device) => {
+                let table =
+                    ares_vulkan::FarTable::new(device, entries.len() as u32, pieces, piece_slots)?;
+                let places = entries
+                    .iter()
+                    .map(|_| (0..pieces).map(|_| AtomicU64::new(0)).collect())
+                    .collect();
+                Addresses::Vulkan { table, places }
+            }
+        };
+        Ok(FarTable { piece_slots, entries: entries.to_vec(), addresses })
+    }
+
     /// Locks `len` bytes at `ptr` and gives their address for this device's kernels, which
     /// read and write the memory over the bus (`HostRegistration::mapped` of the backend).
     ///
@@ -169,4 +207,84 @@ impl DerefMut for HostPinned {
 pub enum HostLock {
     Cuda(ares_cuda::HostRegistration),
     Vulkan(ares_vulkan::HostRegistration),
+}
+
+/// How the kernels of a device find the slots of a far pool of K and V beyond VRAM, and where its
+/// slots lie for the device's copies (`ares_model`'s `blocks/far.rs`): host memory of one range
+/// per layer, locked in pieces of [`FarTable::piece_slots`] slots as the sequences reach far
+/// pages and given back when no page in use lies in a piece.
+///
+/// A CUDA device reads registered memory at its host address, so a layer's slots are one range
+/// of addresses there and the kernels take its start. A Vulkan device reads each locked piece,
+/// an import of its own, at an address of its own: the kernels take the address of the layer's
+/// table of pieces (`ares_vulkan::FarTable`), which [`FarTable::set`] and
+/// [`FarTable::publish`] keep current as pieces are locked and given back.
+#[derive(Debug)]
+pub struct FarTable {
+    piece_slots: u32,
+    entries: Vec<u64>,
+    addresses: Addresses,
+}
+
+#[derive(Debug)]
+enum Addresses {
+    /// Where each layer's slots start.
+    Cuda(Vec<DevicePtr>),
+    /// The table the kernels read, and where each layer's pieces lie (0: not locked).
+    Vulkan { table: ares_vulkan::FarTable, places: Vec<Vec<AtomicU64>> },
+}
+
+impl FarTable {
+    /// The slots of a piece.
+    pub fn piece_slots(&self) -> u32 {
+        self.piece_slots
+    }
+
+    /// The layers of the pool.
+    pub fn layers(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// What the attention kernels take as the far pool of layer `layer` (their `far_pool`).
+    pub fn kernels(&self, layer: usize) -> Result<DevicePtr> {
+        match &self.addresses {
+            Addresses::Cuda(starts) => Ok(starts[layer]),
+            Addresses::Vulkan { table, .. } => Ok(crate::vulkan::ptr(table.layer(layer as u32)?)),
+        }
+    }
+
+    /// Where far slot `slot` of layer `layer` lies for the device's copies, while its piece is
+    /// locked (on Vulkan a slot of a piece that is not locked is at no buffer's address, and a
+    /// copy of it fails).
+    pub fn slot(&self, layer: usize, slot: u32) -> DevicePtr {
+        let entry = self.entries[layer];
+        match &self.addresses {
+            Addresses::Cuda(starts) => starts[layer].offset(u64::from(slot) * entry),
+            Addresses::Vulkan { places, .. } => {
+                let (piece, rest) = (slot / self.piece_slots, slot % self.piece_slots);
+                let at = places[layer][piece as usize].load(Ordering::Acquire);
+                DevicePtr::NULL.offset(at).offset(u64::from(rest) * entry)
+            }
+        }
+    }
+
+    /// Piece `piece` of layer `layer` is locked at `at` for the device (`None`: given back).
+    /// On CUDA the pieces lie where the layer's range puts them, and nothing changes.
+    pub fn set(&self, layer: usize, piece: u32, at: Option<DevicePtr>) -> Result<()> {
+        if let Addresses::Vulkan { table, places } = &self.addresses {
+            let raw = at.map_or(0, DevicePtr::as_raw);
+            table.set(layer as u32, piece, at.map(crate::vulkan::vk))?;
+            places[layer][piece as usize].store(raw, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Makes what [`FarTable::set`] changed visible to the steps enqueued from now on (Vulkan
+    /// writes the device's table and waits for it), between steps.
+    pub fn publish(&self) -> Result<()> {
+        if let Addresses::Vulkan { table, .. } = &self.addresses {
+            table.publish()?;
+        }
+        Ok(())
+    }
 }

@@ -28,10 +28,13 @@
 //!   the way a tier gives memory back to the machine, between its steps, its coldest experts
 //!   first.
 //!
-//! One model is the case that runs today: then [`divide`] gives it what it can use of the
-//! target, as before. The rule across models by value per byte (an expert's expected picks
-//! times what the tier below would cost it, #211) replaces the heat of a model in a later
-//! round.
+//! - **By value per byte** (#211): above the floors a byte goes to the model where it spares
+//!   the process most a step: what the next slot of that model spares its step ([`Worth`]: an
+//!   expert's expected picks times what the tier below costs it, which each store tells the
+//!   pool with its floors) times the model's share of the steps (its heat). Only what no model
+//!   measured a worth for goes by heat alone.
+//!
+//! One model gets what it can use of the target, as before.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -66,8 +69,13 @@ pub struct SlotClass {
     pub slots: u32,
 }
 
+/// What the bytes a model could hold in a place spare a step, per byte (#211): steps of
+/// `(bytes, per byte)`, the most worth first, from its hottest expert there on (the store's
+/// `tell_worth`). Its floor is the first bytes of it.
+pub type Worth = Arc<[(u64, f64)]>;
+
 /// What one model asks of a place, for [`divide`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Claim {
     /// The most it can use above what it never gives up.
     pub want: u64,
@@ -75,12 +83,15 @@ pub struct Claim {
     pub floor: u64,
     /// Its heat across models.
     pub heat: f64,
+    /// What its bytes there spare a step, where it has measured that.
+    pub worth: Option<Worth>,
 }
 
 /// Divides `target` bytes of a place among the models of `claims`: each its floor first, as
-/// far as it wants it (evenly where the floors do not fit), then the rest by heat, each at
-/// most what it wants and what one cannot use going to the others; by even shares where no
-/// model has heat. A model alone gets what it wants of `target`.
+/// far as it wants it (evenly where the floors do not fit), then by value per byte across the
+/// models where they measured it (#211, `by_worth`), then the rest by heat, each at most what
+/// it wants and what one cannot use going to the others; by even shares where no model has
+/// heat. A model alone gets what it wants of `target`.
 pub fn divide(target: u64, claims: &[Claim]) -> Vec<u64> {
     let floors: Vec<u64> = claims.iter().map(|c| c.floor.min(c.want)).collect();
     let floors_sum: u64 = floors.iter().sum();
@@ -89,6 +100,9 @@ pub fn divide(target: u64, claims: &[Claim]) -> Vec<u64> {
     }
     let mut given = floors;
     let mut left = target - floors_sum;
+    if claims.len() > 1 {
+        left -= by_worth(left, claims, &mut given);
+    }
     loop {
         let open: Vec<usize> = (0..claims.len()).filter(|i| given[*i] < claims[*i].want).collect();
         if open.is_empty() || left == 0 {
@@ -121,6 +135,66 @@ pub fn divide(target: u64, claims: &[Claim]) -> Vec<u64> {
     }
 }
 
+/// `worth` past its first `bytes`: what the bytes after those spare.
+pub(crate) fn worth_past(worth: &Worth, bytes: u64) -> Worth {
+    let mut skip = bytes;
+    let mut out = Vec::with_capacity(worth.len());
+    for (b, per_byte) in worth.iter() {
+        let past = b.saturating_sub(skip);
+        skip = skip.saturating_sub(*b);
+        if past > 0 {
+            out.push((past, *per_byte));
+        }
+    }
+    out.into()
+}
+
+/// Gives up to `left` bytes above the floors already in `given` to the models of `claims` by
+/// value per byte (#211): each next byte to the model whose next step of [`Worth`] spares the
+/// process most a step, that is what it spares the model's step times the model's share of the
+/// steps (its heat over all heat, even without heat), each at most what it wants. A model's
+/// floor is the first bytes of its worth. Models that measured no worth take nothing here.
+/// Returns the bytes given.
+fn by_worth(left: u64, claims: &[Claim], given: &mut [u64]) -> u64 {
+    let heat: f64 = claims.iter().map(|c| c.heat.max(0.0)).sum();
+    let share = |c: &Claim| {
+        if heat > 0.0 { c.heat.max(0.0) / heat } else { 1.0 / claims.len() as f64 }
+    };
+    // Each model's steps beyond what it was given, worth per byte to the process.
+    let mut steps: Vec<std::collections::VecDeque<(u64, f64)>> = claims
+        .iter()
+        .zip(given.iter())
+        .map(|(c, had)| {
+            let mut skip = *had;
+            let mut out = std::collections::VecDeque::new();
+            for (bytes, per_byte) in c.worth.iter().flat_map(|w| w.iter()) {
+                let past = bytes.saturating_sub(skip);
+                skip = skip.saturating_sub(*bytes);
+                if past > 0 && *per_byte > 0.0 {
+                    out.push_back((past, per_byte * share(c)));
+                }
+            }
+            out
+        })
+        .collect();
+    let mut room = left;
+    while room > 0 {
+        let next = (0..claims.len())
+            .filter(|i| given[*i] < claims[*i].want)
+            .filter_map(|i| steps[i].front().map(|(_, v)| (i, *v)))
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
+        let Some((i, _)) = next else { break };
+        let (bytes, value) = steps[i].pop_front().expect("a step");
+        let take = bytes.min(room).min(claims[i].want - given[i]);
+        given[i] += take;
+        room -= take;
+        if take < bytes {
+            steps[i].push_front((bytes - take, value));
+        }
+    }
+    left - room
+}
+
 /// How the heat of a model ages: by [`StoreConfig::HEAT_DECAY`](super::StoreConfig::HEAT_DECAY)
 /// every [`StoreConfig::DECAY_EVERY`](super::StoreConfig::DECAY_EVERY) steps of the pool's
 /// models together.
@@ -148,6 +222,8 @@ struct Member {
     heat: f64,
     classes: Vec<SlotClass>,
     floors: Vec<(Place, u64)>,
+    /// What its bytes in each place spare a step ([`Worth`]).
+    worth: Vec<(Place, Worth)>,
     held: Vec<(Place, Held)>,
     /// When the log last named it, and what it was allowed then.
     logged: Option<(Instant, Vec<(Place, u64)>)>,
@@ -222,6 +298,7 @@ impl ExpertPool {
                 heat: 0.0,
                 classes,
                 floors: Vec::new(),
+                worth: Vec::new(),
                 held: Vec::new(),
                 logged: None,
             });
@@ -343,6 +420,17 @@ impl PoolSeat {
     /// The model's hot set from now on, in bytes per place.
     pub fn set_floors(&self, floors: Vec<(Place, u64)>) {
         self.with(|m, _| m.floors = floors);
+    }
+
+    /// What the model's bytes in each place spare a step from now on ([`Worth`]).
+    pub fn set_worth(&self, worth: Vec<(Place, Worth)>) {
+        self.with(|m, _| m.worth = worth);
+    }
+
+    /// What the model's bytes in `place` spare a step, where it measured that.
+    pub fn worth(&self, place: Place) -> Option<Worth> {
+        self.with(|m, _| m.worth.iter().find(|(p, _)| *p == place).map(|(_, w)| w.clone()))
+            .flatten()
     }
 
     /// The model's floor in `place`.
@@ -536,6 +624,10 @@ impl<D: SlotDevice> ExpertStore<D> {
     pub(super) fn tell_floors(&self) {
         if let Some((seat, ordinals)) = &self.seat {
             seat.set_floors(self.hot_set_bytes(ordinals));
+            // What its bytes spare a step counts only where models share the pool (#211).
+            if seat.pool().models() > 1 {
+                seat.set_worth(self.worth_curves(ordinals));
+            }
         }
     }
 }
@@ -545,7 +637,7 @@ mod tests {
     use super::*;
 
     fn claim(want: u64, floor: u64, heat: f64) -> Claim {
-        Claim { want, floor, heat }
+        Claim { want, floor, heat, worth: None }
     }
 
     #[test]
@@ -554,6 +646,43 @@ mod tests {
         assert_eq!(hot_set(&[1.0; 8]), 4);
         assert_eq!(hot_set(&[9.0, 1.0, 0.0, 5.0, 5.0]), 2);
         assert_eq!(hot_set(&[0.0, 30.0, 1.0, 1.0]), 1);
+    }
+
+    fn worth(steps: &[(u64, f64)]) -> Option<Worth> {
+        Some(steps.to_vec().into())
+    }
+
+    /// Above the floors a byte goes to the model where it spares the process most a step
+    /// (#211): what it spares that model's step times the model's share of the steps.
+    #[test]
+    fn a_worth_past_its_first_bytes_starts_inside_a_step() {
+        let w = worth(&[(40, 10.0), (60, 0.1)]).unwrap();
+        assert_eq!(&*worth_past(&w, 0), &[(40, 10.0), (60, 0.1)]);
+        assert_eq!(&*worth_past(&w, 30), &[(10, 10.0), (60, 0.1)]);
+        assert_eq!(&*worth_past(&w, 40), &[(60, 0.1)]);
+        assert!(worth_past(&w, 200).is_empty());
+    }
+
+    #[test]
+    fn above_the_floors_a_byte_goes_where_it_spares_most_a_step() {
+        let a = Claim { worth: worth(&[(40, 10.0), (60, 0.1)]), ..claim(100, 0, 1.0) };
+        let b = Claim { worth: worth(&[(100, 1.0)]), ..claim(100, 0, 1.0) };
+        assert_eq!(divide(100, &[a.clone(), b.clone()]), [40, 60], "by heat it was [50, 50]");
+        // A floor is the first bytes of a model's worth.
+        let a_floor = Claim { floor: 20, ..a.clone() };
+        assert_eq!(divide(100, &[a_floor, b.clone()]), [40, 60]);
+        // The model that runs most: its bytes spare the process more.
+        let busy = Claim { worth: worth(&[(100, 1.0)]), ..claim(100, 0, 9.0) };
+        let idle = Claim { worth: worth(&[(100, 5.0)]), ..claim(100, 0, 1.0) };
+        assert_eq!(divide(100, &[busy, idle]), [100, 0], "by heat it was [90, 10]");
+        // A model that measured no worth gets what the others leave, by heat.
+        let none = claim(100, 0, 1.0);
+        assert_eq!(divide(150, &[a.clone(), none.clone()]), [100, 50]);
+        // Alone, a model gets what it wants, whatever its worth.
+        assert_eq!(divide(100, &[Claim { want: 60, ..a }]), [60]);
+        // Room beyond every worth goes by heat as before.
+        let short = Claim { worth: worth(&[(10, 1.0)]), ..claim(100, 0, 1.0) };
+        assert_eq!(divide(100, &[short, none]), [55, 45]);
     }
 
     #[test]

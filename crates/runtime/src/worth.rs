@@ -1,0 +1,568 @@
+//! What a byte of each place is worth: one placement by value per byte (#211).
+//!
+//! Every byte of VRAM and RAM holds what spares a step most per byte, layer by layer:
+//!
+//! - **an expert** in a place spares a step its expected picks per step times what one pick
+//!   costs from the tier below ([`ExpertPrices`]: from RAM the cheapest of an upload, a read in
+//!   place and the CPU's job; from the drive a read besides);
+//! - **a page of K and V** in VRAM spares the cells a decode row reads of it, on every
+//!   attention layer of the device, times what a cell costs from RAM more than from VRAM
+//!   ([`KvPages`]);
+//! - **a page of the prompt cache** spares its chance of being asked again times what it costs
+//!   to compute again ([`CacheWorth`]).
+//!
+//! Each of these is a list of units whose gains do not grow ([`Ask`]): the hottest expert of a
+//! layer first, the first pages of K and V first (the newest cells of a short sequence are read
+//! whole, those of a long one in part), the prompt cache's hits spread over what it holds. So
+//! dividing a place unit by unit to the ask whose next unit spares most per byte ([`fill`])
+//! gives the most a place can spare, up to the last unit. Required data keeps its floor
+//! (`Ask::floor`), whatever it is worth.
+//!
+//! The near pages of K and V are one number for every device of a pool (the page tables are
+//! shared by all layers and devices): [`near_pages`] chooses it where the pages' gain over all
+//! devices stops beating what their VRAM would spare as expert slots there ([`Curve`]: the
+//! best a device's slots spare with so many bytes). With no heat known (a first load) every
+//! expert of a layer counts as picked as often as any, and the rule is the one the load had
+//! before (`plan::near_pages` in `ares-server`, #195): the average pick of a layer against the
+//! page.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+/// What one pick of an expert costs a decode step by where the expert lies when it is picked,
+/// counted from a slot in VRAM (which costs nothing more: the step reads it with its other
+/// weights).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertPrices {
+    /// Seconds a pick costs from the tier in RAM: the cheapest way the device serves it (an
+    /// upload, a read in place, the CPU's job), as measured.
+    pub ram: f64,
+    /// Seconds a pick costs that no tier holds: a read from the drive and then as from RAM.
+    /// `None` where the drive was not measured (every expert the tiers want fits in RAM).
+    pub drive: Option<f64>,
+}
+
+impl ExpertPrices {
+    /// What the drive costs more than RAM, 0 where it was not measured.
+    fn drive_more(&self) -> f64 {
+        self.drive.map_or(0.0, |drive| (drive - self.ram).max(0.0))
+    }
+}
+
+/// The expected picks of each expert of a layer in a decode step of one row, hottest first:
+/// the layer routes `used` experts a row, shared by the heat; evenly where the heat says
+/// nothing (a first load).
+pub fn picks_per_step(heat: &[f32], used: u32) -> Vec<f64> {
+    let mut picks = picks_of(heat, used);
+    picks.sort_by(|a, b| b.total_cmp(a));
+    picks
+}
+
+/// The expected picks of each expert of a layer in a decode step of one row, by expert
+/// ([`picks_per_step`] before it sorts them): for a device that owns some of them.
+pub fn picks_of(heat: &[f32], used: u32) -> Vec<f64> {
+    let used = f64::from(used);
+    let total: f64 = heat.iter().map(|h| f64::from(h.max(0.0))).sum();
+    if total > 0.0 {
+        heat.iter().map(|h| f64::from(h.max(0.0)) / total * used).collect()
+    } else {
+        vec![used / heat.len().max(1) as f64; heat.len()]
+    }
+}
+
+/// What the slots of a layer in VRAM spare a step, slot by slot, for the layer's `picks`
+/// (hottest first, [`picks_per_step`]): the `n`th slot holds the `n`th hottest expert, whose
+/// pick would cost `prices.ram` without it. Where the tier in RAM holds only `held` of what is
+/// left of the layer (below 1 on a machine short of RAM), the expert the slot sends to RAM
+/// pushes the coldest of RAM's out to the drive: the `n`th slot spares that too, the pick of the
+/// expert at rank `n + held x (experts - n)` times what the drive costs more.
+pub fn vram_gains(picks: &[f64], prices: ExpertPrices, held: f64) -> Vec<f64> {
+    let held = held.clamp(0.0, 1.0);
+    let drive = prices.drive_more();
+    let n = picks.len();
+    (0..n)
+        .map(|i| {
+            let pushed = if held < 1.0 && drive > 0.0 {
+                let at = i + (held * (n - i) as f64).floor() as usize;
+                picks.get(at).copied().unwrap_or(0.0) * drive
+            } else {
+                0.0
+            };
+            picks[i] * prices.ram + pushed
+        })
+        .collect()
+}
+
+/// What the slots of a layer in RAM spare a step, slot by slot, where VRAM holds its `skip`
+/// hottest experts: the `k`th slot holds the expert at rank `skip + k`, whose pick would come
+/// from the drive without it. Where the drive was not measured the picks alone (the RAM's
+/// layers compare among themselves at one price).
+pub fn ram_gains(picks: &[f64], skip: usize, prices: ExpertPrices) -> Vec<f64> {
+    let price = match prices.drive_more() {
+        more if more > 0.0 => more,
+        _ => 1.0,
+    };
+    picks.iter().skip(skip).map(|p| p * price).collect()
+}
+
+/// The K and V of the attention layers of one device, for what a page of it in VRAM spares a
+/// decode row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KvPages {
+    /// Cells of a page.
+    pub page_cells: u32,
+    /// The most cells a decode row reads of a layer (the indexer's dense limit): a row of a
+    /// sequence within it reads every cell, beyond it this many of all.
+    pub read_cells: u32,
+    /// Seconds a decode row's attention takes more for a cell of one layer read from
+    /// page-locked RAM than from VRAM (measured at load).
+    pub far_cell: f64,
+    /// The device's attention layers.
+    pub layers: u32,
+}
+
+impl KvPages {
+    /// What page `page` of the pool (from 0) spares a decode step in VRAM: the cells a row reads
+    /// of it, where the sequence that holds it is as long as the page makes it (its reads only
+    /// thin out beyond), on every layer, at `far_cell`. The pool hands out its lowest pages
+    /// first, so page `page` is reached by sequences of at least `page + 1` pages, and a row
+    /// reads `read_cells` of all of them.
+    pub fn gain(&self, page: u32) -> f64 {
+        let cells = f64::from(self.page_cells);
+        let length = f64::from(page.saturating_add(1)) * cells;
+        let read = (f64::from(self.read_cells) / length).min(1.0);
+        cells * read * self.far_cell * f64::from(self.layers)
+    }
+}
+
+/// What the prompt cache's pages in RAM are worth, as measured while the engine runs: the
+/// pages a prompt took back from RAM per step, what computing a page again costs, and the
+/// bytes the cache held meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CacheWorth {
+    /// Pages prompts took back from RAM per step, over the window measured.
+    pub hits_per_step: f64,
+    /// Seconds computing a page's cells again takes (a prompt step's rows of a page).
+    pub recompute: f64,
+    /// The bytes the cache held in RAM, over the window.
+    pub bytes: u64,
+}
+
+impl CacheWorth {
+    /// What a byte of the cache spares a step: its hits spread evenly over what it holds. A
+    /// cache with no hits, or none measured, is worth nothing.
+    pub fn per_byte(&self) -> f64 {
+        if self.bytes == 0 || self.hits_per_step <= 0.0 {
+            return 0.0;
+        }
+        self.hits_per_step * self.recompute.max(0.0) / self.bytes as f64
+    }
+}
+
+/// One user of a place: units of `unit` bytes, of which it keeps `floor` whatever they are
+/// worth (required data), each next one sparing `gains[n]` seconds a step, not growing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub unit: u64,
+    pub floor: usize,
+    pub gains: Vec<f64>,
+}
+
+impl Ask {
+    /// What its `n`th unit spares per byte.
+    fn per_byte(&self, n: usize) -> Option<f64> {
+        self.gains.get(n).map(|g| g / self.unit.max(1) as f64)
+    }
+}
+
+/// A unit offered by an ask in the heap of [`fill`] and [`Curve::of`]: the larger value per
+/// byte first, at a tie the lower ask (layers in order) and then the earlier unit.
+#[derive(Clone, Copy, Debug)]
+struct Offer {
+    per_byte: f64,
+    ask: usize,
+    unit: usize,
+}
+
+impl PartialEq for Offer {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Offer {}
+impl PartialOrd for Offer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Offer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.per_byte
+            .total_cmp(&other.per_byte)
+            .then(other.ask.cmp(&self.ask))
+            .then(other.unit.cmp(&self.unit))
+    }
+}
+
+/// Divides `room` bytes of a place among `asks` by value per byte: each its floor first (as
+/// many of its units as it has gains for, at least), then unit by unit to the ask whose next
+/// unit spares most per byte, as long as one fits. Units that spare nothing are not given.
+/// Returns the units of each ask, or `None` when the floors do not fit.
+pub fn fill(room: u64, asks: &[Ask]) -> Option<Vec<usize>> {
+    let mut given: Vec<usize> = asks.iter().map(|a| a.floor).collect();
+    let floors: u64 = asks.iter().map(|a| a.unit * a.floor as u64).sum();
+    let mut left = room.checked_sub(floors)?;
+    let mut heap: BinaryHeap<Offer> = asks
+        .iter()
+        .enumerate()
+        .filter_map(|(ask, a)| {
+            a.per_byte(a.floor).map(|per_byte| Offer { per_byte, ask, unit: a.floor })
+        })
+        .collect();
+    while let Some(offer) = heap.pop() {
+        if offer.per_byte <= 0.0 {
+            break;
+        }
+        let a = &asks[offer.ask];
+        if a.unit > left {
+            // It does not fit; a smaller unit of another ask may.
+            continue;
+        }
+        left -= a.unit;
+        given[offer.ask] += 1;
+        if let Some(per_byte) = a.per_byte(offer.unit + 1) {
+            heap.push(Offer { per_byte, ask: offer.ask, unit: offer.unit + 1 });
+        }
+    }
+    Some(given)
+}
+
+/// What the best `bytes` of a place's asks spare a step, for any `bytes`: their units in the
+/// order [`fill`] gives them, the floors first (they are held whatever), summed. Past the
+/// floors it does not grow faster as bytes are added, so the loss of `n` bytes taken from it
+/// grows with `n`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Curve {
+    /// The bytes and the gain summed up to and with each unit.
+    steps: Vec<(u64, f64)>,
+}
+
+impl Curve {
+    /// The curve of `asks`.
+    pub fn of(asks: &[Ask]) -> Self {
+        let floor = |a: &Ask| a.floor.min(a.gains.len());
+        let mut heap: BinaryHeap<Offer> = asks
+            .iter()
+            .enumerate()
+            .filter_map(|(ask, a)| {
+                a.per_byte(floor(a)).map(|per_byte| Offer { per_byte, ask, unit: floor(a) })
+            })
+            .collect();
+        let bytes: u64 = asks.iter().map(|a| a.unit * floor(a) as u64).sum();
+        let gain: f64 = asks.iter().map(|a| a.gains[..floor(a)].iter().sum::<f64>()).sum();
+        let mut steps = if bytes > 0 { vec![(bytes, gain)] } else { Vec::new() };
+        let (mut bytes, mut gain) = (bytes, gain);
+        while let Some(offer) = heap.pop() {
+            if offer.per_byte <= 0.0 {
+                break;
+            }
+            let a = &asks[offer.ask];
+            bytes += a.unit;
+            gain += a.gains[offer.unit];
+            steps.push((bytes, gain));
+            if let Some(per_byte) = a.per_byte(offer.unit + 1) {
+                heap.push(Offer { per_byte, ask: offer.ask, unit: offer.unit + 1 });
+            }
+        }
+        Self { steps }
+    }
+
+    /// What the best `bytes` spare a step, a unit cut short counted by the part of it that
+    /// fits.
+    pub fn at(&self, bytes: u64) -> f64 {
+        let i = self.steps.partition_point(|(b, _)| *b <= bytes);
+        let (b0, g0) = if i == 0 { (0, 0.0) } else { self.steps[i - 1] };
+        match self.steps.get(i) {
+            Some((b1, g1)) if *b1 > b0 => g0 + (g1 - g0) * (bytes - b0) as f64 / (b1 - b0) as f64,
+            _ => g0,
+        }
+    }
+
+    /// The bytes after which nothing more is spared: every unit worth something is in.
+    pub fn bytes(&self) -> u64 {
+        self.steps.last().map_or(0, |(b, _)| *b)
+    }
+
+    /// What the last unit within `bytes` spares per byte (0 where none is).
+    pub fn per_byte_at(&self, bytes: u64) -> f64 {
+        let i = self.steps.partition_point(|(b, _)| *b <= bytes);
+        match i {
+            0 => self.steps.first().map_or(0.0, |(b, g)| g / *b.max(&1) as f64),
+            i => {
+                let (b1, g1) = self.steps[i - 1];
+                let (b0, g0) = if i >= 2 { self.steps[i - 2] } else { (0, 0.0) };
+                (g1 - g0) / (b1 - b0).max(1) as f64
+            }
+        }
+    }
+}
+
+/// One device's part of the choice of near pages ([`near_pages`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearDevice {
+    /// What a page of K and V in VRAM spares there.
+    pub kv: KvPages,
+    /// The bytes of VRAM a page's K and V take there.
+    pub page_bytes: u64,
+    /// The bytes the expert slots have there beside page 0 and the indexer's keys, which the
+    /// near pages beyond page 0 take from.
+    pub room: u64,
+    /// What the slots spare with so many bytes.
+    pub slots: Curve,
+}
+
+impl NearDevice {
+    /// What its slots lose a step when the `page`th page (from 1) takes its VRAM: without end
+    /// where the page does not fit in the room at all.
+    fn loss(&self, page: u32) -> f64 {
+        if self.page_bytes.saturating_mul(u64::from(page)) > self.room {
+            return f64::INFINITY;
+        }
+        let before = self.room.saturating_sub(self.page_bytes * u64::from(page - 1));
+        let after = self.room.saturating_sub(self.page_bytes * u64::from(page));
+        self.slots.at(before) - self.slots.at(after)
+    }
+}
+
+/// The near pages chosen, and what the last of them weighed ([`near_pages`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearChoice {
+    /// Pages from the first whose K and V stay in VRAM, at least page 0.
+    pub pages: u32,
+    /// What the next page would spare a step in VRAM, and what its VRAM spares as slots, over
+    /// all devices (seconds): the page did not pay because the first is not above the second.
+    /// Both 0 where `most` stopped it.
+    pub next_gain: f64,
+    pub next_loss: f64,
+}
+
+/// How many of the first pages of K and V stay in VRAM: page 0 always, and each next page while
+/// what it spares a step over all `devices` ([`KvPages::gain`]) beats what its VRAM spares as
+/// slots there ([`Curve`]), at most `most`. A device whose slots already hold everything worth
+/// something loses nothing to a page until its room runs out, and a page that costs the slots
+/// nothing stays near whatever it spares (the free pages of the rule before #211: a link whose
+/// measured extra cost of a cell came out as 0 does not send them to RAM). The gain of the
+/// pages falls and the loss of the slots grows with the page, so the pages that pay are the
+/// first ones.
+pub fn near_pages(devices: &[NearDevice], most: u32) -> NearChoice {
+    let gain = |page: u32| devices.iter().map(|d| d.kv.gain(page)).sum::<f64>();
+    let loss = |page: u32| devices.iter().map(|d| d.loss(page)).sum::<f64>();
+    let pays = |pages: u32| {
+        pages <= 1 || {
+            let loss = loss(pages - 1);
+            loss <= 0.0 || gain(pages - 1) > loss
+        }
+    };
+    let most = most.max(1);
+    let (mut lo, mut hi) = (1, most);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if pays(mid) { lo = mid } else { hi = mid - 1 }
+    }
+    let (next_gain, next_loss) = if lo < most { (gain(lo), loss(lo)) } else { (0.0, 0.0) };
+    NearChoice { pages: lo, next_gain, next_loss }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAM: ExpertPrices = ExpertPrices { ram: 100e-6, drive: None };
+
+    fn kv(far_cell: f64) -> KvPages {
+        KvPages { page_cells: 128, read_cells: 2048, far_cell, layers: 10 }
+    }
+
+    #[test]
+    fn picks_follow_the_heat_hottest_first_and_are_even_without_it() {
+        assert_eq!(picks_per_step(&[1.0, 3.0, 0.0, 4.0], 2), [1.0, 0.75, 0.25, 0.0]);
+        assert_eq!(picks_per_step(&[0.0; 4], 2), [0.5; 4]);
+    }
+
+    #[test]
+    fn a_vram_slot_spares_its_pick_from_ram_and_on_a_short_machine_the_drive_read_it_pushes_out() {
+        let picks = [0.4, 0.3, 0.2, 0.1];
+        assert_eq!(vram_gains(&picks, RAM, 1.0), picks.map(|p| p * 100e-6));
+        // Half of what is left fits in RAM: the slot of rank 0 pushes rank 2 to the drive.
+        let short = ExpertPrices { ram: 100e-6, drive: Some(1100e-6) };
+        let gains = vram_gains(&picks, short, 0.5);
+        assert!((gains[0] - (0.4 * 100e-6 + 0.2 * 1000e-6)).abs() < 1e-12);
+        assert!(gains.windows(2).all(|w| w[0] >= w[1]), "the gains do not grow: {gains:?}");
+        // RAM's slots begin where VRAM's end, priced at the drive.
+        let ram = ram_gains(&picks, 2, short);
+        assert!((ram[0] - 0.2 * 1000e-6).abs() < 1e-12 && ram.len() == 2);
+    }
+
+    #[test]
+    fn a_page_of_k_and_v_spares_all_its_cells_within_the_dense_limit_and_a_share_beyond() {
+        let kv = kv(1e-9);
+        let whole = 128.0 * 1e-9 * 10.0;
+        assert!((kv.gain(0) - whole).abs() < 1e-15);
+        assert!((kv.gain(15) - whole).abs() < 1e-15, "16 pages are 2048 cells");
+        assert!((kv.gain(31) - whole / 2.0).abs() < 1e-15, "32 pages: half of each is read");
+    }
+
+    #[test]
+    fn a_place_goes_unit_by_unit_to_what_spares_most_per_byte_floors_first() {
+        let peaked = Ask { unit: 10, floor: 1, gains: vec![9.0, 1.0, 0.5, 0.1] };
+        let flat = Ask { unit: 10, floor: 0, gains: vec![2.0; 4] };
+        let cache = Ask { unit: 5, floor: 0, gains: vec![0.6; 8] };
+        assert_eq!(fill(60, &[peaked.clone(), flat.clone(), cache.clone()]), Some(vec![1, 4, 2]));
+        // The floor is kept even where it is worth less than what it displaces.
+        let poor = Ask { unit: 10, floor: 2, gains: vec![0.0; 4] };
+        assert_eq!(fill(30, &[poor.clone(), flat.clone()]), Some(vec![2, 1]));
+        assert_eq!(fill(10, &[poor, flat]), None, "floors that do not fit");
+        // A unit that does not fit leaves the room to smaller ones.
+        assert_eq!(
+            fill(15, &[Ask { unit: 20, floor: 0, gains: vec![9.0] }, cache]),
+            Some(vec![0, 3])
+        );
+    }
+
+    #[test]
+    fn the_curve_is_what_fill_spares_and_its_slope_falls() {
+        let asks = [
+            Ask { unit: 10, floor: 0, gains: vec![9.0, 1.0] },
+            Ask { unit: 10, floor: 0, gains: vec![2.0, 2.0] },
+        ];
+        let curve = Curve::of(&asks);
+        assert_eq!(curve.at(0), 0.0);
+        assert_eq!(curve.at(10), 9.0);
+        assert_eq!(curve.at(15), 10.0);
+        assert_eq!(curve.at(40), 14.0);
+        assert_eq!(curve.at(400), 14.0);
+        assert_eq!(curve.bytes(), 40);
+        assert!((curve.per_byte_at(40) - 0.1).abs() < 1e-12);
+        assert!((curve.per_byte_at(25) - 0.2).abs() < 1e-12);
+    }
+
+    /// A floor is held whatever it spares, so the curve counts it first: the bytes past it are
+    /// what a near page takes from (review of #211: the curve ranked a cold layer's floor
+    /// slots below a hot layer's last, and priced a page's VRAM too low).
+    #[test]
+    fn the_curve_holds_the_floors_first() {
+        let asks = [
+            Ask { unit: 10, floor: 1, gains: vec![1.0, 0.5] },
+            Ask { unit: 10, floor: 0, gains: vec![5.0, 4.0] },
+        ];
+        let curve = Curve::of(&asks);
+        assert_eq!(curve.at(10), 1.0);
+        assert_eq!(curve.at(20), 6.0);
+        assert_eq!(curve.at(30), 10.0);
+        assert_eq!(curve.at(40), 10.5);
+        assert_eq!(curve.bytes(), 40);
+    }
+
+    /// One device of `layers` layers of `experts` experts with `heat` per layer, slots of `unit`
+    /// bytes, room for `slots` of them.
+    fn device(
+        heat: &[Vec<f32>],
+        unit: u64,
+        slots: u64,
+        page_bytes: u64,
+        far_cell: f64,
+    ) -> NearDevice {
+        let asks: Vec<Ask> = heat
+            .iter()
+            .map(|h| Ask { unit, floor: 0, gains: vram_gains(&picks_per_step(h, 8), RAM, 1.0) })
+            .collect();
+        NearDevice { kv: kv(far_cell), page_bytes, room: unit * slots, slots: Curve::of(&asks) }
+    }
+
+    #[test]
+    fn without_heat_the_near_pages_are_those_of_the_average_pick() {
+        // The rule before #211: a page pays up to a context of read x cost / gain, where gain is
+        // a page's bytes as slots at the average pick (8 of 128).
+        let flat = vec![vec![0.0f32; 128]; 4];
+        let d = device(&flat, 1 << 20, 400, 4 << 20, 1e-7);
+        let cost: f64 = 128.0 * 1e-7 * 10.0;
+        let gain = 4.0 * 8.0 / 128.0 * 100e-6;
+        let pays_to = 2048.0 * cost / gain;
+        let choice = near_pages(std::slice::from_ref(&d), 10_000);
+        let expected = (pays_to / 128.0_f64).floor() as u32;
+        assert!(expected > 50, "the case is one where pages pay: {expected}");
+        assert!(choice.pages.abs_diff(expected) <= 1, "{} against {expected}", choice.pages);
+        assert!(choice.next_gain <= choice.next_loss);
+    }
+
+    #[test]
+    fn a_peaked_profile_frees_vram_for_pages_where_the_coldest_slot_spares_little() {
+        // Each layer picks 8 of 128, nearly always among the same 16: its slots beyond 16 spare
+        // almost nothing, so pages of K and V take that VRAM where flat heat kept it as slots.
+        let peaked: Vec<Vec<f32>> =
+            (0..4).map(|_| (0..128).map(|e| if e < 16 { 100.0 } else { 0.1 }).collect()).collect();
+        let flat = vec![vec![0.0f32; 128]; 4];
+        let unit = 1 << 20;
+        let (hot, even) = (
+            near_pages(&[device(&peaked, unit, 256, 4 << 20, 1e-9)], 10_000),
+            near_pages(&[device(&flat, unit, 256, 4 << 20, 1e-9)], 10_000),
+        );
+        assert!(hot.pages > even.pages, "{} pages with heat, {} without", hot.pages, even.pages);
+        // Room enough for every expert beside the pages: all pages up to `most` stay near.
+        let all = near_pages(&[device(&peaked, unit, 4 * 128 + 400, 4 << 20, 1e-9)], 50);
+        assert_eq!(all.pages, 50);
+        // The pages never take more than the room.
+        assert!(near_pages(&[device(&flat, unit, 40, 4 << 20, 1.0)], 1000).pages <= 11);
+        // A device that measured no cost of RAM keeps page 0 alone where a page costs slots,
+        // and the free pages where its room holds every expert beside them (review of #211:
+        // they went to RAM).
+        assert_eq!(near_pages(&[device(&flat, unit, 256, 4 << 20, 0.0)], 100).pages, 1);
+        assert_eq!(near_pages(&[device(&flat, unit, 4 * 128 + 400, 4 << 20, 0.0)], 50).pages, 50);
+        let roomy = near_pages(&[device(&flat, unit, 4 * 128 + 400, 4 << 20, 0.0)], 1000);
+        assert_eq!(roomy.pages, 101, "the pages that fit beside every expert: {roomy:?}");
+    }
+
+    /// The 35B on one card (40 layers of 256 experts of 1.74 MB, 8 picked a row; 10 attention
+    /// layers, 1.33 MiB of K and V a page; 41 ns a cell and layer from RAM, 75 us an upload):
+    /// with no heat known some 450 pages pay, as with the rule before #211; on a machine whose
+    /// RAM holds 30 % of what the tier wants a slot also spares the drive's reads, and the pages
+    /// near are several times fewer; two cards that share the layers choose as one.
+    #[test]
+    fn the_35b_on_one_card_keeps_hundreds_of_pages_near_and_fewer_on_a_short_machine() {
+        let (expert, page) = (1_740_000u64, 1_392_640u64);
+        let flat = vec![0.0f32; 256];
+        let card = |layers: u32, prices: ExpertPrices, held: f64| {
+            let asks: Vec<Ask> = (0..layers * 4)
+                .map(|_| Ask {
+                    unit: expert,
+                    floor: 0,
+                    gains: vram_gains(&picks_per_step(&flat, 8), prices, held),
+                })
+                .collect();
+            NearDevice {
+                kv: KvPages { page_cells: 128, read_cells: 2051, far_cell: 41e-9, layers },
+                page_bytes: page * u64::from(layers) / 10,
+                room: (10u64 << 30) * u64::from(layers) / 10,
+                slots: Curve::of(&asks),
+            }
+        };
+        let ample = ExpertPrices { ram: 75e-6, drive: Some(75e-6 + (2 << 20) as f64 / 3e9) };
+        let one = near_pages(&[card(10, ample, 1.0)], 10_000);
+        assert!((440..=450).contains(&one.pages), "{one:?}");
+        let both = near_pages(&[card(5, ample, 1.0), card(5, ample, 1.0)], 10_000);
+        assert!(both.pages.abs_diff(one.pages) <= 1, "{both:?} {one:?}");
+        let starved = near_pages(&[card(10, ample, 0.3)], 10_000);
+        assert!(starved.pages * 4 < one.pages, "{starved:?} {one:?}");
+        // A link that reads a cell nearly as fast as VRAM: page 0 alone.
+        let mut fast = card(10, ample, 1.0);
+        fast.kv.far_cell = 0.5e-9;
+        assert_eq!(near_pages(&[fast], 10_000).pages, 1);
+    }
+
+    #[test]
+    fn the_prompt_cache_is_worth_its_hits_spread_over_its_bytes() {
+        let worth = CacheWorth { hits_per_step: 0.5, recompute: 4e-3, bytes: 1 << 20 };
+        assert!((worth.per_byte() - 0.5 * 4e-3 / f64::from(1u32 << 20)).abs() < 1e-18);
+        assert_eq!(CacheWorth::default().per_byte(), 0.0);
+    }
+}

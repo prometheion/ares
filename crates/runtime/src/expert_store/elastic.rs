@@ -23,11 +23,14 @@
 //! **Which experts go.** The slots of a piece belong to a few layers and hold
 //! whatever was read into them. Giving the piece up as it lies would take
 //! everything from those layers and nothing from the others, and it would
-//! drop hot experts while cold ones stay. So every layer of the pool gives
-//! slots in proportion to what it has above the fewest a layer keeps, each
-//! layer gives its coldest ([`ares_weights::SlotSet::give_back`]), and the
-//! experts that lie in the piece and stay are copied into the slots that
-//! were given, which then change hands. A slot's number in its layer never
+//! drop hot experts while cold ones stay. So the layers of the pool give the
+//! slots worth least per byte, by the rank of each layer's last slot
+//! (`ExpertStore::ram_slot_worth`, #211: the slots the tier's reach beside
+//! the prompt cache leaves out), or without heat every layer in proportion to
+//! what it has above the fewest a layer keeps; each layer gives its coldest
+//! ([`ares_weights::SlotSet::give_back`]), and the experts that lie in the
+//! piece and stay are copied into the slots that were given, which then
+//! change hands. A slot's number in its layer never
 //! changes; only the memory behind it does, and only while nothing reads it.
 
 use std::collections::HashSet;
@@ -440,8 +443,23 @@ impl<D: SlotDevice> ExpertStore<D> {
         for layer in &members {
             self.refresh_worth(*layer);
         }
-        let vacated =
-            self.ram.vacate(&members, &dying, &floor, &[], self.step, |l| self.ram_worth.layer(l));
+        // By value per byte once every layer has heat (#211): the slots worth least go, the
+        // ones the tier's reach left out ([`ExpertStore::ram_reach`]); else in proportion.
+        let worth: Option<Vec<Vec<f64>>> =
+            members.iter().map(|layer| self.ram_slot_worth(*layer)).collect();
+        let quota = worth.and_then(|worth| {
+            let held: Vec<usize> = members.iter().map(|layer| self.ram.slots(*layer)).collect();
+            let spare: Vec<usize> =
+                held.iter().zip(&floor).map(|(h, f)| h.saturating_sub(*f)).collect();
+            super::balance::give_by_worth(dying.len(), &held, &spare, &worth)
+        });
+        let (step, ram_worth) = (self.step, &self.ram_worth);
+        let vacated = match quota {
+            Some(quota) => {
+                self.ram.vacate_by(&members, &dying, &quota, step, |l| ram_worth.layer(l))
+            }
+            None => self.ram.vacate(&members, &dying, &floor, &[], step, |l| ram_worth.layer(l)),
+        };
         self.stats.piece_evictions += vacated.evicted.len() as u64;
         let Some(moves) = vacated.moves else {
             for layer in members {
