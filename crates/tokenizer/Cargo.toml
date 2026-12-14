@@ -15,9 +15,7 @@ minijinja.workspace = true
 thiserror.workspace = true
 # The fingerprint of a tokenizer (`fingerprint`).
 sha2 = "0.10"
-
-[dev-dependencies]
-# The tests write their JSON values as text and read them back.
+# The arguments of a call written as a JSON object are found by reading it (`tools.rs`).
 serde_json = "1"
 
 [[example]]

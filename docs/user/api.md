@@ -310,8 +310,10 @@ the next prompt then begins with the cached one. On Messages,
 ## Tool calls
 
 The reply is held to the tools by a grammar: the name is one of the request's
-tools, the arguments follow the tool's JSON schema (string values are not
-checked against `pattern`, `minLength`, `maxLength` or `format`).
+tools, the arguments follow the tool's JSON schema, string values with their
+`pattern`, `minLength`, `maxLength` and `format`. The model's template may write
+a call as tags around the name and each argument (Qwen3.8) or as one JSON object
+between tags (Hermes, Qwen2.5); the server reads the form off the template.
 
 | `tool_choice` | The reply |
 | --- | --- |

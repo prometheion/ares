@@ -2,7 +2,8 @@
 //!
 //! A model writes a call as its chat template writes the calls of earlier
 //! turns ([`ToolFormat`]): the name of the tool in a tag, and each argument
-//! between a tag that names it and a tag that closes it. [`CallRule::lark`]
+//! between a tag that names it and a tag that closes it, or the name and the
+//! arguments as one JSON object between tags. [`CallRule::lark`]
 //! writes the grammar of such calls for the tools of a request, after the
 //! grammar llama-server builds for the same format:
 //!
@@ -16,6 +17,9 @@
 //!   `format`, `minLength` and `maxLength` of its schema (`crate::strings`);
 //!   a value that may be a string or something else is text up to the closing
 //!   tag;
+//! - in the form with one JSON object, the arguments are that object, held to
+//!   the tool's schema as a whole (its properties in the order of the schema;
+//!   no property it does not name, unless it says `additionalProperties`);
 //! - a call may be followed by white space and, when several calls are
 //!   allowed, by another call; then the reply ends.
 
@@ -216,12 +220,19 @@ impl CallRule<'_> {
         let (mut first, mut next) = (Vec::new(), Vec::new());
         for (index, tool) in self.tools.iter().enumerate() {
             let name = tool.name;
-            if name.is_empty() || name.contains(&format.name_close) {
+            let escaped = format.json_arguments()
+                && name.chars().any(|c| matches!(c, '"' | '\\') || c.is_control());
+            if name.is_empty() || name.contains(&format.name_close) || escaped {
                 return Err(Error::Schema(format!(
                     "the tool name {name:?} cannot be written in the model's format for calls"
                 )));
             }
-            let body = self.body(index, tool, &mut rules, &mut uses_text)?;
+            let body = if format.json_arguments() {
+                rules.push(format!("a{index}: %json {}", arguments_schema(tool)?));
+                format!("a{index} ")
+            } else {
+                self.body(index, tool, &mut rules, &mut uses_text)?
+            };
             rules.push(format!("b{index}: {body}{}", literal(&format.call_close)));
             let header = |open: &str| literal(&format!("{open}{name}{}", format.name_close));
             first.push(format!("{} b{index}", header(format.after_trigger())));
@@ -345,6 +356,26 @@ impl CallRule<'_> {
         }
         Ok(body)
     }
+}
+
+/// The schema of the arguments of a tool as one JSON object, as the engine
+/// reads it inside a grammar: an object whose properties are the tool's, with
+/// no other unless the schema allows them.
+fn arguments_schema(tool: &Callable<'_>) -> Result<String, Error> {
+    let mut schema = match tool.parameters {
+        Some(parameters @ Json::Object(_)) => parameters.clone(),
+        _ => Json::Object(Vec::new()),
+    };
+    if schema.get("type").is_none() {
+        schema.insert("type", Json::from("object"));
+    }
+    // A schema that is put together from others, or that has a pattern for
+    // names, says for itself which properties there may be.
+    let composed = ["$ref", "allOf", "anyOf", "oneOf", "patternProperties", "additionalProperties"];
+    if !composed.iter().any(|member| schema.get(member).is_some()) {
+        schema.insert("additionalProperties", Json::Bool(false));
+    }
+    Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
 }
 
 /// The schema of one argument as the engine reads it inside a grammar: with

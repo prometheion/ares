@@ -292,13 +292,15 @@ impl Generation {
                 Item::Probs(probs) => Step::Probs(probs),
                 Item::Done { finish, stopped_by, usage, timings } => {
                     let stop = stopped_by.and_then(|index| self.stops.get(index).cloned());
-                    Step::End(Box::new(End {
-                        rest: self.sorter.finish(),
-                        finish,
-                        stop,
-                        usage,
-                        timings,
-                    }))
+                    let rest = self.sorter.finish();
+                    let unread = self.sorter.unread_calls();
+                    if unread > 0 {
+                        tracing::warn!(
+                            unread,
+                            "the model wrote tool calls that could not be read as calls"
+                        );
+                    }
+                    Step::End(Box::new(End { rest, finish, stop, usage, timings }))
                 }
             });
         }
