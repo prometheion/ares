@@ -66,7 +66,7 @@ pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::error::RuntimeError;
-use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError};
+use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
 
 /// Who holds the engine's page-locked memory, by rank: what the executor
@@ -98,7 +98,8 @@ struct Books {
     /// The tier of experts.
     experts: u64,
     /// The most the tier of experts can use, and the part of it the tier
-    /// cannot work without (its staging slots and a few slots per layer).
+    /// never gives up (its staging slots; the slots it holds when it finds
+    /// nothing more to give are `experts_stuck`).
     experts_want: u64,
     experts_floor: u64,
     /// The bytes of the tier worth more per byte than the prompt cache's (#211,
@@ -338,7 +339,12 @@ impl Shared {
                 seat.floor(Place::Ram).saturating_sub(books.experts_floor()).min(experts_want)
             }),
             heat: seat.as_ref().map_or(0.0, |seat| seat.heat()),
-            worth: seat.as_ref().and_then(|seat| seat.worth(Place::Ram)),
+            // The worth counts from the first RAM slot past VRAM, the claim above the books'
+            // floor: where the tier found nothing more to give, that floor holds slots beside
+            // the staging, and the worth goes past them (review of #211).
+            worth: seat.as_ref().and_then(|seat| seat.worth(Place::Ram)).map(|worth| {
+                worth_past(&worth, books.experts_floor().saturating_sub(books.experts_floor))
+            }),
         };
         Wants {
             shares: self.shares(),
@@ -1746,6 +1752,26 @@ mod tests {
         ram.release_context(30 * MIB);
         ram.set_context_target(0);
         assert_eq!((ram.context(), ram.experts_allowance()), (0, 90 * MIB));
+    }
+
+    /// The claim on the machine counts the tier above the books' floor and its worth from the
+    /// first RAM slot past VRAM: where the tier found nothing more to give, that floor holds
+    /// its hottest slots beside the staging, and the worth in the claim starts past them (review
+    /// of #211: the pool valued the model's next byte at a hotter step than the one it holds).
+    #[test]
+    fn the_worth_in_the_tiers_claim_starts_past_the_slots_its_floor_holds() {
+        use crate::expert_store::{ExpertPool, Place};
+        let ram = PinnedRam::new(100 * MIB);
+        let pool = ExpertPool::new();
+        let seat = pool.join("a", Vec::new());
+        ram.join_pool(seat.clone());
+        ram.want_experts(80 * MIB, 4 * MIB);
+        seat.set_worth(vec![(Place::Ram, vec![(10 * MIB, 3.0), (60 * MIB, 1.0)].into())]);
+        let worth = || ram.shared.wants().claim.worth.unwrap();
+        assert_eq!(&*worth(), &[(10 * MIB, 3.0), (60 * MIB, 1.0)], "the staging is no slot");
+        // Nothing more to give at 20 MiB: 16 MiB of slots beside the 4 of staging.
+        ram.experts_floor(20 * MIB);
+        assert_eq!(&*worth(), &[(54 * MIB, 1.0)]);
     }
 
     #[test]

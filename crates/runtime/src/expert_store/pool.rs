@@ -135,6 +135,20 @@ pub fn divide(target: u64, claims: &[Claim]) -> Vec<u64> {
     }
 }
 
+/// `worth` past its first `bytes`: what the bytes after those spare.
+pub(crate) fn worth_past(worth: &Worth, bytes: u64) -> Worth {
+    let mut skip = bytes;
+    let mut out = Vec::with_capacity(worth.len());
+    for (b, per_byte) in worth.iter() {
+        let past = b.saturating_sub(skip);
+        skip = skip.saturating_sub(*b);
+        if past > 0 {
+            out.push((past, *per_byte));
+        }
+    }
+    out.into()
+}
+
 /// Gives up to `left` bytes above the floors already in `given` to the models of `claims` by
 /// value per byte (#211): each next byte to the model whose next step of [`Worth`] spares the
 /// process most a step, that is what it spares the model's step times the model's share of the
@@ -640,6 +654,15 @@ mod tests {
 
     /// Above the floors a byte goes to the model where it spares the process most a step
     /// (#211): what it spares that model's step times the model's share of the steps.
+    #[test]
+    fn a_worth_past_its_first_bytes_starts_inside_a_step() {
+        let w = worth(&[(40, 10.0), (60, 0.1)]).unwrap();
+        assert_eq!(&*worth_past(&w, 0), &[(40, 10.0), (60, 0.1)]);
+        assert_eq!(&*worth_past(&w, 30), &[(10, 10.0), (60, 0.1)]);
+        assert_eq!(&*worth_past(&w, 40), &[(60, 0.1)]);
+        assert!(worth_past(&w, 200).is_empty());
+    }
+
     #[test]
     fn above_the_floors_a_byte_goes_where_it_spares_most_a_step() {
         let a = Claim { worth: worth(&[(40, 10.0), (60, 0.1)]), ..claim(100, 0, 1.0) };
