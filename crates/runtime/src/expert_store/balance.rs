@@ -13,7 +13,32 @@ use std::time::{Duration, Instant};
 
 use ares_weights::{LayerNeed, SplitRule, split_slots};
 
-use super::{ExpertStore, READ_MS_GUESS, SlotDevice, StoreError};
+use super::{ExpertStore, Place, READ_MS_GUESS, SlotDevice, StoreError, Worth};
+
+/// The most steps of a [`Worth`] the store tells the pool.
+const WORTH_STEPS: usize = 64;
+
+/// `units` of `(bytes, per byte)` as a [`Worth`]: the most worth first, in at most
+/// [`WORTH_STEPS`] steps of about equal bytes, each worth what its units spare together.
+fn steps_of(mut units: Vec<(u64, f64)>) -> Worth {
+    units.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let total: u64 = units.iter().map(|u| u.0).sum();
+    let size = total.div_ceil(WORTH_STEPS as u64).max(1);
+    let mut steps: Vec<(u64, f64)> = Vec::new();
+    let (mut bytes, mut gain) = (0u64, 0.0f64);
+    for (b, per_byte) in units {
+        bytes += b;
+        gain += per_byte * b as f64;
+        if bytes >= size {
+            steps.push((bytes, gain / bytes as f64));
+            (bytes, gain) = (0, 0.0);
+        }
+    }
+    if bytes > 0 {
+        steps.push((bytes, gain / bytes as f64));
+    }
+    steps.into()
+}
 
 /// The least time between two reports of slots moved between layers.
 const LOG_EVERY: Duration = Duration::from_secs(10);
@@ -93,6 +118,46 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
         known.then(|| (self.region.len() as u64).saturating_sub(cut))
+    }
+
+    /// What the store's bytes in each place spare a step, for the pool's division across models
+    /// (#211, [`Worth`]): in VRAM of a device the slots of its layers, each the picks of the
+    /// expert it holds times an upload (once the device's uploads were timed); in RAM the slots
+    /// past what VRAM holds, each its picks times a read from the drive. Hottest first, in at
+    /// most [`WORTH_STEPS`] steps. Empty while the store has no heat.
+    pub(super) fn worth_curves(&self, ordinals: &[u32]) -> Vec<(Place, Worth)> {
+        let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
+        let picked = f64::from(self.config.top_k);
+        let mut ram = Vec::new();
+        let mut vram: Vec<Vec<(u64, f64)>> = vec![Vec::new(); ordinals.len()];
+        for layer in (0..self.layers.len()).filter(|l| !self.layers[*l].drafter) {
+            let heat = self.heat.layer(layer);
+            let total: f64 = heat.iter().map(|h| f64::from(h.max(0.0))).sum();
+            if total <= 0.0 {
+                return Vec::new();
+            }
+            let mut picks: Vec<f64> =
+                heat.iter().map(|h| f64::from(h.max(0.0)) / total * picked).collect();
+            picks.sort_by(|a, b| b.total_cmp(a));
+            let device = self.layers[layer].device;
+            if let (Some((upload, _)), Some(curve)) =
+                (self.pick_prices(layer), vram.get_mut(device))
+            {
+                let stride = self.vram.pools[self.vram.pool_of[layer]].stride;
+                curve.extend(picks.iter().map(|p| (stride, p * upload / stride as f64)));
+            }
+            let stride = self.ram.pools[self.ram.pool_of[layer]].stride;
+            let skip = self.vram.slots(layer);
+            ram.extend(picks.iter().skip(skip).map(|p| (stride, p * read / stride as f64)));
+        }
+        let mut curves: Vec<(Place, Worth)> = ordinals
+            .iter()
+            .zip(vram)
+            .filter(|(_, curve)| !curve.is_empty())
+            .map(|(ordinal, curve)| (Place::Device(*ordinal), steps_of(curve)))
+            .collect();
+        curves.push((Place::Ram, steps_of(ram)));
+        curves
     }
 
     /// Lets slots pass between the layers of each VRAM pool by what the next slot of a layer
@@ -188,5 +253,22 @@ impl<D: SlotDevice> ExpertStore<D> {
                 hook(report);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worth_is_the_units_most_worth_first_in_few_steps_of_their_bytes() {
+        let units: Vec<(u64, f64)> = (0..1000).map(|i| (10, f64::from(i % 7))).collect();
+        let worth = steps_of(units);
+        assert!(worth.len() <= WORTH_STEPS, "{}", worth.len());
+        assert_eq!(worth.iter().map(|s| s.0).sum::<u64>(), 10_000);
+        assert!(worth.windows(2).all(|w| w[0].1 >= w[1].1), "{worth:?}");
+        let gain: f64 = worth.iter().map(|(b, v)| *b as f64 * v).sum();
+        assert!((gain - 10.0 * (0..1000).map(|i| f64::from(i % 7)).sum::<f64>()).abs() < 1e-6);
+        assert!(steps_of(Vec::new()).is_empty());
     }
 }

@@ -338,6 +338,7 @@ impl Shared {
                 seat.floor(Place::Ram).saturating_sub(books.experts_floor()).min(experts_want)
             }),
             heat: seat.as_ref().map_or(0.0, |seat| seat.heat()),
+            worth: seat.as_ref().and_then(|seat| seat.worth(Place::Ram)),
         };
         Wants {
             shares: self.shares(),

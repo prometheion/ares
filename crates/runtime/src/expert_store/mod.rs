@@ -107,7 +107,7 @@ use elastic::{Layout, Pieces};
 pub use fill::{FillOrder, FillPace, FillStats, FillTier, TierFill};
 pub use hybrid::{CostModel, ExpertTypes, Miss, Serve, WideCpu, WidePick};
 pub use near::{ExpertNeighbours, NEAR_FORMAT, Near};
-pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, divide};
+pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, Worth, divide};
 pub use profile::{ExpertProfile, Ignored, PROFILE_FORMAT, ProfileKey};
 pub use region::{HostRegion, Locker, PIECE, Released};
 pub use scratch::ScratchLoan;

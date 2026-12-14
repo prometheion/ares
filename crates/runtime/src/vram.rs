@@ -446,6 +446,7 @@ impl VramWatch {
                             want: h.most,
                             floor: seat.floor(place).min(h.most),
                             heat: seat.heat(),
+                            worth: seat.worth(place),
                         },
                         None => Claim { want: h.most, ..Claim::default() },
                     })
@@ -497,7 +498,7 @@ fn divide_device(target: u64, claims: &[Claim], held_back: &[bool], most: Option
         (0..claims.len()).filter(|i| held_back.get(*i).copied().unwrap_or(false) == back).collect()
     };
     let (old, new) = (group(true), group(false));
-    let of = |list: &[usize]| -> Vec<Claim> { list.iter().map(|i| claims[*i]).collect() };
+    let of = |list: &[usize]| -> Vec<Claim> { list.iter().map(|i| claims[*i].clone()).collect() };
     let old_bytes = divide(target.min(most), &of(&old));
     let rest = target.saturating_sub(old_bytes.iter().sum());
     let new_bytes = divide(rest, &of(&new));
@@ -540,10 +541,10 @@ mod tests {
     fn a_room_hold_holds_the_loaded_models_and_not_the_one_that_loads() {
         // A loaded model with a hot set of 3 GiB and heat, and the model that loads beside
         // it, with a floor of its own or none.
-        let loaded = Claim { want: 6 * GIB, floor: 3 * GIB, heat: 1.0 };
+        let loaded = Claim { want: 6 * GIB, floor: 3 * GIB, heat: 1.0, worth: None };
         for floor in [0, 2 * GIB] {
-            let new = Claim { want: 4 * GIB, floor, heat: 0.0 };
-            let claims = [loaded, new];
+            let new = Claim { want: 4 * GIB, floor, heat: 0.0, worth: None };
+            let claims = [loaded.clone(), new];
             // Held to its hot set, the loaded model keeps it, and the new one gets the rest of
             // the device's target as far as it wants it.
             assert_eq!(
