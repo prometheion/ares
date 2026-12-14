@@ -139,6 +139,25 @@ pub trait Loader: Send + Sync + 'static {
     }
 }
 
+/// What a loaded model drafts with, and what its load left out with why (#302): `/props` and
+/// `/metrics` say it, so that a client sees when a drafter it asked for is not there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Drafting {
+    /// The drafters the model drafts with (`mtp`, `dflash`, or a file's name).
+    pub active: Vec<String>,
+    /// The drafters the load wanted and left out.
+    pub left_out: Vec<LeftOut>,
+}
+
+/// A drafter a load left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub name: String,
+    pub why: String,
+    /// `--drafters` named it, rather than the model drafting with it by default.
+    pub named: bool,
+}
+
 /// A loaded model.
 pub trait Unit: Send + 'static {
     /// The engine that serves it.
@@ -151,6 +170,10 @@ pub trait Unit: Send + 'static {
     /// the models that share it lock that much less together.
     fn ordinary(&self) -> u64 {
         0
+    }
+    /// What it drafts with, and what its load left out.
+    fn drafting(&self) -> Drafting {
+        Drafting::default()
     }
     /// Ends what still runs and gives back everything the model holds.
     /// Returns when that is done; called from a thread that may block.
@@ -271,6 +294,7 @@ struct Running {
     flight: Arc<Flight>,
     ram: u64,
     ordinary: u64,
+    drafting: Arc<Drafting>,
 }
 
 struct Entry {
@@ -755,7 +779,15 @@ impl Shared {
                     let engine = unit.engine();
                     // The engine's totals are read where waiting is allowed.
                     let flight = Arc::new(Flight::new(&*engine));
-                    Ok(Running { ram: unit.ram(), ordinary: unit.ordinary(), unit, engine, flight })
+                    let drafting = Arc::new(unit.drafting());
+                    Ok(Running {
+                        ram: unit.ram(),
+                        ordinary: unit.ordinary(),
+                        drafting,
+                        unit,
+                        engine,
+                        flight,
+                    })
                 };
                 tokio::task::spawn_blocking(load).await.unwrap_or_else(|lost| {
                     Err(LoadFailure::Failed(format!("the load ended without a result: {lost}")))
@@ -946,6 +978,7 @@ struct Hold {
     id: String,
     reasoning_format: ReasoningFormat,
     defaults: Arc<Defaults>,
+    drafting: Arc<Drafting>,
     /// The models and the model's place among them.
     home: (Arc<Shared>, usize),
 }
@@ -1005,6 +1038,11 @@ impl Lease {
     /// of its reply.
     pub fn defaults(&self) -> &Defaults {
         &self.0.defaults
+    }
+
+    /// What the model drafts with, and what its load left out.
+    pub fn drafting(&self) -> &Drafting {
+        &self.0.drafting
     }
 }
 
@@ -1151,6 +1189,7 @@ impl Models {
                         id: entry.preset.id.clone(),
                         reasoning_format: entry.preset.options.reasoning_format,
                         defaults: entry.defaults.clone(),
+                        drafting: loaded.drafting.clone(),
                         home: (shared.clone(), index),
                     })));
                 }

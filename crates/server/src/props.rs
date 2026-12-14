@@ -23,7 +23,8 @@
 //! fields it leaves out, what its template can do (tools, thinking and its
 //! switches), and what input it takes: images when it was loaded with a
 //! projector (`--mmproj`), as llama-server says it, which clients such as
-//! Open WebUI read to offer an upload; never audio. `build_info` names the
+//! Open WebUI read to offer an upload; never audio. `drafters` is Ares' own: what
+//! the model drafts with and what its load left out, with why. `build_info` names the
 //! binary ([`crate::BUILD_INFO`]), where llama-server names its build.
 //!
 //! The members are those llama.cpp's web UI reads (its `/props` at commit
@@ -81,6 +82,7 @@ async fn describe(app: &App, asked: Option<String>) -> Result<Json, ApiError> {
     let mut body =
         body_of(&id, lease.defaults(), format.as_ref(), engine.reads_images(&id), slots, router);
     body.insert("loaded", true.into());
+    body.insert("drafters", drafters(lease.drafting()));
     if let Some(card) = &card {
         context(&mut body, card.context_length);
     }
@@ -88,6 +90,25 @@ async fn describe(app: &App, asked: Option<String>) -> Result<Json, ApiError> {
         body.insert("chat_template", template.into());
     }
     Ok(body)
+}
+
+/// What a loaded model drafts with (`active`), and what its load left out with why (`left_out`,
+/// with `named` where `--drafters` named it), so that a client sees when speculation it asked for
+/// is off (#302).
+fn drafters(drafting: &crate::models::Drafting) -> Json {
+    let active = drafting.active.iter().map(|name| Json::from(name.as_str())).collect::<Vec<_>>();
+    let left_out = drafting
+        .left_out
+        .iter()
+        .map(|out| {
+            Json::object([
+                ("name", out.name.as_str().into()),
+                ("why", out.why.as_str().into()),
+                ("named", out.named.into()),
+            ])
+        })
+        .collect::<Vec<_>>();
+    Json::object([("active", Json::Array(active)), ("left_out", Json::Array(left_out))])
 }
 
 /// The sequences a model runs at once (`--parallel`).

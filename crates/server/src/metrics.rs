@@ -45,12 +45,28 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
     };
     // The engine may wait for the end of its step before it answers.
     let latency = lease.flight().clone();
+    let drafting = drafting_gauges(lease.drafting());
     let stats = tokio::task::spawn_blocking(move || lease.engine().stats()).await.ok().flatten();
     let latency = &latency.latency;
     match stats {
-        Some(stats) => text(loaded_gauge(true) + &stats_text(&stats) + &latency.render()),
+        Some(stats) => {
+            text(loaded_gauge(true) + &drafting + &stats_text(&stats) + &latency.render())
+        }
         None => ApiError::unsupported("the engine keeps no statistics").into_response(),
     }
+}
+
+/// The gauges of what a model drafts with: the drafters it drafts with, and those `--drafters`
+/// names that its load left out (#302), which a scraper can alert on.
+fn drafting_gauges(drafting: &crate::models::Drafting) -> String {
+    let named_out = drafting.left_out.iter().filter(|out| out.named).count();
+    format!(
+        "# HELP ares_drafters_active Drafters the model drafts with\n# TYPE ares_drafters_active \
+         gauge\nares_drafters_active {}\n# HELP ares_drafters_left_out Drafters --drafters names \
+         that the load left out (/props says why)\n# TYPE ares_drafters_left_out gauge\n\
+         ares_drafters_left_out {named_out}\n",
+        drafting.active.len()
+    )
 }
 
 /// The counters and gauges of `GET /metrics`.

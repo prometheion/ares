@@ -158,8 +158,14 @@ takes up to four loads and a minute of measuring; every load after it takes the 
 next load measures again. Where the measurement cannot decide (the drafter as it is does not fit, or the measurement
 fails), what loaded is kept with the reason for the same devices, limits and context alone, and where no form of the
 drafter loads but the model does without it, later loads with them leave the drafter out: a `.held` file beside it
-says so, and deleting it tries again; another context or other limits measure for themselves. A model that does not
-load with its drafters is loaded without them, and the log says why. The download is deleted once both files are written and compared with it; a file
+says so; another context or other limits measure for themselves. That is kept only where the failure is the
+drafter's own (it does not fit by the plan, or it fails on cards that still had the memory the plan counted on): an
+out-of-memory because another program took memory during the load, a card whose memory Ares cannot read (no NVML,
+Vulkan), or a measurement that fails keep nothing. The first load after every start of the server tries a `.held`
+drafter again and removes the file when it loads; deleting the file tries again at once. A model that does not
+load with its drafters is loaded without them, and the log says why; where `--drafters` names the drafter, every
+such load warns, `/props` lists it under `drafters.left_out` with why, and `/metrics` counts it
+(`ares_drafters_left_out`; `ares_drafters_active` counts the drafters the model drafts with). The download is deleted once both files are written and compared with it; a file
 you named is never changed or deleted.
 
 **Without the network**, or with a wrong checksum, the model is loaded without that drafter and the log says so, with
