@@ -141,6 +141,52 @@ fn a_region_gives_pieces_back_and_nvml_sees_it() {
     assert!(own() < before + 16 * mib, "{} after {}", own(), before);
 }
 
+/// A region made within what a device has room for has memory behind its high pieces only, as
+/// many as the bytes asked for hold, and takes the others as memory comes free; the pieces it
+/// had keep their bytes.
+#[test]
+fn a_region_within_some_bytes_maps_its_high_pieces_and_grows_into_the_rest() {
+    let Some(gpus) = gpus() else { return };
+    let mib = 1u64 << 20;
+    let device = &gpus[0];
+    let own = || device_use(device.info().pci).unwrap().own;
+    let before = own();
+    // 130 MiB hold pieces 3 (58 MiB) and 2 (64 MiB); piece 1 would pass them.
+    let mut region = DeviceRegion::within(device, 250 * mib, 64 * mib, &[], 130 * mib).unwrap();
+    assert_eq!(region.n_pieces(), 4);
+    let mapped: Vec<bool> = (0..4).map(|k| region.is_mapped(k)).collect();
+    assert_eq!(mapped, [false, false, true, true]);
+    assert_eq!(region.mapped_bytes(), 122 * mib);
+    assert!(own() >= before + 122 * mib && own() < before + 186 * mib, "{} after {before}", own());
+    let stream = Stream::new(device, 0).unwrap();
+    for k in [2usize, 3] {
+        let (start, len) = region.span(k);
+        // SAFETY: the piece is mapped and of `len` bytes.
+        unsafe { stream.fill(region.ptr().offset(start), k as u8 + 1, len as usize).unwrap() };
+    }
+    stream.synchronize().unwrap();
+    for k in [1usize, 0] {
+        assert!(region.map(k).unwrap(), "piece {k}");
+    }
+    assert_eq!(region.mapped_bytes(), 250 * mib);
+    assert!(own() >= before + 250 * mib);
+    for k in [2usize, 3] {
+        let at = region.ptr().offset(region.span(k).0 + 4096);
+        let mut pinned = PinnedBuffer::new(device, 4096).unwrap();
+        // SAFETY: a mapped range of the region and a pinned buffer of its size.
+        unsafe { stream.copy_to_host(pinned.as_mut_ptr(), at, 4096).unwrap() };
+        stream.synchronize().unwrap();
+        assert!(pinned.iter().all(|b| *b == k as u8 + 1), "piece {k}");
+    }
+    // The pieces mapped later are written and read like the others.
+    let (start, len) = region.span(0);
+    // SAFETY: the piece is mapped now and of `len` bytes.
+    unsafe { stream.fill(region.ptr().offset(start), 9, len as usize).unwrap() };
+    stream.synchronize().unwrap();
+    drop(region);
+    assert!(own() < before + 16 * mib, "{} after {}", own(), before);
+}
+
 /// What a plan may take of a device: all that is free, that less a reserve, or what a cap
 /// leaves beside what the process holds.
 #[test]

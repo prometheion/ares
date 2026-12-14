@@ -27,6 +27,10 @@ mod common;
 /// over a busy machine included.
 const LIMIT: Duration = Duration::from_secs(600);
 
+/// What the process holds of its own beside the engines' books of the RAM limit: the devices'
+/// contexts, the heap, the threads' stacks.
+const RAM_BESIDE: u64 = 3 << 30;
+
 /// A made-up mixture at the kernels' sizes with a byte vocabulary the server's tokenizer reads.
 fn made_up(seed: u64) -> Synthetic {
     let shape = Shape {
@@ -121,6 +125,30 @@ fn two_mixtures_are_loaded_at_once_share_one_pool_and_answer_without_a_load_betw
     assert_eq!(loads, 2, "one load each, and none between the requests");
     assert!(log.iter().any(|l| l.contains("expert pool: second joins")), "{log:?}");
     assert!(log.iter().any(|l| l.contains("2 models share the pool")), "{log:?}");
+    // The second load was planned against what the first holds: the first's tiers gave room
+    // on the load's devices, and only there.
+    let gave: Vec<&String> =
+        log.iter().filter(|l| l.contains("tiers of experts of the loaded models gave")).collect();
+    assert!(!gave.is_empty(), "the first's tiers made no room: {log:?}");
+    for line in &gave {
+        assert!(
+            devices.split(',').any(|d| line.contains(&format!(" of CUDA{} ", d.trim()))),
+            "{line}"
+        );
+    }
+    // The two share one RAM limit: what the process holds of its own (not the pages of the
+    // model files) stays below it, with room for the devices' contexts and the heap.
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server.pid())).unwrap();
+    let field = |name: &str| -> u64 {
+        let line = status.lines().find(|l| l.starts_with(name));
+        let kib = line.and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok());
+        kib.unwrap_or(0) << 10
+    };
+    let own = field("RssAnon:") + field("RssShmem:");
+    if let Some(gib) = limit.strip_suffix('G').and_then(|g| g.parse::<u64>().ok()) {
+        eprintln!("RES the process holds {} MiB of its own, the limit is {gib} GiB", own >> 20);
+        assert!(own <= (gib << 30) + RAM_BESIDE, "{} MiB above a limit of {gib} GiB", own >> 20);
+    }
     assert_eq!(server.state("first"), "loaded");
     assert_eq!(server.state("second"), "loaded");
 }
