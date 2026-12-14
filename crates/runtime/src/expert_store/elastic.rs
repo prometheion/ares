@@ -25,7 +25,7 @@
 //! everything from those layers and nothing from the others, and it would
 //! drop hot experts while cold ones stay. So the layers of the pool give the
 //! slots worth least per byte, by the rank of each layer's last slot
-//! ([`ExpertStore::ram_slot_worth`], #211: the slots the tier's reach beside
+//! (`ExpertStore::ram_slot_worth`, #211: the slots the tier's reach beside
 //! the prompt cache leaves out), or without heat every layer in proportion to
 //! what it has above the fewest a layer keeps; each layer gives its coldest
 //! ([`ares_weights::SlotSet::give_back`]), and the experts that lie in the

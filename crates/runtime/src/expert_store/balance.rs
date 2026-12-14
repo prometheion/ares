@@ -23,7 +23,9 @@ const WORTH_STEPS: usize = 64;
 const PICKS_SPAN: f64 = 64.0;
 
 /// Which of a pool's layers give `need` slots by value per byte (#211): each next slot the one
-/// worth least, the last slot a layer holds now. `held[i]` is what layer `i` holds,
+/// worth least, the last slot a layer holds now; among slots worth the same, the layer with the
+/// most left to give, so that equal values spread as the rule without heat does. `held[i]` is
+/// what layer `i` holds,
 /// `spare[i]` how many of them it may give (those above its floor), `worth[i][k]` what its
 /// `k`th slot spares per byte (not growing with `k`). `None` when the layers have fewer spare
 /// slots than `need`.
@@ -39,9 +41,10 @@ pub(super) fn give_by_worth(
             let k = held[i] - quota[i] - 1;
             worth[i].get(k).copied().unwrap_or(0.0)
         };
-        let i = (0..held.len())
-            .filter(|i| quota[*i] < spare[*i].min(held[*i]))
-            .min_by(|a, b| last(*a).total_cmp(&last(*b)).then(a.cmp(b)))?;
+        let left = |i: usize| spare[i].min(held[i]) - quota[i];
+        let i = (0..held.len()).filter(|i| left(*i) > 0).min_by(|a, b| {
+            last(*a).total_cmp(&last(*b)).then(left(*b).cmp(&left(*a))).then(a.cmp(b))
+        })?;
         quota[i] += 1;
     }
     Some(quota)
@@ -157,7 +160,7 @@ impl<D: SlotDevice> ExpertStore<D> {
 
     /// The bytes of the tier in RAM worth more per byte than `per_byte`, what a byte of the
     /// prompt cache in RAM spares a step (#211): of the slots the plan gave each layer, those
-    /// whose rank is worth more ([`ExpertStore::ram_slot_worth`]), never fewer than the layer's
+    /// whose rank is worth more (`ExpertStore::ram_slot_worth`), never fewer than the layer's
     /// floor, with the tier's staging. The answer depends on the heat and the prices, not on
     /// what the tier gave up before: held to it, the tier stays where it is. `None` where that
     /// says nothing: no worth of the cache measured, or no heat yet.
@@ -344,5 +347,9 @@ mod tests {
         // A layer that holds fewer slots than its rank list gives from the last it holds.
         assert_eq!(give_by_worth(1, &[2, 4, 4], &spare, &worth), Some(vec![0, 0, 1]));
         assert_eq!(give_by_worth(2, &[2, 4, 4], &spare, &worth), Some(vec![0, 1, 1]));
+        // Slots worth the same go from the layer with the most left to give.
+        let even = vec![vec![1.0, 0.0, 0.0, 0.0, 0.0]; 3];
+        assert_eq!(give_by_worth(6, &[5, 5, 5], &[4, 4, 4], &even), Some(vec![2, 2, 2]));
+        assert_eq!(give_by_worth(3, &[5, 5, 3], &[4, 4, 2], &even), Some(vec![2, 1, 0]));
     }
 }
