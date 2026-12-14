@@ -111,8 +111,8 @@ use ares_api::{EngineError, Event, EventSink, FinishReason, RequestId, Sampling,
 use ares_sampler::{SampleParams, SampleRow, TokenMask};
 use ares_sched::{
     Acceptance, Admission, AdmissionConfig, Arrival, Choice, Drafting, Estimate, Limits, Load,
-    NGRAM, NgramCorpus, NgramDrafter, Offer, Outcome, PartKind, Pending, PoolView, PriceTable,
-    Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, plan,
+    NGRAM, NgramCorpus, NgramDrafter, Offer, Outcome, PartKind, Pending, Plan, PoolView,
+    PriceTable, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, plan,
 };
 use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
@@ -1306,12 +1306,9 @@ impl Conductor {
     }
 
     /// One turn of the loop with something to do.
-    fn step(&mut self, began: Instant) {
-        let t_plan = Instant::now();
-        // Those who wait come in before the plan, so that a request that
-        // fits shares this step.
-        self.parts.clear();
-        self.inner_due.clear();
+    /// Those who wait come in before the plan of a step, so that a request that fits shares
+    /// it.
+    fn let_waiting_in(&mut self) {
         if !self.waiting.is_empty() {
             self.refresh_waiting();
             let outcome = self.settle();
@@ -1321,203 +1318,77 @@ impl Conductor {
                 self.stats.counters.requests_waited += 1;
             }
         }
-        self.stalled = self.active == 0;
-        if self.stalled {
-            return;
-        }
-        // A step the model paused goes on alone when nobody else runs.
-        let paused = self.paused;
-        if paused.is_some() && self.active == 1 {
-            return self.resume(began, 0);
-        }
-        let paused_slot = paused.map(|p| p.slot as usize);
-        // Whose turn it is. The price of a piece for the share is a step of
-        // that many rows at the depth of the deepest prompt. The paused step's
-        // rows are a prompt's, still to read.
-        self.prompt_rows.clear();
-        self.prompt_rows.extend(self.slots.iter().enumerate().filter_map(|(slot, a)| {
-            let a = a.as_ref()?;
-            match paused {
-                Some(p) if Some(slot) == paused_slot => Some(p.rows),
-                _ => (!a.generating()).then(|| a.prefill_left()),
-            }
-        }));
-        let generating = self.generating_besides(paused_slot);
-        let deepest = self
-            .slots
+    }
+
+    /// The cells of the deepest prompt that is still being read: the depth a piece is priced at.
+    fn deepest_prompt(&self) -> u64 {
+        self.slots
             .iter()
             .flatten()
             .filter(|a| !a.generating())
             .map(|a| a.cells.len())
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    /// The rows of a piece, the step for prompts while another request waits, with the
+    /// deepest prompt at `deepest` cells: within the model's own memory, and as large as fits
+    /// the time bound by the price of a step (halved until it does; a price not yet measured
+    /// fits).
+    fn piece_rows(&self, deepest: u64) -> u32 {
         let (span, prices) = (self.span, &self.prices);
-        // A piece is what a step for prompts takes while another request
-        // waits: within the model's own memory, and as large as fits the time
-        // bound by the price of a step (halved until it does; a price not yet
-        // measured fits).
         let mut piece = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
         while piece > MIN_PIECE
             && prices.ms(load_of(span, deepest, piece)).is_some_and(|ms| ms > self.config.piece_ms)
         {
             piece = (piece / 2).max(MIN_PIECE);
         }
-        let standing = self.standing();
-        let pending = Pending {
-            generating,
-            prompts: &self.prompt_rows,
-            piece_rows: piece,
-            max_rows: self.max_rows,
-            standing,
-        };
-        let turn = self
-            .share
-            .next(&pending, |rows| prices.ms(load_of(span, deepest, rows)).unwrap_or(0.0));
-        // A piece starts with the image tower's work for the prompts that wait
-        // for an image's rows, charged as prompt work.
-        if let Turn::Piece { .. } = turn
-            && self.vision.is_some()
-        {
-            match self.run_tower(generating) {
-                Ok(ms) if ms > 0.0 => {
-                    let crowded = !self.waiting.is_empty();
-                    self.share.prompts_ran(ms, 0.0, generating, crowded, standing);
-                }
-                Ok(_) => {}
-                Err(message) => return self.fail(message),
+        piece
+    }
+
+    /// A turn for prompts while step `p` is paused: whether it goes on or another prompt
+    /// reads beside it. `Err(budget)`: the paused step goes on for about `budget` milliseconds
+    /// (0: without a bound), when no other prompt waits for a piece, or when others wait but
+    /// none goes first. A prompt that one piece reads whole goes first, if it is the prompt the
+    /// planner reads first (a short request is answered between the pieces of the pass), and
+    /// so does a longer one of a better priority, in pieces: `Ok(Some(seq))` names that longer
+    /// one, which does not wait for a pass of its own. Each piece of a long prompt brings about
+    /// as many experts as a pass brings for all its rows, and beside the paused pass it runs on
+    /// the few slots its loan left (#165: two prompts of 8000 rows read at once ran at 37
+    /// tokens a second each on Flash-Next, against 1000 alone). While nobody generates the
+    /// paused step goes on without a bound in time, until a request arrives; beside generation
+    /// for about the time of a piece.
+    fn beside_the_paused(
+        &self,
+        p: StepPart,
+        piece: u32,
+        generating: u32,
+    ) -> Result<Option<SeqId>, u32> {
+        let others = self.slots.iter().enumerate().any(|(slot, a)| {
+            slot != p.slot as usize
+                && a.as_ref().is_some_and(|a| !a.generating() && a.prefill_left() > 0)
+        });
+        if !others {
+            return Err(self.config.piece_ms.max(1.0) as u32);
+        }
+        let own = self.slots[p.slot as usize].as_ref().map_or(i32::MAX, |a| a.priority);
+        match self.first_prompt() {
+            Some(first) if first.seq != SeqId(p.slot) && first.rows <= piece => Ok(None),
+            Some(first) if first.seq != SeqId(p.slot) && first.priority < own => {
+                Ok(Some(first.seq))
+            }
+            _ => {
+                let budget = if generating == 0 { 0.0 } else { self.config.piece_ms.max(1.0) };
+                Err(budget as u32)
             }
         }
-        // The paused step's turn for prompts, when no other prompt waits for a
-        // piece: it goes on for about the time of a piece. When others wait, a
-        // prompt that one piece reads whole goes first, if it is the prompt the
-        // planner reads first (a short request is answered between the pieces of
-        // the pass), and so does a longer one of a better priority, in pieces; for
-        // every other the paused step goes on, and a longer prompt waits for a pass
-        // of its own. Each piece of a long prompt brings about as many experts as a
-        // pass brings for all its rows, and beside the paused pass it runs on the
-        // few slots its loan left (#165: two prompts of 8000 rows read at once ran
-        // at 37 tokens a second each on Flash-Next, against 1000 alone). While
-        // nobody generates the paused step goes on without a bound in time, until
-        // a request arrives; beside generation for about the time of a piece.
-        let mut first_long = None;
-        if let (Some(p), Turn::Piece { .. }) = (paused, turn) {
-            let others = self.slots.iter().enumerate().any(|(slot, a)| {
-                slot != p.slot as usize
-                    && a.as_ref().is_some_and(|a| !a.generating() && a.prefill_left() > 0)
-            });
-            if !others {
-                return self.resume(began, self.config.piece_ms.max(1.0) as u32);
-            }
-            let own = self.slots[p.slot as usize].as_ref().map_or(i32::MAX, |a| a.priority);
-            match self.first_prompt() {
-                Some(first) if first.seq != SeqId(p.slot) && first.rows <= piece => {}
-                Some(first) if first.seq != SeqId(p.slot) && first.priority < own => {
-                    first_long = Some(first.seq);
-                }
-                _ => {
-                    let budget = if generating == 0 { 0.0 } else { self.config.piece_ms.max(1.0) };
-                    return self.resume(began, budget as u32);
-                }
-            }
-        }
-        self.want(turn);
-        let drafting =
-            self.requests.iter().any(|r| matches!(r.want, Want::Window { drafts } if drafts > 0));
-        // A step wider than the model's own rows borrows memory for its time,
-        // which only a prompt read alone gets: a step with the rows of several
-        // sequences stays within the own rows, and so does every step while
-        // another is paused (the model keeps one paused step and its loan).
-        let own_rows = self.model.own_rows().min(self.max_rows);
-        let mut limits = Limits {
-            max_rows: if drafting {
-                self.max_rows.min(self.model.draft_rows())
-            } else if paused.is_some() {
-                own_rows
-            } else {
-                self.max_rows
-            },
-            shared_rows: own_rows,
-            prefill_rows_with_windows: match turn {
-                Turn::Piece { rows } => rows,
-                Turn::Round => 0,
-            },
-            starvation_steps: self.config.starvation_steps,
-        };
-        // A piece of prompt while nobody generates (another prompt waits): the
-        // planner gives the prompts no more than the piece.
-        if let Turn::Piece { rows } = turn
-            && generating == 0
-        {
-            limits.max_rows = limits.max_rows.min(rows);
-        }
-        // A long prompt next to generating sequences, for a model that pauses its
-        // wide steps (a prompt read layer by layer): the prompt's step is as wide
-        // as when it is read alone and has its rows alone, and it pauses once the
-        // time of a piece has passed; the rounds run between its pieces. Every
-        // expert is then read once for all its rows, and not once a piece.
-        // The step borrows VRAM for its rows from the expert slots, which the rounds
-        // between its pieces then do without: it is half as wide as the widest, so
-        // that the slots keep at least half of what they could lend (a pass of all the
-        // rows they can lend for stalled Flash-Next's rounds on one card).
-        // Next to other prompts while nobody generates, the prompt the planner reads
-        // first is read so, alone and as wide as a prompt read alone; the others wait
-        // for it, and it pauses only when a request arrives.
-        let wide_rows = if generating > 0 { self.max_rows / 2 } else { self.max_rows };
-        let wide = Limits {
-            max_rows: wide_rows,
-            prefill_rows_with_windows: wide_rows,
-            shared_rows: wide_rows,
-            ..limits
-        };
-        let pass = matches!(turn, Turn::Piece { .. })
-            && paused.is_none()
-            && wide_rows > piece
-            && self.model.pauses_wide_steps()
-            && {
-                let prompts: Vec<Request> = self
-                    .requests
-                    .iter()
-                    .filter(|r| matches!(r.want, Want::Prefill { .. }))
-                    .copied()
-                    .collect();
-                // The prompt the planner reads first, when it has more than a
-                // piece left.
-                match plan(&prompts, &wide).parts.first() {
-                    Some(first) if first.rows > piece => {
-                        self.requests.retain(|r| r.seq == first.seq);
-                        true
-                    }
-                    _ => false,
-                }
-            };
-        if pass {
-            limits = wide;
-        } else if let Turn::Piece { .. } = turn
-            && wide_rows > piece
-            && self.model.pauses_wide_steps()
-        {
-            // No pass this step (another is paused, or the prompt the planner reads first
-            // is one a piece reads whole): a longer prompt waits for a pass of its own
-            // instead of going in pieces, each of which brings about as many experts as
-            // its pass would for all its rows. It counts the step as waited, so that one
-            // that starves comes first.
-            let long = |r: &Request| {
-                matches!(r.want, Want::Prefill { tokens } if tokens > piece)
-                    && Some(r.seq) != first_long
-            };
-            for r in self.requests.iter().filter(|r| long(r)) {
-                if let Some(a) = self.slots[r.seq.0 as usize].as_mut() {
-                    a.waited_steps = a.waited_steps.saturating_add(1);
-                }
-            }
-            self.requests.retain(|r| !long(r));
-        }
-        let planned = plan(&self.requests, &limits);
-        for request in &self.requests {
-            if let Some(a) = self.slots[request.seq.0 as usize].as_mut() {
-                a.waited_steps = a.waited_steps.saturating_add(1);
-            }
-        }
+    }
+
+    /// The parts of the step that `planned` plans: each request's rows from where its state
+    /// is, a prompt's cut where its replayed rows end, where an image's rows are not there or
+    /// do not fit the stage, and where a checkpoint is due (inside a step that saves inside its
+    /// rows, the checkpoints there are taken and the step goes on).
+    fn parts_of(&mut self, planned: &Plan) {
         let mut stage_room = self.stage_rows;
         for part in &planned.parts {
             let Some(a) = &self.slots[part.seq.0 as usize] else { continue };
@@ -1594,26 +1465,12 @@ impl Conductor {
             }
             self.parts.push(step);
         }
+    }
 
-        // The pages this step writes. Draft rows that do not fit are
-        // dropped; when the rows that must run do not fit, somebody gives
-        // way.
-        let outcome = self.settle();
-        self.stats.record(Phase::Plan, t_plan.elapsed().as_nanos() as u64);
-
-        let t_write = Instant::now();
-        if let Some(slot) = outcome.exhausted.and_then(|seq| {
-            self.slots.iter().position(|a| a.as_ref().is_some_and(|a| a.seq == seq))
-        }) {
-            // The pool holds this one sequence and has no page left for it:
-            // the request ends where a full context would end it.
-            if let Some(a) = &mut self.slots[slot] {
-                a.stop.flush(&mut a.emitted);
-            }
-            self.stats.counters.requests_exhausted += 1;
-            self.retire(slot as u32, FinishReason::Length);
-        }
-        self.seat(&outcome);
+    /// The cells of the step's parts in the pages `outcome` granted: a part that gave way or
+    /// ended goes, one whose drafts did not fit keeps its first row, and a sequence that writes
+    /// into a page others read writes into a copy.
+    fn grow_parts(&mut self, outcome: &Outcome) {
         let mut kept = 0;
         for i in 0..self.parts.len() {
             let mut part = self.parts[i];
@@ -1666,6 +1523,212 @@ impl Conductor {
             }
         }
         self.parts.truncate(kept);
+    }
+
+    /// The limits of the step's plan for `turn`, with a step paused or not, a piece of
+    /// `piece` rows and `generating` sequences beside the prompts, and whether the step is a
+    /// pass: a long prompt read alone and as wide as a prompt read alone, for a model that
+    /// pauses its wide steps (only its request stays in the step). Without a pass, a longer
+    /// prompt than a piece (but `first_long`) waits for a pass of its own.
+    fn limits(
+        &mut self,
+        turn: Turn,
+        paused: bool,
+        piece: u32,
+        generating: u32,
+        first_long: Option<SeqId>,
+    ) -> (Limits, bool) {
+        let drafting =
+            self.requests.iter().any(|r| matches!(r.want, Want::Window { drafts } if drafts > 0));
+        // A step wider than the model's own rows borrows memory for its time,
+        // which only a prompt read alone gets: a step with the rows of several
+        // sequences stays within the own rows, and so does every step while
+        // another is paused (the model keeps one paused step and its loan).
+        let own_rows = self.model.own_rows().min(self.max_rows);
+        let mut limits = Limits {
+            max_rows: if drafting {
+                self.max_rows.min(self.model.draft_rows())
+            } else if paused {
+                own_rows
+            } else {
+                self.max_rows
+            },
+            shared_rows: own_rows,
+            prefill_rows_with_windows: match turn {
+                Turn::Piece { rows } => rows,
+                Turn::Round => 0,
+            },
+            starvation_steps: self.config.starvation_steps,
+        };
+        // A piece of prompt while nobody generates (another prompt waits): the
+        // planner gives the prompts no more than the piece.
+        if let Turn::Piece { rows } = turn
+            && generating == 0
+        {
+            limits.max_rows = limits.max_rows.min(rows);
+        }
+        // A long prompt next to generating sequences, for a model that pauses its
+        // wide steps (a prompt read layer by layer): the prompt's step is as wide
+        // as when it is read alone and has its rows alone, and it pauses once the
+        // time of a piece has passed; the rounds run between its pieces. Every
+        // expert is then read once for all its rows, and not once a piece.
+        // The step borrows VRAM for its rows from the expert slots, which the rounds
+        // between its pieces then do without: it is half as wide as the widest, so
+        // that the slots keep at least half of what they could lend (a pass of all the
+        // rows they can lend for stalled Flash-Next's rounds on one card).
+        // Next to other prompts while nobody generates, the prompt the planner reads
+        // first is read so, alone and as wide as a prompt read alone; the others wait
+        // for it, and it pauses only when a request arrives.
+        let wide_rows = if generating > 0 { self.max_rows / 2 } else { self.max_rows };
+        let wide = Limits {
+            max_rows: wide_rows,
+            prefill_rows_with_windows: wide_rows,
+            shared_rows: wide_rows,
+            ..limits
+        };
+        let pass = matches!(turn, Turn::Piece { .. })
+            && !paused
+            && wide_rows > piece
+            && self.model.pauses_wide_steps()
+            && {
+                let prompts: Vec<Request> = self
+                    .requests
+                    .iter()
+                    .filter(|r| matches!(r.want, Want::Prefill { .. }))
+                    .copied()
+                    .collect();
+                // The prompt the planner reads first, when it has more than a
+                // piece left.
+                match plan(&prompts, &wide).parts.first() {
+                    Some(first) if first.rows > piece => {
+                        self.requests.retain(|r| r.seq == first.seq);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+        if pass {
+            limits = wide;
+        } else if let Turn::Piece { .. } = turn
+            && wide_rows > piece
+            && self.model.pauses_wide_steps()
+        {
+            // No pass this step (another is paused, or the prompt the planner reads first
+            // is one a piece reads whole): a longer prompt waits for a pass of its own
+            // instead of going in pieces, each of which brings about as many experts as
+            // its pass would for all its rows. It counts the step as waited, so that one
+            // that starves comes first.
+            let long = |r: &Request| {
+                matches!(r.want, Want::Prefill { tokens } if tokens > piece)
+                    && Some(r.seq) != first_long
+            };
+            for r in self.requests.iter().filter(|r| long(r)) {
+                if let Some(a) = self.slots[r.seq.0 as usize].as_mut() {
+                    a.waited_steps = a.waited_steps.saturating_add(1);
+                }
+            }
+            self.requests.retain(|r| !long(r));
+        }
+        (limits, pass)
+    }
+
+    fn step(&mut self, began: Instant) {
+        let t_plan = Instant::now();
+        // Those who wait come in before the plan, so that a request that
+        // fits shares this step.
+        self.parts.clear();
+        self.inner_due.clear();
+        self.let_waiting_in();
+        self.stalled = self.active == 0;
+        if self.stalled {
+            return;
+        }
+        // A step the model paused goes on alone when nobody else runs.
+        let paused = self.paused;
+        if paused.is_some() && self.active == 1 {
+            return self.resume(began, 0);
+        }
+        let paused_slot = paused.map(|p| p.slot as usize);
+        // Whose turn it is. The price of a piece for the share is a step of
+        // that many rows at the depth of the deepest prompt. The paused step's
+        // rows are a prompt's, still to read.
+        self.prompt_rows.clear();
+        self.prompt_rows.extend(self.slots.iter().enumerate().filter_map(|(slot, a)| {
+            let a = a.as_ref()?;
+            match paused {
+                Some(p) if Some(slot) == paused_slot => Some(p.rows),
+                _ => (!a.generating()).then(|| a.prefill_left()),
+            }
+        }));
+        let generating = self.generating_besides(paused_slot);
+        let deepest = self.deepest_prompt();
+        let piece = self.piece_rows(deepest);
+        let (span, prices) = (self.span, &self.prices);
+        let standing = self.standing();
+        let pending = Pending {
+            generating,
+            prompts: &self.prompt_rows,
+            piece_rows: piece,
+            max_rows: self.max_rows,
+            standing,
+        };
+        let turn = self
+            .share
+            .next(&pending, |rows| prices.ms(load_of(span, deepest, rows)).unwrap_or(0.0));
+        // A piece starts with the image tower's work for the prompts that wait
+        // for an image's rows, charged as prompt work.
+        if let Turn::Piece { .. } = turn
+            && self.vision.is_some()
+        {
+            match self.run_tower(generating) {
+                Ok(ms) if ms > 0.0 => {
+                    let crowded = !self.waiting.is_empty();
+                    self.share.prompts_ran(ms, 0.0, generating, crowded, standing);
+                }
+                Ok(_) => {}
+                Err(message) => return self.fail(message),
+            }
+        }
+        // A turn for prompts while a step is paused: it goes on, or a prompt reads beside it.
+        let first_long = match paused {
+            Some(p) if matches!(turn, Turn::Piece { .. }) => {
+                match self.beside_the_paused(p, piece, generating) {
+                    Ok(first_long) => first_long,
+                    Err(budget) => return self.resume(began, budget),
+                }
+            }
+            _ => None,
+        };
+        self.want(turn);
+        let (limits, pass) = self.limits(turn, paused.is_some(), piece, generating, first_long);
+        let planned = plan(&self.requests, &limits);
+        for request in &self.requests {
+            if let Some(a) = self.slots[request.seq.0 as usize].as_mut() {
+                a.waited_steps = a.waited_steps.saturating_add(1);
+            }
+        }
+        self.parts_of(&planned);
+
+        // The pages this step writes. Draft rows that do not fit are
+        // dropped; when the rows that must run do not fit, somebody gives
+        // way.
+        let outcome = self.settle();
+        self.stats.record(Phase::Plan, t_plan.elapsed().as_nanos() as u64);
+
+        let t_write = Instant::now();
+        if let Some(slot) = outcome.exhausted.and_then(|seq| {
+            self.slots.iter().position(|a| a.as_ref().is_some_and(|a| a.seq == seq))
+        }) {
+            // The pool holds this one sequence and has no page left for it:
+            // the request ends where a full context would end it.
+            if let Some(a) = &mut self.slots[slot] {
+                a.stop.flush(&mut a.emitted);
+            }
+            self.stats.counters.requests_exhausted += 1;
+            self.retire(slot as u32, FinishReason::Length);
+        }
+        self.seat(&outcome);
+        self.grow_parts(&outcome);
         if self.parts.is_empty() {
             // Nothing else could run: the paused step goes on.
             if self.paused.is_some() {

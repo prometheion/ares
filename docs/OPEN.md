@@ -784,7 +784,9 @@ The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what wa
       (`Eng*`/`EngMm*`/`Er*`/`AresCodes*` decoders, `q4` for qwen4exp beside the Q4 types, tile
       names `_n1` for 8 rows); the splits of `experts.rs` (1937 lines), `kernels.rs` (1196),
       `mm.cuh` (1100) and `mmr_codes.cuh` (1006).
-- [ ] Runtime: `write_record` (290 lines) and `step` (335) of the conductor in smaller parts.
+- [ ] Runtime: `write_record` (290 lines) of the conductor in smaller parts (`step` is since
+      2026-12-14: `let_waiting_in`, `piece_rows`, `beside_the_paused`, `limits`, `parts_of`,
+      `grow_parts`).
       (The running means of the store are one `Mean` since 2026-12-14, `expert_store/mean.rs`;
       testing-owed: the first requests after a cold start against the three means before.) (The transit sizing is the store's since 2026-12-08:
       `StoreConfig::plan_transit`.)
