@@ -784,9 +784,9 @@ The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what wa
       (`Eng*`/`EngMm*`/`Er*`/`AresCodes*` decoders, `q4` for qwen4exp beside the Q4 types, tile
       names `_n1` for 8 rows); the splits of `experts.rs` (1937 lines), `kernels.rs` (1196),
       `mm.cuh` (1100) and `mmr_codes.cuh` (1006).
-- [ ] Runtime: the running means of the store (their weights differ: one would change what the
-      store decides early on); `write_record` (290 lines) and `step` (335) of the conductor in
-      smaller parts. (The transit sizing is the store's since 2026-12-08:
+- [ ] Runtime: `write_record` (290 lines) and `step` (335) of the conductor in smaller parts.
+      (The running means of the store are one `Mean` since 2026-12-14, `expert_store/mean.rs`;
+      testing-owed: the first requests after a cold start against the three means before.) (The transit sizing is the store's since 2026-12-08:
       `StoreConfig::plan_transit`.)
 - [ ] Model: Flash-Next's embedding staging written twice (`part.rs`, `part/pass.rs`), the
       record's token offset read by hand (an

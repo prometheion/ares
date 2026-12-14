@@ -80,6 +80,7 @@ mod elastic;
 mod far;
 mod fill;
 mod hybrid;
+mod mean;
 mod near;
 mod profile;
 mod region;
@@ -146,6 +147,10 @@ pub enum StoreError {
 fn part_key(read: u64, part: usize) -> u64 {
     read * 4 + part as u64
 }
+
+/// What a demand read from the file is taken to cost, in milliseconds, before the store has
+/// timed one.
+const READ_MS_GUESS: f64 = 3.0;
 
 /// The read that the reader's key `key` is a part of ([`part_key`]).
 fn read_of(key: u64) -> u64 {
@@ -658,8 +663,8 @@ pub struct ExpertStore<D: SlotDevice> {
     /// The running step's windows that verify drafts, and the rows left.
     windows: windows::Windows,
     /// What a read from the file that a step waits for takes, in
-    /// milliseconds: a mean that follows the reads.
-    read_ms: f64,
+    /// milliseconds: a mean that follows the reads ([`READ_MS_GUESS`] before the first).
+    read_ms: mean::Mean,
     /// The read-ahead of predicted picks of the running step and its bounds.
     ahead: ahead::Ahead,
     /// Per device, the VRAM its slots have lent (`scratch.rs`).
@@ -1071,7 +1076,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             transit: Transit::new(transit),
             pieces,
             windows: windows::Windows::default(),
-            read_ms: 3.0,
+            read_ms: mean::Mean::default(),
             ahead: ahead::Ahead::new(&layers, &reader),
             scratch: devices.iter().map(|_| None).collect(),
             stats: StoreStats::default(),
@@ -1471,7 +1476,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 if op.demand {
                     let ms = op.since.elapsed().as_secs_f64() * 1e3;
                     self.stats.demand_read_ms += ms;
-                    self.read_ms += 0.1 * (ms - self.read_ms);
+                    self.read_ms.add(ms);
                 }
             }
         }

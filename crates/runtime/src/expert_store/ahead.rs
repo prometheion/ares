@@ -51,6 +51,7 @@ use std::time::Instant;
 use ares_io::Reader;
 use ares_weights::Want;
 
+use super::mean::Mean;
 use super::{ExpertStore, Geometry, Phase, SlotDevice};
 
 /// The places of a list that are counted apart: the ranks of a step of one row; later places
@@ -164,8 +165,8 @@ pub(super) struct Ahead {
     predicted: bool,
     /// Means over the steps that predicted: the milliseconds of a step and the bytes its
     /// demand reads took.
-    step_ms: Option<f64>,
-    demand_mean: f64,
+    step_ms: Mean,
+    demand_mean: Mean,
     /// The reads ahead of experts that their record picked while they were on their way,
     /// with the time of the record.
     picked: HashMap<u64, Instant>,
@@ -189,8 +190,8 @@ impl Ahead {
             expert_bytes,
             demand_bytes: 0,
             predicted: false,
-            step_ms: None,
-            demand_mean: 0.0,
+            step_ms: Mean::default(),
+            demand_mean: Mean::default(),
             picked: HashMap::new(),
             unsampled: [0; 2],
         }
@@ -399,17 +400,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             return;
         };
         let ahead = &mut self.ahead;
-        let demand = ahead.demand_bytes as f64;
-        match ahead.step_ms {
-            Some(mean) => {
-                ahead.step_ms = Some(mean + 0.1 * (ms - mean));
-                ahead.demand_mean += 0.1 * (demand - ahead.demand_mean);
-            }
-            None => {
-                ahead.step_ms = Some(ms);
-                ahead.demand_mean = demand;
-            }
-        }
+        ahead.step_ms.add(ms);
+        ahead.demand_mean.add(ahead.demand_bytes as f64);
         // The drives' throughput as the reader has measured it lately: bytes per
         // millisecond over all of them. Unmeasured, the read-ahead keeps only its bound in
         // flight.
@@ -421,9 +413,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             .map(|d| (1u64 << 20) as f64 * 1e6 / d.shared_ns_per_mib as f64)
             .sum();
         let ahead = &mut self.ahead;
-        ahead.budget = match (per_ms > 0.0, ahead.step_ms) {
+        ahead.budget = match (per_ms > 0.0, ahead.step_ms.get()) {
             (true, Some(step_ms)) => {
-                let idle = (per_ms * step_ms - ahead.demand_mean).max(0.0) as u64;
+                let idle = (per_ms * step_ms - ahead.demand_mean.or(0.0)).max(0.0) as u64;
                 idle.max(ahead.lanes as u64 * ahead.expert_bytes)
             }
             _ => u64::MAX,

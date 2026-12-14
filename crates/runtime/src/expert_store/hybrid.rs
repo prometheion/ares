@@ -42,9 +42,10 @@ use ares_cuda::{ExpertShape, RouteGroup};
 use ares_weights::{SPARE_WORTH, Start, Swap, SwapRule, Want};
 
 use super::cpu::{CpuExpert, CpuPool, LayerJob, MAX_ROWS, act_bytes};
+use super::mean::Mean;
 use super::{
-    DeviceOp, ExpertStore, Phase, SlotDevice, Source, StoreError, WAITED_CPU, WAITED_FILE, Wanted,
-    classify_miss,
+    DeviceOp, ExpertStore, Phase, READ_MS_GUESS, SlotDevice, Source, StoreError, WAITED_CPU,
+    WAITED_FILE, Wanted, classify_miss,
 };
 
 mod wide;
@@ -67,26 +68,6 @@ pub enum Serve {
     Cpu,
     /// Per layer and step, whichever the cost model says is sooner.
     Measured,
-}
-
-/// A running mean that follows what it measures.
-#[derive(Clone, Copy, Debug, Default)]
-struct Mean {
-    value: f64,
-    samples: u32,
-}
-
-impl Mean {
-    /// The first samples count fully, later ones a tenth.
-    fn add(&mut self, sample: f64) {
-        self.samples = self.samples.saturating_add(1);
-        let weight = (1.0 / f64::from(self.samples)).max(0.1);
-        self.value += weight * (sample - self.value);
-    }
-
-    fn get(&self) -> Option<f64> {
-        (self.samples > 0).then_some(self.value)
-    }
 }
 
 /// Jobs are timed by size class: 1, 2, 3 to 4, 5 to 8, 9 to 16, more pairs.
@@ -199,7 +180,7 @@ impl CostModel {
         let (_, classes) = self.cpu.iter().find(|(t, _)| *t == types)?;
         let class = size_class(pairs);
         let per_pair = (0..SIZES)
-            .filter(|c| classes[*c].samples > 0)
+            .filter(|c| classes[*c].get().is_some())
             .min_by_key(|c| c.abs_diff(class))
             .and_then(|c| classes[c].get())?;
         Some(per_pair * pairs as f64)
@@ -530,7 +511,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             let from_file = source == Source::Disk || source == Source::OnItsWay;
             let mut leave = self.windows.all_left(group.rows);
             if !leave && from_file && self.windows.may_leave(group.rows) {
-                let cost = if layer_waits { 0.0 } else { self.read_ms as f32 };
+                let cost = if layer_waits { 0.0 } else { self.read_ms.or(READ_MS_GUESS) as f32 };
                 if self.windows.stake(group.rows) > cost {
                     self.windows.charge(group.rows, cost);
                     layer_waits = true;

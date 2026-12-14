@@ -359,7 +359,10 @@ green; a step that moves code changes no arithmetic and no order of launches.
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
 13. **#49**: the transit sizing into the expert store (done: `StoreConfig::plan_transit`, which
-    the mixture calls with its layout of the experts), the store's running means (measured),
+    the mixture calls with its layout of the experts), the store's running means (done: one
+    `Mean`, `expert_store/mean.rs`, a plain average of its first ten samples and a tenth for each
+    later one; the reads ahead and the price of a demand read took a tenth from the start;
+    measuring the first requests after a cold start is owed),
     the conductor's large functions.
 14. **The server's load**: one load per pipeline, the phases written once
     (`server/src/load/`).
