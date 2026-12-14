@@ -210,7 +210,7 @@ fn read_test(file: &Path, amount: Amount) -> std::io::Result<(bool, Rate, Rate)>
 
 /// The rate at which `file` reads `bytes` at random places spread over it, from several threads
 /// (as the self-check's test at random places), and whether the reads went past the page cache:
-/// what a load takes as the price of an expert read from the drive (`plan::miss_price`).
+/// what a load takes as the price of an expert read from the drive (`ares_runtime::worth::ExpertPrices::drive`).
 pub(crate) fn random_rate(file: &Path, bytes: u64) -> std::io::Result<(bool, Rate)> {
     let (direct, opened) = open(file)?;
     let usable = opened.metadata()?.len() / ALIGN as u64 * ALIGN as u64;
