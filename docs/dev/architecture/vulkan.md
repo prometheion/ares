@@ -694,7 +694,23 @@ the pieces that the shaders index**, and not one import of the whole region at l
 Held by `tests/attention.rs`'s
 `a_far_pool_in_pieces_holds_the_bytes_of_the_pool_in_vram_and_reads_the_same` (appending and
 converting into far pieces leave the bytes they leave in VRAM, and attention through the table
-and through a copy in one range gives the same bits, on both cards).
+and through a copy in one range gives the same bits, on both cards), and by
+`crates/model/tests/qwen4exp_runtime.rs`'s `_on_vulkan` far tests (a made-up mixture whose
+prompts of 300 and 1500 tokens reach far pages in one and in up to six pieces answers token for
+token as with every page in VRAM, K and V in `q8` and `q6`; a sequence that starts beyond VRAM;
+MTP drafts over far pages).
+
+The load's near-page price (`near_price` in `crates/model/src/mixture/runtime/near.rs`, which
+decides how many pages stay in VRAM) runs on Vulkan as on CUDA, and it empties the device's
+caches before each timed launch and round of uploads (a write of 128 MiB of VRAM): the RTX 4070
+on Vulkan keeps host memory it has read in its L2 of 36 MiB (four copies of the same 2 MiB from
+page-locked RAM ran at 73 GB/s, of 64 MiB at 25 GB/s, the link's rate), where CUDA's mapped
+memory is read over the link every time. A step reads its far cells once and the weights it reads
+after them leave none in the cache. For Qwen4-35B-A3B (K and V in `q8`) the 4070 then measures a
+far cell 82.6 ns more per layer and an expert's upload (2 MiB) 87 us on Vulkan, against 77.2 ns
+and 85 us on CUDA (14.3 ns and 28 us with the caches full); at 128k tokens the plan keeps the
+first 727 of 1028 pages in VRAM (93100 tokens), and K and V of the other 301 in RAM, 399.8 MiB at
+most.
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer
