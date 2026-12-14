@@ -582,7 +582,8 @@ product with them decodes each weight as ggml does and sums in f32
   it end with an error that names the expert, its layer and its largest weight (`misses.rs`,
   `Misses::beyond`, a `SequenceFault` each through `Feed::fault`), where it computed
   infinities before (#76). Only their requests end: the step goes on for the others, and the
-  engine serves on (`a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request`). Until
+  engine serves on (`a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request`). The
+  warm-up's measuring steps are wide too: there a fault fails the start, naming the expert. Until
   2026-12-14 the refusal failed the step, and the runtime took every error of a step for a
   failure of the devices (`Conductor::fail`). A path for the rest (the decode kernels eight
   rows at a time) is not built; no file in use has float experts.

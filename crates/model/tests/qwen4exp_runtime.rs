@@ -4736,6 +4736,9 @@ fn a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request() {
             pages: 16,
             cells_per_page: 128,
             max_slots: 3,
+            // The warm-up's measurements are wide steps, which pick an expert beyond f16 as well:
+            // a fault there fails the start (`conductor/measure.rs`).
+            warm_up: false,
             ..RuntimeConfig::default()
         };
         let mut gpu = GpuConfig::new(&config, &*model);
