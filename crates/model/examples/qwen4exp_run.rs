@@ -14,6 +14,7 @@
 //!     [--read-ahead on|off] [--predict 2] [--fingerprint FILE] [--kv q8,q8]
 //!     [--near-pages N] [--far-copies N] [--far-ab] [--cpu-workers N] [--windows 1,8]
 //!     [--in-ram on|off|measured]
+//!     [--divergence DIR] [--div-rows 64] [--div-steps 2] [--div-picks 8] [--compare A,B]
 //! ```
 //!
 //! - `--spread`: how two devices share the model: a range of layers each
@@ -98,6 +99,12 @@
 //! - `--in-ram on|off|measured`: whether the decode kernels read the misses the RAM tier
 //!   holds where they lie (#219); `measured` (the default) lets each device's measurement at
 //!   load decide, as the engine does.
+//! - `--divergence DIR`: each `--text-file` read on its own to each `--decode-at` depth, where
+//!   `--div-steps` probed steps of `--div-rows` rows of the text write their logits and the
+//!   picks of `--div-picks` of their rows with the pooled keys as kept and rounded to f16, with
+//!   the coarse index's counts, into `DIR`; then `--generate` greedy tokens
+//!   (`qwen4exp_divergence/mod.rs`, #333). `--compare A,B` compares two such directories (the
+//!   logits row by row, the greedy tokens) and sums the picks of each, without a device.
 //! - `--cpu-workers N`: `N` CPU workers that the scheduler places, instead of one
 //!   on every core but the host thread's: to measure what the workers' cores cost the
 //!   threads that drive the step and read the file.
@@ -114,6 +121,9 @@ use ares_model::qwen4exp::device::{
 use ares_model::qwen4exp::{Config, Weights};
 use ares_runtime::expert_store::{Serve, StoreStats, WAITED_FOR};
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
+
+#[path = "qwen4exp_divergence/mod.rs"]
+mod divergence;
 
 type AnyError = Box<dyn std::error::Error>;
 
@@ -163,6 +173,11 @@ struct Args {
     far_copies: u32,
     cpu_workers: Option<usize>,
     windows: Vec<u32>,
+    divergence: Option<String>,
+    div_rows: usize,
+    div_steps: usize,
+    div_picks: usize,
+    compare: Option<(String, String)>,
 }
 
 fn parse() -> Result<Args, AnyError> {
@@ -211,6 +226,11 @@ fn parse() -> Result<Args, AnyError> {
         graphs_alternate: false,
         cpu_workers: None,
         windows: Vec::new(),
+        divergence: None,
+        div_rows: 64,
+        div_steps: 2,
+        div_picks: 8,
+        compare: None,
     };
     let mut it = std::env::args().skip(1);
     let list = |s: String| -> Vec<String> { s.split(',').map(str::to_owned).collect() };
@@ -298,6 +318,15 @@ fn parse() -> Result<Args, AnyError> {
             }
             "--predict" => args.predict = value()?.parse()?,
             "--cpu-workers" => args.cpu_workers = Some(value()?.parse()?),
+            "--divergence" => args.divergence = Some(value()?),
+            "--div-rows" => args.div_rows = value()?.parse()?,
+            "--div-steps" => args.div_steps = value()?.parse()?,
+            "--div-picks" => args.div_picks = value()?.parse()?,
+            "--compare" => {
+                let text = value()?;
+                let (a, b) = text.split_once(',').ok_or("--compare A,B")?;
+                args.compare = Some((a.to_owned(), b.to_owned()));
+            }
             "--windows" => {
                 args.windows = list(value()?).iter().map(|d| d.parse()).collect::<Result<_, _>>()?
             }
@@ -626,6 +655,111 @@ fn generate(
     Ok((tokens, ms))
 }
 
+/// `--divergence DIR`: every text on its own to every depth, the probed steps there and the
+/// greedy tokens after the last (`qwen4exp_divergence/mod.rs`).
+fn diverge(
+    session: &mut Session<'_>,
+    tokenizer: &Tokenizer,
+    args: &Args,
+    dir: &str,
+    ends: &dyn Fn(u32) -> bool,
+) -> Result<(), AnyError> {
+    use std::io::Write;
+
+    let rule = session.options().model.part.rule;
+    let mut depths = args.decode_at.clone();
+    depths.sort_unstable();
+    let ahead = args.div_rows * args.div_steps;
+    if depths.windows(2).any(|d| d[1] <= d[0] + ahead) {
+        return Err(format!(
+            "--decode-at {depths:?}: each depth past the one before and its {ahead} rows"
+        )
+        .into());
+    }
+    for path in &args.text_file {
+        let plain = std::fs::read_to_string(path)?;
+        let text =
+            tokenizer.encode(&plain, EncodeOptions { add_special: false, parse_special: false });
+        println!("{path}: {} tokens", text.len());
+        let last = depths.last().copied().unwrap_or(0);
+        if text.len() < last + ahead {
+            return Err(format!("{path}: {} tokens, {} needed", text.len(), last + ahead).into());
+        }
+        session.restart(0)?;
+        session.take_store_stats();
+        let (mut pos, mut next) = (0usize, None);
+        for &depth in &depths {
+            let started = Instant::now();
+            read(session, &text[pos..depth], false)?;
+            let seconds = started.elapsed().as_secs_f64();
+            println!(
+                "{path}: read to {depth} in {seconds:.1} s ({:.0} tokens/s, load average {})",
+                (depth - pos) as f64 / seconds,
+                load_average()
+            );
+            pos = depth;
+            let logits_path = divergence::out_path(dir, path, Some(depth), "logits");
+            let mut logits = std::io::BufWriter::new(std::fs::File::create(logits_path)?);
+            let picks_path = divergence::out_path(dir, path, Some(depth), "picks");
+            let mut picks = std::io::BufWriter::new(std::fs::File::create(picks_path)?);
+            let (mut rows, mut changed, mut runs, mut reach, mut reach_first) = (0, 0, 0, 0, 0);
+            let started = Instant::now();
+            for _ in 0..args.div_steps {
+                let tokens = &text[pos..pos + args.div_rows];
+                let mut probe = divergence::Picks {
+                    pos0: pos,
+                    stride: args.div_rows / args.div_picks.max(1),
+                    rule,
+                    out: &mut picks,
+                    rows: 0,
+                    changed: 0,
+                    runs: 0,
+                    reach: 0,
+                    reach_first: 0,
+                    error: None,
+                };
+                let row = Rows { slot: 0, tokens, direct: true, wanted: Wanted::All };
+                next = session.step_probed(&[row], &mut probe)?.last().copied();
+                if let Some(e) = probe.error.take() {
+                    return Err(e.into());
+                }
+                (rows, changed) = (rows + probe.rows, changed + probe.changed);
+                (runs, reach, reach_first) =
+                    (runs + probe.runs, reach + probe.reach, reach_first + probe.reach_first);
+                for i in 0..tokens.len() {
+                    for v in session.logits(i).ok_or("no logits")? {
+                        logits.write_all(&v.to_le_bytes())?;
+                    }
+                }
+                pos += tokens.len();
+            }
+            println!(
+                "  {ahead} rows probed in {:.1} s: {rows} rows of layers compared, the cells of \
+                 {changed} changed with f16 keys; runs of {} blocks whose bound reaches T: {:.2} \
+                 % ({:.2} % with T from the best {} runs)",
+                started.elapsed().as_secs_f64(),
+                divergence::RUN,
+                100.0 * reach as f64 / runs.max(1) as f64,
+                100.0 * reach_first as f64 / runs.max(1) as f64,
+                divergence::FIRST_RUNS,
+            );
+        }
+        if args.generate > 0 {
+            let first = next.ok_or("no pick to generate from")?;
+            let (generated, ms) = generate(session, first, args.generate, ends)?;
+            let out = divergence::out_path(dir, path, None, "greedy");
+            let ids: Vec<String> = generated.iter().map(u32::to_string).collect();
+            std::fs::write(out, ids.join("\n") + "\n")?;
+            println!(
+                "  {} tokens generated at {pos}, {:.1} ms a step (median)",
+                generated.len(),
+                median(&mut ms.clone())
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The logits of fixed steps, written to `out` as the pick, the bits of its
 /// logit and a hash of all the row's logits per wanted row, for comparing two
 /// builds bit for bit: `prompt` read and 24 tokens generated from it; the
@@ -703,6 +837,10 @@ fn run() -> Result<(), AnyError> {
     let args = parse()?;
     let gguf = Gguf::open(&args.model)?;
     let c = Config::from_gguf(&gguf)?.mixture_only()?;
+    if let Some((a, b)) = &args.compare {
+        print!("{}", divergence::compare(a, b, c.n_vocab)?);
+        return Ok(());
+    }
     let w = Weights::load(&gguf, &c)?;
     let profile = args.breakdown.then(|| Arc::new(Profile::new()));
     if let Some(profile) = &profile {
@@ -727,7 +865,9 @@ fn run() -> Result<(), AnyError> {
             profile: profile.clone(),
             // The fingerprint verifies windows of four rows of drafts, `--windows`
             // windows of its rows.
-            logit_rows: widest.max(if args.fingerprint.is_some() { 4 } else { 1 }),
+            logit_rows: widest
+                .max(if args.fingerprint.is_some() { 4 } else { 1 })
+                .max(if args.divergence.is_some() { args.div_rows as u32 } else { 1 }),
             window_rows: widest.max(if args.fingerprint.is_some() { 8 } else { 0 }),
             predict: args.predict,
             ..Options::default()
@@ -1088,6 +1228,11 @@ fn run() -> Result<(), AnyError> {
             ms.clear();
             println!("  store: {}", store_line(&stats, tokens.len().div_ceil(8) + generated.len()));
         }
+    }
+
+    if let Some(dir) = &args.divergence {
+        std::fs::create_dir_all(dir)?;
+        return diverge(&mut session, &tokenizer, &args, dir, &ends);
     }
 
     let mut text = match &args.text {
