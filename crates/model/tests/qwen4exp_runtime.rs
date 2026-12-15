@@ -660,7 +660,9 @@ fn reference_answer_at(path: &std::path::Path, prompt: &[u32], n: usize) -> Vec<
 const LOGIT_ERROR: f64 = 4e-2;
 
 /// How many near ties ([`LOGIT_ERROR`]'s 0.13 of the RMS) a later token of an answer may fall
-/// behind the most likely one of the reference, exact or rounding as the kernels do (#168). The
+/// behind the most likely one of the reference, exact or rounding as the kernels do (#168), where
+/// the prompt ran in wide steps or a pass layer by layer
+/// ([`assert_near_the_reference_after_drift`]; every other answer is held to one). The
 /// device's routers part from the reference's at near ties within the prompt (the first 3e-4 to
 /// 5e-4 of the RMS apart, `picks_that_are_not_the_references_are_near_ties`), and the rows after
 /// read other experts: a later token of the answer then lies further behind than one step's
@@ -687,18 +689,41 @@ const MTP_LOGIT_ERROR: f64 = 6e-2;
 /// made-up model has near ties that the difference flips, after which the two texts part;
 /// read along the answer, the reference judges every token of it all the same.
 ///
-/// A token also passes where the reference, exact or rounding the activations of its products
-/// as the decode kernels do (`Reference::round_activations`, #168), has it within [`DRIFT`] near
-/// ties: read along a long prompt, the routers' near ties that the rounding flips move a later
-/// row's logits further than one step's error. Says how far the token furthest behind is.
+/// Says how far the token furthest behind is. For an answer whose prompt ran in wide steps or a
+/// pass layer by layer, see [`assert_near_the_reference_after_drift`].
 fn assert_near_the_reference(what: &str, path: &std::path::Path, prompt: &[u32], answer: &[u32]) {
-    if let Err(e) = judge(what, path, prompt, answer) {
+    if let Err(e) = judge(what, path, prompt, answer, false) {
         panic!("{e}");
     }
 }
 
-/// [`assert_near_the_reference`]'s judgement: the first token that is no near tie, by name.
-fn judge(what: &str, path: &std::path::Path, prompt: &[u32], answer: &[u32]) -> Result<(), String> {
+/// [`assert_near_the_reference`] for an answer whose prompt ran in wide steps or was passed layer
+/// by layer: a token also passes where the reference, exact or rounding the activations of its
+/// products as the decode kernels do (`Reference::round_activations`, #168), has it within
+/// [`DRIFT`] near ties. Read along a long prompt, the routers' near ties that the rounding flips
+/// move a later row's logits further than one step's error. Every other answer is held to one
+/// near tie of the exact reference, so that a fault of decode or of the error paths that moves a
+/// token past it still fails.
+fn assert_near_the_reference_after_drift(
+    what: &str,
+    path: &std::path::Path,
+    prompt: &[u32],
+    answer: &[u32],
+) {
+    if let Err(e) = judge(what, path, prompt, answer, true) {
+        panic!("{e}");
+    }
+}
+
+/// [`assert_near_the_reference`]'s judgement, or with `drifts`
+/// [`assert_near_the_reference_after_drift`]'s: the first token that is no near tie, by name.
+fn judge(
+    what: &str,
+    path: &std::path::Path,
+    prompt: &[u32],
+    answer: &[u32],
+    drifts: bool,
+) -> Result<(), String> {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -718,9 +743,14 @@ fn judge(what: &str, path: &std::path::Path, prompt: &[u32], answer: &[u32]) -> 
             .collect()
     };
     let exact = behind(Reference::new(&c, &w));
-    let rounded = behind(Reference::new(&c, &w).round_activations(&RoundedPart::ALL));
+    // Without drift a token is judged by the exact reference alone, at one near tie.
+    let rounded = if drifts {
+        behind(Reference::new(&c, &w).round_activations(&RoundedPart::ALL))
+    } else {
+        exact.clone()
+    };
     let bound = 3.0 * LOGIT_ERROR + 1e-2;
-    let drifted = DRIFT * bound;
+    let drifted = if drifts { DRIFT * bound } else { bound };
     let (mut worst, mut at, mut by_rounding) = (0.0f64, 0, 0);
     for (i, (&token, (&(exact, best), &(rounded, rounded_best)))) in
         answer.iter().zip(exact.iter().zip(&rounded)).enumerate()
@@ -762,8 +792,8 @@ fn the_judge_refuses_the_answer_of_another_model() {
         gguf_path_of(2, GgmlType::Q4_K, GgmlType::Q8_0),
     );
     let greedy = |path: &std::path::Path| reference_answer_at(path, &prompt, 16);
-    judge("its own answer", &ours, &prompt, &greedy(&ours)).unwrap();
-    let error = judge("another model's", &ours, &prompt, &greedy(&theirs)).unwrap_err();
+    judge("its own answer", &ours, &prompt, &greedy(&ours), true).unwrap();
+    let error = judge("another model's", &ours, &prompt, &greedy(&theirs), true).unwrap_err();
     assert!(error.contains("another model's: token"), "{error}");
     // How far each token of the other model's answer lies behind the rounding reference's.
     let theirs = greedy(&theirs);
@@ -1142,7 +1172,7 @@ fn k_and_v_beyond_vram_change_no_token() {
             leading(&lent[0], &lent[1])
         );
         let what = format!("{placement:?}, lent steps");
-        assert_near_the_reference(&what, &lending, &prompt, &lent[0]);
+        assert_near_the_reference_after_drift(&what, &lending, &prompt, &lent[0]);
         assert_eq!(lent[1], lent[0], "{placement:?}: lent steps with K and V beyond VRAM");
         // The session with its pages beyond the first in RAM says what the session says.
         let want = session_answer(1, placement, &prompt, 24);
@@ -1267,7 +1297,12 @@ fn a_prompt_read_in_wide_steps_gives_the_reference_answer() {
         );
         assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
         assert!(wide.missing > 0, "{placement:?}: no expert was fetched");
-        assert_near_the_reference(&format!("{placement:?}"), &gguf_path(1), &prompt, &got);
+        assert_near_the_reference_after_drift(
+            &format!("{placement:?}"),
+            &gguf_path(1),
+            &prompt,
+            &got,
+        );
     }
 }
 
@@ -1292,7 +1327,12 @@ fn a_wide_step_scores_its_rows_a_few_hundred_at_a_time() {
             leading(&got, &reference)
         );
         assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
-        assert_near_the_reference(&format!("{placement:?}"), &gguf_path(1), &prompt, &got);
+        assert_near_the_reference_after_drift(
+            &format!("{placement:?}"),
+            &gguf_path(1),
+            &prompt,
+            &got,
+        );
     }
 }
 
@@ -1343,8 +1383,13 @@ fn a_prompt_read_alone_runs_on_vram_the_expert_slots_lend() {
             "{placement:?}: {} loans",
             stats.scratch_loans
         );
-        assert_near_the_reference(&format!("{placement:?}, lent"), &path, &prompt, &lent);
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
+            &format!("{placement:?}, lent"),
+            &path,
+            &prompt,
+            &lent,
+        );
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}, after the loan"),
             &path,
             &prompt,
@@ -1442,8 +1487,18 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
             );
             assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
             let what = format!("{placement:?}, own {own}");
-            assert_near_the_reference(&format!("{what}, passed"), &path, &prompt, &passed);
-            assert_near_the_reference(&format!("{what}, after the pass"), &path, &prompt, &again);
+            assert_near_the_reference_after_drift(
+                &format!("{what}, passed"),
+                &path,
+                &prompt,
+                &passed,
+            );
+            assert_near_the_reference_after_drift(
+                &format!("{what}, after the pass"),
+                &path,
+                &prompt,
+                &again,
+            );
         }
     }
 }
@@ -1487,8 +1542,13 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
                 leading(again, &reference),
             );
             let what = format!("{placement:?}, own {own}");
-            assert_near_the_reference(&format!("{what}, far"), &path, &prompt, far);
-            assert_near_the_reference(&format!("{what}, from the cache"), &path, &prompt, again);
+            assert_near_the_reference_after_drift(&format!("{what}, far"), &path, &prompt, far);
+            assert_near_the_reference_after_drift(
+                &format!("{what}, from the cache"),
+                &path,
+                &prompt,
+                again,
+            );
         }
     }
 }
@@ -1527,7 +1587,7 @@ fn a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy() {
             leading(&answers[1], &answers[0]),
             answers[0].len()
         );
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}, a short turn after far pages"),
             &path,
             &turn,
@@ -2600,7 +2660,7 @@ fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
         );
         assert!(saved.checkpoints_saved >= 2, "{placement:?}: no checkpoint inside the pass");
         assert!(counters.checkpoints_restored >= 1, "{placement:?}: nothing was restored");
-        assert_near_the_reference(&format!("{placement:?}"), &path, &later, &again);
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &later, &again);
     }
 }
 
@@ -2646,7 +2706,7 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
         assert_eq!(restores, 1, "{placement:?}: the end state is restored");
         let replayed = counters.replay_rows - saved.replay_rows;
         assert_eq!(replayed, 0, "{placement:?}: nothing is replayed");
-        assert_near_the_reference(&format!("{placement:?}"), &path, &next, &again);
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &next, &again);
     }
 }
 
@@ -2765,7 +2825,7 @@ fn models_of_other_expert_types_answer_as_the_reference_in_every_placement() {
             );
             assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
             let what = format!("{gate_ty} and {down_ty}, {placement:?}");
-            assert_near_the_reference(&what, &path, &prompt, &got);
+            assert_near_the_reference_after_drift(&what, &path, &prompt, &got);
         }
     }
 }

@@ -703,6 +703,30 @@ impl<'a, 'g> Reference<'a, 'g> {
         out
     }
 
+    /// The residual behind the n-gram block of `layer`, if it has one: `r`,
+    /// the residual of `tokens` entering the layer from `state` (`n` rows of
+    /// `D` values), with the block's output added; `None` in a layer without
+    /// the block. With [`Reference::after_core`] this gives the input of the
+    /// n-gram layer's router from an engine's own residual.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `layer` is out of range or `r` is not a row per token.
+    pub fn after_ngram(
+        &self,
+        layer: usize,
+        state: &SequenceState,
+        tokens: &[u32],
+        r: &[f32],
+    ) -> Option<Vec<f32>> {
+        let n = tokens.len();
+        assert_eq!(r.len(), n * self.config.wide(), "r must be {n} rows of the residual");
+        let w = self.weights.layers[layer].ngram.as_ref()?;
+        let mut out = r.to_vec();
+        self.ngram_block(w, state, tokens, &mut out, &mut ());
+        Some(out)
+    }
+
     /// One layer over the rows of `r`, in place (section 1 of the
     /// specification).
     fn run_layer(

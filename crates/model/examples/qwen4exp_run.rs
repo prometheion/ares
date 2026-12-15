@@ -755,7 +755,9 @@ fn run() -> Result<(), AnyError> {
             .iter()
             .map(|d| {
                 let budget = d.mem_info()?.free.saturating_sub(opts.model.headroom);
-                Ok(DeviceMemory::cuda(budget, d.info().multiprocessors))
+                // The experts' share follows the whole card, as a load's (#167).
+                let basis = d.room_of_whole()?.saturating_sub(opts.model.headroom);
+                Ok(DeviceMemory::cuda(budget, d.info().multiprocessors).with_share_basis(basis))
             })
             .collect::<Result<_, ares_cuda::Error>>()?;
         let placement = match (&opts.model.spread, &opts.model.bounds) {

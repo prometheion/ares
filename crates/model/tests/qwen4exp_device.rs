@@ -850,7 +850,6 @@ fn picks_that_are_not_the_references_are_near_ties() {
                 embedding.extend_from_slice(&row);
             }
         }
-        let ngram_layer = c.ngram.as_ref().map(|g| g.layer);
         for (name, step) in [("steps of 64 rows", 64), ("steps of eight rows", 8)] {
             let mut opts = options(1, c.n_layer, CacheFormat::Q8);
             opts.model.serve = Serve::Stream;
@@ -895,31 +894,38 @@ fn picks_that_are_not_the_references_are_near_ties() {
                 // The reference's router on the reference's input, and on the device's.
                 let m_want = recorder.tensor_of(Some(layer), "ffn_in").unwrap();
                 let want_logits = reference.router_logits(layer, m_want, n);
-                let own = (Some(layer) != ngram_layer).then(|| {
+                // In the n-gram layer the core reads the residual behind the n-gram block,
+                // which the reference computes from the device's residual too.
+                let own = {
                     let input = if layer == 0 { &embedding } else { &chain[layer - 1].0 };
-                    let mid = reference.after_core(layer, input, &chain[layer].1, n);
+                    let ngram =
+                        reference.after_ngram(layer, &SequenceState::new(&c), &prompt, input);
+                    let mid = reference.after_core(
+                        layer,
+                        ngram.as_ref().unwrap_or(input),
+                        &chain[layer].1,
+                        n,
+                    );
                     let m = reference.expert_input(layer, &mid, n);
                     (reference.router_logits(layer, &m, n), m)
-                });
+                };
                 let e = c.experts().count;
                 for &row in &parts {
                     let logits = &want_logits[row * e..(row + 1) * e];
                     let (sorted, rms) = sorted_logits(logits);
                     let margin = f64::from(sorted[k - 1] - sorted[k]) / rms;
-                    let mut drift = f64::NAN;
-                    if let Some((own_logits, m)) = &own {
-                        let own_row = &own_logits[row * e..(row + 1) * e];
-                        let (own_sorted, own_rms) = sorted_logits(own_row);
-                        // The device's lowest pick against the k-th largest of its own logits.
-                        let lowest = chain[layer].2[row]
-                            .iter()
-                            .map(|&id| own_row[id as usize])
-                            .fold(f32::MAX, f32::min);
-                        let gap = f64::from(own_sorted[k - 1] - lowest) / own_rms;
-                        against.push(gap);
-                        let at = row * n_embd..(row + 1) * n_embd;
-                        drift = rel_rms(&m[at.clone()], &m_want[at]);
-                    }
+                    let (own_logits, m) = &own;
+                    let own_row = &own_logits[row * e..(row + 1) * e];
+                    let (own_sorted, own_rms) = sorted_logits(own_row);
+                    // The device's lowest pick against the k-th largest of its own logits.
+                    let lowest = chain[layer].2[row]
+                        .iter()
+                        .map(|&id| own_row[id as usize])
+                        .fold(f32::MAX, f32::min);
+                    let gap = f64::from(own_sorted[k - 1] - lowest) / own_rms;
+                    against.push(gap);
+                    let at = row * n_embd..(row + 1) * n_embd;
+                    let drift = rel_rms(&m[at.clone()], &m_want[at]);
                     margins.push(margin);
                     first.get_or_insert((layer, row, margin, drift));
                 }
