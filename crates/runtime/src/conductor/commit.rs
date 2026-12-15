@@ -324,6 +324,7 @@ impl Conductor {
     /// Sends the text of the step to the sinks, ends the requests that are
     /// done and the ones whose sink gave up.
     pub(super) fn deliver(&mut self) {
+        let limit = self.request_limit();
         for i in 0..self.parts.len() {
             let (slot, seq) = (self.parts[i].slot, self.parts[i].seq);
             // A part of a decision that ended with its decision, earlier in
@@ -362,7 +363,7 @@ impl Conductor {
             match a.finished {
                 Some(finish) => {
                     if listening {
-                        a.sink.send(Event::Done { finish, usage: a.usage() });
+                        a.sink.send(Event::Done { finish, usage: a.usage(limit) });
                     }
                     self.retire(slot, finish);
                 }

@@ -36,6 +36,11 @@ async fn main() -> ExitCode {
             print!("{}", cli::usage());
             return ExitCode::SUCCESS;
         }
+        Ok(cli::Command::HelpJson) => {
+            println!("{}", ares_server::options::help_json());
+            return ExitCode::SUCCESS;
+        }
+        Ok(cli::Command::CheckPreset(options)) => return check_preset(*options),
         Ok(cli::Command::Version) => {
             println!("{}", ares_server::BUILD_INFO);
             return ExitCode::SUCCESS;
@@ -86,14 +91,16 @@ async fn main() -> ExitCode {
     tracing::info!("{}", ares_server::BUILD_INFO);
     log_panics();
     if let Err(error) = test_switches() {
-        tracing::error!("{error}");
+        tracing::error!(event = "exit", code = 2, reason = %error, "{error}");
         return ExitCode::from(2);
     }
 
     let code = match run(&host, port, timeout, log.text, &access, presets, single).await {
         Ok(()) => 0,
         Err(message) => {
-            tracing::error!("{message}");
+            // The last line of a server that did not stop in order: the reason and the code, for
+            // a program that supervises it (#310).
+            tracing::error!(event = "exit", code = 1, reason = %message, "{message}");
             1
         }
     };
@@ -107,6 +114,25 @@ async fn main() -> ExitCode {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     exit_now(code)
+}
+
+/// `ares --check-preset`: the problems of the preset file, a line each on standard error, and
+/// the exit code 1; none: a line on standard output and 0 (`ares_server::check`).
+fn check_preset(options: cli::Options) -> ExitCode {
+    let Some(file) = &options.presets else { unreachable!("the command line names the file") };
+    match ares_server::check::check_preset(file, &options.given) {
+        Ok(models) => {
+            let s = if models == 1 { "" } else { "s" };
+            println!("{}: ok, {models} model{s}", file.display());
+            ExitCode::SUCCESS
+        }
+        Err(problems) => {
+            for problem in problems {
+                eprintln!("{problem}");
+            }
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// The switches for a tester, which are no options:

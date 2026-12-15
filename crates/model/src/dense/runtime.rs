@@ -763,6 +763,10 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         self.part.head_tokens()
     }
 
+    fn sequence_faults(&mut self, out: &mut Vec<ares_runtime::SequenceFault>) {
+        self.part.take_refused(out);
+    }
+
     fn model_drafts(&self) -> Option<ModelDrafts> {
         self.part.drafters().drafted()
     }

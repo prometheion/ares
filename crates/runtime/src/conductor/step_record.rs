@@ -37,11 +37,17 @@ impl Conductor {
         // step has got while it runs, from a model that says so. A model may say
         // nothing for the first seconds of a step (its first piece waits for the
         // drive), so the conductor looks as long as the step runs.
-        if dispatched.is_ok()
-            && let Some((slot, rows)) = self.reporting_step()
-        {
+        let reporting = self.reporting_step();
+        // A step may run long (a prompt, a mixture that streams its experts from the drive, a
+        // device that is stuck): the statistics are kept for a monitor that asks meanwhile, as
+        // they were when the step began and then every second (#311).
+        if dispatched.is_ok() {
+            self.publish_due();
             while !self.exec.wait_for_step(self.config.conductor_spin, progress::LOOK) {
-                self.report_step_share(slot, rows);
+                if let Some((slot, rows)) = reporting {
+                    self.report_step_share(slot, rows);
+                }
+                self.publish_due();
             }
         }
         let collected = dispatched

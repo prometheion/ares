@@ -117,3 +117,43 @@ fn tools_a_call_and_its_result_are_rendered_by_the_three_templates() {
         assert!(text.ends_with("<|im_start|>assistant\n<think>\n"), "{what}");
     }
 }
+
+/// The chat templates of four models as their makers published them (copied
+/// from llama.cpp's `models/templates`, commit 2ce91a907516, MIT; named in
+/// THIRD-PARTY-NOTICES): the form of their calls is read off the text.
+fn published(name: &str) -> ares_tokenizer::ChatTemplate {
+    let path = format!("{}/tests/templates/{name}.jinja", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(&path).unwrap();
+    ares_tokenizer::ChatTemplate::new(&source, "<s>", "</s>").unwrap()
+}
+
+/// The form of Hermes and Qwen2.5: one JSON object between tags.
+fn json_object() -> ares_api::ToolFormat {
+    ares_api::ToolFormat {
+        call_open: "<tool_call>\n{\"name\": \"".into(),
+        name_close: "\", \"arguments\": ".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: "}\n</tool_call>".into(),
+        before_calls: "\n".into(),
+        between_calls: "\n".into(),
+    }
+}
+
+#[test]
+fn the_published_hermes_and_qwen25_templates_write_calls_as_a_json_object() {
+    // Qwen2.5 writes the answer before the calls; Hermes writes none for a
+    // turn that calls tools, so the calls start at the turn.
+    let qwen = published("Qwen-Qwen2.5-7B-Instruct").tool_format().expect("Qwen2.5");
+    assert_eq!(qwen, json_object());
+    assert_eq!(published("Qwen-QwQ-32B").tool_format().expect("QwQ"), json_object());
+    for name in [
+        "NousResearch-Hermes-3-Llama-3.1-8B-tool_use",
+        "NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use",
+    ] {
+        let format = published(name).tool_format().unwrap_or_else(|| panic!("no format: {name}"));
+        assert_eq!(format, json_object(), "{name}");
+        assert_eq!(format.trigger(), "<tool_call>");
+    }
+}

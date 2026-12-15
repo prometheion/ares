@@ -105,6 +105,9 @@ pub struct Opt {
     /// What it does, and its default, as the help says it: a paragraph, or
     /// lines apart where it has `\n`.
     pub help: &'static str,
+    /// The words the value is one of, where they are fixed and the placeholder does not list
+    /// them (`<a|b>` does): for `ares --help-json`.
+    pub choices: &'static [&'static str],
     /// For a default of a field of a request: how the field is read, shown
     /// and filled.
     pub(crate) setting: Option<Setting>,
@@ -126,6 +129,7 @@ impl Opt {
             repeats: false,
             heading: None,
             help,
+            choices: &[],
             setting: None,
         }
     }
@@ -162,6 +166,11 @@ impl Opt {
         self
     }
 
+    const fn choices(mut self, choices: &'static [&'static str]) -> Self {
+        self.choices = choices;
+        self
+    }
+
     const fn short(mut self, short: &'static str) -> Self {
         self.short = Some(short);
         self
@@ -192,6 +201,172 @@ impl Opt {
     }
 }
 
+impl Opt {
+    /// The words the value is one of: the listed `choices`, or the words of a placeholder
+    /// written `<a|b>`. Empty for a value that is not one of a few words.
+    pub fn choice_words(&self) -> Vec<&'static str> {
+        if !self.choices.is_empty() {
+            return self.choices.to_vec();
+        }
+        match self.value {
+            Some(value) if value.contains('|') => {
+                value.trim_matches(['<', '>']).split('|').collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What kind of value the option takes, as `ares --help-json` says it: `switch`, `number`,
+    /// `size`, `list` (words separated by commas), `choice`, `path` or `text`.
+    pub fn value_kind(&self) -> &'static str {
+        let Some(value) = self.value else { return "switch" };
+        if !self.choice_words().is_empty() {
+            return "choice";
+        }
+        if let Some(setting) = &self.setting {
+            return match setting.kind {
+                "number" | "count" | "seed" | "version" => "number",
+                "strings" | "order" => "list",
+                "text" => "text",
+                _ => "text",
+            };
+        }
+        match value {
+            "<N>" | "<ROWS>" | "<SECONDS>" | "<PORT>" | "<TOKENS>" | "<TOKENS/S>" | "<STEPS>"
+            | "<SHARE>" => "number",
+            "<SIZE>" => "size",
+            "<LIST>" | "<KEYS>" => "list",
+            "<FILE>" | "<DIR>" => "path",
+            "<PATH or NAME>" | "<NAME>" | "<TEXT>" | "<ADDR>" | "<LEVEL>" | "<FORMAT>"
+            | "<NAME=VALUE>" | "<JSON>" | "<RULE:RANK>" | "<KIND>" => "text",
+            // A placeholder this table does not know is text: a new option never breaks the data.
+            _ => "text",
+        }
+    }
+
+    /// The default the help states (`[default: 4]`), as written there, which may be a
+    /// sentence; `None` when the help states none.
+    pub fn stated_default(&self) -> Option<&'static str> {
+        let start = self.help.find("[default:")? + "[default:".len();
+        let mut depth = 1usize;
+        for (at, c) in self.help[start..].char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(self.help[start..start + at].trim());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// Every option as data, for `ares --help-json`: what a program that supervises Ares reads
+/// instead of the help text. One JSON object: `ares` (what the build is, as `--version` says
+/// it) and `options`, in the order of the help, each with
+/// - `flag` (`--context`), `short` (`-rea`) and `off` (the spelling of a switch that switches
+///   it off) where it has them, else null;
+/// - `key`, the name in a configuration or preset file (`context`), and `env`, its variable of
+///   the environment (`ARES_CONTEXT`), null for an option of the command line alone;
+/// - `kind`: `switch`, `number`, `size`, `list`, `choice`, `path` or `text`; `value`, how the
+///   help names its value (`<TOKENS>`), null for a switch;
+/// - `choices`: the words of a `choice`, else an empty list;
+/// - `default`: what the help states as the default, as it says it (often a sentence), null
+///   where it states none;
+/// - `scope`: `command` (the command line alone), `server` (the command line, the
+///   environment and the configuration file) or `model` (also a section of a preset file;
+///   on the command line it holds for every model);
+/// - `repeats`: whether it may be given several times;
+/// - `group`: the heading of the group it opens in the help, null for the others;
+/// - `help`: the help text.
+///
+/// Beside `options` stands `preset_keys`: the three keys that exist only in a preset file
+/// (`aliases`, `load-on-startup`, `idle-unload`), each with `key`, `kind`, `default` (null where
+/// none, else the value) and `help`; the other keys of a section are the options of scope `model`.
+pub fn help_json() -> String {
+    let text = |value: Option<&str>| value.map_or(Json::Null, Json::from);
+    let options: Vec<Json> = OPTIONS
+        .iter()
+        .map(|opt| {
+            let (key, env) = match opt.scope {
+                Scope::Command => (None, None),
+                _ => (Some(opt.key().to_owned()), Some(variable_of(opt.flag))),
+            };
+            Json::object([
+                ("flag", Json::from(opt.flag)),
+                ("short", text(opt.short)),
+                ("off", text(opt.off)),
+                ("key", key.map_or(Json::Null, Json::from)),
+                ("env", env.map_or(Json::Null, Json::from)),
+                ("kind", Json::from(opt.value_kind())),
+                ("value", text(opt.value.filter(|value| !value.is_empty()))),
+                ("choices", Json::from(opt.choice_words())),
+                ("default", text(opt.stated_default())),
+                (
+                    "scope",
+                    Json::from(match opt.scope {
+                        Scope::Command => "command",
+                        Scope::Server => "server",
+                        Scope::Model => "model",
+                    }),
+                ),
+                ("repeats", Json::from(opt.repeats)),
+                ("group", text(opt.heading)),
+                ("help", Json::from(opt.help)),
+            ])
+        })
+        .collect();
+    let preset_keys: Vec<Json> = PRESET_KEYS
+        .iter()
+        .map(|&(key, kind, default, help)| {
+            Json::object([
+                ("key", Json::from(key)),
+                ("kind", Json::from(kind)),
+                ("default", text(default)),
+                ("help", Json::from(help)),
+            ])
+        })
+        .collect();
+    let document = Json::object([
+        ("ares", Json::from(crate::BUILD_INFO)),
+        ("options", Json::Array(options)),
+        ("preset_keys", Json::Array(preset_keys)),
+    ]);
+    serde_json::to_string_pretty(&document).expect("JSON serializes")
+}
+
+/// The keys only a preset file has, as `ares --help-json` lists them: key, kind, default, help.
+const PRESET_KEYS: &[(&str, &str, Option<&str>, &str)] = &[
+    (
+        "aliases",
+        "list",
+        None,
+        "More ids the model answers to, separated by commas; only in a model's section",
+    ),
+    (
+        "load-on-startup",
+        "switch",
+        Some("false"),
+        "true: the model is loaded when the server starts, not at its first request",
+    ),
+    (
+        "idle-unload",
+        "text",
+        Some("never"),
+        "How long the model stays loaded without a request: seconds, a number with s, m or h, or never",
+    ),
+];
+
+/// The variable of the environment that is an option's: `ARES_` and its name in capitals with
+/// underscores.
+pub fn variable_of(flag: &str) -> String {
+    format!("ARES_{}", flag.trim_start_matches('-').replace('-', "_").to_ascii_uppercase())
+}
+
 /// Every option, in the order of the help.
 pub const OPTIONS: &[Opt] = &[
     Opt::command(
@@ -217,6 +392,24 @@ pub const OPTIONS: &[Opt] = &[
          (unified) and the displays it drives",
     )
     .switch(None),
+    Opt::command(
+        "--help-json",
+        "",
+        "Print every option as JSON and exit: its flag, its key in a file, its variable of the \
+         environment, the kind of its value, its choices, its default, its scope and its help",
+    )
+    .switch(None),
+    Opt::command(
+        "--check-preset",
+        "<FILE>",
+        "Check a preset file and exit, loading nothing and touching no device, so it can run \
+         while another Ares serves: the file's keys and values, the options of each model against \
+         each other and against its file's metadata (the file opens, its architecture and keys \
+         are known, its drafters, projector, vocabulary and chat template are there). Exits 0 \
+         when Ares would start on it, else 1 with a line for every problem. Takes the options a \
+         start would get on the command line; a model by name that is not downloaded yet is \
+         fetched by the load and not checked here, and the numbers of --devices are not checked",
+    ),
     Opt::model(
         "--model",
         "<PATH or NAME>",
@@ -305,7 +498,8 @@ pub const OPTIONS: &[Opt] = &[
          one device, the 27B and smaller qwen35 models so far)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs, \
          else vulkan]",
-    ),
+    )
+    .choices(&["cuda", "vulkan"]),
     Opt::model(
         "--split",
         "<KIND>",
@@ -316,7 +510,8 @@ pub const OPTIONS: &[Opt] = &[
          with the context named (8192 tokens without --context), else tensor; for \
          Qwen3.8-Flash-Next tensor on two devices that can write each other's memory, else \
          layer]",
-    ),
+    )
+    .choices(&["single", "tensor", "layer"]),
     Opt::model(
         "--shares",
         "<LIST>",
@@ -551,7 +746,8 @@ pub const OPTIONS: &[Opt] = &[
         "none: the thinking stays in content, tags and all\n\
          auto: the thinking goes to reasoning_content, in streamed deltas too\n\
          [default: auto]",
-    ),
+    )
+    .choices(&["none", "auto"]),
     Opt::model(
         "--reasoning-effort",
         "<LEVEL>",
@@ -844,6 +1040,18 @@ pub const OPTIONS: &[Opt] = &[
         "The most tokens of any reply: a request that asks for more gets this many, and its \
          response says so in the header x-ares-max-tokens-limit; a request that names no \
          limit gets --max-tokens or, without it, this [default: none]",
+    ),
+    Opt::model(
+        "--max-request-context",
+        "<TOKENS>",
+        "The most context one request may hold, its prompt and reply together, whatever its \
+         max_tokens says: a bound of the server that requests do not set and that never raises \
+         what the model and the pool allow. A prompt of this many tokens or more is refused \
+         (400, context_length_exceeded, naming it), a reply ends with length when prompt and \
+         reply reach it, and truncation auto cuts to it. It reserves nothing: --context \
+         divided by the agents that must run side by side keeps that many requests inside the \
+         pool, as one long conversation cannot take it all. /v1/models and /props tell it as \
+         the context length [default: none, a request may hold the whole context]",
     ),
     Opt::server(
         "--log-format",
@@ -1267,6 +1475,14 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             }
             load.generation_floor = Some(floor);
         }
+        "--max-request-context" => {
+            let expected = "a number of tokens, at least 2";
+            let tokens: u32 = number("--max-request-context", value, expected)?;
+            if tokens < 2 {
+                return Err(invalid("--max-request-context", value, expected));
+            }
+            load.max_request_context = Some(tokens);
+        }
         "--watchdog" => {
             let expected = "a number of seconds, 0 or more (0 watches nothing)";
             load.watchdog = Some(number("--watchdog", value, expected)?);
@@ -1315,4 +1531,67 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         other => defaults::set(&mut options.defaults, other, value)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--help-json` reads the table, so what it says must be true of every row: a kind the
+    /// code knows for every option, and choices the option takes.
+    #[test]
+    fn every_option_has_a_kind_and_every_choice_is_one_the_option_takes() {
+        let document: serde_json::Value = serde_json::from_str(&help_json()).unwrap();
+        let options = document["options"].as_array().unwrap();
+        assert_eq!(options.len(), OPTIONS.len());
+        for opt in OPTIONS {
+            let kind = opt.value_kind();
+            assert!(
+                ["switch", "number", "size", "list", "choice", "path", "text"].contains(&kind),
+                "{}: {kind}",
+                opt.flag
+            );
+            assert_eq!(opt.value.is_none(), kind == "switch", "{}", opt.flag);
+            let choices = opt.choice_words();
+            assert_eq!(!choices.is_empty(), kind == "choice", "{}", opt.flag);
+            if opt.scope != Scope::Model {
+                continue;
+            }
+            for word in &choices {
+                let mut model = ModelOptions::default();
+                set(&mut model, opt.flag, word)
+                    .unwrap_or_else(|e| panic!("{} lists {word}, and refuses it: {e}", opt.flag));
+            }
+            if !choices.is_empty() {
+                let mut model = ModelOptions::default();
+                assert!(set(&mut model, opt.flag, "no-such-word").is_err(), "{}", opt.flag);
+            }
+        }
+    }
+
+    #[test]
+    fn a_default_is_what_the_help_states_between_its_brackets() {
+        let default = |flag: &str| find(flag).unwrap().0.stated_default();
+        assert_eq!(default("--parallel"), Some("4"));
+        assert_eq!(default("--reasoning-format"), Some("auto"));
+        // A default that has brackets of its own.
+        assert_eq!(default("--dry-sequence-breakers"), Some(r#"["\n", ":", "\"", "*"]"#));
+        assert_eq!(default("--model"), None);
+        // Every option that says "default" says it in the form the reader takes.
+        for opt in OPTIONS.iter().filter(|opt| opt.help.contains("[default:")) {
+            assert!(opt.stated_default().is_some_and(|text| !text.is_empty()), "{}", opt.flag);
+        }
+    }
+
+    #[test]
+    fn the_environment_names_what_the_file_names() {
+        assert_eq!(variable_of("--top-p"), "ARES_TOP_P");
+        let document: serde_json::Value = serde_json::from_str(&help_json()).unwrap();
+        let options = document["options"].as_array().unwrap();
+        for opt in options.iter().filter(|opt| opt["scope"] != "command") {
+            let key = opt["key"].as_str().unwrap();
+            assert_eq!(opt["flag"], format!("--{key}"));
+            assert_eq!(opt["env"], format!("ARES_{}", key.replace('-', "_").to_uppercase()));
+        }
+    }
 }

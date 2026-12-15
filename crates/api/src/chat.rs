@@ -40,6 +40,21 @@ pub struct ChatFormat {
 /// A value that is a string stands as it is, without quotes; every other
 /// value is JSON. The pieces are what the template writes around the name,
 /// the keys and the values, white space included.
+///
+/// The other form that templates write is one JSON object between tags
+/// (Hermes' and Qwen2.5's), the arguments as an object in it:
+///
+/// ```text
+/// <tool_call>
+/// {"name": "NAME", "arguments": {"KEY": VALUE}}
+/// </tool_call>
+/// ```
+///
+/// It has the same pieces without the three of an argument: `call_open` is
+/// `"<tool_call>\n{\"name\": \""`, `name_close` is `"\", \"arguments\": "`, the
+/// arguments follow as a JSON object, and `call_close` is `"}\n</tool_call>"`.
+/// `param_open`, `key_close` and `param_close` are empty
+/// ([`ToolFormat::json_arguments`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolFormat {
     /// From the start of a call to the name of the tool
@@ -64,6 +79,13 @@ pub struct ToolFormat {
 }
 
 impl ToolFormat {
+    /// Whether the arguments of a call are one JSON object between
+    /// `name_close` and `call_close`, not tagged one by one: the form has no
+    /// tags for an argument.
+    pub fn json_arguments(&self) -> bool {
+        self.param_open.is_empty()
+    }
+
     /// The text that tells a call has begun: the start of `call_open` up to
     /// its first white space (`"<tool_call>"`).
     pub fn trigger(&self) -> &str {
