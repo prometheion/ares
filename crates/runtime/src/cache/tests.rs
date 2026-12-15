@@ -903,6 +903,26 @@ fn a_page_that_leaves_the_devices_goes_to_ram_and_comes_back_from_there() {
 }
 
 #[test]
+fn ram_writes_a_checkpoint_ahead_only_once_its_save_has_run() {
+    // Room for the floor and four pages more: RAM writes what is beyond its reserve.
+    let mut f = Following::with("unsaved-ahead", true, STATE + RESERVE * PAGE + 4 * PAGE);
+    let mut devices = Devices::default();
+    // A request's end state at its last page waits for the next record, and the devices give
+    // the pages up before that record: into RAM, the checkpoint still in its place.
+    assert!(f.cache.save(0, f.hashes[2], Owner(1), false).taken);
+    f.all_into_ram(&mut devices);
+    let asked = f.pumped(&mut devices);
+    let out = of(&asked, TransferKind::StateOut);
+    assert!(out.is_empty(), "the place holds no state yet: {asked:?}");
+    assert!(f.written().pages_written > 0, "the pages went ahead of it");
+    // Once the record has run, it goes too.
+    written(&mut f.cache);
+    let asked = f.pumped(&mut devices);
+    assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "{asked:?}");
+    assert_eq!(f.written().states_written, 1);
+}
+
+#[test]
 fn a_page_that_finds_no_room_in_ram_counts_as_dropped_only_when_the_drive_lacks_it() {
     let mut f = Following::new("lost");
     let mut devices = Devices::default();

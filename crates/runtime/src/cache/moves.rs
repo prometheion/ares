@@ -276,14 +276,17 @@ impl Cache {
         let Some(ram) = &self.in_ram else { return };
         let reserve = RESERVE * ram.page_bytes() + self.bytes;
         let room = self.allowance().saturating_sub(reserve);
-        // Every turn takes one thing out of the dirty part of the order.
-        for _ in 0..=ram.len() * 2 {
+        // The places as the books count them (#331: where places share a chunk, the index's
+        // checkpoints counted a place each, and a RAM level full of what only it holds beside
+        // the chunks of two places was taken for one with room: the far pages that left the
+        // devices after it found none and were dropped unwritten).
+        let places = self.places_held();
+        // The coldest first; what cannot be written yet stays for a later turn.
+        for (item, hash) in ram.dirty_in_order() {
             let Some(ram) = &self.in_ram else { return };
-            let index = self.index.checkpoints() as u64 * self.bytes;
-            if ram.dirty_bytes(self.bytes) + index <= room {
+            if ram.dirty_bytes(self.bytes) + places <= room {
                 return;
             }
-            let Some((_, item, hash)) = ram.first_from(Class::Dirty) else { return };
             self.clean(item, hash);
         }
     }
@@ -316,6 +319,14 @@ impl Cache {
             }
             Item::Checkpoint => {
                 let Some(held) = entry.checkpoint else { return };
+                // A save into its place that waits for the next record has not put it there
+                // yet: the place holds what it held before, and a copy now would write that
+                // under this name (a tail's end state reached the drive as the 192 cells of
+                // the checkpoint before it in the place, and the next turn resumed from it at
+                // 309).
+                if self.saves.iter().any(|copy| copy.place == held.place) {
+                    return;
+                }
                 if ssd.has_or_queued(Kind::State, hash) {
                     ram.update(hash, |entry| {
                         if let Some(held) = &mut entry.checkpoint {

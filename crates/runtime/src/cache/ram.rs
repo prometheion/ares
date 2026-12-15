@@ -304,6 +304,12 @@ impl RamLevel {
         self.order.range(from..).next().map(|(class, _, item, hash)| (*class, *item, *hash))
     }
 
+    /// What only RAM holds, the first to go first: the dirty part of the order.
+    pub fn dirty_in_order(&self) -> Vec<(Item, ChainHash)> {
+        let from = (Class::Dirty, 0, Item::Page, ChainHash::from_bytes([0; 16]));
+        self.order.range(from..).map(|(_, _, item, hash)| (*item, *hash)).collect()
+    }
+
     /// The bytes of what would be written before it goes: dirty pages and
     /// checkpoints whose bytes are here.
     pub fn dirty_bytes(&self, checkpoint_bytes: u64) -> u64 {
