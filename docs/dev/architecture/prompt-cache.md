@@ -130,6 +130,15 @@ state checkpoint at its end, in one directory per fingerprint.
   driver mapping) goes through a 1 MiB transit buffer per thread, still with direct I/O.
 - Pages and checkpoints lie in separate segment files of 256 MiB. A conversation's pages sit
   together; its checkpoints, which later turns leave behind, age and go without taking pages.
+- A new segment takes its 256 MiB at once (`fallocate`): its records lie together and a write
+  does not grow the file. It is cut to its records when the store moves on to the next segment,
+  closes, or opens again after a crash (the zeros past the last record end it as a torn record
+  does). At most one segment of each kind is longer than its records. Not on tmpfs, where it
+  would take RAM.
+- On btrfs the store's directory is made without copy on write (`chattr +C`, `FS_NOCOW_FL`), and
+  the segments take that from it: a record is written once, in place, without data checksums and
+  the metadata copy on write adds to each write (the store has its own checksums). Segments made
+  before keep what they have. `lsattr` on a segment shows `C`.
 - The index is rebuilt from the record headers when the store opens.
 - One process per store (a lock file). A second server on the same directory and fingerprint
   waits a second for the lock, then runs without the level and says so. The wait covers the

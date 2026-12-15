@@ -9,7 +9,10 @@ use std::time::{Duration, SystemTime};
 
 use ares_state::ChainHash;
 
-use crate::{Aligned, BLOCK, Config, Error, Fingerprint, Kind, PageStore, Part, padded};
+use crate::{
+    Aligned, BLOCK, Config, Error, FileSystem, Fingerprint, Kind, PageStore, Part, has_no_cow,
+    padded,
+};
 
 const PER_PAGE: u32 = 4;
 /// Bytes of a test page and of its record on disk (a header block and the
@@ -548,4 +551,63 @@ fn one_process_uses_a_store_at_a_time() {
     }
     drop(first);
     PageStore::open(&dir.0, fingerprint("a"), Config::default()).unwrap();
+}
+
+#[test]
+fn a_segment_takes_its_size_at_once_and_is_cut_to_its_records() {
+    let dir = TempDir::new("preallocate");
+    let fp = fingerprint("a");
+    // Three records and a half fit in a segment.
+    let config = Config { max_bytes: 64 * RECORD, segment_bytes: 3 * RECORD + RECORD / 2 };
+    let mut store = PageStore::open(&dir.0, fp, config).unwrap();
+    // A file system in memory gets nothing preallocated, and the test's directory may be one.
+    store.preallocate = true;
+    let hash = |i: u32| root_hash().extend(&[u64::from(i); 4]);
+    let page = vec![0xabu8; PAGE];
+    let len = |path: &Path| std::fs::metadata(path).unwrap().len();
+    let files = || segments(&dir.0.join(fp.hex()), "pages");
+
+    put_page(&mut store, hash(0), root_hash(), 1, &page);
+    assert_eq!(len(&files()[0]), config.segment_bytes, "the whole segment at once");
+    for i in 1..4 {
+        put_page(&mut store, hash(i), root_hash(), 1, &page);
+    }
+    // The fourth record did not fit: the first segment is cut to its three as the second
+    // begins.
+    assert_eq!(files().len(), 2);
+    assert_eq!(len(&files()[0]), 3 * RECORD);
+    assert_eq!(len(&files()[1]), config.segment_bytes);
+    drop(store);
+    assert_eq!(len(&files()[1]), RECORD, "closed, the segment being written is cut too");
+
+    // A crash leaves the segment being written at its whole size, zeros after its records:
+    // they end it, as a torn record does.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&files()[1])
+        .unwrap()
+        .set_len(config.segment_bytes)
+        .unwrap();
+    let mut store = PageStore::open(&dir.0, fp, config).unwrap();
+    assert_eq!(store.len(), 4);
+    assert_eq!(len(&files()[1]), RECORD);
+    let mut out = Vec::new();
+    assert!(store.read(Kind::Page, hash(3), &mut out).unwrap().is_some());
+    assert_eq!(out, [page]);
+}
+
+#[test]
+fn segments_on_btrfs_are_made_without_copy_on_write() {
+    // The temp directory (`TMPDIR`) has to be on btrfs for this test to see anything.
+    let dir = TempDir::new("no-cow");
+    if FileSystem::of(&dir.0) != FileSystem::Btrfs {
+        eprintln!("skipped: {} is not on btrfs", dir.0.display());
+        return;
+    }
+    let fp = fingerprint("a");
+    let mut store = PageStore::open(&dir.0, fp, Config::default()).unwrap();
+    put_page(&mut store, root_hash().extend(&[1; 4]), root_hash(), 1, &[3; PAGE]);
+    let open = |path: &Path| std::fs::File::open(path).unwrap();
+    assert!(has_no_cow(&open(&dir.0.join(fp.hex()))), "the store's directory");
+    assert!(has_no_cow(&open(&segments(&dir.0.join(fp.hex()), "pages")[0])), "its segment");
 }
