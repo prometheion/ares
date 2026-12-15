@@ -321,7 +321,8 @@ every other request waiting for seconds.
   device. A copy on the link's copy engine queued behind every upload enqueued before it on another
   stream: guessed before a layer, the uploads held the layer's first inbox back (3.3 ms a layer of
   a 4K prompt on an RTX 4070, after the last round of the layer before); guessed after its first
-  micro-batches, they held the next one's (#304). Vulkan copies as before.
+  micro-batches, they held the next one's (#304). Vulkan reads no prompt in passes (its
+  many-row expert kernels are not built); its `copy_bytes` is the plain copy.
 - *Exact?* `a_prompt_read_layer_by_layer_gives_the_reference_answer` (`tests/qwen4exp_runtime.rs`)
   reads a 400-row prompt in micro-batches of 16 and 32 rows (one chunk and several) in every
   placement: the first tokens are the reference's and those of the same prompt in own-row steps.
