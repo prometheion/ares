@@ -27,7 +27,7 @@ use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
 use crate::blocks::far::{FarPools, NoTier};
 use crate::blocks::mtp::MtpDrafted;
-use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
+use crate::blocks::rows::{self, EmbeddingReport, HostTable};
 use crate::blocks::slots::Declared;
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
@@ -187,11 +187,11 @@ impl<A: DenseArchitecture> Dense<A> {
     ) -> Result<Self, OpenError> {
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
-        let (config, shape, placement, table) = {
+        let (config, shape, placement, pinned) = {
             let estimate = Estimate::<A>::for_options(&gguf, &options).map_err(OpenError::model)?;
-            let table = table_shape(&estimate.tensors().embedding);
             let placement = estimate.place(spread, &options)?;
-            (estimate.config().clone(), estimate.shape().clone(), placement, table)
+            let pinned = estimate.pinned_table(&placement, &options);
+            (estimate.config().clone(), estimate.shape().clone(), placement, pinned)
         };
         if let Some(file) = &options.dflash {
             file.config
@@ -201,11 +201,6 @@ impl<A: DenseArchitecture> Dense<A> {
         let context = context.clamp(1, shape.n_ctx as u32);
         let balance = (placement.split == Split::Tensor && placement.n_devices() > 1)
             .then(|| Balance::new(placement.n_devices()));
-        let pinned = if placement.stages_rows(&shape) {
-            table.bytes() + Stage::locked_bytes(&table, options.max_rows)
-        } else {
-            0
-        };
         let text = ModelText::new(name.into(), context, tokenizer, shape.n_embd as u32);
         // The K and V of the pages from the near ones on lie in host memory, over every device.
         let far_pages = options.near_of(options.pool_pages).map(|first| FarPages {

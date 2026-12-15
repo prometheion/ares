@@ -155,6 +155,7 @@ pub(super) fn load<A: DenseArchitecture>(
         parallel,
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
         kv_in_ram,
+        tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
     };
 
     // Which devices, and how the model is spread over them.
@@ -358,15 +359,15 @@ impl Asked {
             }
         }
         // Where K and V lie is the attention kind's, read from the metadata as for every
-        // pipeline (`plan::AttentionKind`): this one keeps all of them in VRAM. An indexed
-        // attention would take its K and V in RAM by the shared plan (`plan::KvRam::new` with no
-        // tier), which this pipeline has no far pools for yet (Q9): its rows read the cells the
-        // indexer selects from VRAM.
+        // pipeline (`plan::AttentionKind`). An indexed attention keeps the K and V of the pages
+        // beyond its near ones in RAM (Q9, `plan::KvRam::new` with no tier), and its rows read
+        // there only the cells its indexer selects. A file whose metadata names an indexer but
+        // whose layers have none would read every cell over the link: it is refused.
         if plan::AttentionKind::of(gguf).kv_in_ram() && dense_limit(config).is_none() {
             return Err(refuse(
-                "this model's attention names an indexer (attention.indexer.top_k), whose K and V \
-                 lie in RAM; the dense pipeline of this build keeps K and V in VRAM and has no \
-                 indexer",
+                "this model's metadata names an indexer (attention.indexer.top_k), so its K and \
+                 V lie in RAM, but none of its attention layers has an indexer to select the \
+                 cells read there",
             ));
         }
         if !kind.images && options.mmproj.is_some() {
@@ -526,6 +527,9 @@ struct Planning<'a, A: DenseArchitecture> {
     /// ([`plan::AttentionKind::kv_in_ram`]): the VRAM of a page is then the indexer's keys
     /// and scores, and of page 0 its K and V too.
     kv_in_ram: bool,
+    /// The page-locked RAM of the image tower's weights (`--mmproj-weights ram`), 0 without
+    /// one: the plan of K and V in RAM leaves it out, as the runtime does.
+    tower_ram: u64,
 }
 
 fn multiprocessors_of(devices: &[DeviceFacts]) -> Vec<u32> {
@@ -958,8 +962,13 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             .map(|d| checkpoint_bytes(config, placement, d, self.part.state))
             .sum();
         let far_page: u64 = parts.iter().map(|(kv, _)| kv).sum();
+        // The runtime gives K and V what the limit leaves beside what the engine needs to run
+        // (`ares_runtime::required_ram`), which holds the model's page-locked RAM: the token
+        // embedding table where the host stages its rows, and the image tower's weights in RAM.
+        let (lockable, named) = super::ram::lockable(options.ram);
+        let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
-            super::ram::lockable(options.ram),
+            (lockable.saturating_sub(held), named),
             checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
             (0, 0),
             far_page,
@@ -986,6 +995,26 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         if let Some(context) = asked
             && fit < wanted
         {
+            // The pool of K/V and keys is one buffer a device: a device's largest buffer bounds
+            // the keys whatever is loaded beside (review 1 of #257), so that is no room no other
+            // model can make.
+            let pools: Vec<u64> = parts
+                .iter()
+                .map(|(kv, keys)| {
+                    keys.saturating_mul(u64::from(wanted)).saturating_add(kv * u64::from(near))
+                })
+                .collect();
+            let buffers = pools_past_buffers(devices, &pools);
+            if !buffers.is_empty() {
+                return Err(refuse(format!(
+                    "--context {context}: the indexer's keys of every page and the K and V of the \
+                     near pages are one buffer a device and {buffers}, which holds the keys of \
+                     about {} tokens of context for {parallel} sequence{}; name a smaller \
+                     context or fewer sequences with --parallel",
+                    plan::pool_tokens(fit, parallel),
+                    if parallel == 1 { "" } else { "s" },
+                )));
+            }
             if site.beside {
                 return Err(LoadError::NoRoom(format!(
                     "the devices cannot hold the indexer's keys of a context of {context} tokens \
@@ -1137,14 +1166,18 @@ impl Near {
 /// The devices whose largest buffer is below the pool of `pages` pages (the pages are one
 /// buffer a device, #257), for a refusal: empty where none is.
 fn buffer_bound(devices: &[DeviceFacts], footprint: &[Footprint], pages: u32) -> String {
+    let pools: Vec<u64> =
+        footprint.iter().map(|f| u64::from(pages).saturating_mul(f.per_page)).collect();
+    pools_past_buffers(devices, &pools)
+}
+
+/// The devices whose pool of `pools[d]` bytes passes their largest buffer, for a refusal: empty
+/// when every pool fits.
+fn pools_past_buffers(devices: &[DeviceFacts], pools: &[u64]) -> String {
     join(
-        devices
-            .iter()
-            .zip(footprint)
-            .filter(|(h, f)| u64::from(pages).saturating_mul(f.per_page) > h.largest_buffer)
-            .map(|(h, _)| {
-                format!("device {} makes no buffer over {}", h.ordinal, Bytes(h.largest_buffer))
-            }),
+        devices.iter().zip(pools).filter(|(h, pool)| **pool > h.largest_buffer).map(|(h, _)| {
+            format!("device {} makes no buffer over {}", h.ordinal, Bytes(h.largest_buffer))
+        }),
         ", ",
     )
 }
@@ -1208,6 +1241,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         parallel,
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
         kv_in_ram: plan::AttentionKind::of(gguf).kv_in_ram(),
+        tower_ram: 0,
     };
     let (split, _) = plan.split(&options, devices, devices.len())?;
     let on = match split {
@@ -1564,6 +1598,7 @@ mod tests {
             parallel: 1,
             smallest: 1024,
             kv_in_ram: true,
+            tower_ram: 0,
         };
         let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
         let placement = plan.estimate.place(&Spread::Single, &part).unwrap();
@@ -1600,10 +1635,14 @@ mod tests {
         assert!(plan.holds(std::slice::from_ref(&tight), &Spread::Single).unwrap());
 
         // A RAM limit that holds the K and V of ten pages beyond the near ones, beside what the
-        // engine needs to run: 12 pages of a sequence (one may be partly used), 1536 tokens,
-        // fewer than the least a model is served with (its whole context of 4096) unless named.
+        // engine needs to run and the token embedding table the host stages rows of (review 1:
+        // the runtime gives K and V what the limit leaves beside it): 12 pages of a sequence
+        // (one may be partly used), 1536 tokens, fewer than the least a model is served with
+        // (its whole context of 4096) unless named.
         let checkpoint = checkpoint_bytes(&config, &placement, 0, part.state);
-        let run = plan::RUN_RAM + checkpoint * u64::from(ares_runtime::FLOOR_PLACES);
+        let table = plan.estimate.pinned_table(&placement, &part);
+        assert!(table > f.per_page_kv, "the table lies in page-locked RAM: {table}");
+        let run = plan::RUN_RAM + checkpoint * u64::from(ares_runtime::FLOOR_PLACES) + table;
         let little = ram(run + 10 * f.per_page_kv);
         let held = plan::pool_tokens(13, 1);
         let refused = found(&little, &tight).err().expect("too short a context of its own");
@@ -1619,6 +1658,26 @@ mod tests {
         let named = LoadOptions { context: Some(model_context), ..little };
         let refused = found(&named, &tight).err().expect("no RAM for the context named");
         assert!(refused.to_string().contains("--ram"), "{refused}");
+
+        // Review 2: a named context whose keys pass a device's largest buffer is refused by that
+        // buffer next to other models too, not as no room that unloads one for nothing (#257).
+        let bound = DeviceFacts { largest_buffer: keys / 2, ..big };
+        let beside = Site { beside: true, ram: None, ram_is_rest: false, shared: None };
+        let named = LoadOptions { context: Some(model_context), ..ram(8 * gib) };
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&bound));
+        let refused = plan
+            .context_in_ram(
+                &named,
+                &config,
+                &beside,
+                std::slice::from_ref(&bound),
+                &footprint,
+                &placement,
+            )
+            .err()
+            .expect("the keys of the context pass the largest buffer");
+        assert!(!matches!(refused, LoadError::NoRoom(_)), "{refused}");
+        assert!(refused.to_string().contains("makes no buffer over"), "{refused}");
     }
 
     /// Review 1 of #257: a named context whose pages pass a device's largest buffer is refused

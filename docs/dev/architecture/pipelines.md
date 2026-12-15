@@ -175,7 +175,10 @@ kernels take one far bit per page for all layers. The store opens with an even s
 model runs. In the dense pipeline nothing bids for VRAM beside a dense Qwen4's near pages
 (`load/dense.rs`, `context_in_ram`, gives `worth::near_pages` an empty curve of slots): they take
 what the weights, the step and the indexer's keys of the context leave, its far pages lie in RAM
-as the mixture's, and the prompt cache comes behind them.
+as the mixture's, and the prompt cache comes behind them. The RAM its K and V may take is the
+free RAM less the token embedding table where the host stages its rows and the image tower's
+weights in RAM (`Estimate::pinned_table`), as the runtime books them. A named context whose keys
+pass a device's largest buffer is refused by that buffer, also beside other models (#257).
 
 </details>
 

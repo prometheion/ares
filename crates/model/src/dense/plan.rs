@@ -142,6 +142,19 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         &self.tensors
     }
 
+    /// The page-locked RAM the token embedding table takes under `placement`: the table and the
+    /// rows of a step of `options.max_rows` where the device that embeds keeps fewer than all
+    /// rows ([`Placement::stages_rows`]), else nothing. The model's own count
+    /// (`ares_runtime::Model::pinned_ram` without the image tower), known before it is built, so
+    /// the plan of a context whose K and V lie in RAM leaves it out.
+    pub fn pinned_table(&self, placement: &Placement, options: &Options) -> u64 {
+        if !placement.stages_rows(&self.shape) {
+            return 0;
+        }
+        let table = super::load::table_shape(&self.tensors.embedding);
+        table.bytes() + crate::blocks::rows::Stage::locked_bytes(&table, options.max_rows)
+    }
+
     /// Where `spread` puts the weights, with the drafter where the model
     /// opened with `options` puts it: a model with an MTP block (in its file
     /// or a file of its own) drafts with it when the options ask for it and
