@@ -339,6 +339,31 @@ impl Window {
     }
 }
 
+/// The products of a layer whose activations [`Reference::round_activations`] rounds, by the
+/// part of the model that computes them. The stream mixers, the n-gram block's projections and
+/// the routers multiply their exact values on the devices too and have no part here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundedPart {
+    /// The projections of an attention layer: queries with their gate, keys, values, output.
+    Attention,
+    /// The indexer's query and key projections of an attention layer.
+    Indexer,
+    /// The projections of a recurrent layer: `qkv`, its gate, beta, alpha, output.
+    Recurrent,
+    /// The routed experts' gate, up and down.
+    Experts,
+    /// The shared expert's gate, up and down (and a dense layer's feed-forward part).
+    Shared,
+    /// The output head.
+    Head,
+}
+
+impl RoundedPart {
+    /// Every part.
+    pub const ALL: [RoundedPart; 6] =
+        [RoundedPart::Attention, RoundedPart::Indexer, RoundedPart::Recurrent, RoundedPart::Experts, RoundedPart::Shared, RoundedPart::Head];
+}
+
 /// The forward pass of a model.
 #[derive(Debug)]
 pub struct Reference<'a, 'g> {
@@ -351,6 +376,8 @@ pub struct Reference<'a, 'g> {
     /// Two blocks of one attention layer whose scores the selection takes the other way round
     /// (layer, block, block); see [`Reference::swap_blocks`].
     swapped: Option<(usize, usize, usize)>,
+    /// The parts whose products round their activations ([`Reference::round_activations`]).
+    rounded: Vec<RoundedPart>,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -367,6 +394,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             keep_residual: true,
             depth: usize::MAX,
             swapped: None,
+            rounded: Vec::new(),
         }
     }
 
@@ -392,6 +420,32 @@ impl<'a, 'g> Reference<'a, 'g> {
     pub fn swap_blocks(mut self, layer: usize, a: usize, b: usize) -> Self {
         self.swapped = Some((layer, a, b));
         self
+    }
+
+    /// The products of `parts` multiply their activations rounded as the devices' integer
+    /// weight kernels round them (int8 codes with a scale per 32 values,
+    /// [`ares_quant::act::dequantized`]) where the matrix is in a quantized type. Not the
+    /// model's arithmetic: a measurement of how far that rounding alone moves the output, to
+    /// tell it from a device's error (#183). No part rounds by default.
+    pub fn round_activations(mut self, parts: &[RoundedPart]) -> Self {
+        self.rounded = parts.to_vec();
+        self
+    }
+
+    /// Whether `part`'s products round their activations.
+    fn rounds(&self, part: RoundedPart) -> bool {
+        self.rounded.contains(&part)
+    }
+
+    /// `w` times the `n` rows `x` for `part`: [`product`] on the reference's threads.
+    fn product(
+        &self,
+        part: RoundedPart,
+        w: &crate::qwen4exp::weights::Matrix<'_>,
+        x: &[f32],
+        n: usize,
+    ) -> Vec<f32> {
+        product(self.threads, self.rounds(part), w, x, n)
     }
 
     /// Whether windows keep the residual after every layer
@@ -533,7 +587,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         let logits = if logit_rows.is_empty() {
             Vec::new()
         } else {
-            matmul(self.threads, &self.weights.output, &head_in, logit_rows.len())
+            self.product(RoundedPart::Head, &self.weights.output, &head_in, logit_rows.len())
         };
 
         Ok(Window {
@@ -916,10 +970,10 @@ impl<'a, 'g> Reference<'a, 'g> {
         let (s, nv) = (r.head_dim, r.n_v_heads);
         let (kd, vd, cd, kk) = (r.key_dim(), r.value_dim(), r.conv_dim(), r.conv_kernel - 1);
 
-        let qkv = matmul(self.threads, &w.qkv, x, n); // [n, CG]
-        let z = matmul(self.threads, &w.gate, x, n); // [n, GV * S]
-        let beta_in = matmul(self.threads, &w.beta, x, n); // [n, GV]
-        let alpha = matmul(self.threads, &w.alpha, x, n); // [n, GV]
+        let qkv = self.product(RoundedPart::Recurrent, &w.qkv, x, n); // [n, CG]
+        let z = self.product(RoundedPart::Recurrent, &w.gate, x, n); // [n, GV * S]
+        let beta_in = self.product(RoundedPart::Recurrent, &w.beta, x, n); // [n, GV]
+        let alpha = self.product(RoundedPart::Recurrent, &w.alpha, x, n); // [n, GV]
 
         let beta: Vec<f32> =
             beta_in.iter().map(|&b| pieces::sigmoid(f64::from(b)) as f32).collect();
@@ -982,7 +1036,7 @@ impl<'a, 'g> Reference<'a, 'g> {
                 );
             }
         }
-        let out = matmul(self.threads, &w.out, &gated, n);
+        let out = self.product(RoundedPart::Recurrent, &w.out, &gated, n);
         (out, LayerRows::Recurrent { qkv, q, k, v, g, beta })
     }
 
@@ -1013,11 +1067,11 @@ impl<'a, 'g> Reference<'a, 'g> {
         let (q_dim, kv_dim) = c.attention_dims();
         let u_dim = ix.n_head * id;
 
-        let qg = matmul(self.threads, &w.q, x, n); // [n, H * 2 * HD]
-        let k_in = matmul(self.threads, &w.k, x, n); // [n, HKV * HD]
-        let v = matmul(self.threads, &w.v, x, n);
-        let iq = matmul(self.threads, &w.indexer_q, x, n); // [n, IH * ID]
-        let raw = matmul(self.threads, &w.indexer_k, x, n); // [n, ID]
+        let qg = self.product(RoundedPart::Attention, &w.q, x, n); // [n, H * 2 * HD]
+        let k_in = self.product(RoundedPart::Attention, &w.k, x, n); // [n, HKV * HD]
+        let v = self.product(RoundedPart::Attention, &w.v, x, n);
+        let iq = self.product(RoundedPart::Indexer, &w.indexer_q, x, n); // [n, IH * ID]
+        let raw = self.product(RoundedPart::Indexer, &w.indexer_k, x, n); // [n, ID]
 
         // Per head the projection holds the query, then the gate. Queries,
         // keys and indexer queries are normed and rotated to the row's cell.
@@ -1137,7 +1191,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
             out
         });
-        let out = matmul(self.threads, &w.out, &heads, n);
+        let out = self.product(RoundedPart::Attention, &w.out, &heads, n);
         (out, LayerRows::Attention { k, v, raw, pooled })
     }
 
@@ -1160,11 +1214,11 @@ impl<'a, 'g> Reference<'a, 'g> {
     /// A dense feed-forward part over `n` rows `m`: `down (silu(gate m) * (up m))`, as the
     /// shared expert is computed.
     fn dense_ffn(&self, w: &DenseFfn<'_>, m: &[f32], n: usize) -> Vec<f32> {
-        let gate = matmul(self.threads, &w.gate, m, n);
-        let up = matmul(self.threads, &w.up, m, n);
+        let gate = self.product(RoundedPart::Shared, &w.gate, m, n);
+        let up = self.product(RoundedPart::Shared, &w.up, m, n);
         let mut act = vec![0.0f32; gate.len()];
         pieces::expert_act(&gate, &up, &mut act);
-        matmul(self.threads, &w.down, &act, n)
+        self.product(RoundedPart::Shared, &w.down, &act, n)
     }
 
     /// 3.7, the mixture of experts over `n` rows `m` (`[n, N]`). An expert's
@@ -1213,6 +1267,7 @@ impl<'a, 'g> Reference<'a, 'g> {
                     &w.down.expert(id),
                     &x,
                     pairs.len(),
+                    self.rounds(RoundedPart::Experts),
                 ));
             }
             out
@@ -1228,11 +1283,11 @@ impl<'a, 'g> Reference<'a, 'g> {
         }
 
         // The shared expert on every row, added with its scalar gate.
-        let gate = matmul(self.threads, &w.shared_gate, m, n);
-        let up = matmul(self.threads, &w.shared_up, m, n);
+        let gate = self.product(RoundedPart::Shared, &w.shared_gate, m, n);
+        let up = self.product(RoundedPart::Shared, &w.shared_up, m, n);
         let mut act = vec![0.0f32; gate.len()];
         pieces::expert_act(&gate, &up, &mut act);
-        let shared = matmul(self.threads, &w.shared_down, &act, n);
+        let shared = self.product(RoundedPart::Shared, &w.shared_down, &act, n);
 
         let mut out = vec![0.0f32; n * n_embd];
         for t in 0..n {
@@ -1323,10 +1378,29 @@ fn expert(
     down: &crate::qwen4exp::weights::Matrix<'_>,
     x: &[f32],
     n: usize,
+    round: bool,
 ) -> Vec<f32> {
-    let g = matmul(1, gate, x, n);
-    let u = matmul(1, up, x, n);
+    let g = product(1, round, gate, x, n);
+    let u = product(1, round, up, x, n);
     let mut act = vec![0.0f32; g.len()];
     pieces::expert_act(&g, &u, &mut act);
-    matmul(1, down, &act, n)
+    product(1, round, down, &act, n)
+}
+
+/// [`matmul`], with the rows of `x` rounded first as the integer weight kernels round their
+/// activations ([`ares_quant::act::dequantized`]: int8 codes with a scale per 32 values) when
+/// `round` is set, `w` is in a quantized type and its rows are whole groups of 32. Float
+/// matrices multiply the exact values on the devices too.
+fn product(
+    threads: usize,
+    round: bool,
+    w: &crate::qwen4exp::weights::Matrix<'_>,
+    x: &[f32],
+    n: usize,
+) -> Vec<f32> {
+    if round && w.ty().is_quantized() && w.cols().is_multiple_of(ares_quant::act::GROUP) {
+        matmul(threads, w, &ares_quant::act::dequantized(x), n)
+    } else {
+        matmul(threads, w, x, n)
+    }
 }

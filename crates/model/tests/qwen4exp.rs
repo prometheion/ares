@@ -606,6 +606,71 @@ fn a_layer_run_alone_gives_the_rows_of_the_window() {
     assert_eq!(bits(&input), bits(&window.trunk_out));
 }
 
+/// Rounding a part's activations as the integer weight kernels do (#183) moves that part's
+/// quantized products a little and nothing else: no part gives the exact bits, a part whose
+/// matrices are floats (here the head, F32) keeps them, and every part together stays near the
+/// exact logits.
+#[test]
+fn rounded_activations_move_the_quantized_products_of_their_part_only() {
+    use ares_model::qwen4exp::RoundedPart;
+    // A shape whose rows are whole groups of 32 values, its products quantized.
+    // (The shape of the device tests' made-up model.)
+    let shape = Shape {
+        n_layer: 4,
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        indexer_heads: 3,
+        indexer_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+        state_size: 128,
+        n_expert: 16,
+        n_expert_used: 3,
+        expert_ff: 64,
+        shared_ff: 64,
+        ..Shape::small()
+    };
+    let ngram = shape.ngram.as_ref().expect("the small shape has the n-gram layer");
+    assert!(ngram.layer < shape.n_layer);
+    let model = Synthetic {
+        shape,
+        seed: 9,
+        types: Types::Quantized,
+        lazy_type: Some(GgmlType::IQ4_NL),
+    };
+    let gguf = open("rounded", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    assert_eq!(weights.output.ty(), GgmlType::F32);
+    let toks = tokens(&model.shape, 13, 5);
+    let logits = |parts: &[RoundedPart]| {
+        let reference = Reference::new(&config, &weights).round_activations(parts);
+        let window = reference
+            .window(&SequenceState::new(&config), &toks, LogitRows::All)
+            .expect("window");
+        window.logits
+    };
+    let exact = logits(&[]);
+    for part in RoundedPart::ALL {
+        let rounded = logits(&[part]);
+        let same = bits(&rounded) == bits(&exact);
+        // The indexer's projections are BF16 here, as in the real files.
+        let float = matches!(part, RoundedPart::Head | RoundedPart::Indexer);
+        assert_eq!(same, float, "{part:?}");
+    }
+    let all = logits(&RoundedPart::ALL);
+    let (diff, norm) = all.iter().zip(&exact).fold((0.0f64, 0.0f64), |(d, n), (a, b)| {
+        (d + f64::from(a - b).powi(2), n + f64::from(*b).powi(2))
+    });
+    let error = (diff / norm).sqrt();
+    assert!(error > 0.0 && error < 5e-2, "{error:.2e}");
+}
+
 /// Writes the model as two files and returns the paths of the first and of the second.
 fn write_split(name: &str, model: &Synthetic, table: Option<GgmlType>) -> (PathBuf, PathBuf) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("q4-split-{name}"));

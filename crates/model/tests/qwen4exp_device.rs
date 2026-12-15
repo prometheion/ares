@@ -2229,7 +2229,8 @@ fn pruning_touches_only_what_the_file_alone_holds() {
 /// and steps of one row alike. The bounds are these with room. With `ARES_TEST_LAYER_CHAIN=1`
 /// every layer reads the device's own residual and nothing is asserted: the differences add up
 /// as in a run (after the last layer 21 % for the 35B in steps of eight rows, 12 % in a wide
-/// step; Flash-Next 6.5 % and 2.5 %).
+/// step; Flash-Next 6.5 % and 2.5 %). With `ARES_TEST_REFERENCE_ROUNDED=1` the reference rounds
+/// the activations of its quantized products as the decode kernels do (#183).
 #[test]
 fn every_layer_of_a_real_model_against_the_reference() {
     let Some(devices) = devices() else { return };
@@ -2243,7 +2244,15 @@ fn every_layer_of_a_real_model_against_the_reference() {
         let gguf = Gguf::open(&path).unwrap();
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
-        let reference = Reference::new(&c, &w);
+        // `ARES_TEST_REFERENCE_ROUNDED=1` holds the device to a reference that rounds the
+        // activations of every quantized product as the integer weight kernels do (#183): what
+        // is left in steps of eight rows is the device's error beyond that rounding.
+        let rounded = std::env::var("ARES_TEST_REFERENCE_ROUNDED").is_ok_and(|v| v == "1");
+        let reference = Reference::new(&c, &w).round_activations(if rounded {
+            &ares_model::qwen4exp::RoundedPart::ALL
+        } else {
+            &[]
+        });
         let tokenizer = ares_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
         let options = ares_tokenizer::ChatOptions {
             add_generation_prompt: true,
