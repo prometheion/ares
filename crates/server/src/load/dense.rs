@@ -1127,8 +1127,6 @@ impl Near {
     }
 }
 
-/// What other programs and this process already hold of device `h`, for a refusal, where the
-/// driver says and either is enough to matter: the room of a plan is what they leave (#133).
 /// The devices whose largest buffer is below the pool of `pages` pages (the pages are one
 /// buffer a device, #257), for a refusal: empty where none is.
 fn buffer_bound(devices: &[DeviceFacts], footprint: &[Footprint], pages: u32) -> String {
@@ -1144,6 +1142,8 @@ fn buffer_bound(devices: &[DeviceFacts], footprint: &[Footprint], pages: u32) ->
     )
 }
 
+/// What other programs and this process already hold of device `h`, for a refusal, where the
+/// driver says and either is enough to matter: the room of a plan is what they leave (#133).
 fn others_note(h: &DeviceFacts) -> String {
     match h.others {
         Some(e) if e.others.max(e.process) >= OTHERS_WORTH_SAYING => format!(
