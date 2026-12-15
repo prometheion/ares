@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use ares_api::Json;
 use ares_core::GgmlType;
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, PruneRule};
+use ares_cuda::{CacheFormat, KeyFormat, PruneRule};
 use ares_gguf::Gguf;
 
 /// The cells of a page of sequence state: what the attention kernels store
@@ -200,6 +200,9 @@ pub struct LoadOptions {
     pub parallel: Option<u32>,
     /// The storage formats of K and of V.
     pub kv: Option<(CacheFormat, CacheFormat)>,
+    /// The storage format of the pooled keys of an indexer (a qwen4 model's sparse attention).
+    /// `None`: the model's default.
+    pub keys: Option<KeyFormat>,
     /// The most host RAM the engine may use, in bytes.
     pub ram: Option<u64>,
     /// The directory in which the prompt cache keeps state on SSD. `None`:
@@ -317,6 +320,7 @@ impl LoadOptions {
             context: None,
             parallel: None,
             kv: None,
+            keys: None,
             ram: None,
             cache: None,
             cache_size: None,
@@ -1039,6 +1043,14 @@ impl VramCap {
 /// Parses a K/V format name.
 pub fn cache_format(name: &str) -> Option<CacheFormat> {
     CacheFormat::ALL.into_iter().find(|format| format_name(*format) == name)
+}
+
+/// The name of a format of an indexer's pooled keys on the command line and in the log.
+pub fn key_format_name(format: KeyFormat) -> &'static str {
+    match format {
+        KeyFormat::F32 => "f32",
+        KeyFormat::F16 => "f16",
+    }
 }
 
 /// The name of a K/V format on the command line and in the log.

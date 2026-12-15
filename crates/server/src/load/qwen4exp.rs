@@ -24,7 +24,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::CacheFormat;
+use ares_cuda::{CacheFormat, KeyFormat};
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen3vl::Projector;
@@ -207,6 +207,7 @@ where
             &devices,
             &Options {
                 kv: asked.kv,
+                keys: asked.keys,
                 logit_rows: asked.logit_rows(),
                 window_rows: asked.window_rows(),
                 max_slots: parallel,
@@ -344,6 +345,8 @@ where
 /// What the operator asked for, read and checked before a device is touched.
 struct Asked {
     kv: (CacheFormat, CacheFormat),
+    /// The format of the indexer's pooled keys.
+    keys: KeyFormat,
     parallel: u32,
     /// The most rows of a sequence's window.
     window: u32,
@@ -368,6 +371,7 @@ impl Asked {
         promised: bool,
     ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
+        let keys = options.keys.unwrap_or(Options::default().keys);
         if options.shares.is_some() {
             return Err(refuse(
                 "--shares does nothing for this model: two devices that share every layer split \
@@ -457,7 +461,18 @@ impl Asked {
         }
         let prune = expert_prune(options, gguf, config)?;
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self { kv, parallel, window, mtp, dflash, drafter_bytes, vocabulary, prune, projector })
+        Ok(Self {
+            kv,
+            keys,
+            parallel,
+            window,
+            mtp,
+            dflash,
+            drafter_bytes,
+            vocabulary,
+            prune,
+            projector,
+        })
     }
 
     /// Whether a model drafter takes part.
@@ -676,6 +691,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         ModelOptions {
             part: Options {
                 kv: asked.kv,
+                keys: asked.keys,
                 max_rows,
                 own_rows: self.own_rows,
                 logit_rows: asked.logit_rows(),
@@ -1510,6 +1526,7 @@ pub(super) fn outlook(
     let window_rows = if drafter_bytes > 0 { MAX_ROWS } else { 0 };
     let base = Options {
         kv: options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8)),
+        keys: options.keys.unwrap_or(Options::default().keys),
         logit_rows: window_rows.max(parallel),
         window_rows,
         max_slots: parallel,
@@ -1671,9 +1688,10 @@ fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
 fn log_drafting(asked: &Asked) {
     let window = asked.window;
     tracing::info!(
-        "plan: K in {}, V in {}; {}",
+        "plan: K in {}, V in {}, the indexer's pooled keys in {}; {}",
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
+        plan::key_format_name(asked.keys),
         match (&asked.mtp, &asked.dflash) {
             (None, None) =>
                 "no speculation: the model drafts with its MTP block (--drafters mtp), \
