@@ -152,6 +152,9 @@ pub struct HostExecutor {
     model: Arc<SyntheticModel>,
     devices: usize,
     record: Vec<u8>,
+    /// The record of the step that was dispatched as the model reads it: with the drafts of
+    /// the model's chain in its draft rows.
+    inputs: Vec<u8>,
     picks: Vec<Pick>,
     /// The logits the record's scores name, from the step that ran last.
     scores: Vec<f32>,
@@ -411,6 +414,7 @@ impl HostExecutor {
             model,
             devices: 1,
             record: vec![0; record_bytes],
+            inputs: Vec::new(),
             picks: Vec::new(),
             scores: Vec::new(),
             delay: Duration::ZERO,
@@ -700,12 +704,17 @@ impl Executor for HostExecutor {
                 self.draft_probs.clear();
             }
         }
+        // The chain's drafts go into the executor's copy of the record, as a device's chain
+        // writes them into the record in its own memory: the record stays as the conductor
+        // wrote it.
+        self.inputs.clear();
+        self.inputs.extend_from_slice(&self.record[..meta.record_bytes]);
         for (row, token, context) in patches {
-            RecordView::set_row_inputs(&mut self.record, row, token, context);
+            RecordView::set_row_inputs(&mut self.inputs, row, token, context);
         }
         let draft_time = self.link * longest;
         self.draft_ms = draft_time.as_secs_f64() * 1e3;
-        let view = RecordView::new(&self.record[..meta.record_bytes]).map_err(broken)?;
+        let view = RecordView::new(&self.inputs).map_err(broken)?;
         if let Some(observer) = &mut self.observer {
             observer(&view);
         }
