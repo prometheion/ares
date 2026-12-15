@@ -12,7 +12,7 @@
 //!     [--decode-steps 64] [--every 64]
 //!     [--prefill 2048] [--breakdown] [--serve model|stream|cpu] [--transit 32]
 //!     [--read-ahead on|off] [--predict 2] [--fingerprint FILE] [--kv q8,q8]
-//!     [--near-pages N] [--far-copies N] [--cpu-workers N] [--windows 1,8]
+//!     [--near-pages N] [--far-copies N] [--far-ab] [--cpu-workers N] [--windows 1,8]
 //!     [--in-ram on|off|measured]
 //! ```
 //!
@@ -76,7 +76,10 @@
 //!   two slots the second's pages are all far.
 //! - `--far-copies N`: with `--near-pages`, each attention layer keeps copies of `N` blocks
 //!   of 4 cells of the far pages in VRAM, the blocks the indexer picks (#318); the decode
-//!   lines then say how many of the far blocks the rows read were there.
+//!   lines then say how many of the far blocks the rows read were there. `--far-ab` measures
+//!   each `--decode-at` four times over, the copies paused, used, paused and used (A B A B on
+//!   the same context: `ares_model::pause_far_copies`; paused, every far block is read where
+//!   it lies), each time the decode steps and then the windows.
 //! - `--fingerprint FILE`: the logits of fixed steps over the first 600
 //!   tokens of the text (a prompt, generated tokens, windows of drafts), a line
 //!   per row with the pick, its logit's bits and a hash of the row, to compare
@@ -137,6 +140,7 @@ struct Args {
     repeat: usize,
     rows: u32,
     breakdown: bool,
+    far_ab: bool,
     serve: Serve,
     in_ram: InRam,
     stall_s: u64,
@@ -181,6 +185,7 @@ fn parse() -> Result<Args, AnyError> {
         repeat: 1,
         rows: 8,
         breakdown: false,
+        far_ab: false,
         serve: Serve::Measured,
         in_ram: InRam::Measured,
         stall_s: 20,
@@ -255,6 +260,7 @@ fn parse() -> Result<Args, AnyError> {
                 };
             }
             "--breakdown" => args.breakdown = true,
+            "--far-ab" => args.far_ab = true,
             "--near-pages" => args.near_pages = Some(value()?.parse()?),
             "--far-copies" => args.far_copies = value()?.parse()?,
             "--stall-s" => args.stall_s = value()?.parse()?,
@@ -1163,129 +1169,142 @@ fn run() -> Result<(), AnyError> {
             }
         };
         let reading = started.elapsed();
-        // Twice with `--breakdown`: untimed steps for the speed, then
-        // steps with timed events for where the time goes.
-        let mut tokens = vec![pick];
-        for timed in [false, true] {
-            if timed && profile.is_none() {
-                break;
+        // With `--far-ab` four times: the copies paused, used, paused, used.
+        let arms: &[Option<bool>] =
+            if args.far_ab { &[Some(true), Some(false), Some(true), Some(false)] } else { &[None] };
+        let mut written = vec![pick];
+        for &paused in arms {
+            if let Some(paused) = paused {
+                ares_model::pause_far_copies(paused);
+                println!("copies of far blocks {}:", if paused { "paused" } else { "used" });
             }
-            if let Some(profile) = &profile {
-                profile.reset();
-                profile.pause(!timed);
-            }
-            session.take_store_stats();
-            far_before = far_counters(&session)?.unwrap_or_default();
-            let mut host = [Duration::ZERO; 10];
-            let mut ms = Vec::new();
-            let mut kinds: Vec<StepKind> = Vec::new();
-            // Picks and hits since the last `--every` line.
-            let mut window = (0u64, 0u64);
-            let first = tokens.len() - 1;
-            for _ in 0..args.decode_steps {
-                let before = session.store().stats().clone();
-                let token = [tokens[tokens.len() - 1]];
-                let picks = session.step(&[Rows {
-                    slot: 0,
-                    tokens: &token,
-                    direct: true,
-                    wanted: Wanted::Last,
-                }])?;
-                tokens.push(picks[0]);
-                let time = session.last_time();
-                ms.push(time.wall.as_secs_f64() * 1e3);
-                let after = session.store().stats().clone();
-                kinds.push(StepKind {
-                    ms: time.wall.as_secs_f64() * 1e3,
-                    misses: (after.picks - after.hits) - (before.picks - before.hits),
-                    from_file: after.miss_from_disk - before.miss_from_disk,
-                    rows_ms: time.rows.as_secs_f64() * 1e3,
-                });
-                window.0 += after.picks - before.picks;
-                window.1 += after.hits - before.hits;
-                if !timed && args.every > 0 && kinds.len().is_multiple_of(args.every) {
-                    let last = &kinds[kinds.len() - args.every..];
-                    let mut ms: Vec<f64> = last.iter().map(|k| k.ms).collect();
-                    let n = args.every as f64;
-                    println!(
-                        "  steps {}-{}: {:.1} % of picks in VRAM, {:.1} misses and {:.1} reads of \
+            // Twice with `--breakdown`: untimed steps for the speed, then
+            // steps with timed events for where the time goes.
+            let mut tokens = vec![written[written.len() - 1]];
+            for timed in [false, true] {
+                if timed && profile.is_none() {
+                    break;
+                }
+                if let Some(profile) = &profile {
+                    profile.reset();
+                    profile.pause(!timed);
+                }
+                session.take_store_stats();
+                far_before = far_counters(&session)?.unwrap_or_default();
+                let mut host = [Duration::ZERO; 10];
+                let mut ms = Vec::new();
+                let mut kinds: Vec<StepKind> = Vec::new();
+                // Picks and hits since the last `--every` line.
+                let mut window = (0u64, 0u64);
+                let first = session.position(0) as usize;
+                for _ in 0..args.decode_steps {
+                    let before = session.store().stats().clone();
+                    let token = [tokens[tokens.len() - 1]];
+                    let picks = session.step(&[Rows {
+                        slot: 0,
+                        tokens: &token,
+                        direct: true,
+                        wanted: Wanted::Last,
+                    }])?;
+                    tokens.push(picks[0]);
+                    let time = session.last_time();
+                    ms.push(time.wall.as_secs_f64() * 1e3);
+                    let after = session.store().stats().clone();
+                    kinds.push(StepKind {
+                        ms: time.wall.as_secs_f64() * 1e3,
+                        misses: (after.picks - after.hits) - (before.picks - before.hits),
+                        from_file: after.miss_from_disk - before.miss_from_disk,
+                        rows_ms: time.rows.as_secs_f64() * 1e3,
+                    });
+                    window.0 += after.picks - before.picks;
+                    window.1 += after.hits - before.hits;
+                    if !timed && args.every > 0 && kinds.len().is_multiple_of(args.every) {
+                        let last = &kinds[kinds.len() - args.every..];
+                        let mut ms: Vec<f64> = last.iter().map(|k| k.ms).collect();
+                        let n = args.every as f64;
+                        println!(
+                            "  steps {}-{}: {:.1} % of picks in VRAM, {:.1} misses and {:.1} reads of \
                          the file a step, median {:.2} ms",
-                        kinds.len() - args.every + 1,
-                        kinds.len(),
-                        100.0 * window.1 as f64 / window.0.max(1) as f64,
-                        last.iter().map(|k| k.misses as f64).sum::<f64>() / n,
-                        last.iter().map(|k| k.from_file as f64).sum::<f64>() / n,
-                        median(&mut ms),
-                    );
-                    window = (0, 0);
+                            kinds.len() - args.every + 1,
+                            kinds.len(),
+                            100.0 * window.1 as f64 / window.0.max(1) as f64,
+                            last.iter().map(|k| k.misses as f64).sum::<f64>() / n,
+                            last.iter().map(|k| k.from_file as f64).sum::<f64>() / n,
+                            median(&mut ms),
+                        );
+                        window = (0, 0);
+                    }
+                    let parts = [
+                        time.prepare,
+                        time.rows,
+                        time.enqueue,
+                        time.begin,
+                        time.launch,
+                        time.lead,
+                        time.wait,
+                        time.end,
+                        time.store,
+                        time.end_store,
+                    ];
+                    for (total, part) in host.iter_mut().zip(parts) {
+                        *total += part;
+                    }
                 }
-                let parts = [
-                    time.prepare,
-                    time.rows,
-                    time.enqueue,
-                    time.begin,
-                    time.launch,
-                    time.lead,
-                    time.wait,
-                    time.end,
-                    time.store,
-                    time.end_store,
-                ];
-                for (total, part) in host.iter_mut().zip(parts) {
-                    *total += part;
-                }
-            }
-            let stats = session.take_store_stats();
-            let mean = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
-            let fastest = ms.iter().copied().fold(f64::INFINITY, f64::min);
-            let steps = ms.len().max(1) as f64;
-            let host_ms = host.map(|d| d.as_secs_f64() * 1e3 / steps);
-            let mut sorted = ms.clone();
-            sorted.sort_by(f64::total_cmp);
-            println!(
-                "decode at {} tokens of context ({:.1} s to read the context): {:.2} ms per step \
+                let stats = session.take_store_stats();
+                let mean = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
+                let fastest = ms.iter().copied().fold(f64::INFINITY, f64::min);
+                let steps = ms.len().max(1) as f64;
+                let host_ms = host.map(|d| d.as_secs_f64() * 1e3 / steps);
+                let mut sorted = ms.clone();
+                sorted.sort_by(f64::total_cmp);
+                println!(
+                    "decode at {} tokens of context ({:.1} s to read the context): {:.2} ms per step \
                  (median of {}), mean {mean:.2} ms = {:.1} tokens/s, fastest {fastest:.2} ms, 90 % \
                  below {:.2} ms; host per step: prepare {:.3} ms, n-gram rows {:.3} ms, enqueue \
                  {:.3} ms (begin {:.3}, launches {:.3}, held back by the lead {:.3}), wait {:.3} \
                  ms, end {:.3} ms (the store's end of the step {:.3}); the store's work {:.3} ms \
                  (load average {}){}",
-                context + first,
-                reading.as_secs_f64(),
-                median(&mut ms.clone()),
-                ms.len(),
-                1e3 / mean,
-                sorted[(sorted.len() * 9 / 10).min(sorted.len() - 1)],
-                host_ms[0],
-                host_ms[1],
-                host_ms[2],
-                host_ms[3],
-                host_ms[4],
-                host_ms[5],
-                host_ms[6],
-                host_ms[7],
-                host_ms[9],
-                host_ms[8],
-                load_average(),
-                if timed { ", with timed events" } else { "" },
-            );
-            println!("  store: {}", store_line(&stats, ms.len()));
-            far_line(&session, &mut far_before)?;
-            println!("  {}", wait_line(&stats, ms.len()));
-            println!("  drive: {}", drive_line(&stats, &session));
-            println!("{}", step_classes(&kinds));
-            if timed {
-                breakdown(profile.as_deref(), &session);
+                    first,
+                    reading.as_secs_f64(),
+                    median(&mut ms.clone()),
+                    ms.len(),
+                    1e3 / mean,
+                    sorted[(sorted.len() * 9 / 10).min(sorted.len() - 1)],
+                    host_ms[0],
+                    host_ms[1],
+                    host_ms[2],
+                    host_ms[3],
+                    host_ms[4],
+                    host_ms[5],
+                    host_ms[6],
+                    host_ms[7],
+                    host_ms[9],
+                    host_ms[8],
+                    load_average(),
+                    if timed { ", with timed events" } else { "" },
+                );
+                println!("  store: {}", store_line(&stats, ms.len()));
+                far_line(&session, &mut far_before)?;
+                println!("  {}", wait_line(&stats, ms.len()));
+                println!("  drive: {}", drive_line(&stats, &session));
+                println!("{}", step_classes(&kinds));
+                if timed {
+                    breakdown(profile.as_deref(), &session);
+                }
+            }
+            written.extend_from_slice(&tokens[1..]);
+            let text_out = tokenizer.decode(&tokens, true).unwrap_or_default();
+            let text_out = String::from_utf8_lossy(&text_out);
+            println!("  text: {:?}", text_out.chars().take(200).collect::<String>());
+            if !args.windows.is_empty() {
+                let last = tokens[tokens.len() - 1];
+                let next =
+                    windows(&mut session, &args, profile.as_deref(), &text, last, &mut far_before)?;
+                written.push(next);
             }
         }
-        at = context + tokens.len() - 1;
-        let text_out = tokenizer.decode(&tokens, true).unwrap_or_default();
-        let text_out = String::from_utf8_lossy(&text_out);
-        println!("  text: {:?}", text_out.chars().take(200).collect::<String>());
-        if !args.windows.is_empty() {
-            let last = tokens[tokens.len() - 1];
-            windows(&mut session, &args, profile.as_deref(), &text, last, &mut far_before)?;
-            at = session.position(0) as usize;
-        }
+        ares_model::pause_far_copies(false);
+        at = session.position(0) as usize;
     }
     // What an unload of the model costs: the session gives back its devices' memory, its
     // pinned and RAM tiers and its threads.
@@ -1301,7 +1320,7 @@ fn run() -> Result<(), AnyError> {
 
 /// `--windows`: steps of draft windows of each count of rows from the sequence's
 /// position on, whose first row is `first`; the drafts are the tokens of `text` that
-/// follow.
+/// follow. Returns the pick after the last step.
 fn windows(
     session: &mut Session<'_>,
     args: &Args,
@@ -1309,7 +1328,7 @@ fn windows(
     text: &[u32],
     first: u32,
     far_before: &mut ares_cuda::FarCounters,
-) -> Result<(), AnyError> {
+) -> Result<u32, AnyError> {
     let mut token = first;
     let mut one_row = None;
     for &rows in &args.windows {
@@ -1382,7 +1401,7 @@ fn windows(
         far_line(session, far_before)?;
         breakdown(profile, session);
     }
-    Ok(())
+    Ok(token)
 }
 
 /// Prints the device time by kind since the profile was reset.

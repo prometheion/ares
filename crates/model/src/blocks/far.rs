@@ -32,7 +32,7 @@ use ares_runtime::{ContextLock, ContextRegion, ContextShort, ModelError, PinnedR
 
 use super::{PAGE_ENTRY, invalid};
 
-pub(crate) use copies::{FarCopies, FarTotals, copies_bytes};
+pub(crate) use copies::{FarCopies, FarTotals, copies_bytes, far_copies_paused};
 
 /// The bytes a piece of the pool takes over all its layers, about: what is
 /// locked at a time. A lock costs about half a millisecond per MiB, so a piece

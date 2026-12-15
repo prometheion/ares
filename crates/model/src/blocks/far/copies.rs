@@ -15,6 +15,8 @@
 //! ([`FarBlocks::totals`]), so that [`FarCopies::counters`] reads them without waiting for the
 //! device (the server's `/metrics`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ares_core::Ledger;
 use ares_gpu::{
     AttentionKernels, CacheGeometry, DeviceBuffer as _, DevicePtr, FarBlocks, FarCounters, Gpu,
@@ -24,6 +26,23 @@ use ares_runtime::ModelError;
 
 /// The sections of a layer start at multiples of this.
 const ALIGN: u64 = 256;
+
+/// Whether the copies are paused ([`pause_far_copies`]).
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// For measurements only (`qwen4exp_run --far-ab`): while paused, the attention layers of every
+/// group in the process neither bring far blocks into their copies nor read from them, so that
+/// every far block is read where it lies, as without copies (their VRAM stays taken). The
+/// writers still forget the blocks they write, so the copies are right again when the pause
+/// ends. Takes effect from the next step enqueued.
+pub fn pause_far_copies(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
+}
+
+/// Whether [`pause_far_copies`] paused the copies.
+pub(crate) fn far_copies_paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
 
 /// The copies of the far blocks of a group's layers.
 #[derive(Debug)]

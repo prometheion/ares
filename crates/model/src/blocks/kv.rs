@@ -44,7 +44,7 @@ use ares_gpu::{
 };
 use ares_runtime::ModelError;
 
-use super::far::{FarCopies, FarLayers, converted_entry};
+use super::far::{FarCopies, FarLayers, converted_entry, far_copies_paused};
 use super::forms::{Ahead, Convert, Exhausted, Forms, Reach, exact_slots, window_limit};
 use super::{PAGE_ENTRY, invalid};
 
@@ -375,6 +375,9 @@ impl<B: Gpu> Group<B> {
         let (Some(copies), Some(i)) = (&self.copies, self.index_of(layer)) else {
             return Ok(());
         };
+        if far_copies_paused() {
+            return Ok(());
+        }
         let far_pool = self.far_of(layer)?;
         // SAFETY: the caller's contract; the copies live as long as the group.
         unsafe {
@@ -1022,7 +1025,11 @@ impl<B: Gpu> Group<B> {
             Some(far) => (far, None),
             None => (
                 self.far_of(layer)?,
-                self.copies.as_ref().zip(self.index_of(layer)).map(|(c, i)| *c.layer(i)),
+                self.copies
+                    .as_ref()
+                    .filter(|_| !far_copies_paused())
+                    .zip(self.index_of(layer))
+                    .map(|(c, i)| *c.layer(i)),
             ),
         };
         let buffers = AttendBuffers {
