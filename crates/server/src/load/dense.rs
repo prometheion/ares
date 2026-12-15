@@ -1036,7 +1036,11 @@ impl<A: DenseArchitecture> Planning<'_, A> {
                 ),
             }));
         }
-        match plan.ram_verdict(parallel) {
+        let all = plan::pool_pages(plan.context(), parallel);
+        let pages = plan::AttentionKind::Indexed.near_pages(near, all);
+        // Where every page of the context is near, nothing of K and V lies in RAM.
+        let verdict = pages.and_then(|_| plan.ram_verdict(parallel));
+        match verdict {
             Some(Err(why)) => {
                 return Err(refuse(format!(
                     "--context {}: {why}; name a smaller context or a larger --ram",
@@ -1052,8 +1056,10 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             Some(Ok(verdict)) => tracing::info!("plan: {}", verdict.said),
             None => {}
         }
-        let all = plan::pool_pages(plan.context(), parallel);
-        let pages = plan::AttentionKind::Indexed.near_pages(near, all);
+        let why = match pages {
+            Some(_) => plan.why(),
+            None => plan::ContextPlan::new(asked, model_context, fit, parallel, None).why(),
+        };
         let said = match pages {
             None => String::new(),
             Some(first) => format!(
@@ -1070,7 +1076,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
                 }
             ),
         };
-        Ok(InRam { context: plan.context(), why: plan.why(), near: Near { pages, said, far_page } })
+        Ok(InRam { context: plan.context(), why, near: Near { pages, said, far_page } })
     }
 }
 
@@ -1581,6 +1587,7 @@ mod tests {
         let big = on(64 * gib);
         let whole = found(&ram(8 * gib), &big).unwrap();
         assert_eq!((whole.context, whole.near.pages), (model_context, None));
+        assert!(whole.why.contains("all of it in VRAM"), "{}", whole.why);
 
         let f = plan.footprint_of(&placement, std::slice::from_ref(&big))[0];
         assert!(f.per_page_kv > 0 && f.per_page > f.per_page_kv, "{f:?}");
