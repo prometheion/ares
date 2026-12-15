@@ -471,13 +471,13 @@ impl Asked {
         };
         // A drafter on a device of its own takes nothing of the head's but the rows of its taps
         // before they go (`ares_model::pipeline::away`).
-        if let Some(DraftDevice::Own(..)) = options.draft_device {
-            if mtp.is_some() {
-                return Err(refuse(
-                    "--draft-device: the MTP block on a device of its own is not built yet; the \
-                     DFlash drafter goes there (--drafters dflash)",
-                ));
-            }
+        if let Some(DraftDevice::Own(..)) = options.draft_device
+            && mtp.is_some()
+        {
+            return Err(refuse(
+                "--draft-device: the MTP block on a device of its own is not built yet; the \
+                 DFlash drafter goes there (--drafters dflash)",
+            ));
         }
         if options.draft_device.is_some() && dflash.is_none() {
             return Err(refuse("--draft-device without a DFlash drafter does nothing"));
