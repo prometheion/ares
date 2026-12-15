@@ -634,6 +634,7 @@ impl<B: MixtureGpu> Flow<B> {
         let locked: u64 = pools.iter().map(|p| p.locked()).sum();
         self.ram.set_context_target(bytes.max(locked));
         let started = Instant::now();
+        let mut gave = 0;
         loop {
             let short = pools
                 .iter_mut()
@@ -657,6 +658,7 @@ impl<B: MixtureGpu> Flow<B> {
                         .store
                         .shrink_ram(FAR_SHRINK_WAIT)
                         .map_err(|e| invalid(e.to_string()))?;
+                    gave += given;
                     drop(feed.store.take_released());
                     if feed.store.ram_at_floor() {
                         self.ram.experts_floor(feed.store.ram_bytes().0);
@@ -670,11 +672,12 @@ impl<B: MixtureGpu> Flow<B> {
                         && (feed.store.ram_bytes().0 <= allowance || feed.store.ram_at_floor());
                     if (settled && started.elapsed() >= wait) || started.elapsed() > FAR_WAIT {
                         self.ram.set_context_target(pools.iter().map(|p| p.locked()).sum());
-                        // A tier above its allowance that gave nothing says why (#258).
+                        // A tier that has not settled says what it gave over the wait and
+                        // what held it (#258).
                         let held = feed.store.ram_bytes().0;
                         if !settled && let Some(log) = &self.log {
                             let by = feed.store.ram_held_by();
-                            log(&ungiven_line(short.0, (held, allowance), by, started));
+                            log(&ungiven_line(short.0, (held, allowance), gave, by, started));
                         }
                         return Ok(Some(short.0));
                     }
@@ -1336,17 +1339,23 @@ fn tier_target(allowance: u64, held: u64, short: u64, past: bool) -> u64 {
     }
 }
 
-/// Why the tier of experts gave the K and V beyond VRAM nothing although it holds more than its
-/// allowance: what kept it from giving pieces up when the wait for room ended.
+/// Why the K and V beyond VRAM still lack room when the wait for it ends and the tier of experts
+/// has not settled: it gave nothing although it holds more than its allowance, or it gave `gave`
+/// pieces over the wait but not enough. Names what held the tier at the end.
 fn ungiven_line(
     short: u64,
     (held, allowance): (u64, u64),
+    gave: usize,
     by: Option<String>,
     started: Instant,
 ) -> String {
+    let given = match gave {
+        0 => "gave nothing".to_owned(),
+        n => format!("gave {n} pieces, not enough,"),
+    };
     format!(
-        "K and V beyond VRAM lack {} of the RAM limit, and the tier of experts gave nothing in \
-         {:.1} s although it holds {} and may hold {}: {}",
+        "K and V beyond VRAM lack {} of the RAM limit, and the tier of experts {given} in {:.1} s; \
+         it holds {} and may hold {}: {}",
         Bytes(short),
         started.elapsed().as_secs_f64(),
         Bytes(held),
@@ -1418,12 +1427,21 @@ mod tests {
         assert_eq!(tier_target(100 * mib, mib, 2 * mib, true), 0);
     }
 
-    /// A tier above its allowance that gave nothing says what held it.
+    /// A tier above its allowance that gave nothing says what held it; one that gave pieces but
+    /// not enough says how many, not that it gave nothing.
     #[test]
-    fn the_line_of_a_tier_that_gave_nothing_names_what_held_it() {
+    fn the_line_of_a_tier_that_did_not_settle_names_what_it_gave_and_what_held_it() {
         let started = Instant::now();
-        let line = ungiven_line(3 << 20, (15 << 30, 14 << 30), Some("a step runs".into()), started);
+        let line =
+            ungiven_line(3 << 20, (15 << 30, 14 << 30), 0, Some("a step runs".into()), started);
         assert!(line.contains("3.0 MiB") && line.contains("15.00 GiB"), "{line}");
         assert!(line.contains("14.00 GiB") && line.ends_with("a step runs"), "{line}");
+        assert!(line.contains("gave nothing"), "{line}");
+        let line = ungiven_line(3 << 20, (14 << 30, 14 << 30), 12, None, started);
+        assert!(
+            line.contains("gave 12 pieces, not enough") && !line.contains("nothing in"),
+            "{line}"
+        );
+        assert!(line.ends_with("nothing held it at the end"), "{line}");
     }
 }
