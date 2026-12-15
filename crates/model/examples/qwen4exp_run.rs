@@ -83,7 +83,10 @@
 //! - `--graphs off`: decode steps launch their layers kernel by kernel instead of as CUDA
 //!   graphs (#219). `--graphs-ab` measures each `--decode-at` four times over, launched,
 //!   recorded, launched and recorded (A B A B on the same context), each time the decode steps
-//!   and then the windows; the decode lines say how many pieces ran as graphs.
+//!   and then the windows; the decode lines say how many pieces ran as graphs. `--graphs
+//!   alternate` launches and records the decode steps in turn, step by step, and the decode
+//!   lines add each half's steps by what they missed: the steps' misses move more than the
+//!   graphs do, and neighbouring steps miss alike.
 //! - `--fingerprint FILE`: the logits of fixed steps over the first 600
 //!   tokens of the text (a prompt, generated tokens, windows of drafts), a line
 //!   per row with the pick, its logit's bits and a hash of the row, to compare
@@ -147,6 +150,7 @@ struct Args {
     far_ab: bool,
     graphs: bool,
     graphs_ab: bool,
+    graphs_alternate: bool,
     serve: Serve,
     in_ram: InRam,
     stall_s: u64,
@@ -204,6 +208,7 @@ fn parse() -> Result<Args, AnyError> {
         far_copies: 0,
         graphs: true,
         graphs_ab: false,
+        graphs_alternate: false,
         cpu_workers: None,
         windows: Vec::new(),
     };
@@ -270,10 +275,13 @@ fn parse() -> Result<Args, AnyError> {
             "--breakdown" => args.breakdown = true,
             "--far-ab" => args.far_ab = true,
             "--graphs" => {
-                args.graphs = match value()?.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    other => return Err(format!("--graphs {other}: on or off").into()),
+                (args.graphs, args.graphs_alternate) = match value()?.as_str() {
+                    "on" => (true, false),
+                    "off" => (false, false),
+                    "alternate" => (true, true),
+                    other => {
+                        return Err(format!("--graphs {other}: on, off or alternate").into());
+                    }
                 }
             }
             "--graphs-ab" => args.graphs_ab = true,
@@ -532,6 +540,7 @@ fn churn_line(stats: &StoreStats, session: &Session<'_>) -> String {
 }
 
 /// What one decode step cost and missed.
+#[derive(Clone)]
 struct StepKind {
     /// The step's milliseconds.
     ms: f64,
@@ -541,6 +550,8 @@ struct StepKind {
     from_file: u64,
     /// The milliseconds the n-gram rows kept it waiting.
     rows_ms: f64,
+    /// Whether its layers ran as CUDA graphs (`--graphs alternate`).
+    recorded: bool,
 }
 
 /// What the decode steps cost by what they missed: steps that picked no
@@ -1226,6 +1237,10 @@ fn run() -> Result<(), AnyError> {
                 for _ in 0..args.decode_steps {
                     let before = session.store().stats().clone();
                     let token = [tokens[tokens.len() - 1]];
+                    let recorded = !args.graphs_alternate || kinds.len() % 2 == 1;
+                    if args.graphs_alternate {
+                        session.set_graphs(recorded);
+                    }
                     let picks = session.step(&[Rows {
                         slot: 0,
                         tokens: &token,
@@ -1241,6 +1256,7 @@ fn run() -> Result<(), AnyError> {
                         misses: (after.picks - after.hits) - (before.picks - before.hits),
                         from_file: after.miss_from_disk - before.miss_from_disk,
                         rows_ms: time.rows.as_secs_f64() * 1e3,
+                        recorded,
                     });
                     window.0 += after.picks - before.picks;
                     window.1 += after.hits - before.hits;
@@ -1321,6 +1337,22 @@ fn run() -> Result<(), AnyError> {
                 println!("  {}", wait_line(&stats, ms.len()));
                 println!("  drive: {}", drive_line(&stats, &session));
                 println!("{}", step_classes(&kinds));
+                if args.graphs_alternate {
+                    for (name, recorded) in [("launched", false), ("recorded", true)] {
+                        let half: Vec<StepKind> =
+                            kinds.iter().filter(|k| k.recorded == recorded).cloned().collect();
+                        let mut ms: Vec<f64> = half.iter().map(|k| k.ms).collect();
+                        let fastest = ms.iter().copied().fold(f64::INFINITY, f64::min);
+                        println!(
+                            "  {name}: median {:.2} ms, fastest {fastest:.2} ms;{}",
+                            median(&mut ms),
+                            step_classes(&half)
+                                .trim_start_matches(' ')
+                                .trim_start_matches("steps by what they missed:")
+                        );
+                    }
+                    session.set_graphs(true);
+                }
                 if timed {
                     breakdown(profile.as_deref(), &session);
                 }
