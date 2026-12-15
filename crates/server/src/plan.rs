@@ -878,9 +878,16 @@ impl ContextPlan {
             (false, true, _) => format!("the model's own context; {RAM}"),
             (false, false, Bound::Vram) => format!(
                 "the model's own context is {} tokens, and the indexer's keys of {} of them \
-                 fit in VRAM beside the experts' slots (at most half of the room above the \
-                 slots' floor); {RAM}; name a context with --context to take more",
-                self.wanted, self.held
+                 fit in VRAM {}; {RAM}; name a context with --context to take more",
+                self.wanted,
+                self.held,
+                // A dense model has no tier of experts: its keys have what its weights leave.
+                match ram.tier {
+                    0 => "beside the weights",
+                    _ =>
+                        "beside the experts' slots (at most half of the room above the slots' \
+                          floor)",
+                }
             ),
             (false, false, Bound::Ram) => format!(
                 "the model's own context is {} tokens, and the RAM holds the K and V of {} of \
