@@ -106,6 +106,61 @@ impl ValueTypes {
     }
 }
 
+/// Whether `value` is one the property `key` of the schema `parameters` allows:
+/// of a kind it allows, one of its `enum`, its `const`, within its `minimum`
+/// and `maximum` (and the exclusive ones) and, for a string, its `minLength`
+/// and `maxLength` in characters. Other keywords (`pattern`, `format`, the
+/// items of an array, the properties of an object) are not looked at: the
+/// grammar holds a call to them, the reader of a call written without one
+/// does not.
+pub fn admits(parameters: Option<&Json>, key: &str, value: &Json) -> bool {
+    if !ValueTypes::of(parameters, key).allows(value) {
+        return false;
+    }
+    let Some(root) = parameters else { return true };
+    let Some(schema) = property(root, key).and_then(|schema| resolve(schema, root, 0)) else {
+        return true;
+    };
+    if let Some(options) = schema.get("enum").and_then(Json::as_array)
+        && !options.iter().any(|option| option == value)
+    {
+        return false;
+    }
+    if schema.get("const").is_some_and(|only| only != value) {
+        return false;
+    }
+    let number = match value {
+        Json::Int(n) => Some(*n as f64),
+        Json::Uint(n) => Some(*n as f64),
+        Json::Float(n) => Some(*n),
+        _ => None,
+    };
+    let bound = |name: &str| match schema.get(name)? {
+        Json::Int(n) => Some(*n as f64),
+        Json::Uint(n) => Some(*n as f64),
+        Json::Float(n) => Some(*n),
+        _ => None,
+    };
+    if let Some(number) = number {
+        let ok = bound("minimum").is_none_or(|low| number >= low)
+            && bound("maximum").is_none_or(|high| number <= high)
+            && bound("exclusiveMinimum").is_none_or(|low| number > low)
+            && bound("exclusiveMaximum").is_none_or(|high| number < high);
+        if !ok {
+            return false;
+        }
+    }
+    if let Json::String(text) = value {
+        let length = text.chars().count() as f64;
+        if bound("minLength").is_some_and(|low| length < low)
+            || bound("maxLength").is_some_and(|high| length > high)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn kind(value: &Json) -> u8 {
     match value {
         Json::String(_) => ValueTypes::STRING,

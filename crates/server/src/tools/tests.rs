@@ -37,6 +37,8 @@ fn splitter_in(format: ToolFormat, parallel: bool) -> CallSplitter {
             "days": {"type": "integer"},
             "where": {"type": "object"},
             "note": {"type": ["string", "null", "number"]},
+            "unit": {"enum": ["celsius", "fahrenheit"]},
+            "hours": {"type": "integer", "minimum": 1, "maximum": 24},
         },
     }))
     .unwrap();
@@ -726,23 +728,26 @@ fn a_json_call_without_its_marker_is_read_back_when_it_ends_the_reply() {
     let args = "{\"city\":\"Köln\",\"days\":3}";
     for text in [
         BARE.to_owned(),
-        format!("Let me check.\n\n{BARE}"),
-        format!("Let me check.\n\n{BARE}\n"),
-        format!("Let me check.\n\n```json\n{BARE}\n```"),
-        format!("Let me check.\n```\n{BARE}\n```\n"),
+        format!("\n\n{BARE}\n"),
+        format!("```json\n{BARE}\n```"),
+        format!("\n```\n{BARE}\n```\n"),
         // The spacing the model writes is its own.
         "{ \"name\" :\"get_weather\",\"arguments\":{\"city\": \"Köln\", \"days\": 3}}".to_owned(),
     ] {
         let (got, unread) = json_drift(&text, true);
         assert_eq!(calls(&got), [call("get_weather", args)], "{text:?}");
         assert_eq!(unread, 0, "{text:?}");
-        let before = if text.starts_with("Let me") { "Let me check." } else { "" };
-        assert_eq!(got.content, before, "{text:?}");
+        assert_eq!(got.content, "", "{text:?}");
     }
     // Calls in a row, when the request allows several.
     let two = format!("{BARE}\n{{\"name\": \"now\", \"arguments\": {{}}}}");
     let (got, _) = json_drift(&two, true);
     assert_eq!(calls(&got), [call("get_weather", args), call("now", "{}")]);
+    // A value inside the schema's bounds is read.
+    let inside =
+        "{\"name\": \"get_weather\", \"arguments\": {\"unit\": \"celsius\", \"hours\": 24}}";
+    let (got, _) = json_drift(inside, true);
+    assert_eq!(calls(&got), [call("get_weather", "{\"unit\":\"celsius\",\"hours\":24}")]);
     let (got, unread) = json_drift(&two, false);
     assert_eq!((got.calls.len(), got.content.as_str(), unread), (0, two.as_str(), 1));
 }
@@ -750,7 +755,11 @@ fn a_json_call_without_its_marker_is_read_back_when_it_ends_the_reply() {
 #[test]
 fn a_json_object_that_is_no_call_stays_text() {
     for text in [
-        // An example inside an explanation.
+        // An example inside an explanation, or after a sentence that may
+        // announce one: the reply must begin with the call.
+        format!("Let me check.\n\n{BARE}"),
+        format!("Here is the format:\n```json\n{BARE}\n```"),
+        format!("Let me check.\n```\n{BARE}\n```\n"),
         format!("You call it like this: {BARE} and that is all."),
         format!("Like this:\n```json\n{BARE}\n```\nThat is all."),
         // A fence that is not closed, or text after the object.
@@ -764,6 +773,9 @@ fn a_json_object_that_is_no_call_stays_text() {
         // not an object, cut by the end.
         "{\"name\": \"get_weather\", \"arguments\": {\"zip\": 1}}".to_owned(),
         "{\"name\": \"get_weather\", \"arguments\": {\"days\": \"three\"}}".to_owned(),
+        // Values the schema does not list or bound.
+        "{\"name\": \"get_weather\", \"arguments\": {\"unit\": \"kelvin\"}}".to_owned(),
+        "{\"name\": \"get_weather\", \"arguments\": {\"hours\": 25}}".to_owned(),
         "{\"name\": \"now\", \"arguments\": null}".to_owned(),
         "{\"name\": \"now\", \"arguments\": \"{}\"}".to_owned(),
         BARE[..BARE.len() - 3].to_owned(),

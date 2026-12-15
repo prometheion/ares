@@ -559,11 +559,18 @@ The drifted form's pieces are the format's own without white space (`Drift::of`)
 A model whose template writes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` now and
 then writes the object alone, bare or in a code fence. Where no rule binds, `CallSplitter` holds the
 text from a brace that opens an object whose first key is the name's and whose name is a tool of the
-request, and reads it back when everything from there to the end of the reply is calls:
+request, and reads it back when the reply begins with it (white space and the code fence apart) and
+everything from there to the end of the reply is calls:
 
+- nothing but white space and the fence comes before the first object. A reply that explains first
+  ("Here is the format:" and an object) may be showing what a call looks like, and a call the
+  client then runs would be a wrong one; it stays text (`led` in `CallSplitter`). The price: a model
+  that announces its call in a sentence and drifts is not read back;
 - each object has exactly the two keys of the format (any spacing), a tool of the request, and
   arguments that are an object of that tool's schema (keys of its properties, once, the required
-  ones all there, each value of a kind the schema allows; no repairs);
+  ones all there, each value of a kind the schema allows, one of the `enum`, equal to the `const`,
+  within `minimum`/`maximum` and `minLength`/`maxLength`: `ares_grammar::calls::admits`; `pattern`,
+  `format`, the items of arrays and the properties of nested objects are not looked at; no repairs);
 - between the objects and after the last only white space stands, and the fence that closes the one
   they were opened in. An example inside an explanation, an object with text after it, a fence
   that is not closed, an unknown tool or an object the end cut all stay text, byte for byte, and

@@ -299,12 +299,16 @@ pub(crate) fn repaired(text: &str) -> Option<Json> {
 ///
 /// A model whose template writes `<tool_call>{"name": ..., "arguments": {...}}
 /// </tool_call>` now and then writes the object alone, bare or in a code
-/// fence. It is read back as a call when the text from its opening to the end
-/// of the reply is calls and nothing else (an example in the middle of an
-/// explanation is not one), each an object of exactly the two keys of the
-/// format: the name of a tool of the request, and its arguments as an object
+/// fence. It is read back as a call when the reply begins with it (white space
+/// and the fence apart) and is calls and nothing else to its end: an example
+/// in the middle of an explanation, or after a sentence that may announce one
+/// ("here is what the call looks like"), is not one. Each call is an object of
+/// exactly the two keys of the format: the name of a tool of the request, and
+/// its arguments as an object
 /// that is the tool's (keys of its schema, the required ones all there, each
-/// value of a kind the schema allows). Anything else stays text.
+/// value of a kind the schema allows, one of its `enum` or its `const`, within
+/// its bounds of number and string length; the rest of the schema's keywords
+/// are not looked at). Anything else stays text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JsonDrift {
     name_key: String,
@@ -425,9 +429,9 @@ impl JsonDrift {
         let given = arguments.as_object()?;
         let properties = schema.get("properties").and_then(Json::as_object).unwrap_or(&[]);
         let known = |key: &str| properties.iter().any(|(name, _)| name == key);
-        let typed = given
-            .iter()
-            .all(|(key, value)| known(key) && ValueTypes::of(Some(schema), key).allows(value));
+        let typed = given.iter().all(|(key, value)| {
+            known(key) && ares_grammar::calls::admits(Some(schema), key, value)
+        });
         let once =
             given.iter().enumerate().all(|(i, (key, _))| given[..i].iter().all(|(k, _)| k != key));
         let required = schema.get("required").and_then(Json::as_array).unwrap_or(&[]);

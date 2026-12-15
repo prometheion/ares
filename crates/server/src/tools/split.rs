@@ -96,6 +96,11 @@ pub(crate) struct CallSplitter {
     /// Whether a request that allows one call met several in a row without
     /// their markers: the rest of the reply is read for none.
     json_off: bool,
+    /// Whether text other than white space has gone out as content.
+    spoke: bool,
+    /// Whether text other than white space and the code fence came before
+    /// the object held as a call of the JSON form: then it is not read as one.
+    led: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +172,8 @@ impl CallSplitter {
             unread: 0,
             fenced: false,
             json_off: false,
+            spoke: false,
+            led: false,
         }
     }
 
@@ -209,6 +216,7 @@ impl CallSplitter {
     fn sort(&mut self) -> Vec<Part> {
         let mut parts = Vec::new();
         while self.step(&mut parts) {}
+        self.spoke |= Self::spoken(&parts);
         parts
     }
 
@@ -220,6 +228,11 @@ impl CallSplitter {
             Some(Part::Content(last)) => last.push_str(text),
             _ => parts.push(Part::Content(text.to_owned())),
         }
+    }
+
+    /// Whether `parts` has content that is not white space.
+    fn spoken(parts: &[Part]) -> bool {
+        parts.iter().any(|part| matches!(part, Part::Content(text) if !text.chars().all(is_space)))
     }
 
     fn fragment(&self, parts: &mut Vec<Part>, json: &str) {
@@ -343,6 +356,10 @@ impl CallSplitter {
         let fenced = fence.ends_with("```");
         let text = if fenced { &fence[..fence.len() - 3] } else { before };
         let text = text.trim_end_matches(is_space);
+        // A model that explains first and then writes an object may be
+        // showing what a call looks like: only a reply that begins with the
+        // call is read as one.
+        self.led = !text.is_empty() || self.spoke || Self::spoken(parts);
         self.layout = self.buffer[text.len()..at].to_owned();
         Self::content(parts, text);
         self.buffer.drain(..at);
@@ -397,6 +414,14 @@ impl CallSplitter {
         let drift = self.json_drift.as_ref().expect("a drifted call has a form");
         // The end of the text decides what is not yet decided.
         let undecided = if self.finished { Judged::Text } else { Judged::Wait };
+        if self.led {
+            // Text, but a call that was begun is counted as one not read,
+            // which needs its name.
+            return match drift.opening(&self.buffer) {
+                Opening::Maybe => undecided,
+                Opening::Call(_) | Opening::No => Judged::Text,
+            };
+        }
         let mut calls = Vec::new();
         let (mut at, mut fence_closed) = (0, false);
         loop {

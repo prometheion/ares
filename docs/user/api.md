@@ -336,6 +336,17 @@ deltas, Anthropic `input_json_delta` or Responses argument deltas;
 a form the server cannot read are a 400 unless `tool_choice` is `none`, and so are
 tools next to a structured-output field.
 
+A model whose template writes its calls as one JSON object between tags sometimes
+writes the object without the tags, bare or in a code fence. Where no grammar binds
+the reply (`auto`), the server reads it back as a call when the reply begins with that
+object (white space and the fence apart) and nothing but the object, or objects when
+parallel calls are allowed, follows to the end of the reply; the name must be a tool of
+the request and the arguments an object of its schema (known keys, the required ones,
+values of the allowed kinds, within `enum`, `const` and the number and length bounds;
+`pattern` and the inside of arrays and nested objects are not checked). Text before the
+object (an explanation, an example), text after it or any mismatch leaves the reply as
+text, byte for byte, and it counts in `ares_unread_tool_calls_total`.
+
 ## Structured output
 
 | Field | Routes | Meaning |
