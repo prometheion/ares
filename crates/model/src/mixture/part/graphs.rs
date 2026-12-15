@@ -133,7 +133,7 @@ impl<B: MixtureGpu> Part<B> {
         self.graphs.counts
     }
 
-    /// Whether decode steps run their layers as CUDA graphs ([`Part::records_layers`]): on
+    /// Whether decode steps run their layers as CUDA graphs where the part can record them: on
     /// unless a test or a measurement compares them with the launches.
     pub fn set_graphs(&mut self, on: bool) {
         self.use_graphs = on;
