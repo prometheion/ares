@@ -406,6 +406,13 @@ impl Device {
         })
     }
 
+    /// What a plan could take of the device if nothing else held any of it
+    /// ([`crate::vram::room_of_whole`]): the same from one load to the next.
+    pub fn room_of_whole(&self) -> Result<u64> {
+        let total = self.mem_info()?.total;
+        Ok(crate::vram::room_of_whole(total, crate::vram::vram_limit(self.ordinal())))
+    }
+
     /// Waits until everything submitted to the device has finished.
     pub fn synchronize(&self) -> Result<()> {
         let driver = self.bind()?;

@@ -288,6 +288,13 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     /// cap where the server set one (`ares_cuda::Device::room`; on Vulkan the free memory, as
     /// `VK_EXT_memory_budget` reports it).
     fn room(&self) -> Result<u64>;
+    /// What [`Device::room`] would be if nothing else held any of the device's memory: the
+    /// whole memory, less the reserve or under the cap. It does not move between two loads,
+    /// so a division of work by it (the experts' owners of devices that share every layer)
+    /// is the same at every load. By default the whole memory.
+    fn room_of_whole(&self) -> Result<u64> {
+        Ok(self.mem_info()?.1)
+    }
     /// The device for the books of page-locked host memory.
     fn host(&self) -> HostDevice;
     /// The bytes of the device's last-level cache as the driver reports it; 0 where it does

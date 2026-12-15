@@ -77,6 +77,10 @@ impl crate::Device<Cuda> for ares_cuda::Device {
         Ok(ares_cuda::Device::room(self)?)
     }
 
+    fn room_of_whole(&self) -> Result<u64> {
+        Ok(ares_cuda::Device::room_of_whole(self)?)
+    }
+
     fn host(&self) -> crate::HostDevice {
         crate::HostDevice::Cuda(self.clone())
     }
