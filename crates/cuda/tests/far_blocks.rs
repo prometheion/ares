@@ -158,7 +158,7 @@ impl Copies {
         let state = DeviceBuffer::new(device, FarBlocks::state_bytes(slots)).unwrap();
         let blocks =
             DeviceBuffer::new(device, FarBlocks::block_bytes(geo) * u64::from(slots)).unwrap();
-        let (totals, at) = PinnedBuffer::mapped(device, 32).unwrap();
+        let (totals, at) = PinnedBuffer::mapped(device, FarCounters::TOTALS_BYTES).unwrap();
         let far = FarBlocks {
             map: map.ptr(),
             state: state.ptr(),
@@ -302,6 +302,12 @@ impl Step {
         self.blocks.iter().map(|b| b.len() as u64).sum()
     }
 
+    /// The lookups of blocks `map` names and of those it does not.
+    fn split(&self, map: &[i32]) -> (u64, u64) {
+        let named = self.blocks.iter().flatten().filter(|b| map[**b as usize] >= 0).count() as u64;
+        (named, self.lookups() - named)
+    }
+
     fn distinct(&self) -> u64 {
         self.blocks.iter().flatten().collect::<BTreeSet<_>>().len() as u64
     }
@@ -402,10 +408,12 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
                     lookups: step.lookups(),
                     copied: step.distinct(),
                     calls: 1,
-                    short: 0
+                    short: 0,
+                    in_place: 0
                 },
                 "{what}"
             );
+            assert_eq!(first.hits(), step.lookups() - step.distinct(), "{what}: the other rows'");
             assert_eq!(
                 step.attend(&kernels, &stream, &seq, Some(&copies)),
                 in_place,
@@ -518,9 +526,23 @@ fn a_step_with_more_misses_than_slots_reads_the_rest_in_place() {
         assert_eq!(step.attend(&kernels, &stream, &seq, Some(&copies)), in_place, "{what}");
         let counters = copies.counters();
         assert_eq!((counters.copied, counters.short), (u64::from(FAR_MIN_SLOTS), 1), "{what}");
-        let named = copies.map().iter().filter(|m| **m >= 0).count();
+        let map = copies.map();
+        let named = map.iter().filter(|m| **m >= 0).count();
         assert_eq!(named, FAR_MIN_SLOTS as usize, "{what}: the map names the slots it filled");
-        // Again: the slots this call uses are not taken by its own misses.
+        // Every lookup of a block the map names now read a copy, every other one in place
+        // (the claim's and those of the rows that followed it).
+        let (read, unread) = step.split(&map);
+        assert_eq!(counters.in_place, unread, "{what}: read in place");
+        assert_eq!(counters.hits(), read - counters.copied, "{what}: hits");
+        // Again: the slots this call uses are not taken by its own misses, so every block the
+        // map names is a hit and the others are read in place again.
         assert_eq!(step.attend(&kernels, &stream, &seq, Some(&copies)), in_place, "{what}: again");
+        let again = copies.counters();
+        assert_eq!(copies.map(), map, "{what}: nothing taken");
+        assert_eq!(
+            (again.copied, again.in_place - counters.in_place, again.hits() - counters.hits()),
+            (counters.copied, unread, read),
+            "{what}: again"
+        );
     }
 }

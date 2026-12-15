@@ -261,7 +261,8 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
         (
             "far_block_hits_total",
             "counter",
-            "Of the far blocks read, those a copy in VRAM held",
+            "Of the far blocks read, those read from a copy in VRAM that was there or that the \
+             step made for another row",
             far.hits,
         ),
         (
@@ -275,6 +276,12 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             "counter",
             "Steps of a layer that missed more far blocks than the copies had slots for",
             far.short,
+        ),
+        (
+            "far_block_in_place_total",
+            "counter",
+            "Of the far blocks read, those that got no copy and were read over the link",
+            far.in_place,
         ),
         ("prompt_tokens_total", "counter", "Prompt tokens computed", stats.prompt_tokens),
         ("generated_tokens_total", "counter", "Tokens generated", stats.generated_tokens),

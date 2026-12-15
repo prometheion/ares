@@ -25,11 +25,11 @@
 #define ATTN_FAR_THREADS 1024
 
 // The state of one layer's copies, all in VRAM (`ares_cuda::FarBlocks` lays them out): the
-// map, [far slots][32] ints, the slot of each block, -1, or -2 while a call claims it; and one
-// array of ints `state`:
+// map, [far slots][32] ints, the slot of each block, -1, or while a call claims it -2 less the
+// other lookups of the block that follow the claim; and one array of ints `state`:
 //   [0, 16)     ctl: 0 the calls so far (the stamp), 1 the hand, 2 the misses the last call
 //               placed, 3 the calls that placed fewer than they missed; u64 at 4 the misses
-//               placed, at 6 the lookups
+//               placed, at 6 the lookups, at 8 the lookups read in place (no slot)
 //   then n_slots each: slot_block (the map index a slot holds, or -1), slot_stamp (the call
 //   that last used it), slot_ref (the clock's reference bit), miss_block and miss_slot (the
 //   misses of the last call and the slots they took)
@@ -91,25 +91,31 @@ static __device__ int far_block_scan(int v, int* warp_sums, int& total) {
 //           null for rows that read every cell they see (cells 0 ..= pos: a dense plan's)
 //   counts  [row][4], counts[0] the triples of the converted list (null with the lists)
 //   tables  the attention tables: a cell's entry, with ATTN_FAR_BIT for a far slot
-//   totals  null, or 4 u64 in host memory mapped for the device that get the counters after
-//           the call (lookups, misses placed, calls, short calls), for the host to read
-//           without waiting for the device
+//   totals  null, or 5 u64 in host memory mapped for the device that get the counters after
+//           the call (lookups, misses placed, calls, short calls, lookups read in place), for
+//           the host to read without waiting for the device
+// Every lookup is one of: a hit (the block has a copy after the call, there before it or made
+// for another lookup of this call), the miss that took the slot and is copied, or a read in
+// place (its block got no slot: the claim's and those of the lookups that followed it).
 extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_resolve(
     int* map, int* state, uint32_t n_map, uint32_t n_slots, const AttnRow* rows, uint32_t n_rows,
     const uint32_t* lists, const uint32_t* counts, uint32_t cap, const uint32_t* tables,
     unsigned long long* totals) {
     const AttnFarState m = far_state(map, state, n_map, n_slots);
-    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int s_nmiss, s_lookups, s_in_place, s_cut;
     __shared__ int warp_sums[32];
     const int stamp = m.ctl[0] + 1;
     if (threadIdx.x == 0) {
         s_nmiss = 0;
         s_lookups = 0;
+        s_in_place = 0;
     }
     __syncthreads();
     // 1. a hit takes this call's stamp and its reference bit; a missing block is claimed once
-    //    (-1 -> -2) into the list of misses. A thread takes a range at a time.
-    int lookups = 0;
+    //    (-1 -> -2) into the list of misses, and the other lookups of a claimed block count
+    //    themselves in its map entry (-2 -> -3 ...), so that the reads in place are counted
+    //    whole. A thread takes a range at a time.
+    int lookups = 0, in_place = 0;
     const bool dense = lists == nullptr;
     for (uint32_t row = 0; row < n_rows; ++row) {
         const AttnRow r = rows[row];
@@ -128,17 +134,31 @@ extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_res
                                    (cell % ATTN_TILE_CELLS) / ATTN_FAR_BLOCK_CELLS;
                 if (b >= m.n_map) continue;
                 ++lookups;
-                const int sl = m.map[b];
-                if (sl >= 0) {
-                    m.slot_stamp[sl] = stamp;
-                    m.slot_ref[sl] = 1;
-                } else if (sl == -1 && atomicCAS(&m.map[b], -1, -2) == -1) {
-                    const int k = atomicAdd(&s_nmiss, 1);
-                    if (k < (int)m.n_slots) {
-                        m.miss_block[k] = (int)b;
-                    } else {
-                        m.map[b] = -1;  // more misses than slots: read where it lies
+                // In this phase the map of a block only goes -1 -> claimed (-2, -3, ...) -> -1:
+                // a block it names stays named.
+                int sl = m.map[b];
+                while (true) {
+                    if (sl >= 0) {
+                        m.slot_stamp[sl] = stamp;
+                        m.slot_ref[sl] = 1;
+                        break;
                     }
+                    const int was = atomicCAS(&m.map[b], sl, sl == -1 ? -2 : sl - 1);
+                    if (was != sl) {
+                        sl = was;  // claimed, followed or given back meanwhile: look again
+                        continue;
+                    }
+                    if (sl == -1) {
+                        const int k = atomicAdd(&s_nmiss, 1);
+                        if (k < (int)m.n_slots) {
+                            m.miss_block[k] = (int)b;
+                        } else {
+                            // More misses than slots: read where it lies, this lookup and those
+                            // that followed the claim.
+                            in_place += 1 + (-2 - atomicExch(&m.map[b], -1));
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -178,6 +198,7 @@ extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_res
     for (int k = threadIdx.x; k < need; k += ATTN_FAR_THREADS) {
         const int b = m.miss_block[k];
         if (k >= placed) {
+            in_place += 1 + (-2 - m.map[b]);  // the claim and the lookups that followed it
             m.map[b] = -1;
             continue;
         }
@@ -188,6 +209,7 @@ extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_res
         m.slot_stamp[sl] = stamp;
         m.slot_ref[sl] = 1;
     }
+    if (in_place > 0) atomicAdd(&s_in_place, in_place);
     __syncthreads();
     // The new places only after every eviction: an evicted block that a later miss of this call
     // takes again must end up named.
@@ -200,12 +222,14 @@ extern "C" __global__ void __launch_bounds__(ATTN_FAR_THREADS) ares_attn_far_res
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long)placed;
         c[1] += (unsigned long long)s_lookups;
+        c[2] += (unsigned long long)s_in_place;
         if (totals != nullptr) {
             volatile unsigned long long* t = totals;
             t[0] = c[1];
             t[1] = c[0];
             t[2] = (unsigned long long)(unsigned)m.ctl[0];
             t[3] = (unsigned long long)(unsigned)m.ctl[3];
+            t[4] = c[2];
         }
     }
 }

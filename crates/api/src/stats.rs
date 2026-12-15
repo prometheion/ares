@@ -207,14 +207,18 @@ pub struct EngineStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FarBlockStats {
     /// Blocks of K and V beyond VRAM that the rows of steps read (a block a row reads counted
-    /// for every row), and of them those read from a copy that was there.
+    /// for every row): `reads = hits + copies + in_place`.
     pub reads: u64,
+    /// The reads from a copy in VRAM that was there or that the step made for another row.
     pub hits: u64,
-    /// Blocks copied over the link into VRAM.
+    /// Blocks copied over the link into VRAM (the read that missed counted here).
     pub copies: u64,
     /// Steps of a layer that missed more blocks than the copies had slots for (the rest read
     /// over the link).
     pub short: u64,
+    /// The reads of blocks that got no slot, over the link.
+    #[serde(default)]
+    pub in_place: u64,
 }
 
 impl EngineStats {

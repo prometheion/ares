@@ -44,7 +44,7 @@ pub struct FarBlocks {
     pub far_slots: u32,
     /// The copies it holds, at least [`FAR_MIN_SLOTS`].
     pub slots: u32,
-    /// Null, or 4 u64 of host memory mapped for the device where every resolve leaves the
+    /// Null, or 5 u64 of host memory mapped for the device where every resolve leaves the
     /// counters ([`FarCounters::from_totals`]), for the host to read without waiting for the
     /// device.
     pub totals: DevicePtr,
@@ -83,7 +83,8 @@ impl FarBlocks {
     }
 }
 
-/// What a layer's copies did since they were last reset, as the resolve counts it.
+/// What a layer's copies did since they were last reset, as the resolve counts it. Every
+/// lookup is a hit, a copy or a read in place: `lookups = hits() + copied + in_place`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FarCounters {
     /// Blocks the rows' lists named in far slots, every row counted.
@@ -94,32 +95,41 @@ pub struct FarCounters {
     pub calls: u32,
     /// Resolves that had more misses than they found slots for (the rest read in place).
     pub short: u32,
+    /// Lookups of blocks that got no slot, read in place from the far pool: every row's lookup
+    /// of such a block counted.
+    pub in_place: u64,
 }
 
 impl FarCounters {
     /// Bytes of the counters at the start of the state, which [`FarCounters::from_bytes`] reads.
     pub const BYTES: usize = CTL_INTS as usize * 4;
 
+    /// Bytes of the counters a resolve leaves in [`FarBlocks::totals`], 5 u64.
+    pub const TOTALS_BYTES: usize = 5 * 8;
+
     /// The counters from the first [`FarCounters::BYTES`] bytes of a layer's state.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let int = |i: usize| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
         let long = |i: usize| u64::from(int(i)) | (u64::from(int(i + 1)) << 32);
-        Self { lookups: long(6), copied: long(4), calls: int(0), short: int(3) }
+        Self { lookups: long(6), copied: long(4), calls: int(0), short: int(3), in_place: long(8) }
     }
 
     /// The counters as a resolve left them in [`FarBlocks::totals`].
-    pub fn from_totals(totals: [u64; 4]) -> Self {
+    pub fn from_totals(totals: [u64; 5]) -> Self {
         Self {
             lookups: totals[0],
             copied: totals[1],
             calls: totals[2] as u32,
             short: totals[3] as u32,
+            in_place: totals[4],
         }
     }
 
-    /// The hits: lookups served by a copy that was there.
+    /// The hits: lookups read from a copy in VRAM that was there, or that the resolve made for
+    /// another row's lookup of the block. Neither the lookup that copied a block nor those read
+    /// in place count.
     pub fn hits(&self) -> u64 {
-        self.lookups.saturating_sub(self.copied)
+        self.lookups.saturating_sub(self.copied + self.in_place)
     }
 }
 
@@ -129,6 +139,7 @@ impl std::ops::AddAssign for FarCounters {
         self.copied += other.copied;
         self.calls += other.calls;
         self.short += other.short;
+        self.in_place += other.in_place;
     }
 }
 

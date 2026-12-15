@@ -367,11 +367,12 @@ fn far_line(session: &Session<'_>, before: &mut ares_cuda::FarCounters) -> Resul
     };
     let lookups = now.lookups - before.lookups;
     let copied = now.copied - before.copied;
+    let in_place = now.in_place - before.in_place;
     println!(
         "  far blocks: {lookups} read in {} resolves, {:.1} % from their copies, {copied} \
-         copied over the link, {} resolves short of slots",
+         copied over the link, {in_place} read in place, {} resolves short of slots",
         now.calls - before.calls,
-        100.0 * lookups.saturating_sub(copied) as f64 / lookups.max(1) as f64,
+        100.0 * (now.hits() - before.hits()) as f64 / lookups.max(1) as f64,
         now.short - before.short,
     );
     *before = now;

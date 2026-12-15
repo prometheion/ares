@@ -929,7 +929,13 @@ async fn metrics_are_the_engines_statistics_as_text() {
         graph_pieces: 110,
         graph_instances: 12,
         graph_failures: 0,
-        far_blocks: ares_api::FarBlockStats { reads: 900, hits: 800, copies: 100, short: 1 },
+        far_blocks: ares_api::FarBlockStats {
+            reads: 900,
+            hits: 700,
+            copies: 100,
+            short: 1,
+            in_place: 100,
+        },
     });
     let response = get(&app(&engine).await, "/metrics").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -961,9 +967,10 @@ async fn metrics_are_the_engines_statistics_as_text() {
         "ares_graph_instances_total 12",
         "ares_graph_failures_total 0",
         "ares_far_block_reads_total 900",
-        "ares_far_block_hits_total 800",
+        "ares_far_block_hits_total 700",
         "ares_far_block_copies_total 100",
         "ares_far_block_short_total 1",
+        "ares_far_block_in_place_total 100",
         "ares_prompt_tokens_total 40",
         "ares_generated_tokens_total 9",
         "ares_drafts_proposed_total 6",

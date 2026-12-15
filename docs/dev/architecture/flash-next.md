@@ -406,7 +406,10 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   `ares_attn_far_forget`). Steps on a loan read their staged copy (`far_stage`), prompt rows of
   the prompt kernel read in place, and the MTP block's far pool keeps no copies. The resolve
   leaves its counters in host memory mapped for the device, which `/metrics` reads without
-  waiting for a step (`ares_far_block_{reads,hits,copies,short}_total`). The number a layer
+  waiting for a step (`ares_far_block_{reads,hits,copies,short,in_place}_total`). Every read
+  is a hit, a copy or a read in place: the other lookups of a block a step claims count
+  themselves in its map entry (-2, -3, ...), so a block left without a slot counts every row's
+  read of it in place. The number a layer
   keeps is decided at load with the near pages (`worth::far_copies`): twice the blocks a row
   reads for every sequence of `--parallel` (1 024 for the 35B and one), where what they spare a
   decode row at the longest sequence the context names beats what their VRAM spares as expert

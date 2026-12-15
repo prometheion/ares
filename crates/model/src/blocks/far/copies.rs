@@ -73,7 +73,7 @@ impl<B: Gpu> FarTotals<B> {
     pub(crate) fn read(&self) -> FarCounters {
         let mut sum = FarCounters::default();
         for i in 0..self.layers {
-            let mut words = [0u64; 4];
+            let mut words = [0u64; 5];
             for (k, word) in words.iter_mut().enumerate() {
                 // SAFETY: the mirror holds TOTALS_BYTES a layer (checked in `FarCopies::new`),
                 // 8-byte aligned (page-locked allocations are page-aligned); the device writes
@@ -91,7 +91,7 @@ impl<B: Gpu> FarTotals<B> {
 }
 
 /// Bytes of a layer's counters in the host's mirror ([`FarBlocks::totals`]).
-pub(crate) const TOTALS_BYTES: usize = 32;
+pub(crate) const TOTALS_BYTES: usize = FarCounters::TOTALS_BYTES;
 
 /// Where a layer's sections lie in the buffer, from its start: map, state, copies, and the end.
 fn layout(geo: &CacheGeometry, far_slots: u32, slots: u32) -> [u64; 4] {

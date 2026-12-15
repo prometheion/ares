@@ -839,6 +839,7 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
             hits: sum.hits(),
             copies: sum.copied,
             short: u64::from(sum.short),
+            in_place: sum.in_place,
         })
     }
 

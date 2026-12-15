@@ -1522,7 +1522,11 @@ up to 2 ms a step between runs (5.0 to 6.9 ms at 124K, 7.1 to 10.1 at 384K), mor
 save. The copies hold 74 to 80 % of a row's far picks at 124K and 60 to 65 % at 384K (the picks move
 more from step to step in a longer context), which is `worth::FAR_KEPT` (0.62, the lower). A window of
 four rows reads 2 000 picks and more a layer: with 1 024 copies 75 to 98 % of its resolves had
-more misses than slots (the rest read in place), and still 77 to 83 % came from copies.
+more misses than slots (the rest read in place). The windows' shares from copies in the table
+(77 to 83 %) are upper bounds: the counters of these runs took every read that was not a copy
+for a hit, the reads in place of blocks left without a slot too (fixed later: the resolve counts
+those as `in_place`). Where no resolve was short, as for the rows alone here, the shares are
+exact.
 
 **The load's choice.** With no usage profile of the experts the load of the 35B on the RTX 4070
 (`--ram 14G --context 262144 --parallel 1`) took no copies: 1 024 a layer would spare a decode row
@@ -1595,8 +1599,9 @@ time of the timed steps moved from 12 to 14 ms at 124K, 23 to 60 ms at 384K (a s
 whose experts were read from the drive: 20 to 26 MB a step) and fell from 31 to 18 ms over the
 768K measures as the tiers took in the text's experts. The used arm's median is lower in five of
 six pairs untimed and four of six timed; it comes second in each pair, with the warmer tiers,
-and the clearest pair against it (384K, the first) is the drive's. Windows of four rows ran short of slots in 600 to 680 of 690 resolves
-and still read 77 to 81 % of their far blocks from copies.
+and the clearest pair against it (384K, the first) is the drive's. Windows of four rows ran short of slots in 600 to 680 of 690 resolves;
+their 77 to 81 % from copies are upper bounds, counted before the resolve counted the reads in
+place (see the sweep above).
 
 ## The selection of long rows in chunks (2026-12-15, branch `model/decode-speed`, #300)
 
