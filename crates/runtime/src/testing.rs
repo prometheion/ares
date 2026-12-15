@@ -205,6 +205,32 @@ pub struct HostExecutor {
     /// the step that was dispatched.
     fault_watch: Option<FaultWatch>,
     faults: Vec<crate::SequenceFault>,
+    /// Where every record handed to the executor is kept, as written ([`RECORDS_TO`]).
+    kept: Option<std::fs::File>,
+}
+
+/// The environment variable that names a directory where every [`HostExecutor`] keeps the
+/// records it is handed, as the conductor wrote them, before it reads them: a file per
+/// executor named by the test binary, the test's thread and the executor's number in that
+/// thread, holding each record as its length (a little-endian `u32`) and its bytes. Two
+/// builds' runs of the same tests then show whether a change of the conductor changed what it
+/// writes (`tools/compare-records.py`).
+pub const RECORDS_TO: &str = "ARES_TEST_RECORDS";
+
+/// The file a new executor keeps its records in, when [`RECORDS_TO`] names a directory.
+fn records_file() -> Option<std::fs::File> {
+    thread_local! {
+        static EXECUTORS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os(RECORDS_TO)?);
+    let binary = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
+    // A test binary's name ends in a hash of its build: the file is named by the binary's own.
+    let binary = binary.rsplit_once('-').map_or(binary.as_str(), |(name, _)| name).to_owned();
+    let thread = std::thread::current().name().unwrap_or("unnamed").replace("::", ".");
+    let n = EXECUTORS.with(|count| count.replace(count.get() + 1));
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(format!("{binary}.{thread}.{n}"));
+    Some(std::fs::File::create(file).expect("a file for the records"))
 }
 
 /// Which sequences a check of a model finds wrong, for a test of what a [`SequenceFault`]
@@ -416,6 +442,7 @@ impl HostExecutor {
             windows: Vec::new(),
             fault_watch: None,
             faults: Vec::new(),
+            kept: records_file(),
         }
     }
 
@@ -618,6 +645,13 @@ impl Executor for HostExecutor {
     fn dispatch(&mut self, meta: &StepMeta) -> Result<(), ExecError> {
         let broken =
             |e: crate::record::RecordError| ExecError::Device { device: 0, message: e.to_string() };
+        if let Some(file) = &mut self.kept {
+            use std::io::Write;
+            let bytes = &self.record[..meta.record_bytes];
+            file.write_all(&(bytes.len() as u32).to_le_bytes())
+                .and_then(|()| file.write_all(bytes))
+                .expect("the records are kept");
+        }
         // The model's own drafts: a step that only drafts makes the chains of
         // the windows that take them and hands the drafts back.
         self.drafts.clear();
