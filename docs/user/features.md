@@ -17,7 +17,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | MTP drafts | the block in the model file or in a file of its own | the same, also Strata's packing ([models.md](models.md#drafters)) |
 | DFlash2 drafts | chains, one card or tensor split | chains, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
-| Images | with `--mmproj` | with `--mmproj` |
+| Images | with `--mmproj` | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (`--backend vulkan`) | one card; no image tower, no DFlash2 | one card or split by layers, K and V in RAM, steps of up to eight rows, the MTP block; no tensor split, DFlash2 or image tower ([hardware.md](hardware.md#vulkan)) |
 
@@ -55,7 +55,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | One RAM limit | `--ram` covers all page-locked memory; memory goes back when the machine needs it; a container's or systemd scope's limit is kept (cgroup v2 and v1) ([options.md](options.md#host-memory)) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a card that drives a display or that other programs use keeps a reserve ([hardware.md](hardware.md#vram)) |
 | Usage profile | a mixture fills its expert tiers at the start from a profile of use |
-| K and V in RAM | a mixture's K and V lie in page-locked RAM, on CUDA and Vulkan; the first pages stay in VRAM as far as the load measures that they pay |
+| K and V in RAM | a mixture's K and V lie in page-locked RAM, on CUDA and Vulkan; the first pages stay in VRAM as far as the load measures that they pay. A dense Qwen4 does the same: its first pages take the VRAM its weights leave, and `--ram` sets how long its context may be |
 | One expert pool | mixtures loaded together divide their expert tiers by recent use, each keeping its hot set ([options.md](options.md#several-models-at-once)) |
 
 ## API

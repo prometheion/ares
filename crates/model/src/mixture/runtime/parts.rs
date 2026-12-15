@@ -33,7 +33,7 @@ use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
 use super::{Qwen4Exp, pass, widest_rows};
-use crate::blocks::far::{FarPool, FarTotals};
+use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
@@ -612,7 +612,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             lent_at: build.lent_at.clone(),
             pass_rows: build.pass_rows,
             pass_sizes: std::mem::take(&mut build.pass_sizes),
-            far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
+            far: FarPools::new(
+                build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
+                ram.clone(),
+            ),
             far_totals: build.far_totals.iter().flatten().cloned().collect(),
             ordinals,
             log: self.log.clone(),

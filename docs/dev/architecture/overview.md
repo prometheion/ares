@@ -415,8 +415,30 @@ kernels run with less time between them: 0.95 to 1.27 us less a kernel on the RT
 - Making an instance can wait for the device to drain. The 27B's queued kernels need nothing
   from the host, so that is harmless there. A mixture's layers wait for experts the host
   brings, and as graphs they stood still in such a wait, also with the instance made on a
-  thread of its own while the host served the store. So mixtures launch kernel by kernel
-  (#219).
+  thread of its own while the host served the store.
+
+**A mixture's decode steps run their layers as CUDA graphs too** (#219, `mixture/part/graphs.rs`),
+on a part that routes alone (one device, or each device of a split by layers) for steps of up to
+`MAX_BATCH` rows; passes, wide steps, the tensor split's mixer and workers, a part with a profile
+and Vulkan launch kernel by kernel.
+
+- The layers are recorded in pieces of 1, 2, 4, then 8, and a piece begins at the layer whose
+  n-gram rows the host waits for. The lead (`LEAD_LAYERS`) holds back a piece as it held back a
+  layer.
+- A piece that no instance takes lets the device run empty first, the host serving the store
+  meanwhile (`Flow::enqueue_piece`): an instance is made only where no kernel waits for the host.
+  Updates never wait. The conductor's warm-up runs steps of one row and, where it measures the
+  prices of steps, of every row count a window can have before the first request, so the
+  instances of those shapes are made at load.
+- The router's event is recorded in the graph (`Event::record_in_graph`). What follows it on the
+  other streams, the copies of the route record and rows to the host and the predictions of the
+  next layers' experts, is enqueued behind the piece's launch (`Part::after_router`), and the
+  store sees a layer only once that is.
+- Bits: `qwen4exp_device`, `decode_layers_as_graphs_change_no_bits` (misses uploaded while
+  later pieces are recorded, steps of 8, 4 and 1 rows). `qwen4exp_run --graphs alternate`
+  launches and records the steps of one context in turn: recorded steps were 0.4 to 0.6 ms
+  faster than launched ones that missed alike (the 35B on the RTX 4070; "Decode layers as CUDA
+  graphs" in [`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 
 ### When a device fails
 

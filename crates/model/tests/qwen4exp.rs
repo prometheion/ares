@@ -606,6 +606,169 @@ fn a_layer_run_alone_gives_the_rows_of_the_window() {
     assert_eq!(bits(&input), bits(&window.trunk_out));
 }
 
+/// Rounding a part's activations as the integer weight kernels do (#183) moves that part's
+/// quantized products a little and nothing else: no part gives the exact bits, a part whose
+/// matrices are floats (here the head, F32) keeps them, and every part together stays near the
+/// exact logits.
+#[test]
+fn rounded_activations_move_the_quantized_products_of_their_part_only() {
+    use ares_model::qwen4exp::RoundedPart;
+    // A shape whose rows are whole groups of 32 values, its products quantized.
+    // (The shape of the device tests' made-up model.)
+    let shape = Shape {
+        n_layer: 4,
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        indexer_heads: 3,
+        indexer_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+        state_size: 128,
+        n_expert: 16,
+        n_expert_used: 3,
+        expert_ff: 64,
+        shared_ff: 64,
+        ..Shape::small()
+    };
+    let ngram = shape.ngram.as_ref().expect("the small shape has the n-gram layer");
+    assert!(ngram.layer < shape.n_layer);
+    let model =
+        Synthetic { shape, seed: 9, types: Types::Quantized, lazy_type: Some(GgmlType::IQ4_NL) };
+    let gguf = open("rounded", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    assert_eq!(weights.output.ty(), GgmlType::F32);
+    let toks = tokens(&model.shape, 13, 5);
+    let logits = |parts: &[RoundedPart]| {
+        let reference = Reference::new(&config, &weights).round_activations(parts);
+        let window =
+            reference.window(&SequenceState::new(&config), &toks, LogitRows::All).expect("window");
+        window.logits
+    };
+    let exact = logits(&[]);
+    for part in RoundedPart::ALL {
+        let rounded = logits(&[part]);
+        let same = bits(&rounded) == bits(&exact);
+        // The indexer's projections are BF16 here, as in the real files.
+        let float = matches!(part, RoundedPart::Head | RoundedPart::Indexer);
+        assert_eq!(same, float, "{part:?}");
+    }
+    let all = logits(&RoundedPart::ALL);
+    let (diff, norm) = all.iter().zip(&exact).fold((0.0f64, 0.0f64), |(d, n), (a, b)| {
+        (d + f64::from(a - b).powi(2), n + f64::from(*b).powi(2))
+    });
+    let error = (diff / norm).sqrt();
+    assert!(error > 0.0 && error < 5e-2, "{error:.2e}");
+}
+
+/// The made-up model of the runtime's tests (`qwen4exp_runtime.rs`, `gguf_path_of`) with the
+/// experts' gate and up in `gate_ty` and down in `down_ty`.
+fn runtime_model(seed: u64, gate_ty: GgmlType, down_ty: GgmlType) -> Vec<u8> {
+    use ares_model::qwen4exp::synthetic::NgramShape;
+    let shape = Shape {
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        indexer_heads: 3,
+        indexer_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+        state_size: 128,
+        n_expert: 48,
+        n_expert_used: 3,
+        expert_ff: (down_ty.block_values() as usize).max(64),
+        shared_ff: 64,
+        ngram: Some(NgramShape {
+            layer: 1,
+            ngram_size: 3,
+            heads_per_ngram: 4,
+            conv_kernel: 4,
+            eos_token: 7,
+            image_token: 9,
+            head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
+            spare_rows: 4,
+        }),
+        ..Shape::small()
+    };
+    Synthetic { shape, seed, types: Types::Shipped, lazy_type: Some(GgmlType::IQ4_NL) }
+        .bytes_with_experts(gate_ty, down_ty)
+}
+
+/// #168: the greedy answer of the reference that rounds the experts' activations as the
+/// decode kernels do, on the made-up models of
+/// `models_of_other_expert_types_answer_as_the_reference_in_every_placement` (the runtime's
+/// prompt of 200 tokens), judged along by the exact reference: how far behind its most likely
+/// token each token falls. Prints; a measurement.
+#[test]
+fn the_answers_of_a_reference_rounding_the_experts_judged_by_the_exact_one() {
+    use ares_model::qwen4exp::RoundedPart;
+    let prompt: Vec<u32> = Shape::small().tokens(200, 5).into_iter().map(|t| t % 80 + 10).collect();
+    for (gate_ty, down_ty) in [
+        (GgmlType::Q4_K, GgmlType::Q8_0),
+        (GgmlType::BF16, GgmlType::Q4_0),
+        (GgmlType::IQ3_S, GgmlType::IQ4_XS),
+        (GgmlType::Q5_1, GgmlType::TQ2_0),
+    ] {
+        let gguf =
+            open(&format!("judged-{gate_ty}-{down_ty}"), &runtime_model(1, gate_ty, down_ty));
+        let config = Config::from_gguf(&gguf).expect("config");
+        let weights = Weights::load(&gguf, &config).expect("weights");
+        let exact = Reference::new(&config, &weights).keep_residual(false);
+        let rounded = Reference::new(&config, &weights)
+            .keep_residual(false)
+            .round_activations(&[RoundedPart::Experts]);
+        let answer = |reference: &Reference<'_, '_>| {
+            let mut state = SequenceState::new(&config);
+            let window = reference.window(&state, &prompt, LogitRows::Last).expect("prompt");
+            reference.commit(&mut state, &window, prompt.len()).expect("commit");
+            let mut logits = window.logits_of(prompt.len() - 1).expect("logits").to_vec();
+            let mut tokens = Vec::new();
+            while tokens.len() < 16 {
+                let token = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map_or(0, |(t, _)| t as u32);
+                tokens.push(token);
+                let window = reference.window(&state, &[token], LogitRows::Last).expect("token");
+                reference.commit(&mut state, &window, 1).expect("commit");
+                logits = window.logits_of(0).expect("logits").to_vec();
+            }
+            tokens
+        };
+        let (want, got) = (answer(&exact), answer(&rounded));
+        // The rounded answer read by the exact reference, token by token.
+        let mut state = SequenceState::new(&config);
+        let all: Vec<u32> = prompt.iter().chain(&got).copied().collect();
+        let window = exact.window(&state, &all, LogitRows::All).expect("judged");
+        exact.commit(&mut state, &window, all.len()).expect("commit");
+        let behind: Vec<String> = (0..got.len())
+            .map(|i| {
+                let logits = window.logits_of(prompt.len() - 1 + i).expect("logits");
+                let best = logits.iter().copied().fold(f32::MIN, f32::max);
+                let rms = (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
+                    / logits.len() as f64)
+                    .sqrt();
+                format!("{:.3}", f64::from(best - logits[got[i] as usize]) / rms)
+            })
+            .collect();
+        eprintln!(
+            "JUDGED {gate_ty} and {down_ty}: exact {want:?}, rounded experts {got:?}, behind the \
+             exact reference's best by [{}] of the RMS",
+            behind.join(", ")
+        );
+    }
+}
+
 /// Writes the model as two files and returns the paths of the first and of the second.
 fn write_split(name: &str, model: &Synthetic, table: Option<GgmlType>) -> (PathBuf, PathBuf) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("q4-split-{name}"));

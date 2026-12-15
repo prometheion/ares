@@ -1220,6 +1220,9 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
+        // A qwen35 model's attention reads every cell: its K and V stay in VRAM.
+        pool_pages: 0,
+        near_pages: None,
     };
     let devices: Vec<Device> =
         args.devices.iter().map(|d| Device::open(*d, Wait::Block).expect("open device")).collect();

@@ -30,7 +30,7 @@ use ares_model::qwen4exp::device::{
 use ares_model::qwen4exp::reference::Observer;
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{
-    Config, Inputs, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
+    Config, Inputs, LogitRows, MtpState, MtpWeights, Reference, RoundedPart, SequenceState, Weights,
 };
 use ares_runtime::expert_store::Serve;
 use ares_runtime::testing::FaultWatch;
@@ -659,6 +659,21 @@ fn reference_answer_at(path: &std::path::Path, prompt: &[u32], n: usize) -> Vec<
 /// behind: 3.393 against 3.496, the third at 2.721, the RMS 1.455.)
 const LOGIT_ERROR: f64 = 4e-2;
 
+/// How many near ties ([`LOGIT_ERROR`]'s 0.13 of the RMS) a later token of an answer may fall
+/// behind the most likely one of the reference, exact or rounding as the kernels do (#168), where
+/// the prompt ran in wide steps or a pass layer by layer
+/// ([`assert_near_the_reference_after_drift`]; every other answer is held to one). The
+/// device's routers part from the reference's at near ties within the prompt (the first 3e-4 to
+/// 5e-4 of the RMS apart, `picks_that_are_not_the_references_are_near_ties`), and the rows after
+/// read other experts: a later token of the answer then lies further behind than one step's
+/// error, the more so the longer the prompt. The furthest seen (the RTX 4070 and RTX 3060,
+/// 2026-12-15, every test of this file once and the types' test 20 times): 0.301 behind the
+/// exact reference and 0.328 behind the rounding one (a prompt passed layer by layer, token 11),
+/// 0.244 and 0.183 (iq3_s and iq4_xs, token 10). The greedy answer of the made-up model of
+/// another seed has one token 0.625 behind and the other 15 from 1.45 to 5.0
+/// ([`the_judge_refuses_the_answer_of_another_model`]).
+const DRIFT: f64 = 3.0;
+
 /// [`LOGIT_ERROR`] for a draft of the MTP block: the block reads the residual after the model's
 /// last layer, whose difference from the reference's is that of every layer before it, and adds
 /// its own layer. Its first links fell up to 0.131 of the RMS behind the reference's draft at
@@ -666,64 +681,138 @@ const LOGIT_ERROR: f64 = 4e-2;
 /// tokens that were clearly worse fell 0.62 and more behind. 6e-2 lets a draft fall 0.19 behind.
 const MTP_LOGIT_ERROR: f64 = 6e-2;
 
-/// How many tokens of an answer whose prompt ran in wide steps are judged by the reference
-/// ([`assert_near_the_reference`]): the first two, as many as these tests counted before
-/// (#158). Judged over all 16 tokens, answers of
-/// `models_of_other_expert_types_answer_as_the_reference_in_every_placement` fall beyond a
-/// near tie later on, and not through the CPU's share of the misses (2026-12-04, RTX 4070 and
-/// RTX 3060, five runs a placement and type): with every miss uploaded (`Serve::Stream`) as
-/// with the CPU's share, bf16 and q4_0 gave a third token 0.23 of the RMS behind the
-/// reference's in most runs and q4_K and q8_0 a tenth 0.69 behind in some. In steps of eight
-/// rows (the decode kernels) every run gave the same tokens in every placement, bf16 and q4_0
-/// the reference's, but q4_K and q8_0 a 15th token 0.50 behind in every run. Whether these
-/// are near ties of the routers that the bound of one layer's residual does not cover, or an
-/// error of a kernel, is not decided yet (#158).
-const WIDE_JUDGED: usize = 2;
-
 /// Fails the test unless `answer`, the greedy tokens an engine wrote after `prompt` on the
 /// made-up model in the file at `path`, is what the CPU reference writes up to near ties: the
 /// reference reads the prompt and then the answer's own tokens, and each token of the answer
 /// must be the reference's most likely one at its row or a near tie of it
 /// ([`is_near_best`] at [`LOGIT_ERROR`]). The device's arithmetic is not the reference's, and a
 /// made-up model has near ties that the difference flips, after which the two texts part;
-/// read along the answer, the reference judges every token of it all the same. Says how far
-/// the token furthest behind is.
+/// read along the answer, the reference judges every token of it all the same.
+///
+/// Says how far the token furthest behind is. For an answer whose prompt ran in wide steps or a
+/// pass layer by layer, see [`assert_near_the_reference_after_drift`].
 fn assert_near_the_reference(what: &str, path: &std::path::Path, prompt: &[u32], answer: &[u32]) {
+    if let Err(e) = judge(what, path, prompt, answer, false) {
+        panic!("{e}");
+    }
+}
+
+/// [`assert_near_the_reference`] for an answer whose prompt ran in wide steps or was passed layer
+/// by layer: a token also passes where the reference, exact or rounding the activations of its
+/// products as the decode kernels do (`Reference::round_activations`, #168), has it within
+/// [`DRIFT`] near ties. Read along a long prompt, the routers' near ties that the rounding flips
+/// move a later row's logits further than one step's error. Every other answer is held to one
+/// near tie of the exact reference, so that a fault of decode or of the error paths that moves a
+/// token past it still fails.
+fn assert_near_the_reference_after_drift(
+    what: &str,
+    path: &std::path::Path,
+    prompt: &[u32],
+    answer: &[u32],
+) {
+    if let Err(e) = judge(what, path, prompt, answer, true) {
+        panic!("{e}");
+    }
+}
+
+/// [`assert_near_the_reference`]'s judgement, or with `drifts`
+/// [`assert_near_the_reference_after_drift`]'s: the first token that is no near tie, by name.
+fn judge(
+    what: &str,
+    path: &std::path::Path,
+    prompt: &[u32],
+    answer: &[u32],
+    drifts: bool,
+) -> Result<(), String> {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
-    let reference = Reference::new(&c, &w);
-    let mut state = SequenceState::new(&c);
-    let window = reference.window(&state, prompt, LogitRows::Last).unwrap();
-    reference.commit(&mut state, &window, prompt.len()).unwrap();
-    let mut logits = window.logits_of(prompt.len() - 1).unwrap().to_vec();
-    let (mut worst, mut at) = (0.0f64, 0);
-    for (i, &token) in answer.iter().enumerate() {
-        let behind = behind_the_best(&logits, token);
-        if behind > worst {
-            (worst, at) = (behind, i);
+    let all: Vec<u32> = prompt.iter().chain(answer).copied().collect();
+    // How far each token of the answer is behind the most likely one of `reference`, read along.
+    let behind = |reference: Reference<'_, '_>| -> Vec<(f64, u32)> {
+        let window = reference
+            .keep_residual(false)
+            .window(&SequenceState::new(&c), &all, LogitRows::All)
+            .unwrap();
+        (0..answer.len())
+            .map(|i| {
+                let logits = window.logits_of(prompt.len() - 1 + i).unwrap();
+                let best = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1));
+                (behind_the_best(logits, answer[i]), best.map_or(0, |(t, _)| t as u32))
+            })
+            .collect()
+    };
+    let exact = behind(Reference::new(&c, &w));
+    // Without drift a token is judged by the exact reference alone, at one near tie.
+    let rounded = if drifts {
+        behind(Reference::new(&c, &w).round_activations(&RoundedPart::ALL))
+    } else {
+        exact.clone()
+    };
+    let bound = 3.0 * LOGIT_ERROR + 1e-2;
+    let drifted = if drifts { DRIFT * bound } else { bound };
+    let (mut worst, mut at, mut by_rounding) = (0.0f64, 0, 0);
+    for (i, (&token, (&(exact, best), &(rounded, rounded_best)))) in
+        answer.iter().zip(exact.iter().zip(&rounded)).enumerate()
+    {
+        if exact > worst {
+            (worst, at) = (exact, i);
         }
-        let best = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(t, _)| t);
-        let best = best.unwrap_or(0);
-        assert!(
-            is_near_best(token, &logits, LOGIT_ERROR),
-            "{what}: token {i} of {answer:?} is {token}, which the reference has at {} (its most \
-             likely, {best}, at {}: {behind:.3} of the RMS behind, a near tie is up to {:.3})",
-            logits[token as usize],
-            logits[best],
-            3.0 * LOGIT_ERROR + 1e-2,
-        );
-        if i + 1 < answer.len() {
-            let window = reference.window(&state, &[token], LogitRows::Last).unwrap();
-            reference.commit(&mut state, &window, 1).unwrap();
-            logits = window.logits_of(0).unwrap().to_vec();
+        if exact > bound {
+            by_rounding += 1;
+        }
+        if exact > bound && exact.min(rounded) > drifted {
+            return Err(format!(
+                "{what}: token {i} of {answer:?} is {token}, which the reference has {exact:.3} of \
+                 the RMS behind its most likely, {best}, and the reference rounding as the \
+                 kernels do {rounded:.3} behind its {rounded_best} (a near tie is up to \
+                 {bound:.3}, after drift {drifted:.3})"
+            ));
         }
     }
     eprintln!(
-        "TIE {what}: every token of {} is the reference's most likely one or a near tie; the \
-         furthest behind is token {at}, {worst:.3} of the RMS",
-        answer.len()
+        "TIE {what}: every token of {} is the reference's most likely one or a near tie ({} only \
+         of the reference rounding as the kernels do); the furthest behind the reference's is \
+         token {at}, {worst:.3} of the RMS",
+        answer.len(),
+        by_rounding,
     );
+    Ok(())
+}
+
+/// The judge of [`assert_near_the_reference`] refuses the answer of another model (on the host):
+/// the greedy answer of the made-up model of another seed is no answer of this one up to near
+/// ties, by the exact reference nor by the one rounding as the kernels do; the model's own
+/// greedy answer is.
+#[test]
+fn the_judge_refuses_the_answer_of_another_model() {
+    let prompt = prompt(40, 5);
+    let (ours, theirs) = (
+        gguf_path_of(1, GgmlType::Q4_K, GgmlType::Q8_0),
+        gguf_path_of(2, GgmlType::Q4_K, GgmlType::Q8_0),
+    );
+    let greedy = |path: &std::path::Path| reference_answer_at(path, &prompt, 16);
+    judge("its own answer", &ours, &prompt, &greedy(&ours), true).unwrap();
+    let error = judge("another model's", &ours, &prompt, &greedy(&theirs), true).unwrap_err();
+    assert!(error.contains("another model's: token"), "{error}");
+    // How far each token of the other model's answer lies behind the rounding reference's.
+    let theirs = greedy(&theirs);
+    let gguf = Gguf::open(&ours).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let all: Vec<u32> = prompt.iter().chain(&theirs).copied().collect();
+    let window = Reference::new(&c, &w)
+        .round_activations(&RoundedPart::ALL)
+        .window(&SequenceState::new(&c), &all, LogitRows::All)
+        .unwrap();
+    let mut behind: Vec<f64> = (0..theirs.len())
+        .map(|i| behind_the_best(window.logits_of(prompt.len() - 1 + i).unwrap(), theirs[i]))
+        .collect();
+    behind.sort_by(f64::total_cmp);
+    eprintln!("REFUSED another model's tokens behind the rounding reference's: {behind:.3?}");
+    // 2026-12-15: the nearest 0.625, the next 1.447; [`DRIFT`] lets a token fall 0.39 behind.
+    let drifted = DRIFT * (3.0 * LOGIT_ERROR + 1e-2);
+    assert!(behind[1] > 2.0 * drifted, "{behind:.3?}");
 }
 
 /// How many chains of `chains` drafted along the first `judged` tokens of `answer`, written after
@@ -1083,7 +1172,7 @@ fn k_and_v_beyond_vram_change_no_token() {
             leading(&lent[0], &lent[1])
         );
         let what = format!("{placement:?}, lent steps");
-        assert_near_the_reference(&what, &lending, &prompt, &lent[0][..WIDE_JUDGED]);
+        assert_near_the_reference_after_drift(&what, &lending, &prompt, &lent[0]);
         assert_eq!(lent[1], lent[0], "{placement:?}: lent steps with K and V beyond VRAM");
         // The session with its pages beyond the first in RAM says what the session says.
         let want = session_answer(1, placement, &prompt, 24);
@@ -1208,11 +1297,11 @@ fn a_prompt_read_in_wide_steps_gives_the_reference_answer() {
         );
         assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
         assert!(wide.missing > 0, "{placement:?}: no expert was fetched");
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}"),
             &gguf_path(1),
             &prompt,
-            &got[..WIDE_JUDGED],
+            &got,
         );
     }
 }
@@ -1238,11 +1327,11 @@ fn a_wide_step_scores_its_rows_a_few_hundred_at_a_time() {
             leading(&got, &reference)
         );
         assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}"),
             &gguf_path(1),
             &prompt,
-            &got[..WIDE_JUDGED],
+            &got,
         );
     }
 }
@@ -1294,17 +1383,17 @@ fn a_prompt_read_alone_runs_on_vram_the_expert_slots_lend() {
             "{placement:?}: {} loans",
             stats.scratch_loans
         );
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}, lent"),
             &path,
             &prompt,
-            &lent[..WIDE_JUDGED],
+            &lent,
         );
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}, after the loan"),
             &path,
             &prompt,
-            &again[..WIDE_JUDGED],
+            &again,
         );
     }
 }
@@ -1398,17 +1487,17 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
             );
             assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
             let what = format!("{placement:?}, own {own}");
-            assert_near_the_reference(
+            assert_near_the_reference_after_drift(
                 &format!("{what}, passed"),
                 &path,
                 &prompt,
-                &passed[..WIDE_JUDGED],
+                &passed,
             );
-            assert_near_the_reference(
+            assert_near_the_reference_after_drift(
                 &format!("{what}, after the pass"),
                 &path,
                 &prompt,
-                &again[..WIDE_JUDGED],
+                &again,
             );
         }
     }
@@ -1453,12 +1542,12 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
                 leading(again, &reference),
             );
             let what = format!("{placement:?}, own {own}");
-            assert_near_the_reference(&format!("{what}, far"), &path, &prompt, &far[..WIDE_JUDGED]);
-            assert_near_the_reference(
+            assert_near_the_reference_after_drift(&format!("{what}, far"), &path, &prompt, far);
+            assert_near_the_reference_after_drift(
                 &format!("{what}, from the cache"),
                 &path,
                 &prompt,
-                &again[..WIDE_JUDGED],
+                again,
             );
         }
     }
@@ -1498,11 +1587,11 @@ fn a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy() {
             leading(&answers[1], &answers[0]),
             answers[0].len()
         );
-        assert_near_the_reference(
+        assert_near_the_reference_after_drift(
             &format!("{placement:?}, a short turn after far pages"),
             &path,
             &turn,
-            &answers[1][..WIDE_JUDGED],
+            &answers[1],
         );
     }
 }
@@ -2571,7 +2660,7 @@ fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
         );
         assert!(saved.checkpoints_saved >= 2, "{placement:?}: no checkpoint inside the pass");
         assert!(counters.checkpoints_restored >= 1, "{placement:?}: nothing was restored");
-        assert_near_the_reference(&format!("{placement:?}"), &path, &later, &again[..WIDE_JUDGED]);
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &later, &again);
     }
 }
 
@@ -2617,7 +2706,7 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
         assert_eq!(restores, 1, "{placement:?}: the end state is restored");
         let replayed = counters.replay_rows - saved.replay_rows;
         assert_eq!(replayed, 0, "{placement:?}: nothing is replayed");
-        assert_near_the_reference(&format!("{placement:?}"), &path, &next, &again[..WIDE_JUDGED]);
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &next, &again);
     }
 }
 
@@ -2705,9 +2794,11 @@ fn start_lending(
 /// Models whose experts are stored in other weight types than the real file's, through the
 /// runtime in every placement: a prompt read in wide steps (the many-row kernels of the
 /// types, with experts fetched) and the tokens after it (the decode kernels), against the
-/// CPU reference of the model. The first tokens of the answer ([`WIDE_JUDGED`]) are judged up
-/// to near ties ([`assert_near_the_reference`]): two runs are not bit-equal (#73), and a count
-/// of tokens equal to the reference's failed at a near tie of the second token (#158).
+/// CPU reference of the model. Every token of the answer is judged up to near ties
+/// ([`assert_near_the_reference`]): two runs are not bit-equal (#73), and a count of tokens
+/// equal to the reference's failed at a near tie of the second token (#158). Where the answers
+/// part from the reference's, the routers picked at near ties along the prompt (#168,
+/// `qwen4exp_device`'s `picks_that_are_not_the_references_are_near_ties`).
 #[test]
 fn models_of_other_expert_types_answer_as_the_reference_in_every_placement() {
     if !enabled() {
@@ -2734,7 +2825,7 @@ fn models_of_other_expert_types_answer_as_the_reference_in_every_placement() {
             );
             assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
             let what = format!("{gate_ty} and {down_ty}, {placement:?}");
-            assert_near_the_reference(&what, &path, &prompt, &got[..WIDE_JUDGED]);
+            assert_near_the_reference_after_drift(&what, &path, &prompt, &got);
         }
     }
 }

@@ -77,6 +77,10 @@ impl crate::Device<Cuda> for ares_cuda::Device {
         Ok(ares_cuda::Device::room(self)?)
     }
 
+    fn room_of_whole(&self) -> Result<u64> {
+        Ok(ares_cuda::Device::room_of_whole(self)?)
+    }
+
     fn host(&self) -> crate::HostDevice {
         crate::HostDevice::Cuda(self.clone())
     }
@@ -157,6 +161,10 @@ impl crate::Event<Cuda> for ares_cuda::Event {
 
     fn record(&self, stream: &ares_cuda::Stream) -> Result<()> {
         Ok(ares_cuda::Event::record(self, stream)?)
+    }
+
+    fn record_in_graph(&self, stream: &ares_cuda::Stream) -> Result<()> {
+        Ok(ares_cuda::Event::record_in_graph(self, stream)?)
     }
 
     fn is_done(&self) -> Result<bool> {

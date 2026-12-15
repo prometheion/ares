@@ -10,7 +10,7 @@ Ares runs two model architectures from GGUF files. A model's id is one of:
 | `general.architecture` | Models | Kind |
 | --- | --- | --- |
 | `qwen35` | Qwen3.8 27B; Qwen3.5 (the tests use the small Qwen3.5 0.8B) | dense, with its MTP block; all of it on the devices |
-| `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD |
+| `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp"), and so is a
 file that names none. A split model loads from any of its parts.
@@ -337,8 +337,8 @@ RadixArk states no licence for its drafter, so `--drafters dflash` fetches none 
 ## Images
 
 `--mmproj <FILE>` names the model's projector: the `mmproj` GGUF (architecture `clip`) beside the
-model file. The projector of another model is refused. Without it, a request with an image is
-refused. Images come as data URLs in all three API styles ([api.md](api.md#images),
+model file. Every model above reads images, a dense Qwen4 too. The projector of another model is
+refused. Without it, a request with an image is refused. Images come as data URLs in all three API styles ([api.md](api.md#images),
 [options.md](options.md#images)).
 
 ## What was run

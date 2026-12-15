@@ -12,12 +12,13 @@
 //! ```sh
 //! cargo run --release -p ares-cuda --example qsa_select_bench -- \
 //!     [--device N] [--cells 131072,393216,786432] [--rows 1,4] [--shape 4x128] \
-//!     [--top-k 2048] [--layers 10]
+//!     [--top-k 2048] [--layers 10] [--keys f32|f16]
 //! ```
 //!
 //! `--shape` is the indexer's query heads and key values (the 35B's 4 x 128 by default;
 //! transformers' default for a dense Qwen4 is 16 x 256). The rows are the last cells of the
-//! sequence.
+//! sequence. `--keys` is the format of the pooled keys (f32, as the engine keeps them, unless
+//! given).
 
 use ares_cuda::{
     AttnRow, Device, DeviceBuffer, Event, IndexerShape, KeyFormat, Q4Kernels, Result,
@@ -34,6 +35,7 @@ fn main() -> Result<()> {
     let mut shape = (4u32, 128u32);
     let mut top_k = 2048u32;
     let mut layers = 10usize;
+    let mut keys = KeyFormat::F32;
     let mut args = std::env::args().skip(1);
     let list = |value: String| -> Vec<u32> {
         value.split(',').map(|v| v.parse().expect("a list of numbers")).collect()
@@ -47,6 +49,13 @@ fn main() -> Result<()> {
             }
             "--top-k" => top_k = args.next().expect("--top-k").parse().expect("--top-k"),
             "--layers" => layers = args.next().expect("--layers").parse().expect("--layers"),
+            "--keys" => {
+                keys = match args.next().expect("--keys needs a value").as_str() {
+                    "f32" => KeyFormat::F32,
+                    "f16" => KeyFormat::F16,
+                    other => panic!("--keys {other}: f32 or f16"),
+                }
+            }
             "--shape" => {
                 let value = args.next().expect("--shape needs a value");
                 let v: Vec<u32> = value.split('x').map(|v| v.parse().expect("--shape")).collect();
@@ -60,14 +69,25 @@ fn main() -> Result<()> {
         let device = Device::open(info.ordinal, Wait::Spin)?;
         let kernels = Q4Kernels::load(&device)?;
         println!(
-            "CUDA{} {} ({} multiprocessors), {} heads of {}, top_k {top_k}, {layers} layers",
+            "CUDA{} {} ({} multiprocessors), {} heads of {}, top_k {top_k}, {layers} layers, keys \
+             {keys:?}",
             info.ordinal, info.name, info.multiprocessors, shape.n_head, shape.key_dim
         );
         for &n in &cells {
-            bench(&device, &kernels, shape, n, &rows, layers)?;
+            bench(&device, &kernels, shape, keys, n, &rows, layers)?;
         }
     }
     Ok(())
+}
+
+/// The values as f16, in a buffer of the device: a pool of f16 keys, whose slots are half those
+/// of f32 keys.
+fn halves(device: &Device, values: &[f32]) -> Result<DeviceBuffer> {
+    let bytes: Vec<u8> =
+        values.iter().flat_map(|v| ares_quant::f32_to_f16(*v).to_le_bytes()).collect();
+    let buffer = DeviceBuffer::new(device, bytes.len() as u64)?;
+    buffer.write(0, &bytes)?;
+    Ok(buffer)
 }
 
 fn floats(device: &Device, values: &[f32]) -> Result<DeviceBuffer> {
@@ -81,6 +101,7 @@ fn bench(
     device: &Device,
     kernels: &Q4Kernels,
     shape: IndexerShape,
+    keys: KeyFormat,
     cells: u32,
     rows: &[u32],
     layers: usize,
@@ -91,6 +112,7 @@ fn bench(
     let n_blocks = cells as usize / block;
     let entries = (cells as usize).div_ceil(128);
     let slot_bytes = shape.key_slot_bytes(KeyFormat::F32) as usize;
+    let half = matches!(keys, KeyFormat::F16);
     // One key pool per layer, its slots in order; keys of a spread of norms, so that the scores
     // spread as a model's do.
     let mut pools = Vec::new();
@@ -102,7 +124,7 @@ fn bench(
                 *v = rng.unit() * scale;
             }
         }
-        pools.push(floats(device, &pool)?);
+        pools.push(if half { halves(device, &pool)? } else { floats(device, &pool)? });
     }
     let slots: Vec<u32> = (0..entries as u32).collect();
     let table_bytes: Vec<u8> = slots.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -135,7 +157,7 @@ fn bench(
                     kernels.block_scores(
                         &stream,
                         shape,
-                        KeyFormat::F32,
+                        keys,
                         attn.ptr(),
                         u.ptr(),
                         table.ptr(),

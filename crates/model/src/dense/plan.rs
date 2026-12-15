@@ -21,6 +21,7 @@ use ares_runtime::Split;
 
 use super::part::{
     Options, attention_state_bytes, block_input_bytes, block_rows, exact_bytes, page_bytes,
+    page_parts,
 };
 use super::placement::{
     Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes, stream_mixer_bytes,
@@ -39,8 +40,12 @@ pub struct Footprint {
     pub step: u64,
     /// The recurrent state of one sequence.
     pub per_sequence: u64,
-    /// One page of K and V.
+    /// One page of K and V, with the indexer's pooled keys and scores of the page where the
+    /// attention has an indexer.
     pub per_page: u64,
+    /// Of [`Footprint::per_page`], the K and V alone: what a page beyond VRAM keeps in host
+    /// memory instead ([`super::Options::near_pages`]); the rest stays in VRAM for every page.
+    pub per_page_kv: u64,
     /// The exact K/V entries of the formats with a tile mean, for the
     /// sequences that run at once: a pool of its own, whatever the context.
     pub exact: u64,
@@ -132,9 +137,17 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         &self.shape
     }
 
-    /// The model's tensors by role.
-    pub(super) fn tensors(&self) -> &Tensors<'a> {
-        &self.tensors
+    /// The page-locked RAM the token embedding table takes under `placement`: the table and the
+    /// rows of a step of `options.max_rows` where the device that embeds keeps fewer than all
+    /// rows ([`Placement::stages_rows`]), else nothing. The model's own count
+    /// (`ares_runtime::Model::pinned_ram` without the image tower), known before it is built, so
+    /// the plan of a context whose K and V lie in RAM leaves it out.
+    pub fn pinned_table(&self, placement: &Placement, options: &Options) -> u64 {
+        if !placement.stages_rows(&self.shape) {
+            return 0;
+        }
+        let table = super::load::table_shape(&self.tensors.embedding);
+        table.bytes() + crate::blocks::rows::Stage::locked_bytes(&table, options.max_rows)
     }
 
     /// Where `spread` puts the weights, with the drafter where the model
@@ -311,6 +324,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                     per_sequence,
                     per_page: page_bytes(c, placement, index, options)
                         + scores_per_page(c, placement, index, options),
+                    per_page_kv: page_parts(c, placement, index, options).0,
                     exact: exact_bytes(c, placement, index, options, parallel),
                 }
             })
