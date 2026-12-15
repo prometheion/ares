@@ -259,6 +259,9 @@ pub(crate) struct Inner {
     submit_ns: AtomicU64,
     host_waits: AtomicU64,
     host_wait_ns: AtomicU64,
+    /// Pipelines made for the device and the nanoseconds the driver took to make them.
+    pipelines: AtomicU64,
+    pipeline_ns: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -448,6 +451,8 @@ impl Device {
             submit_ns: AtomicU64::new(0),
             host_waits: AtomicU64::new(0),
             host_wait_ns: AtomicU64::new(0),
+            pipelines: AtomicU64::new(0),
+            pipeline_ns: AtomicU64::new(0),
         }));
         let mut open = lock(&OPEN);
         open.retain(|d| d.strong_count() > 0);
@@ -481,6 +486,20 @@ impl Device {
     /// Whether streams made now take a profile ([`Device::profile_streams`]).
     pub(crate) fn profiled(&self) -> bool {
         self.0.profiled.load(Ordering::Relaxed)
+    }
+
+    /// The pipelines of kernels made for the device since it was opened, and the time the
+    /// driver took to make them: on a first start it compiles each, which takes minutes for the
+    /// kernels of a model on some drivers; later starts take them from the driver's cache on
+    /// disk (#345).
+    pub fn pipelines_made(&self) -> (u64, std::time::Duration) {
+        let ns = self.0.pipeline_ns.load(Ordering::Relaxed);
+        (self.0.pipelines.load(Ordering::Relaxed), std::time::Duration::from_nanos(ns))
+    }
+
+    pub(crate) fn count_pipeline(&self, took: std::time::Duration) {
+        self.0.pipelines.fetch_add(1, Ordering::Relaxed);
+        self.0.pipeline_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// The device's submissions to its queue and host waits for a timeline, with the host's

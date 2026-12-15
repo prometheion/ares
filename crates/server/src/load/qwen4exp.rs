@@ -301,6 +301,7 @@ where
         prices_later: true,
     };
     let runtime = start::start(&model, devices, options, site, &budget, engine, template, begun)?;
+    super::devices::log_pipelines(&held);
     log_steps_taken(&model, own_rows, max_rows, pass_rows);
     log_started(&runtime, budget.ssd.as_ref(), &model.drafters());
     fill_tiers(&runtime, &model, &name, stop)?;

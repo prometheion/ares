@@ -323,11 +323,13 @@ impl Module {
         if device.0.pipeline_stats.is_some() {
             info = info.flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR);
         }
+        let begun = std::time::Instant::now();
         // SAFETY: the module and layout are alive; the specialization data outlives the call.
         let pipelines = unsafe {
             device.raw().create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
         }
         .map_err(|(_, code)| Error::vk("vkCreateComputePipelines", code))?;
+        device.count_pipeline(begun.elapsed());
         if let Some(stats) = &device.0.pipeline_stats {
             print_pipeline_stats(stats, pipelines[0], name);
         }

@@ -301,6 +301,7 @@ pub(super) fn load<A: DenseArchitecture>(
             start::start(&model, devices, options, site, &budget, engine, template, begun)?
         }
     };
+    super::devices::log_pipelines(&held);
     log_started(&runtime, budget.ssd.as_ref(), &ares_runtime::Model::drafters(&*model));
     log_taken(&model, &held, &footprint, parallel, pages)?;
     match near.pages {
