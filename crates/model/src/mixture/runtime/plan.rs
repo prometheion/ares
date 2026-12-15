@@ -107,7 +107,7 @@ pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -
 /// What a DFlash drafter of `dflash` on a device of its own (`--draft-device`) takes of the
 /// bytes for expert slots on the device with the head, for the plan of the context: the rows
 /// of its taps of a step that may run as recorded graphs, a piece of a wider step's tap
-/// ([`crate::pipeline::dflash::Hooks::away`]), and a margin of 32 MiB for the kernels and the
+/// (`pipeline::dflash::Hooks::away`), and a margin of 32 MiB for the kernels and the
 /// lanes to the drafter's device. 10.4 MiB and the margin for Flash-Next's drafter (five taps
 /// of 2 560 values).
 pub fn away_bytes(dflash: &crate::dflash::File) -> u64 {
