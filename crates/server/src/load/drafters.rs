@@ -46,7 +46,7 @@ use super::acceptance::Measured;
 use super::{LoadError, Loaded, VRAM_HEADROOM, acceptance, refuse};
 use crate::models::{Drafting, LeftOut};
 use crate::names;
-use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
+use crate::plan::{Backend, DraftDevice, Drafter, LoadOptions, SplitKind};
 
 /// The directory of the drafters in the models directory, and in it the one of their downloads.
 const DRAFTERS: &str = "drafters";
@@ -963,6 +963,9 @@ struct Plan {
     /// The MTP block of a mixture that drafts by default, whose speed is to be measured against
     /// the model without it: its files and the setup ([`setup`]).
     weigh: Option<(Files, String)>,
+    /// The DFlash drafter of a mixture whose load leaves a device unused, whose device is to be
+    /// measured ([`away::weigh`]): its files, the setup and the device.
+    weigh_device: Option<(Files, String, u32)>,
     /// The drafters whose verdict held for this setup is tried again ([`state`]), and whether each
     /// is settled (loaded as it is, with no choice): its verdict goes once it loads.
     retried: Vec<(Files, bool)>,
@@ -1030,6 +1033,7 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
             settled: others,
             open: Vec::new(),
             weigh: None,
+            weigh_device: None,
             retried: Vec::new(),
             left_out: Vec::new(),
             as_is: true,
@@ -1045,6 +1049,7 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
         settled: others,
         open: Vec::new(),
         weigh: None,
+        weigh_device: None,
         retried: Vec::new(),
         left_out: Vec::new(),
         as_is: false,
@@ -1081,6 +1086,15 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
                 None if mode == Mode::Decide => plan.weigh = files.ok().map(|files| (files, setup)),
                 None => {}
             }
+        }
+        // The DFlash drafter of a mixture where the load leaves a device unused: its device as
+        // kept for this setup, or measured.
+        if mixture
+            && wanted.kind == Kind::Dflash
+            && options.draft_device.is_none()
+            && let Some(ordinal) = away::free_device(options)
+        {
+            device_of_dflash(options, &gguf, &wanted, ordinal, mode, &mut plan);
         }
         if let Some(said) = older_block(options, &gguf, &wanted) {
             tracing::warn!("{said}");
@@ -1127,6 +1141,37 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     Ok(Some(plan))
 }
 
+/// The device of the DFlash drafter `wanted` of a mixture whose load with `options` leaves CUDA
+/// device `ordinal` unused: the verdict kept for this setup goes into the plan's options, or
+/// the plan measures it ([`away::weigh`]).
+fn device_of_dflash(
+    options: &LoadOptions,
+    gguf: &Gguf,
+    wanted: &Wanted,
+    ordinal: u32,
+    mode: Mode,
+    plan: &mut Plan,
+) {
+    let setup = setup(options);
+    let Ok(files) = names::dir(options).and_then(|dir| Files::of(&dir, gguf, wanted, options))
+    else {
+        return;
+    };
+    match away::kept(&files, &setup) {
+        Some(Some(device)) if device == ordinal => {
+            tracing::info!(
+                "drafter dflash: it runs on CUDA{device}, a device the model does not use, as the \
+                 first load with these devices and options measured ({})",
+                files.by_setup(&setup, "device").display()
+            );
+            plan.options.draft_device = Some(DraftDevice::Own(device, None));
+        }
+        Some(None) => {}
+        _ if mode == Mode::Decide => plan.weigh_device = Some((files, setup, ordinal)),
+        _ => {}
+    }
+}
+
 /// Loads a model with each of its drafters as chosen before, or chosen now; `one` loads it as its
 /// options say, and `rooms` reads what its devices hold ([`super::vram::rooms`]), against which a
 /// failed load is blamed ([`Blame`]). The model says what it drafts with and what was left out
@@ -1139,8 +1184,16 @@ pub(super) fn load(
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
     let named = options.drafters.as_ref().is_some_and(|list| !list.is_empty());
-    let Some(Plan { options, mut settled, open, weigh, retried, mut left_out, as_is }) =
-        plan(options, mode, stop)?
+    let Some(Plan {
+        options,
+        mut settled,
+        open,
+        weigh,
+        weigh_device,
+        retried,
+        mut left_out,
+        as_is,
+    }) = plan(options, mode, stop)?
     else {
         return one(options);
     };
@@ -1156,6 +1209,15 @@ pub(super) fn load(
                 weigh_block(loaded, &options, &settled, &files, &setup, stop, one)
             }
             _ => Ok((loaded, None)),
+        })
+        .and_then(|(loaded, out)| match weigh_device {
+            Some((files, setup, ordinal))
+                if out.is_none() && settled.iter().any(|d| name_of(d) == Kind::Dflash.name()) =>
+            {
+                let with = with(&options, settled.clone());
+                away::weigh(loaded, &with, ordinal, &files, &setup, stop, one).map(|l| (l, out))
+            }
+            _ => Ok((loaded, out)),
         });
     let (loaded, active) = match loaded {
         // Another model of this server makes room, and a stop loads nothing.
@@ -1695,5 +1757,6 @@ impl Trial for Real<'_> {
     }
 }
 
+mod away;
 #[cfg(test)]
 mod tests;
