@@ -293,6 +293,19 @@ impl RamLevel {
         self.order.first().map(|(class, _, item, hash)| (*class, *item, *hash))
     }
 
+    /// The page that goes first of those that go for nothing (the devices or the drive hold it
+    /// too, or it is not worth writing) and that carry no checkpoint.
+    pub fn first_free_page(&self) -> Option<ChainHash> {
+        self.order
+            .iter()
+            .take_while(|(class, ..)| *class != Class::Dirty)
+            .find(|(_, _, item, hash)| {
+                *item == Item::Page
+                    && self.entries.get(hash).is_some_and(|entry| entry.checkpoint.is_none())
+            })
+            .map(|(.., hash)| *hash)
+    }
+
     /// The checkpoint that goes first.
     pub fn first_checkpoint(&self) -> Option<ChainHash> {
         self.checkpoint_order.first().map(|key| key.3)

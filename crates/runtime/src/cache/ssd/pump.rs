@@ -11,6 +11,7 @@ impl Cache {
         !self.leaving.is_empty()
             || !self.states_out.is_empty()
             || self.ssd.as_ref().is_some_and(Ssd::busy)
+            || self.far_writes_waiting
     }
 
     /// What the level on SSD has done, when there is one.
@@ -216,6 +217,12 @@ impl Cache {
                 let ok = done.bytes.is_some();
                 let away = ram.get(done.hash).is_some_and(|entry| entry.parts.is_none());
                 if !away {
+                    // A page of the devices written ahead ([`Cache::write_far_ahead`]): one that
+                    // cannot be written goes for nothing and is not tried again. One the budget
+                    // kept from the drive is not due while it is spent.
+                    if !ok && !done.over_budget {
+                        self.far_unwritable.insert(done.hash);
+                    }
                     ram.recycle(done.parts);
                     return;
                 }
@@ -382,6 +389,7 @@ impl Cache {
         }
         self.clean_ahead();
         self.settle_leaving(pool, exec);
+        self.write_far_ahead(pool, exec);
     }
 
     /// One round of [`Cache::pump`] with a level on SSD: what the readers

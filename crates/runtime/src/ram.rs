@@ -69,6 +69,23 @@ use crate::error::RuntimeError;
 use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
 
+/// The conversation whose K and V beyond VRAM rank above the tier of experts (#246), as the
+/// prompt cache chose it among the requests that ended last (#332): the one that holds the
+/// most of its text in the cache for how many requests ended after it, so that a short side
+/// request does not displace a long history and a conversation the client went on with takes
+/// the rank after a few turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptConversation {
+    /// The request's number among those that ended: names the conversation in the log.
+    pub request: u64,
+    /// The cells of its text the cache holds, on the devices and beyond.
+    pub cells: u64,
+    /// How many requests ended after it.
+    pub requests_after: u64,
+    /// Of how many recent requests it was chosen.
+    pub among: usize,
+}
+
 /// Who holds the engine's page-locked memory, by rank: what the executor
 /// cannot run without and the K/V of running sequences beyond VRAM first,
 /// then the tier of experts (a step that misses an expert waits for the
@@ -95,6 +112,8 @@ struct Books {
     /// 2026-12-09 (#246) ranks them above the tier of experts, so its next turn resumes from the
     /// cache. They count like the K/V of running sequences: in neither share of the elastic users.
     context_kept: u64,
+    /// Which conversation that is and why ([`PinnedRam::set_kept_conversation`]).
+    kept_conversation: Option<KeptConversation>,
     /// The prompt cache in RAM: checkpoints of recurrent state and pages.
     cache: u64,
     /// The bytes of `cache` that are pages; the rest are checkpoints.
@@ -460,6 +479,7 @@ impl PinnedRam {
             context_target: 0,
             context_cached: 0,
             context_kept: 0,
+            kept_conversation: None,
             cache: 0,
             pages: 0,
             experts: 0,
@@ -584,6 +604,17 @@ impl PinnedRam {
     /// tier of experts ([`PinnedRam::set_context_kept`]).
     pub fn context_kept(&self) -> u64 {
         self.books().context_kept
+    }
+
+    /// Which conversation holds the K/V that rank above the tier of experts, and why it was
+    /// chosen, for the log (#332). `None` while the prompt cache knows no request that ended.
+    pub fn set_kept_conversation(&self, kept: Option<KeptConversation>) {
+        self.books().kept_conversation = kept;
+    }
+
+    /// [`PinnedRam::set_kept_conversation`].
+    pub fn kept_conversation(&self) -> Option<KeptConversation> {
+        self.books().kept_conversation
     }
 
     /// `len` bytes of address space for the K/V of the context beyond VRAM

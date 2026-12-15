@@ -24,7 +24,7 @@ use ares_core::units::Bytes;
 use ares_gpu::DevicePtr;
 use ares_runtime::expert_store::PoolSeat;
 use ares_runtime::vram::{VramHeld, VramUser};
-use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView, SequenceFault};
+use ares_runtime::{DropLatch, KeptConversation, ModelError, PinnedRam, RecordView, SequenceFault};
 
 use super::feed::Feed;
 use super::invalid;
@@ -134,6 +134,10 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) moved_at: Mutex<(u64, Instant, Instant)>,
     /// Reads of the n-gram table's rows done the last time anyone looked.
     pub(super) ngram_seen: AtomicU64,
+    /// The conversation kept above the tier whose giving way was told last
+    /// ([`KeptConversation::request`], `u64::MAX` for one the cache did not name): the log says
+    /// it once, not at every step that takes some of it.
+    pub(super) kept_told: AtomicU64,
     /// What the store counted, summed over the times it was read.
     pub(super) totals: Mutex<ExpertStats>,
     /// What the wide steps found and waited for, since the engine started.
@@ -284,6 +288,7 @@ impl<B: MixtureGpu> Flow<B> {
             stall,
             moved_at: Mutex::new((0, Instant::now(), Instant::now())),
             ngram_seen: AtomicU64::new(0),
+            kept_told: AtomicU64::new(0),
             totals: Mutex::new(ExpertStats { ram_tier_bytes: ram_bytes, ..Default::default() }),
             wide: Mutex::new(WideStats::default()),
             log: None,
@@ -500,7 +505,11 @@ impl<B: MixtureGpu> Flow<B> {
             && let kept = self.ram.context_kept()
             && kept > 0
         {
-            log(&kept_given_line(short, kept));
+            let of = self.ram.kept_conversation();
+            let named = of.map_or(u64::MAX, |of| of.request);
+            if self.kept_told.swap(named, Ordering::AcqRel) != named {
+                log(&kept_given_line(short, kept, of));
+            }
         }
         Ok(short)
     }
@@ -1310,15 +1319,20 @@ impl<B: MixtureGpu> VramUser for Flow<B> {
     }
 }
 
-/// The log line of the K and V of the conversation used last (which rank above the tier of
-/// experts, #246) that the prompt cache gives up now: running requests lack `short` bytes of
-/// the RAM limit for theirs, and the tier has nothing more to give. The conversation's next turn
-/// reads its history again.
-fn kept_given_line(short: u64, kept: u64) -> String {
+/// The log line of the K and V of the conversation kept above the tier of experts (#246) that
+/// the prompt cache starts to give up: running requests lack `short` bytes of the RAM limit for
+/// theirs, and the tier has nothing more to give. The cache gives up as much as they need, the
+/// end of the text first, and what it wrote ahead to the drive comes back from there (#331).
+fn kept_given_line(short: u64, kept: u64, of: Option<KeptConversation>) -> String {
+    let which = match of {
+        Some(of) => format!("the conversation of {} tokens kept above the tier", of.cells),
+        None => "the conversation used last".to_owned(),
+    };
     format!(
         "running requests need {} more of the RAM limit for K and V beyond VRAM and the tier of \
-         experts has no more to give: the prompt cache gives up the K and V of the conversation \
-         used last ({} in RAM), so its next turn reads its history again",
+         experts has no more to give: the prompt cache gives up as much as they need of the K \
+         and V of {which} ({} in RAM), the end of its text first; what the drive has of it comes \
+         back from there, and its next turn reads the rest again",
         Bytes(short),
         Bytes(kept)
     )
@@ -1357,8 +1371,11 @@ mod tests {
     /// The K and V that rank above the tier of experts are never given up silently (#246).
     #[test]
     fn the_line_of_the_kept_conversation_giving_way_says_how_much_and_what_it_costs() {
-        let line = kept_given_line(3 << 30, 5 << 30);
+        let line = kept_given_line(3 << 30, 5 << 30, None);
         assert!(line.contains("3.00 GiB") && line.contains("5.00 GiB"), "{line}");
-        assert!(line.contains("reads its history again"), "{line}");
+        assert!(line.contains("reads the rest again"), "{line}");
+        let of = KeptConversation { request: 7, cells: 512_000, requests_after: 1, among: 3 };
+        let line = kept_given_line(3 << 30, 5 << 30, Some(of));
+        assert!(line.contains("512000 tokens"), "{line}");
     }
 }

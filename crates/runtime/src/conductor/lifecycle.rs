@@ -328,6 +328,9 @@ impl Conductor {
             }
             Some(PrefixIndex::tail_hash(prior, rest))
         };
+        // The text it leaves, for the choice of the conversation kept above the tier (#332).
+        let pages = &a.chain.hashes()[..full.min(a.chain.hashes().len())];
+        cache.ended(pages, target.filter(|_| !rest.is_empty()));
         if let Some(hash) = target
             && !restored
             && a.state_pos() == cells

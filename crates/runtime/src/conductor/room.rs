@@ -38,7 +38,7 @@ impl Conductor {
                 return Ok(());
             }
             if let Some(cache) = &mut self.cache {
-                let (dropped, gone) = cache.give_way(&mut self.pool, &mut *self.exec);
+                let (dropped, gone) = cache.give_way(&mut self.pool, &mut *self.exec, short);
                 self.stats.counters.checkpoints_dropped += u64::from(dropped);
                 if gone {
                     continue;

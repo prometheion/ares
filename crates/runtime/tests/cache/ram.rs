@@ -233,26 +233,28 @@ fn a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier() {
     }
     let s = e.written();
     assert!(s.counters.ssd.states_written > 0, "what left RAM was written: {s}");
+    assert!(s.counters.ssd.pages_written > 0, "what left RAM was written: {s}");
+    assert_eq!(s.counters.ram.pages_dropped, 0, "no page was given up unwritten: {s}");
 
-    // The conversation used last keeps its far pages above the tier (#246): its next turn finds
-    // them on the devices. The older ones leave the pool as the requests need it, and their far
-    // pages go to the drive only when a page that must not be lost waits for room, so what comes
-    // back from the drive here is asked for once, not for ever: the first conversation is asked
-    // again, and the follow-ups test below pins what comes back from SSD with far pages.
-    let last = others.last().expect("texts");
-    let second = format!("{last}{}{}", e.ask(last, 10).run.text, text_of(32, 40));
+    // The older conversations' far pages went to the drive before the pool gave them up (#331:
+    // from #246 on they were dropped unwritten, 0 pages written here): the first one's next turn
+    // finds its history there, and asks for the run once, not for ever.
+    let second = format!("{one}{}{}", a.run.text, text_of(32, 40));
     let c = e.ask(&second, 10);
     assert_eq!(c.run.text, fresh(&second, 10));
     let s = snapshot(&e.rt);
     assert!(s.counters.ssd.imports_cut <= 1, "the run was not asked for again and again: {s}");
+    assert!(s.counters.ssd.pages_read > 0, "the history came back from the drive: {s}");
     assert!(c.report.cached_tokens >= 256, "{:?}", c.report);
-    let again = e.ask(&one, 10);
-    assert_eq!(again.run.text, a.run.text);
+    // The conversation that ended before it kept its far pages above the tier (#246), or
+    // went to the drive with them: its next turn finds its history too.
+    let last = others.last().expect("texts");
+    let third = format!("{last}{}{}", fresh(last, 10), text_of(33, 40));
+    let d = e.ask(&third, 10);
+    assert_eq!(d.run.text, fresh(&third, 10));
+    assert!(d.report.cached_tokens >= 256, "{:?}", d.report);
     let s = snapshot(&e.rt);
-    assert!(
-        s.counters.ssd.imports_cut <= 2,
-        "the older run was not asked for again and again: {s}"
-    );
+    assert!(s.counters.ssd.imports_cut <= 2, "no run was asked for again and again: {s}");
     e.consistent();
 }
 
