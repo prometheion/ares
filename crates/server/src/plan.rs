@@ -1083,10 +1083,6 @@ mod tests {
         assert_eq!(pages_that_fit(&[], 1), 0);
     }
 
-    /// Review 1 of #257: the pool's pages are one buffer of each device, so a device whose
-    /// largest buffer is below the room left for them (Mesa's Intel driver: 4 GiB, on an iGPU
-    /// with some 45 GiB free) bounds the pool by that buffer, where the load failed at the
-    /// allocation before.
     /// The 35B's pool of K/V and keys on a card with RADV's largest buffer of 4 GiB (#322): the
     /// near pages yield to the keys of the context wanted, and the keys fit beside them.
     #[test]
@@ -1113,6 +1109,10 @@ mod tests {
         assert_eq!(buffer_key_pages(&[u64::MAX; 2], &parts, 777, slack), u32::MAX);
     }
 
+    /// Review 1 of #257: the pool's pages are one buffer of each device, so a device whose
+    /// largest buffer is below the room left for them (Mesa's Intel driver: 4 GiB, on an iGPU
+    /// with some 45 GiB free) bounds the pool by that buffer, where the load failed at the
+    /// allocation before.
     #[test]
     fn pages_are_bound_by_the_largest_buffer_of_a_device() {
         let gib = 1u64 << 30;
