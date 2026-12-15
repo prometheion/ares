@@ -350,18 +350,28 @@ pub enum RoundedPart {
     Indexer,
     /// The projections of a recurrent layer: `qkv`, its gate, beta, alpha, output.
     Recurrent,
-    /// The routed experts' gate, up and down.
+    /// The routed experts' gate, up and down, in every type.
     Experts,
     /// The shared expert's gate, up and down (and a dense layer's feed-forward part).
     Shared,
     /// The output head.
     Head,
+    /// Not a product: the keys and values of an attention layer as a cache in `q8` holds them
+    /// (`ares_quant::kv`, the devices' default format), the window's own rows too.
+    Cache,
 }
 
 impl RoundedPart {
     /// Every part.
-    pub const ALL: [RoundedPart; 6] =
-        [RoundedPart::Attention, RoundedPart::Indexer, RoundedPart::Recurrent, RoundedPart::Experts, RoundedPart::Shared, RoundedPart::Head];
+    pub const ALL: [RoundedPart; 7] = [
+        RoundedPart::Attention,
+        RoundedPart::Indexer,
+        RoundedPart::Recurrent,
+        RoundedPart::Experts,
+        RoundedPart::Shared,
+        RoundedPart::Head,
+        RoundedPart::Cache,
+    ];
 }
 
 /// The forward pass of a model.
@@ -422,9 +432,10 @@ impl<'a, 'g> Reference<'a, 'g> {
         self
     }
 
-    /// The products of `parts` multiply their activations rounded as the devices' integer
-    /// weight kernels round them (int8 codes with a scale per 32 values,
-    /// [`ares_quant::act::dequantized`]) where the matrix is in a quantized type. Not the
+    /// The products of `parts` multiply their activations rounded as the devices' decode
+    /// kernels round them (int8 codes with a scale per 32 values,
+    /// [`ares_quant::act::dequantized`]): where the matrix is in a quantized type, and the
+    /// routed experts' in every type (their kernels round for the floats too). Not the
     /// model's arithmetic: a measurement of how far that rounding alone moves the output, to
     /// tell it from a device's error (#183). No part rounds by default.
     pub fn round_activations(mut self, parts: &[RoundedPart]) -> Self {
@@ -445,7 +456,8 @@ impl<'a, 'g> Reference<'a, 'g> {
         x: &[f32],
         n: usize,
     ) -> Vec<f32> {
-        product(self.threads, self.rounds(part), w, x, n)
+        let round = if self.rounds(part) { Rounding::Quantized } else { Rounding::None };
+        product(self.threads, round, w, x, n)
     }
 
     /// Whether windows keep the residual after every layer
@@ -1069,7 +1081,7 @@ impl<'a, 'g> Reference<'a, 'g> {
 
         let qg = self.product(RoundedPart::Attention, &w.q, x, n); // [n, H * 2 * HD]
         let k_in = self.product(RoundedPart::Attention, &w.k, x, n); // [n, HKV * HD]
-        let v = self.product(RoundedPart::Attention, &w.v, x, n);
+        let mut v = self.product(RoundedPart::Attention, &w.v, x, n);
         let iq = self.product(RoundedPart::Indexer, &w.indexer_q, x, n); // [n, IH * ID]
         let raw = self.product(RoundedPart::Indexer, &w.indexer_k, x, n); // [n, ID]
 
@@ -1107,6 +1119,10 @@ impl<'a, 'g> Reference<'a, 'g> {
                     &mut u[at..at + id],
                 );
             }
+        }
+        if self.rounds(RoundedPart::Cache) {
+            round_cache(&mut k, kv_dim);
+            round_cache(&mut v, kv_dim);
         }
 
         // The pooled keys of the blocks this window completes, from the
@@ -1380,6 +1396,9 @@ fn expert(
     n: usize,
     round: bool,
 ) -> Vec<f32> {
+    // The decode kernels of the experts round the activations of every type, the floats too
+    // (`EngExpertFloat`): `Rounding::Every`.
+    let round = if round { Rounding::Every } else { Rounding::None };
     let g = product(1, round, gate, x, n);
     let u = product(1, round, up, x, n);
     let mut act = vec![0.0f32; g.len()];
@@ -1387,18 +1406,45 @@ fn expert(
     product(1, round, down, &act, n)
 }
 
+/// Every row of `width` values of `rows` replaced by what a device's cache of K and V in `q8`
+/// gives back for it ([`ares_quant::kv`]): [`RoundedPart::Cache`].
+fn round_cache(rows: &mut [f32], width: usize) {
+    use ares_quant::kv::{KvFormat, decode_row, encode_row};
+    let mut bytes = vec![0u8; KvFormat::Q8.row_bytes(width).expect("whole groups")];
+    for row in rows.chunks_exact_mut(width) {
+        encode_row(KvFormat::Q8, row, &mut bytes).expect("a row of finite values");
+        decode_row(KvFormat::Q8, &bytes, row).expect("the row just written");
+    }
+}
+
+/// Which matrices [`product`] rounds the activations of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rounding {
+    /// None: the reference's own arithmetic.
+    None,
+    /// Those in a quantized type, as the dense decode kernels do (a float matrix multiplies
+    /// the exact values there).
+    Quantized,
+    /// Every matrix, as the experts' decode kernels do.
+    Every,
+}
+
 /// [`matmul`], with the rows of `x` rounded first as the integer weight kernels round their
-/// activations ([`ares_quant::act::dequantized`]: int8 codes with a scale per 32 values) when
-/// `round` is set, `w` is in a quantized type and its rows are whole groups of 32. Float
-/// matrices multiply the exact values on the devices too.
+/// activations ([`ares_quant::act::dequantized`]: int8 codes with a scale per 32 values) where
+/// `round` says so of `w` and its rows are whole groups of 32.
 fn product(
     threads: usize,
-    round: bool,
+    round: Rounding,
     w: &crate::qwen4exp::weights::Matrix<'_>,
     x: &[f32],
     n: usize,
 ) -> Vec<f32> {
-    if round && w.ty().is_quantized() && w.cols().is_multiple_of(ares_quant::act::GROUP) {
+    let rounds = match round {
+        Rounding::None => false,
+        Rounding::Quantized => w.ty().is_quantized(),
+        Rounding::Every => true,
+    };
+    if rounds && w.cols().is_multiple_of(ares_quant::act::GROUP) {
         matmul(threads, w, &ares_quant::act::dequantized(x), n)
     } else {
         matmul(threads, w, x, n)

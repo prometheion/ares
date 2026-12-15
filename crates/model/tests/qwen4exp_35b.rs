@@ -218,7 +218,8 @@ fn answers_of_an_engine_are_the_references_up_to_near_ties() {
 /// 7, ... 39 (each layer reading the rounded reference's own residual, as a device's run does),
 /// the worst layer fed the exact input, and the last row's logits and token.
 /// `ARES_TEST_ROUNDED_PARTS` names the variants (`all`, `attention`, `indexer`, `recurrent`,
-/// `experts`, `shared`, `head`, separated by commas; default all of them);
+/// `experts`, `shared`, `head`, `cache` (K and V in `q8`), separated by commas; default all
+/// of them);
 /// `ARES_TEST_ROUNDED_ANSWERS` names a file the greedy answers of the reference rounding every
 /// part are written to, in the form `answers_of_an_engine_are_the_references_up_to_near_ties`
 /// reads. Nothing is asserted beyond the numbers being finite: a measurement.
@@ -248,6 +249,7 @@ fn rounded_activations_against_the_exact_reference() {
         ("experts", vec![RoundedPart::Experts]),
         ("shared", vec![RoundedPart::Shared]),
         ("head", vec![RoundedPart::Head]),
+        ("cache", vec![RoundedPart::Cache]),
     ];
     let asked = std::env::var("ARES_TEST_ROUNDED_PARTS").unwrap_or_default();
     for (name, parts) in parts {
