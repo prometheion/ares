@@ -1774,3 +1774,112 @@ At 4K and 32K the read ahead is not slower: 2.41 s in both runs against 2.45-3.1
 17.15-19.07 s against 17.94-21.34 s. At 121K the best runs are 51.24 s against 59.61 s (14 % less),
 and the spread between runs of the same binary is 12-14 s. The store's counters agree between the
 sides (RAM misses 4939-4978 at warm-up, 21523-21646 at 121K; drive misses 927-1001 at 121K).
+
+## Prompt speed: the inbox by the cores, equal passes, a loan's experts in RAM (2026-12-15, branch `model/prompts-2`, #304, #248)
+
+UD-Q4_K_XL on the RTX 4070 alone (`--devices 0 --context 131072 --ram 16G`), greedy, prompts of
+929, 4036, 33689 and 121352 tokens after a warm prompt of 5029, 16 tokens written; a fresh server
+and prompt cache each run, under `quiet.sh exclusive`, each run after the 1-minute load fell below
+1.5 or 4 minutes (the load at its start is noted). A `btrfs balance` of /home (not ours) ran from
+about 11:00; the runs after it name it.
+
+**The gap between a layer's last round and the next layer's first kernel** (nsys, 4K prompt, main):
+3.4-4.1 ms a layer, no kernel running. The host had enqueued the next layer's guesses (about 85
+experts, uploads on the upload stream) and then the layer's first micro-batch, whose inbox
+(record, plan, hands; about 30 KB) went up by a copy on the compute stream. Copies reach the
+link's copy engine in the order their streams get to them, so the inbox waited behind every
+guessed upload (802-806 ms in the trace). Guessing a layer after its first four micro-batches
+instead (the ring sends four ahead) moved the wait into the layer: the second micro-batch's inbox
+waited behind them (M phase 27.6 ms against 23.6; span 2554 ms against 2444).
+
+**The inbox by the cores.** A copy kernel (`ares_copy_bytes`, 16-byte words) reads the inbox,
+the n-gram rows and the embeddings from the ring's page-locked buffer, mapped for the device; no
+copy engine, no queue. Trace of the 4K prompt: the gap 0.5 ms a layer (4.1), span 2364 ms (2444);
+the layer's GEMMs ran about 10 % slower while the guessed uploads crossed the link beside them
+(`mm_f16_q8_0` 10.3 ms a layer against 9.2), and the kernel adds 40 ms over the prompt.
+
+**Equal passes.** A prompt longer than a pass (32768 rows) was read as 32768 rows and the rest:
+the 33689-token prompt's second pass of 921 rows took 1.9 s of 17.6 (every expert brought for a
+few rows, the CPU's share waited for). Read in the fewest passes of equal rows (two of 16845), the
+loan is half as large (the VRAM tier kept 3237 slots during the prompt instead of 2920) and the
+drive misses of that prompt fell from 359-382 to 4-6.
+
+**First A/B** (`ab1`, 2026-12-15 09:30-10:30, one run a hold). `c3` is main with the inbox by
+the cores, a layer guessed after its first micro-batches, equal passes, and guesses holding the
+share of transit slots their class is named; `t1` is `c3` with a transit pool of a whole layer's
+misses. Seconds; the plan's slots in VRAM after the name (see below):
+
+| run (load) | 1K | 4K | 32K | 121K |
+|---|---:|---:|---:|---:|
+| main, 1 (1.44), 3600 | 0.84 | 2.29 | 17.46 | 59.09 |
+| c3, 1 (1.38), 3600 | 0.81 | 2.13 | 13.84 | 50.19 |
+| t1, 1 (1.41), 3760 | 0.88 | 1.93 | 13.70 | 51.48 |
+| main, 2 (1.48), 3840 | 0.81 | 2.27 | 17.60 | 79.73 |
+| c3, 2 (1.48), 3600 | 0.82 | 2.13 | 13.84 | 50.13 |
+| t1, 2 (1.39), 3520 | 0.89 | 1.94 | 13.62 | 50.19 |
+
+The 32K prompt's drive misses: main 359 and 382, `c3` 4 and 6. Main's second 121K run waited on
+the drive throughout (79.73 s).
+
+**Pieces that gained nothing** (`ab2`, one binary with a knob per piece, two rounds, the 4K prompt
+in 2.13-2.15 s in every run of 3600 slots): guesses holding the share of transit slots their class is
+named (not half), guesses of a pass named by the rows the expert's heat expects (not alike), and
+the CPU's share not counting experts a guess has brought into transit. All three are left out:
+
+| side (3600 slots) | 1K | 4K | 32K |
+|---|---:|---:|---:|
+| guess share half, 1 / 2 (1.38 / 1.40) | 0.83 / 0.85 | 2.13 / 2.14 | 13.96 / 13.95 |
+| guesses alike, 1 / 2 (1.41 / 1.39) | 0.81 / 0.84 | 2.15 / 2.14 | 13.92 / 13.84 |
+| CPU's share as on main, 1 / 2 (1.42 / 1.42) | 0.85 / 0.84 | 2.14 / 2.14 | 13.88 / 13.86 |
+| `c3` above (none of the three but the share) | 0.81 / 0.82 | 2.13 / 2.13 | 13.84 / 13.84 |
+
+Each piece switched off alone left the times where they were with all of them, and `c3`, which
+lacks two of them, is as fast.
+
+A transit pool of a whole layer's misses (not half) read the 4K prompt in 1.92-1.96 s against
+2.13-2.15, the 1K prompt in 0.85-0.90 s against 0.81-0.85, and took 80 expert slots from VRAM
+(3520 against 3600): left out, as for decode the slots count.
+
+**The plan of the load flips.** At `--context 131072` the near pages of K and V are planned by
+a price measured at load (a cell read from RAM, 62.5-66.0 ns a decode row and layer here): below
+about 64 ns the plan keeps the first 275 pages near and 3840 expert slots, above it 755 pages and
+3600 slots. Runs of the two plans are not comparable (this branch's 4K prompt: 2.33-2.69 s with
+3840 slots, 2.13 s with 3600); the bench loads again until the plan keeps 755 pages (`NEAR=755`).
+
+**The inbox by the cores, and #248's loan, each switched off** (`ab3`, one binary `c5` with
+knobs, every run of 3600 slots; `c5` is the branch's last commit plus the #248 change below;
+`no #248` is its behaviour without that change, the branch as committed; `inbox by copy engine`
+also guesses the next layer after the layer's last round, as main):
+
+| run (load) | 1K | 4K | 32K | 121K |
+|---|---:|---:|---:|---:|
+| main, 1 (1.43) | 0.86 | 2.29 | 15.65 | 67.51 |
+| c5, 1 (1.48) | 0.83 | 2.15 | 13.92 | 50.17 |
+| inbox by copy engine, 1 (1.49) | 0.81 | 2.28 | 14.18 | 50.64 |
+| no #248, 1 (1.45) | 0.82 | 2.14 | 13.89 | 50.24 |
+| no #248, 2 (1.46) | 0.81 | 2.14 | 13.92 | 50.26 |
+| inbox by copy engine, 2 (1.49) | 0.83 | 2.31 | 14.18 | 50.64 |
+| c5, 2 (1.42) | 0.85 | 2.15 | 14.01 | 50.58 |
+| main, 2 (1.48) | 0.83 | 2.28 | 17.57 | 51.30 |
+
+The second round ran in the reverse order. The inbox by the cores reads the 4K prompt 6 % faster
+(2.14-2.15 s against 2.28-2.31), the 32K one 1-2 % (13.89-14.01 against 14.18), and the 1K and
+121K ones as fast (0.81-0.85 and 50.2-50.6 s both). The branch as committed (`no #248`) against
+main: 0.81-0.82 s against 0.83-0.86 at 1K, 2.14 against 2.28-2.29 at 4K (-6 %), 13.89-13.92
+against 15.65-17.57 at 32K (-11 to -21 %), 50.24-50.26 against 51.30-67.51 at 121K; main's 121K
+prompt varies with the drive (51.3 to 79.7 s in four runs today), the branch's by 0.4 s. The
+32K prompt's drive misses: 2-6 on the branch, 354-380 on main.
+
+**#248, a loan's experts in RAM.** At `--ram 16G` the tiers have 10 720 places for 10 240 experts
+(3600 in VRAM, 7120 in RAM: 178 a layer for its 166 experts beyond VRAM), yet 230-250 experts
+were outside both after each prompt and 460-550 during the 121K one (the new gauge
+`ares_expert_outside_experts`), while RAM held 700-730 copies of VRAM experts. A pass lends VRAM
+for its rows: a 30K-row pass of the 121K prompt takes about 650 slots, 16 a layer, which evicts
+each layer's coldest VRAM experts while it holds, and the pass picks nearly all of them. Their
+RAM copies are worth keeping then, so the 12 spare RAM slots of a layer do not cover the 16, and
+an outside expert, colder than every RAM member, never gets in: the coldest 4-6 of a layer stay
+on the drive, about 800 drive misses over the prompt's four passes, waited for 65-276 ms of 50 s.
+A change that counted the loan's evictions in the RAM tier's worth and plan (the fewest VRAM slots
+a layer kept while lent, and a tier planned for the widest loan) left the drive misses where they
+were (801 against 797 at 121K): the tier has no room for them at 16G, and is left out. The 32K
+prompt's 359-382 drive misses were the loan of its 32768-row pass, gone with equal passes.

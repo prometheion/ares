@@ -230,6 +230,17 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_f32(self, stream, y, x, n) }?)
     }
 
+    unsafe fn copy_bytes(
+        &self,
+        stream: &Stream,
+        dst: DevicePtr,
+        src: DevicePtr,
+        len: usize,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::copy_bytes(self, stream, dst, src, len) }?)
+    }
+
     unsafe fn add_to_f32(
         &self,
         stream: &Stream,

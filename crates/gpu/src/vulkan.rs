@@ -330,6 +330,19 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(unsafe { ares_vulkan::Kernels::add_f32(self, stream, vk(y), vk(x), n) }?)
     }
 
+    /// No kernel of its own: mapped host memory is a buffer of the device at its own address
+    /// (`copy_any`), and the plain copy takes it.
+    unsafe fn copy_bytes(
+        &self,
+        stream: &Stream,
+        dst: DevicePtr,
+        src: DevicePtr,
+        len: usize,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::copy(stream, vk(dst), vk(src), len) }?)
+    }
+
     unsafe fn add_to_f32(
         &self,
         stream: &Stream,

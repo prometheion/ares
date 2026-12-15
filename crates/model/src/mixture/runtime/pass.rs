@@ -33,7 +33,7 @@ use super::super::invalid;
 use super::super::misses::{Misses, SpanPicks};
 use super::super::options::WorkerLag;
 use super::super::part::{
-    MicroPlan, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
+    MicroPlan, PASS_RING, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
     micro_batches_at,
 };
 use super::device::Qwen4ExpDevice;
@@ -565,6 +565,8 @@ pub(super) struct PassRun<B: MixtureGpu = Cuda> {
     sent: usize,
     /// This part's share of the pass is done (a part before the last waits for the others).
     done: bool,
+    /// The layer of the part whose experts the pass has guessed last.
+    guessed: Option<usize>,
 }
 
 impl<B: MixtureGpu> PassRun<B> {
@@ -760,6 +762,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         let n_layers = self.part.n_layers();
         let ngram_at = self.part.ngram_layer();
         let mut ran = 0usize;
+        // The rows of a pass pick nearly every expert of a layer (a row picks ten of 512), and
+        // a layer's picks reach the host only when all its micro-batches have run: what no
+        // tier holds of it is read ahead meanwhile, and what RAM holds goes up into transit
+        // slots that are free, once the first micro-batches are on their way.
+        let ahead = PASS_RING.min(run.micro.len());
         // Both devices on every layer: the exchanges of a piece with the peer are numbered by
         // the pieces in the order they run, a block of eight each (the output of a layer's
         // experts crosses in the next layer's piece of the same micro-batch, first), and the
@@ -840,6 +847,19 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 self.flow.pump()?;
                 run.next += 1;
                 ran += 1;
+                // The layer's experts are guessed once its first micro-batches are enqueued,
+                // as many as the ring of inboxes sends ahead: the uploads overlap the layer's
+                // micro-batches, whose inboxes the device's cores read (`Part::pass_enter`),
+                // so they do not queue behind them at the link's copy engine. Guessed before
+                // the layer, with the inbox on the copy engine, the uploads held the layer's
+                // first inbox back, and no kernel ran until they had all arrived (3.4 to 4.1 ms
+                // a layer of a 4K prompt on an RTX 4070; `docs/dev/experiments/qwen4-35b.md`,
+                // "The inbox by the cores").
+                if run.next == ahead && run.guessed != Some(i) {
+                    run.guessed = Some(i);
+                    let layer = self.part.layer_range().start + i;
+                    self.flow.guess_layer(self.index, layer, key.rows, &self.routing)?;
+                }
                 // How far the pass has got, for the progress of its prompt: the
                 // micro-batches of the layers of the model done, on every part.
                 let done = layer_no as u64 * micro_n + m as u64 + 1;
@@ -879,14 +899,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 &self.routing,
                 &run.picks,
             )?;
-            // The rows of a pass pick nearly every expert of a layer (a row picks ten of 512),
-            // and the next layer's picks reach the host only when all its micro-batches have
-            // run: what no tier holds of it is read ahead meanwhile, and what RAM holds goes up
-            // into transit slots that are free.
-            if i + 1 < n_layers {
-                let layer = self.part.layer_range().start + i + 1;
-                self.flow.guess_layer(self.index, layer, key.rows, &self.routing)?;
-            }
             self.flow.pump()?;
             run.layer += 1;
             run.next = 0;
@@ -1112,6 +1124,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             received: 0,
             sent: 0,
             done: false,
+            guessed: None,
         })
     }
 }

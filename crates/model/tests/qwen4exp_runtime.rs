@@ -1414,6 +1414,30 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// [`a_prompt_read_layer_by_layer_gives_the_reference_answer`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`): the inbox of a micro-batch goes up from the ring's buffer, mapped for
+/// the device, by a copy on the stream (`Kernels::copy_bytes`; CUDA's cores read it).
+#[test]
+fn a_prompt_read_layer_by_layer_gives_the_reference_answer_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (runtime, model) = start_passing_near_on(
+        vec![device.clone()],
+        &path,
+        Placement::One,
+        512,
+        16,
+        None,
+        RuntimeConfig::default(),
+    );
+    let passed = ask(&runtime, 1, &prompt, 16);
+    let stats = model.take_store_stats().expect("the part is open");
+    runtime.shutdown();
+    assert!(stats.scratch_loans >= 1, "no pass lent VRAM");
+    assert_near_the_reference("passed on Vulkan", &path, &prompt, &passed[..WIDE_JUDGED]);
+}
+
 /// A prompt read layer by layer (a pass) with the K and V of the pages beyond the first in
 /// page-locked host memory (`blocks/far.rs`): every micro-batch's attention reads a copy of
 /// the layer's far slots in the pass's loan, which it brings up to date behind its own append

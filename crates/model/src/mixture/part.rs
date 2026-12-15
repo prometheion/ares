@@ -79,7 +79,9 @@ pub(crate) use frame::{Frame, PartShape, frame_plan_config, geometry};
 use frame::{Scratch, act_bytes, kv_layer};
 pub(super) use mailbox::HostFlags;
 use mailbox::Mailbox;
-pub use pass::{MicroPlan, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at};
+pub use pass::{
+    MicroPlan, PASS_RING, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at,
+};
 use regions::{LIST_CORE, LIST_MOE, LIST_RECORD};
 
 use super::board::Board;
@@ -637,7 +639,7 @@ pub struct Part<B: MixtureGpu = Cuda> {
     pass: Option<pass::State<B>>,
     /// The page-locked buffers a pass sends its inbox from, taken when the part
     /// is opened ([`Part::prepare_passes`]) and kept by the first pass.
-    pass_ring: Vec<(B::PinnedBuffer, B::Event)>,
+    pass_ring: Vec<(B::PinnedBuffer, DevicePtr, B::Event)>,
     /// What a part that runs the model's MTP block needs besides a layer.
     mtp: Option<mtp::State<B>>,
     /// The pruning of the routers of a part that routes.
@@ -2730,14 +2732,23 @@ impl<B: MixtureGpu> Part<B> {
         // of a pass's ring its micro-batch is sent from.
         let host = self.staging_host();
         // SAFETY: the inbox section holds the rows of the most rows; the
-        // scratch and the state arena are this part's.
+        // scratch and the state arena are this part's. A pass's buffer is mapped for the
+        // device, whose cores read it, as the inbox of the micro-batch (`pass_enter`).
         unsafe {
             std::ptr::copy_nonoverlapping(fetched.as_ptr(), host.add(ib.ngram as usize), bytes);
-            stream.copy_from_host(
-                self.inbox_at(ib.ngram),
-                host.add(ib.ngram as usize).cast_const(),
-                bytes,
-            )?;
+            match self.staging_mapped() {
+                Some(mapped) => self.kernels.copy_bytes(
+                    stream,
+                    self.inbox_at(ib.ngram),
+                    mapped.offset(ib.ngram),
+                    bytes,
+                )?,
+                None => stream.copy_from_host(
+                    self.inbox_at(ib.ngram),
+                    host.add(ib.ngram as usize).cast_const(),
+                    bytes,
+                )?,
+            }
             self.mark(stream, Phase::Exchange)?;
             self.q4.ngram.ngram_decode(stream, shape, self.inbox_at(ib.ngram), emb, rows)?;
             self.mark(stream, Phase::Other)?;

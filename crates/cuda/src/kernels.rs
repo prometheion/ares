@@ -355,6 +355,7 @@ pub struct Kernels {
     device: Device,
     add_f32: Function,
     add_to_f32: Function,
+    copy_bytes: Function,
     sum_peer_f32: Function,
     sum_peer2_f32: Function,
     rms_norm_f32: Function,
@@ -490,6 +491,7 @@ impl Kernels {
             device: device.clone(),
             add_f32: module.function("ares_add_f32")?,
             add_to_f32: module.function("ares_add_to_f32")?,
+            copy_bytes: module.function("ares_copy_bytes")?,
             sum_peer_f32: module.function("ares_sum_peer_f32")?,
             sum_peer2_f32: module.function("ares_sum_peer2_f32")?,
             rms_norm_f32: module.function("ares_rms_norm_f32")?,
@@ -559,6 +561,37 @@ impl Kernels {
     /// `data` and `out` must address `n` f32 values on the stream's device, and `slot` must be
     /// this device's push of a mesh whose regions hold `n` values. Every other device must launch
     /// its part with the same token, or this kernel waits until it gives up and writes NaN.
+    /// Copies `len` bytes from `src` to `dst` with the device's cores. `src` may be
+    /// page-locked host memory mapped for the device ([`PinnedBuffer::mapped`]): the loads
+    /// read it over the link, and the copy does not queue at the link's copy engine behind
+    /// what other streams copy (an upload of experts on another stream held a step's inbox
+    /// back until it had all arrived).
+    ///
+    /// # Safety
+    ///
+    /// `dst` must address `len` bytes on the stream's device and `src` `len` bytes the
+    /// device reads (its own memory, a peer's it may read, or mapped host memory), neither
+    /// overlapping the other, alive and unchanged until the launch has run.
+    ///
+    /// [`PinnedBuffer::mapped`]: crate::PinnedBuffer::mapped
+    pub unsafe fn copy_bytes(
+        &self,
+        stream: &Stream,
+        dst: DevicePtr,
+        src: DevicePtr,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        // A thread a word of 16 bytes, at most 1024 blocks: the loop strides over the rest.
+        let blocks = (len as u64).div_ceil(16 * 256).clamp(1, 1024) as u32;
+        let args = Args::new().ptr(dst).ptr(src).u64(len as u64);
+        // SAFETY: the argument list matches ares_copy_bytes; the ranges are the caller's
+        // guarantee.
+        unsafe { self.copy_bytes.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+    }
+
     pub(crate) unsafe fn sum_peer_f32(
         &self,
         stream: &Stream,
