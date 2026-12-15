@@ -786,7 +786,9 @@ mod tests {
     use ares_cuda::{CacheFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
-    use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, NgramTable, SplitKind};
+    use ares_server::plan::{
+        Backend, DraftDevice, Drafter, ExpertPrune, LoadOptions, NgramTable, SplitKind,
+    };
 
     use super::*;
 
@@ -943,6 +945,28 @@ mod tests {
         assert_eq!(run(&["--model=m"]).model.load.step_profile, None);
         assert_eq!(run(&["--model=m", "--step-profile", "64"]).model.load.step_profile, Some(64));
         assert!(parse_strs(&["--model=m", "--step-profile=0"]).is_err());
+        // The drafter's device: measured or beside the head unless named, `head`, or one device
+        // by number or name.
+        assert_eq!(run(&["--model=m"]).model.load.draft_device, None);
+        assert_eq!(
+            run(&["--model=m", "--draft-device", "1"]).model.load.draft_device,
+            Some(DraftDevice::Own(1, None))
+        );
+        assert_eq!(
+            run(&["--model=m", "--draft-device", "Head"]).model.load.draft_device,
+            Some(DraftDevice::Head)
+        );
+        assert_eq!(
+            run(&["--model=m", "--draft-device=CUDA1"]).model.load.draft_device,
+            Some(DraftDevice::Own(1, Some(Backend::Cuda)))
+        );
+        assert_eq!(
+            run(&["--model=m", "--draft-device=vulkan2"]).model.load.draft_device,
+            Some(DraftDevice::Own(2, Some(Backend::Vulkan)))
+        );
+        for value in ["0,1", "GPU1", "", "one"] {
+            assert!(parse_strs(&["--model=m", "--draft-device", value]).is_err(), "{value:?}");
+        }
         // The formats that keep exact cells are accepted, for K and V apart.
         let load = run(&["--model=m", "--kv", "q5,q4"]).model.load;
         assert_eq!(load.kv, Some((CacheFormat::Q5, CacheFormat::Q4)));

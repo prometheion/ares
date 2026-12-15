@@ -402,6 +402,12 @@ mod tests {
         w.options.drafters = Some(Vec::new());
         let error = w.fetch().unwrap_err();
         assert!(error.contains("--window without a model drafter"), "{error}");
+        // A drafter on a device of its own is built for the mixtures, not for the 27B.
+        (w.options.window, w.options.drafters) = (None, None);
+        w.options.draft_device = Some(crate::plan::DraftDevice::Own(1, None));
+        let error = w.fetch().unwrap_err();
+        assert!(error.contains("--draft-device: a drafter on a device of its own"), "{error}");
+        w.options.draft_device = None;
         w.options.window = None;
         w.options.parallel = Some(200);
         w.options.drafters = None;

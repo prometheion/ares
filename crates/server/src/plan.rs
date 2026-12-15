@@ -158,6 +158,15 @@ pub struct ExpertPrune {
 /// size the operator did not state.
 pub const DEFAULT_CACHE_SIZE: u64 = 32 << 30;
 
+/// Where a model's DFlash drafter runs (`--draft-device`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftDevice {
+    /// Beside the model's output head, on its device.
+    Head,
+    /// On a device the model does not use: its number, and the backend its name says (`CUDA1`).
+    Own(u32, Option<Backend>),
+}
+
 /// What the operator asked for. `None` means "decide from the devices and
 /// the model".
 #[derive(Debug, Clone, PartialEq)]
@@ -230,9 +239,9 @@ pub struct LoadOptions {
     pub ubatch: Option<u32>,
     /// A file with the token ids the model's MTP block may propose.
     pub draft_vocabulary: Option<PathBuf>,
-    /// The device the model's drafter runs on, one the model does not use (`--draft-device`):
-    /// its number, and the backend its name says (`CUDA1`). `None`: beside the head.
-    pub draft_device: Option<(u32, Option<Backend>)>,
+    /// Where the model's DFlash drafter runs (`--draft-device`). `None`: measured at the first
+    /// load where `devices` leave a device unused, beside the head otherwise.
+    pub draft_device: Option<DraftDevice>,
     /// Variables of the chat template.
     pub chat_variables: Vec<(String, Json)>,
     /// A file with a chat template that takes the place of the model file's.

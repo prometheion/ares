@@ -658,11 +658,12 @@ pub const OPTIONS: &[Opt] = &[
     ),
     Opt::model(
         "--draft-device",
-        "<DEVICE>",
-        "The device the model drafter (dflash) runs on, one the model does not use: a number or \
-         a name (CUDA1), of the model's backend. Its weights, keys and values and buffers lie \
-         there; the rows it reads go there and its drafts come back [default: beside the \
-         output head]",
+        "<DEVICE or head>",
+        "The device the model drafter (dflash) of a mixture runs on, one the model does not use: \
+         a number or a name (CUDA1), of the model's backend. Its weights, keys and values and \
+         buffers lie there; the rows it reads go there and its drafts come back. head: beside \
+         the model's output head [default: measured at the first load where --devices leaves a \
+         device unused, else beside the head]",
     ),
     Opt::model(
         "--ngram-table",
@@ -1494,13 +1495,18 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         }
         "--draft-vocab" => load.draft_vocabulary = Some(PathBuf::from(value)),
         "--draft-device" => {
-            let expected = "one device by the driver's number (1) or by name (CUDA1, Vulkan1)";
-            let (ordinals, backend) = crate::plan::device_names(value)
-                .map_err(|_| invalid("--draft-device", value, expected))?;
-            let [ordinal] = ordinals[..] else {
-                return Err(invalid("--draft-device", value, expected));
-            };
-            load.draft_device = Some((ordinal, backend));
+            let expected =
+                "head, or one device by the driver's number (1) or by name (CUDA1, Vulkan1)";
+            if value.trim().eq_ignore_ascii_case("head") {
+                load.draft_device = Some(crate::plan::DraftDevice::Head);
+            } else {
+                let (ordinals, backend) = crate::plan::device_names(value)
+                    .map_err(|_| invalid("--draft-device", value, expected))?;
+                let [ordinal] = ordinals[..] else {
+                    return Err(invalid("--draft-device", value, expected));
+                };
+                load.draft_device = Some(crate::plan::DraftDevice::Own(ordinal, backend));
+            }
         }
         "--mmproj" => {
             if value.trim().is_empty() {

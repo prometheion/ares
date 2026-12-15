@@ -1191,6 +1191,23 @@ fn a_header_alone_that_carries_its_block_is_checked_for_drafting() {
     }
 }
 
+/// A drafter on a device of its own is the DFlash drafter: the MTP block there is not built, and
+/// the option without a model drafter does nothing. Both are refused from the options alone.
+#[test]
+fn a_drafter_device_is_refused_for_the_mtp_block_and_without_a_drafter() {
+    let (_root, mut options) = by_path_with_a_block("drafters-device", false);
+    let gguf = Gguf::open(&options.model).unwrap();
+    options.draft_device = Some(crate::plan::DraftDevice::Own(1, None));
+    for (drafters, says) in [
+        (Some(vec![Drafter::Mtp]), "the MTP block on a device of its own is not built yet"),
+        (Some(Vec::new()), "--draft-device without a DFlash drafter does nothing"),
+    ] {
+        options.drafters = drafters;
+        let error = super::super::outlook::check(&gguf, &options, false).unwrap_err().to_string();
+        assert!(error.contains(says), "{:?}: {error}", options.drafters);
+    }
+}
+
 /// A model by name whose file carries the older block, loaded by default with `--window` or
 /// `--draft-vocab`, is loaded without a drafter and without those options, which the log says:
 /// they are no mistake of the operator's where the default drafter is left out, as where a block

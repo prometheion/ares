@@ -30,7 +30,7 @@ use ares_gpu::GpuDevice;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
-    Qwen4Exp, RoleMemory, Spread, TensorChoice, batch_rows, drafter_bytes, memory_of,
+    Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
     mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for, profile_key,
     reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
 };
@@ -50,7 +50,7 @@ use super::start::{self, Engine, log_prices, log_started};
 use super::{LoadError, Loaded, VRAM_HEADROOM, join, log_context, model_error, refuse, short};
 use crate::models::Site;
 use crate::plan::{
-    self, Backend, CELLS_PER_PAGE, DEFAULT_PARALLEL, Drafter, LoadOptions, SplitKind,
+    self, Backend, CELLS_PER_PAGE, DEFAULT_PARALLEL, DraftDevice, Drafter, LoadOptions, SplitKind,
 };
 use tiers::{fill_tiers, log_expert_costs, profile_dir};
 use watch::{watch_drafts, watch_reads};
@@ -79,11 +79,6 @@ const DEFAULT_PASS: u32 = 32768;
 /// times of 18 where the first three were accepted two times of three
 /// (2026-11-15, both cards on every layer).
 const DRAFT_WINDOW: u32 = 4;
-
-/// What a drafter on a device of its own takes on the device with the head, for the plan: the
-/// rows of its taps before they go to its device, at most rows of the widest step (64 MiB for
-/// Flash-Next's five taps at 1,600 rows; booked as they are when the part opens).
-const AWAY_HEAD_BYTES: u64 = 128 << 20;
 
 /// The tokens of K/V a first plan counts with to learn what a page costs on
 /// each device, before the context is decided.
@@ -476,20 +471,20 @@ impl Asked {
         };
         // A drafter on a device of its own takes nothing of the head's but the rows of its taps
         // before they go (`ares_model::pipeline::away`).
-        if options.draft_device.is_some() {
+        if let Some(DraftDevice::Own(..)) = options.draft_device {
             if mtp.is_some() {
                 return Err(refuse(
                     "--draft-device: the MTP block on a device of its own is not built yet; the \
                      DFlash drafter goes there (--drafters dflash)",
                 ));
             }
-            if dflash.is_none() {
-                return Err(refuse("--draft-device without a DFlash drafter does nothing"));
-            }
+        }
+        if options.draft_device.is_some() && dflash.is_none() {
+            return Err(refuse("--draft-device without a DFlash drafter does nothing"));
         }
         let drafter_bytes = match options.draft_device {
-            Some(_) => AWAY_HEAD_BYTES,
-            None => drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref()),
+            Some(DraftDevice::Own(..)) => dflash.as_deref().map_or(0, away_bytes),
+            _ => drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref()),
         };
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel > MAX_ROWS {
@@ -653,8 +648,10 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         describe_links(&held)?;
     }
     let draft = match options.draft_device {
-        Some((ordinal, named)) => Some(hold_draft_device(options, backend, &held, ordinal, named)?),
-        None => None,
+        Some(DraftDevice::Own(ordinal, named)) => {
+            Some(hold_draft_device(options, backend, &held, ordinal, named)?)
+        }
+        Some(DraftDevice::Head) | None => None,
     };
     Ok(OnDevices { held, spread, why_split, tower_at, draft })
 }
