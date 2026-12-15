@@ -331,6 +331,16 @@ is the store's own transit buffer: 1 MiB for each thread that writes or reads me
 cannot pin for direct I/O (Vulkan's page-locked memory on amdgpu; see
 [`prompt-cache.md`](prompt-cache.md)).
 
+**The n-gram table's reads** (the 35B, `mixture/ngram.rs`, ares-io `RowReader`). Ordinary
+memory, counted among the required buffers (`ngram::most_bytes`): the cache of rows (16 MiB),
+the rows of the widest step's gathers (the step's own, the rest of one, and two read ahead, each
+16 rows of 136 bytes a token), and the buffers of the reads. A gather keeps at most
+`READ_WINDOW` (16 MiB) of reads at the reader and submits the rest as they come back; a gather
+given up (a read ahead nobody asked for) submits nothing more. About 450 MiB for a pass of 32 768
+rows. Before #343 every read of a gather went to the reader at once, each with a buffer of 4 KiB
+for a row of 136 bytes, and the pool kept them: 2 GiB a pass of 32 768 rows, up to three gathers
+at once with the reads ahead (#335), none of it in the books.
+
 **How the users meet.** The limit is `GpuConfig::ram_limit`, which the server sets from `--ram`
 less the drive's buffers. The log states it, what the machine has available and the headroom.
 
