@@ -1896,12 +1896,12 @@ slots a layer):
 | branch, 2 (1.49) | 6.02 | 24.93 | 86.27 |
 | main, 2 (1.40) | 5.83 | 26.00 | 82.68 |
 
-The branch reads the 32K prompt 5 % faster (equal passes) and the others as main does. Both read
-prompts 1.7 to 2.7 times slower than the RTX 4070 alone (#196). The store waited 0.15-0.57 s a
-prompt for the drive, though it counted 1500-8000 drive misses (its RAM tier is 1120 slots, as
-VRAM holds 9600 of the 10 240 experts). The RTX 3060 owns about 60 % of each layer's experts with
-less than half the RTX 4070's compute, so a pass, which is compute-bound, waits for it at every
-layer.
+The branch reads the 32K prompt 5 % faster (equal passes) and the others as main does. On two cards
+the branch reads prompts 1.7 (121K) to 2.9 (4K) times slower than on the RTX 4070 alone (#196). The
+store waited 0.15-0.57 s a prompt for the drive, though it counted 1500-8000 drive misses (its RAM
+tier is 1120 slots, as VRAM holds 9600 of the 10 240 experts). The RTX 3060 owns about 60 % of each
+layer's experts with less than half the RTX 4070's compute, so a pass, which is compute-bound, waits
+for it at every layer.
 
 **384K on one card** (`f384a`, 14:49-15:06, `--devices 0 --context 401408 --ram 20G`, one hold,
 A B B A, a prompt of 363 217 tokens after the warm one; 3640 VRAM slots in every run):
