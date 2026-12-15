@@ -247,10 +247,6 @@ impl RamLevel {
         self.free.len() as u64 * self.page_bytes()
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// The checkpoints that hang on entries.
     pub fn checkpoints(&self) -> u64 {
         self.checkpoints
