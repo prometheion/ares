@@ -657,6 +657,14 @@ pub const OPTIONS: &[Opt] = &[
          device]",
     ),
     Opt::model(
+        "--draft-device",
+        "<DEVICE>",
+        "The device the model drafter (dflash) runs on, one the model does not use: a number or \
+         a name (CUDA1), of the model's backend. Its weights, keys and values and buffers lie \
+         there; the rows it reads go there and its drafts come back [default: beside the \
+         output head]",
+    ),
+    Opt::model(
         "--ngram-table",
         "<FILE or TYPE>",
         "For a model with an n-gram table (Qwen4 35B-A3B): the table to read in place of the one \
@@ -1485,6 +1493,15 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.window = Some(rows);
         }
         "--draft-vocab" => load.draft_vocabulary = Some(PathBuf::from(value)),
+        "--draft-device" => {
+            let expected = "one device by the driver's number (1) or by name (CUDA1, Vulkan1)";
+            let (ordinals, backend) = crate::plan::device_names(value)
+                .map_err(|_| invalid("--draft-device", value, expected))?;
+            let [ordinal] = ordinals[..] else {
+                return Err(invalid("--draft-device", value, expected));
+            };
+            load.draft_device = Some((ordinal, backend));
+        }
         "--mmproj" => {
             if value.trim().is_empty() {
                 return Err(invalid("--mmproj", value, "a projector file"));

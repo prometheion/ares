@@ -230,6 +230,9 @@ pub struct LoadOptions {
     pub ubatch: Option<u32>,
     /// A file with the token ids the model's MTP block may propose.
     pub draft_vocabulary: Option<PathBuf>,
+    /// The device the model's drafter runs on, one the model does not use (`--draft-device`):
+    /// its number, and the backend its name says (`CUDA1`). `None`: beside the head.
+    pub draft_device: Option<(u32, Option<Backend>)>,
     /// Variables of the chat template.
     pub chat_variables: Vec<(String, Json)>,
     /// A file with a chat template that takes the place of the model file's.
@@ -326,6 +329,7 @@ impl LoadOptions {
             batch: None,
             ubatch: None,
             draft_vocabulary: None,
+            draft_device: None,
             chat_variables: Vec::new(),
             chat_template: None,
             queue: None,

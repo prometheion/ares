@@ -439,6 +439,12 @@ impl Asked {
                 Bytes(file.bytes()),
             );
         }
+        if options.draft_device.is_some() {
+            return Err(refuse(
+                "--draft-device: a drafter on a device of its own is built for the mixtures \
+                 (Flash-Next, Qwen4 35B-A3B) with their DFlash drafter, not yet for this model",
+            ));
+        }
         let window = options.window.unwrap_or(DEFAULT_WINDOW);
         let drafts = mtp || dflash.is_some() || promised;
         if options.window.is_some() && !drafts {

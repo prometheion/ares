@@ -80,6 +80,11 @@ const DEFAULT_PASS: u32 = 32768;
 /// (2026-11-15, both cards on every layer).
 const DRAFT_WINDOW: u32 = 4;
 
+/// What a drafter on a device of its own takes on the device with the head, for the plan: the
+/// rows of its taps before they go to its device, at most rows of the widest step (64 MiB for
+/// Flash-Next's five taps at 1,600 rows; booked as they are when the part opens).
+const AWAY_HEAD_BYTES: u64 = 128 << 20;
+
 /// The tokens of K/V a first plan counts with to learn what a page costs on
 /// each device, before the context is decided.
 const TRIAL_CONTEXT: u32 = 8192;
@@ -132,10 +137,23 @@ pub(super) fn load(
 
     // The devices, and how the model is spread over them.
     let on = hold_and_spread(options, &asked)?;
+    let draft = on.draft.as_ref().map(|held| Devices::of(std::slice::from_ref(held)));
     let loading = Loading { gguf, options, site, stop, begun, config, asked };
-    match Devices::of(&on.held) {
-        Devices::Cuda(devices) => load_on::<ares_cuda::Device>(loading, on, devices),
-        Devices::Vulkan(devices) => load_on::<ares_vulkan::Device>(loading, on, devices),
+    match (Devices::of(&on.held), draft) {
+        (Devices::Cuda(devices), draft) => {
+            let draft = match draft {
+                Some(Devices::Cuda(mut one)) => one.pop(),
+                _ => None,
+            };
+            load_on::<ares_cuda::Device>(loading, on, devices, draft)
+        }
+        (Devices::Vulkan(devices), draft) => {
+            let draft = match draft {
+                Some(Devices::Vulkan(mut one)) => one.pop(),
+                _ => None,
+            };
+            load_on::<ares_vulkan::Device>(loading, on, devices, draft)
+        }
     }
 }
 
@@ -150,17 +168,19 @@ struct Loading<'a> {
     asked: Asked,
 }
 
-/// The load of [`load`] on `devices` of one backend.
+/// The load of [`load`] on `devices` of one backend, with the drafter on `draft` when
+/// `--draft-device` names one.
 fn load_on<D: GpuDevice>(
     loading: Loading<'_>,
     on: OnDevices,
     devices: Vec<D>,
+    draft: Option<D>,
 ) -> Result<Loaded, LoadError>
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
     let Loading { gguf, options, site, stop, begun, config, asked } = loading;
-    let OnDevices { held, spread, why_split, tower_at } = on;
+    let OnDevices { held, spread, why_split, tower_at, draft: draft_held } = on;
     let parallel = asked.parallel;
     if !<D::Gpu as MixtureGpu>::DFLASH && asked.dflash.is_some() {
         return Err(refuse(format!(
@@ -240,7 +260,7 @@ where
     }
     log_split(&held, &placement, why_split);
     log_context(options, context.tokens, &context.why, pages, longest, parallel);
-    log_drafting(&asked);
+    log_drafting(&asked, draft_held.as_ref());
     for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
         tracing::info!(
             "estimate, device {}: dense weights {}, recurrent state {}, K and V {} per 1000 \
@@ -267,7 +287,7 @@ where
         .with_chat_options(chat)
         .with_stop(stop.clone());
     let (window, drafts) = (asked.window, asked.drafts());
-    let model = Arc::new(asked.attach(model, options, &held, tower_at)?);
+    let model = Arc::new(asked.attach(model, options, &held, tower_at, draft.as_ref())?);
 
     // Host RAM: the step buffers of the devices and the parts' first; the
     // tier of experts takes the rest, as far as the experts that VRAM has no
@@ -298,6 +318,15 @@ where
     let runtime = start::start(&model, devices, options, site, &budget, engine, template, begun)?;
     log_steps_taken(&model, own_rows, max_rows, pass_rows);
     log_started(&runtime, budget.ssd.as_ref(), &model.drafters());
+    if let (Some(report), Some(h)) = (model.away_report(), &draft_held) {
+        tracing::info!(
+            "drafter: device {} holds the DFlash drafter, {} of the {} it had room for (its \
+             weights, keys and values, buffers and a copy of the draft head)",
+            h.name(),
+            Bytes(report.taken),
+            Bytes(report.room)
+        );
+    }
     fill_tiers(&runtime, &model, &name, stop)?;
     // The price of a step is measured on the tiers the fill left: measured before it, a step of
     // a few rows waited for the drive and every window looked dear (one row 22.9 ms, two rows
@@ -445,7 +474,23 @@ impl Asked {
             Some(path) => Some(read_vocabulary(path, gguf)?),
             None => None,
         };
-        let drafter_bytes = drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref());
+        // A drafter on a device of its own takes nothing of the head's but the rows of its taps
+        // before they go (`ares_model::pipeline::away`).
+        if options.draft_device.is_some() {
+            if mtp.is_some() {
+                return Err(refuse(
+                    "--draft-device: the MTP block on a device of its own is not built yet; the \
+                     DFlash drafter goes there (--drafters dflash)",
+                ));
+            }
+            if dflash.is_none() {
+                return Err(refuse("--draft-device without a DFlash drafter does nothing"));
+            }
+        }
+        let drafter_bytes = match options.draft_device {
+            Some(_) => AWAY_HEAD_BYTES,
+            None => drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref()),
+        };
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel > MAX_ROWS {
             return Err(refuse(format!(
@@ -484,6 +529,7 @@ impl Asked {
         options: &LoadOptions,
         held: &[Held],
         tower_at: Option<usize>,
+        draft: Option<&B::Device>,
     ) -> Result<Qwen4Exp<B>, LoadError> {
         if let Some(dir) = profile_dir(options) {
             model = model.with_usage_profile(&dir, Arc::new(|line| tracing::warn!("{line}")));
@@ -505,6 +551,11 @@ impl Asked {
             model = model
                 .with_dflash(file)
                 .map_err(|e| LoadError::Model(format!("--drafters {}: {e}", path.display())))?;
+        }
+        if let Some(device) = draft {
+            model = model
+                .with_draft_device(device)
+                .map_err(|e| LoadError::Model(format!("--draft-device: {e}")))?;
         }
         if let (Some(projector), Some(t)) = (self.projector, tower_at) {
             tracing::info!(
@@ -528,6 +579,8 @@ struct OnDevices {
     why_split: &'static str,
     /// The device the image tower runs on.
     tower_at: Option<usize>,
+    /// The device the drafter runs on, which the model does not use (`--draft-device`).
+    draft: Option<Held>,
 }
 
 /// Opens the devices and decides how the model is spread over them, and the
@@ -599,7 +652,56 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
     if backend == Backend::Cuda {
         describe_links(&held)?;
     }
-    Ok(OnDevices { held, spread, why_split, tower_at })
+    let draft = match options.draft_device {
+        Some((ordinal, named)) => Some(hold_draft_device(options, backend, &held, ordinal, named)?),
+        None => None,
+    };
+    Ok(OnDevices { held, spread, why_split, tower_at, draft })
+}
+
+/// The device `--draft-device` names, `ordinal` of the backend `named` says or of the model's,
+/// opened: one of `backend` the model does not use (`held`).
+fn hold_draft_device(
+    options: &LoadOptions,
+    backend: Backend,
+    held: &[Held],
+    ordinal: u32,
+    named: Option<Backend>,
+) -> Result<Held, LoadError> {
+    if named.is_some_and(|named| named != backend) {
+        return Err(refuse(format!(
+            "--draft-device {}: the model runs on {}, and a drafter on a device of another \
+             backend in the same process is not built yet",
+            named.map_or(String::new(), |b| b.device_name(ordinal)),
+            backend_name_of(backend),
+        )));
+    }
+    if let Some(h) = held.iter().find(|h| h.device.ordinal() == ordinal) {
+        return Err(refuse(format!(
+            "--draft-device {}: the model is on that device; the drafter goes to one it does not \
+             use (--devices names the model's)",
+            h.name()
+        )));
+    }
+    let one = LoadOptions {
+        devices: Some(vec![ordinal]),
+        device_backend: named,
+        split: None,
+        ..options.clone()
+    };
+    let (_, mut opened) = hold_devices_on(&one, backend)?;
+    let device =
+        opened.pop().ok_or_else(|| refuse(format!("--draft-device {ordinal}: no such device")))?;
+    tracing::info!("plan: the drafter runs on {}, a device of its own", device.name());
+    Ok(device)
+}
+
+/// The backend's name for a line of the log.
+fn backend_name_of(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cuda => "CUDA",
+        Backend::Vulkan => "Vulkan",
+    }
 }
 
 /// The context of a load: its tokens, its pages, and where they lie.
@@ -1668,8 +1770,12 @@ fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
 }
 
 /// The plan's line of the formats of K and V and of the drafters.
-fn log_drafting(asked: &Asked) {
+fn log_drafting(asked: &Asked, draft: Option<&Held>) {
     let window = asked.window;
+    let on = match draft {
+        Some(h) => format!("on {}, a device of its own", h.name()),
+        None => "on the device that holds the output head".to_owned(),
+    };
     tracing::info!(
         "plan: K in {}, V in {}; {}",
         plan::format_name(asked.kv.0),
@@ -1680,9 +1786,8 @@ fn log_drafting(asked: &Asked) {
                              and earlier text alone is not a drafter"
                     .to_owned(),
             (block, dflash) => format!(
-                "{}{}{} draft{}, on the device that holds the output head: windows of up to \
-                 {window} rows a sequence, {MAX_ROWS} rows a step, as long as they pay; the \
-                 n-gram drafter joins",
+                "{}{}{} draft{}, {on}: windows of up to {window} rows a sequence, {MAX_ROWS} \
+                 rows a step, as long as they pay; the n-gram drafter joins",
                 block
                     .as_ref()
                     .map(|(path, _)| format!("the model's MTP block ({})", path.display()))
