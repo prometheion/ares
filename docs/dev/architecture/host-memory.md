@@ -347,9 +347,9 @@ it maps (the model's files, which the loader reads through, and the token table,
 `HostTable::mapped`). The kernel drops file pages when it needs the memory; `--ram` does not
 count them. `GET /metrics` splits the resident memory
 (`ares_process_resident_bytes{kind="anonymous|file|shared"}`, `ares_process_swapped_bytes`),
-and the log says when it passes `--ram` and of which kind; anonymous memory past it by more than
-a GiB (or a sixteenth of the limit) is a warning: memory outside the books
-(`crates/server/src/resident.rs`).
+and the log says when it passes `--ram` by more than a GiB (or a sixteenth of the limit), and of
+which kind, once until it is back below the limit and half that: anonymous memory past it is a
+warning, memory outside the books (`crates/server/src/resident.rs`).
 
 **How the users meet.** The limit is `GpuConfig::ram_limit`, which the server sets from `--ram`
 less the drive's buffers. The log states it, what the machine has available and the headroom.

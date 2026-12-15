@@ -10,9 +10,10 @@
 //!   them.
 //! - **Shared** memory is the driver's and the kernel's shared mappings.
 //!
-//! `GET /metrics` reports each ([`gauges`]), and the log says once when the resident memory
-//! passes the server's limit, and which kind passed it ([`watch`]). Anonymous memory well past
-//! the limit is memory outside the books, which is a bug: the log warns.
+//! `GET /metrics` reports each ([`gauges`]), and the log says when the process's memory passes
+//! the server's limit by more than the driver's and the server's own allocations beside the books
+//! (a GiB, or a sixteenth of the limit), and which kind passed it ([`watch`], [`next`]):
+//! anonymous memory past it is memory outside the books, which is a bug, and the log warns.
 
 use std::time::Duration;
 
@@ -60,54 +61,100 @@ impl Resident {
     }
 }
 
-/// How far anonymous memory, in RAM or swapped out, may pass the limit before the log calls it
-/// memory outside the books: the driver's and the server's ordinary allocations, a few hundred
-/// MiB, are not counted in `--ram`.
+/// How far the memory may pass the limit before the log says so: the driver's and the
+/// server's ordinary allocations, a few hundred MiB, lie beside the books, and the books fill the
+/// limit.
 fn slack(limit: u64) -> u64 {
     (1u64 << 30).max(limit / 16)
 }
 
-/// What the log says of `now` against the limit `limit`: `None` while the resident memory is
-/// within it; else whether it is a warning (anonymous memory past the limit by more than the
-/// slack) and the line.
-pub fn line(now: &Resident, limit: u64) -> Option<(bool, String)> {
-    if now.resident() <= limit && now.anonymous + now.swapped <= limit {
-        return None;
+/// How far the process's memory is past the limit, in the order the log rises through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Past {
+    /// Within the limit and its slack.
+    Within,
+    /// The resident memory is past them, the engine's own memory is not: pages of files.
+    Files,
+    /// The engine's own memory, with what of it is in swap, is past them: memory outside the
+    /// books.
+    Own,
+}
+
+impl Past {
+    /// Where `now` is against `limit` with `margin` beyond it.
+    fn of(now: &Resident, limit: u64, margin: u64) -> Self {
+        if now.anonymous + now.swapped > limit + margin {
+            Past::Own
+        } else if now.resident() > limit + margin {
+            Past::Files
+        } else {
+            Past::Within
+        }
     }
-    let own = now.anonymous + now.swapped;
-    if own > limit + slack(limit) {
-        return Some((
+}
+
+/// What the log says after a look that found `now` against the limit `limit`, when it last said
+/// `said`: where it says the memory is now, and the line (`true`: a warning), if any. It rises at
+/// once past the limit and its slack, and falls back only once the memory is below the limit and
+/// half the slack, so a process near the line is told once.
+pub fn next(said: Past, now: &Resident, limit: u64) -> (Past, Option<(bool, String)>) {
+    let rises = Past::of(now, limit, slack(limit));
+    if rises > said {
+        return (rises, Some(line(rises, now, limit)));
+    }
+    let falls = Past::of(now, limit, slack(limit) / 2);
+    if falls < said {
+        let text = (falls == Past::Within).then(|| {
+            (
+                false,
+                format!(
+                    "the process's memory is within --ram {} again: {} resident, {} of it the \
+                     engine's own, and {} in swap",
+                    Bytes(limit),
+                    Bytes(now.resident()),
+                    Bytes(now.anonymous),
+                    Bytes(now.swapped)
+                ),
+            )
+        });
+        return (falls, text);
+    }
+    (said, None)
+}
+
+/// The line for memory `past` the limit `limit`.
+fn line(past: Past, now: &Resident, limit: u64) -> (bool, String) {
+    let swapped = match now.swapped {
+        0 => String::new(),
+        bytes => format!(", and {} in swap", Bytes(bytes)),
+    };
+    match past {
+        Past::Own => (
             true,
             format!(
-                "the process holds {} of anonymous memory ({} of it in swap), more than --ram {} \
-                 allows: memory the engine's books do not count (#343); beside it {} of mapped \
-                 file pages and {} shared",
-                Bytes(own),
-                Bytes(now.swapped),
+                "the process holds {} of anonymous memory{swapped}, more than --ram {} allows: \
+                 memory the engine's books do not count (#343); beside it {} of mapped file pages \
+                 and {} shared",
+                Bytes(now.anonymous),
                 Bytes(limit),
                 Bytes(now.file),
                 Bytes(now.shared)
             ),
-        ));
-    }
-    Some((
-        false,
-        format!(
-            "the process's resident memory, {}, is above --ram {}: {} of it are pages of the files \
-             it maps (the model's files), which the kernel drops when it needs the memory, and \
-             {} shared; the engine's own memory is {}{}",
-            Bytes(now.resident()),
-            Bytes(limit),
-            Bytes(now.file),
-            Bytes(now.shared),
-            Bytes(now.anonymous),
-            if now.swapped > 0 {
-                format!(", and {} in swap", Bytes(now.swapped))
-            } else {
-                "".into()
-            }
         ),
-    ))
+        Past::Files | Past::Within => (
+            false,
+            format!(
+                "the process's resident memory, {}, is above --ram {}: {} of it are pages of the \
+                 files it maps (the model's files), which the kernel drops when it needs the \
+                 memory, and {} shared; the engine's own memory is {}{swapped}",
+                Bytes(now.resident()),
+                Bytes(limit),
+                Bytes(now.file),
+                Bytes(now.shared),
+                Bytes(now.anonymous)
+            ),
+        ),
+    }
 }
 
 /// The gauges of `GET /metrics`: the process's resident memory by kind, and what is in swap.
@@ -131,27 +178,17 @@ pub fn gauges() -> String {
 const EVERY: Duration = Duration::from_secs(10);
 
 /// Looks at the process's memory every ten seconds against the limit `limit` gives (none: no
-/// look) and logs [`line`] when what it says changes in kind: within the limit, above it with
-/// file pages, or anonymous memory past it. Runs until the server ends.
+/// look) and logs what [`next`] says. Runs until the server ends.
 pub async fn watch(limit: impl Fn() -> Option<u64>) {
-    let mut said: Option<Option<bool>> = None;
+    let mut said = Past::Within;
     loop {
         tokio::time::sleep(EVERY).await;
         let (Some(limit), Some(now)) = (limit(), Resident::of_this_process()) else { continue };
-        let line = line(&now, limit);
-        let kind = line.as_ref().map(|(warn, _)| *warn);
-        let before = said.replace(kind);
-        if before == Some(kind) {
-            continue;
-        }
+        let (now_said, line) = next(said, &now, limit);
+        said = now_said;
         match line {
             Some((true, text)) => tracing::warn!("{text}"),
             Some((false, text)) => tracing::info!("{text}"),
-            None if before.is_some() => tracing::info!(
-                "the process's resident memory, {}, is within --ram {} again",
-                Bytes(now.resident()),
-                Bytes(limit)
-            ),
             None => {}
         }
     }
@@ -177,19 +214,46 @@ mod tests {
     #[test]
     fn file_pages_past_the_limit_are_said_and_anonymous_memory_past_it_is_warned_of() {
         let gib = 1u64 << 30;
-        let within = Resident { anonymous: 5 * gib, file: gib / 2, ..Default::default() };
-        assert_eq!(line(&within, 8 * gib), None);
-        // File pages take it past the limit: said, not warned of.
-        let files = Resident { anonymous: 7 * gib, file: 3 * gib, ..Default::default() };
-        let (warn, text) = line(&files, 8 * gib).unwrap();
-        assert!(!warn, "{text}");
+        let limit = 8 * gib;
+        let at = |anonymous: u64, file: u64, swapped: u64| Resident {
+            anonymous,
+            file,
+            shared: 0,
+            swapped,
+        };
+        // The books fill the limit, and the driver's allocations lie beside them: nothing said.
+        assert_eq!(
+            next(Past::Within, &at(limit + gib / 2, gib / 4, 0), limit),
+            (Past::Within, None)
+        );
+        // File pages take it past the limit and its slack: said, not warned of.
+        let (past, line) = next(Past::Within, &at(7 * gib, 3 * gib, 0), limit);
+        let (warn, text) = line.unwrap();
+        assert!(past == Past::Files && !warn, "{text}");
         assert!(text.contains("the kernel drops"), "{text}");
-        // Anonymous memory (with what is in swap) past the limit and its slack: warned of.
-        let own = Resident { anonymous: 8 * gib, swapped: 2 * gib, ..Default::default() };
-        let (warn, text) = line(&own, 8 * gib).unwrap();
-        assert!(warn, "{text}");
-        // Within the slack it is said only.
-        let near = Resident { anonymous: 8 * gib + gib / 2, ..Default::default() };
-        assert!(!line(&near, 8 * gib).unwrap().0);
+        // Anonymous memory with what is in swap past them: warned of.
+        let (past, line) = next(Past::Files, &at(8 * gib, 0, 2 * gib), limit);
+        assert_eq!(past, Past::Own);
+        assert!(line.unwrap().0);
+    }
+
+    /// #343: a process near the line was told every ten seconds that it was above it and within
+    /// it again. Once said, a level holds until the memory is below the limit and half the slack.
+    #[test]
+    fn a_process_near_the_line_is_told_once() {
+        let gib = 1u64 << 30;
+        let limit = 10 * gib;
+        let at = |anonymous: u64| Resident { anonymous, file: 0, shared: 0, swapped: 0 };
+        let mut said = Past::Within;
+        let mut lines = 0;
+        for anonymous in [11 * gib + 1, 11 * gib - 1, 11 * gib + 1, 10 * gib + gib / 2 + 1] {
+            let (now, line) = next(said, &at(anonymous), limit);
+            said = now;
+            lines += usize::from(line.is_some());
+        }
+        assert_eq!((said, lines), (Past::Own, 1));
+        let (now, line) = next(said, &at(10 * gib), limit);
+        assert_eq!(now, Past::Within);
+        assert!(line.unwrap().1.contains("within --ram"));
     }
 }
