@@ -244,7 +244,10 @@ fn state_of_another_fingerprint_is_never_used_and_makes_room_first() {
     let a = e.ask(&prompt, 10);
     drop(e);
     let old_bytes = stored(&model(1, |_| {}), &dir.0).store_bytes;
-    let stores = || std::fs::read_dir(&dir.0).unwrap().count();
+    // The stores are directories; the day's bytes written lie beside them in a file.
+    let stores = || {
+        std::fs::read_dir(&dir.0).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count()
+    };
     assert_eq!(stores(), 1);
 
     // Other weights, the same text: nothing is taken from the store.
@@ -381,7 +384,12 @@ fn damaged_and_missing_files_cost_only_time() {
     // recently used first, so the first text's come first.
     drop(e);
 
-    let fingerprint = std::fs::read_dir(&dir.0).unwrap().next().unwrap().unwrap().path();
+    // The store's directory; the day's bytes written lie beside it in a file.
+    let fingerprint = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
     let mut pages: Vec<PathBuf> = std::fs::read_dir(&fingerprint)
         .unwrap()
         .map(|entry| entry.unwrap().path())

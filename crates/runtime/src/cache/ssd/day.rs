@@ -131,8 +131,14 @@ fn merge(
     hour: u64,
     wait: bool,
 ) -> io::Result<Option<BTreeMap<u64, u64>>> {
-    let mut file =
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    // The file is made with the first bytes to add: a directory nothing was written to keeps
+    // none.
+    let create = !unsaved.is_empty();
+    let open = OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path);
+    let mut file = match open {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(BTreeMap::new())),
+        file => file?,
+    };
     match wait {
         true => file.lock()?,
         false => match file.try_lock() {
@@ -223,7 +229,7 @@ mod tests {
         one.add(100, start + 10);
         one.sync(start + 30, false);
         assert_eq!(one.sums(start + 30), (100, 100));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        assert!(!file.exists(), "nothing was added to it yet");
         one.sync(at(0, 1), false);
         // The other level adds its bytes to the first's, and the first reads them a minute on.
         two.add(50, at(0, 2));
