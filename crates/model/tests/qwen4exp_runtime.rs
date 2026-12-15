@@ -3161,8 +3161,8 @@ fn the_mtp_block_drafts_what_the_reference_drafts_on_vulkan() {
 /// reads the newest cells of its sequence and nothing else, without the indexer's scores and
 /// selection, and drafts what the reference's chain drafts when its block reads the same cells:
 /// with every page in VRAM, and with page 0 alone there and the window held by copies of the
-/// block's far blocks. A prompt of three pages, a window of 64 cells (the made-up model's dense
-/// limit is 11).
+/// block's far blocks, the prompt read in steps or in a pass that the block follows. A prompt of
+/// three pages, a window of 64 cells (the made-up model's dense limit is 11).
 #[test]
 fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it() {
     if !enabled() {
@@ -3170,32 +3170,73 @@ fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it() 
     }
     let prompt = prompt(300, 3);
     let cells = 64;
-    for (near, copies) in [(None, 0), (Some(1), 1024)] {
+    for (near, copies, pass) in [(None, 0, false), (Some(1), 1024, false), (Some(1), 1024, true)] {
         let window = MtpWindow { cells, copies };
-        let (runtime, model) = start_window(1, Placement::One, near, window);
+        let (runtime, model) = start_window(1, Placement::One, (near, pass), window);
         drafts_what_the_reference_drafts_over(
-            &format!("a window of {cells}, near pages {near:?}"),
+            &format!("a window of {cells}, near pages {near:?}, a pass {pass}"),
             runtime,
             &model,
             &prompt,
-            Some(cells as usize),
+            (Some(cells as usize), !pass),
+        );
+    }
+}
+
+/// [`the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it`] on one Vulkan
+/// device (`ARES_TEST_VULKAN`), which keeps no copies of far blocks: with page 0 alone in VRAM
+/// the window is read where it lies.
+#[test]
+fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let prompt = prompt(300, 3);
+    let cells = 64;
+    for near in [None, Some(1)] {
+        let window = MtpWindow { cells, copies: 0 };
+        let (runtime, model) =
+            start_window_on(vec![device.clone()], 1, Placement::One, (near, false), window);
+        drafts_what_the_reference_drafts_over(
+            &format!("Vulkan, a window of {cells}, near pages {near:?}"),
+            runtime,
+            &model,
+            &prompt,
+            (Some(cells as usize), true),
         );
     }
 }
 
 /// [`start_drafting_unpriced`] in one placement whose MTP block's links attend over `window`,
-/// with the pages from `near` on beyond VRAM when given.
+/// with the pages from `near` on beyond VRAM when given, and a prompt read in a pass when
+/// `pass` says so (steps of 16 rows on the parts' own scratch, passes of up to 512).
 fn start_window(
     seed: u64,
     placement: Placement,
-    near: Option<u32>,
+    (near, pass): (Option<u32>, bool),
     window: MtpWindow,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+    start_window_on(open_devices(placement), seed, placement, (near, pass), window)
+}
+
+/// [`start_window`] on `devices` of any backend, the ones `placement` names.
+fn start_window_on<D: GpuDevice>(
+    devices: Vec<D>,
+    seed: u64,
+    placement: Placement,
+    (near, pass): (Option<u32>, bool),
+    window: MtpWindow,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
-    let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, if pass { 16 } else { MAX_ROWS });
+    if pass {
+        opts.pass_rows = 512;
+        // Every miss uploaded: the CPU's 8-bit rows move a made-up model's near ties.
+        opts.serve = Serve::Stream;
+    }
     opts.part.near_pages = near;
     opts.part.mtp_window = window;
     let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
@@ -3225,22 +3266,26 @@ fn drafts_what_the_reference_drafts<B: MixtureGpu>(
     runtime: Runtime,
     model: &Qwen4Exp<B>,
 ) {
-    drafts_what_the_reference_drafts_over(what, runtime, model, &prompt(21, 3), None);
+    drafts_what_the_reference_drafts_over(what, runtime, model, &prompt(21, 3), (None, true));
 }
 
 /// [`drafts_what_the_reference_drafts`] for `prompt`, the block's links over the newest
-/// `newest` cells when given, in the reference as on the device (#327).
+/// `newest` cells when given, in the reference as on the device (#327); `all_hit`: every pick of
+/// the answer found its expert in a slot (no pass took them).
 fn drafts_what_the_reference_drafts_over<B: MixtureGpu>(
     what: &str,
     runtime: Runtime,
     model: &Qwen4Exp<B>,
     prompt: &[u32],
-    newest: Option<usize>,
+    (newest, all_hit): (Option<usize>, bool),
 ) {
     warm(model);
     model.take_mtp_chains();
     let answer = ask(&runtime, 1, prompt, 40);
-    assert_nothing_missed(model, "an answer with drafts and filled tiers");
+    // A pass's loan takes expert slots, whose experts are then missed.
+    if all_hit {
+        assert_nothing_missed(model, "an answer with drafts and filled tiers");
+    }
     let chains = model.take_mtp_chains();
     let counters = runtime.snapshot().expect("the runtime is running").counters;
     let report = model.mtp_report().expect("the model has an MTP block");
