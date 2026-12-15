@@ -1639,3 +1639,51 @@ ms on the RTX 3060. The rows of 131 072 cells pay 1.5 to 4 us for a chunk kernel
 do: the bench's stride is a block past the row, which starts the two kernels for a row that
 needs only one. A step's stride is its longest row's blocks, so in the engine the chunks start
 only for rows past 32 768 blocks.
+
+## Decode from 5K to 508K, main against the branch (2026-12-15, `model/decode-speed`, #318 and #300)
+
+How flat decode stays with depth, through the server as it runs: `ares --devices 0 --ram 20G
+--context 532480 --parallel 1 --drafters none` on the RTX 4070 alone, every start from the same
+usage profile of the experts. Five requests of one text, each a prefix of the next (the prompt
+cache keeps the shorter): 5 283, 40 938, 167 706, 337 498 and 508 257 tokens, then a question,
+greedy, 256 tokens each. Release builds of main (a64bdeff) and the branch (c8e2576f's code: #318,
+#300, main 9ff45848 merged), A B three times under the exclusive lock, 03:47 to 04:40, loads at
+the starts 8.0 (main's first), 2.5, 2.5, 1.5, 2.4, 1.9. At `--ram 16G` both refused the 337K
+request (507: the tier of experts kept 13.4 GiB and could not give K and V room), hence 20G.
+
+The load: main keeps 872 to 917 pages of K and V in VRAM (pages of 128 cells: the first 112K to
+117K cells); the branch takes 1 024 copies of far blocks a layer (47.8 MiB: "they spare a decode
+row 640.3 us of reads from RAM ..., their VRAM as slots 47.5 us; with them 376 near pages pay
+instead of 949") and keeps 361 to 376 pages (46K to 48K cells), the rest of the VRAM going to
+expert slots. Decode tokens per second (in brackets: replies that ended
+before 256 tokens):
+
+| Run | 5K | 41K | 168K | 337K | 508K |
+| --- | --- | --- | --- | --- | --- |
+| main | 79.5 | 58.6 | 52.8 | 62.3 | 57.1 |
+| branch | 83.0 | 77.3 | 69.7 | 66.9 | 46.1 |
+| main | 67.6 | 60.9 | 70.7 | 63.5 | 60.7 |
+| branch | 86.7 | 80.3 | 73.4 | 68.0 | 65.9 |
+| main | (69.9) | 75.7 | 69.2 | 62.8 | 59.6 |
+| branch | (77.3) | 79.0 | 73.6 | 67.0 | 65.3 |
+| median, main | 69.9 | 60.9 | 69.2 | 62.8 | 59.6 |
+| median, branch | 83.0 | 79.0 | 73.4 | 67.0 | 65.3 |
+| best, main | 79.5 | 75.7 | 70.7 | 63.5 | 60.7 |
+| best, branch | 86.7 | 80.3 | 73.6 | 68.0 | 65.9 |
+
+The branch decodes faster at every depth, by the median 6 % at 168K, 7 % at 337K and 10 % at
+508K, and by 19 to 30 % at 5K and 41K, where no far block is read: there the VRAM the near pages
+no longer take holds expert slots (the experts' hits over a run 66.8 to 68.8 % against 63.8 to
+66.7 %). It does not make decode flatter: the best of three falls 24 % from 5K to 508K on both
+(main 12.6 to 16.5 ms a token, +3.9 ms; the branch 11.5 to 15.2 ms, +3.6 ms). The medians of main
+spread too much to read a slope from (5K: 79.5, 67.6, 69.9). One branch run fell to 46.1 at
+508K (the other two 65.9 and 65.3). The tokens are the same only at the start of a reply: past a
+few lines each run's reply at depth goes its own way (the CPU's sums of missed experts differ
+from run to run), and with it the experts it picks. The far blocks a branch run read: 2.75 to
+2.78 million, 74 % from copies, none short of slots. Prompts read at 1 290 to 2 160 tokens a
+second on both, 1 420 to 1 470 at 508K.
+
+What a step still pays with depth, from the tool's breakdown at 768K (above): the attention's
+device time 3.85 ms with the copies against 1.97 at 124K, most of the rest the indexer's block
+scores, which read every pooled key of the context in every step (222 us a layer at 786 432
+cells, 10 layers; `qsa_select_bench`), and the far blocks the copies miss.
