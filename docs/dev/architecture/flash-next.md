@@ -262,7 +262,7 @@ with `near_pages` (`ares_model::blocks::far`).
 | --- | --- |
 | Without `--context` | The model's own (262 144 cells for Flash-Next, 1 048 576 for the 35B), as far as it fits by both bounds below. The plan says which bound held (`plan::Bound`, the log's `context:` line) and why (`plan::ContextPlan::why`). What fits must be at least 8192 tokens (`plan::ContextPlan::too_short`). |
 | Keys bound | The keys of the model's own context take at most half of the VRAM above the fewest slots the layers need (`plan::key_pages`, `plan::KEYS_SHARE`): a 4 GiB card holds the keys of 104 448 of the 35B's tokens. |
-| K and V bound (`plan::KvRam`, `plan::ContextPlan::new`) | K and V take no more of the free RAM (`--ram`, or what the machine has available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor; `plan::KvRam::new`) than the tier leaves, and at least half of it (`plan::KV_RAM_SHARE`). A dense model has no tier and gives K and V all of it. |
+| K and V bound (`plan::KvRam`, `plan::ContextPlan::new`) | K and V take no more of the free RAM (`--ram`, or what the machine has available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor; `plan::KvRam::new`) than the tier leaves, and at least half of it (`plan::KV_RAM_SHARE`). A dense model has no tier and gives K and V all of it, less its page-locked token embedding table and image tower (`load/dense.rs`, `context_in_ram`). |
 | `--context N` | For all sequences together, so it may exceed the model's own (four sequences of 131 072 cells are `--context 524288`; one request still holds at most the model's own). Placed the same way; may be smaller than 8192. Refused when its keys do not fit beside the fewest slots, or its K and V do not fit in the free RAM beside the tier's floor (they are required memory; a request that reached them would end with a 507). A context whose K and V take more than the share above loads with a warning that says what is left for the tier and the prompt cache (`plan::KvRam::verdict`). |
 
 The tier's want, as the store books it (`tier_want` in `ares-model`): the experts and the MTP
@@ -373,8 +373,9 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   the device map; a device must read registered memory at its host address, which
   `PinnedRam::context_region` checks), and given back when no page in use lies in a piece, keeping
   one piece spare. The conductor has the pieces a step reaches locked before it writes the step
-  (`Model::make_room`, `Model::before_step`, `Flow::before_step`, `Flow::lock_far`): page-locked
-  memory does not change inside a step, and a step with far pools that was not prepared so fails.
+  (`Model::make_room`, `Model::before_step`, `blocks/far/pools.rs` `FarPools`, which both
+  pipelines drive; the tier of experts gives way through `Flow`'s `Yield`): page-locked memory
+  does not change inside a step, and a step with far pools that was not prepared so fails.
   Their rank in `--ram`, and what happens to far pages only the prompt cache holds, is in
   [`host-memory.md`](host-memory.md) ("Room before a step"). Such pages never wait for the drive:
   a long request leaves hundreds at once (490 after a prompt of 80 507 tokens), and a wait per page

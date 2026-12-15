@@ -22,9 +22,10 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_model::dense::{
     Dense, DenseArchitecture, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape,
-    Spread, fit_shares,
+    Spread, checkpoint_bytes, fit_shares,
 };
 use ares_model::qwen3vl::Projector;
+use ares_runtime::worth;
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
@@ -83,7 +84,8 @@ pub(super) const QWEN4_DENSE: Kind = Kind {
         "a DFlash drafter does not read a residual of several streams on the dense \
                      pipeline yet",
     ),
-    images: false,
+    // The tower's rows go into every stream (#321).
+    images: true,
 };
 
 /// The shape of the model of `gguf` as the load plans with it: its whole context (an attention
@@ -134,6 +136,9 @@ pub(super) fn load<A: DenseArchitecture>(
     );
     let asked = Asked::read::<A>(&gguf, &config, options, false, kind)?;
     let parallel = asked.parallel;
+    // Where K and V lie is the attention's kind (Q9): an attention with an indexer reads a bounded
+    // number of cells a row, so the K and V of all but the first pages lie in page-locked RAM.
+    let kv_in_ram = plan::AttentionKind::of(&gguf).kv_in_ram();
 
     // The devices. The image tower's VRAM is held back on the device that
     // runs it before anything is planned there.
@@ -143,12 +148,14 @@ pub(super) fn load<A: DenseArchitecture>(
     if let Some(t) = tower_at {
         held[t].room = held[t].room.saturating_sub(tower_bytes);
     }
-    let part_options = asked.part_options(options)?;
+    let mut part_options = asked.part_options(options)?;
     let plan = Planning {
         estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
         part: &part_options,
         parallel,
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
+        kv_in_ram,
+        tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
     };
 
     // Which devices, and how the model is spread over them.
@@ -205,12 +212,20 @@ pub(super) fn load<A: DenseArchitecture>(
     let footprint = plan.footprint_of(&placement, &known);
     let fit = plan.pages_that_fit(&known, &footprint);
 
-    // Context: tokens of state for all sequences together.
-    let (context, why_context) = plan.context(options, &config, site, &known, &footprint, fit)?;
+    // Context: tokens of state for all sequences together, and the first pages whose K and V
+    // stay in VRAM where the rest lie in RAM.
+    let (context, why_context, near) = if kv_in_ram {
+        let in_ram = plan.context_in_ram(options, &config, site, &known, &footprint, &placement)?;
+        (in_ram.context, in_ram.why, in_ram.near)
+    } else {
+        let (context, why) = plan.context(options, &config, site, &known, &footprint, fit)?;
+        (context, why, Near::all())
+    };
     let longest = context.min(config.n_ctx as u32);
     let pages = plan::pool_pages(context, parallel);
     log_split(&held, split, why_split, &spread, why_shares);
     log_context(options, context, &why_context, pages, longest, parallel);
+    near.log(&held, &footprint, pages);
     log_drafting(options, &asked, &held, &placement);
     for (h, f) in held.iter().zip(&footprint) {
         tracing::info!(
@@ -222,11 +237,13 @@ pub(super) fn load<A: DenseArchitecture>(
             Bytes(f.step),
             Bytes(f.per_sequence),
             Bytes(f.per_page * 1000 / u64::from(CELLS_PER_PAGE)),
-            Bytes(f.total(parallel, pages)),
+            Bytes(plan.vram_of(f, pages, near.pages)),
             Bytes(h.room),
         );
     }
     drop(plan);
+    part_options.pool_pages = pages;
+    part_options.near_pages = near.pages;
 
     // The model, built for the plan.
     let name = options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
@@ -275,10 +292,15 @@ pub(super) fn load<A: DenseArchitecture>(
     };
     log_started(&runtime, budget.ssd.as_ref(), &ares_runtime::Model::drafters(&*model));
     log_taken(&model, &held, &footprint, parallel, pages)?;
-    tracing::info!(
-        "context: {context} tokens of sequence state, all of it in VRAM (state is not moved to \
-         RAM yet, so a context that does not fit is refused at load)"
-    );
+    match near.pages {
+        Some(first) => tracing::info!(
+            "context: {context} tokens of sequence state: the recurrent state and the indexer's \
+             keys of every page in VRAM, K and V of the first {first} pages in VRAM and of the \
+             other {} in page-locked RAM as the sequences grow into them",
+            pages - first
+        ),
+        None => tracing::info!("context: {context} tokens of sequence state, all of it in VRAM"),
+    }
     Ok(Loaded::new(runtime, name, held, budget.takes(site)))
 }
 
@@ -337,15 +359,15 @@ impl Asked {
             }
         }
         // Where K and V lie is the attention kind's, read from the metadata as for every
-        // pipeline (`plan::AttentionKind`): this one keeps all of them in VRAM. An indexed
-        // attention would take its K and V in RAM by the shared plan (`plan::KvRam::new` with no
-        // tier), which this pipeline has no far pools for yet (Q9): its rows read the cells the
-        // indexer selects from VRAM.
+        // pipeline (`plan::AttentionKind`). An indexed attention keeps the K and V of the pages
+        // beyond its near ones in RAM (Q9, `plan::KvRam::new` with no tier), and its rows read
+        // there only the cells its indexer selects. A file whose metadata names an indexer but
+        // whose layers have none would read every cell over the link: it is refused.
         if plan::AttentionKind::of(gguf).kv_in_ram() && dense_limit(config).is_none() {
             return Err(refuse(
-                "this model's attention names an indexer (attention.indexer.top_k), whose K and V \
-                 lie in RAM; the dense pipeline of this build keeps K and V in VRAM and has no \
-                 indexer",
+                "this model's metadata names an indexer (attention.indexer.top_k), so its K and \
+                 V lie in RAM, but none of its attention layers has an indexer to select the \
+                 cells read there",
             ));
         }
         if !kind.images && options.mmproj.is_some() {
@@ -501,6 +523,13 @@ struct Planning<'a, A: DenseArchitecture> {
     part: &'a Options,
     parallel: u32,
     smallest: u32,
+    /// Whether the K and V of all pages but the near ones lie in page-locked RAM
+    /// ([`plan::AttentionKind::kv_in_ram`]): the VRAM of a page is then the indexer's keys
+    /// and scores, and of page 0 its K and V too.
+    kv_in_ram: bool,
+    /// The page-locked RAM of the image tower's weights (`--mmproj-weights ram`), 0 without
+    /// one: the plan of K and V in RAM leaves it out, as the runtime does.
+    tower_ram: u64,
 }
 
 fn multiprocessors_of(devices: &[DeviceFacts]) -> Vec<u32> {
@@ -514,17 +543,50 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         self.estimate.footprint(placement, self.part, self.parallel, &sms)
     }
 
-    /// The pages of sequence state that fit on `devices` next to `footprint`.
+    /// What `f` takes of a device with a pool of `pages` pages of which the first `near` keep
+    /// their K and V in VRAM where they lie in RAM beyond ([`Planning::kv_in_ram`]; `None`: all
+    /// of them).
+    fn vram_of(&self, f: &Footprint, pages: u32, near: Option<u32>) -> u64 {
+        match near.filter(|_| self.kv_in_ram) {
+            Some(near) => {
+                f.fixed(self.parallel)
+                    + (f.per_page - f.per_page_kv) * u64::from(pages)
+                    + f.per_page_kv * u64::from(near.min(pages))
+            }
+            None => f.total(self.parallel, pages),
+        }
+    }
+
+    /// The pages of sequence state that fit on `devices` next to `footprint`: where K and V lie
+    /// in RAM ([`Planning::kv_in_ram`]), the pages whose indexer's keys fit beside the K and V
+    /// of page 0.
     fn pages_that_fit(&self, devices: &[DeviceFacts], footprint: &[Footprint]) -> u32 {
+        self.pages_that_fit_near(devices, footprint, 1)
+    }
+
+    /// [`Planning::pages_that_fit`] with the K and V of the first `near` pages in VRAM where
+    /// they lie in RAM beyond.
+    fn pages_that_fit_near(
+        &self,
+        devices: &[DeviceFacts],
+        footprint: &[Footprint],
+        near: u32,
+    ) -> u32 {
         let rooms: Vec<Room> = devices
             .iter()
             .zip(footprint)
-            .map(|(device, f)| Room {
-                usable: device.room.saturating_sub(VRAM_HEADROOM),
-                fixed: f.weights + f.step + f.exact,
-                per_sequence: f.per_sequence,
-                per_page: f.per_page,
-                largest_buffer: device.largest_buffer,
+            .map(|(device, f)| {
+                let (fixed, per_page) = match self.kv_in_ram {
+                    true => (f.per_page_kv * u64::from(near), f.per_page - f.per_page_kv),
+                    false => (0, f.per_page),
+                };
+                Room {
+                    usable: device.room.saturating_sub(VRAM_HEADROOM),
+                    fixed: f.weights + f.step + f.exact + fixed,
+                    per_sequence: f.per_sequence,
+                    per_page,
+                    largest_buffer: device.largest_buffer.saturating_sub(fixed),
+                }
             })
             .collect();
         plan::pages_that_fit(&rooms, self.parallel)
@@ -643,6 +705,12 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             }
             (SplitKind::Tensor, AttentionShares::Given(attention)) => {
                 Ok((Spread::TensorWithAttention(shares, attention.clone()), why))
+            }
+            // Where K and V lie in RAM, the VRAM of the context is the indexer's keys, which
+            // every device that holds heads of a block holds whole: the heads follow the
+            // weights.
+            (SplitKind::Tensor, AttentionShares::ByContext) if self.kv_in_ram => {
+                Ok((Spread::Tensor(shares), why))
             }
             (SplitKind::Tensor, AttentionShares::ByContext) => {
                 let wanted = options.context.unwrap_or(config.n_ctx as u32);
@@ -827,25 +895,295 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             }
         }
     }
+
+    /// The context of a model whose K and V lie in page-locked RAM (an attention with an
+    /// indexer, Q9 of `docs/dev/architecture/pipelines.md`): the operator's (`--context`), or the
+    /// model's own as far as the indexer's keys of every page fit in VRAM beside the weights and
+    /// the RAM holds the K and V of the pages beyond the near ones ([`plan::ContextPlan`] with a
+    /// [`plan::KvRam`]: a dense model has no tier of experts, so its K and V may take all the
+    /// RAM the engine may lock beside what it needs to run, and the prompt cache has what the
+    /// sequences do not use). The near pages are the first pages whose K and V stay in VRAM,
+    /// placed by the rule both pipelines place them with ([`worth::near_pages`]) against what
+    /// competes for that VRAM: on a mixture the expert slots, on a dense model nothing, since
+    /// its weights are all on the devices and placed first. So the near pages take all the room
+    /// beside the weights, the step and the indexer's keys of the context wanted, as far as the
+    /// pool's one buffer a device holds them (#257). A named context whose keys do not fit is
+    /// refused, and one whose K and V the RAM cannot hold at all; one whose K and V take more
+    /// than the plan gives them loads with a warning.
+    fn context_in_ram(
+        &self,
+        options: &LoadOptions,
+        config: &Shape,
+        site: &Site,
+        devices: &[DeviceFacts],
+        footprint: &[Footprint],
+        placement: &Placement,
+    ) -> Result<InRam, LoadError> {
+        let parallel = self.parallel;
+        let model_context = config.n_ctx as u32;
+        let asked = options.context;
+        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        // What a page takes on each device: its K and V, and the indexer's keys and scores,
+        // which stay in VRAM for every page.
+        let parts: Vec<(u64, u64)> =
+            footprint.iter().map(|f| (f.per_page_kv, f.per_page - f.per_page_kv)).collect();
+        let largest: Vec<u64> = devices.iter().map(|d| d.largest_buffer).collect();
+        // The near pages take the room the keys of the context wanted leave (as many of them
+        // as fit beside page 0 alone).
+        let keys = wanted.min(self.pages_that_fit(devices, footprint));
+        let read_cells = dense_limit(config).unwrap_or(0) as u32;
+        let asks: Vec<worth::NearDevice> = (devices.iter().zip(footprint).zip(&parts))
+            .enumerate()
+            .filter(|(_, (_, (kv, _)))| *kv > 0)
+            .map(|(d, ((h, f), (kv, keys_page)))| {
+                let taken = f.fixed(parallel) + kv + keys_page * u64::from(keys);
+                worth::NearDevice {
+                    // A far cell's price is not measured: nothing bids for the VRAM a near page
+                    // takes, so it decides nothing (the mixture measures it,
+                    // `ares_model::qwen4exp::device::near_price`).
+                    kv: worth::KvPages {
+                        page_cells: CELLS_PER_PAGE,
+                        read_cells,
+                        far_cell: 0.0,
+                        layers: attention_layers(config, placement, d),
+                    },
+                    page_bytes: *kv,
+                    room: h.room.saturating_sub(VRAM_HEADROOM).saturating_sub(taken),
+                    slots: worth::Curve::default(),
+                }
+            })
+            .collect();
+        let chosen = worth::near_pages(&asks, wanted).pages;
+        // The pool of K/V and keys is one buffer a device: the near pages yield to the keys of
+        // the context wanted.
+        let near = plan::buffer_near(&largest, &parts, wanted, chosen, 0);
+        let fit = self.pages_that_fit_near(devices, footprint, near);
+        let checkpoint: u64 = (0..placement.n_devices())
+            .map(|d| checkpoint_bytes(config, placement, d, self.part.state))
+            .sum();
+        let far_page: u64 = parts.iter().map(|(kv, _)| kv).sum();
+        // The runtime gives K and V what the limit leaves beside what the engine needs to run
+        // (`ares_runtime::required_ram`), which holds the model's page-locked RAM: the token
+        // embedding table where the host stages its rows, and the image tower's weights in RAM.
+        let (lockable, named) = super::ram::lockable(options.ram);
+        let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
+        let ram = plan::KvRam::new(
+            (lockable.saturating_sub(held), named),
+            checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
+            (0, 0),
+            far_page,
+        )
+        .with_near(near);
+        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
+        let taken = || {
+            join(
+                devices.iter().zip(footprint).zip(&parts).map(|((h, f), (kv, keys))| {
+                    format!(
+                        "a plan may take {} of device {}{}, the model takes {} and K and V of \
+                         page 0 {}, the indexer's keys {} a page",
+                        Bytes(h.room),
+                        h.ordinal,
+                        others_note(h),
+                        Bytes(f.fixed(parallel)),
+                        Bytes(*kv),
+                        Bytes(*keys)
+                    )
+                }),
+                ", ",
+            )
+        };
+        if let Some(context) = asked
+            && fit < wanted
+        {
+            // The pool of K/V and keys is one buffer a device: a device's largest buffer bounds
+            // the keys whatever is loaded beside (review 1 of #257), so that is no room no other
+            // model can make.
+            let pools: Vec<u64> = parts
+                .iter()
+                .map(|(kv, keys)| {
+                    keys.saturating_mul(u64::from(wanted)).saturating_add(kv * u64::from(near))
+                })
+                .collect();
+            let buffers = pools_past_buffers(devices, &pools);
+            if !buffers.is_empty() {
+                return Err(refuse(format!(
+                    "--context {context}: the indexer's keys of every page and the K and V of the \
+                     near pages are one buffer a device and {buffers}, which holds the keys of \
+                     about {} tokens of context for {parallel} sequence{}; name a smaller \
+                     context or fewer sequences with --parallel",
+                    plan::pool_tokens(fit, parallel),
+                    if parallel == 1 { "" } else { "s" },
+                )));
+            }
+            if site.beside {
+                return Err(LoadError::NoRoom(format!(
+                    "the devices cannot hold the indexer's keys of a context of {context} tokens \
+                     next to what is loaded (by estimate: {})",
+                    taken()
+                )));
+            }
+            return Err(refuse(format!(
+                "--context {context}: the devices hold the indexer's keys of about {} tokens of \
+                 context for {parallel} sequence{} beside the weights (by estimate: {}); name a \
+                 smaller context or fewer sequences with --parallel",
+                plan::pool_tokens(fit, parallel),
+                if parallel == 1 { "" } else { "s" },
+                taken()
+            )));
+        }
+        if plan.context() == 0 {
+            return Err(refuse(format!(
+                "the devices have no room for sequence state next to the model (by estimate: \
+                 {}); name fewer sequences with --parallel or another split",
+                taken()
+            )));
+        }
+        if site.beside && asked.is_none() && plan.context() < self.smallest {
+            return Err(LoadError::NoRoom(format!(
+                "the devices have room for the indexer's keys of a context of {} tokens next to \
+                 what is loaded, less than the {} a model is loaded for (by estimate: {})",
+                plan.context(),
+                self.smallest,
+                taken()
+            )));
+        }
+        if let Some(least) = plan.too_short() {
+            return Err(refuse(match plan.bound {
+                plan::Bound::Vram => format!(
+                    "the devices have room for the indexer's keys of {} tokens beside the \
+                     weights, fewer than the {least} a model is served with; name a smaller \
+                     context with --context to take it all the same (by estimate: {})",
+                    plan.context(),
+                    taken()
+                ),
+                plan::Bound::Ram => format!(
+                    "the RAM holds the K and V of {} tokens ({}), fewer than the {least} a model \
+                     is served with; name a smaller context with --context to take it all the \
+                     same, or a larger --ram",
+                    plan.context(),
+                    plan.why()
+                ),
+            }));
+        }
+        let all = plan::pool_pages(plan.context(), parallel);
+        let pages = plan::AttentionKind::Indexed.near_pages(near, all);
+        // Where every page of the context is near, nothing of K and V lies in RAM.
+        let verdict = pages.and_then(|_| plan.ram_verdict(parallel));
+        match verdict {
+            Some(Err(why)) => {
+                return Err(refuse(format!(
+                    "--context {}: {why}; name a smaller context or a larger --ram",
+                    plan.wanted
+                )));
+            }
+            Some(Ok(verdict)) if !verdict.within => tracing::warn!(
+                "--context {}: {}; the prompt cache gives way to K and V as the sequences grow \
+                 into them",
+                plan.wanted,
+                verdict.said
+            ),
+            Some(Ok(verdict)) => tracing::info!("plan: {}", verdict.said),
+            None => {}
+        }
+        let why = match pages {
+            Some(_) => plan.why(),
+            None => plan::ContextPlan::new(asked, model_context, fit, parallel, None).why(),
+        };
+        let said = match pages {
+            None => String::new(),
+            Some(first) => format!(
+                "K and V of the first {first} pages stay in VRAM: {}",
+                if near < chosen {
+                    "as many as the pool's one buffer a device holds beside the indexer's keys of \
+                     the context wanted"
+                        .to_owned()
+                } else {
+                    format!(
+                        "as many as the room beside the weights, the step and the indexer's keys \
+                         of {keys} pages holds (nothing else of a dense model takes that VRAM)"
+                    )
+                }
+            ),
+        };
+        Ok(InRam { context: plan.context(), why, near: Near { pages, said, far_page } })
+    }
 }
 
-/// What other programs and this process already hold of device `h`, for a refusal, where the
-/// driver says and either is enough to matter: the room of a plan is what they leave (#133).
+/// The attention blocks device `index` of `placement` holds heads of.
+fn attention_layers(config: &Shape, placement: &Placement, index: usize) -> u32 {
+    let blocks = &placement.devices[index].blocks;
+    let held = |layer: usize| blocks[layer].as_ref().is_some_and(|s| !s.heads.is_empty());
+    (0..blocks.len()).filter(|layer| config.is_attention(*layer) && held(*layer)).count() as u32
+}
+
+/// The context of a model whose K and V lie in RAM ([`Planning::context_in_ram`]): its tokens,
+/// why, and its near pages.
+struct InRam {
+    context: u32,
+    why: String,
+    near: Near,
+}
+
+/// The first pages of the pool whose K and V stay in VRAM where the rest lie in page-locked RAM
+/// (Q9), and why, for the log.
+struct Near {
+    /// `None`: every page's K and V are in VRAM.
+    pages: Option<u32>,
+    said: String,
+    /// The K and V of a page beyond VRAM, over all devices.
+    far_page: u64,
+}
+
+impl Near {
+    /// Every page in VRAM: an attention that reads every cell of the context each row.
+    fn all() -> Self {
+        Self { pages: None, said: String::new(), far_page: 0 }
+    }
+
+    /// The plan's line of the near pages, for a pool of `pages` pages on `held` as `footprint`
+    /// takes them.
+    fn log(&self, held: &[Held], footprint: &[Footprint], pages: u32) {
+        let Some(near) = self.pages else { return };
+        tracing::info!(
+            "plan: {}; K and V of the other {} pages in page-locked RAM as sequences grow into \
+             them, {} at most ({} a page); the indexer's keys of every page in VRAM ({})",
+            self.said,
+            pages.saturating_sub(near),
+            Bytes(self.far_page * u64::from(pages.saturating_sub(near))),
+            Bytes(self.far_page),
+            join(
+                held.iter().zip(footprint).map(|(h, f)| format!(
+                    "{} a page on device {}",
+                    Bytes(f.per_page - f.per_page_kv),
+                    h.device.ordinal()
+                )),
+                ", "
+            )
+        );
+    }
+}
+
 /// The devices whose largest buffer is below the pool of `pages` pages (the pages are one
 /// buffer a device, #257), for a refusal: empty where none is.
 fn buffer_bound(devices: &[DeviceFacts], footprint: &[Footprint], pages: u32) -> String {
+    let pools: Vec<u64> =
+        footprint.iter().map(|f| u64::from(pages).saturating_mul(f.per_page)).collect();
+    pools_past_buffers(devices, &pools)
+}
+
+/// The devices whose pool of `pools[d]` bytes passes their largest buffer, for a refusal: empty
+/// when every pool fits.
+fn pools_past_buffers(devices: &[DeviceFacts], pools: &[u64]) -> String {
     join(
-        devices
-            .iter()
-            .zip(footprint)
-            .filter(|(h, f)| u64::from(pages).saturating_mul(f.per_page) > h.largest_buffer)
-            .map(|(h, _)| {
-                format!("device {} makes no buffer over {}", h.ordinal, Bytes(h.largest_buffer))
-            }),
+        devices.iter().zip(pools).filter(|(h, pool)| **pool > h.largest_buffer).map(|(h, _)| {
+            format!("device {} makes no buffer over {}", h.ordinal, Bytes(h.largest_buffer))
+        }),
         ", ",
     )
 }
 
+/// What other programs and this process already hold of device `h`, for a refusal, where the
+/// driver says and either is enough to matter: the room of a plan is what they leave (#133).
 fn others_note(h: &DeviceFacts) -> String {
     match h.others {
         Some(e) if e.others.max(e.process) >= OTHERS_WORTH_SAYING => format!(
@@ -902,6 +1240,8 @@ pub(super) fn outlook<A: DenseArchitecture>(
         part: &part,
         parallel,
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
+        kv_in_ram: plan::AttentionKind::of(gguf).kv_in_ram(),
+        tower_ram: 0,
     };
     let (split, _) = plan.split(&options, devices, devices.len())?;
     let on = match split {
@@ -930,7 +1270,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
     let fit = plan.pages_that_fit(&on, &footprint);
     outlook.context = plan::pool_tokens(fit, parallel).min(config.n_ctx as u32);
     let pages = plan::pool_pages(plan.smallest, parallel);
-    outlook.needs = footprint.iter().map(|f| f.total(parallel, pages)).sum();
+    outlook.needs = footprint.iter().map(|f| plan.vram_of(f, pages, Some(1))).sum();
     Ok(outlook)
 }
 
@@ -1231,14 +1571,131 @@ mod tests {
         assert_eq!(outlook(&two, &tensor).split, SplitKind::Tensor);
     }
 
+    /// Q9: a dense Qwen4 (an attention with an indexer) keeps the K and V of all pages but the
+    /// near ones in page-locked RAM. With VRAM for all of it every page stays near (no far
+    /// pool); with VRAM for the weights, the step, the indexer's keys of the whole context and
+    /// the K and V of three pages, three pages are near (`worth::near_pages`: nothing of a dense
+    /// model bids for that VRAM) and the model's own context is all there; with a RAM limit that
+    /// holds the K and V of fewer pages the model's own context is what the RAM holds, and a
+    /// named context the RAM cannot hold is refused. Where K and V lie in RAM a device that holds
+    /// the keys and page 0 beside the weights holds the model alone.
+    #[test]
+    fn a_dense_qwen4s_context_takes_its_k_and_v_from_ram_and_its_near_pages_from_vram() {
+        use ares_model::qwen4exp::Architecture;
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(5) };
+        let path = std::env::temp_dir().join("ares-server-dense-qwen4-ram.gguf");
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        assert!(plan::AttentionKind::of(&gguf).kv_in_ram());
+        let config = planned::<Architecture>(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read::<Architecture>(&gguf, &config, &options, false, &QWEN4_DENSE);
+        // Without the MTP block's drafts, whose head keeps every row of this small vocabulary on
+        // the device, the host stages the table's rows: the table lies in page-locked RAM.
+        let part = Options { mtp: false, ..asked.unwrap().part_options(&options).unwrap() };
+        let plan = Planning {
+            estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: true,
+            tower_ram: 0,
+        };
+        let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
+        let placement = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let on = |room: u64| DeviceFacts { room, ..device(None) };
+        let model_context = config.n_ctx as u32;
+        let all = plan::pool_pages(model_context, 1);
+        let gib = 1u64 << 30;
+        let ram = |bytes: u64| LoadOptions { ram: Some(bytes), ..options.clone() };
+        let found = |options: &LoadOptions, d: &DeviceFacts| {
+            let footprint = plan.footprint_of(&placement, std::slice::from_ref(d));
+            plan.context_in_ram(
+                options,
+                &config,
+                &site,
+                std::slice::from_ref(d),
+                &footprint,
+                &placement,
+            )
+        };
+
+        let big = on(64 * gib);
+        let whole = found(&ram(8 * gib), &big).unwrap();
+        assert_eq!((whole.context, whole.near.pages), (model_context, None));
+        assert!(whole.why.contains("all of it in VRAM"), "{}", whole.why);
+
+        let f = plan.footprint_of(&placement, std::slice::from_ref(&big))[0];
+        assert!(f.per_page_kv > 0 && f.per_page > f.per_page_kv, "{f:?}");
+        let keys = (f.per_page - f.per_page_kv) * u64::from(all);
+        let tight = on(VRAM_HEADROOM + f.fixed(1) + keys + 3 * f.per_page_kv);
+        let three = found(&ram(8 * gib), &tight).unwrap();
+        assert_eq!((three.context, three.near.pages), (model_context, Some(3)), "{}", three.why);
+        assert_eq!(plan.vram_of(&f, all, Some(3)), tight.room - VRAM_HEADROOM);
+        // The device holds the model alone: the keys of the least context beside page 0.
+        assert!(plan.holds(std::slice::from_ref(&tight), &Spread::Single).unwrap());
+
+        // A RAM limit that holds the K and V of ten pages beyond the near ones, beside what the
+        // engine needs to run and the token embedding table the host stages rows of (review 1:
+        // the runtime gives K and V what the limit leaves beside it): 12 pages of a sequence
+        // (one may be partly used), 1536 tokens, fewer than the least a model is served with
+        // (its whole context of 4096) unless named.
+        let checkpoint = checkpoint_bytes(&config, &placement, 0, part.state);
+        let table = plan.estimate.pinned_table(&placement, &part);
+        assert!(table > f.per_page_kv, "the table lies in page-locked RAM: {table}");
+        let run = plan::RUN_RAM + checkpoint * u64::from(ares_runtime::FLOOR_PLACES) + table;
+        let little = ram(run + 10 * f.per_page_kv);
+        let held = plan::pool_tokens(13, 1);
+        let refused = found(&little, &tight).err().expect("too short a context of its own");
+        let said = format!("the RAM holds the K and V of {held} tokens");
+        assert!(refused.to_string().contains(&said), "{refused}");
+        let named = LoadOptions { context: Some(held), ..little.clone() };
+        let short = found(&named, &tight).unwrap();
+        // The keys of 13 pages leave the near pages the keys' room of the other 20 too.
+        let keys_page = f.per_page - f.per_page_kv;
+        let near = 3 + u32::try_from(20 * keys_page / f.per_page_kv).unwrap();
+        assert_eq!(short.context, held, "{}", short.why);
+        assert_eq!(short.near.pages, (near < 13).then_some(near), "{}", short.why);
+        let named = LoadOptions { context: Some(model_context), ..little };
+        let refused = found(&named, &tight).err().expect("no RAM for the context named");
+        assert!(refused.to_string().contains("--ram"), "{refused}");
+
+        // Review 2: a named context whose keys pass a device's largest buffer is refused by that
+        // buffer next to other models too, not as no room that unloads one for nothing (#257).
+        let bound = DeviceFacts { largest_buffer: keys / 2, ..big };
+        let beside = Site { beside: true, ram: None, ram_is_rest: false, shared: None };
+        let named = LoadOptions { context: Some(model_context), ..ram(8 * gib) };
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&bound));
+        let refused = plan
+            .context_in_ram(
+                &named,
+                &config,
+                &beside,
+                std::slice::from_ref(&bound),
+                &footprint,
+                &placement,
+            )
+            .err()
+            .expect("the keys of the context pass the largest buffer");
+        assert!(!matches!(refused, LoadError::NoRoom(_)), "{refused}");
+        assert!(refused.to_string().contains("makes no buffer over"), "{refused}");
+    }
+
     /// Review 1 of #257: a named context whose pages pass a device's largest buffer is refused
     /// by that buffer, not as no room (which would make another model unload for nothing).
     #[test]
     fn a_context_past_a_devices_largest_buffer_names_it() {
         let gib = 1u64 << 30;
         let igpu = DeviceFacts { ordinal: 1, largest_buffer: 4 * gib, ..device(None) };
-        let footprint =
-            Footprint { weights: 0, step: 0, per_sequence: 0, per_page: 30 << 20, exact: 0 };
+        let footprint = Footprint {
+            weights: 0,
+            step: 0,
+            per_sequence: 0,
+            per_page: 30 << 20,
+            per_page_kv: 30 << 20,
+            exact: 0,
+        };
         let pages = (4 * gib / (30 << 20)) as u32;
         assert_eq!(buffer_bound(&[device(None), igpu.clone()], &[footprint; 2], pages), "");
         assert_eq!(

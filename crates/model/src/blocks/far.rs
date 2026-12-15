@@ -23,6 +23,7 @@
 //! its own (`docs/dev/architecture/vulkan.md`, "The far pool").
 
 pub(crate) mod copies;
+pub(crate) mod pools;
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use ares_runtime::{ContextLock, ContextRegion, ContextShort, ModelError, PinnedR
 use super::{PAGE_ENTRY, invalid};
 
 pub(crate) use copies::{FarCopies, FarTotals, copies_bytes, far_copies_paused};
+pub(crate) use pools::{FarPools, NoTier, Yield};
 
 /// The bytes a piece of the pool takes over all its layers, about: what is
 /// locked at a time. A lock costs about half a millisecond per MiB, so a piece

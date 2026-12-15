@@ -137,7 +137,8 @@ pub(super) struct Survey {
 }
 
 impl Survey {
-    /// The survey of the blocks of `w`, with pools of `pages` pages and
+    /// The survey of the blocks of `w`, with pools of `pages` pages (the K and V of the
+    /// near pages of `opts` alone, [`Options::near_of`]) and
     /// `exact_slots` exact entries for `max_slots` sequences of up to `cells` cells, and the
     /// `indexer` of the attention blocks that have one.
     #[allow(clippy::too_many_arguments)]
@@ -171,6 +172,7 @@ impl Survey {
             kept_raw: 0,
         };
         let mut exact_at = 0u64;
+        let near = opts.near_of(pages).unwrap_or(pages);
         for block in &w.blocks {
             let (mut r_at, mut a_at) = (None, None);
             match &block.mixer {
@@ -187,7 +189,9 @@ impl Survey {
                     v.hq = v.hq.max(u64::from(a.n_head) * u64::from(geo.head_dim));
                     v.hkv = v.hkv.max(u64::from(a.n_kv) * u64::from(geo.head_dim));
                     let kv = kv::Layer { geo, pool: v.pool, exact: exact_at };
-                    v.pool += u64::from(pages) * geo.converted_entry_bytes();
+                    // The converted entries of the near pages; those of the pages beyond are
+                    // in the far pool (`Part::open_far`).
+                    v.pool += u64::from(near) * geo.converted_entry_bytes();
                     exact_at += u64::from(exact_slots) * geo.exact_entry_bytes();
                     let mut partial = partial_state_bytes(plan_config, &geo, opts, max_slots);
                     // The indexer's pooled keys after the block's K and V in the pages, its

@@ -1765,6 +1765,126 @@ device time 3.85 ms with the copies against 1.97 at 124K, most of the rest the i
 scores, which read every pooled key of the context in every step (222 us a layer at 786 432
 cells, 10 layers; `qsa_select_bench`), and the far blocks the copies miss.
 
+## Decode layers as CUDA graphs (2026-12-15, branch `model/decode-2`, #219)
+
+A decode step of the mixture now runs its layers as CUDA graphs on a part that routes alone (one
+device, or each device of a split by layers): pieces of 1, 2, 4 and 8 layers, recorded each step
+and laid over an instance of the same shape (`mixture/part/graphs.rs`; how it works: "CUDA graphs"
+in [`../architecture/overview.md`](../architecture/overview.md)). About 23 instances serve the
+35B on one card (made in the conductor's warm-up and the first steps); none failed in any run.
+
+**Same bits.** `qwen4exp_device`'s `decode_layers_as_graphs_change_no_bits`: steps of 8, 4 and 1
+rows of the made-up model with half the experts of every layer outside VRAM, so that misses are
+uploaded while later pieces are recorded; the logits' bits with graphs and without. One card: 124
+pieces, 10 instances; two cards by layers: 186 pieces, 14 instances; the tensor split runs no
+piece. The whole of `qwen4exp_device` (39) and `qwen4exp_runtime` (55) pass on the RTX 4070 and
+on both cards with graphs on.
+
+**What it spares.** `qwen4exp_run` (release, UD-Q4_K_XL, RTX 4070 alone, `--ram-gib 14`, 1 000
+tokens of context, under the exclusive lock).
+
+- A B A B of 64 decode steps and 64 windows of 4 rows each (`--graphs-ab`, one fill, loads 7.3 to
+  9.6): medians launched 12.65 and 14.04 ms, recorded 13.84 and 12.59; the host's launches fell
+  from 1.34 and 0.99 ms a step to 0.72 and 0.70, and the host then waited the longer at the end.
+  The arms differ by what the steps miss more than by the graphs: 20 to 35 experts outside VRAM a
+  step, half the steps reading the file.
+- So the same run step by step (`--graphs alternate`: odd steps recorded, even ones launched, 256
+  steps, load 2.3 at the start), each half sorted by what its steps missed:
+
+  | Steps | Launched | Recorded |
+  | --- | --- | --- |
+  | misses served from RAM or the CPU only | 11.70 ms (45 steps) | 11.31 ms (35) |
+  | at least one read from the file | 16.36 ms (83) | 15.78 ms (93) |
+  | fastest | 10.68 ms | 10.16 ms |
+
+  0.4 to 0.6 ms a step, the time the launches took the host and the gaps between kernels. The
+  graphs stay on.
+
+**The server, main against the branch.** `ares --devices 0 --ram 20G --context 532480 --parallel
+1` on the RTX 4070 alone, every start from the same usage profile of the experts. Three requests
+of one text, each a prefix of the next: 5 240, 126 868 and 512 207 tokens, then a question,
+greedy, 256 tokens each. Release builds of main (ee121af9) and the branch (00483202: the graphs,
+and the block scores of a window reading two keys a turn, below), under the exclusive lock,
+09:39 to 11:04. Decode tokens per second:
+
+| Run (load at the start) | Drafters | 5K | 127K | 512K |
+| --- | --- | --- | --- | --- |
+| main (3.9) | none | 66.3 | 71.4 | 63.5 |
+| branch (1.9) | none | 86.8 | 72.9 | 64.7 |
+| main (8.4) | MTP | 79.0 | 71.7 | refused |
+| branch (1.4) | MTP | 96.6 | 80.8 | 63.9 |
+| branch (4.6) | MTP | 79.8 | 63.7 | 47.0 |
+| main (4.9) | MTP | 81.4 | 62.7 | 42.6 |
+
+- The branch was faster in 6 of the 8 pairs. Runs of one build spread more than the builds
+  differ, though: the branch with MTP gave 96.6 and 79.8 at 5K, and 63.9 and 47.0 at 512K. The
+  server runs show no loss, and they cannot resolve a gain of 0.5 ms a step.
+- Main's first run without drafters read its first prompt at 531 tokens/s, against 1 658 to
+  1 679 in the other first runs: that run was disturbed.
+- The last two runs read their prompts 6 to 10 % slower than the others: other work was on the
+  machine.
+- **Main with MTP refused the 512K request with 507:** the tier of experts kept 14.80 GiB and
+  could not give up 48.6 MiB for K and V. The branch's next run served the same request (nothing
+  of the RAM plan differs between the builds).
+- With MTP, 84 to 279 resolves of a run were short of copies of far blocks. Without drafters
+  there were none.
+
+Both cards with MTP (`--devices 0,1`, the rest as above, 11:32 to 11:50, loads 2.2 and 2.1). The
+load splits every layer between the cards, and the tensor split launches its kernels one by one,
+so only the block scores' change reaches it:
+
+| Run | 5K | 127K | 512K |
+| --- | --- | --- | --- |
+| main | 99.5 | 80.9 | 72.4 |
+| branch | 99.4 | 79.4 | 71.9 |
+
+The same within the runs' spread.
+
+## Decode at depth: the block scores and the copies for windows (2026-12-15, branch `model/decode-2`, #333)
+
+Decode still falls about 24 % from 5K to 508K (above). Two parts of what a step pays with depth:
+
+**The block scores read every pooled key, at the card's bandwidth.** `qsa_select_bench` (10
+layers, the 35B's 4 heads of 128, RTX 4070, under the exclusive lock, loads 1.4 to 3.2), the
+microseconds of the block scores per layer:
+
+| Cells | Keys | 1 row | 4 rows, one key a turn | 4 rows, two keys a turn |
+| --- | --- | --- | --- | --- |
+| 131 072 | f32 | 38.7 to 39.0 | 48.1 to 51.0 | 43.4 / 44.3 |
+| 131 072 | f16 | 21.8 to 22.5 | 43.1 to 47.5 | 42.0 / 42.5 |
+| 524 288 | f32 | 148.0 to 148.7 | 163.9 to 170.2 | 158.1 / 158.7 |
+| 524 288 | f16 | 76.9 to 77.8 | 137.6 to 150.9 | 135.0 / 141.6 |
+
+- One row at 524 288 cells reads 64 MiB of f32 keys a layer in 148 us: 453 GB/s, about 90 % of
+  the card. A decode step of the 35B pays 1.5 ms for them at 512K, and no kernel of the same
+  bytes can spare much of it.
+- f16 keys halve the bytes and the time of one row (0.7 ms a step at 512K) and the VRAM the keys
+  take (1.22 MiB per 1000 cells as f32, 640 MiB at 512K). The engine keeps f32 (the reference's
+  definition; the fork keeps the pooled keys in the cache's type, and either format can flip
+  near-equal scores). f16 becomes the default only after a measurement of what it changes:
+  the picks, the logits and the greedy tokens at 128K to 512K (the owner's plan on #333). Until
+  then it is an option (`mixture::Options::keys`, `qwen4exp_run --keys f16`).
+- The scores of a group of rows (a window of drafts) now read two keys a turn of the warp
+  (`q4_block_scores` in `q4_indexer.cuh`): 6 to 12 % faster at four rows with f32 keys, the bits
+  of every score the same (`windows_score_and_select_as_one_row_at_a_time`). One row keeps one
+  key a turn: two read its f32 keys no faster and its f16 keys 8 % slower.
+
+**The copies of far blocks, sized for one row, are short for windows; more cost more.**
+`qwen4exp_run` (release, RTX 4070 alone, 131 072 tokens of context in 262 144 cells, every page
+far but page 0, `--ram-gib 14`, 64 decode steps and 64 windows of 4 rows; A B A B over the
+copies a layer, 08:16 to 08:41, loads 6.0 to 7.8):
+
+| Copies a layer | Decode step | Window of 4 | Window resolves short of slots | Far blocks from copies (windows) |
+| --- | --- | --- | --- | --- |
+| 1 024 | 15.71 ms | 22.93 ms | 387 of 690 | 80.1 % |
+| 4 096 | 16.04 ms | 23.49 ms | 0 | 93.7 % |
+| 1 024 | 14.93 ms | 23.03 ms | 486 of 690 | 78.7 % |
+| 4 096 | 16.10 ms | 23.70 ms | 0 | 93.6 % |
+
+4 096 copies serve every window from its slots, but their VRAM (about 130 MiB more) is expert
+slots, and both a decode step and a window are slower by 0.5 to 0.8 ms. The load's size (twice a
+row's picks for every sequence) stays.
+
 ## Prompt speed: the n-gram rows and streamed experts (2026-12-14, branch `model/prompt-speed`, #304)
 
 UD-Q4_K_XL on the RTX 4070 alone (`--devices 0 --context 131072 --ram 16G`), greedy, prompts of

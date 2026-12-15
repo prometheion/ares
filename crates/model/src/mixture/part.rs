@@ -63,6 +63,7 @@ use ares_runtime::{ModelError, PinnedRam};
 
 mod dflash;
 mod frame;
+mod graphs;
 mod halves;
 mod mailbox;
 mod mtp;
@@ -88,6 +89,7 @@ use super::load::{
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::{FarCopies, FarPool, copies};
+use crate::blocks::graphs::StepGraphs;
 use crate::blocks::indexer::{self, Carry, Indexer};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use ares_gpu::Cuda;
@@ -601,6 +603,14 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// The routed experts of a decode layer, enqueued up to their launch and held there
     /// ([`Part::enqueue_layer_held`]): the layer's index and its weights.
     held: Option<(usize, MoeW)>,
+    /// The instances of the decode layers' pieces recorded as CUDA graphs (`part/graphs.rs`).
+    graphs: StepGraphs<usize>,
+    /// Whether decode steps record their layers ([`Part::set_graphs`]).
+    use_graphs: bool,
+    /// A piece of layers is being recorded: what follows each router waits for its launch.
+    recording: bool,
+    /// What follows the routers of the piece being recorded ([`Part::after_router`]).
+    behind: Vec<graphs::Behind>,
     /// The step being enqueued only writes keys ([`Part::begin_keys`]).
     keys_step: bool,
     /// The flags and the partial output a peer writes here.
@@ -1093,6 +1103,10 @@ impl<B: MixtureGpu> Part<B> {
             plan: None,
             pending: None,
             held: None,
+            graphs: StepGraphs::default(),
+            use_graphs: true,
+            recording: false,
+            behind: Vec::new(),
             keys_step: false,
             exchange,
             mailbox: None,
@@ -2871,24 +2885,19 @@ impl<B: MixtureGpu> Part<B> {
                 // The store learns a drafter's picks from these, after the step.
                 self.experts.count_picks(stream, &w.shape, record, block.counts(), rows)?;
             }
-            self.routed[i].record(stream)?;
-            if self.role != Role::Worker {
-                self.enqueue_prediction(i, m, rows, env.token)?;
+            if self.recording {
+                self.routed[i].record_in_graph(stream)?;
+            } else {
+                self.routed[i].record(stream)?;
             }
-            self.side.wait_event(&self.routed[i])?;
-            self.side.copy_to_host(
-                self.board.record_dst(i),
+            self.after_router(graphs::Behind {
+                layer: i,
                 record,
-                w.shape.record_bytes(rows) as usize,
-            )?;
-            // The rows as the kernels read them, behind the record: what the
-            // CPU needs if it computes an expert the layer misses.
-            self.side.copy_to_host(
-                self.board.rows_dst(i),
-                m,
-                cpu_act_bytes(self.n as usize, rows as usize),
-            )?;
-            self.board.copies_enqueued(i, &self.side)?;
+                record_bytes: w.shape.record_bytes(rows) as usize,
+                rows_at: m,
+                rows,
+                token: env.token,
+            })?;
             self.mark(stream, Phase::Experts)?;
             if self.role != Role::Worker
                 && let Some(shared) = &w.shared

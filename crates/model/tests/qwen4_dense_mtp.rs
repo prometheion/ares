@@ -664,3 +664,128 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The runtime over the dense Qwen4 at `path` with its block, placed as `spread` on `ordinals`
+/// (prompts handed over in groups of `pipeline_rows` rows), one sequence of up to 16 pages, the
+/// prefix cache on; the K and V of the pages from `near` on in page-locked host memory (`None`:
+/// every page in VRAM).
+fn start_dense(
+    path: &std::path::Path,
+    (spread, ordinals, pipeline_rows): (&Spread, &[u32], u32),
+    near: Option<u32>,
+) -> (Runtime, Arc<Dense<Architecture>>) {
+    let pages = 16;
+    let options = Options {
+        max_rows: 64,
+        logit_rows: 8,
+        window_rows: 4,
+        pipeline_rows,
+        mtp: true,
+        pool_pages: pages,
+        near_pages: near,
+        ..Options::default()
+    };
+    let dense = Arc::new(
+        Dense::<Architecture>::new(
+            Gguf::open(path).unwrap(),
+            common::model::byte_tokenizer(None),
+            "made",
+            spread,
+            options,
+            1024,
+        )
+        .unwrap(),
+    );
+    let model: Arc<dyn Model> = Arc::new(common::model::Wrapped::new(dense.clone()).words());
+    let mut config = RuntimeConfig {
+        pages,
+        cells_per_page: 128,
+        max_slots: 1,
+        window_rows: 4,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    config.ngram.min_match = 1 << 20;
+    config.draft_prior = 0.95;
+    let mut gpu = GpuConfig::new(&config, &*model);
+    // Room for the K and V beyond VRAM next to what the executor needs.
+    gpu.ram_limit += 256 << 20;
+    let devices: Vec<Device> =
+        ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
+    (Runtime::start_gpu(model, devices, config, gpu).unwrap(), dense)
+}
+
+/// K and V in RAM for the dense pipeline through the runtime (Q9 of
+/// `docs/dev/architecture/pipelines.md`): the dense Qwen4 with its block, with the K and V of
+/// every page but the first in page-locked host memory (the conductor makes room for them,
+/// `Model::make_room`, and each step locks what its tables name, `Model::before_step`), writes
+/// the greedy answer it writes with every page in VRAM, on one device and on each split over
+/// two. Asked again, it reads the prompt from its prefix cache, whose second page is in RAM,
+/// and writes the same; with the block's drafts (the block writes and reads its own far pool)
+/// the answer is the same or parts from it only at a near tie of the reference's logits. The
+/// prompt runs past the indexer's dense limit and into the second page.
+#[test]
+fn the_dense_qwen4_with_its_k_and_v_in_ram_writes_what_it_writes_with_them_in_vram() {
+    if !common::gpu::enabled() {
+        return;
+    }
+    let model = model(7);
+    let dir = std::env::temp_dir().join("ares-qwen4-dense-mtp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("runtime-far.gguf");
+    std::fs::write(&path, model.bytes_merged(None, true)).unwrap();
+    let gguf = Gguf::open(&path).unwrap();
+    let config = Config::from_gguf(&gguf).unwrap();
+    let limit = config.indexer.dense_limit();
+    let prompt = model.shape.tokens(limit + 20, 17);
+    assert!(prompt.len() > 128, "the prompt reaches the second page");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
+    if ares_cuda::device_count().unwrap_or(0) >= 2 {
+        placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
+        placements.push(("by layers in groups", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 8));
+        placements.push(("by tensors", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1], 0));
+    }
+    for (name, spread, ordinals, pipeline_rows) in placements {
+        let placed = (&spread, ordinals.as_slice(), pipeline_rows);
+        let (runtime, _) = start_dense(&path, placed, None);
+        let vram = ask(&runtime, 1, &prompt, 40, false);
+        runtime.shutdown();
+        let (runtime, dense) = start_dense(&path, placed, Some(1));
+        assert_eq!(
+            ares_runtime::Model::far_pages(&*dense).map(|far| far.first),
+            Some(1),
+            "{name}: the pages from the second on are far"
+        );
+        let ram = ask(&runtime, 2, &prompt, 40, false);
+        let again = ask(&runtime, 3, &prompt, 40, false);
+        let drafted = ask(&runtime, 4, &prompt, 40, true);
+        let counters = runtime.snapshot().expect("the engine runs").counters;
+        runtime.shutdown();
+        eprintln!(
+            "RES dense Qwen4 with K and V in RAM, {name}: {} tokens as with them in VRAM: {}, \
+             again from the prefix cache ({} cells reused): {}, {} links of the block",
+            ram.len(),
+            ram == vram,
+            counters.cached_cells,
+            again == vram,
+            counters.model_draft_links,
+        );
+        assert_eq!(ram, vram, "{name}: K and V in RAM changed the answer");
+        assert_eq!(again, vram, "{name}: the answer from the prefix cache");
+        assert!(counters.cached_cells > 0, "{name}: the prefix cache served the prompt");
+        assert_eq!(drafted.len(), vram.len(), "{name}: the answers' lengths");
+        if let Some(at) = vram.iter().zip(&drafted).position(|(a, b)| a != b) {
+            let shared: Vec<u32> = prompt.iter().chain(&vram[..at]).copied().collect();
+            let window = reference.window(&SequenceState::new(&config), &shared, LogitRows::Last);
+            let window = window.unwrap();
+            let logits = window.logits_of(shared.len() - 1).unwrap();
+            assert!(
+                common::helpers::is_near_best(drafted[at], logits, 3e-3),
+                "{name}: the drafts with K and V in RAM changed token {at} ({vram:?} against \
+                 {drafted:?})"
+            );
+        }
+    }
+}
