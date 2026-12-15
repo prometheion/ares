@@ -225,11 +225,17 @@ pub(crate) fn accepted(record: &RecordView<'_>, slot: u32, row0: u32) -> Option<
 pub(crate) struct Drafters<'a, B: Gpu = Cuda> {
     pub mtp: Option<&'a Driver<B>>,
     pub dflash: Option<&'a Drafter<B>>,
+    /// Where the drafts of a drafter on a device of its own came back to on this part's
+    /// (`pipeline::away`).
+    pub away: Option<DevicePtr>,
 }
 
 impl<B: Gpu> Drafters<'_, B> {
     /// The step's list of drafts; null without a drafter.
     pub(crate) fn list(&self) -> DevicePtr {
+        if let Some(list) = self.away {
+            return list;
+        }
         match (self.mtp, self.dflash) {
             (Some(mtp), _) => mtp.list(),
             (None, Some(dflash)) => dflash.own_list(),

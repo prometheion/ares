@@ -14,6 +14,10 @@
 //! head: one device alone, or the mixer of two devices on every layer. A split
 //! by layers would have to send the taps of the first device's layers to the
 //! second; it is not built.
+//!
+//! **On a device of its own** (`--draft-device`, `pipeline::away`) the part
+//! still gives the taps and drives the drafter: the mean of the streams is
+//! taken here, the rows go to the drafter's device, and its drafts come back.
 
 use ares_core::Ledger;
 use ares_gpu::DevicePtr;
@@ -22,14 +26,16 @@ use ares_runtime::ModelError;
 use super::{Part, Role, StepEnv, invalid};
 use crate::dflash::{Drafter, DrafterSetup, File, PassSeq};
 use crate::mixture::backend::prelude::*;
+use crate::pipeline::away::{Away, DraftHead};
 use crate::pipeline::dflash::{Hooks, TapAt};
 
 impl<B: MixtureGpu> Part<B> {
     /// Opens the drafter of `file` on this part, which must hold the streams
     /// of every layer the drafter reads and the head. `mask_row` is the
-    /// model's embedding of the mask token.
+    /// model's embedding of the mask token. With `away` the drafter is on that
+    /// device with that copy of the draft head, and this part drives it.
     #[allow(clippy::too_many_arguments)]
-    pub fn open_dflash(
+    pub(crate) fn open_dflash(
         &mut self,
         file: &File,
         device: &B::Device,
@@ -39,6 +45,7 @@ impl<B: MixtureGpu> Part<B> {
         n_vocab: usize,
         head_rows: u32,
         mask_row: Vec<f32>,
+        away: Option<(Away<B>, DraftHead<B>)>,
     ) -> Result<(), ModelError> {
         if self.role == Role::Worker || self.w.head.is_none() {
             return Err(invalid(
@@ -61,10 +68,29 @@ impl<B: MixtureGpu> Part<B> {
             head_rows,
         };
         let n = self.n as usize;
-        self.dflash = Hooks::new(Some(
-            file.open_drafter(n, n_layer, n_vocab, device, ledger, setup, mask_row)?,
-        ));
+        self.dflash = match away {
+            None => Hooks::new(Some(
+                file.open_drafter(n, n_layer, n_vocab, device, ledger, setup, mask_row)?,
+            )),
+            Some((mut away, head)) => {
+                let (on, books) = (away.device.clone(), &mut away.ledger);
+                let drafter =
+                    file.open_drafter(n, n_layer, n_vocab, &on, books, setup, mask_row)?;
+                Hooks::away(drafter, away, head, device, ledger, self.opts.max_rows)?
+            }
+        };
         Ok(())
+    }
+
+    /// The drafter's own device, when it is on one.
+    pub(crate) fn dflash_away(&self) -> Option<&Away<B>> {
+        self.dflash.away_device()
+    }
+
+    /// Where the drafts of the last pass of a drafter on a device of its own are
+    /// on this part's device.
+    pub(crate) fn dflash_away_list(&self) -> Option<DevicePtr> {
+        self.dflash.away_list()
     }
 
     /// The drafter of this part, for its report and its tests.
@@ -123,6 +149,9 @@ impl<B: MixtureGpu> Part<B> {
         embed: &dyn Fn(u32) -> Vec<f32>,
         list: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
+        if self.dflash.is_away() {
+            return self.dflash.pass_away(stream, seqs, embed);
+        }
         let head = self.w.head.ok_or_else(|| invalid("no head on this part"))?;
         let output = self.w.mat(&head.output);
         let tokens = self.head_tokens();

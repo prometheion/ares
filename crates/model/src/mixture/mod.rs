@@ -56,6 +56,7 @@ mod session;
 mod usage;
 mod yielding;
 
+pub use crate::pipeline::away::AwayReport;
 pub use backend::MixtureGpu;
 pub use board::Board;
 pub use feed::Fill;

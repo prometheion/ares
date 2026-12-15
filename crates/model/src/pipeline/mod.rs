@@ -9,7 +9,9 @@
 //! - `step`: the start of every step (commit, pages, tables, the MTP block's following, the
 //!   prefix cache's copies) in one order for both pipelines' device models.
 //! - `dflash`: the DFlash drafter's hooks in a part, over what a pipeline gives it.
+//! - `away`: a drafter on a device of its own, which the thread of the head's device drives.
 
+pub(crate) mod away;
 pub(crate) mod dflash;
 pub(crate) mod halves;
 pub(crate) mod meeting;

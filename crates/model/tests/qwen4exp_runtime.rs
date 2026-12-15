@@ -4494,6 +4494,115 @@ fn flash_next_writes_with_dflash_drafts_what_it_writes_without() {
     }
 }
 
+/// The runtime over the made-up model on the first card with the made-up DFlash drafter: beside
+/// the head, or with `away` on the second card (`Qwen4Exp::with_draft_device`). Windows of four
+/// rows, the drafter's block.
+fn start_dflash(
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    away: bool,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let mut inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_dflash(file)
+        .expect("the drafter fits the model");
+    if away {
+        let other = Device::open(1, Wait::Spin).expect("open the second device");
+        inner = inner.with_draft_device(&other).expect("a device the model does not use");
+    }
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 4,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// The made-up DFlash drafter of the made-up model: its width, layers and tokens.
+fn small_dflash() -> Arc<ares_model::dflash::File> {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-dflash.gguf");
+    std::fs::write(&path, common::dflash::small(false).build())
+        .expect("the test directory is writable");
+    Arc::new(ares_model::dflash::File::open(&path).expect("the made-up drafter opens"))
+}
+
+/// A DFlash drafter on a device of its own: the model on the first card, the drafter with its
+/// ring and a copy of the draft head on the second, whose rows of the taps go there after each
+/// step and whose drafts come back. Every window carries three of its drafts, one sequence at a
+/// time and two at once (a pass of two windows). The text is the text without drafts, and the
+/// drafter drafts what it drafts beside the head: the same drafts tested and accepted by
+/// position (the drafter's arithmetic is the same on both cards).
+#[test]
+fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head() {
+    if !enabled() {
+        return;
+    }
+    if device_count().expect("the CUDA driver") < 2 {
+        eprintln!("skipped: the drafter's own device is the second card");
+        return;
+    }
+    let path = gguf_path(41);
+    let file = small_dflash();
+    let prompts = [prompt(40, 3), prompt(29, 8)];
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let mut runs = Vec::new();
+    for away in [false, true] {
+        let (runtime, model) = start_dflash(&path, file.clone(), away);
+        runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+        // One sequence at a time, then both at once.
+        let alone: Vec<Vec<u32>> =
+            prompts.iter().zip(1..).map(|(p, id)| ask(&runtime, id, p, 40)).collect();
+        let together: Vec<Vec<u32>> = prompts
+            .iter()
+            .zip(11..)
+            .map(|(p, id)| submit(&runtime, id, p, 40))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|rx| rx.recv_timeout(Duration::from_secs(300)).expect("an answer").unwrap())
+            .collect();
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.measure_drafts(None);
+        let plain: Vec<Vec<u32>> = prompts
+            .iter()
+            .zip(21..)
+            .map(|(p, id)| ask_sampled(&runtime, id, p, 40, greedy.clone(), false).0)
+            .collect();
+        let report = model.away_report();
+        runtime.shutdown();
+        let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+        eprintln!(
+            "RES DFlash {}: {} passes, {:.3} ms a pass; tested by position {:?}, accepted {:?}; \
+             {report:?}",
+            if away { "on its own device" } else { "beside the head" },
+            counters.model_draft_steps,
+            counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
+            &tested[..4],
+            &accepted[..4],
+        );
+        assert_eq!(alone, plain, "the drafts changed the text, one sequence at a time");
+        assert_eq!(together, plain, "the drafts changed the text, two sequences at once");
+        assert!(tested[0] >= 20, "the drafter drafted: {tested:?}");
+        assert_eq!(report.is_some(), away, "the drafter's device: {report:?}");
+        if let Some(report) = report {
+            assert!(report.taken > 0 && report.taken <= report.room, "{report:?}");
+        }
+        runs.push((tested, accepted));
+    }
+    assert_eq!(runs[0], runs[1], "the drafter on its own device drafted otherwise");
+}
+
 /// The tier of experts in RAM under the runtime, on a machine whose memory the test sets:
 /// when the machine runs short the tier gives its pieces back, the process's resident memory
 /// falls by what was given (the kernel's count: page-locked memory really went back), the

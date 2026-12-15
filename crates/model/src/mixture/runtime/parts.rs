@@ -35,6 +35,7 @@ use super::device::Qwen4ExpDevice;
 use super::{Qwen4Exp, pass, widest_rows};
 use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
+use crate::pipeline::away::{Away, AwayReport, DraftHead};
 use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
@@ -172,7 +173,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             Some(block) => block.open_far(cx.ram)?.map(|pool| Arc::new(Mutex::new(pool))),
             None => None,
         };
-        let dflash_embedding = self.open_dflash(&mut part, index, &mut cx)?;
+        let dflash_embedding = self.open_dflash(&mut part, index, &mut cx, &weights)?;
 
         // The room each device has left decides the slots of the store, with what the tiers of
         // the other models in the pool of the process's expert tiers hold there above their
@@ -405,13 +406,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Ok(Some(block))
     }
 
-    /// The DFlash drafter, on the part that holds the head; the embedding rows
-    /// of its newest tokens.
+    /// The DFlash drafter, on the part that holds the head or on the drafter's
+    /// own device, which that part drives; the embedding rows of its newest
+    /// tokens.
     fn open_dflash(
         &self,
         part: &mut Part<B>,
         index: usize,
         cx: &mut DeviceContext<'_, B>,
+        weights: &Weights<'_>,
     ) -> Result<Option<Arc<crate::blocks::rows::HostTable>>, ModelError> {
         let Some(file) = &self.dflash else { return Ok(None) };
         if index != self.head_device() {
@@ -420,6 +423,19 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let c = &self.config;
         let mut mask = vec![0f32; c.n_embd];
         self.rows.decode(file.config.mask_token, &mut mask)?;
+        let away = match &self.draft_device {
+            Some(on) => {
+                let (to, back) = crate::pipeline::dflash::Hooks::<B>::away_values(
+                    &file.config,
+                    self.opts.part.max_rows,
+                    cx.max_slots,
+                );
+                let mut away = Away::open(cx.device, on, to, back)?;
+                let head = DraftHead::upload(on, &mut away.ledger, &weights.output, &self.view)?;
+                Some((away, head))
+            }
+            None => None,
+        };
         part.open_dflash(
             file,
             cx.device,
@@ -429,7 +445,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             c.n_vocab,
             self.view.rows,
             mask,
+            away,
         )?;
+        if let Some(away) = part.dflash_away() {
+            *self.away_report.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(AwayReport::of(away));
+        }
         Ok(Some(self.rows.clone()))
     }
 

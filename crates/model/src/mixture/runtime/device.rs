@@ -141,7 +141,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// the device has it (the DFlash drafter writes its drafts into it), else
     /// the DFlash drafter's.
     fn drafters(&self) -> Drafters<'_, B> {
-        Drafters { mtp: self.mtp.as_ref().map(MtpBlock::driver), dflash: self.part.dflash() }
+        Drafters {
+            mtp: self.mtp.as_ref().map(MtpBlock::driver),
+            dflash: self.part.dflash(),
+            away: self.part.dflash_away_list(),
+        }
     }
 }
 

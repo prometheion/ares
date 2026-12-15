@@ -882,7 +882,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// block's and the DFlash drafter's in one list, the MTP block's when the
     /// part has one.
     pub(crate) fn drafters(&self) -> Drafters<'_, B> {
-        Drafters { mtp: self.mtp.as_ref().map(|m| &m.driver), dflash: self.dflash.get() }
+        Drafters {
+            mtp: self.mtp.as_ref().map(|m| &m.driver),
+            dflash: self.dflash.get(),
+            away: self.dflash.away_list(),
+        }
     }
 
     /// The drafts of the MTP block's chains of the step that ran last, at their places in
