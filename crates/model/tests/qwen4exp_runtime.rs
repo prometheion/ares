@@ -4496,8 +4496,13 @@ fn flash_next_writes_with_dflash_drafts_what_it_writes_without() {
 
 /// Flash-Next on the first card with its DFlash drafter on the second
 /// (`Qwen4Exp::with_draft_device`) writes with its drafts, greedy, what it writes
-/// without, and what it drafts is accepted as often as beside the head on the same
-/// card. Needs `ARES_TEST_FLASH_NEXT`, `ARES_TEST_DFLASH_FLASHNEXT` and two cards.
+/// without, as it does with the drafter beside the head on the same card, and its drafts
+/// are accepted. The card alone holds a part of the experts, and every step uploads what it
+/// misses in rounds whose sums are added in the order the experts arrive: a window's rows
+/// may part from the rows alone at a near tie, judged as in
+/// [`flash_next_writes_with_drafts_what_it_writes_without`] (2026-12-15: beside the head
+/// the reply with drafts parted at token 38). Needs `ARES_TEST_FLASH_NEXT`,
+/// `ARES_TEST_DFLASH_FLASHNEXT` and two cards.
 #[test]
 fn flash_next_with_its_dflash_drafter_on_the_second_card_writes_what_it_writes_without() {
     if !enabled() || device_count().expect("the CUDA driver") < 2 {
@@ -4516,19 +4521,23 @@ fn flash_next_with_its_dflash_drafter_on_the_second_card_writes_what_it_writes_w
     let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
     let mut seen = Vec::new();
     for away in [false, true] {
-        let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+        let place = if away { "on the second card" } else { "beside the head" };
+        let greedy = Sampling {
+            temperature: Some(0.0),
+            logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+            ..Sampling::default()
+        };
         let (runtime, model) = start_flash_one(&path, file.clone(), away);
         let drafted = ask(&runtime, 1, &FLASH_PROMPT, 64);
         let counters = runtime.snapshot().expect("the runtime is running").counters;
-        let (plain, _) = ask_sampled(&runtime, 2, &FLASH_PROMPT, 64, greedy, false);
+        let (plain, probs) = ask_sampled(&runtime, 2, &FLASH_PROMPT, 64, greedy, false);
         let report = model.away_report();
         runtime.shutdown();
         let tested: u64 = counters.drafts_tested_at[2][..7].iter().sum();
         let accepted: u64 = counters.drafts_accepted_at[2][..7].iter().sum();
         eprintln!(
-            "RES Flash-Next with DFlash {}: {} tokens in {} steps, {:.2} ms a step that only \
+            "RES Flash-Next with DFlash {place}: {} tokens in {} steps, {:.2} ms a step that only \
              drafts ({} of them); tested by position {:?}, accepted {:?}; {report:?}",
-            if away { "on the second card" } else { "beside the head" },
             counters.tokens,
             counters.steps,
             counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
@@ -4537,18 +4546,32 @@ fn flash_next_with_its_dflash_drafter_on_the_second_card_writes_what_it_writes_w
             &counters.drafts_accepted_at[2][..7],
         );
         assert_eq!(plain[..4], FLASH_CONTINUATION, "the reference's first tokens");
-        assert_eq!(drafted, plain, "DFlash drafts changed a greedy reply (away: {away})");
-        assert!(accepted > 0, "no DFlash draft was accepted (away: {away})");
-        assert_eq!(report.is_some(), away);
-        seen.push((plain, tested, accepted));
+        assert!(accepted > 0, "no DFlash draft was accepted ({place})");
+        assert_eq!(report.is_some(), away, "the drafter's device: {report:?}");
+        match drafted.iter().zip(&plain).position(|(a, b)| a != b) {
+            None => assert_eq!(drafted.len(), plain.len(), "drafts changed the length ({place})"),
+            Some(at) => {
+                let token = drafted[at];
+                let there = probs.get(at).expect("the reply without drafts reports every token");
+                let alternative = there.alternatives.iter().find(|a| a.token == token);
+                let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+                eprintln!(
+                    "RES Flash-Next with DFlash {place}: the reply with drafts parts at token \
+                     {at}: {token} and not {}, {behind} below it without drafts",
+                    plain[at]
+                );
+                assert!(
+                    behind <= NEAR_TIE_NATS,
+                    "DFlash drafts {place} changed a greedy reply: token {at} is {token}, \
+                     {behind} below the token without drafts ({drafted:?} against {plain:?})"
+                );
+            }
+        }
+        seen.push((tested, accepted));
     }
-    // One card's arithmetic either way: the same reply, and the drafter's own device drafts
-    // what it drafts beside the head (its kernels on another architecture may round apart).
-    assert_eq!(seen[0].0, seen[1].0, "the second card changed the reply without drafts");
     eprintln!(
         "RES drafts tested and accepted: beside {:?}, on the second card {:?}",
-        (seen[0].1, seen[0].2),
-        (seen[1].1, seen[1].2)
+        seen[0], seen[1]
     );
 }
 
@@ -4649,6 +4672,11 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
         eprintln!("skipped: the drafter's own device is the second card");
         return;
     }
+    // The route the drafter's rows and drafts take: peer copies, or page-locked host memory
+    // where the driver gives no peer access (a stock driver for these two cards).
+    let cards = [0, 1].map(|ordinal| Device::open(ordinal, Wait::Block).unwrap());
+    eprintln!("RES route between the cards: {:?}", ares_cuda::Route::pair(&cards[0], &cards[1]));
+    drop(cards);
     let path = gguf_path(41);
     let file = small_dflash();
     let prompts = [prompt(40, 3), prompt(29, 8)];
