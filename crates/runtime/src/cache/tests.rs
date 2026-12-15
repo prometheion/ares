@@ -1548,7 +1548,7 @@ fn a_run_from_the_drive_ends_at_a_page_whose_parent_left_the_index() {
     let mut held = Sequence::new();
     held.append(&mut f.pool, 4 * u64::from(PER_PAGE)).unwrap();
     let pages = held.pages().to_vec();
-    let mut come = |f: &mut Following, id: u64, index: usize, page: PageId| {
+    let come = |f: &mut Following, id: u64, index: usize, page: PageId| {
         let parts = f.cache.ram_buffer().expect("a buffer");
         f.cache.page_in(&mut f.pool, id, index, page.0, parts, true, None);
     };
