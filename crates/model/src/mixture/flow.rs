@@ -35,8 +35,7 @@ use super::part::{HostFlags, Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
 use super::runtime::{PassKey, PassLoan};
 use super::yielding::Yielding;
-use crate::blocks::PAGE_ENTRY;
-use crate::blocks::far::{FarPool, FarTotals};
+use crate::blocks::far::{FarPools, FarTotals, Yield};
 use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use ares_gpu::Cuda;
@@ -76,11 +75,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(10);
 /// it, it must look again soon, and a step that begins waits for it.
 const GROW_SLICE: Duration = Duration::from_millis(40);
 
-/// How long the conductor tries before a step to make room in the RAM limit
-/// for the K and V beyond VRAM that the step names, and how long each try
-/// waits for what is on its way into the tier of experts before the tier
-/// gives pieces up.
-const FAR_WAIT: Duration = Duration::from_secs(10);
+/// How long each try to make room in the RAM limit for the K and V beyond
+/// VRAM waits for what is on its way into the tier of experts before the tier
+/// gives pieces up (`blocks/far/pools.rs`).
 const FAR_SHRINK_WAIT: Duration = Duration::from_millis(200);
 
 /// Where the host's time of the steps went, in nanoseconds summed over the threads that
@@ -174,18 +171,12 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) pass_reads: Mutex<(u64, Vec<Arc<B::Event>>)>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
-    /// The far pools of the parts (`blocks/far.rs`), the far slots their
-    /// pieces cover now, and the engine's RAM, which books them.
-    pub(super) far: Vec<Arc<Mutex<FarPool>>>,
+    /// The far pools of the parts and of the MTP block (`blocks/far.rs`), what
+    /// of them is in use and locked, and whether a step was prepared
+    /// (`blocks/far/pools.rs`).
+    pub(super) far: FarPools,
     /// The counters of the parts' copies in VRAM of far blocks (#318), where they keep some.
     pub(super) far_totals: Vec<FarTotals<B>>,
-    pub(super) far_live: Mutex<Vec<bool>>,
-    /// Per pool page: the tables name it or a transfer brought it in, and the
-    /// pool has not freed it since (kept for the far pools only).
-    pub(super) pages_live: Mutex<Vec<bool>>,
-    /// The number of the last step [`Flow::before_step`] prepared: a step that
-    /// begins without it would read far pages whose pieces nobody locked.
-    pub(super) prepared: AtomicU64,
     pub(super) ram: PinnedRam,
     /// Where the load's log lines go, when it has a log (#246: what the model says of the RAM
     /// it gives and takes is never silent).
@@ -305,11 +296,8 @@ impl<B: MixtureGpu> Flow<B> {
             pass_count: AtomicU64::new(0),
             pass_reads: Mutex::new((0, Vec::new())),
             worker_lag: None,
-            far: Vec::new(),
+            far: FarPools::default(),
             far_totals: Vec::new(),
-            far_live: Mutex::new(Vec::new()),
-            pages_live: Mutex::new(Vec::new()),
-            prepared: AtomicU64::new(0),
             ram,
             ordinals: Vec::new(),
             seat: None,
@@ -438,31 +426,9 @@ impl<B: MixtureGpu> Flow<B> {
     /// not inside the step (see "Host memory" in `docs/dev/architecture/host-memory.md`).
     pub(super) fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         let mut feed = self.lock_feed();
-        if let Some(near) =
-            self.far.first().map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).near())
-        {
-            let live = {
-                let mut pages = self.pages_live.lock().unwrap_or_else(|e| e.into_inner());
-                for i in 0..record.freed() {
-                    if let Some(live) = pages.get_mut(record.freed_page(i) as usize) {
-                        *live = false;
-                    }
-                }
-                for k in 0..record.entries() {
-                    mark_live(&mut pages, record.entry(k) & !PAGE_ENTRY);
-                }
-                pages.get(near as usize..).unwrap_or(&[]).to_vec()
-            };
-            if let Some(short) = self.lock_far(&mut feed, &live, FAR_WAIT)? {
-                return Err(invalid(format!(
-                    "the RAM limit has no room for {} more of K and V beyond VRAM: {}",
-                    Bytes(short),
-                    self.ram.who_holds()
-                )));
-            }
-        }
-        // The number `begin` knows the step by (see `Qwen4ExpDevice::enqueue_step`).
-        self.prepared.store(u64::from(record.step()) + 1, Ordering::Release);
+        // The number `begin` knows the step by (see `Qwen4ExpDevice::enqueue_step`) is the
+        // record's plus one.
+        self.far.before_step(record, &mut TierYield { feed: &mut feed })?;
         if !record.drafts_only() {
             feed.store.grow_ram(1).map_err(|e| invalid(e.to_string()))?;
             // A piece of VRAM more when the watch allows it, for each device.
@@ -477,24 +443,16 @@ impl<B: MixtureGpu> Flow<B> {
     /// The K and V beyond VRAM of the pool pages `live` (a flag per pool page) are
     /// about to be in use: the pieces of the far pools they lie in are locked and the
     /// others given back, the tier of experts giving what its allowance no longer
-    /// holds ([`Flow::lock_far`]). Returns the bytes the RAM limit still lacks (0:
+    /// holds (`blocks/far/pools.rs`). Returns the bytes the RAM limit still lacks (0:
     /// room enough) for the conductor, which makes the prompt cache give way and
     /// asks again, or ends a request ([`ares_runtime::Model::make_room`]). The pages
     /// in use from now on are those of `live`, as a record's tables would name them.
     pub(super) fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
-        let Some(near) =
-            self.far.first().map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).near())
-        else {
+        if self.far.is_empty() {
             return Ok(0);
-        };
+        }
         let mut feed = self.lock_feed();
-        let far = {
-            let mut pages = self.pages_live.lock().unwrap_or_else(|e| e.into_inner());
-            pages.clear();
-            pages.extend_from_slice(live);
-            pages.get(near as usize..).unwrap_or(&[]).to_vec()
-        };
-        let short = self.lock_far(&mut feed, &far, Duration::ZERO)?.unwrap_or(0);
+        let short = self.far.make_room(live, &mut TierYield { feed: &mut feed })?;
         if short > 0
             && let Some(log) = &self.log
             && let kept = self.ram.context_kept()
@@ -509,9 +467,7 @@ impl<B: MixtureGpu> Flow<B> {
     /// before a step's tables name it, and the piece of the far pool it lies
     /// in is not given back.
     pub(super) fn page_came_in(&self, page: u32) {
-        if !self.far.is_empty() {
-            mark_live(&mut self.pages_live.lock().unwrap_or_else(|e| e.into_inner()), page);
-        }
+        self.far.page_came_in(page);
     }
 
     pub(super) fn lock_ngram(&self) -> MutexGuard<'_, NgramFeed> {
@@ -547,7 +503,7 @@ impl<B: MixtureGpu> Flow<B> {
             // The K and V beyond VRAM that the step names were locked before
             // the step was handed over ([`Flow::before_step`]); without that
             // the devices would reach pages that nobody locked.
-            if !self.far.is_empty() && self.prepared.load(Ordering::Acquire) != step {
+            if !self.far.prepared(step) {
                 return Err(invalid(format!(
                     "step {step} begins with K and V beyond VRAM that were not locked for it: \
                      `Model::before_step` was not called (a wrapper of the model that does not \
@@ -586,104 +542,10 @@ impl<B: MixtureGpu> Flow<B> {
         Ok(fault)
     }
 
-    /// The far slots the pages in use reach (as the last step was prepared, [`Flow::lock_far`]):
-    /// one past the last that is in use, 0 when none is.
+    /// The far slots the pages in use reach (as the last step was prepared,
+    /// `blocks/far/pools.rs`): one past the last that is in use, 0 when none is.
     pub(super) fn far_reach(&self) -> u32 {
-        let far_live = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
-        far_live.iter().rposition(|l| *l).map_or(0, |s| s as u32 + 1)
-    }
-
-    /// Locks the pieces of every far pool that hold far pages in use (`live`,
-    /// a flag per far slot) and gives back the others, between steps (from
-    /// [`Flow::make_room`] and [`Flow::before_step`]), with the store not in a
-    /// step. The tier of experts gives up what its allowance no longer holds: a
-    /// running sequence's K and V rank above it (see "Host memory" in
-    /// `docs/dev/architecture/host-memory.md`); what the prompt cache holds
-    /// beyond its allowance is the conductor's to give. Once all is locked, a
-    /// tier above its allowance gives the difference too: the K and V may have
-    /// taken room that was free for the prompt cache's floor. Returns the bytes
-    /// the limit still lacks once the tier holds no more than its allowance (or
-    /// has nothing more to give) and `wait` has passed, `None` when all is locked.
-    fn lock_far(
-        &self,
-        feed: &mut Feed<B>,
-        live: &[bool],
-        wait: Duration,
-    ) -> Result<Option<u64>, ModelError> {
-        if self.far.is_empty() {
-            return Ok(None);
-        }
-        let mut last = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_slice() == live {
-            return Ok(None);
-        }
-        let mut pools: Vec<_> =
-            self.far.iter().map(|p| p.lock().unwrap_or_else(|e| e.into_inner())).collect();
-        let wanted: Vec<Vec<bool>> = pools.iter().map(|p| p.wanted(live)).collect();
-        // What holds no page in use goes back first; what the pages need is
-        // locked in every pool.
-        for (pool, wanted) in pools.iter_mut().zip(&wanted) {
-            pool.release_unwanted(wanted)?;
-        }
-        let bytes: u64 = pools.iter().zip(&wanted).map(|(p, w)| p.bytes_of(w)).sum();
-        let locked: u64 = pools.iter().map(|p| p.locked()).sum();
-        self.ram.set_context_target(bytes.max(locked));
-        let started = Instant::now();
-        loop {
-            let short = pools
-                .iter_mut()
-                .zip(&wanted)
-                .find_map(|(pool, wanted)| pool.lock_wanted(wanted).err());
-            match short {
-                None => break,
-                Some(Err(error)) => return Err(error),
-                Some(Ok(short)) => {
-                    // The tier gives up what its allowance no longer has room for. It
-                    // tries again what it found busy before: what is free now goes.
-                    let allowance = self.ram.experts_allowance();
-                    feed.store.set_ram_target(allowance);
-                    feed.store.retry_floor();
-                    let given = feed
-                        .store
-                        .shrink_ram(FAR_SHRINK_WAIT)
-                        .map_err(|e| invalid(e.to_string()))?;
-                    drop(feed.store.take_released());
-                    if feed.store.ram_at_floor() {
-                        self.ram.experts_floor(feed.store.ram_bytes().0);
-                    }
-                    self.ram.sweep_checkpoints();
-                    // Nothing more comes from the tier: it holds no more than its
-                    // allowance, or has nothing left it can give. What the limit
-                    // lacks then is the prompt cache's to give (the conductor's), or
-                    // no one's.
-                    let settled = given == 0
-                        && (feed.store.ram_bytes().0 <= allowance || feed.store.ram_at_floor());
-                    if (settled && started.elapsed() >= wait) || started.elapsed() > FAR_WAIT {
-                        self.ram.set_context_target(pools.iter().map(|p| p.locked()).sum());
-                        return Ok(Some(short.0));
-                    }
-                }
-            }
-        }
-        let now: u64 = pools.iter().map(|p| p.locked()).sum();
-        self.ram.set_context_target(now);
-        // K and V that found the room they took free leave the tier above its
-        // allowance when that room was the prompt cache's floor, such as the place
-        // of a checkpoint the step locks as it is handed over: the tier gives the
-        // difference now, before that lock (it waits for none).
-        let allowance = self.ram.experts_allowance();
-        if now > locked && feed.store.ram_bytes().0 > allowance {
-            feed.store.set_ram_target(allowance);
-            feed.store.retry_floor();
-            feed.store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
-            drop(feed.store.take_released());
-            if feed.store.ram_at_floor() {
-                self.ram.experts_floor(feed.store.ram_bytes().0);
-            }
-        }
-        last.clear();
-        last.extend_from_slice(live);
-        Ok(None)
+        self.far.reach()
     }
 
     /// Lends every device the VRAM of a step wider than the parts' own
@@ -1194,12 +1056,49 @@ fn stood_still(waited: Duration, moved: u64, at: &mut (u64, Instant), now: Insta
     waited.min(now.saturating_duration_since(at.1))
 }
 
-/// Marks pool page `page` in use in `pages`, a flag per page.
-fn mark_live(pages: &mut Vec<bool>, page: u32) {
-    if pages.len() <= page as usize {
-        pages.resize(page as usize + 1, false);
+/// The tier of experts as what gives page-locked memory back to the K and V
+/// beyond VRAM of running sequences (`blocks/far/pools.rs`): it gives what its
+/// allowance no longer holds, as the store is not in a step.
+struct TierYield<'a, B: MixtureGpu> {
+    feed: &'a mut Feed<B>,
+}
+
+impl<B: MixtureGpu> Yield for TierYield<'_, B> {
+    fn give(&mut self, ram: &PinnedRam) -> Result<bool, ModelError> {
+        // The tier gives up what its allowance no longer has room for. It tries again what it
+        // found busy before: what is free now goes.
+        let store = &mut self.feed.store;
+        let allowance = ram.experts_allowance();
+        store.set_ram_target(allowance);
+        store.retry_floor();
+        let given = store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
+        drop(store.take_released());
+        if store.ram_at_floor() {
+            ram.experts_floor(store.ram_bytes().0);
+        }
+        // Nothing more comes from the tier: it holds no more than its allowance, or has
+        // nothing left it can give.
+        Ok(given == 0 && (store.ram_bytes().0 <= allowance || store.ram_at_floor()))
     }
-    pages[page as usize] = true;
+
+    fn grown(&mut self, ram: &PinnedRam) -> Result<(), ModelError> {
+        // K and V that found the room they took free leave the tier above its allowance when
+        // that room was the prompt cache's floor, such as the place of a checkpoint the step
+        // locks as it is handed over: the tier gives the difference now, before that lock (it
+        // waits for none).
+        let store = &mut self.feed.store;
+        let allowance = ram.experts_allowance();
+        if store.ram_bytes().0 > allowance {
+            store.set_ram_target(allowance);
+            store.retry_floor();
+            store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
+            drop(store.take_released());
+            if store.ram_at_floor() {
+                ram.experts_floor(store.ram_bytes().0);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The windows of a step that verify drafts, as (first row, rows), and what

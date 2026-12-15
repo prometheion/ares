@@ -373,8 +373,9 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   the device map; a device must read registered memory at its host address, which
   `PinnedRam::context_region` checks), and given back when no page in use lies in a piece, keeping
   one piece spare. The conductor has the pieces a step reaches locked before it writes the step
-  (`Model::make_room`, `Model::before_step`, `Flow::before_step`, `Flow::lock_far`): page-locked
-  memory does not change inside a step, and a step with far pools that was not prepared so fails.
+  (`Model::make_room`, `Model::before_step`, `blocks/far/pools.rs` `FarPools`, which both
+  pipelines drive; the tier of experts gives way through `Flow`'s `Yield`): page-locked memory
+  does not change inside a step, and a step with far pools that was not prepared so fails.
   Their rank in `--ram`, and what happens to far pages only the prompt cache holds, is in
   [`host-memory.md`](host-memory.md) ("Room before a step"). Such pages never wait for the drive:
   a long request leaves hundreds at once (490 after a prompt of 80 507 tokens), and a wait per page
