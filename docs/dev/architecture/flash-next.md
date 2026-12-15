@@ -52,6 +52,24 @@ tokens first, the model's logits in that order.
   writes every sequence's newest cell; (3) for windows that take its drafts, goes on from its own
   residual and pick, link after link. The indexer keys a sequence carries are saved behind the
   first link and restored behind the last.
+- *Links over a window of the newest cells* (#327, after Strata's drafter, which attends densely
+  over its newest 32 768 cells in a ring in VRAM, MIT). Past the indexer's dense limit a link of
+  the indexed block scores every pooled key of its sequence, selects and reads the cells it picks,
+  so its cost grows with the context (about 1.1 ms a link at 768K on an RTX 4080). With a window
+  (`Options::mtp_window`, `MtpWindow`) a link reads the newest cells of its sequence and nothing
+  else: the K/V group plans one range a row (`kv::Group::plan_windows`, the planner's `sparse`), the
+  step has no lists, so the selection does not run; the rows that only write keys still write the
+  indexer's keys, so the indexed links can take over at any point (`pause_mtp_window`, for an
+  A B on one fill). The window's far cells are held in VRAM by the block's copies of far blocks
+  (`blocks/far/copies.rs`, sized for `--parallel` windows): the resolve takes the blocks of each
+  row's window (`ares_attn_far_resolve`'s `window`), so after a long prompt the first link copies
+  the window once and later ones only the blocks the append wrote. The load measures on the head's
+  device what a row's attention costs over the indexer's picks at depth (from RAM, a share from
+  copies where the model keeps them) and over windows in VRAM (`window_price`), and takes the
+  widest window that costs a link no more (`WindowPrice::widest`); the copies stay while what they
+  spare the chain's links in reads from RAM beats what their VRAM spares as expert slots
+  (`Planning::mtp_window` in `server/src/load/qwen4exp.rs`), else the window is the dense limit's
+  cells, read where they lie. The log's plan line says what was measured and chosen.
 - *The chain stays on the device.* The device's sampler makes a link's pick and writes it into
   the next link's record, whose embedding the device gathers from the embedding rows it keeps
   (the head view's tokens: the whole table without a draft vocabulary, 337 MiB; the vocabulary's

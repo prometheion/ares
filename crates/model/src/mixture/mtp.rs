@@ -91,9 +91,13 @@ pub(super) fn keys_rows(own_rows: u32) -> u32 {
 /// The options of the block's part beside a head's part opened with `part`: links of up
 /// to the decode kernels' rows, steps that only write keys of up to [`keys_rows`], in the
 /// block's cache format ([`MTP_KV`](super::part::MTP_KV)), with the model's sequences and
-/// pages.
+/// pages. Links over a window of the newest cells (`part.mtp_window`, #327) keep the copies
+/// of far blocks that hold the windows; links over the indexer's picks keep those the model's
+/// layers keep.
 pub(super) fn block_options(part: &Options) -> Options {
+    let window = part.mtp_window;
     Options {
+        far_copies: if window.cells > 0 { window.copies } else { part.far_copies },
         kv: super::part::MTP_KV,
         max_rows: keys_rows(part.own_rows()),
         own_rows: 0,

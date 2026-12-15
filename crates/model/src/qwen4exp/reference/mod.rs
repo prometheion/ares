@@ -351,6 +351,7 @@ pub struct Reference<'a, 'g> {
     /// Two blocks of one attention layer whose scores the selection takes the other way round
     /// (layer, block, block); see [`Reference::swap_blocks`].
     swapped: Option<(usize, usize, usize)>,
+    newest: Option<(usize, usize)>,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -367,6 +368,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             keep_residual: true,
             depth: usize::MAX,
             swapped: None,
+            newest: None,
         }
     }
 
@@ -391,6 +393,14 @@ impl<'a, 'g> Reference<'a, 'g> {
     /// selects as without it.
     pub fn swap_blocks(mut self, layer: usize, a: usize, b: usize) -> Self {
         self.swapped = Some((layer, a, b));
+        self
+    }
+
+    /// In attention layer `layer`, a row reads the newest `cells` cells it sees, or all of them
+    /// while it sees no more, without the indexer's selection: the MTP block's links over a
+    /// window of the newest cells (#327; the block is layer `n_layer`).
+    pub fn newest_cells(mut self, layer: usize, cells: usize) -> Self {
+        self.newest = Some((layer, cells));
         self
     }
 
@@ -1094,8 +1104,11 @@ impl<'a, 'g> Reference<'a, 'g> {
             } else {
                 Vec::new()
             };
-            let selected = match self.swapped {
-                Some((swapped, a, b)) if swapped == layer && a.max(b) < scores.len() => {
+            let selected = match (self.newest, self.swapped) {
+                (Some((newest, window)), _) if newest == layer => {
+                    (visible.saturating_sub(window) as u32..visible as u32).collect()
+                }
+                (_, Some((swapped, a, b))) if swapped == layer && a.max(b) < scores.len() => {
                     let mut scores = scores.clone();
                     scores.swap(a, b);
                     pieces::select_cells(self.rule, ix, visible, &scores)

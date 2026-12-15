@@ -69,7 +69,7 @@ use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use ares_gpu::GpuDevice;
 use ares_gpu::{Cuda, Vulkan};
-pub use near::{NearPrice, near_price};
+pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{

@@ -1034,12 +1034,13 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         far_pool: DevicePtr,
         rows: (DevicePtr, u32),
         lists: (DevicePtr, DevicePtr, u32),
+        window: u32,
         tables: DevicePtr,
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe {
             ares_cuda::AttentionKernels::far_resolve(
-                self, stream, geo, far, far_pool, rows, lists, tables,
+                self, stream, geo, far, far_pool, rows, lists, window, tables,
             )
         }?)
     }

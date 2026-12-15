@@ -117,6 +117,14 @@ impl<B: MixtureGpu> Part<B> {
                 opts.logit_rows, opts.max_rows
             )));
         }
+        let window = opts.mtp_window.cells;
+        if window > 0 && window < c.indexer.dense_limit() as u32 {
+            return Err(invalid(format!(
+                "an MTP block's links over a window of {window} cells, fewer than the {} cells \
+                 a row reads in whole",
+                c.indexer.dense_limit()
+            )));
+        }
         // The block's K and V are in 4 bits, whatever the model's, and lie where
         // the model's lie: those of the pages from `opts.near_pages` on in host
         // memory ([`Part::open_far`]), so that the VRAM is the experts'.

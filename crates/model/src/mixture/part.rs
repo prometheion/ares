@@ -200,6 +200,43 @@ pub struct Options {
     /// them on the device that takes the head, so that every device's share of its layers'
     /// experts in VRAM is what the split balances.
     pub drafter_bytes: u64,
+    /// The window of the newest cells the MTP block's links attend over instead of the
+    /// indexer's picks, and the copies in VRAM that hold it (#327). The model's parts carry it
+    /// for the block (`mtp::block_options`) and attend as before.
+    pub mtp_window: MtpWindow,
+}
+
+/// The window of the newest cells an MTP block's links attend over past the indexer's dense
+/// limit (#327): no scores and no selection over the context, so a link's cost does not grow
+/// with it (after Strata's drafter, which attends densely over its newest 32 768 cells in a
+/// ring in VRAM). The ring is the block's copies of far blocks (`blocks/far/copies.rs`), sized
+/// to hold the windows of the sequences a step drafts for; a cell of a near page is read where
+/// it lies. The load chooses both by a measurement (`server/src/load/qwen4exp.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MtpWindow {
+    /// Cells of the window; 0: the links attend over the indexer's picks, as the model's
+    /// layers do.
+    pub cells: u32,
+    /// The blocks of 4 cells the block keeps copies of in VRAM while it attends over windows
+    /// (its [`Options::far_copies`]); 0 where its K and V lie in VRAM or the backend keeps no
+    /// copies, and the window is read where it lies.
+    pub copies: u32,
+}
+
+/// Whether [`pause_mtp_window`] paused the windows.
+static MTP_WINDOW_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For measurements only (an A B of the window against the indexer on one fill): while paused,
+/// the links of every MTP block in the process attend over the indexer's picks as the model's
+/// layers do, though a window was chosen. Their indexer's keys are written either way, so
+/// either reads a context whole. Takes effect from the next link enqueued.
+pub fn pause_mtp_window(paused: bool) {
+    MTP_WINDOW_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`pause_mtp_window`] paused the windows.
+pub(crate) fn mtp_window_paused() -> bool {
+    MTP_WINDOW_PAUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for Options {
@@ -228,6 +265,7 @@ impl Default for Options {
             cpu_rows: wide::CPU_ROWS,
             pass_rows: 0,
             drafter_bytes: 0,
+            mtp_window: MtpWindow::default(),
         }
     }
 }
@@ -1832,6 +1870,16 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
+    /// The cells of the window of the newest cells the links of this part attend over (an MTP
+    /// block's, [`MtpWindow`]), or 0 for the indexer's picks: the model's parts, a block
+    /// without a window, and every block while [`pause_mtp_window`] holds.
+    pub(crate) fn link_window(&self) -> u32 {
+        match &self.mtp {
+            Some(_) if !mtp_window_paused() => self.opts.mtp_window.cells,
+            _ => 0,
+        }
+    }
+
     /// The attention plan of the step. While every row is within the dense
     /// limit the planner cuts dense causal attention: the K/V group plans the
     /// rows of a prompt together and a generated row as the only row of a step
@@ -1855,6 +1903,16 @@ impl<B: MixtureGpu> Part<B> {
             let pages = (s.pos0 as u32 + s.n_rows).div_ceil(ENTRY_CELLS).min(stride) as usize;
             self.entries.get(row..row + pages).is_some_and(|entries| kv.copies_serve(entries))
         });
+        // The links of an MTP block over a window of the newest cells (#327): no lists and no
+        // selection, every row its window.
+        let window = self.link_window();
+        if window > 0 && last > ix.dense_limit() {
+            let mut planner = B::Planner::new(geo, config, n_rows);
+            kv.plan_windows(&mut planner, env.segments, &self.entries, stride, window)?;
+            let plan = planner.finish();
+            self.check_states(&plan)?;
+            return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new(), far });
+        }
         if last <= ix.dense_limit() {
             let mut planner = B::Planner::new(geo, config, n_rows);
             kv.plan_rows(&mut planner, env.segments, &self.entries, stride);
