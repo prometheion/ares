@@ -764,7 +764,8 @@ fn the_experts_owners_do_not_follow_the_free_vram() {
     let owners = || {
         let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
         let placement = session.placement();
-        let share = placement.tensor.as_ref().expect("both devices on every layer").expert_share.clone();
+        let share =
+            placement.tensor.as_ref().expect("both devices on every layer").expert_share.clone();
         (share, placement.owners(&c))
     };
     let first = owners();
@@ -801,8 +802,8 @@ impl Probe for Chain {
 fn sorted_logits(logits: &[f32]) -> (Vec<f32>, f64) {
     let mut sorted = logits.to_vec();
     sorted.sort_by(|a, b| b.total_cmp(a));
-    let rms = (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64)
-        .sqrt();
+    let rms =
+        (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64).sqrt();
     (sorted, rms.max(1e-30))
 }
 
@@ -822,16 +823,16 @@ fn sorted_logits(logits: &[f32]) -> (Vec<f32>, f64) {
 fn picks_that_are_not_the_references_are_near_ties() {
     let Some(devices) = devices() else { return };
     let devices = devices[..1].to_vec();
-    let prompt: Vec<u32> =
-        Shape::small().tokens(200, 5).into_iter().map(|t| t % 80 + 10).collect();
+    let prompt: Vec<u32> = Shape::small().tokens(200, 5).into_iter().map(|t| t % 80 + 10).collect();
     let n = prompt.len();
-    for (gate_ty, down_ty) in [(GgmlType::Q4_K, GgmlType::Q8_0), (GgmlType::BF16, GgmlType::Q4_0)]
-    {
+    for (gate_ty, down_ty) in [(GgmlType::Q4_K, GgmlType::Q8_0), (GgmlType::BF16, GgmlType::Q4_0)] {
         let mut synthetic = model(1);
         synthetic.shape.n_expert = 48;
         synthetic.shape.expert_ff = (down_ty.block_values() as usize).max(64);
-        let gguf =
-            open(&format!("picks-{gate_ty}-{down_ty}"), &synthetic.bytes_with_experts(gate_ty, down_ty));
+        let gguf = open(
+            &format!("picks-{gate_ty}-{down_ty}"),
+            &synthetic.bytes_with_experts(gate_ty, down_ty),
+        );
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
         let reference = Reference::new(&c, &w);
@@ -858,8 +859,7 @@ fn picks_that_are_not_the_references_are_near_ties() {
             let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
             session.fill(&mut |_| Vec::new()).unwrap();
             // Per layer the device's residual, core output and picks of every row.
-            let mut chain =
-                vec![(Vec::new(), Vec::new(), Vec::<Vec<u32>>::new()); c.n_layer];
+            let mut chain = vec![(Vec::new(), Vec::new(), Vec::<Vec<u32>>::new()); c.n_layer];
             for at in (0..n).step_by(step) {
                 let tokens = &prompt[at..(at + step).min(n)];
                 let mut probe = Chain::default();
@@ -2460,7 +2460,9 @@ fn every_layer_of_a_real_model_against_the_reference() {
         let f16_kv = std::env::var("ARES_TEST_KV").is_ok_and(|v| v == "f16");
         let parts: Vec<_> = ares_model::qwen4exp::RoundedPart::ALL
             .into_iter()
-            .filter(|part| rounded && !(f16_kv && *part == ares_model::qwen4exp::RoundedPart::Cache))
+            .filter(|part| {
+                rounded && !(f16_kv && *part == ares_model::qwen4exp::RoundedPart::Cache)
+            })
             .collect();
         let reference = Reference::new(&c, &w).round_activations(&parts);
         let tokenizer = ares_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();

@@ -637,12 +637,8 @@ fn rounded_activations_move_the_quantized_products_of_their_part_only() {
     };
     let ngram = shape.ngram.as_ref().expect("the small shape has the n-gram layer");
     assert!(ngram.layer < shape.n_layer);
-    let model = Synthetic {
-        shape,
-        seed: 9,
-        types: Types::Quantized,
-        lazy_type: Some(GgmlType::IQ4_NL),
-    };
+    let model =
+        Synthetic { shape, seed: 9, types: Types::Quantized, lazy_type: Some(GgmlType::IQ4_NL) };
     let gguf = open("rounded", &model.bytes());
     let config = Config::from_gguf(&gguf).expect("config");
     let weights = Weights::load(&gguf, &config).expect("weights");
@@ -650,9 +646,8 @@ fn rounded_activations_move_the_quantized_products_of_their_part_only() {
     let toks = tokens(&model.shape, 13, 5);
     let logits = |parts: &[RoundedPart]| {
         let reference = Reference::new(&config, &weights).round_activations(parts);
-        let window = reference
-            .window(&SequenceState::new(&config), &toks, LogitRows::All)
-            .expect("window");
+        let window =
+            reference.window(&SequenceState::new(&config), &toks, LogitRows::All).expect("window");
         window.logits
     };
     let exact = logits(&[]);
@@ -716,15 +711,15 @@ fn runtime_model(seed: u64, gate_ty: GgmlType, down_ty: GgmlType) -> Vec<u8> {
 #[test]
 fn the_answers_of_a_reference_rounding_the_experts_judged_by_the_exact_one() {
     use ares_model::qwen4exp::RoundedPart;
-    let prompt: Vec<u32> =
-        Shape::small().tokens(200, 5).into_iter().map(|t| t % 80 + 10).collect();
+    let prompt: Vec<u32> = Shape::small().tokens(200, 5).into_iter().map(|t| t % 80 + 10).collect();
     for (gate_ty, down_ty) in [
         (GgmlType::Q4_K, GgmlType::Q8_0),
         (GgmlType::BF16, GgmlType::Q4_0),
         (GgmlType::IQ3_S, GgmlType::IQ4_XS),
         (GgmlType::Q5_1, GgmlType::TQ2_0),
     ] {
-        let gguf = open(&format!("judged-{gate_ty}-{down_ty}"), &runtime_model(1, gate_ty, down_ty));
+        let gguf =
+            open(&format!("judged-{gate_ty}-{down_ty}"), &runtime_model(1, gate_ty, down_ty));
         let config = Config::from_gguf(&gguf).expect("config");
         let weights = Weights::load(&gguf, &config).expect("weights");
         let exact = Reference::new(&config, &weights).keep_residual(false);
