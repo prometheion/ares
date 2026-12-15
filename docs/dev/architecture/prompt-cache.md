@@ -284,10 +284,18 @@ Several models loaded at once each keep within the limit.
 ### What it costs the drive
 
 - Bytes written: `ares_cache_ssd_written_bytes_total`, `ares_cache_ssd_written_bytes_day` (the
-  last 24 hours, by the hour), and a log line every hour that something was written (the hour,
-  the day, since the start).
+  last 24 hours, by the hour, of the directory: see below), and a log line for the hours that
+  ended with something written (this load's bytes in them, the directory's day, since the
+  start). It comes at the next pump after the hour, so after a quiet spell one line covers every
+  hour since the last (`ssd/day.rs`, `WrittenDay::ended`).
+- The day is the drive's, not one load's: every level on a directory adds what it wrote to the
+  file `written-hours` in it (a line `<hour since the epoch> <bytes>` for each hour of the last
+  day) and reads the others' bytes, under a lock on the file, once a minute and as it opens and
+  closes. An unload and load, a restart and two models on one directory share one day; a level
+  sees the others' writes up to a minute late. A file that cannot be read or written leaves
+  each load its own count.
 - `--cache-write-budget <SIZE>` (`SsdConfig::write_budget`): the most a day may take. Once the
-  last 24 hours hold that much, a record handed to the writer comes back unwritten
+  directory's last 24 hours hold that much, a record handed to the writer comes back unwritten
   (`ares_cache_ssd_writes_over_budget_total`, not a write error): a RAM page stays in RAM as one
   not worth writing, a checkpoint's buffer goes back, a far page is not due on the drive and goes
   when it must. What is on its way to the writer when the budget runs out is written (at most

@@ -149,7 +149,7 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
         (
             "cache_ssd_written_bytes_day",
             "gauge",
-            "Bytes the prompt cache wrote to SSD in the last 24 hours",
+            "Bytes written to the prompt cache's directory on SSD in the last 24 hours",
             ssd.bytes_written_day,
         ),
         (

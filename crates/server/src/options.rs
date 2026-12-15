@@ -600,8 +600,9 @@ pub const OPTIONS: &[Opt] = &[
         "--cache-write-budget",
         "<SIZE>",
         "The most the prompt cache writes to SSD in a day, such as 20G, to spare a drive that \
-         wears: once written, it keeps only what RAM holds until the oldest of it is a day \
-         old, and still reads what the drive has [default: no limit]",
+         wears: the day counts what every model wrote to the --cache directory, over unloads \
+         and restarts; once written, it keeps only what RAM holds until the oldest of it is a \
+         day old, and still reads what the drive has [default: no limit]",
     ),
     Opt::model(
         "--drafters",

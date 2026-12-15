@@ -71,11 +71,13 @@ use std::time::{Duration, Instant};
 use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, PrefixMatch, Priority, Sequence};
 use ares_store::{Aligned, Fingerprint, Kind, Located, PageStore, Part};
 
+use self::day::WrittenDay;
 use super::ram::{Entry, Item};
 use super::{Cache, Note, RESERVE, StateOut, deepest, keeps_form, run_of, run_pages};
 use crate::exec::{Executor, HostBytes, Transfer, TransferKind, TransitPart};
 use crate::model::Durable;
 
+mod day;
 mod pump;
 
 /// The longest tail under `prior` with the state at its end that `rest`
@@ -202,61 +204,6 @@ impl SsdConfig {
             write_budget: None,
             log: None,
         }
-    }
-}
-
-/// The bytes written in each hour of the last day, for the write budget and the log: an hour
-/// is a bucket, the newest last.
-#[derive(Debug)]
-pub(super) struct WrittenDay {
-    hours: VecDeque<u64>,
-    /// When the newest hour began.
-    hour: Instant,
-    /// The hours the log has been told of ([`WrittenDay::ended_hour`]).
-    told: Instant,
-}
-
-impl WrittenDay {
-    const HOUR: Duration = Duration::from_secs(3600);
-
-    fn new(now: Instant) -> Self {
-        Self { hours: VecDeque::from([0]), hour: now, told: now }
-    }
-
-    /// The bytes of the hour that ended last and of the day up to its end, once for each hour
-    /// that ended with something written: the log's line of what the drive took.
-    pub(super) fn ended_hour(&mut self, now: Instant) -> Option<(u64, u64)> {
-        self.roll(now);
-        if self.told == self.hour {
-            return None;
-        }
-        self.told = self.hour;
-        let len = self.hours.len();
-        let last = *self.hours.get(len.checked_sub(2)?)?;
-        let day: u64 = self.hours.iter().take(len - 1).sum();
-        (last > 0).then_some((last, day))
-    }
-
-    /// Moves on to the hour `now` lies in, forgetting what is more than a day old.
-    fn roll(&mut self, now: Instant) {
-        while now.duration_since(self.hour) >= Self::HOUR {
-            self.hour += Self::HOUR;
-            self.hours.push_back(0);
-            if self.hours.len() > 24 {
-                self.hours.pop_front();
-            }
-        }
-    }
-
-    fn add(&mut self, bytes: u64, now: Instant) {
-        self.roll(now);
-        *self.hours.back_mut().expect("never empty") += bytes;
-    }
-
-    /// The bytes written in the last 24 hours, and in the hour that runs.
-    fn sums(&mut self, now: Instant) -> (u64, u64) {
-        self.roll(now);
-        (self.hours.iter().sum(), *self.hours.back().expect("never empty"))
     }
 }
 
@@ -813,7 +760,7 @@ impl Ssd {
             back,
             writer: Some(writer),
             writing: 0,
-            day: WrittenDay::new(Instant::now()),
+            day: WrittenDay::new(Some(config.dir.join(day::FILE)), day::now()),
             budget: config.write_budget,
             log: config.log.clone(),
             over_budget: false,
@@ -840,7 +787,7 @@ impl Ssd {
 
     /// What the level has done and holds.
     pub(crate) fn counters(&mut self) -> SsdCounters {
-        let (day, hour) = self.day.sums(Instant::now());
+        let (day, hour) = self.day.sums(day::now());
         let store = self.shared.store();
         SsdCounters {
             bytes_written_day: day,
@@ -946,7 +893,7 @@ impl Ssd {
     /// until the oldest of what was written is a day old.
     pub(super) fn spent(&mut self) -> bool {
         let budget = self.budget;
-        budget.is_some_and(|budget| self.day.sums(Instant::now()).0 >= budget)
+        budget.is_some_and(|budget| self.day.sums(day::now()).0 >= budget)
     }
 
     /// The writer is gone: a record that was for it is not written.
@@ -1234,6 +1181,8 @@ impl Ssd {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
+        // What it wrote counts against the day's budget of the next load too.
+        self.day.sync(day::now(), true);
     }
 }
 
@@ -1248,36 +1197,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_day_of_writes_is_counted_by_the_hour_and_forgets_what_is_older() {
-        let start = Instant::now();
-        let at =
-            |hours: u64, minutes: u64| start + Duration::from_secs(hours * 3600 + minutes * 60);
-        let mut day = WrittenDay::new(start);
-        day.add(100, at(0, 10));
-        day.add(50, at(0, 59));
-        assert_eq!(day.sums(at(0, 59)), (150, 150));
-        assert_eq!(day.ended_hour(at(0, 59)), None, "the hour runs");
-        day.add(7, at(1, 30));
-        assert_eq!(day.sums(at(1, 30)), (157, 7));
-        // The log hears of the hour that ended once.
-        assert_eq!(day.ended_hour(at(1, 31)), Some((150, 150)));
-        assert_eq!(day.ended_hour(at(1, 40)), None);
-        // An hour with nothing written is not told.
-        assert_eq!(day.ended_hour(at(3, 0)), None);
-        // A day later the first hour is forgotten, the second not yet.
-        assert_eq!(day.sums(at(24, 5)).0, 7);
-        assert_eq!(day.sums(at(25, 5)).0, 0);
-        // A long quiet time rolls over at most a day of hours.
-        day.add(1, at(100, 0));
-        assert_eq!(day.sums(at(100, 0)), (1, 1));
-        assert!(day.hours.len() <= 24);
-    }
-
-    #[test]
     fn the_hourly_line_names_the_hour_the_day_and_the_whole() {
-        let line = pump::written_line(3 << 30, 20 << 30, 100 << 30);
+        let line = pump::written_line(3 << 30, 1, 20 << 30, 100 << 30);
         assert!(line.contains("3.00 GiB to SSD in the last hour"), "{line}");
         assert!(line.contains("20.00 GiB in the last day"), "{line}");
         assert!(line.contains("100.00 GiB since the start"), "{line}");
+        let line = pump::written_line(3 << 30, 4, 20 << 30, 100 << 30);
+        assert!(line.contains("3.00 GiB to SSD in the last 4 hours"), "{line}");
     }
 }

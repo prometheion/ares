@@ -204,7 +204,7 @@ impl Cache {
             }
         }
         if let Some(bytes) = done.bytes {
-            ssd.day.add(bytes, Instant::now());
+            ssd.day.add(bytes, super::day::now());
         }
         match done.kind {
             Kind::State if done.bytes.is_some() => {
@@ -374,13 +374,15 @@ impl Cache {
     pub(crate) fn pump(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         self.collect();
         if let Some(ssd) = &mut self.ssd {
+            let now = super::day::now();
+            ssd.day.sync(now, false);
             let spent = ssd.spent();
             if spent != ssd.over_budget {
                 ssd.over_budget = spent;
                 tell_budget(ssd);
             }
-            if let Some((hour, day)) = ssd.day.ended_hour(Instant::now()) {
-                ssd.tell(false, written_line(hour, day, ssd.counters.bytes_written));
+            if let Some((bytes, hours, day)) = ssd.day.ended(now) {
+                ssd.tell(false, written_line(bytes, hours, day, ssd.counters.bytes_written));
             }
         }
         match self.ssd.is_some() {
@@ -824,12 +826,17 @@ impl Cache {
     }
 }
 
-/// The log's line of what the level wrote in the hour that ended, in the day up to its end and
-/// since the engine started.
-pub(super) fn written_line(hour: u64, day: u64, total: u64) -> String {
+/// The log's line of what the level wrote in the `hours` that ended since its last line (one,
+/// unless the engine did not look for longer), in the last day by every model on the directory,
+/// and since the engine started.
+pub(super) fn written_line(bytes: u64, hours: u64, day: u64, total: u64) -> String {
+    let span = match hours {
+        1 => "the last hour".to_string(),
+        hours => format!("the last {hours} hours"),
+    };
     format!(
-        "the prompt cache wrote {} to SSD in the last hour, {} in the last day, {} since the start",
-        Bytes(hour),
+        "the prompt cache wrote {} to SSD in {span}, {} in the last day, {} since the start",
+        Bytes(bytes),
         Bytes(day),
         Bytes(total)
     )
