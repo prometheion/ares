@@ -137,11 +137,6 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         &self.shape
     }
 
-    /// The model's tensors by role.
-    pub(super) fn tensors(&self) -> &Tensors<'a> {
-        &self.tensors
-    }
-
     /// The page-locked RAM the token embedding table takes under `placement`: the table and the
     /// rows of a step of `options.max_rows` where the device that embeds keeps fewer than all
     /// rows ([`Placement::stages_rows`]), else nothing. The model's own count
