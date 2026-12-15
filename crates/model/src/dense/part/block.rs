@@ -70,11 +70,13 @@ pub fn block_input_bytes(c: &Shape, rows: u32) -> u64 {
     u64::from(rows) * (hc * n + n + hc) * 4
 }
 
-/// The bytes of a page the block's cells take: its keys and values in [`MTP_KV`] and the
-/// indexer's pooled keys.
-pub(super) fn block_page_bytes(c: &Shape) -> u64 {
-    geometry(c, MTP_KV, c.attention.n_head_kv as u32).converted_entry_bytes()
-        + c.attention_indexer().map_or(0, |ix| ix.page_bytes())
+/// The bytes the block's cells take of a pool of `pages` pages whose first `near` keep their K
+/// and V in VRAM: its keys and values in [`MTP_KV`] of those, and the indexer's pooled keys of
+/// every page.
+pub(super) fn block_pool_bytes(c: &Shape, pages: u32, near: u32) -> u64 {
+    let kv = geometry(c, MTP_KV, c.attention.n_head_kv as u32).converted_entry_bytes();
+    let keys = c.attention_indexer().map_or(0, |ix| ix.page_bytes());
+    kv * u64::from(near.min(pages)) + keys * u64::from(pages)
 }
 
 /// Where a draft block of the model's own kind lies in the model part's pages, and what its K/V

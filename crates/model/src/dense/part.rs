@@ -56,6 +56,7 @@ use profile::{BETWEEN, Marks};
 pub use profile::{PHASES, Phase, Profile};
 use scratch::{PLAN_LINE, Scratch, Survey, group_bytes, plan_bytes, stage_plan};
 
+use crate::blocks::far::FarPool;
 use crate::blocks::forms::Reach;
 use crate::blocks::graphs::{self, StepGraphs};
 use crate::blocks::indexer::{self, Indexer};
@@ -169,6 +170,26 @@ pub struct Options {
     /// tool of the tests and of `qwen35_run --launches`, which hold the graphs to the bits of
     /// the launches.
     pub graphs: bool,
+    /// Pages of the pool of K/V and keys as the runtime lays it out (`DeviceContext::pages`):
+    /// what the bytes of a page in VRAM are counted over where some pages are far
+    /// ([`Options::near_pages`]); 0 where every page is in VRAM.
+    pub pool_pages: u32,
+    /// The pages whose K and V lie in VRAM, when not all of them do (Q9 of
+    /// `docs/dev/architecture/pipelines.md`): the attention blocks keep the converted entries
+    /// of the pages from this one on in page-locked host memory, which the device reads over
+    /// its link (`blocks/far.rs`, [`Part::open_far`]), and the indexer's pooled keys of every
+    /// page in VRAM. Only an attention with an indexer reads few enough cells a row for it; a
+    /// part with an attention block without one refuses it. `None`: every page is in VRAM.
+    pub near_pages: Option<u32>,
+}
+
+impl Options {
+    /// The pages of a pool of `pages` whose K and V lie in VRAM, when some do not: at least
+    /// page 0, which a table names before a sequence writes it. `None` where every page is in
+    /// VRAM.
+    pub fn near_of(&self, pages: u32) -> Option<u32> {
+        self.near_pages.map(|near| near.clamp(1, pages.max(1))).filter(|near| *near < pages)
+    }
 }
 
 impl Default for Options {
@@ -189,6 +210,8 @@ impl Default for Options {
             pipeline_rows: 256,
             profile: None,
             graphs: true,
+            pool_pages: 0,
+            near_pages: None,
         }
     }
 }
@@ -488,28 +511,62 @@ impl<B: Gpu, A: DenseArchitecture> std::fmt::Debug for Part<B, A> {
 }
 
 /// The bytes one page (128 cells) takes on a device under `placement`, for K
-/// and V in the formats of `opts`: the converted entries of the attention
-/// blocks the device holds, and the pooled keys of those with an indexer.
+/// and V in the formats of `opts`, every page in VRAM: the converted entries of
+/// the attention blocks the device holds, and the pooled keys of those with an
+/// indexer ([`page_parts`]).
 pub fn page_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> u64 {
+    let (kv, keys) = page_parts(c, placement, index, opts);
+    kv + keys
+}
+
+/// What one page takes on a device under `placement`: the converted entries of
+/// K and V of the attention blocks it holds (and of the MTP block, on the device
+/// that holds it), which lie in host memory for a page beyond VRAM
+/// ([`Options::near_pages`]), and the indexer's pooled keys, which are in VRAM
+/// for every page.
+pub fn page_parts(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> (u64, u64) {
     let keys =
         |indexer: Option<crate::dense::shape::Indexer>| indexer.map_or(0, |ix| ix.page_bytes());
-    placement.devices[index]
+    let blocks = placement.devices[index]
         .blocks
         .iter()
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
             (c.is_attention(layer) && !slice.heads.is_empty()).then(|| {
-                geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes()
-                    + keys(c.indexer(layer))
+                (
+                    geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes(),
+                    keys(c.indexer(layer)),
+                )
             })
         })
-        .sum::<u64>()
         // The MTP block's keys and values, on the device that holds it.
-        + placement.mtp().filter(|d| d.device == index).map_or(0, |_| {
-            geometry(c, MTP_KV, c.attention.n_head_kv as u32).converted_entry_bytes()
-                + keys(c.attention_indexer())
-        })
+        .chain(placement.mtp().filter(|d| d.device == index).map(|_| {
+            (
+                geometry(c, MTP_KV, c.attention.n_head_kv as u32).converted_entry_bytes(),
+                keys(c.attention_indexer()),
+            )
+        }));
+    blocks.fold((0, 0), |(kv, k), (a, b)| (kv + a, k + b))
+}
+
+/// The bytes of VRAM a page takes on average on a device under `placement` in a
+/// pool of `pages` pages of which the first `near` keep their K and V in VRAM
+/// (`None`: all of them): what the runtime reserves a page for the pool.
+pub fn vram_page_bytes(
+    c: &Shape,
+    placement: &Placement,
+    index: usize,
+    opts: &Options,
+    (pages, near): (u32, Option<u32>),
+) -> u64 {
+    let (kv, keys) = page_parts(c, placement, index, opts);
+    match near {
+        Some(near) if near < pages => {
+            (kv * u64::from(near) + keys * u64::from(pages)).div_ceil(u64::from(pages))
+        }
+        _ => kv + keys,
+    }
 }
 
 /// The bytes of exact K/V entries a device holds for `slots` sequences, when
@@ -672,6 +729,22 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             return Err(invalid("a part needs at least one row, one logit row and one slot"));
         }
         check_split::<A>(placement.split).map_err(invalid)?;
+        // K and V beyond VRAM are for an attention that reads few cells a row: one with an
+        // indexer, past its dense limit.
+        if opts.near_of(pages).is_some() && opts.pool_pages != pages {
+            return Err(invalid(format!(
+                "near pages of K and V counted over a pool of {} pages; the pool has {pages}",
+                opts.pool_pages
+            )));
+        }
+        if opts.near_of(pages).is_some()
+            && (0..c.n_layer()).any(|layer| c.is_attention(layer) && c.indexer(layer).is_none())
+        {
+            return Err(invalid(
+                "K and V beyond VRAM for an attention without an indexer, which reads every cell \
+                 of the context each row",
+            ));
+        }
         // The rows the matrices will be multiplied with, for the choice of
         // their layouts: a decode step is one row, and so is the probe of a
         // model that verifies windows of drafts. The layout decides the
@@ -753,8 +826,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             pages,
             max_slots,
             table_stride,
-            // A draft block keeps a table of its own where the model's names exact entries.
-            block.is_some_and(|b| b.main_exact || exact_slots > 0),
+            // A draft block keeps a table of its own where the model's names exact entries, and
+            // so does a group whose K and V lie partly in host memory: its table names a far
+            // page by its far slot (`kv::converted_entry`), the step's by its page, and without
+            // exact entries nothing else would write the far slots (Q9).
+            block.is_some_and(|b| b.main_exact || exact_slots > 0) || opts.near_of(pages).is_some(),
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
@@ -772,7 +848,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             (Some(DraftBlock::Streams(b)), Some(d)) if d.device == index && block.is_none() => {
                 let setup = block::BlockSetup {
                     pool_base: survey.pool,
-                    pool_bytes: u64::from(pages) * block::block_page_bytes(c),
+                    pool_bytes: block::block_pool_bytes(
+                        c,
+                        pages,
+                        opts.near_of(pages).unwrap_or(pages),
+                    ),
                     main_exact: exact_slots > 0,
                 };
                 survey.pool += setup.pool_bytes;
@@ -1378,6 +1458,30 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let reaches = kv::reaches(env.segments, env.replay);
         self.prepare_mtp_kv(env, &reaches)?;
         self.mtp_before(env, true)
+    }
+
+    /// The far pools of the part's attention blocks and of the draft block of the model's own
+    /// kind it holds, when its options keep the K and V of some pages in host memory
+    /// ([`Options::near_pages`]): booked and locked in `ram` as they come into use. The K/V
+    /// groups read and write them from now on; whoever drives the part locks their pieces before
+    /// a step names a far page (`blocks/far/pools.rs`). Empty when every page is in VRAM.
+    pub fn open_far(&mut self, ram: &PinnedRam) -> Result<Vec<FarPool>, ModelError> {
+        let mut pools = Vec::new();
+        // At least page 0 is near: the tables name it everywhere until a driver writes them.
+        let Some(near) = self.opts.near_of(self.n_pages) else { return Ok(pools) };
+        let entries: Vec<u64> = (self.attention_at.iter().flatten())
+            .map(|at| at.kv.geo.converted_entry_bytes())
+            .collect();
+        if !entries.is_empty() {
+            let pool = FarPool::new(ram, self.device.host(), near, self.n_pages, &entries)?;
+            self.kv.set_far(pool.layers())?;
+            pools.push(pool);
+        }
+        // The draft block's own K and V, in a pool of its own.
+        if let Some(block) = self.mtp.as_mut().and_then(|m| m.block_mut()) {
+            pools.extend(block.open_far(ram)?);
+        }
+        Ok(pools)
     }
 
     /// Tells the part that the pool freed these pages, so it gives back what
