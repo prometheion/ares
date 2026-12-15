@@ -9,12 +9,15 @@
 //! left open comes from numbers the devices and the model give (`plan`, and
 //! the model's own estimate in `ares-model`).
 //!
+//! - `phases.rs` is the skeleton of every load: its phases in their order
+//!   (the plan, before a device is touched; the devices, the split, the
+//!   context and the model built; the host RAM; the start; a mixture's
+//!   warm-up; the price of a step; what it took), with a line in the log as
+//!   each begins and as it ends.
 //! - `dense.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
 //!   a mixture of experts whose dense parts are on the devices and whose
 //!   experts follow the router through slots in VRAM, a tier in RAM and the
-//!   file. Each is cut into its phases: what can be refused before a device
-//!   is touched, the devices, the split, the context, the plan in the log,
-//!   the model built, the engine started, what it took.
+//!   file. Each fills in the skeleton's phases.
 //! - `files.rs` reads what a load needs besides the model file: the
 //!   drafters, the draft vocabulary, the projector, the chat template.
 //! - `fetch.rs` fetches the files of a model by name that are not there.
@@ -28,8 +31,8 @@
 //! - `placement.rs` says where the memory of a Vulkan device went: its heaps and
 //!   memory types, every large allocation, and after the load what the driver and
 //!   the kernel count, with a warning where it lives in system memory.
-//! - `start.rs` is the tail both share: the runtime's settings, the start,
-//!   what the engine found when it started.
+//! - `start.rs` is the start phase both share: the runtime's settings, the
+//!   start, what the engine found when it started; and the price of a step.
 
 mod acceptance;
 mod dense;
@@ -38,6 +41,7 @@ mod drafters;
 mod fetch;
 pub(crate) mod files;
 mod host;
+mod phases;
 mod placement;
 mod products;
 mod qwen4exp;
@@ -848,6 +852,11 @@ fn log_context(
         if parallel == 1 { "" } else { "s" },
         if options.parallel.is_some() { "as asked" } else { "the default" },
     );
+}
+
+/// The load's last line of the context, for a model whose sequence state is all in VRAM.
+fn log_all_in_vram(context: u32) {
+    tracing::info!("context: {context} tokens of sequence state, all of it in VRAM");
 }
 
 #[cfg(test)]

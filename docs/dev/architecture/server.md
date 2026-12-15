@@ -34,12 +34,16 @@ Everything is under `crates/server/src`.
 | The process | `main.rs`, `cli.rs`, `listen.rs`, `access.rs`, `restart.rs`, `routes.rs`, `metrics.rs` with `metrics/latency.rs` |
 | Options | `options.rs` (the table), `defaults.rs`, `ini.rs`, `preset.rs` |
 | Models | `models.rs` (router mode), `names.rs`, `recommend.rs`, `setup/` (`ares setup`; see [Models by name](models-by-name.md)) |
-| Loading | `plan.rs` and `load/`: `dense.rs` (every dense model, also a `qwen4exp` file without experts), `qwen4exp.rs` (the mixtures), `drafters.rs` with `acceptance.rs`, `files.rs`, `fetch.rs`, `devices.rs`, `vram.rs`, `ram.rs`, `start.rs`, `host.rs` (the synthetic model for tests without a GPU), `placement.rs` and `products.rs` (log lines) |
+| Loading | `plan.rs` and `load/`: `phases.rs` (the phases of every load, in their order), `dense.rs` (every dense model, also a `qwen4exp` file without experts), `qwen4exp.rs` (the mixtures), `drafters.rs` with `acceptance.rs`, `files.rs`, `fetch.rs`, `devices.rs`, `vram.rs`, `ram.rs`, `start.rs`, `host.rs` (the synthetic model for tests without a GPU), `placement.rs` and `products.rs` (log lines) |
 | Self-check | `selfcheck/` |
 
-Each loader runs in phases: what can be refused before a device is touched, the devices and
-the split, the shares or the second device's role, the context, the rows of a step, the plan
-in the log, the model built, the engine started, what it took.
+Both loads run the same phases (`load/phases.rs`), each with a line in the log as it begins and
+one as it ends with its time: **plan** (what can be refused before a device is touched),
+**devices** (the devices held, the split, the shares or the second device's role, the context,
+the rows of a step, the plan in the log, the model built), **budget** (the host RAM), **start**
+(the weights to the devices, the engine started), **warm-up** (a mixture's tiers of experts),
+**prices** (a mixture's price of a step; a dense model's is measured in its start) and **log**
+(what it took). Each pipeline fills them in (`Pipeline`, `Placed`).
 
 The model decides what a device takes, not the server:
 
@@ -297,11 +301,14 @@ The same fields are the debug lines `request` and `request finished`.
 With `--log-format json` the figures are fields beside the text, and a line that says something a
 supervisor reads has an `event` field (under `fields`, where `tracing`'s JSON puts them):
 `load_plan` (split, devices), `device_loaded` (bytes of weights, state, K and V, taken and free,
-upload time), `model_loaded` (`load_ms`, `since_start_ms`), `request_started` (`waited_ms`,
-prompt, cached and compute tokens), `request_finished` (`ended`: `stop`, `length`, `cancelled`,
-`error` or `refused`; the token counts and the times), `request_drafts`, `request_counted` and
-`exit` (the last line of a server that stopped for a failure: `code`, `reason`). A request's own
-expert figures are not in the fields: the engine counts the experts per model, not per request.
+upload time), `load_phase` and `load_phase_done` (`phase`: `plan`, `devices`, `budget`, `start`,
+`warm-up`, `prices` or `log`; `ms` when it is done), `model_loaded` (`load_ms`,
+`since_start_ms`: the weights on the devices and the engine started, not yet the end of the
+load), `request_started` (`waited_ms`, prompt, cached and compute tokens), `request_finished`
+(`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts and the times),
+`request_drafts`, `request_counted` and `exit` (the last line of a server that stopped for a
+failure: `code`, `reason`). A request's own expert figures are not in the fields: the engine
+counts the experts per model, not per request.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an

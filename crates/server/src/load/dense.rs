@@ -4,42 +4,49 @@
 //! ([`DenseArchitecture`]); what an architecture's builder does not run yet is refused by name
 //! ([`Kind`]).
 //!
-//! The phases: what can be refused before a device is touched ([`Asked`]),
-//! the devices, the split, the shares of a split, the context, the plan in
-//! the log, the model built, the engine started ([`super::start`]), and what
-//! each device took. Which devices, which split, which shares and how much
+//! The phases are the skeleton's ([`super::phases`]): the plan, what can be
+//! refused before a device is touched ([`Asked`]); the devices, then on them
+//! the split, the shares of a split, the context, the plan in the log and the
+//! model built ([`DenseLoad`]); the budget, the start ([`super::start`], where
+//! the runtime's warm-up measures the price of a step) and what each device
+//! took ([`DensePlaced`]). Which devices, which split, which shares and how much
 //! context are decided by an estimate of what each device takes
 //! ([`Estimate`], in `ares-model`): the runtime reserves the pages of sequence
 //! state before the model's parts are built, and a part's sizes cannot be
 //! asked without a device. After the load the log states what each part
 //! really took next to the estimate.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
+use ares_gpu::GpuDevice;
 use ares_model::dense::{
     Dense, DenseArchitecture, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape,
     Spread, checkpoint_bytes, fit_shares,
 };
 use ares_model::qwen3vl::Projector;
-use ares_runtime::worth;
+use ares_model::qwen4exp::device::MixtureGpu;
+use ares_runtime::{Backend, Runtime, worth};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    DeviceFacts, Devices, Held, Opened, describe_links, facts, hold_devices, ordinals, tower_of,
+    DeviceFacts, Held, Opened, describe_links, facts, hold_devices, ordinals, tower_of,
 };
 use super::files::{
     DrafterFiles, MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector,
     read_vocabulary,
 };
+use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
-use super::start::{self, Engine, log_started};
+use super::start::Engine;
 use super::{
-    LoadError, Loaded, VRAM_HEADROOM, join, log_context, model_error, refuse, shares_text, short,
+    LoadError, Loaded, VRAM_HEADROOM, join, log_all_in_vram, log_context, model_error, refuse,
+    shares_text, short,
 };
 use crate::models::Site;
 use crate::plan::{
@@ -115,7 +122,8 @@ fn streams_note(shape: &Shape) -> String {
 }
 
 /// Loads a dense model from `gguf`, which is open, with `options` at `site`, as `kind` says of
-/// its architecture `A`; `begun` is when the load began.
+/// its architecture `A`; `begun` is when the load began. The phases are the skeleton's
+/// ([`phases::run`]).
 pub(super) fn load<A: DenseArchitecture>(
     gguf: Gguf,
     options: &LoadOptions,
@@ -123,185 +131,286 @@ pub(super) fn load<A: DenseArchitecture>(
     begun: Instant,
     kind: &Kind,
 ) -> Result<Loaded, LoadError> {
-    let config = planned::<A>(&gguf)?;
-    tracing::info!(
-        "model: {}, {} blocks of width {}{}, {} tokens, trained for a context of {}, {}",
-        kind.name,
-        config.n_layer(),
-        config.n_embd,
-        streams_note(&config),
-        config.n_vocab,
-        config.n_ctx,
-        if config.n_nextn == 1 { "with an MTP block" } else { "no MTP block" },
-    );
-    let asked = Asked::read::<A>(&gguf, &config, options, false, kind)?;
-    let parallel = asked.parallel;
-    // Where K and V lie is the attention's kind (Q9): an attention with an indexer reads a bounded
-    // number of cells a row, so the K and V of all but the first pages lie in page-locked RAM.
-    let kv_in_ram = plan::AttentionKind::of(&gguf).kv_in_ram();
+    let load =
+        DenseLoad::<A> { gguf, options, site, kind, ordinals: 0, _architecture: PhantomData };
+    phases::run(load, options, site, begun)
+}
 
-    // The devices. The image tower's VRAM is held back on the device that
-    // runs it before anything is planned there.
-    let (ordinals, mut held) = hold_devices(options)?;
-    let tower_bytes = asked.projector.as_ref().map_or(0, Projector::vram_bytes);
-    let mut tower_at = asked.projector.as_ref().map(|p| tower_of(&held, p.home()));
-    if let Some(t) = tower_at {
-        held[t].room = held[t].room.saturating_sub(tower_bytes);
+/// The dense load of a model of architecture `A`, as the skeleton's phases ([`Pipeline`]).
+struct DenseLoad<'a, A> {
+    gguf: Gguf,
+    options: &'a LoadOptions,
+    site: &'a Site,
+    kind: &'a Kind,
+    /// The devices the operator named, or all, as [`hold_devices`] found them.
+    ordinals: usize,
+    _architecture: PhantomData<A>,
+}
+
+/// What the plan of a dense load read.
+struct DensePlan {
+    config: Shape,
+    asked: Asked,
+    /// Whether K and V of all but the first pages lie in page-locked RAM.
+    kv_in_ram: bool,
+}
+
+impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
+    type Plan = DensePlan;
+
+    fn plan(&mut self) -> Result<DensePlan, LoadError> {
+        let config = planned::<A>(&self.gguf)?;
+        tracing::info!(
+            "model: {}, {} blocks of width {}{}, {} tokens, trained for a context of {}, {}",
+            self.kind.name,
+            config.n_layer(),
+            config.n_embd,
+            streams_note(&config),
+            config.n_vocab,
+            config.n_ctx,
+            if config.n_nextn == 1 { "with an MTP block" } else { "no MTP block" },
+        );
+        let asked = Asked::read::<A>(&self.gguf, &config, self.options, false, self.kind)?;
+        // Where K and V lie is the attention's kind (Q9): an attention with an indexer reads a
+        // bounded number of cells a row, so the K and V of all but the first pages lie in
+        // page-locked RAM.
+        let kv_in_ram = plan::AttentionKind::of(&self.gguf).kv_in_ram();
+        Ok(DensePlan { config, asked, kv_in_ram })
     }
-    let mut part_options = asked.part_options(options)?;
-    let plan = Planning {
-        estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
-        part: &part_options,
-        parallel,
-        smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
-        kv_in_ram,
-        tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
-    };
 
-    // Which devices, and how the model is spread over them.
-    let (split, why_split) = plan.split(options, &facts(&held), ordinals.len())?;
-    if held.iter().any(|h| h.device.cuda().is_none()) {
-        // The merges of a tensor split and the hand-over of a layer split are not built on
-        // Vulkan (its mesh has no slots, and the model's parts are tested on one device).
-        if split != SplitKind::Single {
-            return Err(refuse(format!(
-                "a split over several devices is not built on Vulkan yet; name one device \
-                 with --devices ({})",
-                super::devices::ordinals(&held)
-            )));
+    fn hold_devices(&mut self, _plan: &DensePlan) -> Result<Vec<Held>, LoadError> {
+        let (ordinals, held) = hold_devices(self.options)?;
+        self.ordinals = ordinals.len();
+        Ok(held)
+    }
+
+    fn place<D: GpuDevice>(
+        self,
+        plan: DensePlan,
+        mut held: Vec<Held>,
+        mut devices: Vec<D>,
+    ) -> Result<Built<impl Placed, D>, LoadError>
+    where
+        D::Gpu: MixtureGpu + Backend,
+    {
+        let DenseLoad { gguf, options, site, .. } = self;
+        let DensePlan { config, asked, kv_in_ram } = plan;
+        let parallel = asked.parallel;
+        // The image tower's VRAM is held back on the device that runs it before anything is
+        // planned there.
+        let tower_bytes = asked.projector.as_ref().map_or(0, Projector::vram_bytes);
+        let mut tower_at = asked.projector.as_ref().map(|p| tower_of(&held, p.home()));
+        if let Some(t) = tower_at {
+            held[t].room = held[t].room.saturating_sub(tower_bytes);
         }
-        if asked.projector.is_some() {
+        let mut part_options = asked.part_options(options)?;
+        let plan = Planning {
+            estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
+            part: &part_options,
+            parallel,
+            smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
+            kv_in_ram,
+            tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
+        };
+
+        // Which devices, and how the model is spread over them.
+        let (split, why_split) = plan.split(options, &facts(&held), self.ordinals)?;
+        if held.iter().any(|h| h.device.cuda().is_none()) {
+            // The merges of a tensor split and the hand-over of a layer split are not built on
+            // Vulkan (its mesh has no slots, and the model's parts are tested on one device).
+            if split != SplitKind::Single {
+                return Err(refuse(format!(
+                    "a split over several devices is not built on Vulkan yet; name one device \
+                     with --devices ({})",
+                    super::devices::ordinals(&held)
+                )));
+            }
+            if asked.projector.is_some() {
+                return Err(refuse(
+                    "the image tower is not built on Vulkan yet: load the model without --mmproj",
+                ));
+            }
+        }
+        if split == SplitKind::Single {
+            if options.shares.is_some() {
+                return Err(refuse(
+                    "--shares is for a split over several devices, and there is one",
+                ));
+            }
+            if held.len() > 1 {
+                let chosen = plan.single_device(&facts(&held))?;
+                let mut keep = held.swap_remove(chosen);
+                devices = vec![devices.swap_remove(chosen)];
+                // The tower runs on the one device left.
+                if let Some(t) = tower_at
+                    && t != chosen
+                {
+                    keep.room = keep.room.saturating_sub(tower_bytes);
+                }
+                tower_at = tower_at.map(|_| 0);
+                held = vec![keep];
+            }
+        }
+        if options.attention != AttentionShares::ByContext && split != SplitKind::Tensor {
             return Err(refuse(
-                "the image tower is not built on Vulkan yet: load the model without --mmproj",
+                "shares of the attention heads are for a tensor split, where every device holds \
+                 heads of every attention block",
             ));
         }
-    }
-    if split == SplitKind::Single {
-        if options.shares.is_some() {
-            return Err(refuse("--shares is for a split over several devices, and there is one"));
+        let known = facts(&held);
+        let (spread, why_shares) = plan.spread(options, &config, site, &known, split)?;
+        describe_links(&held)?;
+        let placement = plan.estimate.place(&spread, &part_options).map_err(model_error)?;
+        if asked.vocabulary.is_some() && placement.draft.is_none() {
+            return Err(refuse(
+                "a draft vocabulary is for the model's MTP block, which is not built for a layer \
+                 split",
+            ));
         }
-        if held.len() > 1 {
-            let chosen = plan.single_device(&facts(&held))?;
-            let mut keep = held.swap_remove(chosen);
-            // The tower runs on the one device left.
-            if let Some(t) = tower_at
-                && t != chosen
-            {
-                keep.room = keep.room.saturating_sub(tower_bytes);
-            }
-            tower_at = tower_at.map(|_| 0);
-            held = vec![keep];
-        }
-    }
-    if options.attention != AttentionShares::ByContext && split != SplitKind::Tensor {
-        return Err(refuse(
-            "shares of the attention heads are for a tensor split, where every device holds \
-             heads of every attention block",
-        ));
-    }
-    let known = facts(&held);
-    let (spread, why_shares) = plan.spread(options, &config, site, &known, split)?;
-    describe_links(&held)?;
-    let placement = plan.estimate.place(&spread, &part_options).map_err(model_error)?;
-    if asked.vocabulary.is_some() && placement.draft.is_none() {
-        return Err(refuse(
-            "a draft vocabulary is for the model's MTP block, which is not built for a layer \
-             split",
-        ));
-    }
-    let footprint = plan.footprint_of(&placement, &known);
-    let fit = plan.pages_that_fit(&known, &footprint);
+        let footprint = plan.footprint_of(&placement, &known);
+        let fit = plan.pages_that_fit(&known, &footprint);
 
-    // Context: tokens of state for all sequences together, and the first pages whose K and V
-    // stay in VRAM where the rest lie in RAM.
-    let (context, why_context, near) = if kv_in_ram {
-        let in_ram = plan.context_in_ram(options, &config, site, &known, &footprint, &placement)?;
-        (in_ram.context, in_ram.why, in_ram.near)
-    } else {
-        let (context, why) = plan.context(options, &config, site, &known, &footprint, fit)?;
-        (context, why, Near::all())
-    };
-    let longest = context.min(config.n_ctx as u32);
-    let pages = plan::pool_pages(context, parallel);
-    log_split(&held, split, why_split, &spread, why_shares);
-    log_context(options, context, &why_context, pages, longest, parallel);
-    near.log(&held, &footprint, pages);
-    log_drafting(options, &asked, &held, &placement);
-    for (h, f) in held.iter().zip(&footprint) {
-        tracing::info!(
-            "estimate, device {}: weights {}, step scratch and small buffers {}, recurrent \
-             state {} per sequence, K and V {} per 1000 tokens; with this plan {} of the {} a \
-             plan may take",
-            h.device.ordinal(),
-            Bytes(f.weights),
-            Bytes(f.step),
-            Bytes(f.per_sequence),
-            Bytes(f.per_page * 1000 / u64::from(CELLS_PER_PAGE)),
-            Bytes(plan.vram_of(f, pages, near.pages)),
-            Bytes(h.room),
-        );
-    }
-    drop(plan);
-    part_options.pool_pages = pages;
-    part_options.near_pages = near.pages;
-
-    // The model, built for the plan.
-    let name = options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
-    let (window, drafts) = (asked.window, asked.drafts());
-    let tokenizer = Tokenizer::from_gguf(&gguf).map_err(model_error)?;
-    let (chat, template) = chat_options(options, &tokenizer)?;
-    let model = Dense::<A>::new(gguf, tokenizer, name.clone(), &spread, part_options, longest)
-        .map_err(model_error)?
-        .with_chat_options(chat);
-    let model = match (asked.projector, tower_at) {
-        (Some(projector), Some(t)) => {
+        // Context: tokens of state for all sequences together, and the first pages whose K and V
+        // stay in VRAM where the rest lie in RAM.
+        let (context, why_context, near) = if kv_in_ram {
+            let in_ram =
+                plan.context_in_ram(options, &config, site, &known, &footprint, &placement)?;
+            (in_ram.context, in_ram.why, in_ram.near)
+        } else {
+            let (context, why) = plan.context(options, &config, site, &known, &footprint, fit)?;
+            (context, why, Near::all())
+        };
+        let longest = context.min(config.n_ctx as u32);
+        let pages = plan::pool_pages(context, parallel);
+        log_split(&held, split, why_split, &spread, why_shares);
+        log_context(options, context, &why_context, pages, longest, parallel);
+        near.log(&held, &footprint, pages);
+        log_drafting(options, &asked, &held, &placement);
+        for (h, f) in held.iter().zip(&footprint) {
             tracing::info!(
-                "plan: the image tower on device {}, {} of its VRAM held back for it",
-                held[t].device.ordinal(),
-                Bytes(tower_bytes)
+                "estimate, device {}: weights {}, step scratch and small buffers {}, recurrent \
+                 state {} per sequence, K and V {} per 1000 tokens; with this plan {} of the {} a \
+                 plan may take",
+                h.device.ordinal(),
+                Bytes(f.weights),
+                Bytes(f.step),
+                Bytes(f.per_sequence),
+                Bytes(f.per_page * 1000 / u64::from(CELLS_PER_PAGE)),
+                Bytes(plan.vram_of(f, pages, near.pages)),
+                Bytes(h.room),
             );
-            model.with_projector(Arc::new(projector), t).map_err(model_error)?
         }
-        _ => model,
-    };
-    let model = Arc::new(model);
+        drop(plan);
+        part_options.pool_pages = pages;
+        part_options.near_pages = near.pages;
 
-    // Host RAM: the step buffers, and where the token embedding table lies in
-    // host memory, the table and the rows of a step. A limit below that is
-    // refused: the table does not go back to a device, whose memory is what
-    // bounds the context. The rest is the prompt cache's in RAM (the only
-    // other user in a model without experts).
-    let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
-    let table = ares_runtime::Model::pinned_ram(&*model) - tower_ram;
-    let budget = Budget::of(&*model, options, site, parallel, (table, tower_ram), Rest::Cache)?;
-    let engine = Engine {
-        pages,
-        parallel,
-        window: if drafts { window } else { 1 },
-        max_rows: options.batch.unwrap_or(0),
-        context,
-        prices_later: false,
-    };
-    let runtime = match Devices::of(&held) {
-        Devices::Cuda(devices) => {
-            start::start(&model, devices, options, site, &budget, engine, template, begun)?
-        }
-        Devices::Vulkan(devices) => {
-            start::start(&model, devices, options, site, &budget, engine, template, begun)?
-        }
-    };
-    log_started(&runtime, budget.ssd.as_ref(), &ares_runtime::Model::drafters(&*model));
-    log_taken(&model, &held, &footprint, parallel, pages)?;
-    match near.pages {
-        Some(first) => tracing::info!(
-            "context: {context} tokens of sequence state: the recurrent state and the indexer's \
-             keys of every page in VRAM, K and V of the first {first} pages in VRAM and of the \
-             other {} in page-locked RAM as the sequences grow into them",
-            pages - first
-        ),
-        None => tracing::info!("context: {context} tokens of sequence state, all of it in VRAM"),
+        // The model, built for the plan.
+        let name =
+            options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
+        let (window, drafts) = (asked.window, asked.drafts());
+        let tokenizer = Tokenizer::from_gguf(&gguf).map_err(model_error)?;
+        let (chat, template) = chat_options(options, &tokenizer)?;
+        let model = Dense::<A>::new(gguf, tokenizer, name.clone(), &spread, part_options, longest)
+            .map_err(model_error)?
+            .with_chat_options(chat);
+        let model = match (asked.projector, tower_at) {
+            (Some(projector), Some(t)) => {
+                tracing::info!(
+                    "plan: the image tower on device {}, {} of its VRAM held back for it",
+                    held[t].device.ordinal(),
+                    Bytes(tower_bytes)
+                );
+                model.with_projector(Arc::new(projector), t).map_err(model_error)?
+            }
+            _ => model,
+        };
+        let model = Arc::new(model);
+
+        Ok(Built {
+            load: DensePlaced::<A> {
+                options,
+                site,
+                parallel,
+                pages,
+                context,
+                window,
+                drafts,
+                near,
+                footprint,
+                held,
+                name,
+                _architecture: PhantomData,
+            },
+            model,
+            template,
+            devices,
+        })
     }
-    Ok(Loaded::new(runtime, name, held, budget.takes(site)))
+}
+
+/// A dense load once its model is built: what the phases from the budget on need of the plan.
+struct DensePlaced<'a, A> {
+    options: &'a LoadOptions,
+    site: &'a Site,
+    parallel: u32,
+    /// The pages of the pool of sequence state, and the tokens of context they hold.
+    pages: u32,
+    context: u32,
+    /// The rows of a sequence's window, and whether the model drafts.
+    window: u32,
+    drafts: bool,
+    /// The first pages whose K and V stay in VRAM.
+    near: Near,
+    /// What each device was estimated to take.
+    footprint: Vec<Footprint>,
+    held: Vec<Held>,
+    name: String,
+    _architecture: PhantomData<A>,
+}
+
+impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
+    type Model = Dense<A>;
+
+    fn budget(&mut self, model: &Arc<Dense<A>>) -> Result<(Budget, Engine), LoadError> {
+        // Host RAM: the step buffers, and where the token embedding table lies in host memory,
+        // the table and the rows of a step. A limit below that is refused: the table does not
+        // go back to a device, whose memory is what bounds the context. The rest is the prompt
+        // cache's in RAM (the only other user in a model without experts).
+        let (options, parallel) = (self.options, self.parallel);
+        let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
+        let table = ares_runtime::Model::pinned_ram(&**model) - tower_ram;
+        let rest = Rest::Cache;
+        let budget = Budget::of(&**model, options, self.site, parallel, (table, tower_ram), rest)?;
+        let engine = Engine {
+            pages: self.pages,
+            parallel,
+            window: if self.drafts { self.window } else { 1 },
+            max_rows: options.batch.unwrap_or(0),
+            context: self.context,
+            prices_later: false,
+        };
+        Ok((budget, engine))
+    }
+
+    fn log(
+        self,
+        runtime: Runtime,
+        model: &Arc<Dense<A>>,
+        budget: &Budget,
+    ) -> Result<Loaded, LoadError> {
+        let (context, pages) = (self.context, self.pages);
+        log_taken(model, &self.held, &self.footprint, self.parallel, pages)?;
+        match self.near.pages {
+            Some(first) => tracing::info!(
+                "context: {context} tokens of sequence state: the recurrent state and the \
+                 indexer's keys of every page in VRAM, K and V of the first {first} pages in VRAM \
+                 and of the other {} in page-locked RAM as the sequences grow into them",
+                pages - first
+            ),
+            None => log_all_in_vram(context),
+        }
+        Ok(Loaded::new(runtime, self.name, self.held, budget.takes(self.site)))
+    }
 }
 
 /// What the operator asked for, read and checked before a device is touched.
