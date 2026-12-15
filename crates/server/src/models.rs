@@ -258,6 +258,10 @@ pub struct Listed {
     pub status: ModelEvent,
     /// What a request to the model gets for the fields it leaves out.
     pub defaults: Arc<Defaults>,
+    /// How far its load has got, while it loads (#312).
+    pub load: Option<crate::progress::Load>,
+    /// How long its last load took, in seconds.
+    pub last_load_seconds: Option<f64>,
 }
 
 /// Why a request does not get its model.
@@ -295,6 +299,8 @@ struct Running {
     ram: u64,
     ordinary: u64,
     drafting: Arc<Drafting>,
+    /// How long the load took and what it took of each device.
+    loaded_in: Arc<crate::progress::Finished>,
 }
 
 struct Entry {
@@ -337,6 +343,8 @@ struct Entry {
     failure: Option<String>,
     /// The status last sent as an event.
     said: &'static str,
+    /// How long the last load that went well took, in seconds.
+    last_load_seconds: Option<f64>,
 }
 
 impl Entry {
@@ -775,7 +783,10 @@ impl Shared {
                 let load = move || {
                     // A part of the limit that this model names is its whole from the start.
                     loader.share_room(room);
-                    let unit = loader.load(&preset, &site)?;
+                    crate::progress::begin(&preset.id);
+                    let unit = loader.load(&preset, &site);
+                    let loaded_in = Arc::new(crate::progress::finish());
+                    let unit = unit?;
                     let engine = unit.engine();
                     // The engine's totals are read where waiting is allowed.
                     let flight = Arc::new(Flight::new(&*engine));
@@ -784,6 +795,7 @@ impl Shared {
                         ram: unit.ram(),
                         ordinary: unit.ordinary(),
                         drafting,
+                        loaded_in,
                         unit,
                         engine,
                         flight,
@@ -817,6 +829,7 @@ impl Shared {
                 let cards = loaded.engine.models();
                 let own = cards.iter().position(|card| card.id == entry.preset.id);
                 entry.card = cards.into_iter().nth(own.unwrap_or(0)).or(entry.card.take());
+                entry.last_load_seconds = Some(loaded.loaded_in.seconds);
                 entry.loaded = Some(loaded);
                 entry.phase = Phase::Loaded;
                 (entry.wanted, entry.asked, entry.failure) = (None, false, None);
@@ -979,8 +992,14 @@ struct Hold {
     reasoning_format: ReasoningFormat,
     defaults: Arc<Defaults>,
     drafting: Arc<Drafting>,
+    loaded_in: Arc<crate::progress::Finished>,
+    ram: u64,
     /// The models and the model's place among them.
     home: (Arc<Shared>, usize),
+    /// Whether the hold was taken for a request that runs the model. A hold
+    /// that only reads (statistics, properties, slots) leaves `last_used` as
+    /// it was, so a monitor does not keep a model from `idle-unload`.
+    uses: bool,
 }
 
 impl Drop for Hold {
@@ -993,7 +1012,9 @@ impl Drop for Hold {
         let mut state = shared.lock();
         let entry = &mut state.entries[*index];
         entry.leases -= 1;
-        entry.last_used = shared.clock.now();
+        if self.uses {
+            entry.last_used = shared.clock.now();
+        }
         if entry.broken.is_none() {
             entry.broken = broken;
         }
@@ -1044,6 +1065,16 @@ impl Lease {
     pub fn drafting(&self) -> &Drafting {
         &self.0.drafting
     }
+
+    /// How long the model's load took, and what it took of each device then (#312).
+    pub fn loaded_in(&self) -> &crate::progress::Finished {
+        &self.0.loaded_in
+    }
+
+    /// The most RAM the model's engine may use: its share of the server's `--ram`.
+    pub fn ram_limit(&self) -> u64 {
+        self.0.ram
+    }
 }
 
 /// The models of a server. See the [module documentation](self).
@@ -1078,6 +1109,7 @@ impl Models {
                 preset: Arc::new(preset),
                 phase: Phase::Unloaded,
                 loaded: None,
+                last_load_seconds: None,
                 card: None,
                 leases: 0,
                 waiters: 0,
@@ -1142,16 +1174,18 @@ impl Models {
     /// future (the client went away) gives the wait up; a load that has begun
     /// is finished all the same.
     pub async fn acquire(&self, name: &str) -> Result<Lease, AcquireError> {
-        self.take(name, true).await
+        self.take(name, true, true).await
     }
 
     /// The model `name` if it is loaded now, as [`Models::acquire`] names
-    /// it; nothing is loaded for this.
+    /// it; nothing is loaded for this, and the hold is not a use of the
+    /// model: reading its statistics or properties does not postpone its
+    /// `idle-unload`.
     pub async fn loaded(&self, name: &str) -> Result<Lease, AcquireError> {
-        self.take(name, false).await
+        self.take(name, false, false).await
     }
 
-    async fn take(&self, name: &str, load: bool) -> Result<Lease, AcquireError> {
+    async fn take(&self, name: &str, load: bool, uses: bool) -> Result<Lease, AcquireError> {
         let shared = &self.shared;
         let mut version = shared.version.subscribe();
         let mut waiting: Option<Waiter<'_>> = None;
@@ -1182,7 +1216,9 @@ impl Models {
                     && (owed || (entry.gives_way_to.is_none() && !entry.unload_asked));
                 if let (Phase::Loaded, true, Some(loaded)) = (entry.phase, free, &entry.loaded) {
                     entry.leases += 1;
-                    entry.last_used = now;
+                    if uses {
+                        entry.last_used = now;
+                    }
                     return Ok(Lease(Arc::new(Hold {
                         engine: Some(loaded.engine.clone()),
                         flight: loaded.flight.clone(),
@@ -1190,7 +1226,10 @@ impl Models {
                         reasoning_format: entry.preset.options.reasoning_format,
                         defaults: entry.defaults.clone(),
                         drafting: loaded.drafting.clone(),
+                        loaded_in: loaded.loaded_in.clone(),
+                        ram: loaded.ram,
                         home: (shared.clone(), index),
+                        uses,
                     })));
                 }
                 if !load {
@@ -1295,6 +1334,10 @@ impl Models {
                 card: entry.card.clone(),
                 status: ModelEvent { model, status, reason },
                 defaults: entry.defaults.clone(),
+                load: (status == "loading")
+                    .then(|| crate::progress::of(&entry.preset.id))
+                    .flatten(),
+                last_load_seconds: entry.last_load_seconds,
             }
         });
         listed.collect()

@@ -46,6 +46,15 @@
 // 2026-12-07 the picks were a bitmap of every block of the row, 2^16 blocks at most, and a row past
 // 262 144 cells wrote past it (#236).
 #define Q4_SEL_NONE 0xffffffffu
+// The blocks of a chunk of a long row at most (#300): what a block of Q4_SEL_MANY_THREADS holds in
+// registers. A row past what a block of Q4_SEL_THREADS holds in registers (Q4_SEL_CHUNKED_FROM
+// blocks), in a launch of few rows, is picked in two kernels: ares_q4_select_chunks takes the best
+// k of each chunk on a block of its own, so that the row's scores are read once and on many
+// multiprocessors (before, each of the radix passes read them again, on one multiprocessor), and
+// ares_q4_select_merge then picks among those candidates. The best k of a row are among the best
+// k of their chunks (equal scores by the lower block first in both), so the picks are the same.
+#define Q4_SEL_CHUNK 8192u
+#define Q4_SEL_CHUNKED_FROM 32768u
 #define Q4_MAX_PIECES 64u
 
 // The exclusive prefix sum of `v` over the threads of the block in thread
@@ -85,6 +94,28 @@ static __device__ __forceinline__ uint32_t q4_score_key(float score) {
     return (bits >> 31) != 0 ? 1u : bits + 1u;
 }
 
+// Where the picks choose from. `Q4Scores`: the blocks of a row, the place of a block its number.
+// `Q4Chunks`: the candidates the chunk kernel left for a long row (ares_q4_select_chunks), the
+// keys and block numbers of `k` candidates at the start of each of the row's chunks of `S`
+// blocks, in the order of the blocks.
+struct Q4Scores {
+    const float* s;
+    __device__ __forceinline__ uint32_t key(uint32_t b) const { return q4_score_key(s[b]); }
+    __device__ __forceinline__ uint32_t block(uint32_t b) const { return b; }
+};
+
+struct Q4Chunks {
+    const uint32_t* w;  // the row's scores, as words
+    uint32_t k;         // candidates of a chunk
+    uint32_t S;         // blocks of a chunk
+    __device__ __forceinline__ uint32_t key(uint32_t p) const {
+        return w[static_cast<size_t>(p / k) * S + p % k];
+    }
+    __device__ __forceinline__ uint32_t block(uint32_t p) const {
+        return w[static_cast<size_t>(p / k) * S + k + p % k];
+    }
+};
+
 static __device__ __forceinline__ uint32_t q4_warp_sum_u32(uint32_t v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -110,8 +141,8 @@ static __device__ __forceinline__ uint32_t q4_warp_sum_u32(uint32_t v) {
 // score are taken, and of the blocks equal to it the lowest: one more pass counts both per warp,
 // and each warp then writes its picks in order, each lane at the place a ballot over the lanes
 // below gives it.
-template <uint32_t THREADS, uint32_t PER>
-static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint32_t nb, uint32_t k_rem, bool want_part,
+template <uint32_t THREADS, uint32_t PER, class Src>
+static __device__ __forceinline__ uint32_t q4_select_picks(Src src, uint32_t nb, uint32_t k_rem, bool want_part,
                                                            uint32_t* smem, uint32_t* warp_totals,
                                                            uint32_t (*warp_counts)[THREADS / 32], uint32_t* shared,
                                                            uint32_t max_picks) {
@@ -125,7 +156,7 @@ static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint3
 #pragma unroll
         for (uint32_t j = 0; j < PER; j++) {
             const uint32_t b = base + 32 * j;
-            key[j] = (j < per && b < nb) ? q4_score_key(s[b]) : 0u;
+            key[j] = (j < per && b < nb) ? src.key(b) : 0u;
         }
     }
     // f(step, key) for each step of the thread's run, the same steps in every lane of a warp;
@@ -145,7 +176,7 @@ static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint3
 #pragma unroll
                 for (uint32_t i = 0; i < 8; i++) {
                     const uint32_t b = base + 32 * (j0 + i);
-                    k[i] = (j0 + i < per && b < nb) ? q4_score_key(s[b]) : 0u;
+                    k[i] = (j0 + i < per && b < nb) ? src.key(b) : 0u;
                 }
 #pragma unroll
                 for (uint32_t i = 0; i < 8; i++) {
@@ -226,10 +257,10 @@ static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint3
             const uint32_t b = base + 32 * j;
             const uint32_t to = at + static_cast<uint32_t>(__popc(chosen & below));
             if (to < max_picks) {
-                picks[to] = b;
+                picks[to] = src.block(b);
             }
             if (want_part && tie && my_rank + 1 == k_rem) {
-                shared[2] = b;  // the last block in rank order gives `rem` cells
+                shared[2] = src.block(b);  // the last block in rank order gives `rem` cells
             }
         }
         rank += static_cast<uint32_t>(__popc(ties));
@@ -238,8 +269,28 @@ static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint3
     return all_over + min(all_ties, k_rem);
 }
 
+// q4_select_picks with the scores in registers where a thread holds them (per <= 32).
+template <uint32_t THREADS, class Src>
+static __device__ __forceinline__ uint32_t q4_pick(Src src, uint32_t nb, uint32_t k_rem, bool want_part, uint32_t* smem,
+                                                   uint32_t* warp_totals, uint32_t (*warp_counts)[THREADS / 32],
+                                                   uint32_t* shared, uint32_t max_picks) {
+    const uint32_t per = (nb + THREADS - 1) / THREADS;
+    if (per <= 8) {
+        return q4_select_picks<THREADS, 8>(src, nb, k_rem, want_part, smem, warp_totals, warp_counts, shared,
+                                           max_picks);
+    } else if (per <= 16) {
+        return q4_select_picks<THREADS, 16>(src, nb, k_rem, want_part, smem, warp_totals, warp_counts, shared,
+                                            max_picks);
+    } else if (per <= Q4_SEL_REG_PER) {
+        return q4_select_picks<THREADS, Q4_SEL_REG_PER>(src, nb, k_rem, want_part, smem, warp_totals, warp_counts,
+                                                        shared, max_picks);
+    }
+    return q4_select_picks<THREADS, 0>(src, nb, k_rem, want_part, smem, warp_totals, warp_counts, shared, max_picks);
+}
+
 // Selection for the rows row0 .. row0 + grid.x - 1 of the step, one thread
-// block per row (THREADS of them).
+// block per row (THREADS of them). With CHUNKED, a row of more than Q4_SEL_CHUNK blocks picks
+// among the candidates ares_q4_select_chunks left in its scores.
 //
 //   scores   [row of the launch][score_stride] f32 from ares_q4_block_scores
 //            (not read for a row within the dense limit)
@@ -254,7 +305,7 @@ static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint3
 // The picks are the blocks of q4_select_picks, ascending, then the tail. Every thread then
 // writes the ranges of its run of picks at offsets given by prefix sums.
 // B is 1, 2 or 4, so that an entry of 128 cells is whole words of 32 blocks.
-template <uint32_t THREADS>
+template <uint32_t THREADS, bool CHUNKED>
 static __device__ __forceinline__ void q4_select(const Q4AttnRow* attn_rows, const float* scores,
                                                  const uint32_t* tables, uint32_t* lists, uint32_t* counts,
                                                  uint64_t cfg, uint32_t row0, uint32_t score_stride, uint32_t top_k,
@@ -291,19 +342,15 @@ static __device__ __forceinline__ void q4_select(const Q4AttnRow* attn_rows, con
         rem = budget % B;
         // The row sees more blocks than it takes (n > top_k + B - 1), so the K-th exists.
         const uint32_t k_rem = budget / B + (rem != 0 ? 1 : 0);
-        const uint32_t per = (nb + THREADS - 1) / THREADS;
-        if (per <= 8) {
-            taken = q4_select_picks<THREADS, 8>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
-                                                max_picks);
-        } else if (per <= 16) {
-            taken = q4_select_picks<THREADS, 16>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
-                                                 max_picks);
-        } else if (per <= Q4_SEL_REG_PER) {
-            taken = q4_select_picks<THREADS, Q4_SEL_REG_PER>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts,
-                                                             shared, max_picks);
+        if (CHUNKED && nb > Q4_SEL_CHUNKED_FROM) {
+            // k_rem candidates at the start of each chunk, in the order of the blocks.
+            const uint32_t chunks = (nb + Q4_SEL_CHUNK - 1) / Q4_SEL_CHUNK;
+            const Q4Chunks src{reinterpret_cast<const uint32_t*>(s), k_rem, (nb + chunks - 1) / chunks};
+            taken = q4_pick<THREADS>(src, chunks * k_rem, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
+                                     max_picks);
         } else {
-            taken = q4_select_picks<THREADS, 0>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
-                                                max_picks);
+            taken = q4_pick<THREADS>(Q4Scores{s}, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
+                                     max_picks);
         }
     }
     const uint32_t m = min(taken + (tail != 0 ? 1u : 0u), max_picks);
@@ -387,15 +434,89 @@ ARES_KERNEL __launch_bounds__(Q4_SEL_THREADS) ares_q4_select(const Q4AttnRow* at
                                                              const uint32_t* tables, uint32_t* lists, uint32_t* counts,
                                                              uint64_t cfg, uint32_t row0, uint32_t score_stride,
                                                              uint32_t top_k, uint32_t rule, uint32_t cap) {
-    q4_select<Q4_SEL_THREADS>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k, rule, cap);
+    q4_select<Q4_SEL_THREADS, false>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k, rule,
+                                     cap);
 }
 
 ARES_KERNEL __launch_bounds__(Q4_SEL_MANY_THREADS, 4)
     ares_q4_select_many(const Q4AttnRow* attn_rows, const float* scores, const uint32_t* tables, uint32_t* lists,
                         uint32_t* counts, uint64_t cfg, uint32_t row0, uint32_t score_stride, uint32_t top_k,
                         uint32_t rule, uint32_t cap) {
-    q4_select<Q4_SEL_MANY_THREADS>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k, rule,
-                                   cap);
+    q4_select<Q4_SEL_MANY_THREADS, false>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k,
+                                          rule, cap);
+}
+
+// The first kernel of the selection of long rows (#300): grid (chunks, rows), a block of
+// Q4_SEL_MANY_THREADS per chunk of a row past Q4_SEL_CHUNKED_FROM blocks. The row's nb blocks are
+// cut into chunks = ceil(nb / Q4_SEL_CHUNK) chunks of S = ceil(nb / chunks) (the last shorter, each
+// at least 4096 - chunks blocks); each block picks the k best of its chunk (k: what the row takes,
+// equal scores by the lower block first) and writes their keys and block numbers, in the order of
+// the blocks, over the start of the chunk's scores: k keys, then k numbers. The callers take k at
+// most 1025, which 2 k words of a chunk hold. Rows within the dense limit or of at most
+// Q4_SEL_CHUNKED_FROM blocks are left alone: ares_q4_select_merge holds them in registers.
+ARES_KERNEL __launch_bounds__(Q4_SEL_MANY_THREADS)
+    ares_q4_select_chunks(const Q4AttnRow* attn_rows, float* scores, uint64_t cfg, uint32_t row0,
+                          uint32_t score_stride, uint32_t top_k, uint32_t rule) {
+    constexpr uint32_t THREADS = Q4_SEL_MANY_THREADS;
+    extern __shared__ uint32_t smem[];  // max(THREADS / 32 * 256, k) words
+    __shared__ uint32_t warp_totals[THREADS / 32];
+    __shared__ uint32_t warp_counts[2][THREADS / 32];
+    __shared__ uint32_t shared[4];
+    const Q4Geo g = q4_geo(cfg);
+    const Q4AttnRow r = attn_rows[row0 + blockIdx.y];
+    const uint32_t n = r.pos + 1;
+    const uint32_t B = g.block;
+    const uint32_t nb = n / B, tail = n % B;
+    const uint32_t dense_limit = top_k + B - 1;
+    if (n <= dense_limit || nb <= Q4_SEL_CHUNKED_FROM) {
+        return;
+    }
+    const uint32_t chunks = (nb + Q4_SEL_CHUNK - 1) / Q4_SEL_CHUNK;
+    if (blockIdx.x >= chunks) {
+        return;
+    }
+    const uint32_t S = (nb + chunks - 1) / chunks;
+    const uint32_t lo = blockIdx.x * S, len = min(S, nb - lo);
+    const uint32_t budget = rule == 0 ? dense_limit - tail : top_k;
+    const uint32_t k = budget / B + (budget % B != 0 ? 1 : 0);
+    float* s = scores + static_cast<size_t>(blockIdx.y) * score_stride + lo;
+    // The chunk has more blocks than k, so its K-th exists and k are taken.
+    const uint32_t taken =
+        q4_pick<THREADS>(Q4Scores{s}, len, k, false, smem, warp_totals, warp_counts, shared, k);
+    __syncthreads();
+    // The picks' keys and numbers, all read before any score is written over (k <= 1025: five a
+    // thread at most).
+    constexpr uint32_t HELD = (1025 + THREADS - 1) / THREADS;
+    uint32_t keys[HELD], blocks[HELD];
+#pragma unroll
+    for (uint32_t i = 0; i < HELD; i++) {
+        const uint32_t at = threadIdx.x + i * THREADS;
+        if (at < taken) {
+            const uint32_t b = smem[at];
+            keys[i] = q4_score_key(s[b]);
+            blocks[i] = lo + b;
+        }
+    }
+    __syncthreads();
+    uint32_t* w = reinterpret_cast<uint32_t*>(s);
+#pragma unroll
+    for (uint32_t i = 0; i < HELD; i++) {
+        const uint32_t at = threadIdx.x + i * THREADS;
+        if (at < taken) {
+            w[at] = keys[i];
+            w[k + at] = blocks[i];
+        }
+    }
+}
+
+// The second kernel of the selection of long rows: ares_q4_select, with a row past
+// Q4_SEL_CHUNKED_FROM blocks picking among the candidates ares_q4_select_chunks left.
+ARES_KERNEL __launch_bounds__(Q4_SEL_THREADS)
+    ares_q4_select_merge(const Q4AttnRow* attn_rows, const float* scores, const uint32_t* tables, uint32_t* lists,
+                         uint32_t* counts, uint64_t cfg, uint32_t row0, uint32_t score_stride, uint32_t top_k,
+                         uint32_t rule, uint32_t cap) {
+    q4_select<Q4_SEL_THREADS, true>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k, rule,
+                                    cap);
 }
 
 // What the attention plan reserved for a row whose lists are made on the

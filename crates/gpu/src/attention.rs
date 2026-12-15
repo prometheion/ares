@@ -6,14 +6,18 @@
 
 use std::ops::Range;
 
-use crate::{AttendBuffers, CacheFormat, CacheGeometry, DevicePtr, Gpu, ListHandOver, Result};
+use crate::{
+    AttendBuffers, CacheFormat, CacheGeometry, DevicePtr, FarBlocks, Gpu, ListHandOver, Result,
+};
 
 /// The attention kernels of a device, with `ares_cuda::AttentionKernels`'s methods.
 ///
 /// # Safety
 ///
 /// Every launch is `unsafe` with the contract of the `ares-cuda` method of its name. A backend
-/// without the far pool of K and V beyond VRAM refuses a far pool that is not null.
+/// without the far pool of K and V beyond VRAM refuses a far pool that is not null, and one
+/// without copies of far blocks in VRAM ([`AttentionKernels::far_blocks`]) a far map or copies
+/// that are not null.
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     fn load(device: &B::Device) -> Result<Self>;
@@ -47,6 +51,7 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()>;
     unsafe fn convert(
@@ -58,6 +63,7 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()>;
     unsafe fn encode_tile_f32(
@@ -72,6 +78,45 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         rows_out: DevicePtr,
         status: DevicePtr,
     ) -> Result<()>;
+    /// Whether the device keeps copies of far blocks in VRAM (`ares_cuda::FarBlocks`): a
+    /// backend without them keeps this, and the methods below refuse.
+    fn far_blocks(&self) -> bool {
+        false
+    }
+    unsafe fn far_reset(&self, stream: &B::Stream, far: &FarBlocks) -> Result<()> {
+        let _ = (stream, far);
+        Err(no_far_blocks())
+    }
+    unsafe fn far_resolve(
+        &self,
+        stream: &B::Stream,
+        geo: &CacheGeometry,
+        far: &FarBlocks,
+        far_pool: DevicePtr,
+        rows: (DevicePtr, u32),
+        lists: (DevicePtr, DevicePtr, u32),
+        tables: DevicePtr,
+    ) -> Result<()> {
+        let _ = (stream, geo, far, far_pool, rows, lists, tables);
+        Err(no_far_blocks())
+    }
+    unsafe fn far_forget(
+        &self,
+        stream: &B::Stream,
+        far: &FarBlocks,
+        slots: Range<u32>,
+    ) -> Result<()> {
+        let _ = (stream, far, slots);
+        Err(no_far_blocks())
+    }
+}
+
+fn no_far_blocks() -> crate::Error {
+    ares_vulkan::Error::Invalid {
+        what: "far blocks",
+        detail: "this backend keeps no copies of far blocks in VRAM".into(),
+    }
+    .into()
 }
 
 /// How a planner cuts the work (`ares_cuda::PlanConfig`, `ares_vulkan::PlanConfig`), with the

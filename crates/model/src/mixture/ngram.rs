@@ -12,7 +12,7 @@ use ares_runtime::SequenceFault;
 
 use super::Error;
 use crate::qwen4exp::Config;
-use crate::qwen4exp::config::Ngram;
+use crate::qwen4exp::config::{NGRAM_TABLE, Ngram};
 use crate::qwen4exp::reference::pieces;
 
 /// The bytes a checkpoint keeps of what the feed knows of a sequence, for a
@@ -39,6 +39,18 @@ struct Ahead {
     gather: RowGather,
 }
 
+/// The most reads ahead kept at once: the next round's of generating
+/// sequences, and the next step's of a prompt read in steps.
+const AHEAD_KEPT: usize = 2;
+
+/// The tokens a prompt's next step will most likely read
+/// ([`NgramFeed::hint`]), from cell `position` of the sequence in `slot`.
+struct Hint {
+    slot: u32,
+    position: u32,
+    tokens: Vec<u32>,
+}
+
 /// The reader of the table and the sequences it reads for.
 pub(super) struct NgramFeed {
     ngram: Option<Ngram>,
@@ -46,10 +58,18 @@ pub(super) struct NgramFeed {
     /// every completion of its reader for itself.
     rows: Option<(Reader, RowReader)>,
     gather: RowGather,
-    /// The rows asked for ahead of the next step, and gathers that were given
-    /// up with reads still in flight.
-    ahead: Option<Ahead>,
+    /// The rows asked for ahead of the next steps, the oldest first, and
+    /// gathers that were given up with reads still in flight.
+    ahead: Vec<Ahead>,
     stale: Vec<RowGather>,
+    /// The tokens a prompt's next step will read, until its step before asks
+    /// for its own rows.
+    hint: Option<Hint>,
+    /// Rows of the step taken from `gather`: a gather it took from ahead may hold more.
+    asked: usize,
+    /// Rows of the step past a read ahead it took that is shorter than the step (a pass
+    /// that came out wider than the one said), read when the step asked.
+    rest: RowGather,
     reads: u64,
     /// Reads of table rows that have completed.
     completed: u64,
@@ -72,7 +92,7 @@ impl NgramFeed {
         let rows = match &c.ngram {
             Some(_) => {
                 let info = gguf
-                    .tensor("per_layer_token_embd.weight")
+                    .tensor(NGRAM_TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
                 let reader = Reader::open_gguf(gguf, ares_io::Config::default())?;
                 reader.run_on(io_cpus)?;
@@ -86,7 +106,10 @@ impl NgramFeed {
             ngram: c.ngram.clone(),
             rows,
             gather: RowGather::new(),
-            ahead: None,
+            ahead: Vec::new(),
+            hint: None,
+            asked: 0,
+            rest: RowGather::new(),
             stale: Vec::new(),
             reads: 0,
             completed: 0,
@@ -247,29 +270,51 @@ impl NgramFeed {
         for (slot, tokens) in parts {
             self.table_rows(*slot, tokens, &mut table_rows)?;
         }
-        match self.ahead.take() {
-            Some(ahead) if ahead.rows == table_rows => {
+        let last = std::mem::take(&mut self.rest);
+        self.retire(last);
+        self.asked = table_rows.len();
+        // Rows read ahead for this step, or for a longer one that starts with it (a prompt's
+        // step that came out shorter than the one said); else the longest read ahead this
+        // step starts with (one that came out wider), and the rest is read now.
+        let longer = match table_rows.is_empty() {
+            true => None,
+            false => self.ahead.iter().position(|ahead| ahead.rows.starts_with(&table_rows)),
+        };
+        let shorter = self
+            .ahead
+            .iter()
+            .enumerate()
+            .filter(|(_, ahead)| !ahead.rows.is_empty() && table_rows.starts_with(&ahead.rows))
+            .max_by_key(|(_, ahead)| ahead.rows.len())
+            .map(|(at, _)| at);
+        let left = match longer.or(shorter) {
+            Some(at) => {
+                let ahead = self.ahead.remove(at);
+                self.asked = self.asked.min(ahead.rows.len());
                 let last = std::mem::replace(&mut self.gather, ahead.gather);
                 self.retire(last);
+                &table_rows[self.asked..]
             }
-            ahead => {
-                if let Some(ahead) = ahead {
-                    self.retire(ahead.gather);
-                }
-                let last = std::mem::replace(&mut self.gather, RowGather::new());
+            None => {
+                let last = std::mem::take(&mut self.gather);
                 self.retire(last);
-                if let Some((reader, row_reader)) = &mut self.rows {
-                    self.reads += 1;
-                    row_reader.start(
-                        reader,
-                        &table_rows,
-                        self.reads << 20,
-                        Class::Demand,
-                        &mut self.gather,
-                    )?;
-                }
+                self.asked = 0;
+                &table_rows[..]
             }
+        };
+        if left.is_empty() {
+            return Ok(());
         }
+        let Some((reader, row_reader)) = &mut self.rows else { return Ok(()) };
+        self.reads += 1;
+        let into = match self.asked {
+            0 => {
+                self.asked = left.len();
+                &mut self.gather
+            }
+            _ => &mut self.rest,
+        };
+        row_reader.start(reader, left, self.reads << 20, Class::Demand, into)?;
         Ok(())
     }
 
@@ -285,17 +330,46 @@ impl NgramFeed {
         for (slot, tokens) in next {
             self.table_rows(*slot, tokens, &mut table_rows)?;
         }
-        if self.ahead.as_ref().is_some_and(|ahead| ahead.rows == table_rows) {
+        self.read_ahead(table_rows)
+    }
+
+    /// Says what a prompt's next step will most likely read: `tokens` from cell
+    /// `position` of the sequence in `slot`. Their rows are read once the step
+    /// before has asked for its own ([`NgramFeed::read_hint`]), behind them,
+    /// and while it computes.
+    pub(super) fn hint(&mut self, slot: u32, position: u32, tokens: Vec<u32>) {
+        if self.ngram.is_some() && !tokens.is_empty() {
+            self.hint = Some(Hint { slot, position, tokens });
+        }
+    }
+
+    /// Starts the reads of the hint, if the sequence it is for has come to
+    /// where its tokens start; a hint for anywhere else is dropped.
+    pub(super) fn read_hint(&mut self) -> Result<(), Error> {
+        let Some(hint) = self.hint.take() else { return Ok(()) };
+        if self.position(hint.slot) != hint.position {
             return Ok(());
         }
-        if let Some(ahead) = self.ahead.take() {
-            self.retire(ahead.gather);
+        let mut table_rows = Vec::new();
+        self.table_rows(hint.slot, &hint.tokens, &mut table_rows)?;
+        self.read_ahead(table_rows)
+    }
+
+    /// Reads `table_rows` for a step to come, unless they are being read; the
+    /// oldest read ahead beyond [`AHEAD_KEPT`] is given up.
+    fn read_ahead(&mut self, table_rows: Vec<u64>) -> Result<(), Error> {
+        if self.ahead.iter().any(|ahead| ahead.rows == table_rows) {
+            return Ok(());
         }
         let Some((reader, row_reader)) = &mut self.rows else { return Ok(()) };
         let mut gather = RowGather::new();
         self.reads += 1;
         row_reader.start(reader, &table_rows, self.reads << 20, Class::Demand, &mut gather)?;
-        self.ahead = Some(Ahead { rows: table_rows, gather });
+        self.ahead.push(Ahead { rows: table_rows, gather });
+        if self.ahead.len() > AHEAD_KEPT {
+            let oldest = self.ahead.remove(0);
+            self.retire(oldest.gather);
+        }
         Ok(())
     }
 
@@ -315,7 +389,11 @@ impl NgramFeed {
         self.completed += self.completions.len() as u64;
         for completion in self.completions.drain(..) {
             let mut left = row_reader.accept(&mut self.gather, completion);
-            if let (Some(completion), Some(ahead)) = (left.take(), &mut self.ahead) {
+            if let Some(completion) = left.take() {
+                left = row_reader.accept(&mut self.rest, completion);
+            }
+            for ahead in &mut self.ahead {
+                let Some(completion) = left.take() else { break };
                 left = row_reader.accept(&mut ahead.gather, completion);
             }
             for stale in &mut self.stale {
@@ -333,15 +411,21 @@ impl NgramFeed {
 
     /// Whether the rows of the step have arrived.
     pub(super) fn is_done(&self) -> bool {
-        self.gather.is_done()
+        self.gather.is_done() && self.rest.is_done()
     }
 
     /// The rows of the step, in head order, once they have arrived.
-    pub(super) fn rows(&self) -> Result<&[u8], Error> {
-        match self.gather.result() {
-            Ok(()) => Ok(self.gather.rows()),
-            Err(error) => Err(Error::invalid(format!("reading rows of the n-gram table: {error}"))),
-        }
+    pub(super) fn rows(&self) -> Result<Vec<u8>, Error> {
+        let failed = |error| Error::invalid(format!("reading rows of the n-gram table: {error}"));
+        self.gather.result().map_err(failed)?;
+        self.rest.result().map_err(failed)?;
+        let (rows, rest) = (self.gather.rows(), self.rest.rows());
+        let each = rows.len().checked_div(self.gather.n_rows()).unwrap_or(0);
+        let head = &rows[..self.asked * each];
+        let mut out = Vec::with_capacity(head.len() + rest.len());
+        out.extend_from_slice(head);
+        out.extend_from_slice(rest);
+        Ok(out)
     }
 
     /// The rows of a sequence that are certain are now behind it.
@@ -395,7 +479,10 @@ mod tests {
             ngram: None,
             rows: None,
             gather: RowGather::new(),
-            ahead: None,
+            ahead: Vec::new(),
+            hint: None,
+            asked: 0,
+            rest: RowGather::new(),
             stale: Vec::new(),
             reads: 0,
             completed: 0,
@@ -426,5 +513,76 @@ mod tests {
         assert_eq!(feed.begin_sequence(0, 0).unwrap(), None);
         assert_eq!(feed.position(0), 0);
         assert!(feed.begin_sequence(3, 1).is_err(), "no slot 3");
+    }
+
+    /// A feed of the synthetic model's table, and its config.
+    fn feed_with_table(name: &str) -> (NgramFeed, Config) {
+        let path = std::env::temp_dir().join(format!("ngram-{name}-{}.gguf", std::process::id()));
+        std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        // The reader opens the file again; it reads on from what it opened.
+        let feed = NgramFeed::open(&gguf, &config, 0, 2, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        (feed, config)
+    }
+
+    fn wait(feed: &mut NgramFeed) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            feed.poll();
+            if feed.is_done() {
+                return feed.rows().unwrap().to_vec();
+            }
+            assert!(std::time::Instant::now() < deadline, "the rows do not arrive");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    /// The rows of a step after `first`, read as it asks, without a hint.
+    fn plain_rows(first: &[u32], step: &[u32]) -> Vec<u8> {
+        let (mut plain, _) = feed_with_table("plain");
+        assert!(plain.begin_sequence(0, 0).unwrap().is_none());
+        plain.ask(&[(0, first)]).unwrap();
+        plain.advance(0, first);
+        wait(&mut plain);
+        assert!(plain.begin_sequence(0, first.len() as u32).unwrap().is_none());
+        plain.ask(&[(0, step)]).unwrap();
+        wait(&mut plain)
+    }
+
+    /// The rows of a prompt's next step, said before the step before is handed over, are read
+    /// behind that step's own: the next step finds the rows it would have read, and reads
+    /// nothing more, also when it came out shorter than said; when it came out wider, it
+    /// reads only the rows past the hint's.
+    #[test]
+    fn a_prompts_next_step_finds_its_rows_read_ahead() {
+        let shape = crate::qwen4exp::synthetic::Shape::small();
+        let tokens = shape.tokens(96, 7);
+        let (first, next) = tokens.split_at(32);
+        for (hinted, asked) in [(next.len(), next.len()), (next.len(), 16), (16, next.len())] {
+            let (mut feed, _) = feed_with_table("hinted");
+            // A hint for a place the sequence is not at is dropped.
+            feed.hint(0, 31, next[..hinted].to_vec());
+            assert!(feed.begin_sequence(0, 0).unwrap().is_none());
+            feed.ask(&[(0, first)]).unwrap();
+            feed.advance(0, first);
+            feed.read_hint().unwrap();
+            assert!(feed.ahead.is_empty());
+            // The hint said as the step is handed over.
+            feed.hint(0, 32, next[..hinted].to_vec());
+            feed.read_hint().unwrap();
+            assert_eq!(feed.ahead.len(), 1);
+            wait(&mut feed);
+            let reads = feed.reads;
+            assert!(feed.begin_sequence(0, 32).unwrap().is_none());
+            feed.ask(&[(0, &next[..asked])]).unwrap();
+            assert!(feed.ahead.is_empty());
+            let own = if asked > hinted { 1 } else { 0 };
+            assert_eq!(feed.reads, reads + own, "the step read only what the hint did not");
+            let heads = feed.ngram.as_ref().unwrap().n_heads();
+            assert_eq!(feed.rest.n_rows(), (asked - hinted.min(asked)) * heads);
+            assert_eq!(wait(&mut feed), plain_rows(first, &next[..asked]), "{hinted} {asked}");
+        }
     }
 }

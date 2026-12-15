@@ -203,7 +203,7 @@ where
         Some(rows) => rows,
         None if !wide => MAX_ROWS,
         None => step_rows::<D::Gpu>(
-            &Gguf::open(&options.model)?,
+            &options.open_model()?,
             &devices,
             &Options {
                 kv: asked.kv,
@@ -228,7 +228,7 @@ where
     // Context: tokens of state for all sequences together, then the rows of
     // the steps, then the placement for both.
     let context = planning.context(&config, spread)?;
-    let (pages, near) = (context.pages, context.near);
+    let (pages, near) = (context.pages, (context.near, context.far_copies));
     let longest = context.tokens.min(config.n_ctx as u32);
     let (spread, max_rows, pass_rows) = planning.steps(longest, pages, near, context.spread)?;
     let (placement, page_bytes) =
@@ -278,7 +278,7 @@ where
     // last checkpoint at least.
     let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
     let budget = Budget::of(&*model, options, site, parallel, (0, tower_ram), Rest::Experts)?;
-    if near.is_some() && budget.required + budget.floor + context.far_most > budget.lockable() {
+    if near.0.is_some() && budget.required + budget.floor + context.far_most > budget.lockable() {
         tracing::warn!(
             "--ram {}: the K and V of the whole context beyond VRAM take up to {}, more than the \
              limit leaves beside what the engine needs to run; a sequence that grows into the \
@@ -311,23 +311,28 @@ where
     log_expert_costs(&model);
     log_taken(&model, &config, &held, options.ram)?;
     match near {
-        Some(near) => tracing::info!(
+        (Some(near), copies) => tracing::info!(
             "context: {} tokens of sequence state; K and V in page-locked RAM as the sequences \
              grow into it (booked in --ram above the tier of experts, which gives the memory up; \
-             in VRAM the first {near} {}, as many as the measurement at load says pay), the \
+             in VRAM the first {near} {}, as many as the measurement at load says pay{}), the \
              indexer's keys all in VRAM; the K and V in RAM that only the prompt cache holds \
              rank below the tier of experts and give it their memory when it wants more ({} for \
              a request of {longest} tokens): a conversation's next turn then reads its history \
              again{}",
             context.tokens,
             if near == 1 { "page" } else { "pages" },
+            if copies > 0 {
+                format!(", and copies of {copies} blocks a layer that the steps read of the rest")
+            } else {
+                String::new()
+            },
             Bytes(
                 u64::from(longest.div_ceil(plan::CELLS_PER_PAGE).saturating_sub(near))
                     * context.far_page
             ),
             if options.cache.is_some() { ", or brings it back from the drive" } else { "" },
         ),
-        None => tracing::info!(
+        (None, _) => tracing::info!(
             "context: {} tokens of sequence state, all of it in VRAM",
             context.tokens
         ),
@@ -408,8 +413,7 @@ impl Asked {
                 if gguf.is_hollow() {
                     None
                 } else {
-                    let file =
-                        Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
+                    let file = gguf.reopen().map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
                     Some((path, file))
                 }
             }
@@ -605,6 +609,8 @@ struct Context {
     pages: u32,
     /// The pages whose K and V lie in VRAM when the rest overflows into RAM.
     near: Option<u32>,
+    /// The copies of far blocks each attention layer keeps in VRAM (#318), 0 for none.
+    far_copies: u32,
     /// What the K and V of the pages beyond VRAM take at their most.
     far_most: u64,
     /// What the K and V of one page beyond VRAM take, the MTP block's with the model's.
@@ -613,6 +619,28 @@ struct Context {
     why: String,
     /// The spread with the split a trial placement measured pinned.
     spread: Spread,
+}
+
+/// The near pages of K and V and the copies of far blocks a load keeps in VRAM
+/// ([`Planning::near`]).
+struct NearPlan {
+    pages: u32,
+    /// Copies of far blocks a layer, 0 for none.
+    far_copies: u32,
+    /// The VRAM the copies take per part (empty for none).
+    copies_bytes: Vec<u64>,
+}
+
+/// The bytes of a copy's state beside its K and V (`ares_cuda::FarBlocks::state_bytes`).
+const FAR_SLOT_STATE: u64 = 20;
+
+/// The map of the copies of far blocks: an int per block of every far page, per layer.
+struct FarBlocksMap;
+
+impl FarBlocksMap {
+    fn bytes(pages: u32, layers: u32) -> u64 {
+        u64::from(pages) * u64::from(ares_cuda::FAR_BLOCKS_PER_ENTRY) * 4 * u64::from(layers)
+    }
 }
 
 /// What a load plans with: what was asked, the devices, and the rows of a
@@ -629,12 +657,13 @@ struct Planning<'a, B: MixtureGpu> {
 
 impl<B: MixtureGpu> Planning<'_, B> {
     /// The model's options for `context` tokens in `pages` pages (`near` of
-    /// them in VRAM), spread as `spread`, with steps of up to `max_rows` rows.
+    /// them in VRAM, with `far_copies` copies of far blocks a layer), spread as `spread`, with
+    /// steps of up to `max_rows` rows.
     fn session(
         &self,
         context: u32,
         pages: u32,
-        near: Option<u32>,
+        (near, far_copies): (Option<u32>, u32),
         spread: Spread,
         max_rows: u32,
     ) -> ModelOptions {
@@ -650,6 +679,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 cells: context.min(self.model_context),
                 pool_pages: pages,
                 near_pages: near,
+                far_copies,
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
                 ..Options::default()
@@ -675,7 +705,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// Where the model opened with `opts` goes, and what a page takes on each
     /// device ([`place`]).
     fn place(&self, opts: &ModelOptions) -> Result<(Placement, Vec<u64>), LoadError> {
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         place::<B>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
     }
 
@@ -700,7 +730,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
         let trial = TRIAL_CONTEXT.min(model_context);
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         let kind = plan::AttentionKind::of(&gguf);
         if !kind.kv_in_ram() {
             return Err(refuse(
@@ -708,8 +738,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
                  the mixture pipeline keeps the K and V of an indexed attention only",
             ));
         }
-        let trial_options =
-            self.session(trial, plan::pool_pages(trial, parallel), None, spread, self.own_rows);
+        let trial_options = self.session(
+            trial,
+            plan::pool_pages(trial, parallel),
+            (None, 0),
+            spread,
+            self.own_rows,
+        );
         let (placement, page_bytes) =
             place::<B>(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
         log_trial(&placement, self.held);
@@ -760,7 +795,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // The first pages of K and V that pay to stay in VRAM, measured on the devices, in room
         // the keys of the context wanted leave above the slots' floors as they are fitted.
         let heat = value::usage_heat(self.options, &gguf, config);
-        let near = self.near(
+        let NearPlan { pages: near, far_copies, copies_bytes } = self.near(
             (config, &gguf),
             &placement,
             (&slots, &floors),
@@ -768,17 +803,26 @@ impl<B: MixtureGpu> Planning<'_, B> {
             (wanted, share),
             (held, heat.as_ref()),
         );
+        // The pool of K/V and keys is one buffer a device, under its largest (#322): the near
+        // pages yield to the keys of the context wanted, and the keys are bound beside them.
+        let largest: Vec<u64> =
+            self.devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
+        let slack = plan::pool_slack(config.n_layer);
+        let near = plan::buffer_near(&largest, &parts, wanted, near, slack);
+        let in_buffer = plan::buffer_key_pages(&largest, &parts, near, slack);
         let ram = match near {
             1 => alone,
             pages => ram_of(pages)?,
         };
-        // The near pages' K and V take the room above the floors before the keys.
+        // The near pages' K and V and the copies of far blocks take the room above the floors
+        // before the keys.
         let near_floors: Vec<u64> = floors
             .iter()
             .zip(&parts)
-            .map(|(floor, (kv, _))| floor + kv * u64::from(near))
+            .zip(copies_bytes.iter().chain(std::iter::repeat(&0)))
+            .map(|((floor, (kv, _)), copies)| floor + kv * u64::from(near) + copies)
             .collect();
-        let fit = plan::key_pages(&slots, &near_floors, &parts, share);
+        let fit = plan::key_pages(&slots, &near_floors, &parts, share).min(in_buffer);
         let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
@@ -798,6 +842,29 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 "; ",
             )
         };
+        if asked.is_some() && in_buffer < wanted {
+            let error = refuse(format!(
+                "--context {}: the indexer's keys of so many tokens and the K and V of the first {} \
+                 pages are one buffer on a device, larger than its largest buffer ({}); name a \
+                 smaller context",
+                plan.wanted,
+                near,
+                join(
+                    self.held
+                        .iter()
+                        .zip(&largest)
+                        .zip(&parts)
+                        .filter(|(_, (_, keys))| *keys > 0)
+                        .map(|((h, largest), _)| format!(
+                            "device {} makes no buffer over {}",
+                            h.device.ordinal(),
+                            Bytes(*largest)
+                        )),
+                    ", "
+                )
+            ));
+            return Err(short(self.site, error));
+        }
         if asked.is_some() && fit < wanted {
             let error = refuse(format!(
                 "--context {}: the devices have no room for the indexer's keys of so many tokens \
@@ -872,6 +939,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             tokens: plan.context(),
             pages: all,
             near: near_pages,
+            far_copies: if near_pages.is_some() { far_copies } else { 0 },
             far_most,
             far_page,
             why: plan.why(),
@@ -902,7 +970,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         parts: &[(u64, u64)],
         (wanted, share): (u32, u64),
         (held, heat): (f64, Option<&ExpertProfile>),
-    ) -> u32 {
+    ) -> NearPlan {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
         let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
         let units = value::layer_experts(gguf, config, expert);
@@ -937,6 +1005,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
         };
         let read = config.indexer.dense_limit() as u32;
         let mut devices = Vec::new();
+        let mut copies = Vec::new();
+        // The parts' indices of `devices` and `copies`: those with attention layers.
+        let mut indices = Vec::new();
         let mut asks = Vec::new();
         let mut said = Vec::new();
         for (d, (kv, keys)) in parts.iter().enumerate().filter(|(_, (kv, _))| *kv > 0) {
@@ -948,7 +1019,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                         "plan: the price of K and V in RAM could not be measured on device \
                          {ordinal} ({e}); K and V of page 0 alone stay in VRAM"
                     );
-                    return 1;
+                    return NearPlan { pages: 1, far_copies: 0, copies_bytes: Vec::new() };
                 }
             };
             let layers = (*kv / price.layer_bytes.max(1)) as u32;
@@ -983,9 +1054,87 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 room,
                 slots: worth::Curve::of(&only),
             });
+            // A copy of a far block (#318): its K and V of every layer, and the state beside.
+            let block = u64::from(config.indexer.block.max(1) as u32);
+            let slot_bytes = u64::from(layers)
+                * (price.layer_bytes * block / u64::from(plan::CELLS_PER_PAGE) + FAR_SLOT_STATE);
+            copies.push(price.far_blocks.then_some(worth::FarCopies {
+                kv: kv_pages,
+                block_cells: block as u32,
+                slot_bytes,
+                kept: worth::FAR_KEPT,
+                sequences: self.asked.parallel,
+            }));
+            indices.push(d);
             asks.push((ordinal, own, room, *kv, kv_pages));
         }
-        let choice = worth::near_pages(&devices, most);
+        let mut choice = worth::near_pages(&devices, most);
+        // The copies of far blocks, where every device keeps them: weighed at the longest
+        // sequence the context names with the near pages chosen without them, which they only
+        // shorten. With them a near page spares only the reads they miss.
+        let longest = self.options.context.unwrap_or(self.model_context);
+        let far = copies
+            .iter()
+            .zip(&devices)
+            .map(|(c, d)| {
+                c.map(|copies| worth::FarDevice {
+                    copies,
+                    fixed: FarBlocksMap::bytes(wanted, copies.kv.layers),
+                    room: d.room,
+                    slots: d.slots.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        let cells = |pages: u32| pages.saturating_mul(plan::CELLS_PER_PAGE);
+        let far_choice = match &far {
+            Some(far) if !far.is_empty() => {
+                worth::far_copies(far, (longest, cells(choice.pages)), ares_cuda::FAR_MIN_SLOTS)
+            }
+            _ => worth::FarChoice::default(),
+        };
+        let mut copies_bytes = Vec::new();
+        let copies_said = match &far {
+            None => format!("no copies of far blocks in VRAM ({} keeps none)", B::NAME),
+            Some(_) if far_choice.slots == 0 => format!(
+                "no copies of far blocks in VRAM: {} a layer would spare a decode row at {longest} \
+                 tokens {:.1} us of reads from RAM, and cost the slots {:.1} us",
+                far_choice.weighed,
+                far_choice.gain * 1e6,
+                far_choice.loss * 1e6
+            ),
+            Some(far) => {
+                let before = choice.pages;
+                let bytes: Vec<u64> = far.iter().map(|d| d.bytes(far_choice.slots)).collect();
+                copies_bytes = vec![0; parts.len()];
+                for (d, b) in indices.iter().zip(&bytes) {
+                    copies_bytes[*d] = *b;
+                }
+                let devices: Vec<_> = devices
+                    .iter()
+                    .zip(far)
+                    .zip(&bytes)
+                    .map(|((d, f), bytes)| worth::NearDevice {
+                        kv: f.copies.near_pages(),
+                        room: d.room.saturating_sub(*bytes),
+                        ..d.clone()
+                    })
+                    .collect();
+                choice = worth::near_pages(&devices, most);
+                format!(
+                    "copies of {} far blocks of {} cells a layer in VRAM ({}): at {longest} tokens \
+                     they spare a decode row {:.1} us of reads from RAM ({:.0} % of the far blocks \
+                     a row reads are taken as kept from the step before), their VRAM as slots \
+                     {:.1} us; with them {} near pages pay instead of {before}",
+                    far_choice.slots,
+                    far[0].copies.block_cells,
+                    join(bytes.iter().map(|b| Bytes(*b).to_string()), " and "),
+                    far_choice.gain * 1e6,
+                    worth::FAR_KEPT * 100.0,
+                    far_choice.loss * 1e6,
+                    choice.pages,
+                )
+            }
+        };
         let verdict = if choice.pages >= most {
             format!(
                 "K and V of the first {} pages stay in VRAM, {}",
@@ -1012,7 +1161,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         });
         tracing::info!(
             "plan: near pages of K and V by value per byte: {}; {drive_said}; the slots' worth \
-             from {}; {verdict}; per device: {}",
+             from {}; {copies_said}; {verdict}; per device: {}",
             join(said.iter(), "; "),
             if heat.is_some() {
                 "the usage profile's heat per layer"
@@ -1021,7 +1170,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             },
             join(splits, "; "),
         );
-        choice.pages
+        NearPlan { pages: choice.pages, far_copies: far_choice.slots, copies_bytes }
     }
 
     /// The rows of the steps for `longest` tokens in `pages` pages: a prompt
@@ -1037,7 +1186,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         &self,
         longest: u32,
         pages: u32,
-        near: Option<u32>,
+        near: (Option<u32>, u32),
         spread: Spread,
     ) -> Result<(Spread, u32, u32), LoadError> {
         let (own_rows, batch) = (self.own_rows, self.options.batch);
@@ -1060,7 +1209,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         } else {
             let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
             let max_rows = batch_rows::<B>(
-                &Gguf::open(&self.options.model)?,
+                &self.options.open_model()?,
                 self.devices,
                 &own,
                 &placement,
@@ -1223,9 +1372,12 @@ pub(super) fn outlook(
         drafter_bytes,
         ..Options::default()
     };
-    let total: Vec<u64> = devices
+    let total: Vec<(u64, u64)> = devices
         .iter()
-        .map(|device| memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal)))
+        .map(|device| {
+            let total = memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal));
+            (total, device.largest_buffer)
+        })
         .collect();
     let rows = match options.ubatch {
         Some(rows) => rows,
@@ -1332,6 +1484,9 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Resul
 /// The plan's line of the split: where the layers go.
 fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
     tracing::info!(
+        event = "load_plan",
+        split = if placement.tensor.is_some() { "tensor" } else { "layer" },
+        devices = %ordinals(held),
         "plan: {} ({why_split})",
         match &placement.tensor {
             Some(tensor) => format!(
@@ -1449,7 +1604,16 @@ fn log_taken<B: MixtureGpu>(
 ) -> Result<(), LoadError> {
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
+        crate::progress::took(h.device.ordinal(), h.free.saturating_sub(free));
         tracing::info!(
+            event = "device_loaded",
+            device = h.device.ordinal(),
+            weight_bytes = report.weights,
+            upload_ms = u64::try_from(report.upload.as_millis()).unwrap_or(u64::MAX),
+            expert_slots = report.n_slots,
+            expert_slot_bytes = report.slots,
+            taken_bytes = h.free.saturating_sub(free),
+            free_bytes = free,
             "device {} ({}): {:?} of layers {:?}, dense weights {} in {:.1} s, {} slots for \
              experts in {}, recurrent state {} per sequence, K and V {} per 1000 tokens, step \
              buffers {}; taken {}, free {}",

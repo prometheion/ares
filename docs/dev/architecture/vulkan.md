@@ -222,7 +222,23 @@ buffer is refused by name before the driver is asked (#257).
   moment at the end of the arena only where that lies in one buffer, else in a scratch buffer.
 - K and V pages are one buffer per device: the plan holds the pool under the largest buffer
   (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold, and a named
-  context past it is refused.
+  context past it is refused. The mixture's pool of K/V and the indexer's keys likewise
+  (`plan::buffer_near`, `plan::buffer_key_pages` in `load/qwen4exp.rs`, #322): the near pages
+  yield to the keys of the context wanted (to half of the buffer where those alone pass it), the
+  keys are bound beside them, and a named context past it is refused by name.
+- The expert slot pools (#322): a pool of slots is one buffer, and the expert kernels address a
+  layer's slot as one base plus slot times stride, so `Tier::plan` cuts the layers of one slot
+  size into several pools of whole layers, each under the device's largest buffer
+  (`StoreConfig::largest_buffer`, `expert_store::cut_pools`). Slot moves and loans stay within
+  a pool (a loan takes a piece of each), and `batch_rows` counts the pieces the same way. A layer
+  whose slots alone pass the limit gets the slots one buffer holds, and the log says so; where
+  pools are cut the log names their buffers (`device N: the expert slots lie in K buffers`). The
+  transit pool stays under the limit too. The default step's scratch is bound by it
+  (`step_rows`); on Vulkan the parts' own steps are eight rows. On RADV's 4 GiB a 35B with 10 GiB
+  of slots on a 16 GB card has several pools: at least one for each size of slot, more where a
+  size's layers pass 4 GiB together.
+- A test switch, `ARES_TEST_VULKAN_MAX_BUFFER=<bytes>`, gives every device that largest buffer, so
+  the paths above run on a card with a large one (NVIDIA's 1 TiB).
 - The DFlash drafter's weights (1 to 2 GiB) and the recurrent state of the slots (about 150 MiB a
   sequence for the 27B, times `--parallel`) are single buffers that stay under it unless
   `--parallel` is in the twenties.

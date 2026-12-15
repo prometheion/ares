@@ -136,6 +136,12 @@ const SELECT_THREADS: u32 = 1024;
 const SELECT_MANY_THREADS: u32 = 256;
 /// The scores a thread of the selection holds in registers at most (`Q4_SEL_REG_PER`).
 const SELECT_REG_PER: u32 = 32;
+/// The blocks of a chunk of a long row at most (`Q4_SEL_CHUNK`): what a block of
+/// [`SELECT_MANY_THREADS`] holds in registers (#300).
+const SELECT_CHUNK: u32 = SELECT_MANY_THREADS * SELECT_REG_PER;
+/// The most blocks a row takes for which long rows are picked by chunks: a chunk's candidates,
+/// twice that many words with their numbers, are written over the start of its scores.
+const SELECT_CHUNK_PICKS: u32 = 1024;
 /// The widest key of the indexer ([`IndexerShape::key_dim`]): a head is staged in shared memory
 /// by the window.
 pub const INDEXER_MAX_KEY_DIM: u32 = 256;
@@ -416,6 +422,8 @@ pub struct Q4Kernels {
     block_scores_wide: Function,
     select: Function,
     select_many: Function,
+    select_chunks: Function,
+    select_merge: Function,
     hand_over: Function,
     ngram_decode: Function,
     ngram_gate: Function,
@@ -467,6 +475,8 @@ impl Q4Kernels {
             block_scores_wide: module.function("ares_q4_block_scores_wide")?,
             select: module.function("ares_q4_select")?,
             select_many: module.function("ares_q4_select_many")?,
+            select_chunks: module.function("ares_q4_select_chunks")?,
+            select_merge: module.function("ares_q4_select_merge")?,
             hand_over: module.function("ares_q4_hand_over")?,
             ngram_decode: module.function("ares_q4_ngram_decode")?,
             ngram_gate: module.function("ares_q4_ngram_gate")?,
@@ -988,6 +998,11 @@ impl Q4Kernels {
     ///
     /// A row within the dense limit gets all its cells; its scores are not read.
     ///
+    /// The scores are used up: in a launch of no more rows than the device has multiprocessors
+    /// and a stride past 32 768 blocks, a row of more than 32 768 blocks is picked in chunks of
+    /// its blocks on blocks of threads of their own, and each chunk's best blocks are written
+    /// over the start of its scores (#300). Score the rows again before another selection.
+    ///
     /// # Safety
     ///
     /// The buffers must be live on the stream's device and of these sizes;
@@ -1033,16 +1048,57 @@ impl Q4Kernels {
         // stride) take it as well: a block of 1024 threads has a floor of about 15 us however
         // short the row, where one of 256 takes 6.5 us at 1024 blocks and 11 at 8192 (RTX 4070).
         let long = score_stride > SELECT_MANY_THREADS * SELECT_REG_PER;
-        let (function, threads) = if long && n_rows <= self.device.info().multiprocessors {
+        let few = n_rows <= self.device.info().multiprocessors;
+        // The histograms of the radix passes, 256 words per warp, and after them the list of a
+        // row's picks, in the same shared memory: at most 32 KiB.
+        let shared = |threads: u32| (threads / 32 * 256).max(shape.top_k / shape.block + 2) * 4;
+        // Past what a block of 1024 threads holds in registers, the scores of a few rows were
+        // read again from memory on each of the radix passes, by one multiprocessor a row: 133 us
+        // for a row of 786 432 cells on an RTX 4070 (#300). Such rows are picked in chunks of
+        // 8192 blocks first, a block of 256 threads each, and then among the chunks' picks by a
+        // block of 1024 threads, which picks a shorter row of the launch as before.
+        let picks = shape.top_k / shape.block + 1;
+        if few && score_stride > SELECT_THREADS * SELECT_REG_PER && picks <= SELECT_CHUNK_PICKS {
+            let chunks = score_stride.div_ceil(SELECT_CHUNK);
+            let chunk_args = Args::new()
+                .ptr(attn_rows)
+                .ptr(scores)
+                .u64(shape.config(KeyFormat::F32))
+                .u32(row0)
+                .u32(score_stride)
+                .u32(shape.top_k)
+                .u32(rule as u32);
+            let threads = SELECT_MANY_THREADS;
+            // SAFETY: the argument list matches ares_q4_select_chunks; every row's chunks are
+            // within its stride of the scores.
+            unsafe {
+                self.select_chunks.launch(
+                    stream,
+                    [chunks, n_rows, 1],
+                    [threads, 1, 1],
+                    shared(threads),
+                    chunk_args,
+                )?;
+            }
+            let threads = SELECT_THREADS;
+            // SAFETY: the argument list matches ares_q4_select_merge.
+            return unsafe {
+                self.select_merge.launch(
+                    stream,
+                    [n_rows, 1, 1],
+                    [threads, 1, 1],
+                    shared(threads),
+                    args,
+                )
+            };
+        }
+        let (function, threads) = if long && few {
             (&self.select, SELECT_THREADS)
         } else {
             (&self.select_many, SELECT_MANY_THREADS)
         };
-        // The histograms of the radix passes, 256 words per warp, and after them the list of a
-        // row's picks, in the same shared memory: at most 32 KiB.
-        let shared = (threads / 32 * 256).max(shape.top_k / shape.block + 2) * 4;
         // SAFETY: the argument list matches ares_q4_select and _many.
-        unsafe { function.launch(stream, [n_rows, 1, 1], [threads, 1, 1], shared, args) }
+        unsafe { function.launch(stream, [n_rows, 1, 1], [threads, 1, 1], shared(threads), args) }
     }
 
     /// Hands the lists of [`Q4Kernels::select`] to the attention kernels. The

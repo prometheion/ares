@@ -44,16 +44,38 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
         Err(error) => return ApiError::from(error).into_response(),
     };
     // The engine may wait for the end of its step before it answers.
-    let latency = lease.flight().clone();
-    let drafting = drafting_gauges(lease.drafting());
+    let flight = lease.flight().clone();
+    let drafting = drafting_gauges(lease.drafting()) + &load_gauges(&lease);
     let stats = tokio::task::spawn_blocking(move || lease.engine().stats()).await.ok().flatten();
-    let latency = &latency.latency;
+    let latency = &flight.latency;
     match stats {
         Some(stats) => {
-            text(loaded_gauge(true) + &drafting + &stats_text(&stats) + &latency.render())
+            let flight = flight.counters_text();
+            text(loaded_gauge(true) + &drafting + &stats_text(&stats) + &flight + &latency.render())
         }
         None => ApiError::unsupported("the engine keeps no statistics").into_response(),
     }
+}
+
+/// What the model's load left to know (#312): the VRAM it took of each device when the load
+/// ended, how long the load took, and the RAM its engine may use.
+fn load_gauges(lease: &crate::models::Lease) -> String {
+    let loaded = lease.loaded_in();
+    let mut text = String::from(
+        "# HELP ares_vram_bytes VRAM the model took of the device when its load ended\n# TYPE \
+         ares_vram_bytes gauge\n",
+    );
+    for (device, bytes) in &loaded.vram {
+        text.push_str(&format!("ares_vram_bytes{{device=\"{device}\"}} {bytes}\n"));
+    }
+    text + &format!(
+        "# HELP ares_last_load_seconds How long the model's load took\n# TYPE \
+         ares_last_load_seconds gauge\nares_last_load_seconds {:.3}\n# HELP ares_ram_limit_bytes \
+         The most RAM the model's engine may use (its share of --ram)\n# TYPE \
+         ares_ram_limit_bytes gauge\nares_ram_limit_bytes {}\n",
+        loaded.seconds,
+        lease.ram_limit()
+    )
 }
 
 /// The gauges of what a model drafts with: the drafters it drafts with, and those `--drafters`
@@ -72,7 +94,8 @@ fn drafting_gauges(drafting: &crate::models::Drafting) -> String {
 /// The counters and gauges of `GET /metrics`.
 fn stats_text(stats: &ares_api::EngineStats) -> String {
     let (ram, ssd) = (&stats.ram, &stats.ssd);
-    let rows: [(&str, &str, &str, u64); 73] = [
+    let far = &stats.far_blocks;
+    let rows: &[(&str, &str, &str, u64)] = &[
         (
             "cache_transfer_nanoseconds_total",
             "counter",
@@ -228,6 +251,38 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             "Graph instances the driver could not make at the first try",
             stats.graph_failures,
         ),
+        (
+            "far_block_reads_total",
+            "counter",
+            "Blocks of K and V beyond VRAM that the rows of steps read, a block counted for every \
+             row that reads it",
+            far.reads,
+        ),
+        (
+            "far_block_hits_total",
+            "counter",
+            "Of the far blocks read, those read from a copy in VRAM that was there or that the \
+             step made for another row",
+            far.hits,
+        ),
+        (
+            "far_block_copies_total",
+            "counter",
+            "Far blocks of K and V copied over the link into VRAM",
+            far.copies,
+        ),
+        (
+            "far_block_short_total",
+            "counter",
+            "Steps of a layer that missed more far blocks than the copies had slots for",
+            far.short,
+        ),
+        (
+            "far_block_in_place_total",
+            "counter",
+            "Of the far blocks read, those that got no copy and were read over the link",
+            far.in_place,
+        ),
         ("prompt_tokens_total", "counter", "Prompt tokens computed", stats.prompt_tokens),
         ("generated_tokens_total", "counter", "Tokens generated", stats.generated_tokens),
         ("drafts_proposed_total", "counter", "Draft tokens put to the test", stats.drafts_proposed),
@@ -275,6 +330,12 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             stats.page_copies,
         ),
         ("sequences", "gauge", "Sequences running", u64::from(stats.sequences)),
+        (
+            "requests_waiting",
+            "gauge",
+            "Requests in line for a sequence now",
+            u64::from(stats.waiting),
+        ),
         ("pages_free", "gauge", "Free pages of sequence state", u64::from(stats.pages_free)),
         ("pages", "gauge", "Pages of sequence state", u64::from(stats.pages)),
         (
@@ -453,9 +514,22 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             "Experts in the RAM tier now, copies of those in VRAM among them",
             stats.experts.ram_experts,
         ),
+        (
+            "expert_total_experts",
+            "gauge",
+            "The experts the model has over its layers: what the two gauges above are shares of",
+            stats.experts.total_experts,
+        ),
+        (
+            "ram_bytes",
+            "gauge",
+            "Page-locked RAM the model's engine holds now: the prompt cache's pages, the \
+             checkpoints of recurrent state and the tier of experts",
+            ram.bytes + stats.checkpoint_ram + stats.experts.ram_tier_bytes,
+        ),
     ];
     let mut text = String::new();
-    for (name, kind, help, value) in rows {
+    for &(name, kind, help, value) in rows {
         text.push_str(&format!(
             "# HELP ares_{name} {help}\n# TYPE ares_{name} {kind}\nares_{name} {value}\n"
         ));

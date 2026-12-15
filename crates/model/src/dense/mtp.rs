@@ -611,6 +611,7 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
                 exact,
                 pool,
                 DevicePtr::NULL,
+                DevicePtr::NULL,
                 part.at(part.s.status),
             )?;
             attention.attend(
@@ -622,6 +623,8 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
                     exact_pool: exact,
                     converted_pool: pool,
                     far_pool: DevicePtr::NULL,
+                    far_map: DevicePtr::NULL,
+                    far_blocks: DevicePtr::NULL,
                     q: layer.at(s.q),
                     gate: Some(layer.at(s.gate)),
                     out: layer.at(s.o),

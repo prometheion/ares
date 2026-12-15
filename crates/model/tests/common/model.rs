@@ -208,6 +208,10 @@ impl Model for Wrapped {
     fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         self.inner.before_step(record)
     }
+
+    fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
+        self.inner.prompt_ahead(slot, position, tokens)
+    }
     fn measuring(&self, on: bool) {
         self.inner.measuring(on);
     }

@@ -576,12 +576,25 @@ fn session_answer_near(
     n: usize,
     near: Option<u32>,
 ) -> Vec<u32> {
+    session_answer_far(seed, placement, prompt, n, (near, 0)).0
+}
+
+/// [`session_answer_near`] with copies in VRAM of `far_copies` far blocks a layer (#318), and
+/// what the copies counted over the parts (none where no part keeps any).
+fn session_answer_far(
+    seed: u64,
+    placement: Placement,
+    prompt: &[u32],
+    n: usize,
+    (near, far_copies): (Option<u32>, u32),
+) -> (Vec<u32>, Option<ares_gpu::FarCounters>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let mut model = options(placement, c.n_layer, 0, MAX_ROWS, MAX_ROWS);
     model.part.near_pages = near;
+    model.part.far_copies = far_copies;
     let opts = SessionOptions { model, ram_tier: Some(64 << 20), ..SessionOptions::default() };
     let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the session opens");
     let n_expert = c.experts().count as u32;
@@ -602,7 +615,13 @@ fn session_answer_near(
             .expect("a step");
         answer.push(picks[0]);
     }
-    answer
+    let mut counters = None;
+    for part in session.parts() {
+        if let Some(c) = part.far_counters().expect("the counters") {
+            *counters.get_or_insert_with(ares_gpu::FarCounters::default) += c;
+        }
+    }
+    (answer, counters)
 }
 
 /// The greedy tokens the CPU reference writes after `prompt`.
@@ -1069,6 +1088,30 @@ fn k_and_v_beyond_vram_change_no_token() {
         // The session with its pages beyond the first in RAM says what the session says.
         let want = session_answer(1, placement, &prompt, 24);
         assert_eq!(session_answer_near(1, placement, &prompt, 24, Some(1)), want, "{placement:?}");
+    }
+}
+
+/// The copies in VRAM of the far blocks the decode steps read (#318) change no token: with every
+/// page but the first in RAM, a session writes the same tokens with copies as without (a row
+/// reads the same bytes from the copy as from the far pool), its decode steps beyond the
+/// indexer's dense limit find most blocks they read among the copies, and every part with
+/// attention layers keeps some.
+#[test]
+fn copies_of_far_blocks_change_no_token() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(300, 7);
+    for placement in placements() {
+        let (want, none) = session_answer_far(1, placement, &prompt, 24, (Some(1), 0));
+        assert_eq!(none, None, "{placement:?}: copies where none were asked for");
+        let (got, counters) = session_answer_far(1, placement, &prompt, 24, (Some(1), 1024));
+        assert_eq!(got, want, "{placement:?}: tokens with copies of the far blocks");
+        let counters = counters.expect("copies of far blocks");
+        eprintln!("FAR COPIES {placement:?}: {counters:?}");
+        assert!(counters.calls > 0 && counters.lookups > 0, "{placement:?}: {counters:?}");
+        assert!(counters.hits() * 2 > counters.lookups, "{placement:?}: few hits, {counters:?}");
+        assert_eq!(counters.short, 0, "{placement:?}: {counters:?}");
     }
 }
 

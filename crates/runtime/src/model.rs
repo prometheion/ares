@@ -734,6 +734,12 @@ pub trait Model: Send + Sync + 'static {
         None
     }
 
+    /// What the copies in VRAM of the far blocks of K and V did since the engine started, for
+    /// a model that keeps such copies; `None` for any other.
+    fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {
+        None
+    }
+
     /// Whether the model saves a sequence's state at positions inside a step of
     /// one prompt wider than [`Model::own_rows`] (a prompt read layer by layer
     /// saves each layer's state as it goes past the position), as the fewest
@@ -913,6 +919,16 @@ pub trait Model: Send + Sync + 'static {
     fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         let _ = record;
         Ok(())
+    }
+
+    /// The tokens the next step of a prompt will most likely read: `tokens`
+    /// from cell `position` of the sequence in `slot`, said as the step
+    /// before is handed to the devices. A model that fetches something for
+    /// each token from the drive (the n-gram table of the 35B) starts on them
+    /// behind that step's own, so that they arrive while it computes. Called
+    /// on the conductor's thread while no step runs.
+    fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
+        let _ = (slot, position, tokens);
     }
 
     /// The steps that measure what a step costs begin (`true`) or have ended

@@ -170,7 +170,13 @@ and the host that brings it must still be running.
   whoever does not goes on. A thread serves it whenever it would wait: for the lead, for n-gram
   rows, and for the end of its step (`DeviceModel::wait`; the default blocks). `picked` tells the
   head's device what was picked, so the n-gram rows of the next token are read while the
-  conductor decides.
+  conductor decides. A prompt read in passes has its next pass's rows read behind the rows of
+  the pass it is in, while that one computes: the conductor says the next pass's tokens as it
+  hands a pass over (`Model::prompt_ahead`, `NgramFeed::hint`), and the feed reads them once the
+  pass has asked for its own (`read_hint`). The feed keeps two reads ahead at once, a
+  generating round's and a prompt's; a step that comes out shorter than said takes the start of
+  them, and one that comes out wider takes them and reads only the rows past them. A pass waits for its rows only at the layer that reads them (`fetch_rows`), or before it
+  pauses, since a step between its pieces asks for rows of its own.
 - *Begin and end.* The first part to reach a step begins it for the store, the last ends it. A
   part that fails makes the others give up.
 - *Stalls.* A step that stands still for 30 s ends with an error that says what it waited for
@@ -385,6 +391,37 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   (`Part::pass_stage`). A prompt of 80 507 tokens on the two local cards (`--ram 8G`, 146 pages
   near) took 97.0 s with the copy and 202.4 s reading in place. Steps on the parts' own scratch
   (pieces beside a waiting request, decode) read in place.
+- *Copies of the far blocks in VRAM* (#318, after Strata's KV streaming, `kv_stream.cu` at
+  117c554a, MIT). Past the dense limit a decode row reads the 512 blocks of 4 cells its indexer
+  picks, and consecutive steps pick mostly the same blocks; in place, every row of every step
+  reads them over the link again. Each attention layer of a part keeps copies of such blocks in
+  VRAM (`blocks/far/copies.rs`, `ares_cuda::FarBlocks`, `kernels/attn_far.cuh`): a map of an
+  int per block of every far slot (the copy's slot or -1), a slot's bookkeeping, and the copies,
+  `[head][4 K rows][4 V rows]` each. A step on the part's own scratch whose sequences have a far
+  page resolves them before its attention (`Part::attend` in `mixture/part/halves.rs`,
+  `kv::Group::resolve_far`, `StepPlan::far`): one thread block walks the rows' converted lists
+  (or, for rows within the dense limit, every block they see: a short request whose pages lie
+  beyond the near ones, #245), marks the blocks the map names, claims a slot for each that it
+  does not by a clock sweep with a second chance that never takes a slot the step uses, and a
+  copy kernel brings those over the link; the direct and tensor-core attention
+  kernels then read a far cell from its copy where the map names one and in place where it does
+  not (`conv_rows` in `attn_layout.cuh`): the same bytes, the same output. The map is a cache,
+  not a page table: a step with more misses than slots reads the rest in place. Writers forget:
+  the append clears the map entry of the block it writes, the conversion those of the slot it
+  fills, and the host the far slots it fills by a copy of its own (`copy_page`, `page_in`,
+  `ares_attn_far_forget`). Steps on a loan read their staged copy (`far_stage`), prompt rows of
+  the prompt kernel read in place, and the MTP block's far pool keeps no copies. The resolve
+  leaves its counters in host memory mapped for the device, which `/metrics` reads without
+  waiting for a step (`ares_far_block_{reads,hits,copies,short,in_place}_total`). Every read
+  is a hit, a copy or a read in place: the other lookups of a block a step claims count
+  themselves in its map entry (-2, -3, ...), so a block left without a slot counts every row's
+  read of it in place. The number a layer
+  keeps is decided at load with the near pages (`worth::far_copies`): twice the blocks a row
+  reads for every sequence of `--parallel` (1 024 for the 35B and one), where what they spare a
+  decode row at the longest sequence the context names beats what their VRAM spares as expert
+  slots; with them a near page spares only
+  the reads the copies miss (`worth::FarCopies::near_pages`), so fewer pages stay near. CUDA
+  only so far: the Vulkan backend refuses a map.
 - *Scratch.* With the model's own context a row's block scores take 256 KiB (4 bytes per block of
   262 144 cells). A step scores and selects its rows 256 at a time (`SCORE_ROWS`) into one buffer,
   so the scratch does not grow with the widest step.
@@ -562,7 +599,17 @@ What its files differ in:
   quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16). It is read row by row as on Flash-Next,
   never in VRAM and never whole in RAM: a token's rows come from the drive through a 16 MiB row
   cache (`ModelOptions::row_cache`), which counts in `--ram` as memory the engine needs to run.
-  llama.cpp can take the table from another file (`--ple`); Ares reads the model's own part.
+  Like llama.cpp's `--ple`, `--ngram-table <FILE or TYPE>` takes the table from another file
+  (#185): `Gguf::open_replacing` opens the model with that file as the part right behind its
+  first, its one tensor `per_layer_token_embd.weight` standing for the model's own, and a part
+  of which every tensor is replaced is not opened (so it may be missing). The file is a part of
+  the opened model for everything that goes by parts: the reader of the rows, and the identity
+  of the files that keys the prompt cache on the SSD, the expert usage profile and the drafters
+  (`files::identity` over `Gguf::path`), so another table is another model for them. The table's
+  own type decides `NgramShape::ty`; its rows must be the model's width and cover what the hash
+  heads address (`Config::ngram` refuses by name). A table by type is a file of
+  `Named::tables`, which a load by name fetches in place of the quant's own last file
+  (`Quant::table`, `Quant::files_with`).
 - **Its vocabulary** names the pre-tokenizer `qwen4` (Qwen3.5's words; a word that is a token is
   that token, `ignore_merges`) and makes `<think>`, `</think>`, `<tool_call>` and `</tool_call>`
   control tokens, which a reply writes as their text (`chat::preserved_tags`). Its template writes

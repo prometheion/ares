@@ -51,8 +51,9 @@ pub mod vram;
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
-    FAR_ENTRY, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanBuffers, PlanConfig,
-    PlanLayout, Planner,
+    FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters,
+    PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanBuffers, PlanConfig, PlanLayout,
+    Planner,
 };
 pub use device::{
     BUILT_CLASSES, Device, DeviceInfo, MemInfo, PciAddress, TURING_PATHS, TURING_SHARED_PER_BLOCK,

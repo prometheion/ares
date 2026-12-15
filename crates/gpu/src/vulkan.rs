@@ -60,6 +60,19 @@ impl Gpu for Vulkan {
     }
 }
 
+/// Vulkan keeps no copies of far blocks in VRAM (`ares_cuda::FarBlocks`): a map or copies that
+/// are not null are refused.
+fn no_far_map(ptr: DevicePtr) -> Result<()> {
+    if ptr == DevicePtr::NULL {
+        return Ok(());
+    }
+    Err(ares_vulkan::Error::Invalid {
+        what: "far blocks",
+        detail: "Vulkan keeps no copies of far blocks in VRAM".into(),
+    }
+    .into())
+}
+
 /// An address of the Vulkan layer for one of the facade.
 pub(crate) fn vk(ptr: DevicePtr) -> ares_vulkan::DevicePtr {
     ares_vulkan::DevicePtr::from_raw(ptr.as_raw())
@@ -1386,6 +1399,8 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         buffers: &AttendBuffers,
         scale: f32,
     ) -> Result<()> {
+        no_far_map(buffers.far_map)?;
+        no_far_map(buffers.far_blocks)?;
         let buffers = ares_vulkan::AttendBuffers {
             tables: vk(buffers.tables),
             exact_pool: vk(buffers.exact_pool),
@@ -1421,8 +1436,10 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
+        no_far_map(far_map)?;
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::AttentionKernels::append(
@@ -1451,8 +1468,10 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
+        no_far_map(far_map)?;
         // SAFETY: as above.
         Ok(unsafe {
             ares_vulkan::AttentionKernels::convert(

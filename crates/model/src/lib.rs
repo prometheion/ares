@@ -16,6 +16,7 @@
 //! (`docs/dev/architecture/pipelines.md`).
 
 mod blocks;
+pub use blocks::arena::uploaded_bytes;
 pub mod chat;
 pub mod dense;
 pub mod dflash;
@@ -27,3 +28,5 @@ pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen4exp;
 pub mod reference;
+
+pub use blocks::far::copies::pause_far_copies;

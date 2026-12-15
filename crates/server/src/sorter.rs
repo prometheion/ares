@@ -45,6 +45,12 @@ impl Sorter {
         }
     }
 
+    /// How many calls of the reply could not be read as calls (after the
+    /// last piece, once the reply has finished).
+    pub fn unread_calls(&self) -> usize {
+        self.calls.as_ref().map_or(0, CallSplitter::unread)
+    }
+
     /// Takes the next piece of the reply.
     pub fn push(&mut self, text: &str) -> Vec<Piece> {
         let split = self.thinking.push(text);

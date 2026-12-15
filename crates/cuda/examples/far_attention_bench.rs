@@ -84,6 +84,7 @@ fn build(
                 DevicePtr::NULL,
                 pool.ptr(),
                 DevicePtr::NULL,
+                DevicePtr::NULL,
                 status.ptr(),
             )?;
         }
@@ -195,6 +196,8 @@ fn main() -> Result<()> {
                         exact_pool: DevicePtr::NULL,
                         converted_pool: pool.ptr(),
                         far_pool: DevicePtr::NULL.offset(host.as_ptr() as u64),
+                        far_map: DevicePtr::NULL,
+                        far_blocks: DevicePtr::NULL,
                         q: q.ptr(),
                         gate: None,
                         out: out.ptr(),

@@ -700,7 +700,7 @@ mod tests {
             n_vocab: 248_320,
             n_ctx: 262_144,
             rms_eps: 1e-6,
-            full_attention_interval: 4,
+            attention_layers: (0..64).map(|l| (l + 1) % 4 == 0).collect(),
             n_nextn: 1,
             attention: Attention {
                 n_head: 24,

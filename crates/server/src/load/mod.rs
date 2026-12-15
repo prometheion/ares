@@ -45,6 +45,7 @@ mod ram;
 mod start;
 mod vram;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -632,6 +633,35 @@ pub(crate) fn read_described(options: &LoadOptions) -> Result<Described, LoadErr
     Ok(Described { chat_template, format, context_length: options.context.or(file) })
 }
 
+/// What `ares --check-preset` asks of one model: everything a load refuses before it touches a
+/// device and reads a tensor, from the file's metadata and the options alone. The file opens, its
+/// architecture is one that runs, its configuration is read strictly (a key this build does not
+/// know is refused), its tokenizer and chat template are read, and the options hold together
+/// with what the file has: its drafters, the projector, the draft vocabulary, the split and the
+/// formats of K and V. Nothing is loaded, no device is opened and nothing is fetched: a model by
+/// name that is not downloaded yet is the load's to fetch, and has nothing here to check.
+pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
+    if crate::names::missing(options).is_some() {
+        return Ok(());
+    }
+    let options = &crate::names::resolve(options)?;
+    let gguf = open(options)?;
+    let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?.to_owned();
+    if architecture == host::ARCHITECTURE {
+        return Ok(());
+    }
+    if ![ares_model::qwen35::config::ARCHITECTURE, ares_model::qwen4exp::config::ARCHITECTURE]
+        .contains(&architecture.as_str())
+    {
+        return Err(LoadError::Architecture(architecture));
+    }
+    check_ngram_table(&gguf, options, &architecture)?;
+    let tokenizer =
+        ares_tokenizer::Tokenizer::from_gguf(&gguf).map_err(|e| LoadError::Model(e.to_string()))?;
+    chat_options(options, &tokenizer)?;
+    drafters::check(&gguf, options)
+}
+
 /// [`load`] at `site`: next to other models of this server, a model that
 /// finds too little room is not loaded with what there is but refused with
 /// [`LoadError::NoRoom`], before its weights are read, so that one of the
@@ -651,6 +681,7 @@ fn load_until(
     let options = &crate::names::resolve(options)?;
     let gguf = open(options)?;
     debug_assert!(!gguf.is_hollow(), "a model opened from its file");
+    crate::progress::total(gguf.file_size());
     let architecture = gguf.architecture().map(str::to_owned);
     tracing::info!(
         path = %options.model.display(),
@@ -661,6 +692,7 @@ fn load_until(
         "opened the model file"
     );
     let architecture = architecture.ok_or(LoadError::NoArchitecture)?;
+    check_ngram_table(&gguf, options, &architecture)?;
     // Planned against what the loaded models hold: their tiers of experts make room first.
     let _holds = make_room_beside(options);
     match architecture.as_str() {
@@ -737,6 +769,41 @@ fn make_room_beside(options: &LoadOptions) -> Vec<ares_runtime::vram::RoomHold> 
     holds
 }
 
+/// Refuses `--ngram-table` for a model that has no n-gram table to replace: a file of another
+/// architecture, or a `qwen4exp` one without the n-gram block (the table would be read by no one).
+fn check_ngram_table(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    architecture: &str,
+) -> Result<(), LoadError> {
+    let Some(table) = &options.ngram_table else { return Ok(()) };
+    let named = match table {
+        crate::plan::NgramTable::File(file) => format!("--ngram-table {}", file.display()),
+        crate::plan::NgramTable::Type(ty) => format!("--ngram-table {ty}"),
+    };
+    let config = match architecture == ares_model::qwen4exp::config::ARCHITECTURE {
+        true => Some(ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?),
+        false => None,
+    };
+    if let Some(ngram) = config.as_ref().and_then(|config| config.ngram.as_ref()) {
+        let file = gguf.replacing().map_or(options.model.clone(), Path::to_path_buf);
+        tracing::info!(
+            "the n-gram table is read from {}: {} rows of {} values as {}, in place of the \
+             model's own",
+            file.display(),
+            ngram.table_rows,
+            ngram.row_dim,
+            ngram.table_type
+        );
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "{named}: this model has no n-gram table to replace (the {architecture} file {} has no \
+         n-gram block; Qwen4 35B-A3B has one)",
+        options.model.display()
+    )))
+}
+
 /// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
 /// (Q8 of `docs/dev/architecture/pipelines.md`), decided by the file, never by its name.
 pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
@@ -748,7 +815,7 @@ pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
 
 /// Opens the model file of `options`; one that is not there may have been meant as a model by name.
 fn open(options: &LoadOptions) -> Result<Gguf, LoadError> {
-    match Gguf::open(&options.model) {
+    match options.open_model() {
         Err(error) if !options.model.exists() => Err(refuse(format!(
             "cannot open the model: {error} (the models by name are {})",
             ares_hub::table::names()

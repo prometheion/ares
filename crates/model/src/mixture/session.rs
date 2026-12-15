@@ -320,7 +320,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             .collect();
         // The embedding table where the file is mapped: the part that embeds
         // stages a step's rows from it.
-        let mapped = Gguf::open(gguf.path(0)).map_err(|e| Error::invalid(e.to_string()))?;
+        let mapped = gguf.reopen().map_err(|e| Error::invalid(e.to_string()))?;
         let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
         let mut parts = Vec::with_capacity(devices.len());
         for (index, device) in devices.iter().enumerate() {
@@ -373,8 +373,10 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let ram_bytes = ram_tier_bytes(opts.ram_tier, wanted);
         let room: Vec<u64> =
             ledgers.iter().map(|l| open::slot_room(l.free(), &layout, c, model)).collect();
-        let config =
-            open::store_config(c, model, &layout, &placement, &reader, vram, ram_bytes, &room);
+        let largest = devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
+        let config = open::store_config(
+            c, model, &layout, &placement, &reader, vram, ram_bytes, &room, largest,
+        );
         let reserve = config.vram_reserve;
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None)?;
         if let Some((times, mixer)) = speeds

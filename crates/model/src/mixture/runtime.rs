@@ -602,6 +602,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.ram_tier_bytes = ram_bytes;
         (totals.vram_experts, totals.ram_experts) = held;
+        totals.total_experts =
+            self.layout.model_layers().len() as u64 * self.config.experts().count as u64;
         totals.picks += stats.picks;
         totals.hits += stats.hits;
         totals.from_ram += stats.miss_from_ram;
@@ -823,6 +825,24 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         Some(*totals)
     }
 
+    fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {
+        let flow = self.flow.get()?;
+        if flow.far_totals.is_empty() {
+            return None;
+        }
+        let mut sum = ares_gpu::FarCounters::default();
+        for totals in &flow.far_totals {
+            sum += totals.read();
+        }
+        Some(ares_api::FarBlockStats {
+            reads: sum.lookups,
+            hits: sum.hits(),
+            copies: sum.copied,
+            short: u64::from(sum.short),
+            in_place: sum.in_place,
+        })
+    }
+
     fn max_rows(&self) -> u32 {
         // Once the parts are open: the rows the slots can lend for, a prompt read layer by
         // layer's or a lent step's.
@@ -889,6 +909,13 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         match self.flow.get() {
             Some(flow) => flow.before_step(record),
             None => Ok(()),
+        }
+    }
+
+    fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
+        if let Some(flow) = self.flow.get() {
+            let position = u32::try_from(position).unwrap_or(u32::MAX);
+            flow.lock_ngram().hint(slot, position, tokens.to_vec());
         }
     }
 

@@ -634,11 +634,10 @@ fn worth(full: &Full<'_>, download: bool) -> Vec<Level> {
 
 /// Where a drafter that is there without a download is.
 fn open_source(wanted: &Wanted, gguf: &Gguf) -> Result<Gguf, LoadError> {
-    let path = match &wanted.origin {
-        Origin::File(path) => path.as_path(),
-        _ => gguf.path(0),
-    };
-    Ok(Gguf::open(path)?)
+    match &wanted.origin {
+        Origin::File(path) => Ok(Gguf::open(path)?),
+        _ => Ok(gguf.reopen()?),
+    }
 }
 
 /// The threads that write a drafter, at the lowest priority (`quiet`) while a model may be served.
@@ -818,7 +817,7 @@ fn to_fetch(
 /// where that cannot be said (which the load then does). Looks at the disk alone.
 pub(super) fn missing(options: &LoadOptions) -> Option<String> {
     let options = names::resolve(options).ok()?;
-    let gguf = Gguf::open(&options.model).ok()?;
+    let gguf = options.open_model().ok()?;
     let missing = to_fetch(&names::dir(&options).ok()?, &options, &gguf).ok()?;
     let (wanted, single, _) = missing.first()?;
     Some(format!("the drafter {} ({})", wanted.title(), Bytes(single.file.bytes)))
@@ -829,7 +828,7 @@ pub(super) fn missing(options: &LoadOptions) -> Option<String> {
 /// where nothing is to be fetched, and where the model's own file is not there to say it.
 pub(crate) fn downloading(options: &LoadOptions) -> Vec<(&'static Single, Dir)> {
     let Ok(options) = names::resolve(options) else { return Vec::new() };
-    let (Ok(gguf), Ok(dir)) = (Gguf::open(&options.model), names::dir(&options)) else {
+    let (Ok(gguf), Ok(dir)) = (options.open_model(), names::dir(&options)) else {
         return Vec::new();
     };
     let missing = to_fetch(&dir, &options, &gguf).unwrap_or_default();

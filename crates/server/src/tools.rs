@@ -250,7 +250,8 @@ pub(crate) fn apply(
             "tools",
             "tools are not supported with this model: its chat template writes the calls of \
              tools in no form this server reads (it reads calls written as \
-             <function=NAME><parameter=KEY>VALUE</parameter></function> between tags)",
+             <function=NAME><parameter=KEY>VALUE</parameter></function> between tags, or as one \
+             JSON object {\"name\": NAME, \"arguments\": {...}} between tags)",
         ));
     };
     if request.structure.is_some() {

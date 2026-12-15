@@ -653,14 +653,25 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         self.flow.far_reach() > 0
     }
 
+    /// Waits for the rows of the n-gram table of every row of the pass, once, on a part that
+    /// holds the layer that reads them: at that layer, or before the pass pauses, because a
+    /// step between the pieces asks for its own rows.
+    fn fetch_rows(&mut self, run: &mut PassRun<B>) -> Result<(), ModelError> {
+        if run.fetched.is_none() && self.part.ngram_layer().is_some() {
+            run.fetched = Some(self.flow.await_rows()?);
+        }
+        Ok(())
+    }
+
     /// Pauses the pass `run` (between two micro-batches, or before this part's first when the
     /// device before paused it): it goes on where it stopped in a later step.
-    fn pause_pass(&mut self, run: PassRun<B>) -> Option<Logits> {
+    fn pause_pass(&mut self, mut run: PassRun<B>) -> Result<Option<Logits>, ModelError> {
+        self.fetch_rows(&mut run)?;
         self.part.pass_pause();
         self.pass_run = Some(run);
         self.paused = true;
         self.flow.pass_paused.store(true, Ordering::Release);
-        None
+        Ok(None)
     }
 
     /// Drops what this part keeps of a pass that has ended or was given up meanwhile.
@@ -734,7 +745,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             while run.received < run.micro.len() {
                 let m = run.received;
                 if !self.flow.await_parcel(m)? {
-                    return Ok(self.pause_pass(run));
+                    return self.pause_pass(run);
                 }
                 let from = step.links.receive(self.index - 1, stream)?;
                 let bytes = run.micro[m].rows as usize * self.wide as usize * 4;
@@ -748,7 +759,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         }
         let n_layers = self.part.n_layers();
         let ngram_at = self.part.ngram_layer();
-        let row_bytes = run.fetched.as_ref().map(|f| f.len() / key.rows as usize);
         let mut ran = 0usize;
         // Both devices on every layer: the exchanges of a piece with the peer are numbered by
         // the pieces in the order they run, a block of eight each (the output of a layer's
@@ -768,18 +778,22 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         step.share.fetch_max(ares_runtime::share_of(at, model_pieces), Ordering::Relaxed);
         while run.layer < n_layers {
             let i = run.layer;
+            // The rows of the n-gram table arrive while the layers before theirs compute.
+            if ngram_at == Some(i) && run.next == 0 {
+                self.fetch_rows(&mut run)?;
+            }
             while run.next < run.micro.len() {
                 let m = run.next;
                 let piece = i as u64 * micro_n + m as u64;
                 if follows {
                     if !self.flow.await_go(piece)? {
-                        return Ok(self.pause_pass(run));
+                        return self.pause_pass(run);
                     }
                 } else {
                     let pause = (budget > 0 && begun.elapsed().as_millis() >= u128::from(budget))
                         || step.asks.load(Ordering::Acquire) as u32 != asked;
                     if ran > 0 && pause {
-                        return Ok(self.pause_pass(run));
+                        return self.pause_pass(run);
                     }
                     self.flow.pass_go.store(piece + 1, Ordering::Release);
                 }
@@ -796,8 +810,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 if i == 0 {
                     self.part.splice_rows(micro.splices.clone());
                 }
-                let ngram = match (&run.fetched, row_bytes) {
-                    (Some(rows), Some(each)) if ngram_at == Some(i) => {
+                let ngram = match &run.fetched {
+                    Some(rows) if ngram_at == Some(i) => {
+                        let each = rows.len() / key.rows as usize;
                         let start = micro.first as usize * each;
                         Some(&rows[start..start + micro.rows as usize * each])
                     }
@@ -1067,12 +1082,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 picks
             }
         };
-        // The rows of the n-gram table of every row, before a step between the pieces asks
-        // for its own.
-        let fetched = match self.part.ngram_layer() {
-            Some(_) => Some(self.flow.await_rows()?),
-            None => None,
-        };
         // The checkpoints inside the pass: the row each is at and its place. What the n-gram
         // feed keeps of the sequence there goes into the place now.
         let saves: Vec<(u32, u32)> = (0..step.record.inner_saves())
@@ -1085,7 +1094,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 let position = key.pos0 as u32 + row;
                 let bytes =
                     self.flow.lock_ngram().saved_at(position, &self.inputs.tokens[..row as usize]);
-                self.resume.save_host(place, &bytes)?;
+                self.resume.save_host(key.slot, place, &bytes)?;
             }
         }
         Ok(PassRun {
@@ -1097,7 +1106,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             segments: self.inputs.segments.clone(),
             tokens: self.inputs.tokens.clone(),
             picks,
-            fetched,
+            fetched: None,
             layer: 0,
             next: 0,
             received: 0,

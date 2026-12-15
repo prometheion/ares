@@ -87,7 +87,7 @@ use super::load::{
     DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
-use crate::blocks::far::FarPool;
+use crate::blocks::far::{FarCopies, FarPool, copies};
 use crate::blocks::indexer::{self, Carry, Indexer};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use ares_gpu::Cuda;
@@ -159,6 +159,11 @@ pub struct Options {
     /// (`blocks/far.rs`, [`Part::open_far`]); the indexer's keys of every
     /// page stay in VRAM. `None`: every page is in VRAM.
     pub near_pages: Option<u32>,
+    /// The blocks of 4 cells of the far pages that each attention layer keeps copies of in
+    /// VRAM (`blocks/far/copies.rs`, #318): the blocks the indexer picks, from step to step.
+    /// 0 for none; otherwise at least [`ares_gpu::FAR_MIN_SLOTS`], and only where some pages
+    /// are far and the backend keeps such copies.
+    pub far_copies: u32,
     /// The precision of the products with the dense weights in wide steps. The
     /// server always runs [`Precision::Fast`]; the exact products are a tool of
     /// the tests.
@@ -213,6 +218,7 @@ impl Default for Options {
             cells: 4096,
             pool_pages: 0,
             near_pages: None,
+            far_copies: 0,
             precision: Precision::Fast,
             host_logits: true,
             profile: None,
@@ -266,6 +272,12 @@ impl Options {
     /// names before a driver writes it.
     pub fn near_pages(&self) -> u32 {
         self.near_pages.map_or(self.pages(), |near| near.clamp(1, self.pages()))
+    }
+
+    /// The copies of far blocks each attention layer keeps ([`Options::far_copies`]): none
+    /// where every page is near.
+    pub fn far_copies(&self) -> u32 {
+        if self.near_pages() >= self.pages() { 0 } else { self.far_copies }
     }
 }
 
@@ -493,6 +505,9 @@ struct StepPlan<B: MixtureGpu = Cuda> {
     hands: Option<Vec<ListHandOver>>,
     /// The blocks the longest row sees.
     max_blocks: u32,
+    /// Whether a row's lists can name far blocks that the K/V group keeps copies of
+    /// (`kv::Group::copies_serve`): the step resolves them before its attention.
+    far: bool,
     /// The shadow rows of the tables that rows of draft windows read from a tile's leaving point
     /// on (`kv::Shadow`, #75), to be written in front of the step.
     shadows: Vec<kv::Shadow>,
@@ -971,6 +986,26 @@ impl<B: MixtureGpu> Part<B> {
                 group.written(0, &entries);
                 group
             });
+        // The copies in VRAM of the far blocks the steps read (#318), where some pages are far.
+        let mut kv = kv;
+        if let (Some(group), Some(kernels)) = (kv.as_mut(), attention.as_ref())
+            && opts.far_copies() > 0
+            && kernels.far_blocks()
+        {
+            let geos: Vec<_> =
+                f.attention.iter().flatten().map(|at| kv_layer(&f, at).geo).collect();
+            let far_slots = opts.pages() - opts.near_pages();
+            // The counters the resolves leave for the host, read without waiting (`/metrics`).
+            let totals = B::mapped_pinned(device, geos.len() * copies::TOTALS_BYTES)?;
+            group.set_copies(FarCopies::new(
+                device,
+                ledger,
+                &format!("{label} attention layers"),
+                &geos,
+                (far_slots, opts.far_copies().max(ares_gpu::FAR_MIN_SLOTS)),
+                Some(totals),
+            )?);
+        }
         let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         let kernels = B::Kernels::load(device)?;
         let wide_state = (opts.max_rows > MAX_BATCH)
@@ -1815,12 +1850,17 @@ impl<B: MixtureGpu> Part<B> {
         let max_blocks = (last / ix.block).max(1);
         let attention = self.attention.as_ref().ok_or_else(|| invalid("no attention kernels"))?;
         let config = B::plan_config(attention, self.f.plan_config);
+        let far = env.segments.iter().any(|s| {
+            let row = (s.slot * stride) as usize;
+            let pages = (s.pos0 as u32 + s.n_rows).div_ceil(ENTRY_CELLS).min(stride) as usize;
+            self.entries.get(row..row + pages).is_some_and(|entries| kv.copies_serve(entries))
+        });
         if last <= ix.dense_limit() {
             let mut planner = B::Planner::new(geo, config, n_rows);
             kv.plan_rows(&mut planner, env.segments, &self.entries, stride);
             let plan = planner.finish();
             self.check_states(&plan)?;
-            return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new() });
+            return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new(), far });
         }
         let entries = kv.entries(&self.entries);
         // A window's rows from a tile's leaving point on read a shadow row of the tables, behind
@@ -1842,7 +1882,7 @@ impl<B: MixtureGpu> Part<B> {
         let (plan, hands) =
             <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
         self.check_states(&plan)?;
-        Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows })
+        Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows, far })
     }
 
     /// Writes the shadow rows of the step's tables (`kv::Shadow`) behind the rows of the
@@ -1913,7 +1953,7 @@ impl<B: MixtureGpu> Part<B> {
             })
             .collect();
         let plan = B::Plan::keys_only(n_rows, &rows);
-        StepPlan { plan, hands: None, max_blocks: 1, shadows: Vec::new() }
+        StepPlan { plan, hands: None, max_blocks: 1, shadows: Vec::new(), far: false }
     }
 
     /// The far slots that the sequences of the step reach: one more than the
@@ -2998,6 +3038,18 @@ impl<B: MixtureGpu> Part<B> {
     /// The K/V group of the part's attention layers.
     fn group(&self) -> Result<&kv::Group<B>, ModelError> {
         self.kv.as_ref().ok_or_else(|| invalid("no K/V group"))
+    }
+
+    /// What the copies in VRAM of the far blocks the steps read did since the part opened
+    /// (`blocks/far/copies.rs`), over its attention layers; `None` where it keeps none. Reads
+    /// the device: between steps.
+    pub fn far_counters(&self) -> Result<Option<ares_gpu::FarCounters>, ModelError> {
+        self.kv.as_ref().and_then(|group| group.copies()).map(|c| c.counters()).transpose()
+    }
+
+    /// The handle of those counters in host memory, which reads them while steps run.
+    pub(crate) fn far_totals(&self) -> Option<crate::blocks::far::FarTotals<B>> {
+        self.kv.as_ref().and_then(|group| group.copies()).and_then(|c| c.totals())
     }
 
     /// The far pool of the part's attention layers, when its options keep the

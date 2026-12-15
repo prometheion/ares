@@ -20,10 +20,13 @@ static __device__ __forceinline__ void encode_row_f32(
 // into the format in a converted entry. Draft rows are ordinary rows here; what is
 // pending is decided by the table the host builds (their entries are exact).
 //
-// k_in, v_in: [row][kv_total][D] f32, the row stride being kv_total * D.
+// k_in, v_in: [row][kv_total][D] f32, the row stride being kv_total * D. A cell written
+// into a far slot forgets the copy of its block in VRAM (`far_map`, attn_layout.cuh; null
+// without copies).
 ARES_KERNEL ares_attn_append(
     const AttnRow* rows, const float* k_in, const float* v_in, const uint32_t* tables,
-    uint8_t* exact_pool, uint8_t* conv_pool, uint8_t* far_pool, uint64_t cfg, uint32_t* status) {
+    uint8_t* exact_pool, uint8_t* conv_pool, uint8_t* far_pool, int* far_map, uint64_t cfg,
+    uint32_t* status) {
     const AttnGeo g = attn_geo(cfg);
     const int row = blockIdx.x, h = blockIdx.y;
     const int side = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -36,6 +39,9 @@ ARES_KERNEL ares_attn_append(
         if (fmt_has_mean(g.kf) || fmt_has_mean(g.vf)) {
             if (threadIdx.x == 0) atomicOr(status, ATTN_STATUS_DIRECT_MEAN);
             return;
+        }
+        if ((slot & ATTN_FAR_BIT) && far_map != nullptr && h == 0 && threadIdx.x == 0) {
+            far_map[(slot & ~ATTN_FAR_BIT) * ATTN_FAR_BLOCKS + cell / ATTN_FAR_BLOCK_CELLS] = -1;
         }
         uint8_t* head = conv_entry(conv_pool, far_pool, (uint32_t)slot, g.entry_c) + (size_t)h * g.head_c;
         const int fmt = side == 0 ? g.kf : g.vf;
@@ -128,13 +134,18 @@ struct F32Src {
 // took 0.42 ms on an RTX 4070 and 0.59 ms on an RTX 3060 for the 4 to 6 blocks of one tile of
 // the 27B's heads on a device, which the step that crosses a tile's edge waits for in every
 // attention layer. Each block computes the tile's mean (the same sums, in the same order).
+// A far slot written forgets the copies of its blocks in VRAM (`far_map`, null without them).
 ARES_KERNEL ares_attn_convert(
     const uint32_t* jobs, const uint8_t* exact_pool, uint8_t* conv_pool, uint8_t* far_pool,
-    uint64_t cfg, uint32_t* status) {
+    int* far_map, uint64_t cfg, uint32_t* status) {
     extern __shared__ float mean_s[];
     const AttnGeo g = attn_geo(cfg);
     const size_t from = jobs[2 * blockIdx.x];
     const uint32_t to = jobs[2 * blockIdx.x + 1];
+    if ((to & ATTN_FAR_BIT) && far_map != nullptr && blockIdx.y == 0 && blockIdx.z == 0 &&
+        threadIdx.x < ATTN_FAR_BLOCKS) {
+        far_map[(size_t)(to & ~ATTN_FAR_BIT) * ATTN_FAR_BLOCKS + threadIdx.x] = -1;
+    }
     const int h = blockIdx.y, side = (int)(blockIdx.z & 1);
     const uint8_t* e = exact_pool + from * g.entry_e + (size_t)h * g.head_e +
                        (size_t)side * ATTN_TILE_CELLS * 2 * g.D;

@@ -909,6 +909,7 @@ fn run_attention(
                 layer.exact_pool.ptr(),
                 layer.conv_pool.ptr(),
                 ares_cuda::DevicePtr::NULL,
+                ares_cuda::DevicePtr::NULL,
                 status.ptr(),
             )
             .unwrap();
@@ -1010,6 +1011,8 @@ fn run_attention(
                     exact_pool: layer.exact_pool.ptr(),
                     converted_pool: layer.conv_pool.ptr(),
                     far_pool: ares_cuda::DevicePtr::NULL,
+                    far_map: ares_cuda::DevicePtr::NULL,
+                    far_blocks: ares_cuda::DevicePtr::NULL,
                     q: q.ptr(),
                     gate: Some(gate.ptr()),
                     out: heads.values(),

@@ -6,7 +6,7 @@
 use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
 use ares_runtime::ModelError;
-use ares_runtime::expert_store::StoreConfig;
+use ares_runtime::expert_store::{StoreConfig, cut_pools};
 
 use super::super::feed::{Layout, read_block};
 use super::super::options::ModelOptions;
@@ -38,7 +38,10 @@ pub fn step_rows<B: MixtureGpu>(
     devices: &[B::Device],
     opts: &Options,
 ) -> Result<u32, OpenError> {
-    let total: Vec<u64> = devices.iter().map(|d| B::memory_limit(d)).collect();
+    let total: Vec<(u64, u64)> = devices
+        .iter()
+        .map(|d| (B::memory_limit(d), ares_gpu::Device::max_buffer_bytes(d)))
+        .collect();
     step_rows_for(&Config::from_gguf(gguf)?.mixture_only()?, &total, opts)
 }
 
@@ -52,9 +55,15 @@ pub fn memory_of(total: u64, limit: Option<ares_cuda::vram::VramLimit>) -> u64 {
     }
 }
 
-/// [`step_rows`] on devices that are not open: `total` is the memory each has.
-pub fn step_rows_for(config: &Config, total: &[u64], opts: &Options) -> Result<u32, OpenError> {
-    let room = total.iter().map(|bytes| bytes / 32).min().unwrap_or(0);
+/// [`step_rows`] on devices that are not open: `total` is the memory each has and the most bytes
+/// of one buffer it makes. The step's scratch is one buffer, so it stays under the largest
+/// (#322).
+pub fn step_rows_for(
+    config: &Config,
+    total: &[(u64, u64)],
+    opts: &Options,
+) -> Result<u32, OpenError> {
+    let room = total.iter().map(|(bytes, largest)| (bytes / 32).min(*largest)).min().unwrap_or(0);
     let mut rows = WIDE_ROWS;
     while rows > MAX_BATCH {
         let opts = Options { max_rows: rows, ..opts.clone() };
@@ -228,24 +237,22 @@ pub fn batch_rows<B: MixtureGpu>(
     // A layer keeps a row's picks while a loan runs (`ExpertStore::scratch_floor`); a store
     // without the CPU half (`Serve::Stream`) keeps a step's, which this does not count.
     let floor = config.experts().used as u64;
-    // Per device: the bytes of a slot of each of its layers, and of the
-    // layers of each of its pools (slots of one size), the largest first: a
-    // loan takes a piece of each.
-    let rounds: Vec<(u64, Vec<u64>)> = (0..devices.len())
+    // Per device: the bytes of a slot of each of its layers, and the slot size and the layers
+    // of each slot size: a loan takes a piece of each pool, and the layers of one size are cut
+    // into pools under the device's largest buffer (`expert_store::cut_pools`, #322).
+    let rounds: Vec<(u64, Vec<(u64, usize)>)> = (0..devices.len())
         .map(|d| {
-            let mut sizes: Vec<(u64, u64)> = Vec::new();
+            let mut sizes: Vec<(u64, usize)> = Vec::new();
             for spec in layout.specs.iter().filter(|s| s.device == d && !s.drafter) {
                 match sizes.iter_mut().find(|(size, _)| *size == spec.slot_bytes) {
-                    Some((_, sum)) => *sum += spec.slot_bytes,
-                    None => sizes.push((spec.slot_bytes, spec.slot_bytes)),
+                    Some((_, n)) => *n += 1,
+                    None => sizes.push((spec.slot_bytes, 1)),
                 }
             }
-            let all = sizes.iter().map(|(_, sum)| sum).sum();
-            let mut pools: Vec<u64> = sizes.iter().map(|(_, sum)| *sum).collect();
-            pools.sort_unstable_by(|a, b| b.cmp(a));
-            (all, pools)
+            (sizes.iter().map(|(size, n)| size * *n as u64).sum(), sizes)
         })
         .collect();
+    let largest: Vec<u64> = devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
     // Per device: its multiprocessors and the planner's configuration a frame there is sized for.
     let plans = devices
         .iter()
@@ -274,14 +281,30 @@ pub fn batch_rows<B: MixtureGpu>(
             let extra = f.step_bytes(&wide).saturating_sub(g.step_bytes(&narrow)) + lanes;
             let pool = u64::from(pages) * page_bytes.get(d).copied().unwrap_or(0);
             let room = plan.slots.saturating_sub(pool + extra);
-            let (all, pools) = &rounds[d];
-            let per_layer = (room / (*all).max(1)).saturating_sub(floor);
-            let pieces: Vec<u64> = pools.iter().map(|sum| per_layer * sum / 10 * 9).collect();
+            let (all, sizes) = &rounds[d];
+            let pieces = lend_pieces(room / (*all).max(1), floor, sizes, largest[d]);
             Frame::new_for(&config, &wide, &shape, mp, &pieces, planner)
                 .is_ok_and(|f| f.lent_pieces().is_some())
         });
         Ok(fits)
     })
+}
+
+/// What each pool of a device lends, the largest first, where each of its layers has `slots`
+/// slots and keeps `floor` of them during a loan: the layers of each slot size in `sizes` (the
+/// size and the layers of it) are cut into pools under `largest` bytes as the store cuts them
+/// ([`cut_pools`]), and a tenth of each piece is left for what the store's plan takes besides.
+fn lend_pieces(slots: u64, floor: u64, sizes: &[(u64, usize)], largest: u64) -> Vec<u64> {
+    let mut pieces = Vec::new();
+    for (stride, layers) in sizes {
+        let mut counts = vec![usize::try_from(slots).unwrap_or(usize::MAX); *layers];
+        for pool in cut_pools(*stride, &mut counts, largest) {
+            let lent: u64 = pool.iter().map(|i| (counts[*i] as u64).saturating_sub(floor)).sum();
+            pieces.push(lent * stride / 10 * 9);
+        }
+    }
+    pieces.sort_unstable_by(|a, b| b.cmp(a));
+    pieces
 }
 
 /// Where the layers of the model in `gguf` would go on `devices` with `opts`,
@@ -431,5 +454,25 @@ mod memory_tests {
         assert_eq!(memory_of(12 * GIB, Some(VramLimit::Cap(16 * GIB))), 12 * GIB);
         // A reserve for other programs is no smaller card.
         assert_eq!(memory_of(12 * GIB, Some(VramLimit::Reserve(GIB))), 12 * GIB);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 35B's 40 layers of slots of 1231904 bytes, 243 slots each (12 GiB on a 16 GB card):
+    /// one piece without a limit, three under RADV's largest buffer of 4 GiB, which lend as
+    /// much in all (#322).
+    #[test]
+    fn the_lend_pieces_follow_the_pools_cut_by_the_largest_buffer() {
+        let sizes = [(1_231_904u64, 40usize)];
+        let one = lend_pieces(243, 8, &sizes, u64::MAX);
+        assert_eq!(one.len(), 1);
+        let cut = lend_pieces(243, 8, &sizes, 4_294_967_292);
+        assert_eq!(cut.len(), 3);
+        assert!(cut.windows(2).all(|w| w[0] >= w[1]));
+        let sum: u64 = cut.iter().sum();
+        assert!(one[0] - sum < 3 * 10, "{} against {sum}", one[0]);
     }
 }

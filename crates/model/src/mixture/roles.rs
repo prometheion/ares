@@ -341,7 +341,7 @@ pub(super) fn trial<B: MixtureGpu>(
         ..part.clone()
     };
     let route = B::route_between(devices)?;
-    let mapped = Gguf::open(gguf.path(0)).map_err(|e| Error::Invalid(e.to_string()))?;
+    let mapped = gguf.reopen().map_err(|e| Error::Invalid(e.to_string()))?;
     let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
     let mut times = Vec::with_capacity(choices.len());
     let mut refused = Vec::new();
