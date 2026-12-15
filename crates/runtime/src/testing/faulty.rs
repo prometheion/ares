@@ -173,6 +173,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.pauses_wide_steps()
     }
 
+    fn passes_read_the_drive(&self) -> bool {
+        self.inner.passes_read_the_drive()
+    }
+
     fn pinned_ram(&self) -> u64 {
         self.inner.pinned_ram()
     }

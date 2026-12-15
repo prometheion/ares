@@ -160,6 +160,9 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     /// The most rows of a prompt read layer by layer, once the parts are open: what the
     /// expert slots can lend for its kept rows, at most `opts.pass_rows`; 0 for none.
     pass_span: OnceLock<u32>,
+    /// Whether the tiers lack a place for some expert of the model's layers, once the store is
+    /// made: a pass then reads experts from the drive ([`places_for_every_expert`]).
+    drive_passes: OnceLock<bool>,
     /// The order of the output head's rows and the draft head's rows, which
     /// every drafter reads (`blocks/head.rs`).
     view: HeadView,
@@ -285,6 +288,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             rows,
             lone_rows: OnceLock::new(),
             pass_span: OnceLock::new(),
+            drive_passes: OnceLock::new(),
             view: HeadView::new(config_vocab, config_vocab, None).map_err(OpenError::Choice)?,
             gone: DropLatch::new(),
         })
@@ -816,6 +820,10 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.pass_span.get().is_some_and(|&span| span > 0)
     }
 
+    fn passes_read_the_drive(&self) -> bool {
+        self.drive_passes.get().is_some_and(|&drive| drive)
+    }
+
     fn pinned_ram(&self) -> u64 {
         // The MTP block reads the embedding row of a drafted token from page-locked RAM.
         let kept = match self.mtp {
@@ -987,6 +995,23 @@ fn experts_outside(
         .sum::<usize>() as u64
 }
 
+/// Whether the tiers start with a place for every expert of the model's layers: `layers` are
+/// the store's layers of the model, `per_layer` of them for each layer of the model (one per
+/// device when the devices share every layer), and `slots(at)` the slots store layer `at`
+/// starts with in VRAM and in RAM. Else a pass of a prompt reads experts from the drive
+/// ([`Model::passes_read_the_drive`]).
+fn places_for_every_expert(
+    layers: &[usize],
+    per_layer: usize,
+    n_experts: u32,
+    slots: impl Fn(usize) -> (usize, usize),
+) -> bool {
+    layers.chunks(per_layer.max(1)).all(|group| {
+        let places: usize = group.iter().map(|at| slots(*at)).map(|(vram, ram)| vram + ram).sum();
+        places >= n_experts as usize
+    })
+}
+
 #[cfg(test)]
 mod tests {
     /// Two devices that share every layer hold their own experts of it, each in a store layer
@@ -1003,5 +1028,19 @@ mod tests {
         assert_eq!(super::experts_outside(&[0, 1, 2, 3], 2, 4, holds), 2);
         // One store layer a layer: each counts on its own.
         assert_eq!(super::experts_outside(&[0, 1], 1, 4, holds), 2 + 3);
+    }
+
+    /// A layer has a place for every expert when its store layers' slots in VRAM and RAM
+    /// together reach its experts; one layer short is enough for passes to read the drive.
+    #[test]
+    fn the_tiers_place_every_expert_only_when_every_layer_has_room() {
+        // Two layers of 8 experts on two devices: store layers 0 and 1 are the first layer's.
+        let even = |_: usize| (3, 1);
+        assert!(super::places_for_every_expert(&[0, 1, 2, 3], 2, 8, even));
+        let short = |at: usize| if at == 3 { (2, 1) } else { (3, 1) };
+        assert!(!super::places_for_every_expert(&[0, 1, 2, 3], 2, 8, short));
+        // One store layer a layer: each must hold all 8 on its own.
+        assert!(!super::places_for_every_expert(&[0, 1], 1, 8, even));
+        assert!(super::places_for_every_expert(&[0, 1], 1, 4, even));
     }
 }

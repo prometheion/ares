@@ -267,7 +267,14 @@ every other request waiting for seconds.
     32 768 and 921. The pass of 921 rows brought every expert as a wide one does and held the
     device for its CPU share (1.9 s of the prompt's 17.6 s on an RTX 4070), and the loan of the
     wider pass evicted twice the experts (#304, #248;
-    `a_prompt_longer_than_a_pass_is_read_in_passes_of_equal_rows`).
+    `a_prompt_longer_than_a_pass_is_read_in_passes_of_equal_rows`). Only where the tiers start
+    with a place for every expert of each layer (`places_for_every_expert`, the store's slots in
+    VRAM and RAM): else every pass reads the experts its rows pick from the drive, and the model
+    says so (`Model::passes_read_the_drive`), so the prompt is cut at the widest pass, whose
+    short last pass picks fewer. Flash-Next's 33 678-token prompt on an RTX 4070 at `--ram 16G`
+    read 119 GiB from the drive in two passes of 16 839 rows and took 104 s, against 101 GiB and
+    90 s cut at 32 768 (`a_prompt_whose_passes_read_the_drive_is_cut_at_the_widest_pass`). The
+    load's log names the cut ("the tiers hold a place for every expert" or "lack").
 - *Interruptible.* Before every micro-batch but a step's first, the pass may **pause**
   (`DeviceModel::paused`, `StepOutput::paused`): when the engine was asked something since the
   conductor last took its commands (`StepContext::asks`, raised on every request and cancellation),

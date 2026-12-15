@@ -771,6 +771,18 @@ pub trait Model: Send + Sync + 'static {
         false
     }
 
+    /// Whether a step of one prompt wider than [`Model::own_rows`] reads weights from the
+    /// drive: the tiers in VRAM and RAM lack a place for some expert. Each such step then
+    /// reads every expert its rows pick that no tier holds, so the conductor cuts a prompt
+    /// longer than a step at the widest step, and the last step's few rows pick fewer
+    /// experts; where every expert has a place it reads the prompt in steps of equal rows
+    /// (Flash-Next's prompt of 33 678 tokens on an RTX 4070 read 101 GiB from the drive in
+    /// steps of 32 768 and 910 rows and took 90 s, in two of 16 839 rows 119 GiB and 104 s).
+    /// The default reads nothing from the drive.
+    fn passes_read_the_drive(&self) -> bool {
+        false
+    }
+
     /// The page-locked RAM the model's device parts hold besides what the
     /// runtime books for the step record and the read-back (the buffers a
     /// step needs, whatever the cache of checkpoints or a tier of experts
