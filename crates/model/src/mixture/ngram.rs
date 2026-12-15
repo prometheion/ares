@@ -21,17 +21,18 @@ pub(super) fn saved_bytes(ngram: Option<&Ngram>) -> u64 {
     ngram.map_or(0, |g| 8 + 4 * g.ngram_size.saturating_sub(1) as u64)
 }
 
-/// The most bytes the feed of a model with the n-gram block `ngram` holds besides its cache of
+/// The most bytes the feed of a model with the n-gram block `ngram` holds with a cache of
 /// `cache` bytes, for steps of at most `tokens` tokens: its reader's buffers and cache
-/// ([`RowReader::most_bytes`]) and the rows of the step's gathers, the rest of one and those
-/// read ahead, each with the table rows it was asked for. Ordinary memory, which the engine's
-/// limit counts as memory it needs to run (#343: the gathers of a prompt's passes held up to
-/// 6 GiB beside `--ram`).
+/// ([`RowReader::most_bytes`]) and the rows of the gathers, each with the table rows it was
+/// asked for: the step's (its gather and the rest of one, at most a step's rows together) and
+/// those read ahead. A gather given up reads nothing more and keeps no rows. Ordinary memory,
+/// which the engine's limit counts as memory it needs to run (#343: the gathers of a prompt's
+/// passes held up to 6 GiB beside `--ram`).
 pub(super) fn most_bytes(ngram: Option<&Ngram>, cache: usize, tokens: u32) -> u64 {
     let Some(g) = ngram else { return 0 };
     let row_bytes = g.table_type.bytes_for(g.row_dim as u64).unwrap_or(0) as usize;
     let rows = tokens as usize * g.n_heads();
-    let gathers = 2 + AHEAD_KEPT;
+    let gathers = 1 + AHEAD_KEPT;
     RowReader::most_bytes(row_bytes, cache, gathers, rows) + (gathers * rows * 8) as u64
 }
 
@@ -628,9 +629,9 @@ mod tests {
         assert_eq!(most_bytes(None, 16 << 20, 32768), 0);
         let rows = 32768 * 16u64;
         let bytes = most_bytes(Some(&ngram), 16 << 20, 32768);
-        let gathers = 2 + AHEAD_KEPT as u64;
+        let gathers = 1 + AHEAD_KEPT as u64;
         assert!(bytes > (16 << 20) + ares_io::READ_WINDOW as u64 + gathers * rows * 136);
-        assert!(bytes < 1 << 30, "{bytes}");
+        assert!(bytes < 400 << 20, "{bytes}");
         // A step of one token holds little beside the cache and the window.
         let one = most_bytes(Some(&ngram), 16 << 20, 1);
         assert!(one < (16 << 20) + ares_io::READ_WINDOW as u64 + (2 << 20), "{one}");
