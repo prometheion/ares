@@ -96,6 +96,78 @@ RMS behind), and the answers go on sane. So neither engine is the reference up t
 llama.cpp parts from it at fewer tokens of fewer answers here, but its English answer parts at
 the same four tokens as the device's runtime answer.
 
+## The drift is the kernels' rounding (2026-12-15, branch `model/miss-path`, #183)
+
+**What changed since 2026-12-06.** The file's second part is now the n-gram table in Q8_0
+(hardlinked in place 2026-12-12; it was IQ4_NL). With it the reference itself starts the English
+sky answer with "Sun" (29108, as the device did) and the hash table answer with "A hash table
+is": its answers (`the_reference_answers_in_german_and_in_english`, 19 s each) are "Das
+Sonnenlicht, das die Erdatmosphäre erreicht, besteht aus allen Farben des sichtbaren Spektrums,
+...", "Sunlight reaching Earth's atmosphere contains all colors of the visible spectrum, ..." and
+"A hash table is a data structure that stores key-value pairs by using a hash function ...".
+
+**A reference that rounds as the kernels do.** `Reference::round_activations(&[RoundedPart])`
+multiplies the quantized matrices of the named parts with their input rounded as
+`ares_quant::act` rounds it for the decode kernels (int8 codes, a scale per 32 values; the routed
+experts in every type, as `EngExpertFloat` does), and `RoundedPart::Cache` keeps K and V as a
+`q8` cache gives them back. The stream mixers, the n-gram block's projections, the routers and
+the indexer's projections (BF16 in this file) multiply exact values on the device too and are
+not rounded. Against the exact reference, the English question's prompt (34 tokens) in one
+window on the CPU (`qwen4exp_35b`, `rounded_activations_against_the_exact_reference`, load 25 to
+45): the residual's relative RMS difference after layers 0 to 39, each layer reading the rounded
+reference's own residual, and one layer alone fed the exact input:
+
+| Rounded | after 0 | 7 | 15 | 19 | 23 | 31 | 39 | one layer alone, worst | last row's logits |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| every part with the cache | 0.012 | 0.019 | 0.024 | 0.042 | 0.076 | 0.081 | 0.198 | 1.2e-2 | 0.168 |
+| every part but the cache | 0.012 | 0.018 | 0.024 | 0.042 | 0.071 | 0.083 | 0.229 | 1.2e-2 | 0.112 |
+| attention projections | 0.000 | 0.003 | 0.010 | 0.015 | 0.028 | 0.033 | 0.025 | 4.9e-3 | 0.096 |
+| recurrent projections | 0.011 | 0.017 | 0.020 | 0.032 | 0.056 | 0.068 | 0.097 | 1.1e-2 | 0.195 |
+| routed experts | 0.004 | 0.008 | 0.016 | 0.031 | 0.052 | 0.062 | 0.086 | 7.6e-3 | 0.162 |
+| shared expert | 0.002 | 0.009 | 0.012 | 0.016 | 0.035 | 0.043 | 0.066 | 1.8e-3 | 0.061 |
+| K and V in q8 | 0.000 | 0.006 | 0.011 | 0.015 | 0.032 | 0.039 | 0.059 | 3.2e-3 | 0.052 |
+| head | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0.006 |
+| indexer projections (BF16) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The rounding alone carries the residual as far over the 40 layers as the device went on
+2026-12-06 (0.21 after layer 39 in steps of eight rows), from a difference of one layer alone
+(1.2e-2) of the size of the device's (1.5e-2). Every part's rounding alone grows several times
+over the layers; the last row's token stays the reference's here.
+
+**The rounded reference's answers judged by the exact one** (48 tokens each, `ARES_TEST_ROUNDED_ANSWERS`,
+then `answers_of_an_engine_are_the_references_up_to_near_ties`): German "Wenn Sonnenlicht in die
+Erdatmosphäre einfällt, werden die kurzen Wellenlängen des blauen Lichts viel stärker von den
+Gasmolekülen in der Luft gestreut (Rayleigh-Streuung) als die längeren" (token 0 a near tie,
+0.086 of the RMS behind), English "Sunlight reaching Earth's atmosphere is scattered by gas
+molecules ..." (token 6 " is" 0.401 behind " contains", token 35 0.282), hash table "A hash table
+is a data structure that stores key-value pairs and uses ..." (tokens 12 and 47, 0.185 and 0.198).
+**The arithmetic of the kernels, done exactly on the CPU, fails the near-tie judge as the engines
+did**: 4 of 144 tokens beyond a near tie, the furthest 0.401 (llama.cpp 6 of 144 at 0.709, Ares
+through the server 11 of 339 at 0.976, both with the IQ4_NL table). The near-tie bound is one
+step's error; a token read after a prompt and an answer of rounded layers moves further.
+
+**The device against the rounded reference, layer by layer** (`qwen4exp_device`,
+`every_layer_of_a_real_model_against_the_reference` with `ARES_TEST_LAYER_STEPS=eight` and
+`ARES_TEST_REFERENCE_ROUNDED=1`, every layer fed the reference's input, every miss uploaded, the
+RTX 4070; 08:12 to 09:29, loads 1.4 to 20): the worst relative RMS difference of a layer of each
+kind:
+
+| Steps of eight rows against | recurrent core | attention core | experts, rows with the reference's picks (recurrent / attention layers) | rows with the reference's experts | last row's logits |
+| --- | --- | --- | --- | --- | --- |
+| the exact reference | 1.52e-2 | 2.73e-2 | 2.02e-2 / 1.82e-2 | 1301 of 1360 | 8.9e-3 |
+| the reference rounding the products, K and V exact | 1.35e-3 | 2.50e-2 | 1.05e-2 / 2.12e-2 | 1345 of 1360 | 9.3e-3 |
+| the reference rounding the products and K and V | 1.61e-3 | 7.78e-3 | 7.08e-3 / 1.29e-2 | 1354 of 1360 | 6.8e-3 |
+| K and V in f16 on the device (`ARES_TEST_KV=f16`), the reference rounding the products | 1.35e-3 | 7.71e-3 | 1.05e-2 / 1.32e-2 | 1359 of 1360 | 8.5e-3 |
+
+Held to the arithmetic it does, every part of the device is within 1.3e-2 of it, the recurrent
+layers ten times closer than to the exact reference and the attention layers' core (once the
+cache's `q8` is counted) three and a half times; what is left is the order of the f16 steps
+inside attention and the experts' hidden values. **No part drifts beyond its rounding**: the
+drift over the layers and the answers that leave the near ties are the 35B's sensitivity to the
+8-bit activations and the `q8` cache, which llama.cpp's CPU build shares. More precision (f16
+activations in the decode kernels, K and V in f16) is the only lever, at a cost in speed and
+VRAM; that the weak multilingual output is the model's stands (the owner's note).
+
 ## The MTP block (2026-12-06)
 
 The reference on the hash table answer (`the_mtp_block_guesses_what_the_trunk_writes`, 48

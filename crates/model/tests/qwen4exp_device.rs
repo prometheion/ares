@@ -742,6 +742,210 @@ fn the_second_devices_role_is_remembered_between_loads() {
     assert_eq!(trial_of(&opts).memory, RoleMemory::None);
 }
 
+/// Two devices that share every layer give every expert the same owner at two loads between
+/// which a buffer of 1 GiB on the second took memory that was free at the first (#167): the
+/// share of the experts follows the room each device would have with nothing else on it, not
+/// the free memory. (Two devices only.)
+#[test]
+fn the_experts_owners_do_not_follow_the_free_vram() {
+    let Some(devices) = devices() else { return };
+    if devices.len() != 2 {
+        eprintln!("skipped: two devices");
+        return;
+    }
+    let synthetic = model(5);
+    let gguf = open("owners-kept", &synthetic.bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let mut opts = options(2, c.n_layer, CacheFormat::Q8);
+    opts.model.spread =
+        Spread::Tensor { mixer: Some(0), core_share: Some(0.5), shared_on_mixer: Some(false) };
+    opts.model.bounds = None;
+    let owners = || {
+        let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
+        let placement = session.placement();
+        let share = placement.tensor.as_ref().expect("both devices on every layer").expert_share.clone();
+        (share, placement.owners(&c))
+    };
+    let first = owners();
+    let held = ares_cuda::DeviceBuffer::new(&devices[1], 1 << 30).unwrap();
+    let second = owners();
+    drop(held);
+    eprintln!("  the shares of the experts {:?} and {:?}", first.0, second.0);
+    assert_eq!(first, second);
+}
+
+/// What every layer of a step gave, for [`picks_that_are_not_the_references_are_near_ties`]:
+/// the residual after it, the output of its core and the experts each row picked. The layers
+/// read the device's own residual, as in a run.
+#[derive(Default)]
+struct Chain {
+    residuals: Vec<Vec<f32>>,
+    cores: Vec<Vec<f32>>,
+    picks: Vec<Vec<Vec<u32>>>,
+}
+
+impl Probe for Chain {
+    fn before(&mut self, _layer: usize) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn after(&mut self, _layer: usize, out: LayerOut<'_>) {
+        self.residuals.push(out.residual.to_vec());
+        self.cores.push(out.core.to_vec());
+        self.picks.push(out.picks);
+    }
+}
+
+/// The router's logits of one row sorted down, and their RMS.
+fn sorted_logits(logits: &[f32]) -> (Vec<f32>, f64) {
+    let mut sorted = logits.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let rms = (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64)
+        .sqrt();
+    (sorted, rms.max(1e-30))
+}
+
+/// #168: the made-up models of `models_of_other_expert_types_answer_as_the_reference_in_every_
+/// placement` read the runtime's prompt of 200 rows on one device in steps of 64 rows (the
+/// many-row kernels) and of eight (the decode kernels), every layer reading the device's own
+/// residual, every miss uploaded. Where a row of a layer picks other experts than the
+/// reference, the reference's router is run on what the device computed in front of it (its
+/// residual entering the layer and its core's output): the device's picks must be that
+/// router's up to a near tie of its own logits (a kernel that computed the layer wrongly would
+/// pick against them). Prints, per model and steps, how many rows of layers part from the
+/// reference, the first such, the margin of the reference's own logits there (the k-th
+/// largest less the next, of their RMS) and how far the device's input to the router lies
+/// from the reference's there: a small margin at an input that drifted by more is a near tie
+/// of the router, which the judge of one step's error does not allow for.
+#[test]
+fn picks_that_are_not_the_references_are_near_ties() {
+    let Some(devices) = devices() else { return };
+    let devices = devices[..1].to_vec();
+    let prompt: Vec<u32> =
+        Shape::small().tokens(200, 5).into_iter().map(|t| t % 80 + 10).collect();
+    let n = prompt.len();
+    for (gate_ty, down_ty) in [(GgmlType::Q4_K, GgmlType::Q8_0), (GgmlType::BF16, GgmlType::Q4_0)]
+    {
+        let mut synthetic = model(1);
+        synthetic.shape.n_expert = 48;
+        synthetic.shape.expert_ff = (down_ty.block_values() as usize).max(64);
+        let gguf =
+            open(&format!("picks-{gate_ty}-{down_ty}"), &synthetic.bytes_with_experts(gate_ty, down_ty));
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let reference = Reference::new(&c, &w);
+        let mut recorder = Recorder::default();
+        let window = reference
+            .window_observed(&SequenceState::new(&c), &prompt, LogitRows::None, &mut recorder)
+            .unwrap();
+        let k = c.experts().used;
+        let n_embd = c.n_embd;
+        let mut embedding = Vec::with_capacity(n * c.wide());
+        for &token in &prompt {
+            let mut row = vec![0.0f32; n_embd];
+            w.token_embd.decode_row(token as usize, &mut row);
+            for _ in 0..c.n_stream {
+                embedding.extend_from_slice(&row);
+            }
+        }
+        let ngram_layer = c.ngram.as_ref().map(|g| g.layer);
+        for (name, step) in [("steps of 64 rows", 64), ("steps of eight rows", 8)] {
+            let mut opts = options(1, c.n_layer, CacheFormat::Q8);
+            opts.model.serve = Serve::Stream;
+            opts.model.part.max_rows = 64;
+            opts.model.part.cells = 512;
+            let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+            session.fill(&mut |_| Vec::new()).unwrap();
+            // Per layer the device's residual, core output and picks of every row.
+            let mut chain =
+                vec![(Vec::new(), Vec::new(), Vec::<Vec<u32>>::new()); c.n_layer];
+            for at in (0..n).step_by(step) {
+                let tokens = &prompt[at..(at + step).min(n)];
+                let mut probe = Chain::default();
+                session
+                    .step_probed(
+                        &[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }],
+                        &mut probe,
+                    )
+                    .unwrap();
+                for (layer, kept) in chain.iter_mut().enumerate() {
+                    kept.0.extend_from_slice(&probe.residuals[layer]);
+                    kept.1.extend_from_slice(&probe.cores[layer]);
+                    kept.2.extend(probe.picks[layer].iter().cloned());
+                }
+            }
+            let (mut parted, mut first, mut against) = (0, None, Vec::new());
+            let mut margins = Vec::new();
+            for layer in 0..c.n_layer {
+                let picks = &chain[layer].2;
+                let parts: Vec<usize> = (0..n)
+                    .filter(|&row| {
+                        let mut got = picks[row].clone();
+                        let mut want = recorder.routing[&(layer, row)].0.clone();
+                        got.sort_unstable();
+                        want.sort_unstable();
+                        got != want
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                parted += parts.len();
+                // The reference's router on the reference's input, and on the device's.
+                let m_want = recorder.tensor_of(Some(layer), "ffn_in").unwrap();
+                let want_logits = reference.router_logits(layer, m_want, n);
+                let own = (Some(layer) != ngram_layer).then(|| {
+                    let input = if layer == 0 { &embedding } else { &chain[layer - 1].0 };
+                    let mid = reference.after_core(layer, input, &chain[layer].1, n);
+                    let m = reference.expert_input(layer, &mid, n);
+                    (reference.router_logits(layer, &m, n), m)
+                });
+                let e = c.experts().count;
+                for &row in &parts {
+                    let logits = &want_logits[row * e..(row + 1) * e];
+                    let (sorted, rms) = sorted_logits(logits);
+                    let margin = f64::from(sorted[k - 1] - sorted[k]) / rms;
+                    let mut drift = f64::NAN;
+                    if let Some((own_logits, m)) = &own {
+                        let own_row = &own_logits[row * e..(row + 1) * e];
+                        let (own_sorted, own_rms) = sorted_logits(own_row);
+                        // The device's lowest pick against the k-th largest of its own logits.
+                        let lowest = chain[layer].2[row]
+                            .iter()
+                            .map(|&id| own_row[id as usize])
+                            .fold(f32::MAX, f32::min);
+                        let gap = f64::from(own_sorted[k - 1] - lowest) / own_rms;
+                        against.push(gap);
+                        let at = row * n_embd..(row + 1) * n_embd;
+                        drift = rel_rms(&m[at.clone()], &m_want[at]);
+                    }
+                    margins.push(margin);
+                    first.get_or_insert((layer, row, margin, drift));
+                }
+            }
+            margins.sort_by(f64::total_cmp);
+            against.sort_by(f64::total_cmp);
+            eprintln!(
+                "PICKS {gate_ty} and {down_ty}, {name}: {parted} of {} rows of layers pick other \
+                 experts than the reference; the first (layer, row, the reference's margin, the \
+                 router input's drift) {first:?}; the reference's margins there: median {:.3}, \
+                 largest {:.3}; the device's picks behind its own router's by at most {:.2e} of \
+                 the RMS",
+                n * c.n_layer,
+                margins.get(margins.len() / 2).copied().unwrap_or(0.0),
+                margins.last().copied().unwrap_or(0.0),
+                against.last().copied().unwrap_or(0.0),
+            );
+            assert!(window.trunk_out.iter().all(|v| v.is_finite()));
+            assert!(
+                against.last().is_none_or(|gap| *gap < 1e-2),
+                "{gate_ty} and {down_ty}, {name}: a pick against the router's own logits"
+            );
+        }
+    }
+}
+
 /// The slices of a prompt of 9, 64 and 256 rows run on the many-row kernels, with half of
 /// every layer's experts without a slot, and what follows them (a step of a few rows and
 /// single tokens) continues from the state they left. The dense products take int8
@@ -2230,7 +2434,11 @@ fn pruning_touches_only_what_the_file_alone_holds() {
 /// every layer reads the device's own residual and nothing is asserted: the differences add up
 /// as in a run (after the last layer 21 % for the 35B in steps of eight rows, 12 % in a wide
 /// step; Flash-Next 6.5 % and 2.5 %). With `ARES_TEST_REFERENCE_ROUNDED=1` the reference rounds
-/// the activations of its quantized products as the decode kernels do (#183).
+/// the activations of its quantized products and its keys and values as the decode kernels and
+/// the `q8` cache do (#183; 2026-12-15, the 35B in steps of eight rows: recurrent core 1.6e-3,
+/// attention core 7.8e-3, experts 1.3e-2, 1354 of 1360 rows with the reference's experts);
+/// `ARES_TEST_KV=f16` keeps K and V in f16 on the device and in the reference, and
+/// `ARES_TEST_SERVE=cpu` has the CPU compute every expert.
 #[test]
 fn every_layer_of_a_real_model_against_the_reference() {
     let Some(devices) = devices() else { return };
@@ -2247,12 +2455,14 @@ fn every_layer_of_a_real_model_against_the_reference() {
         // `ARES_TEST_REFERENCE_ROUNDED=1` holds the device to a reference that rounds the
         // activations of every quantized product as the integer weight kernels do (#183): what
         // is left in steps of eight rows is the device's error beyond that rounding.
+        // (With `ARES_TEST_KV=f16` the reference keeps its keys and values as they are.)
         let rounded = std::env::var("ARES_TEST_REFERENCE_ROUNDED").is_ok_and(|v| v == "1");
-        let reference = Reference::new(&c, &w).round_activations(if rounded {
-            &ares_model::qwen4exp::RoundedPart::ALL
-        } else {
-            &[]
-        });
+        let f16_kv = std::env::var("ARES_TEST_KV").is_ok_and(|v| v == "f16");
+        let parts: Vec<_> = ares_model::qwen4exp::RoundedPart::ALL
+            .into_iter()
+            .filter(|part| rounded && !(f16_kv && *part == ares_model::qwen4exp::RoundedPart::Cache))
+            .collect();
+        let reference = Reference::new(&c, &w).round_activations(&parts);
         let tokenizer = ares_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
         let options = ares_tokenizer::ChatOptions {
             add_generation_prompt: true,
@@ -2280,7 +2490,13 @@ fn every_layer_of_a_real_model_against_the_reference() {
                 continue;
             }
             let mut opts = options_of_real(devices.len(), c.n_layer);
-            opts.model.serve = Serve::Stream;
+            // `ARES_TEST_SERVE=cpu`: the CPU computes every expert (none has a slot), #183.
+            if std::env::var("ARES_TEST_SERVE").is_ok_and(|v| v == "cpu") {
+                opts.model.serve = Serve::Cpu;
+                opts.model.in_ram = InRam::Never;
+            } else {
+                opts.model.serve = Serve::Stream;
+            }
             let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
             session.fill(&mut |_| Vec::new()).unwrap();
             let mut state = SequenceState::new(&c);
@@ -2379,7 +2595,13 @@ fn every_layer_of_a_real_model_against_the_reference() {
 /// The options of a real model on `devices` devices: the slots its sizes give, a RAM tier of
 /// 2 GiB, and the misses from the file.
 fn options_of_real(devices: usize, n_layer: usize) -> SessionOptions {
-    let mut opts = options(devices, n_layer, CacheFormat::Q8);
+    // `ARES_TEST_KV=f16` keeps K and V in f16 instead of q8 (#183: what the cache's rounding
+    // adds to the attention layers).
+    let kv = match std::env::var("ARES_TEST_KV").as_deref() {
+        Ok("f16") => CacheFormat::F16,
+        _ => CacheFormat::Q8,
+    };
+    let mut opts = options(devices, n_layer, kv);
     opts.model.reserve = None;
     opts.model.cpu_workers = None;
     opts.model.part.max_rows = 256;
