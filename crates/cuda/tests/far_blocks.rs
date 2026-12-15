@@ -173,19 +173,18 @@ impl Copies {
     /// The counters in the state, which the host's mirror must have too once the stream is idle.
     fn counters(&self) -> FarCounters {
         let counters = FarCounters::from_bytes(&download(&self.state, FarCounters::BYTES));
-        let words: Vec<u64> = self
-            .totals
-            .chunks_exact(8)
-            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
-            .collect();
+        let words: Vec<u64> =
+            self.totals.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
         assert_eq!(FarCounters::from_totals(words.try_into().unwrap()), counters, "the mirror");
         counters
     }
 
     fn map(&self) -> Vec<i32> {
         download(&self.map, (FarBlocks::map_bytes(TILES)) as usize)
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
             .collect()
     }
 }
