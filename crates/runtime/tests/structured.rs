@@ -163,7 +163,7 @@ fn a_reply_that_has_to_reach_its_rule_does_not_end_while_it_thinks() {
         interrupt: Some(Interrupt { text: "<call>".into(), shape: grammar.clone() }),
         ..schema.clone()
     };
-    for (structure, model_drafts) in [(schema, true), (required, false)] {
+    for structure in [schema, required] {
         let mut texts = Vec::new();
         for speculation in [false, true] {
             let own = Arc::new(Mutex::new(0usize));
@@ -177,11 +177,10 @@ fn a_reply_that_has_to_reach_its_rule_does_not_end_while_it_thinks() {
             assert_eq!(run.finish, ares_api::FinishReason::Length, "{:?}: {}", structure, run.text);
             assert!(run.text.starts_with(&free.text) && run.text.len() > free.text.len());
             assert!(!run.text.contains(char::from(END)), "{}", run.text);
-            // The thinking of a schema asks for the model's drafts, as without
-            // a rule; the thinking of required calls takes the n-gram
-            // drafter's alone until an A/B decides (`Guide`).
+            // The thinking of either asks for the model's drafts, as without a
+            // rule (#142: required calls kept to the n-gram drafter's before).
             let own = *own.lock().unwrap();
-            assert_eq!(own > 0, speculation && model_drafts, "{own} windows of the model's drafts");
+            assert_eq!(own > 0, speculation, "{own} windows of the model's drafts");
             texts.push(run.text);
         }
         assert_eq!(texts[0], texts[1], "the text with drafts is the text without");

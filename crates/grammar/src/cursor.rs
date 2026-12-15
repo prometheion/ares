@@ -23,7 +23,7 @@ use crate::{Error, Vocabulary};
 /// the characters of a long string, which it keeps the mask of. The two
 /// grammars have the same mask wherever no token can reach a bound; the
 /// cursor follows the text of the reply for where it stands in such a string
-/// (see [`Twin`]), and makes the mask from the grammar without the bounds
+/// (its `Twin`), and makes the mask from the grammar without the bounds
 /// while the string is at least as many characters from its bound as the
 /// longest token has.
 pub struct Cursor {
