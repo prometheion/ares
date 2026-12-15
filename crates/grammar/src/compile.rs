@@ -4,7 +4,10 @@ use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
 use toktrie::InferenceCapabilities;
 
+use std::sync::Arc;
+
 use crate::cursor::Cursor;
+use crate::strings::Counted;
 use crate::{Error, Vocabulary, gbnf, schema};
 
 /// What a request asks the reply to look like.
@@ -72,7 +75,7 @@ impl Compiler {
             Source::Lark(text) => TopLevelGrammar::from_lark(text.to_owned()),
         };
         let matcher = Matcher::new(self.factory.create_parser(top));
-        let mut grammar = Grammar { matcher, vocab: self.vocab.clone() };
+        let mut grammar = Grammar { matcher, relaxed: None, vocab: self.vocab.clone() };
         // The engine builds parts of a grammar on first use; a grammar it
         // cannot build is found here and not in the middle of a reply.
         grammar.start().mask().map_err(|e| {
@@ -81,6 +84,21 @@ impl Compiler {
                 _ => format!("the grammar cannot be used: {e}"),
             })
         })?;
+        // The same grammar without the upper bounds of its long strings, for
+        // the cursor to take its masks from where no bound can matter (see
+        // `Cursor`). A string with a bound of a few tokens keeps it. One the
+        // engine cannot build is left out: the exact grammar alone is right,
+        // only slower.
+        if let Source::Lark(text) = source
+            && let Some((text, counted)) = crate::strings::unbounded(text, 2 * self.vocab.longest())
+        {
+            let matcher =
+                Matcher::new(self.factory.create_parser(TopLevelGrammar::from_lark(text)));
+            let mut twin = Grammar { matcher, relaxed: None, vocab: self.vocab.clone() };
+            if twin.start().mask().is_ok() {
+                grammar.relaxed = Some((twin.matcher, counted.into()));
+            }
+        }
         Ok(grammar)
     }
 }
@@ -90,6 +108,9 @@ impl Compiler {
 #[derive(Clone)]
 pub struct Grammar {
     matcher: Matcher,
+    /// The grammar without the upper bounds of its counted strings, if it has
+    /// any.
+    relaxed: Option<(Matcher, Arc<[Counted]>)>,
     vocab: Vocabulary,
 }
 
@@ -102,6 +123,13 @@ impl std::fmt::Debug for Grammar {
 impl Grammar {
     /// A cursor at the start of the grammar.
     pub fn start(&mut self) -> Cursor {
-        Cursor::new(self.matcher.clone(), self.vocab.clone())
+        Cursor::new(self.matcher.clone(), self.relaxed.clone(), self.vocab.clone())
+    }
+
+    /// A cursor that makes every mask from the grammar itself, never from the
+    /// one without the upper bounds of its counted strings (see [`Cursor`]):
+    /// what a cursor's masks are measured and tested against.
+    pub fn start_exact(&mut self) -> Cursor {
+        Cursor::new(self.matcher.clone(), None, self.vocab.clone())
     }
 }

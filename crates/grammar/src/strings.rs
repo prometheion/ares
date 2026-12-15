@@ -45,9 +45,82 @@ pub(crate) fn rules(schema: &Json) -> Result<Option<String>, Error> {
     }
     if min.is_some() || max.is_some() {
         let max = max.map_or(String::new(), |max| max.to_string());
-        parts.push(format!("/(?s:.{{{},{max}}})/", min.unwrap_or(0)));
+        parts.push(format!("/{COUNT_OPEN}{},{max}{COUNT_CLOSE}/", min.unwrap_or(0)));
     }
     Ok((!parts.is_empty()).then(|| parts.join(" & ")))
+}
+
+/// What the counted lexeme of a string's length is written in: `(?s:.{` and
+/// `})` around the two bounds. [`unbounded`] finds it by this.
+const COUNT_OPEN: &str = "(?s:.{";
+const COUNT_CLOSE: &str = "})";
+
+/// A string of a grammar of calls whose length has an upper bound that the
+/// grammar [`unbounded`] leaves out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Counted {
+    /// The text that opens its value (`<parameter=KEY>\n`).
+    pub open: Vec<u8>,
+    /// The text that ends it.
+    pub close: Vec<u8>,
+    /// The most characters it may have.
+    pub max: usize,
+}
+
+/// The text of a grammar of calls ([`crate::calls::CallRule::lark`]) with the
+/// upper bound of the length of every string that may be longer than `least`
+/// characters taken away (`maxLength`), and those strings; `None` when no
+/// string has one. A counted repeat is a new lexer state at every character,
+/// which the engine cannot cache the mask of; the grammar without the bound
+/// is cached (a state for the minimum, then one state for every further
+/// character). It takes every text the grammar takes, and more only where a
+/// string has reached its bound.
+pub(crate) fn unbounded(lark: &str, least: usize) -> Option<(String, Vec<Counted>)> {
+    let mut counted = Vec::new();
+    let mut out = String::with_capacity(lark.len());
+    for line in lark.split_inclusive('\n') {
+        if let Some((relaxed, string)) = unbound_line(lark, line, least) {
+            out.push_str(&relaxed);
+            counted.push(string);
+        } else {
+            out.push_str(line);
+        }
+    }
+    (!counted.is_empty()).then_some((out, counted))
+}
+
+/// `line` without the bound of its string, and the string, when it is the rule
+/// of a string with a bound of `least` characters or more.
+fn unbound_line(lark: &str, line: &str, least: usize) -> Option<(String, Counted)> {
+    let name = string_rule(line)?;
+    let at = line.find(COUNT_OPEN)?;
+    let rest = &line[at + COUNT_OPEN.len()..];
+    let (min, tail) = rest.split_once(',')?;
+    let (max, after) = tail.split_once(COUNT_CLOSE)?;
+    if !min.bytes().all(|b| b.is_ascii_digit()) || max.is_empty() {
+        return None;
+    }
+    let max: usize = max.parse().ok().filter(|max| *max >= least)?;
+    // The value's closing text, and the text that opens it, which the rule of
+    // the argument (`p<tool>_<argument>: "OPEN" s<tool>_<argument>`) holds.
+    let close = line.split_once("[suffix=")?.1;
+    let close: String = serde_json::Deserializer::from_str(close).into_iter().next()?.ok()?;
+    let argument = name.replacen('s', "p", 1);
+    let rule = lark.lines().find_map(|l| l.strip_prefix(&format!("{argument}: ")))?;
+    let open: String = serde_json::Deserializer::from_str(rule).into_iter().next()?.ok()?;
+    let relaxed = format!("{}{min},{COUNT_CLOSE}{after}", &line[..at + COUNT_OPEN.len()]);
+    let counted = Counted { open: open.into_bytes(), close: close.into_bytes(), max };
+    (!counted.open.is_empty() && !counted.close.is_empty()).then_some((relaxed, counted))
+}
+
+/// The name of the rule `line` defines when it is that of a string with rules
+/// (`s<tool>_<argument>[suffix=...]: ...`).
+fn string_rule(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('s')?;
+    let (name, _) = rest.split_once('[')?;
+    let (tool, at) = name.split_once('_')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    (digits(tool) && digits(at)).then(|| &line[..name.len() + 1])
 }
 
 /// The lexeme of a raw string that ends at the first `close`: its text holds
@@ -269,6 +342,30 @@ mod tests {
         // A slash and the classes of ASCII of JSON Schema.
         let text = searched(r"^\d+/\w$").unwrap();
         assert!(text.contains("\\/") && !text.contains("\\d"), "{text}");
+    }
+
+    #[test]
+    fn the_upper_bound_of_a_long_string_is_taken_away_and_nothing_else() {
+        let counted = |bounds: &str| {
+            let held = rules(&schema(&format!(r#"{{"type": "string", {bounds}}}"#))).unwrap();
+            format!(
+                "a: b\np0_1: \"<parameter=s>\\n\" s0_1\ns0_1[suffix=\"\\n</parameter>\\n\"]: {} & {}\nt: c\n",
+                held.unwrap_or_default(),
+                before("\n</parameter>\n")
+            )
+        };
+        let lark = counted(r#""minLength": 2, "maxLength": 4000"#);
+        let (relaxed, strings) = unbounded(&lark, 100).unwrap();
+        assert_eq!(relaxed, lark.replace("{2,4000}", "{2,}"));
+        let open = b"<parameter=s>\n".to_vec();
+        assert_eq!(strings, [Counted { open, close: b"\n</parameter>\n".to_vec(), max: 4000 }]);
+        // A bound under `least`, no maximum, a pattern's own repeat, and other
+        // rules are left as they are.
+        assert_eq!(unbounded(&counted(r#""maxLength": 7"#), 100), None);
+        assert_eq!(unbounded(&lark, 4001), None);
+        assert_eq!(unbounded(&counted(r#""minLength": 2"#), 1), None);
+        assert_eq!(unbounded(&counted(r#""pattern": "^.{1,500}$""#), 1), None);
+        assert_eq!(unbounded("a: /(?s:.{1,500})/\n", 1), None);
     }
 
     #[test]

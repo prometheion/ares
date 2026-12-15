@@ -14,6 +14,8 @@ pub struct Vocabulary {
     env: TokEnv,
     size: u32,
     ends: Arc<[u32]>,
+    /// The most bytes any token stands for.
+    longest: usize,
 }
 
 impl std::fmt::Debug for Vocabulary {
@@ -50,11 +52,12 @@ impl Vocabulary {
         for &end in ends {
             words[end as usize].clear();
         }
+        let longest = words.iter().map(Vec::len).max().unwrap_or(0);
         let mut trie = TokTrie::from(&info, &words);
         if !ends.is_empty() {
             trie = trie.with_eos_tokens(ends);
         }
-        Ok(Self { env: Arc::new(ApproximateTokEnv::new(trie)), size, ends: ends.into() })
+        Ok(Self { env: Arc::new(ApproximateTokEnv::new(trie)), size, ends: ends.into(), longest })
     }
 
     /// How many tokens there are.
@@ -70,6 +73,12 @@ impl Vocabulary {
     /// The tokens that end a reply.
     pub fn ends(&self) -> &[u32] {
         &self.ends
+    }
+
+    /// The most bytes any token stands for: no token takes a position of a
+    /// text further than this many bytes.
+    pub fn longest(&self) -> usize {
+        self.longest
     }
 
     /// The bytes of token `token`.

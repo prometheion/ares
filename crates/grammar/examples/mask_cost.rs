@@ -51,6 +51,12 @@ fn calls(text: bool) -> String {
 /// The same with `content`, the second string argument of the tool of text,
 /// held to the schema `content` (a string with a `maxLength`, for one).
 fn calls_with(text: bool, content: &str) -> String {
+    calls_in(text, content, true)
+}
+
+/// The same, with or without the argument `path` beside `content`: without it
+/// a random walk through the grammar stays in the string `content`.
+fn calls_in(text: bool, content: &str, with_path: bool) -> String {
     let format = ToolFormat {
         call_open: "<tool_call>\n<function=".into(),
         name_close: ">\n".into(),
@@ -61,9 +67,15 @@ fn calls_with(text: bool, content: &str) -> String {
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
     };
-    let write: ares_api::Json = serde_json::from_str(&format!(
-        r#"{{"type": "object", "properties": {{"path": {{"type": "string"}}, "content": {content}}}, "required": ["path", "content"]}}"#
-    ))
+    let write: ares_api::Json = serde_json::from_str(&if with_path {
+        format!(
+            r#"{{"type": "object", "properties": {{"path": {{"type": "string"}}, "content": {content}}}, "required": ["path", "content"]}}"#
+        )
+    } else {
+        format!(
+            r#"{{"type": "object", "properties": {{"content": {content}}}, "required": ["content"]}}"#
+        )
+    })
     .unwrap();
     let set: ares_api::Json = serde_json::from_str(
         r#"{"type": "object", "properties": {"level": {"type": "integer"}, "mode": {"enum": ["quiet", "loud"]}, "on": {"type": "boolean"}, "tags": {"type": "array", "items": {"type": "number"}}}, "required": ["level", "mode", "on", "tags"]}"#,
@@ -88,6 +100,14 @@ fn main() {
     let vocab = Vocabulary::new(&pieces, &ends).unwrap();
     let compiler = Compiler::new(vocab).unwrap();
     println!("vocabulary of {n} tokens, {} end tokens: {:.1} ms", ends.len(), ms(t));
+    let longer = |bytes: usize| pieces.iter().filter(|p| p.len() > bytes).count();
+    println!(
+        "longest token {} bytes; tokens over 16 bytes: {}, over 32: {}, over 64: {}",
+        pieces.iter().map(Vec::len).max().unwrap_or(0),
+        longer(16),
+        longer(32),
+        longer(64),
+    );
     println!("{}", peak_memory());
 
     let (text_calls, json_calls) = (calls(true), calls(false));
@@ -96,6 +116,13 @@ fn main() {
         bounded(r#""minLength": 1, "maxLength": 40"#),
         bounded(r#""minLength": 1, "maxLength": 4000"#),
         bounded(r#""minLength": 20"#),
+    );
+    let zero_to = bounded(r#""maxLength": 4000"#);
+    let alone = |bounds: &str| calls_in(true, &format!(r#"{{"type": "string", {bounds}}}"#), false);
+    let (only_long, only_plain, only_short) = (
+        alone(r#""minLength": 1, "maxLength": 4000"#),
+        alone(r#""minLength": 1"#),
+        alone(r#""minLength": 1, "maxLength": 300"#),
     );
     let quoted = r#"{"type": "object", "properties": {"s": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["s"], "additionalProperties": false}"#;
     // Grammars of one's own in Lark syntax, one file each, to measure beside the rest.
@@ -109,6 +136,13 @@ fn main() {
         ("tool calls, JSON arguments", Source::Lark(&json_calls)),
         ("tool calls, strings of 1 to 40 characters", Source::Lark(&short)),
         ("tool calls, strings of 1 to 4000 characters", Source::Lark(&long)),
+        ("tool calls, strings of 1 to 4000 characters, exact masks only", Source::Lark(&long)),
+        ("tool calls, strings of 0 to 4000 characters", Source::Lark(&zero_to)),
+        ("one string of 1 to 4000 characters", Source::Lark(&only_long)),
+        ("one string of 1 to 4000 characters, exact masks only", Source::Lark(&only_long)),
+        ("one string of 1 to 300 characters", Source::Lark(&only_short)),
+        ("one string of 1 to 300 characters, exact masks only", Source::Lark(&only_short)),
+        ("one string of 1 character or more", Source::Lark(&only_plain)),
         ("tool calls, strings of 20 characters or more", Source::Lark(&least)),
         ("json schema, a string of 1 to 4000 characters", Source::JsonSchema(quoted)),
         ("json schema (moderate)", Source::JsonSchema(SCHEMA)),
@@ -117,19 +151,37 @@ fn main() {
         ("gbnf: yes or no", Source::Gbnf(r#"root ::= "yes" | "no""#)),
     ];
     cases.extend(own.iter().map(|(file, text)| (file.as_str(), Source::Lark(text))));
-    for (name, source) in cases {
+    // `ARES_MASK_ONLY=<text>`: only the cases whose name has the text.
+    let only = std::env::var("ARES_MASK_ONLY").unwrap_or_default();
+    for (name, source) in cases.into_iter().filter(|(name, _)| name.contains(&only)) {
         let t = Instant::now();
         let mut grammar = compiler.compile(source).unwrap();
         let compile = ms(t);
         let mut times = Vec::new();
+        let mut goto_ms = 0.0;
         let mut taken = 0usize;
+        let mut from_twin = 0usize;
         let mut seed = 7u64;
         for round in 0..5 {
-            let mut cursor = grammar.start();
+            let mut cursor = if name.ends_with("exact masks only") {
+                grammar.start_exact()
+            } else {
+                grammar.start()
+            };
             let mut tokens = Vec::new();
             for _ in 0..steps / 5 {
                 let t = Instant::now();
-                let mask = cursor.mask().unwrap();
+                let mask = match cursor.mask() {
+                    Ok(mask) => mask,
+                    Err(e) => {
+                        let text: String = e.to_string().chars().take(60).collect();
+                        println!(
+                            "{name}: round {round} stopped after {} tokens: {text}",
+                            tokens.len()
+                        );
+                        break;
+                    }
+                };
                 times.push(ms(t));
                 let allowed: Vec<u32> =
                     (0..n).filter(|&t| mask_allows(&mask, t) && !ends.contains(&t)).collect();
@@ -140,17 +192,21 @@ fn main() {
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407 + round);
                 tokens.push(allowed[(seed >> 33) as usize % allowed.len()]);
+                let t = Instant::now();
                 assert_eq!(cursor.goto(&tokens), tokens.len());
+                goto_ms += ms(t);
                 taken += 1;
             }
+            from_twin += cursor.masks_without_bounds();
         }
         times.sort_by(f64::total_cmp);
         let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
         println!(
-            "{name}: compile {compile:.2} ms, mask over {taken} steps: median {:.3} ms, p90 {:.3} ms, max {:.3} ms",
+            "{name}: compile {compile:.2} ms, mask over {taken} steps ({from_twin} without bounds): median {:.3} ms, p90 {:.3} ms, max {:.3} ms; taking the token {:.4} ms a step on average",
             at(0.5),
             at(0.9),
-            at(1.0)
+            at(1.0),
+            goto_ms / taken.max(1) as f64
         );
     }
 }

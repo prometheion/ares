@@ -778,3 +778,67 @@ fn a_tool_that_the_json_form_cannot_write_is_refused() {
     assert!(rule("a\\b").is_err());
     assert!(rule("a\nb").is_err());
 }
+
+#[test]
+fn a_counted_string_has_the_masks_of_its_bounds_far_from_them_and_near_them() {
+    // The grammar without a string's upper bound makes the masks far from it
+    // (the engine caches those); near it, and wherever it is not sure, the
+    // exact grammar's. Whichever makes a mask, it is the exact mask.
+    let tags = ["</parameter>", "<parameter=", "</function>", "</tool_call>", "<function="];
+    let toy = toy_with(&tags);
+    let format = format();
+    for (min, max) in [(0, 40), (1, 40), (5, 40), (0, 24), (3, 100)] {
+        let schema: Json = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "s": {"type": "string", "minLength": min, "maxLength": max},
+            },
+            "required": ["path", "s"],
+        }))
+        .unwrap();
+        let tools = [Callable { name: "f", parameters: Some(&schema) }];
+        let lark = CallRule { format: &format, tools: &tools, parallel: true, triggered: false }
+            .lark()
+            .unwrap();
+        let mut grammar = toy.grammar(Source::Lark(&lark));
+        let head = "<tool_call>\n<function=f>\n<parameter=path>\nx\n</parameter>\n<parameter=s>\n";
+        // Texts along and past the bound: a letter run, the tag's pieces, and
+        // a line break and a multi-byte character here and there.
+        let fillers = ["a", "falsetrue", "ab<", "x\n", "é", "</param", "abc xyz "];
+        for filler in fillers {
+            let mut value = String::new();
+            while value.chars().count() < max + 3 {
+                value.push_str(filler);
+            }
+            let mut twin = grammar.start();
+            let mut exact = grammar.start_exact();
+            let mut walked = 0;
+            for end in 0..=value.len() {
+                if !value.is_char_boundary(end) {
+                    continue;
+                }
+                let text = format!("{head}{}", &value[..end]);
+                let chars = value[..end].chars().count();
+                let toks = toy.tokens(&text);
+                let (a, b) = (twin.goto(&toks), exact.goto(&toks));
+                assert_eq!(a, b, "{filler:?} {min}..{max} after {chars} characters");
+                if a < toks.len() {
+                    break;
+                }
+                assert_eq!(
+                    twin.mask().unwrap(),
+                    exact.mask().unwrap(),
+                    "{filler:?} {min}..{max} after {chars} characters"
+                );
+                walked += 1;
+            }
+            assert!(walked > max, "{filler:?} {min}..{max}: only {walked} steps");
+            assert!(
+                twin.masks_without_bounds() > 0,
+                "{filler:?} {min}..{max}: no mask came from the grammar without bounds"
+            );
+            assert_eq!(exact.masks_without_bounds(), 0);
+        }
+    }
+}

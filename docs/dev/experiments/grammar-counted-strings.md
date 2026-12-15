@@ -34,15 +34,40 @@ Tried and measured, no use:
   (`[^<]{1,4000}`: 10 ms without them, 0.036 ms with them), but a raw string has the negations.
 - The same lexeme as a token (`S: ... & ~...`) in place of the lazy `suffix` lexeme: the same cost.
 
-## What would bring it to a plain string's cost
+## What brings it to a plain string's cost (built, 2026-12-15)
 
-The count has to leave the engine's state, or the negation has to leave the lexeme:
+The count has to leave the engine's state. The grammar of calls is compiled twice (`Compiler::compile`):
+the exact grammar, and a twin with the upper bound taken away from every string that may be longer than
+twice the longest token (`strings::unbounded`; `(?s:.{1,4000})` becomes `(?s:.{1,})`, nothing else
+changes). The twin is one lexer state for all the characters of a long string, so the engine caches its
+mask. A `Cursor` takes both grammars the same tokens (the twin accepts every text the exact grammar
+does) and follows the reply's text for where it stands in such a string (`Scan`: the opening text of
+the value, the bytes since, its closing text). While the string is at least as many bytes from its bound
+as the longest token has (128 in the 0.8B's vocabulary), no token can reach the bound, the two masks are
+equal, and the twin's is used; in the last 128 characters, and in a string with a bound under 256, the
+exact grammar's. The masks are compared along texts through the bound in
+`a_counted_string_has_the_masks_of_its_bounds_far_from_them_and_near_them` (`crates/grammar/tests/calls.rs`).
 
-1. **Two grammars in step.** One with the bound (exact), one without its maximum (cheap, cached). At
-   a row where the exact grammar still takes a run of letters as long as the longest token, the
-   masks are the same (no token can pass the bound), so the cheap grammar's mask is used; near the
-   bound the exact grammar's is. The probe costs one trial consumption of the run per row.
-2. A change in llguidance so that containment holds for a state with negations (upstream).
+An earlier version probed the exact matcher with a run of letter tokens instead of following the text.
+It gave the same masks but exhausted the exact matcher's lexer fuel: the engine sets the fuel (200,000)
+only when it works a mask out, a matcher that only takes tokens lives on what the compilation left (a
+few thousand points), and a counted string costs it about 6 points a byte, so the exact matcher failed
+with "too many expressions constructed" after about 1,100 characters, for good. The cursor now gives the
+exact matcher a mask of its own (`Cursor::refuel`) at its start and after every 4,096 bytes it took.
 
-Neither is built. The cost is paid only by a string argument of a tool with a `maxLength`
-(a `minLength` alone costs nothing, and a quoted JSON string with either is served by the slicer).
+Measured (`mask_cost`, one core, under load, 2,000 steps over 5 random walks, the 0.8B's vocabulary):
+
+| Grammar | Mask, median | p90 | Taking the token | Compile |
+| --- | --- | --- | --- | --- |
+| a string, `minLength: 1`, `maxLength: 4000`, exact grammar only (before) | 2.16 ms | 4.2 ms | 0.008 ms | 3.2 ms |
+| the same with the twin | 0.009 ms | 0.012 ms | 0.052 ms | 8.4 ms |
+| a string, no bound | 0.005 ms | 0.008 ms | 0.005 ms | 1.1 ms |
+| `maxLength: 300`, exact only | 1.98 ms | 2.07 ms | 0.002 ms | 2.0 ms |
+| the same with the twin | 0.005 ms (60 % of the masks) | 2.05 ms | 0.005 ms | 2.1 ms |
+
+The mask is 240 times cheaper and within 2 times of a string with no bound. Taking the token costs the
+twin more than the plain string (the exact matcher walks the counted states without a mask having built
+them: about 0.05 ms a token), so a step with a 4000-character bound costs about 0.06 ms against 0.01 for
+a plain string and 2.2 before. The compile takes up to twice as long, only for a grammar with such a
+string. A string within 128 characters of its bound, and one with a bound under 256, keep the exact
+masks (a step of about 2 ms).
