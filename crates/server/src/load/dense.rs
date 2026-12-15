@@ -35,6 +35,7 @@ use super::files::{
     DrafterFiles, MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector,
     read_vocabulary,
 };
+use super::host_heap::HeapCap;
 use super::products::{mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
@@ -156,6 +157,7 @@ pub(super) fn load<A: DenseArchitecture>(
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
         kv_in_ram,
         tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
+        heap: HeapCap::of_held(&held),
     };
 
     // Which devices, and how the model is spread over them.
@@ -241,6 +243,7 @@ pub(super) fn load<A: DenseArchitecture>(
             Bytes(h.room),
         );
     }
+    let heap = plan.heap;
     drop(plan);
     part_options.pool_pages = pages;
     part_options.near_pages = near.pages;
@@ -273,7 +276,15 @@ pub(super) fn load<A: DenseArchitecture>(
     // other user in a model without experts).
     let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
     let table = ares_runtime::Model::pinned_ram(&*model) - tower_ram;
-    let budget = Budget::of(&*model, options, site, parallel, (table, tower_ram), Rest::Cache)?;
+    let budget = Budget::of(
+        &*model,
+        options,
+        site,
+        parallel,
+        (table, tower_ram),
+        Rest::Cache,
+        heap.as_ref(),
+    )?;
     let engine = Engine {
         pages,
         parallel,
@@ -530,6 +541,8 @@ struct Planning<'a, A: DenseArchitecture> {
     /// The page-locked RAM of the image tower's weights (`--mmproj-weights ram`), 0 without
     /// one: the plan of K and V in RAM leaves it out, as the runtime does.
     tower_ram: u64,
+    /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
+    heap: Option<HeapCap>,
 }
 
 fn multiprocessors_of(devices: &[DeviceFacts]) -> Vec<u32> {
@@ -965,7 +978,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         // The runtime gives K and V what the limit leaves beside what the engine needs to run
         // (`ares_runtime::required_ram`), which holds the model's page-locked RAM: the token
         // embedding table where the host stages its rows, and the image tower's weights in RAM.
-        let (lockable, named) = super::ram::lockable(options.ram);
+        let (lockable, named) = super::ram::lockable(options.ram, self.heap.as_ref());
         let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
             (lockable.saturating_sub(held), named),
@@ -1242,6 +1255,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
         kv_in_ram: plan::AttentionKind::of(gguf).kv_in_ram(),
         tower_ram: 0,
+        heap: None,
     };
     let (split, _) = plan.split(&options, devices, devices.len())?;
     let on = match split {
@@ -1601,6 +1615,7 @@ mod tests {
             smallest: 1024,
             kv_in_ram: true,
             tower_ram: 0,
+            heap: None,
         };
         let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
         let placement = plan.estimate.place(&Spread::Single, &part).unwrap();

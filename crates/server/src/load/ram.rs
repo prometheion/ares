@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use ares_core::units::Bytes;
 use ares_runtime::{Machine, Meminfo, Model, SsdConfig, SsdLog, required_ram};
 
+use super::host_heap::HeapCap;
 use super::{LoadError, refuse, short};
 use crate::models::Site;
 use crate::plan::{self, CELLS_PER_PAGE, LoadOptions};
@@ -29,16 +30,18 @@ pub fn machine() -> Arc<Machine> {
 }
 
 /// What the engine may lock, for a plan made before the model is built: `limit` (`--ram`), or
-/// what the machine has available less its headroom; and whether `limit` named it.
-pub(crate) fn lockable(limit: Option<u64>) -> (u64, bool) {
-    match limit {
+/// what the machine has available less its headroom, under the cap of the devices' host heap on
+/// Vulkan (`heap`, [`HeapCap`]); and whether `limit` named it.
+pub(crate) fn lockable(limit: Option<u64>, heap: Option<&HeapCap>) -> (u64, bool) {
+    let (ram, named) = match limit {
         Some(ram) => (ram, true),
         None => {
             let machine = machine();
             let available = machine.available().or_else(Meminfo::total).unwrap_or(0);
             (available.saturating_sub(machine.headroom()), false)
         }
-    }
+    };
+    (HeapCap::cut(heap, ram), named)
 }
 
 /// Makes the engines of this process follow `machine`. For a test or a tool
@@ -104,8 +107,10 @@ impl Budget {
     /// The budget of `model` for `parallel` sequences at `site`, with the
     /// limit and the prompt cache's directory of `options`. Of the model's
     /// page-locked memory, `table` is its token embedding table and `tower`
-    /// the image tower's weights (0 where they are not there). Refused when
-    /// the limit is below what the engine needs to run.
+    /// the image tower's weights (0 where they are not there). On Vulkan what
+    /// the engine page-locks is cut to the cap of the devices' host heap
+    /// (`heap`, [`HeapCap`]). Refused when the limit is below what the engine
+    /// needs to run.
     pub(crate) fn of(
         model: &dyn Model,
         options: &LoadOptions,
@@ -113,6 +118,7 @@ impl Budget {
         parallel: u32,
         (table, tower): (u64, u64),
         rest: Rest,
+        heap: Option<&HeapCap>,
     ) -> Result<Self, LoadError> {
         let required = required_ram(model, parallel);
         let cache = model.prefix_cache();
@@ -153,7 +159,42 @@ impl Budget {
         };
         let (ram, why) = ram_limit_of(options, site, &budget.needs(), budget.nothing())?;
         (budget.ram, budget.why) = (ram, why);
+        if let Some(cap) = heap {
+            budget.cut_to(cap, options.ram.is_some())?;
+        }
         Ok(budget)
+    }
+
+    /// Cuts what the engine page-locks to the cap of the devices' host heap on Vulkan, and says
+    /// so in one line (`named`: whether `--ram` named the limit); refused when the cap is below
+    /// what the engine needs to run.
+    fn cut_to(&mut self, cap: &HeapCap, named: bool) -> Result<(), LoadError> {
+        if self.lockable() <= cap.cap {
+            tracing::info!(
+                "plan: page-locked RAM, at most {}, is within the devices' host heap: {}",
+                Bytes(self.lockable()),
+                cap.why()
+            );
+            return Ok(());
+        }
+        let ram = cap.cap + self.transit;
+        let needs = self.needs();
+        if ram < needs.iter().map(|(_, bytes)| bytes).sum() {
+            return Err(refuse(format!("{}; {}", plan::too_little_ram(ram, &needs), cap.why())));
+        }
+        tracing::info!(
+            "plan: page-locked RAM is cut from {} to {} ({}): {}",
+            Bytes(self.lockable()),
+            Bytes(cap.cap),
+            match named {
+                true => "--ram is cut to it",
+                false => "the limit of what the machine has is cut to it",
+            },
+            cap.why()
+        );
+        self.why = format!("{}; cut to the devices' host heap", self.why);
+        self.ram = ram;
+        Ok(())
     }
 
     /// What the rest of the limit is for.

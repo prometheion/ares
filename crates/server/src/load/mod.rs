@@ -38,6 +38,7 @@ mod drafters;
 mod fetch;
 pub(crate) mod files;
 mod host;
+mod host_heap;
 mod placement;
 mod products;
 mod qwen4exp;

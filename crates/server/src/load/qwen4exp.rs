@@ -44,6 +44,7 @@ use super::devices::{
     DeviceFacts, Devices, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
 use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
+use super::host_heap::HeapCap;
 use super::products::{experts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_prices, log_started};
@@ -215,6 +216,8 @@ where
         )
         .map_err(model_error)?,
     };
+    // On Vulkan the page-locked memory stays under the devices' host heap (#346).
+    let heap = HeapCap::of_held(&held);
     let planning = Planning::<D::Gpu> {
         options,
         site,
@@ -223,6 +226,7 @@ where
         devices: &devices,
         own_rows,
         model_context: config.n_ctx as u32,
+        heap,
     };
 
     // Context: tokens of state for all sequences together, then the rows of
@@ -277,7 +281,8 @@ where
     // hit replays every row it found, and a conversation resumes from its
     // last checkpoint at least.
     let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
-    let budget = Budget::of(&*model, options, site, parallel, (0, tower_ram), Rest::Experts)?;
+    let budget =
+        Budget::of(&*model, options, site, parallel, (0, tower_ram), Rest::Experts, heap.as_ref())?;
     if near.0.is_some() && budget.required + budget.floor + context.far_most > budget.lockable() {
         tracing::warn!(
             "--ram {}: the K and V of the whole context beyond VRAM take up to {}, more than the \
@@ -658,6 +663,8 @@ struct Planning<'a, B: MixtureGpu> {
     devices: &'a [B::Device],
     own_rows: u32,
     model_context: u32,
+    /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
+    heap: Option<HeapCap>,
 }
 
 impl<B: MixtureGpu> Planning<'_, B> {
@@ -779,7 +786,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
             kv_ram(
-                self.options,
+                (self.options, self.heap.as_ref()),
                 &gguf,
                 mtp,
                 &placement,
@@ -1417,15 +1424,16 @@ impl<B: MixtureGpu> Planning<'_, B> {
 
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
 /// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
-/// ([`super::ram::lockable`]) beside the prompt cache's floor of checkpoints of recurrent state
-/// ([`ares_runtime::FLOOR_PLACES`]), and the tier of experts
+/// ([`super::ram::lockable`], under the devices' host heap `heap` on Vulkan) beside the prompt
+/// cache's floor of checkpoints of recurrent state ([`ares_runtime::FLOOR_PLACES`]), and the tier
+/// of experts
 /// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `slots[d]`
 /// for slots and keys, of which the indexer's keys of `context` tokens and the K and V of the
 /// near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
 /// `per_page` is what a page's K and V take in RAM.
 #[allow(clippy::too_many_arguments)]
 fn kv_ram(
-    options: &LoadOptions,
+    (options, heap): (&LoadOptions, Option<&HeapCap>),
     gguf: &Gguf,
     mtp: Option<&Gguf>,
     placement: &Placement,
@@ -1448,7 +1456,7 @@ fn kv_ram(
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
     Ok(plan::KvRam::new(
-        super::ram::lockable(options.ram),
+        super::ram::lockable(options.ram, heap),
         checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
         (tier.want, tier.floor),
         per_page,
@@ -1564,7 +1572,7 @@ pub(super) fn outlook(
         // `drafter_bytes` alone.
         // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
         let near = (context, 1);
-        kv_ram(options, gguf, None, &placement, (&slots, &parts), near, per_page, parallel)
+        kv_ram((options, None), gguf, None, &placement, (&slots, &parts), near, per_page, parallel)
     });
     let ram = ram.transpose()?;
     let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
