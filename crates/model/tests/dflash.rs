@@ -576,6 +576,7 @@ fn drafts_of(
             .collect();
         let (h, rows) = drafter.pass_layers(&kernels, &stream, &seqs, &embed).unwrap();
         drafter.head_product(&kernels, &stream, ty, range, head.ptr(), h, rows).unwrap();
+        stream.synchronize().unwrap();
         let (scratch, _, h_off, _) = drafter.lattice();
         let hidden_rows = read_f32(scratch, h_off, rows as usize * d);
         drafter
