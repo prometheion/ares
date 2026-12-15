@@ -104,7 +104,8 @@
 //!   picks of `--div-picks` of their rows with the pooled keys as kept and rounded to f16, with
 //!   the coarse index's counts, into `DIR`; then `--generate` greedy tokens
 //!   (`qwen4exp_divergence/mod.rs`, #333). `--compare A,B` compares two such directories (the
-//!   logits row by row, the greedy tokens) and sums the picks of each, without a device.
+//!   logits row by row, the greedy tokens) and sums the picks of each, without a device; with
+//!   the runs' `--text-file`s, each run's likelihood of the text's next tokens too.
 //! - `--cpu-workers N`: `N` CPU workers that the scheduler places, instead of one
 //!   on every core but the host thread's: to measure what the workers' cores cost the
 //!   threads that drive the step and read the file.
@@ -842,7 +843,20 @@ fn run() -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
     let c = Config::from_gguf(&gguf)?.mixture_only()?;
     if let Some((a, b)) = &args.compare {
-        print!("{}", divergence::compare(a, b, c.n_vocab)?);
+        // The texts' tokens, by the files' stems: the rows of a file at depth D predict the
+        // tokens from D + 1 on.
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let mut texts = std::collections::HashMap::new();
+        for path in &args.text_file {
+            let plain = std::fs::read_to_string(path)?;
+            let options = EncodeOptions { add_special: false, parse_special: false };
+            let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy());
+            texts.insert(stem.unwrap_or_default().into_owned(), tokenizer.encode(&plain, options));
+        }
+        let targets = |stem: &str, depth: usize, rows: usize| {
+            texts.get(stem).and_then(|t| t.get(depth + 1..depth + 1 + rows)).map(<[u32]>::to_vec)
+        };
+        print!("{}", divergence::compare(a, b, c.n_vocab, &targets)?);
         return Ok(());
     }
     let w = Weights::load(&gguf, &c)?;

@@ -311,6 +311,9 @@ pub struct LogitStats {
     /// Rows whose most likely token is the same, and the first that differs.
     pub same_top: usize,
     pub first_other_top: Option<usize>,
+    /// The negative log-likelihood of each row's next token of the text, in either run (empty
+    /// without the text).
+    pub nll: Vec<(f64, f64)>,
 }
 
 /// The softmax of `logits` in f64, as logarithms.
@@ -337,8 +340,14 @@ pub fn top(logits: &[f32]) -> usize {
     best
 }
 
-/// Compares two files of logits of `n_vocab` f32 a row, row by row.
-pub fn compare_logits(a: &Path, b: &Path, n_vocab: usize) -> std::io::Result<LogitStats> {
+/// Compares two files of logits of `n_vocab` f32 a row, row by row; `targets`, where given,
+/// are the text's next tokens of the rows.
+pub fn compare_logits(
+    a: &Path,
+    b: &Path,
+    n_vocab: usize,
+    targets: Option<&[u32]>,
+) -> std::io::Result<LogitStats> {
     let read = |p: &Path| -> std::io::Result<Vec<f32>> {
         let bytes = std::fs::read(p)?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
@@ -347,7 +356,11 @@ pub fn compare_logits(a: &Path, b: &Path, n_vocab: usize) -> std::io::Result<Log
     let mut stats = LogitStats::default();
     for (i, (p, q)) in x.chunks_exact(n_vocab).zip(y.chunks_exact(n_vocab)).enumerate() {
         stats.rows += 1;
-        stats.kl.push(kl(&log_softmax(p), &log_softmax(q)));
+        let (lp, lq) = (log_softmax(p), log_softmax(q));
+        stats.kl.push(kl(&lp, &lq));
+        if let Some(&t) = targets.and_then(|t| t.get(i)) {
+            stats.nll.push((-lp[t as usize], -lq[t as usize]));
+        }
         if top(p) == top(q) {
             stats.same_top += 1;
         } else {
@@ -413,8 +426,15 @@ pub fn quantile(values: &[f64], p: f64) -> f64 {
 }
 
 /// `--compare A,B`: the logits and greedy tokens of two `--divergence` directories against
-/// each other, and the picks and coarse counts of each, as lines of text.
-pub fn compare(a: &str, b: &str, n_vocab: usize) -> std::io::Result<String> {
+/// each other, and the picks and coarse counts of each, as lines of text. `targets(stem, depth,
+/// rows)` gives the text's next tokens of a file's rows, where the text is known: the
+/// negative log-likelihood of each run is added.
+pub fn compare(
+    a: &str,
+    b: &str,
+    n_vocab: usize,
+    targets: &dyn Fn(&str, usize, usize) -> Option<Vec<u32>>,
+) -> std::io::Result<String> {
     use std::fmt::Write as _;
     let mut out = String::new();
     let mut names: Vec<PathBuf> = std::fs::read_dir(a)?
@@ -443,7 +463,13 @@ pub fn compare(a: &str, b: &str, n_vocab: usize) -> std::io::Result<String> {
             );
             continue;
         }
-        let st = compare_logits(&path, &other, n_vocab)?;
+        let rows = std::fs::metadata(&path)?.len() as usize / (4 * n_vocab);
+        let wanted = name
+            .strip_suffix(".logits")
+            .and_then(|n| n.rsplit_once('-'))
+            .and_then(|(stem, depth)| Some((stem, depth.parse::<usize>().ok()?)))
+            .and_then(|(stem, depth)| targets(stem, depth, rows));
+        let st = compare_logits(&path, &other, n_vocab, wanted.as_deref())?;
         let mean = st.kl.iter().sum::<f64>() / st.rows.max(1) as f64;
         let _ = writeln!(
             out,
@@ -457,6 +483,23 @@ pub fn compare(a: &str, b: &str, n_vocab: usize) -> std::io::Result<String> {
             100.0 * st.same_top as f64 / st.rows.max(1) as f64,
             st.first_other_top.map_or("-".to_owned(), |r| r.to_string()),
         );
+        if !st.nll.is_empty() {
+            let n = st.nll.len() as f64;
+            let (na, nb) = st.nll.iter().fold((0.0, 0.0), |(x, y), (p, q)| (x + p, y + q));
+            let diffs: Vec<f64> = st.nll.iter().map(|(p, q)| q - p).collect();
+            let mean_diff = diffs.iter().sum::<f64>() / n;
+            let var =
+                diffs.iter().map(|d| (d - mean_diff).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+            let _ = writeln!(
+                out,
+                "  the text's next tokens: NLL {:.4} and {:.4} nats a token, the second less the \
+                 first {mean_diff:+.4} +- {:.4} (standard error, {} rows)",
+                na / n,
+                nb / n,
+                (var / n).sqrt(),
+                st.nll.len(),
+            );
+        }
     }
     for dir in [a, b] {
         let mut picks: Vec<PathBuf> = std::fs::read_dir(dir)?
