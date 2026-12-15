@@ -14,7 +14,7 @@
 //!     [--read-ahead on|off] [--predict 2] [--fingerprint FILE] [--kv q8,q8]
 //!     [--near-pages N] [--far-copies N] [--far-ab] [--cpu-workers N] [--windows 1,8]
 //!     [--in-ram on|off|measured]
-//!     [--divergence DIR] [--div-rows 64] [--div-steps 2] [--div-picks 8] [--compare A,B]
+//!     [--divergence DIR] [--div-rows 8] [--div-steps 16] [--div-picks 4] [--compare A,B]
 //! ```
 //!
 //! - `--spread`: how two devices share the model: a range of layers each
@@ -227,9 +227,9 @@ fn parse() -> Result<Args, AnyError> {
         cpu_workers: None,
         windows: Vec::new(),
         divergence: None,
-        div_rows: 64,
-        div_steps: 2,
-        div_picks: 8,
+        div_rows: 8,
+        div_steps: 16,
+        div_picks: 4,
         compare: None,
     };
     let mut it = std::env::args().skip(1);
@@ -669,6 +669,10 @@ fn diverge(
     let rule = session.options().model.part.rule;
     let mut depths = args.decode_at.clone();
     depths.sort_unstable();
+    if !(1..=ares_gpu::MAX_BATCH as usize).contains(&args.div_rows) {
+        // The output head's product takes a decode step's rows.
+        return Err(format!("--div-rows {}: 1 to {}", args.div_rows, ares_gpu::MAX_BATCH).into());
+    }
     let ahead = args.div_rows * args.div_steps;
     if depths.windows(2).any(|d| d[1] <= d[0] + ahead) {
         return Err(format!(
