@@ -210,6 +210,117 @@ fn answers_of_an_engine_are_the_references_up_to_near_ties() {
     );
 }
 
+/// How far the rounding of the devices' integer weight kernels alone moves the reference (#183):
+/// the reference with the activations of the quantized products of one part, or of every part,
+/// rounded as those kernels round them (int8 with a scale per 32 values,
+/// `Reference::round_activations`) against the exact reference, on the prompt of the English
+/// question in one window. Prints the residual's relative RMS difference after layers 0, 3,
+/// 7, ... 39 (each layer reading the rounded reference's own residual, as a device's run does),
+/// the worst layer fed the exact input, and the last row's logits and token.
+/// `ARES_TEST_ROUNDED_PARTS` names the variants (`all`, `attention`, `indexer`, `recurrent`,
+/// `experts`, `shared`, `head`, `cache` (K and V in `q8`), separated by commas; default all
+/// of them);
+/// `ARES_TEST_ROUNDED_ANSWERS` names a file the greedy answers of the reference rounding every
+/// part are written to, in the form `answers_of_an_engine_are_the_references_up_to_near_ties`
+/// reads. Nothing is asserted beyond the numbers being finite: a measurement.
+#[test]
+fn rounded_activations_against_the_exact_reference() {
+    use ares_model::qwen4exp::RoundedPart;
+    let Some(Model { gguf, tokenizer }) = model() else { return };
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let exact = Reference::new(&config, &weights);
+    let state = SequenceState::new(&config);
+    let prompt = prompt(&tokenizer, QUESTIONS[1].0);
+    let n = prompt.len();
+    let want = exact.window(&state, &prompt, LogitRows::Last).expect("the prompt");
+    let want_logits = want.logits_of(n - 1).expect("logits");
+    let rel = |got: &[f32], want: &[f32]| {
+        let (d, w) = got.iter().zip(want).fold((0.0f64, 0.0f64), |(d, w), (a, b)| {
+            (d + f64::from(a - b).powi(2), w + f64::from(*b).powi(2))
+        });
+        (d / w).sqrt()
+    };
+    let parts = [
+        ("all", RoundedPart::ALL.to_vec()),
+        ("attention", vec![RoundedPart::Attention]),
+        ("indexer", vec![RoundedPart::Indexer]),
+        ("recurrent", vec![RoundedPart::Recurrent]),
+        ("experts", vec![RoundedPart::Experts]),
+        ("shared", vec![RoundedPart::Shared]),
+        ("head", vec![RoundedPart::Head]),
+        ("cache", vec![RoundedPart::Cache]),
+    ];
+    let asked = std::env::var("ARES_TEST_ROUNDED_PARTS").unwrap_or_default();
+    for (name, parts) in parts {
+        if !asked.is_empty() && !asked.split(',').any(|word| word == name) {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let rounded = Reference::new(&config, &weights).round_activations(&parts);
+        let got = rounded.window(&state, &prompt, LogitRows::Last).expect("the prompt");
+        let chain: Vec<f64> =
+            (0..config.n_layer).map(|l| rel(&got.residual[l], &want.residual[l])).collect();
+        // Each layer fed the exact reference's input: the rounding of one layer alone.
+        let mut alone = (0.0f64, 0);
+        for layer in 0..config.n_layer {
+            let input = if layer == 0 {
+                let mut r = Vec::with_capacity(n * config.wide());
+                for &token in &prompt {
+                    let mut row = vec![0.0f32; config.n_embd];
+                    weights.token_embd.decode_row(token as usize, &mut row);
+                    for _ in 0..config.n_stream {
+                        r.extend_from_slice(&row);
+                    }
+                }
+                r
+            } else {
+                want.residual[layer - 1].clone()
+            };
+            let out = rounded.block(layer, &state, &prompt, &input);
+            let error = rel(&out, &want.residual[layer]);
+            if error > alone.0 {
+                alone = (error, layer);
+            }
+        }
+        let logits = got.logits_of(n - 1).expect("logits");
+        let token = argmax(logits);
+        let shown: Vec<String> = [0, 3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
+            .iter()
+            .filter(|&&l| l < config.n_layer)
+            .map(|&l| format!("{l}: {:.3}", chain[l]))
+            .collect();
+        eprintln!(
+            "ROUNDED {name}: residual after layer {}; one layer alone at most {:.2e} (layer {}); \
+             the last row's logits {:.2e} off, its token {token} {:?} ({:.3} of the RMS behind), \
+             the reference's {} {:?} ({:.0} s)",
+            shown.join(", "),
+            alone.0,
+            alone.1,
+            rel(logits, want_logits),
+            text(&tokenizer, &[token]),
+            behind_the_best(want_logits, token),
+            argmax(want_logits),
+            text(&tokenizer, &[argmax(want_logits)]),
+            started.elapsed().as_secs_f64(),
+        );
+        assert!(chain.iter().all(|e| e.is_finite()));
+    }
+    if let Some(file) = std::env::var_os("ARES_TEST_ROUNDED_ANSWERS") {
+        let rounded = Reference::new(&config, &weights)
+            .round_activations(&RoundedPart::ALL)
+            .keep_residual(false);
+        let mut out = String::new();
+        for (question, _) in QUESTIONS {
+            let tokens = answer(&rounded, &config, &crate::prompt(&tokenizer, question), ANSWERED);
+            eprintln!("ROUNDED ANSWER {question:?}: {:?}", text(&tokenizer, &tokens));
+            let ids: Vec<String> = tokens.iter().map(u32::to_string).collect();
+            out.push_str(&format!("----\n{question}\nids {}\n", ids.join(",")));
+        }
+        std::fs::write(file, out).expect("the answers' file");
+    }
+}
+
 /// The MTP block of the model, as every quant carries it and (`ARES_TEST_QWEN4_35B_MTP`) in a
 /// file of its own: fed the trunk's residual of a cell and the token behind it, how often its
 /// largest logit is the token the trunk writes one further, on the answer the reference wrote,

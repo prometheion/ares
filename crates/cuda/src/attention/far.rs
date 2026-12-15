@@ -175,7 +175,9 @@ impl AttentionKernels {
     /// plan (`rows`, their `table`), each with its lists at `lists + row * cap` triples as
     /// `ares_q4_select` wrote them and their counts at `counts + row * 16` bytes, or, with null
     /// lists, every cell it sees (`pos` and those before: a plan for rows within the dense
-    /// limit); `tables` are the attention tables and `far_pool` the layer's far pool. Copies only
+    /// limit), or with `window` above 0 the newest `window` cells it sees (the links of an MTP
+    /// block that attend over a window, #327); `tables` are the attention tables and `far_pool`
+    /// the layer's far pool. Copies only
     /// blocks of far entries; a block the copies have no slot for this time stays where it is.
     ///
     /// # Safety
@@ -191,6 +193,7 @@ impl AttentionKernels {
         far_pool: DevicePtr,
         (rows, n_rows): (DevicePtr, u32),
         (lists, counts, cap): (DevicePtr, DevicePtr, u32),
+        window: u32,
         tables: DevicePtr,
     ) -> Result<()> {
         geo.check()?;
@@ -213,6 +216,7 @@ impl AttentionKernels {
             .ptr(lists)
             .ptr(counts)
             .u32(cap)
+            .u32(window)
             .ptr(tables)
             .ptr(far.totals);
         let copy = Args::new()

@@ -18,8 +18,8 @@ pub use arch::Architecture;
 pub use config::{Config, FeedForward, NGRAM_TABLE, SelectionRule};
 pub use error::{Error, Result};
 pub use reference::{
-    Inputs, LogitRows, MtpState, MtpWindow, Observer, Recorder, Reference, Routing, SequenceState,
-    Window,
+    Inputs, LogitRows, MtpState, MtpWindow, Observer, Recorder, Reference, RoundedPart, Routing,
+    SequenceState, Window,
 };
 pub use weights::{MtpWeights, Weights};
 

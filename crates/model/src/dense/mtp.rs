@@ -207,6 +207,14 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
         }
     }
 
+    /// The block's part, for a block of the model's own kind.
+    pub(super) fn block_mut(&mut self) -> Option<&mut Part<B, A>> {
+        match &mut self.layer {
+            Draft::Block(block) => Some(block),
+            Draft::Layer(_) => None,
+        }
+    }
+
     /// The block's K/V group and the page table it reads.
     pub(super) fn kv_mut<'a>(
         &'a mut self,

@@ -2,8 +2,9 @@
 //! need, made before a step is written (see "Host memory" in
 //! `docs/dev/architecture/host-memory.md`): the tier of experts gives what its
 //! allowance no longer holds (the model does that), the prompt cache gives up
-//! what it holds, and when nothing more can go one request ends with an error
-//! that says so, while the others go on. The checkpoints of the step keep to
+//! what it holds, the tier gives past its allowance (#258), and when nothing
+//! more can go one request ends with an error that says so, while the others
+//! go on. The checkpoints of the step keep to
 //! the room that is left for their places.
 
 use ares_core::units::Bytes;
@@ -30,20 +31,37 @@ impl Conductor {
     /// The K and V beyond VRAM of [`Conductor::make_room`].
     fn make_far_room(&mut self) -> Result<(), String> {
         let Some(far) = self.model.far_pages() else { return Ok(()) };
+        // Whether the model's elastic users give past their allowances: once the prompt cache
+        // has nothing more to give now.
+        let mut past = false;
         loop {
             let live: Vec<bool> =
                 (0..self.pool.capacity()).map(|p| self.pool.refcount(PageId(p)) > 0).collect();
-            let short = self.model.make_room(&live).map_err(|e| e.to_string())?;
+            let short = match past {
+                false => self.model.make_room(&live),
+                true => self.model.make_room_past_allowances(&live),
+            }
+            .map_err(|e| e.to_string())?;
             if short == 0 {
                 return Ok(());
             }
-            if let Some(cache) = &mut self.cache {
-                let (dropped, gone) = cache.give_way(&mut self.pool, &mut *self.exec);
-                self.stats.counters.checkpoints_dropped += u64::from(dropped);
-                if gone {
-                    continue;
+            if !past {
+                if let Some(cache) = &mut self.cache {
+                    let (dropped, gone) = cache.give_way(&mut self.pool, &mut *self.exec);
+                    self.stats.counters.checkpoints_dropped += u64::from(dropped);
+                    if gone {
+                        continue;
+                    }
                 }
+                // The allowances leave the prompt cache its floor, and what it holds above
+                // that may not go now (a place in a transfer, say): the tier of experts gives
+                // past its allowance before a request ends. Without this a request of 338K
+                // tokens on the 35B ended with 507 for 1.1 MiB while the tier held 14.4 GiB
+                // above a floor of 48.6 MiB (#258).
+                past = true;
+                continue;
             }
+            past = false;
             // Nothing more can go: a request ends, the one that holds the most
             // pages beyond VRAM of the step's prompts, else of the step, else of
             // all that run.

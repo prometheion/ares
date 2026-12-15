@@ -52,6 +52,27 @@ tokens first, the model's logits in that order.
   writes every sequence's newest cell; (3) for windows that take its drafts, goes on from its own
   residual and pick, link after link. The indexer keys a sequence carries are saved behind the
   first link and restored behind the last.
+- *Links over a window of the newest cells* (#327, after Strata's drafter, which attends densely
+  over its newest 32 768 cells in a ring in VRAM, MIT). Past the indexer's dense limit a link of
+  the indexed block scores every pooled key of its sequence, selects and reads the cells it picks,
+  so its cost grows with the context (about 1.1 ms a link at 768K on an RTX 4080). With a window
+  (`Options::mtp_window`, `MtpWindow`) a link reads the newest cells of its sequence and nothing
+  else: the K/V group plans one range a row (`kv::Group::plan_windows`, the planner's `sparse`), the
+  step has no lists, so the selection does not run; the rows that only write keys still write the
+  indexer's keys, so the indexed links can take over at any point (`pause_mtp_window`, for an
+  A B on one fill). The window's far cells are held in VRAM by the block's copies of far blocks
+  (`blocks/far/copies.rs`, sized for `--parallel` windows): the resolve takes the blocks of each
+  row's window (`ares_attn_far_resolve`'s `window`), so after a long prompt the first link copies
+  the window once and later ones only the blocks the append wrote. The load measures on the head's
+  device what a row's attention costs over the indexer's picks at depth (from RAM, a share from
+  copies where the model keeps them) and over windows in VRAM (`window_price`), and takes the
+  widest window that costs a link no more (`WindowPrice::widest`); the copies stay while what they
+  spare the chain's links in reads from RAM beats what their VRAM spares as expert slots
+  (`Planning::mtp_window` in `server/src/load/qwen4exp.rs`), else the window is the dense limit's
+  cells, read where they lie. The log's plan line says what was measured and chosen. Off unless
+  `--mtp-window on` asks for it: on the 35B on one RTX 4070 the window drafted no faster than the
+  indexer's picks from 128K to 508K tokens (a link 1.42 against 1.49 ms, and fewer drafts right
+  at depth; `experiments/qwen4-35b.md`, "The MTP links over a window").
 - *The chain stays on the device.* The device's sampler makes a link's pick and writes it into
   the next link's record, whose embedding the device gathers from the embedding rows it keeps
   (the head view's tokens: the whole table without a draft vocabulary, 337 MiB; the vocabulary's
@@ -144,8 +165,8 @@ cells.
 | --- | --- |
 | Steps of up to eight rows with every miss uploaded (`Serve::Stream`) | The same. A text gives its first run's logits when read again after `Session::restart` in the same slot, after other texts there, and in another process; in a layer split and a tensor split, in any order of texts. |
 | The CPU computing misses | Other bits, accepted (the owner's rule): its sums are not the device's (two runs differ by KL 0.006, top-1 96.8 %, over 1000 tokens). |
-| Wide steps | Other bits, accepted: a wide step's rounds add experts into the rows with `red.add` in arrival order (KL 0.0065). Runtime tests judge only the first two tokens of an answer whose prompt ran in wide steps (`WIDE_JUDGED` in `tests/qwen4exp_runtime.rs`). Whether later differences are near ties the one-layer bound misses or a kernel error is open (#158). |
-| Two loads, tensor split | The same where the free VRAM of the two loads does not straddle a share step: a device owns the share of experts its slots cover (`Placement::owner`), taken in 64ths (`SHARE_STEPS`, about 190 MiB of a 12 GiB card). A process holding 64 MiB on one card moves the share and the bits from the first step. Owners that hold across such loads, kept with the split under `--cache`, are #167. A layer split has no such division. |
+| Wide steps | Other bits, accepted: a wide step's rounds add experts into the rows with `red.add` in arrival order (KL 0.0065). Runtime tests judge every token. Where an answer parts from the reference's later on, a router picked at a near tie along the prompt (#168): on the made-up models every pick of the device is the top-k of the reference's router run on the device's own input to it (in the n-gram layer too, behind the n-gram block computed from the device's residual), and the first pick that parts from the reference lies 3e-4 to 5e-4 of the logits' RMS from the next (`qwen4exp_device`, `picks_that_are_not_the_references_are_near_ties`); later rows then read a residual further off than one step's error. So the judge takes a token that is a near tie of the reference (0.13 of the RMS, `assert_near_the_reference`); where the prompt ran in wide steps or a pass layer by layer (`assert_near_the_reference_after_drift`) also one within three near ties (0.39) of the reference, exact or rounding as the decode kernels do (`Reference::round_activations`): the furthest seen was 0.301 behind the exact reference and 0.328 behind the rounding one (a prompt passed layer by layer); the answer of another made-up model lies 0.6 and then 1.4 to 5 behind. |
+| Two loads, tensor split | The same for the same files, options and cards (#167): a device owns the share of experts its room for slots covers (`Placement::owner`), figured from the room it would have if nothing else held its memory (`ares_gpu::Device::room_of_whole`: the whole memory less the reserve, or the cap; `DeviceMemory::share_basis`) and taken in 64ths (`SHARE_STEPS`), so the free VRAM at load moves no owner. The slots themselves still follow the free VRAM (a device owns about as many experts with less room, and misses more of them). The worker's role is the trial's, remembered per model and cards (`roles.rs`); without a directory to keep it in it is timed at every load and may differ. A layer split has no such division. |
 
 Why decode steps repeat: what depends on the run (which tier holds an expert, when an upload
 lands, what a slot held) changes no sum. The decode kernels add a row's experts in expert-number
@@ -262,7 +283,7 @@ with `near_pages` (`ares_model::blocks::far`).
 | --- | --- |
 | Without `--context` | The model's own (262 144 cells for Flash-Next, 1 048 576 for the 35B), as far as it fits by both bounds below. The plan says which bound held (`plan::Bound`, the log's `context:` line) and why (`plan::ContextPlan::why`). What fits must be at least 8192 tokens (`plan::ContextPlan::too_short`). |
 | Keys bound | The keys of the model's own context take at most half of the VRAM above the fewest slots the layers need (`plan::key_pages`, `plan::KEYS_SHARE`): a 4 GiB card holds the keys of 104 448 of the 35B's tokens. |
-| K and V bound (`plan::KvRam`, `plan::ContextPlan::new`) | K and V take no more of the free RAM (`--ram`, or what the machine has available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor; `plan::KvRam::new`) than the tier leaves, and at least half of it (`plan::KV_RAM_SHARE`). A dense model has no tier and gives K and V all of it. |
+| K and V bound (`plan::KvRam`, `plan::ContextPlan::new`) | K and V take no more of the free RAM (`--ram`, or what the machine has available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor; `plan::KvRam::new`) than the tier leaves, and at least half of it (`plan::KV_RAM_SHARE`). A dense model has no tier and gives K and V all of it, less its page-locked token embedding table and image tower (`load/dense.rs`, `context_in_ram`). |
 | `--context N` | For all sequences together, so it may exceed the model's own (four sequences of 131 072 cells are `--context 524288`; one request still holds at most the model's own). Placed the same way; may be smaller than 8192. Refused when its keys do not fit beside the fewest slots, or its K and V do not fit in the free RAM beside the tier's floor (they are required memory; a request that reached them would end with a 507). A context whose K and V take more than the share above loads with a warning that says what is left for the tier and the prompt cache (`plan::KvRam::verdict`). |
 
 The tier's want, as the store books it (`tier_want` in `ares-model`): the experts and the MTP
@@ -373,8 +394,9 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   the device map; a device must read registered memory at its host address, which
   `PinnedRam::context_region` checks), and given back when no page in use lies in a piece, keeping
   one piece spare. The conductor has the pieces a step reaches locked before it writes the step
-  (`Model::make_room`, `Model::before_step`, `Flow::before_step`, `Flow::lock_far`): page-locked
-  memory does not change inside a step, and a step with far pools that was not prepared so fails.
+  (`Model::make_room`, `Model::before_step`, `blocks/far/pools.rs` `FarPools`, which both
+  pipelines drive; the tier of experts gives way through `Flow`'s `Yield`): page-locked memory
+  does not change inside a step, and a step with far pools that was not prepared so fails.
   Their rank in `--ram`, and what happens to far pages only the prompt cache holds, is in
   [`host-memory.md`](host-memory.md) ("Room before a step"). Such pages never wait for the drive:
   a long request leaves hundreds at once (490 after a prompt of 80 507 tokens), and a wait per page

@@ -358,42 +358,65 @@ static __device__ __forceinline__ void q4_block_scores(const Q4AttnRow* attn_row
         const uint32_t table = tables[r0];
         const uint32_t my_blocks = (my_row >= r0 && my_row < r1) ? blocks[my_row] : 0u;
         const uint32_t j1 = min(j0 + span, run_blocks);
-        for (uint32_t j = j0 + warp; j < j1; j += warps) {
-            const uint8_t* key = q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), table, j);
-            float p[Q4_SCORE_LANE_VALUES];
+        // A group's kernel reads two keys a turn of the warp, both before either is scored: its
+        // rows' queries take most of a thread's registers, so a multiprocessor holds few of its
+        // warps, and with one key in flight a warp four rows read f32 keys 6 to 12 % slower
+        // (RTX 4070, #333). One row alone keeps one key a turn (two read its f16 keys 8 %
+        // slower). Each key's sums are as with one.
+        constexpr int T = ROWS > 1 ? 2 : 1;
+        for (uint32_t j = j0 + warp; j < j1; j += T * warps) {
+            uint32_t jj[T];
+            float p[T][Q4_SCORE_LANE_VALUES];
 #pragma unroll
-            for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
-                p[k] = 0.0f;
-                if (k < lane_values) {
-                    p[k] = g.fmt == Q4_KEY_F16 ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
-                                               : reinterpret_cast<const float*>(key)[k * 32 + lane];
+            for (int t = 0; t < T; t++) {
+                jj[t] = j + t * warps;
+            }
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const bool real = jj[t] < j1;
+                const uint8_t* key =
+                    real ? q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), table, jj[t]) : nullptr;
+#pragma unroll
+                for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
+                    p[t][k] = 0.0f;
+                    if (real && k < lane_values) {
+                        p[t][k] = g.fmt == Q4_KEY_F16
+                                      ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
+                                      : reinterpret_cast<const float*>(key)[k * 32 + lane];
+                    }
                 }
             }
-            float dots[V];
 #pragma unroll
-            for (int q = 0; q < ROWS; q++) {
+            for (int t = 0; t < T; t++) {
+                if (jj[t] >= j1) {
+                    break;
+                }
+                float dots[V];
+#pragma unroll
+                for (int q = 0; q < ROWS; q++) {
+#pragma unroll
+                    for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
+                        float dot = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
+                            dot = fmaf(uu[q][e][k], p[t][k], dot);
+                        }
+                        dots[q * Q4_SCORE_MAX_IH + e] = dot;
+                    }
+                }
+                const float sum = q4_warp_sums<V>(dots, lane);
+                float score = 0.0f;
 #pragma unroll
                 for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
-                    float dot = 0.0f;
-#pragma unroll
-                    for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
-                        dot = fmaf(uu[q][e][k], p[k], dot);
+                    const uint32_t from = (lane & (31u ^ ((4u << S) - 1u))) | (static_cast<uint32_t>(e) << S);
+                    const float head = __shfl_sync(0xffffffffu, sum, from);
+                    if (e < g.ih) {
+                        score += fmaxf(head, 0.0f);
                     }
-                    dots[q * Q4_SCORE_MAX_IH + e] = dot;
                 }
-            }
-            const float sum = q4_warp_sums<V>(dots, lane);
-            float score = 0.0f;
-#pragma unroll
-            for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
-                const uint32_t from = (lane & (31u ^ ((4u << S) - 1u))) | (static_cast<uint32_t>(e) << S);
-                const float head = __shfl_sync(0xffffffffu, sum, from);
-                if (e < g.ih) {
-                    score += fmaxf(head, 0.0f);
+                if ((lane & ((4u << S) - 1u)) == 0 && jj[t] < my_blocks) {
+                    out[jj[t]] = score;
                 }
-            }
-            if ((lane & ((4u << S) - 1u)) == 0 && j < my_blocks) {
-                out[j] = score;
             }
         }
         r0 = r1;

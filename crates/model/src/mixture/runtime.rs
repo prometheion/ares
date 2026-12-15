@@ -69,7 +69,7 @@ use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use ares_gpu::GpuDevice;
 use ares_gpu::{Cuda, Vulkan};
-pub use near::{NearPrice, near_price};
+pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
@@ -914,7 +914,14 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         match self.flow.get() {
-            Some(flow) => flow.make_room(live),
+            Some(flow) => flow.make_room(live, false),
+            None => Ok(0),
+        }
+    }
+
+    fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
+        match self.flow.get() {
+            Some(flow) => flow.make_room(live, true),
             None => Ok(0),
         }
     }

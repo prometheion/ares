@@ -1018,6 +1018,12 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.hybrid.as_ref().map_or(0, |h| h.open.iter().flat_map(|c| &c.held).map(Vec::len).sum())
     }
 
+    /// The CPU's open jobs and promotions, when it has any ([`ExpertStore::ram_held_by`]).
+    pub(super) fn cpu_busy(&self) -> Option<(usize, usize)> {
+        let h = self.hybrid.as_ref()?;
+        (!h.open.is_empty() || !h.promoting.is_empty()).then_some((h.open.len(), h.promoting.len()))
+    }
+
     /// Whether the CPU half has nothing open.
     pub(super) fn cpu_is_settled(&self) -> bool {
         self.hybrid.as_ref().is_none_or(|h| h.open.is_empty() && h.promoting.is_empty())

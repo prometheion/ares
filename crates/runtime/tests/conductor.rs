@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_api::{Engine, EngineError, Event, EventSink, FinishReason, GenerateRequest, RequestId};
-use ares_runtime::testing::{Gate, HostExecutor};
+use ares_runtime::testing::{Failure, Fault, Faulty, Gate, HostExecutor};
 use ares_runtime::{
-    DrafterKind, Model, Runtime, RuntimeConfig, Split, SyntheticConfig, SyntheticModel,
+    DrafterKind, FarPages, Model, Runtime, RuntimeConfig, Split, SyntheticConfig, SyntheticModel,
 };
 use common::*;
 
@@ -712,6 +712,32 @@ fn a_request_without_room_for_its_checkpoint_ends_with_no_memory_and_the_engine_
     assert_eq!(rt.failure(), None);
     let counters = snapshot(&rt).counters;
     assert_eq!((counters.requests_no_memory, counters.requests_faulted), (1, 0));
+}
+
+/// A request whose K and V beyond VRAM find the RAM limit short while the elastic users hold all
+/// their allowances leave, and the prompt cache nothing it can give now, goes on: the model is
+/// asked past the allowances (the tier of experts gives what the K and V lack, down to its
+/// floor) before a request ends. Until 2026-12-15 the conductor ended it with 507 at once, as a
+/// request of 338K tokens on the 35B ended for 1.1 MiB beside a tier of 14.4 GiB above a floor
+/// of 48.6 MiB (#258).
+#[test]
+fn k_and_v_beyond_vram_take_the_tier_past_its_allowance_before_a_request_ends() {
+    let far =
+        |c: &mut SyntheticConfig| c.far_pages = Some(FarPages { first: 2, page_bytes: 1 << 20 });
+    let model = model(far);
+    // Pages of 16 cells: the prompt reaches page 4, beyond VRAM from page 2 on.
+    let prompt = "a prompt whose pages reach beyond the two that the devices hold, page by page";
+    let expected = alone(&runtime(&model, false), prompt, Some(20)).text;
+    let fault = Fault { device: 0, step: 0, how: Failure::FarRoom { short: 1 << 20 } };
+    let tight = Arc::new(Faulty::new(SyntheticModel::new(model.config().clone()).unwrap(), fault));
+    let config = config(false, 4096);
+    let host = HostExecutor::new(model.clone(), model.config().max_rows, config.max_slots);
+    let rt = Runtime::start(tight.clone(), Box::new(host), config).unwrap();
+    let run = alone(&rt, prompt, Some(20));
+    assert!(tight.given_past(), "the model was not asked past its allowances");
+    assert_eq!(run.text, expected);
+    assert_eq!(snapshot(&rt).counters.requests_no_memory, 0);
+    assert_eq!(rt.failure(), None);
 }
 
 /// A monitor that asks for the statistics while a long step runs gets those the conductor kept

@@ -10,8 +10,9 @@ use ares_gguf::Gguf;
 use ares_gpu::Device as _;
 use ares_gpu::{DevicePtr, ENTRY_CELLS, Gpu, Vulkan};
 use ares_runtime::{
-    DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, GraphCounts, LinkSpec, Logits,
-    Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext,
+    DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, FarPages, GraphCounts, LinkSpec,
+    Logits, Model, ModelDrafts, ModelError, PrefixCache, RecordView, Split, StepContext, TowerJob,
+    TransferContext, TransferKind,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -19,12 +20,14 @@ use ares_tokenizer::{ChatOptions, Tokenizer};
 use super::choose::{Balance, LayoutReport};
 use super::load::{read_matrix, table_shape};
 use super::part::{
-    Exchange, MTP_KV, MtpBytes, MtpStep, Options, Part, PartSetup, StepEnv, declared, page_bytes,
+    Exchange, MTP_KV, MtpBytes, MtpStep, Options, Part, PartSetup, StepEnv, declared, page_parts,
+    vram_page_bytes,
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
+use crate::blocks::far::{FarPools, NoTier};
 use crate::blocks::mtp::MtpDrafted;
-use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
+use crate::blocks::rows::{self, EmbeddingReport, HostTable};
 use crate::blocks::slots::Declared;
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
@@ -143,6 +146,11 @@ pub struct Dense<A: DenseArchitecture> {
     /// The newest chains the MTP block made, oldest first, for tests that compare them with
     /// the reference's ([`Dense::take_mtp_chains`]).
     mtp_chains: Arc<Mutex<VecDeque<MtpDrafted>>>,
+    /// The pages whose K and V lie in host memory, where some do ([`Options::near_pages`]),
+    /// and the far pools the parts opened for them (`blocks/far/pools.rs`), which the steps
+    /// lock before they run.
+    far_pages: Option<FarPages>,
+    far: Arc<FarPools>,
 }
 
 impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
@@ -179,11 +187,11 @@ impl<A: DenseArchitecture> Dense<A> {
     ) -> Result<Self, OpenError> {
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
-        let (config, shape, placement, table) = {
+        let (config, shape, placement, pinned) = {
             let estimate = Estimate::<A>::for_options(&gguf, &options).map_err(OpenError::model)?;
-            let table = table_shape(&estimate.tensors().embedding);
             let placement = estimate.place(spread, &options)?;
-            (estimate.config().clone(), estimate.shape().clone(), placement, table)
+            let pinned = estimate.pinned_table(&placement, &options);
+            (estimate.config().clone(), estimate.shape().clone(), placement, pinned)
         };
         if let Some(file) = &options.dflash {
             file.config
@@ -193,12 +201,14 @@ impl<A: DenseArchitecture> Dense<A> {
         let context = context.clamp(1, shape.n_ctx as u32);
         let balance = (placement.split == Split::Tensor && placement.n_devices() > 1)
             .then(|| Balance::new(placement.n_devices()));
-        let pinned = if placement.stages_rows(&shape) {
-            table.bytes() + Stage::locked_bytes(&table, options.max_rows)
-        } else {
-            0
-        };
         let text = ModelText::new(name.into(), context, tokenizer, shape.n_embd as u32);
+        // The K and V of the pages from the near ones on lie in host memory, over every device.
+        let far_pages = options.near_of(options.pool_pages).map(|first| FarPages {
+            first,
+            page_bytes: (0..placement.n_devices())
+                .map(|d| page_parts(&shape, &placement, d, &options).0)
+                .sum(),
+        });
         Ok(Self {
             gguf,
             config,
@@ -211,6 +221,8 @@ impl<A: DenseArchitecture> Dense<A> {
             pinned,
             table: Mutex::new(None),
             mtp_chains: Arc::default(),
+            far_pages,
+            far: Arc::default(),
         })
     }
 
@@ -439,10 +451,28 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         (0..self.placement.n_devices()).fold(
             PageLayout::new(self.placement.n_devices(), cells_per_page),
             |layout, device| {
-                let bytes = page_bytes(&self.shape, &self.placement, device, &self.options);
+                // Where some pages keep their K and V in host memory, what the pool's pages
+                // take in VRAM on average: the K and V of the near ones and the keys of all.
+                let o = &self.options;
+                let pages = (o.pool_pages, o.near_of(o.pool_pages));
+                let bytes = vram_page_bytes(&self.shape, &self.placement, device, o, pages);
                 layout.per_page(device, "K and V", bytes)
             },
         )
+    }
+
+    fn far_pages(&self) -> Option<FarPages> {
+        self.far_pages
+    }
+
+    fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
+        // Nothing of a dense model gives way to K and V: what the limit lacks is the prompt
+        // cache's to give.
+        self.far.make_room(live, &mut NoTier)
+    }
+
+    fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
+        self.far.before_step(record, &mut NoTier)
     }
 
     fn abandon(&self, part: usize) {
@@ -518,7 +548,7 @@ impl<A: DenseArchitecture> Dense<A> {
             }
             _ => None,
         };
-        let part = Part::<B, A>::open_balanced(
+        let mut part = Part::<B, A>::open_balanced(
             &self.shape,
             &weights,
             &self.placement,
@@ -537,6 +567,11 @@ impl<A: DenseArchitecture> Dense<A> {
             },
             self.balance.as_ref(),
         )?;
+        // The K and V of the pages beyond VRAM: host memory locked as the pages come into use,
+        // before each step that names them (`Model::before_step`).
+        for pool in part.open_far(cx.ram)? {
+            self.far.add(pool, cx.ram);
+        }
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(PartReport {
             index,
             device: cx.device.name().to_owned(),
@@ -565,6 +600,7 @@ impl<A: DenseArchitecture> Dense<A> {
             n_vocab: self.shape.n_vocab as u32,
             asked: Vec::new(),
             chains: self.mtp_chains.clone(),
+            far: self.far.clone(),
         }))
     }
 }
@@ -584,6 +620,9 @@ struct DenseDevice<B: Gpu, A: DenseArchitecture> {
     /// drafts go to the model's watchers (`chains`).
     asked: Vec<MtpDrafted>,
     chains: Arc<Mutex<VecDeque<MtpDrafted>>>,
+    /// The model's far pools, which a page that comes in keeps in use, and which a step must
+    /// have been prepared in.
+    far: Arc<FarPools>,
 }
 
 impl<B: Gpu, A: DenseArchitecture> DenseDevice<B, A> {
@@ -665,6 +704,17 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
 
     fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         let record = &step.record;
+        // The K and V beyond VRAM that the step names were locked before the step was handed
+        // over (`Model::before_step`); without that the device would reach pages that nobody
+        // locked.
+        if !self.far.prepared(u64::from(record.step()) + 1) {
+            return Err(ModelError::Invalid(format!(
+                "step {} begins with K and V beyond VRAM that were not locked for it: \
+                 `Model::before_step` was not called (a wrapper of the model that does not pass \
+                 it on?)",
+                record.step()
+            )));
+        }
         // The commit of the step before, the pages, the tables, the MTP block's following
         // and the copies of the prefix cache (`pipeline::step`); then this step.
         pipeline::step::settle(self, record, step)?;
@@ -756,6 +806,11 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         cx: &TransferContext<'_, B>,
         item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
+        // A page that comes in is in use from now on, before a step's tables name it: the piece
+        // of the far pool it lies in is not given back.
+        if item.kind == TransferKind::PageIn {
+            self.far.page_came_in(item.object);
+        }
         self.part.transfer(cx.stream, cx.pages, item)
     }
 

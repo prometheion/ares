@@ -77,6 +77,10 @@ impl crate::Device<Cuda> for ares_cuda::Device {
         Ok(ares_cuda::Device::room(self)?)
     }
 
+    fn room_of_whole(&self) -> Result<u64> {
+        Ok(ares_cuda::Device::room_of_whole(self)?)
+    }
+
     fn host(&self) -> crate::HostDevice {
         crate::HostDevice::Cuda(self.clone())
     }
@@ -157,6 +161,10 @@ impl crate::Event<Cuda> for ares_cuda::Event {
 
     fn record(&self, stream: &ares_cuda::Stream) -> Result<()> {
         Ok(ares_cuda::Event::record(self, stream)?)
+    }
+
+    fn record_in_graph(&self, stream: &ares_cuda::Stream) -> Result<()> {
+        Ok(ares_cuda::Event::record_in_graph(self, stream)?)
     }
 
     fn is_done(&self) -> Result<bool> {
@@ -1045,12 +1053,13 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         far_pool: DevicePtr,
         rows: (DevicePtr, u32),
         lists: (DevicePtr, DevicePtr, u32),
+        window: u32,
         tables: DevicePtr,
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe {
             ares_cuda::AttentionKernels::far_resolve(
-                self, stream, geo, far, far_pool, rows, lists, tables,
+                self, stream, geo, far, far_pool, rows, lists, window, tables,
             )
         }?)
     }

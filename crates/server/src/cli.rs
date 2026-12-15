@@ -914,6 +914,10 @@ mod tests {
             run(&["--model=m", "--expert-prune=skip:1"]).model.load.expert_prune,
             Some(ExpertPrune { rule: PruneRule::Skip, from_rank: 1 })
         );
+        // The MTP links over a window of the newest cells: off unless asked for (#327).
+        assert!(!run(&["--model=m"]).model.load.mtp_window);
+        assert!(run(&["--model=m", "--mtp-window", "on"]).model.load.mtp_window);
+        assert!(!run(&["--model=m", "--mtp-window=off"]).model.load.mtp_window);
         // The prompt cache on SSD: off without a directory, and a size of its own.
         let load = run(&["--model=m"]).model.load;
         assert_eq!((load.cache, load.cache_size), (None, None));
@@ -1206,6 +1210,7 @@ mod tests {
             (&["--expert-prune", "similar"], "--expert-prune"),
             (&["--expert-prune", "skip:0"], "--expert-prune"),
             (&["--expert-prune", "drop:8"], "--expert-prune"),
+            (&["--mtp-window", "yes"], "--mtp-window"),
         ] {
             match parse_strs(args) {
                 Err(CliError::InvalidValue { flag: named, .. }) => assert_eq!(named, flag),
