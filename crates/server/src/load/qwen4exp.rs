@@ -308,9 +308,7 @@ where
     // a few rows waited for the drive and every window looked dear (one row 22.9 ms, two rows
     // 118.7 on two cards, 2026-11-25; #70). A server that stops measures nothing more.
     if !stop.load(std::sync::atomic::Ordering::Acquire) {
-        runtime
-            .measure_prices()
-            .map_err(|e| LoadError::Start(format!("measuring the price of a step: {e}")))?;
+        tiers::measure_prices(&runtime, &model)?;
         log_prices(&runtime, &model.drafters());
     }
     log_expert_costs(&model);
