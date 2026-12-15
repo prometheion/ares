@@ -12,7 +12,8 @@
 //!   never wait for the drafter, except a step that only drafts, whose drafts the head's
 //!   device receives before the step ends (the runtime reads them from there). The host waits
 //!   for the drafter's device ([`Away::settle`]) only before it writes host memory the
-//!   drafter's earlier work reads.
+//!   drafter's earlier work reads: its records, which it copies at the start of its share of
+//!   a step and of a pass ([`Away::mark`]).
 //! - **The draft head** ([`DraftHead`]) is a copy of the model's: the first rows of the output
 //!   head in the order of the head view, as the file stores them, and the token of each.
 
@@ -45,7 +46,7 @@ pub(crate) struct Away<B: Gpu> {
     /// From the head's device to the drafter's, and back.
     pub to: B::Lane,
     pub back: B::Lane,
-    /// The end of the drafter's work enqueued last.
+    /// The end of the drafter's work that reads host memory, enqueued last.
     done: B::Event,
     marked: bool,
     /// The two devices, which the lanes are of: kept as long as they are.
@@ -75,7 +76,11 @@ impl<B: Gpu> Away<B> {
             )));
         }
         let room = device.room()?;
-        let ledger = Ledger::new(format!("device {} (the drafter's)", device.ordinal()), room);
+        let mut ledger = Ledger::new(format!("device {} (the drafter's)", device.ordinal()), room);
+        // The lane to the drafter keeps its parcels on the drafter's device; the one back keeps
+        // a few drafts on the head's.
+        let parcels = u64::from(SLOTS) * u64::from(to_values.max(1)) * 4;
+        ledger.reserve("the drafter's parcels from the model's device", parcels)?;
         let mesh = B::Mesh::new(&[head.clone(), device.clone()], MESH_VALUES)?;
         let to = B::Lane::new(&mesh, 0, 1, SLOTS, to_values.max(1))?;
         let back = B::Lane::new(&mesh, 1, 0, SLOTS, back_values.max(1))?;
@@ -92,12 +97,17 @@ impl<B: Gpu> Away<B> {
         })
     }
 
-    /// Marks the end of the drafter's work enqueued so far.
+    /// Marks the end of the drafter's work enqueued so far that reads host memory the host
+    /// writes again later, and hands the work to the device.
     pub(crate) fn mark(&mut self) -> Result<(), ModelError> {
         self.done.record(&self.stream)?;
-        self.stream.flush()?;
         self.marked = true;
-        Ok(())
+        self.flush()
+    }
+
+    /// Hands the drafter's work enqueued so far to the device.
+    pub(crate) fn flush(&mut self) -> Result<(), ModelError> {
+        Ok(self.stream.flush()?)
     }
 
     /// Waits on the host until the drafter's work marked last has run: before the host writes

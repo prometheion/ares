@@ -427,7 +427,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             Some(on) => {
                 let (to, back) = crate::pipeline::dflash::Hooks::<B>::away_values(
                     &file.config,
-                    self.opts.part.max_rows,
+                    ares_gpu::MAX_BATCH,
                     cx.max_slots,
                 );
                 let mut away = Away::open(cx.device, on, to, back)?;

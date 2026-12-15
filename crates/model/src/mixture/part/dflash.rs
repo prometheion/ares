@@ -76,7 +76,9 @@ impl<B: MixtureGpu> Part<B> {
                 let (on, books) = (away.device.clone(), &mut away.ledger);
                 let drafter =
                     file.open_drafter(n, n_layer, n_vocab, &on, books, setup, mask_row)?;
-                Hooks::away(drafter, away, head, device, ledger, self.opts.max_rows)?
+                // A step of up to `MAX_BATCH` rows may run as recorded graphs
+                // (`Part::records_layers`): its taps wait for the end of the step.
+                Hooks::away(drafter, away, head, device, ledger, ares_gpu::MAX_BATCH)?
             }
         };
         Ok(())
