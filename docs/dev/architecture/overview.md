@@ -179,7 +179,11 @@ a second model uses it as it is.
 - **The indexer.** On CUDA the block scores read each key once for up to four rows of one
   sequence. The selection takes 1024 threads a row while the rows fit on the multiprocessors
   (256 past that, and for rows of up to 8192 blocks), 8-bit digits, and a row's scores in
-  registers up to 32 a thread (Strata's kernels). It runs over `IndexerKernels`.
+  registers up to 32 a thread (Strata's kernels). A row past that, 32 768 blocks, in a launch
+  of no more rows than multiprocessors, is picked in two kernels (#300): a block of 256 threads
+  takes the best of each chunk of at most 8192 blocks and writes them over the chunk's scores,
+  and the row's block picks among those candidates. The picks are the same; the scores are used
+  up. It runs over `IndexerKernels`.
 - **The slot arena.** A sequence that starts in a slot starts from zeros. A **checkpoint** is
   the extents a model declares (the slot, and state outside it: an MTP block's carry, the slot
   of an MTP block that is a part of its own) plus bytes the host keeps (Flash-Next's n-gram

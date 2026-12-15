@@ -1557,3 +1557,45 @@ run: 4.1 to 4.7 million far blocks read, 82 to 84 % from copies, 0.72 to 0.77 mi
 resolve short of slots. Main's second run refused the 128k request: "the tier of experts 12.99 GiB
 (it cannot give up 48.6 MiB)", with 19 near pages; not looked into either (main's code, not the
 branch's).
+
+## The selection of long rows in chunks (2026-12-15, branch `model/decode-speed`, #300)
+
+Past 32 768 blocks (131 072 cells at the 35B's block of 4) a row's scores no longer fit in the
+registers of a block of 1024 threads, and the selection read them again from memory on each of
+its four radix passes, on one multiprocessor a row. Now a launch of no more rows than
+multiprocessors whose longest row is past that picks in two kernels: `ares_q4_select_chunks`, a
+block of 256 threads per chunk of at most 8 192 blocks, takes each chunk's best blocks (what the
+row takes, equal scores by the lower block first, as before) and writes their keys and numbers
+over the start of the chunk's scores; `ares_q4_select_merge` then picks the row's blocks among
+those candidates (24 chunks of 513 at 786 432 cells: 12 312, in registers). The picks are the
+same by construction; the q4 tests check them against the host's selection at 32 768 to 196 608
+blocks, rows of other lengths beside them (at the edge of the chunks, within the dense limit),
+scores of few levels (many ties) and both rules, on the
+default kernels and on the Turing paths. A step's scores are used up by it (the selection is
+the last to read them). Tried and dropped: counting the histogram's digits once per warp
+(`__match_any_sync`), 4 to 15 us slower at every length (one run each under the shared lock).
+
+`qsa_select_bench --rows 1,4` (10 layers, top_k 2048, the 35B's 4 heads of 128), release builds
+of main (a64bdeff) and the branch, A B A B under the exclusive lock at 01:05 (loads 14.6, 13.9,
+13.2 and 12.6 at the starts, falling from other agents' builds just ended; the card idle).
+Microseconds of the selection per layer, the two runs of each (they agree within 1 %, but for
+main's first row of 786 432 cells, 133 and 150):
+
+| Card | Cells | main, 1 row | branch, 1 row | main, 4 rows | branch, 4 rows |
+| --- | --- | --- | --- | --- | --- |
+| RTX 4070 | 131 072 | 25.2 | 26.7 | 25.5 | 27.0 |
+| RTX 4070 | 163 840 | 43.4 | 28.5 | 43.9 | 29.2 |
+| RTX 4070 | 262 144 | 60.6 | 29.3 | 61.5 | 30.5 |
+| RTX 4070 | 393 216 | 82.4 | 30.4 | 83.6 | 34.4 |
+| RTX 4070 | 786 432 | 133 / 150 | 32.4 | 135 | 41.8 |
+| RTX 3060 | 131 072 | 35.2 | 39.0 | 35.4 | 39.6 |
+| RTX 3060 | 163 840 | 55.2 | 36.2 | 55.6 | 36.9 |
+| RTX 3060 | 393 216 | 104 | 38.7 | 105 | 45.6 |
+| RTX 3060 | 786 432 | 189 | 45.3 | 214 | 67.2 |
+
+From 163 840 cells on the selection takes 30 to 45 us whatever the length; a decode step of the
+35B (10 layers) saves 0.5 ms at 393 216 cells and 1.0 ms at 786 432 on the RTX 4070, 0.65 and 1.45
+ms on the RTX 3060. The rows of 131 072 cells pay 1.5 to 4 us for a chunk kernel with nothing to
+do: the bench's stride is a block past the row, which starts the two kernels for a row that
+needs only one. A step's stride is its longest row's blocks, so in the engine the chunks start
+only for rows past 32 768 blocks.
