@@ -29,6 +29,10 @@ use crate::watch::{Thinking, Watch};
 /// How long a question to the conductor (statistics, inspection) may take.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a monitor waits for the conductor before it takes the statistics the conductor kept
+/// ([`Runtime::snapshot_quick`]): longer than a step that is not a long one.
+const MONITOR_WAIT: Duration = Duration::from_millis(250);
+
 /// The inference runtime: a conductor thread and the executor it drives,
 /// behind the [`Engine`] trait.
 ///
@@ -48,6 +52,8 @@ pub struct Runtime {
     /// `None` after shutdown. Sending happens under the lock, so a request
     /// is either in the channel before the shutdown command or refused.
     commands: Mutex<Option<Sender<Command>>>,
+    /// The statistics as the conductor kept them while a step ran ([`Runtime::snapshot_quick`]).
+    published: Arc<Mutex<Option<StatsCopy>>>,
     /// What the engine was asked so far, for models that pause long steps
     /// ([`Executor::asks`]).
     asks: Option<Arc<AtomicU64>>,
@@ -134,7 +140,12 @@ impl Runtime {
                 model.devices()
             )));
         }
-        let card = model.card();
+        let mut card = model.card();
+        // The bound of one request, which the model's context is told as: what a client reads of
+        // it (`/v1/models`, `/props`) is the room a request has.
+        if let Some(bound) = config.max_request_context {
+            card.context_length = card.context_length.min(bound);
+        }
         let grammars = Grammars::start(&*model);
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -154,6 +165,7 @@ impl Runtime {
         let mut conductor = Conductor::new(model.clone(), config, executor, rx);
         let failure = conductor.failure();
         let heartbeat = conductor.heartbeat();
+        let published = conductor.published();
         let running = Arc::new(AtomicBool::new(true));
         let stuck = Arc::new(AtomicBool::new(false));
         let alive = running.clone();
@@ -212,6 +224,7 @@ impl Runtime {
             grammars,
             stuck,
             commands: Mutex::new(Some(tx)),
+            published,
             asks,
             conductor_id: thread.thread().id(),
             conductor: Mutex::new(Some(thread)),
@@ -488,6 +501,23 @@ impl Runtime {
         self.ask(|reply| Command::Stats { reset: false, reply }).map(StatsCopy::into_snapshot)
     }
 
+    /// [`Runtime::snapshot`] for a monitor: the conductor answers between its steps, and when
+    /// it does not within `MONITOR_WAIT` (a long prompt's step runs) the copy it kept while
+    /// the step runs answers, as it was a second ago at most (#311). `None` when the conductor is
+    /// gone, or has kept none yet and does not answer.
+    pub fn snapshot_quick(&self) -> Option<Snapshot> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let command = Command::Stats { reset: false, reply };
+        self.commands.lock().expect("commands").as_ref()?.send(command).ok()?;
+        match answer.recv_timeout(MONITOR_WAIT) {
+            Ok(copy) => Some(copy.into_snapshot()),
+            Err(_) => {
+                let kept = self.published.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                kept.map(StatsCopy::into_snapshot)
+            }
+        }
+    }
+
     /// Like [`Runtime::snapshot`], and starts the measurements afresh.
     pub fn take_snapshot(&self) -> Option<Snapshot> {
         self.ask(|reply| Command::Stats { reset: true, reply }).map(StatsCopy::into_snapshot)
@@ -718,7 +748,7 @@ impl Engine for Runtime {
     }
 
     fn stats(&self) -> Option<EngineStats> {
-        let snapshot = self.snapshot()?;
+        let snapshot = self.snapshot_quick()?;
         let c = &snapshot.counters;
         Some(EngineStats {
             steps: c.steps,
@@ -741,6 +771,7 @@ impl Engine for Runtime {
             checkpoints_dropped: c.checkpoints_dropped,
             page_copies: c.page_copies,
             sequences: snapshot.active,
+            waiting: snapshot.waiting,
             pages_free: snapshot.pages_free,
             pages: snapshot.pages_capacity,
             cached_pages: snapshot.cached_pages,

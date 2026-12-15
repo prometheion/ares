@@ -25,6 +25,11 @@ fn splitter() -> CallSplitter {
 
 /// The splitter of a request that allows more than one call or not.
 fn splitter_of(parallel: bool) -> CallSplitter {
+    splitter_in(format(), parallel)
+}
+
+/// The same for a model that writes its calls in `format`.
+fn splitter_in(format: ToolFormat, parallel: bool) -> CallSplitter {
     let weather: Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {
@@ -37,7 +42,7 @@ fn splitter_of(parallel: bool) -> CallSplitter {
     .unwrap();
     let tools: HashMap<String, Json> =
         [("get_weather".to_owned(), weather), ("now".to_owned(), Json::Object(Vec::new()))].into();
-    CallSplitter::new(format(), tools, parallel, "call_".into())
+    CallSplitter::new(format, tools, parallel, "call_".into())
 }
 
 /// What a reply comes to: its content, and each call as its id, its name and
@@ -507,5 +512,193 @@ fn random_text_that_is_no_call_is_content_byte_for_byte() {
         assert_eq!(whole.content, text, "round {round}");
         let cuts: Vec<usize> = (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect();
         assert_eq!(sorted_in(&text, &cuts), whole, "round {round}: {text:?}");
+    }
+}
+
+#[test]
+fn calls_that_are_not_read_are_counted() {
+    let unread = |text: &str| {
+        let mut splitter = splitter();
+        splitter.push(text);
+        splitter.finish();
+        splitter.unread()
+    };
+    assert_eq!(unread(TWO), 0);
+    assert_eq!(unread("Plain text."), 0);
+    // The marker and then something else, an unknown tool's drifted opener,
+    // and a call the end cuts.
+    assert_eq!(unread("See <tool_call> for the tag."), 1);
+    assert_eq!(unread("<function=nothing>\n<parameter=a>\n1\n</parameter>\n</function>"), 1);
+    assert_eq!(unread(&TWO[..TWO.find("Rhein").unwrap()]), 1);
+    // Both of the two.
+    assert_eq!(unread(&format!("<tool_call>x {TWO}")), 1);
+}
+
+fn json_format() -> ToolFormat {
+    ToolFormat {
+        call_open: "<tool_call>\n{\"name\": \"".into(),
+        name_close: "\", \"arguments\": ".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: "}\n</tool_call>".into(),
+        before_calls: "\n".into(),
+        between_calls: "\n".into(),
+    }
+}
+
+/// The reply sorted by a splitter for the JSON form, in the pieces `cuts` make of it.
+fn json_sorted_in(text: &str, cuts: &[usize], parallel: bool) -> (Sorted, usize) {
+    let mut splitter = splitter_in(json_format(), parallel);
+    let mut sorted = Sorted::default();
+    let mut from = 0;
+    for &cut in cuts.iter().chain([&text.len()]) {
+        sorted.take(splitter.push(&text[from..cut]));
+        from = cut;
+    }
+    sorted.take(splitter.finish());
+    (sorted, splitter.unread())
+}
+
+const HERMES: &str = "I will look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Köln \\\"am\\\" }]{Rhein}\", \"days\": 3, \"where\": {\"lat\": [50.9, 1]}}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>";
+
+#[test]
+fn a_json_object_between_tags_is_a_call_with_the_arguments_as_written() {
+    let (got, unread) = json_sorted_in(HERMES, &[], true);
+    assert_eq!(got.content, "I will look.");
+    assert_eq!(unread, 0);
+    assert_eq!(
+        calls(&got),
+        [
+            call(
+                "get_weather",
+                "{\"city\": \"Köln \\\"am\\\" }]{Rhein}\", \"days\": 3, \"where\": {\"lat\": [50.9, 1]}}"
+            ),
+            call("now", "{}"),
+        ]
+    );
+    let first: Value = serde_json::from_str(&got.calls[0].2).unwrap();
+    assert_eq!(first["city"], "Köln \"am\" }]{Rhein}");
+    assert_eq!((got.calls[0].0.as_str(), got.calls[1].0.as_str()), ("call_0", "call_1"));
+    // However the text is cut, the same comes out.
+    let cuts: Vec<usize> = (1..HERMES.len()).filter(|at| HERMES.is_char_boundary(*at)).collect();
+    assert_eq!(json_sorted_in(HERMES, &cuts, true).0, got);
+    for step in [2, 3, 7] {
+        let cuts: Vec<usize> = cuts.iter().copied().step_by(step).collect();
+        assert_eq!(json_sorted_in(HERMES, &cuts, true).0, got, "{step}");
+    }
+}
+
+#[test]
+fn a_json_call_the_end_cuts_stays_as_far_as_it_came_and_is_counted() {
+    let at = HERMES.find("\"days\"").unwrap();
+    let (got, unread) = json_sorted_in(&HERMES[..at], &[], true);
+    assert_eq!(got.content, "I will look.");
+    assert_eq!(unread, 1);
+    assert!(got.calls[0].2.starts_with("{\"city\": \"Köln"), "{:?}", got.calls);
+    // The arguments are complete and the tag is cut: the call is whole.
+    let at = HERMES.find("}\n</tool_call>\n<tool_call>").unwrap() + 4;
+    let (got, unread) = json_sorted_in(&HERMES[..at], &[], true);
+    assert_eq!((got.calls.len(), unread), (1, 0));
+    assert!(serde_json::from_str::<Value>(&got.calls[0].2).is_ok());
+    // The name is cut: no call.
+    let at = HERMES.find("get_wea").unwrap() + 3;
+    let (got, unread) = json_sorted_in(&HERMES[..at], &[], true);
+    assert_eq!((got.calls.len(), unread), (0, 1));
+}
+
+#[test]
+fn what_is_not_a_json_call_is_content_and_a_reply_may_call_once() {
+    let (got, unread) = json_sorted_in("See <tool_call> for the tag.", &[], true);
+    assert_eq!(
+        (got.content.as_str(), got.calls.len(), unread),
+        ("See <tool_call> for the tag.", 0, 1)
+    );
+    // Text after a call is content; with one call allowed so are further calls.
+    let (got, _) = json_sorted_in(HERMES, &[], false);
+    assert_eq!(calls(&got).len(), 1);
+    assert!(got.content.contains("<tool_call>"), "{:?}", got.content);
+}
+
+#[test]
+fn json_arguments_that_are_no_object_make_no_call_and_all_the_text_stays() {
+    // No grammar binds these (a lazy one binds everything after the trigger),
+    // so only a model that slips outside it writes them.
+    for arguments in ["null", "\"{\\\"a\\\": 1}\"", "[1]", "7"] {
+        let text = format!(
+            "Ok.\n<tool_call>\n{{\"name\": \"now\", \"arguments\": {arguments}}}\n</tool_call>"
+        );
+        let cuts: Vec<usize> = (1..text.len()).collect();
+        for cuts in [&[][..], &cuts] {
+            let (got, unread) = json_sorted_in(&text, cuts, true);
+            assert!(got.calls.is_empty(), "{arguments}: {:?}", got.calls);
+            assert_eq!(got.content, text, "{arguments}");
+            assert_eq!(unread, 1, "{arguments}");
+        }
+    }
+    // The name cut before the arguments begin is no call either.
+    let (got, unread) =
+        json_sorted_in("<tool_call>\n{\"name\": \"now\", \"arguments\": ", &[], true);
+    assert_eq!((got.calls.len(), unread), (0, 1));
+}
+
+#[test]
+fn white_space_before_the_end_of_a_json_call_is_still_its_end() {
+    let text =
+        "<tool_call>\n{\"name\": \"now\", \"arguments\": {\"a\": 1} \n }\n  </tool_call>\nDone.";
+    let cuts: Vec<usize> = (1..text.len()).collect();
+    for cuts in [&[][..], &cuts] {
+        let (got, unread) = json_sorted_in(text, cuts, true);
+        assert_eq!(calls(&got), [call("now", "{\"a\": 1}")]);
+        assert_eq!(got.content, "\nDone.");
+        assert_eq!(unread, 0);
+    }
+}
+
+/// What the published templates of Hermes and Qwen2.5 write for the calls of an
+/// earlier turn is what the splitter reads back as the same calls: the format
+/// comes off the template text, the calls from the template's own rendering.
+#[test]
+fn calls_written_by_a_published_template_are_read_back() {
+    use ares_tokenizer::{ChatOptions, ChatTemplate, Message};
+    let call = |name: &str, arguments: &str| ares_api::ToolCall {
+        id: Some(format!("call_{name}")),
+        name: name.to_owned(),
+        arguments: serde_json::from_str(arguments).unwrap(),
+    };
+    let first = r#"{"city":"Köln \"am\" Rhein","days":3,"where":{"lat":[50.9,1]}}"#;
+    for name in [
+        "NousResearch-Hermes-3-Llama-3.1-8B-tool_use",
+        "NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use",
+        "Qwen-Qwen2.5-7B-Instruct",
+        "Qwen-QwQ-32B",
+    ] {
+        let path =
+            format!("{}/../tokenizer/tests/templates/{name}.jinja", env!("CARGO_MANIFEST_DIR"));
+        let template =
+            ChatTemplate::new(&std::fs::read_to_string(path).unwrap(), "<s>", "</s>").unwrap();
+        let format = template.tool_format().unwrap_or_else(|| panic!("no format: {name}"));
+        let mut assistant = Message::new("assistant", "");
+        assistant.tool_calls = vec![call("get_weather", first), call("now", "{}")];
+        let options = ChatOptions { add_generation_prompt: false, ..ChatOptions::default() };
+        let text =
+            template.render(&[Message::new("user", "Hi"), assistant], &[], &options).unwrap();
+        // The system prompts of these templates name the tag too: start after the user's turn.
+        let user = text.rfind("Hi").unwrap();
+        let start = user + text[user..].find(format.trigger()).expect("a call");
+        let end = text.rfind(&format.call_close).unwrap() + format.call_close.len();
+        let (got, unread) = {
+            let mut splitter = splitter_in(format.clone(), true);
+            let mut sorted = Sorted::default();
+            sorted.take(splitter.push(&text[start..end]));
+            sorted.take(splitter.finish());
+            (sorted, splitter.unread())
+        };
+        assert_eq!((got.content.as_str(), unread), ("", 0), "{name}");
+        assert_eq!(got.calls.len(), 2, "{name}: {:?}", got.calls);
+        assert_eq!(got.calls[0].1, "get_weather", "{name}");
+        let read: Value = serde_json::from_str(&got.calls[0].2).unwrap();
+        assert_eq!(read, serde_json::from_str::<Value>(first).unwrap(), "{name}");
+        assert_eq!((got.calls[1].1.as_str(), got.calls[1].2.as_str()), ("now", "{}"), "{name}");
     }
 }

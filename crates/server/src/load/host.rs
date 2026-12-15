@@ -30,6 +30,7 @@ pub(super) fn load(options: &LoadOptions, begun: Instant) -> Result<Loaded, Load
         cells_per_page: 16,
         max_slots: slots,
         warm_up: false,
+        max_request_context: options.max_request_context,
         watchdog: match options.watchdog {
             None => RuntimeConfig::default().watchdog,
             Some(0) => None,

@@ -320,7 +320,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             .collect();
         // The embedding table where the file is mapped: the part that embeds
         // stages a step's rows from it.
-        let mapped = Gguf::open(gguf.path(0)).map_err(|e| Error::invalid(e.to_string()))?;
+        let mapped = gguf.reopen().map_err(|e| Error::invalid(e.to_string()))?;
         let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
         let mut parts = Vec::with_capacity(devices.len());
         for (index, device) in devices.iter().enumerate() {

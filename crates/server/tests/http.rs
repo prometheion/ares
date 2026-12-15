@@ -37,8 +37,11 @@ async fn models_come_from_the_engine_in_the_openai_list_format() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["object"], "list");
     assert_eq!(body["data"].as_array().unwrap().len(), 2);
+    // How long the load took is told for every model that was loaded by the server.
+    let mut first = body["data"][0].clone();
+    assert!(first.as_object_mut().unwrap().remove("last_load_seconds").is_some());
     assert_eq!(
-        body["data"][0],
+        first,
         json!({
             "id": "mock", "object": "model", "created": 1_700_000_000u64, "owned_by": "ares",
             "context_length": 4096, "aliases": [], "status": {"value": "loaded"}, "defaults": {}
@@ -290,6 +293,80 @@ async fn chat_stream_starts_with_the_role_and_ends_with_the_finish_reason() {
         assert_eq!(chunk["model"], "mock");
         assert!(chunk.get("usage").is_none(), "usage was not asked for: {chunk}");
     }
+}
+
+/// #287: the usage of a reply tells the most context the request could hold and the room it had
+/// left, on the chat route whole and streamed.
+#[tokio::test]
+async fn the_usage_tells_the_context_limit_and_what_is_left() {
+    let done = || {
+        Step::Send(Event::Done {
+            finish: FinishReason::Length,
+            usage: Usage {
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                context_limit: 40,
+                context_remaining: 8,
+                ..Usage::default()
+            },
+        })
+    };
+    let engine = MockEngine::script(vec![text("Hi"), done()]);
+    let (_, body) = json(post(&app(&engine).await, CHAT, &chat_body(json!({}))).await).await;
+    assert_eq!(body["usage"]["context_limit"], 40);
+    assert_eq!(body["usage"]["context_remaining"], 8);
+    let engine = MockEngine::script(vec![text("Hi"), done()]);
+    let asked = chat_body(json!({"stream": true, "stream_options": {"include_usage": true}}));
+    let body = body_text(post(&app(&engine).await, CHAT, &asked).await).await;
+    let stream = parse_sse(&body);
+    let usage = &stream.chunks.last().unwrap()["usage"];
+    assert_eq!(
+        (usage["context_limit"].clone(), usage["context_remaining"].clone()),
+        (40.into(), 8.into())
+    );
+}
+
+/// #287 on the completions route, whole and streamed.
+#[tokio::test]
+async fn a_completion_tells_the_context_limit_and_what_is_left() {
+    let done = || {
+        Step::Send(Event::Done {
+            finish: FinishReason::Length,
+            usage: Usage {
+                prompt_tokens: 30,
+                completion_tokens: 2,
+                context_limit: 40,
+                context_remaining: 8,
+                ..Usage::default()
+            },
+        })
+    };
+    let engine = MockEngine::script(vec![text("Hi"), done()]);
+    let asked = completion_body(json!({}));
+    let (_, body) = json(post(&app(&engine).await, COMPLETIONS, &asked).await).await;
+    assert_eq!(body["usage"]["context_limit"], 40);
+    assert_eq!(body["usage"]["context_remaining"], 8);
+    let engine = MockEngine::script(vec![text("Hi"), done()]);
+    let asked = completion_body(json!({"stream": true, "stream_options": {"include_usage": true}}));
+    let body = body_text(post(&app(&engine).await, COMPLETIONS, &asked).await).await;
+    let stream = parse_sse(&body);
+    let usage = &stream.chunks.last().unwrap()["usage"];
+    assert_eq!(
+        (usage["context_limit"].clone(), usage["context_remaining"].clone()),
+        (40.into(), 8.into())
+    );
+    // An engine that does not say leaves both out.
+    let engine = MockEngine::script(vec![text("Hi"), done_without_limit()]);
+    let (_, body) =
+        json(post(&app(&engine).await, COMPLETIONS, &completion_body(json!({}))).await).await;
+    assert!(body["usage"].get("context_limit").is_none(), "{body}");
+}
+
+fn done_without_limit() -> Step {
+    Step::Send(Event::Done {
+        finish: FinishReason::Length,
+        usage: Usage { prompt_tokens: 30, completion_tokens: 2, ..Usage::default() },
+    })
 }
 
 #[tokio::test]
@@ -815,6 +892,7 @@ async fn metrics_are_the_engines_statistics_as_text() {
         checkpoints_dropped: 1,
         page_copies: 4,
         sequences: 1,
+        waiting: 3,
         pages_free: 30,
         pages: 34,
         cached_pages: 7,
@@ -886,6 +964,7 @@ async fn metrics_are_the_engines_statistics_as_text() {
         "ares_drafts_proposed_total 6",
         "ares_drafts_accepted_total 4",
         "ares_sequences 1",
+        "ares_requests_waiting 3",
         "ares_pages_free 30",
         "ares_pages 34",
         "ares_prefix_hits_total 3",
@@ -897,6 +976,8 @@ async fn metrics_are_the_engines_statistics_as_text() {
         "ares_page_copies_total 4",
         "ares_cached_pages 7",
         "ares_checkpoint_ram_bytes 157286400",
+        // The gauge of all page-locked RAM holds the checkpoints beside the cache's pages.
+        "ares_ram_bytes 249692160",
         "ares_expert_picks_total 480",
         "ares_expert_hits_total 470",
         "ares_expert_misses_ram_total 6",

@@ -605,3 +605,93 @@ fn a_layer_run_alone_gives_the_rows_of_the_window() {
     }
     assert_eq!(bits(&input), bits(&window.trunk_out));
 }
+
+/// Writes the model as two files and returns the paths of the first and of the second.
+fn write_split(name: &str, model: &Synthetic, table: Option<GgmlType>) -> (PathBuf, PathBuf) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("q4-split-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the test directory is writable");
+    let (first, second) = model.bytes_split(table);
+    let (first_path, second_path) =
+        (dir.join("m-00001-of-00002.gguf"), dir.join("m-00002-of-00002.gguf"));
+    std::fs::write(&first_path, first).unwrap();
+    std::fs::write(&second_path, second).unwrap();
+    (first_path, second_path)
+}
+
+/// A shape whose table rows are whole blocks of 32 values.
+fn blocky() -> Synthetic {
+    let mut model = Synthetic::small(11);
+    model.shape.n_layer = 4;
+    model.shape.n_embd = 64;
+    model.shape.expert_ff = 32;
+    model.shape.ngram.as_mut().expect("the n-gram layer").heads_per_ngram = 1;
+    model.shape.ngram.as_mut().unwrap().head_vocab = vec![101, 103];
+    model.types = Types::Shipped;
+    model.lazy_type = Some(GgmlType::Q8_0);
+    model
+}
+
+#[test]
+fn a_table_from_another_file_is_the_model_s_table() {
+    let model = blocky();
+    let (first, second) = write_split("same", &model, None);
+    let whole = open("split-whole", &model.bytes());
+    let own = Gguf::open(&first).expect("the two parts");
+    // The table from the file of the second part, with the part itself away.
+    let elsewhere = second.with_file_name("table.gguf_file");
+    std::fs::rename(&second, &elsewhere).unwrap();
+    assert!(Gguf::open(&first).is_err(), "the part is missing");
+    let table = ares_model::qwen4exp::NGRAM_TABLE;
+    let given = Gguf::open_replacing(&first, &elsewhere, &[table]).expect("the table file");
+
+    let run = |gguf: &Gguf| {
+        let config = Config::from_gguf(gguf).expect("config");
+        let weights = Weights::load(gguf, &config).expect("weights");
+        let toks = tokens(&model.shape, 9, 4);
+        let reference = Reference::new(&config, &weights);
+        let window =
+            reference.window(&SequenceState::new(&config), &toks, LogitRows::Last).expect("window");
+        (weights.ngram_table.as_ref().expect("table").ty(), bits(&window.logits))
+    };
+    let (ty, logits) = run(&given);
+    assert_eq!(ty, GgmlType::Q8_0);
+    assert_eq!(logits, run(&whole).1, "the same bytes from another file are the same model");
+    drop(own);
+    // What the files are for the keys of the caches: the table's file is one of them.
+    let paths: Vec<_> = (0..given.n_parts()).map(|part| given.path(part as u16)).collect();
+    assert_eq!(paths, [first.as_path(), elsewhere.as_path()]);
+
+    // Another type of the table: the rows are read as that type, and the output is another's.
+    let (_, other_second) = write_split("other", &model, Some(GgmlType::Q5_1));
+    let other = Gguf::open_replacing(&first, &other_second, &[table]).expect("another table");
+    let (other_ty, other_logits) = run(&other);
+    assert_eq!(other_ty, GgmlType::Q5_1);
+    assert_ne!(other_logits, logits);
+    assert_ne!(
+        ares_model::files::fingerprint(&other),
+        ares_model::files::fingerprint(&given),
+        "a different table is a different model for what is kept of it on disk"
+    );
+}
+
+#[test]
+fn a_table_that_does_not_fit_is_refused_by_name() {
+    let model = blocky();
+    let table = ares_model::qwen4exp::NGRAM_TABLE;
+    let (first, _) = write_split("fit", &model, None);
+    // Rows of another width.
+    let mut wide = model.clone();
+    wide.shape.n_embd = 128;
+    let (_, narrow_rows) = write_split("fit-wide", &wide, None);
+    let gguf = Gguf::open_replacing(&first, &narrow_rows, &[table]).unwrap();
+    let said = Config::from_gguf(&gguf).unwrap_err().to_string();
+    assert!(said.contains(table) && said.contains("fit-wide"), "{said}");
+    // Fewer rows than the model's heads address.
+    let mut short = model.clone();
+    short.shape.ngram.as_mut().unwrap().head_vocab = vec![11, 13];
+    let (_, few_rows) = write_split("fit-short", &short, None);
+    let gguf = Gguf::open_replacing(&first, &few_rows, &[table]).unwrap();
+    let said = Config::from_gguf(&gguf).unwrap_err().to_string();
+    assert!(said.contains("addresses rows") && said.contains("fit-short"), "{said}");
+}

@@ -562,7 +562,17 @@ What its files differ in:
   quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16). It is read row by row as on Flash-Next,
   never in VRAM and never whole in RAM: a token's rows come from the drive through a 16 MiB row
   cache (`ModelOptions::row_cache`), which counts in `--ram` as memory the engine needs to run.
-  llama.cpp can take the table from another file (`--ple`); Ares reads the model's own part.
+  Like llama.cpp's `--ple`, `--ngram-table <FILE or TYPE>` takes the table from another file
+  (#185): `Gguf::open_replacing` opens the model with that file as the part right behind its
+  first, its one tensor `per_layer_token_embd.weight` standing for the model's own, and a part
+  of which every tensor is replaced is not opened (so it may be missing). The file is a part of
+  the opened model for everything that goes by parts: the reader of the rows, and the identity
+  of the files that keys the prompt cache on the SSD, the expert usage profile and the drafters
+  (`files::identity` over `Gguf::path`), so another table is another model for them. The table's
+  own type decides `NgramShape::ty`; its rows must be the model's width and cover what the hash
+  heads address (`Config::ngram` refuses by name). A table by type is a file of
+  `Named::tables`, which a load by name fetches in place of the quant's own last file
+  (`Quant::table`, `Quant::files_with`).
 - **Its vocabulary** names the pre-tokenizer `qwen4` (Qwen3.5's words; a word that is a token is
   that token, `ignore_merges`) and makes `<think>`, `</think>`, `<tool_call>` and `</tool_call>`
   control tokens, which a reply writes as their text (`chat::preserved_tags`). Its template writes

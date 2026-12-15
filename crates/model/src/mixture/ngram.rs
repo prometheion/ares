@@ -12,7 +12,7 @@ use ares_runtime::SequenceFault;
 
 use super::Error;
 use crate::qwen4exp::Config;
-use crate::qwen4exp::config::Ngram;
+use crate::qwen4exp::config::{NGRAM_TABLE, Ngram};
 use crate::qwen4exp::reference::pieces;
 
 /// The bytes a checkpoint keeps of what the feed knows of a sequence, for a
@@ -72,7 +72,7 @@ impl NgramFeed {
         let rows = match &c.ngram {
             Some(_) => {
                 let info = gguf
-                    .tensor("per_layer_token_embd.weight")
+                    .tensor(NGRAM_TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
                 let reader = Reader::open_gguf(gguf, ares_io::Config::default())?;
                 reader.run_on(io_cpus)?;

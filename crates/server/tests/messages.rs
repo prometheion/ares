@@ -553,6 +553,40 @@ async fn a_stream_is_the_events_of_the_api_in_their_order() {
     assert_eq!(data(12), &json!({"type": "message_stop"}));
 }
 
+/// #287: the usage of a message tells the context limit and what is left, whole and in the
+/// `message_delta` of a stream.
+#[tokio::test]
+async fn the_usage_of_a_message_tells_the_context_limit_and_what_is_left() {
+    let steps = || {
+        vec![
+            text("Hi"),
+            Step::Send(Event::Done {
+                finish: FinishReason::Length,
+                usage: Usage {
+                    prompt_tokens: 30,
+                    completion_tokens: 2,
+                    context_limit: 40,
+                    context_remaining: 8,
+                    ..Usage::default()
+                },
+            }),
+        ]
+    };
+    let disabled = json!({"thinking": {"type": "disabled"}});
+    let (_, app) = serve(steps()).await;
+    let (_, message) = json(post(&app, MESSAGES, &body(disabled.clone())).await).await;
+    assert_eq!(message["usage"]["context_limit"], 40, "{message}");
+    assert_eq!(message["usage"]["context_remaining"], 8, "{message}");
+    let (_, app) = serve(steps()).await;
+    let extra = json!({"stream": true, "thinking": {"type": "disabled"}});
+    let events = events(&body_text(post(&app, MESSAGES, &body(extra)).await).await);
+    let delta = events.iter().find(|(name, _)| name == "message_delta").expect("a message_delta");
+    assert_eq!(delta.1["usage"]["context_limit"], 40, "{delta:?}");
+    assert_eq!(delta.1["usage"]["context_remaining"], 8, "{delta:?}");
+    // The start of a stream knows neither.
+    assert!(events[0].1["message"]["usage"].get("context_limit").is_none());
+}
+
 #[tokio::test]
 async fn a_stream_put_together_is_the_message_that_is_returned_whole() {
     let cut_call = &CALL[..CALL.find("</parameter>").unwrap() - 3];

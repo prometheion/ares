@@ -203,7 +203,7 @@ where
         Some(rows) => rows,
         None if !wide => MAX_ROWS,
         None => step_rows::<D::Gpu>(
-            &Gguf::open(&options.model)?,
+            &options.open_model()?,
             &devices,
             &Options {
                 kv: asked.kv,
@@ -408,8 +408,7 @@ impl Asked {
                 if gguf.is_hollow() {
                     None
                 } else {
-                    let file =
-                        Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
+                    let file = gguf.reopen().map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
                     Some((path, file))
                 }
             }
@@ -675,7 +674,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// Where the model opened with `opts` goes, and what a page takes on each
     /// device ([`place`]).
     fn place(&self, opts: &ModelOptions) -> Result<(Placement, Vec<u64>), LoadError> {
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         place::<B>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
     }
 
@@ -700,7 +699,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
         let trial = TRIAL_CONTEXT.min(model_context);
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         let kind = plan::AttentionKind::of(&gguf);
         if !kind.kv_in_ram() {
             return Err(refuse(
@@ -1090,7 +1089,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         } else {
             let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
             let max_rows = batch_rows::<B>(
-                &Gguf::open(&self.options.model)?,
+                &self.options.open_model()?,
                 self.devices,
                 &own,
                 &placement,
@@ -1365,6 +1364,9 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Resul
 /// The plan's line of the split: where the layers go.
 fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
     tracing::info!(
+        event = "load_plan",
+        split = if placement.tensor.is_some() { "tensor" } else { "layer" },
+        devices = %ordinals(held),
         "plan: {} ({why_split})",
         match &placement.tensor {
             Some(tensor) => format!(
@@ -1482,7 +1484,16 @@ fn log_taken<B: MixtureGpu>(
 ) -> Result<(), LoadError> {
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
+        crate::progress::took(h.device.ordinal(), h.free.saturating_sub(free));
         tracing::info!(
+            event = "device_loaded",
+            device = h.device.ordinal(),
+            weight_bytes = report.weights,
+            upload_ms = u64::try_from(report.upload.as_millis()).unwrap_or(u64::MAX),
+            expert_slots = report.n_slots,
+            expert_slot_bytes = report.slots,
+            taken_bytes = h.free.saturating_sub(free),
+            free_bytes = free,
             "device {} ({}): {:?} of layers {:?}, dense weights {} in {:.1} s, {} slots for \
              experts in {}, recurrent state {} per sequence, K and V {} per 1000 tokens, step \
              buffers {}; taken {}, free {}",

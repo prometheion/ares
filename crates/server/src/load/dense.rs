@@ -950,6 +950,13 @@ pub(super) fn check<A: DenseArchitecture>(
 /// The plan's line of the split and its shares.
 fn log_split(held: &[Held], split: SplitKind, why_split: &str, spread: &Spread, why_shares: &str) {
     tracing::info!(
+        event = "load_plan",
+        split = match split {
+            SplitKind::Single => "single",
+            SplitKind::Tensor => "tensor",
+            SplitKind::Layer => "layer",
+        },
+        devices = %ordinals(held),
         "plan: {} on device{} {} ({why_split}){}",
         match split {
             SplitKind::Single => "everything",
@@ -1032,7 +1039,16 @@ fn log_taken<A: DenseArchitecture>(
             + report.kept_bytes
             + draft;
         let (taken, free) = h.taken()?;
+        crate::progress::took(h.device.ordinal(), taken);
         tracing::info!(
+            event = "device_loaded",
+            device = h.device.ordinal(),
+            weight_bytes = report.weight_bytes,
+            upload_ms = u64::try_from(report.upload.as_millis()).unwrap_or(u64::MAX),
+            state_bytes = state,
+            kv_bytes = kv_bytes,
+            taken_bytes = taken,
+            free_bytes = free,
             "device {} ({}): weights {} in {:.1} s{}{}, recurrent state {} ({} per sequence), K \
              and V {} ({} per 1000 tokens), exact K/V entries {}, step scratch {}, inputs kept \
              for draft windows {}, MTP block buffers {}, everything else {}; taken {}, free {}",

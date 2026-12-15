@@ -8,9 +8,9 @@
 //! names, keys and values in the text, and takes what stands between them as
 //! the pieces of the format. Nothing is known by the name of a model.
 //!
-//! One form is understood, the one of Qwen3.8's template: the name of the tool
-//! in a tag, and every argument between a tag that names it and a tag that
-//! closes it, a string as it is and every other value as JSON.
+//! Two forms are understood. The first is the one of Qwen3.8's template: the
+//! name of the tool in a tag, and every argument between a tag that names it
+//! and a tag that closes it, a string as it is and every other value as JSON.
 //!
 //! ```text
 //! <tool_call>
@@ -22,10 +22,20 @@
 //! </tool_call>
 //! ```
 //!
+//! The second is Hermes' and Qwen2.5's: a call is one JSON object between tags,
+//! the name first and then the arguments as an object.
+//!
+//! ```text
+//! <tool_call>
+//! {"name": "NAME", "arguments": {"KEY": VALUE}}
+//! </tool_call>
+//! ```
+//!
 //! The pieces are checked: the calls of the rendered message are written again
 //! from the pieces, and a template whose text is not exactly that has no format
-//! here. Templates that write a call as one JSON object (`{"name": ...,
-//! "arguments": ...}` between tags) are among those.
+//! here. Templates that write a call another way (the arguments as a string
+//! of JSON, the name after the arguments, several calls in one array) are
+//! among those.
 
 use ares_api::{Json, Tool, ToolCall, ToolFormat};
 
@@ -45,9 +55,55 @@ const LAST_VALUE: &str = "VALUE_PROBE_b59e";
 /// Reads the format off `template`, or `None` if the template writes calls in
 /// another form, or not at all ([`ChatTemplate::tool_format`]).
 pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
-    let text = rendered(template)?;
+    let text = rendered(template, true)?;
     // The names stand in the list of tools too, which comes first.
-    let calls = &text[text.find(ANSWER)? + ANSWER.len()..];
+    if let Some(at) = text.find(ANSWER) {
+        let calls = &text[at + ANSWER.len()..];
+        return tagged(calls, false).or_else(|| json_object(calls, false));
+    }
+    // A template that writes no text for an assistant turn that calls tools
+    // (Hermes' does not) has no answer to start from: render again without
+    // the list of tools, so that the names stand only in the calls, and read
+    // from the start of the conversation. The white space before the first
+    // call is the piece that precedes the calls; what comes before that is
+    // the template's own turn start.
+    let text = rendered(template, false)?;
+    tagged(&text, true).or_else(|| json_object(&text, true))
+}
+
+/// What the text before the first call and the text between two calls have
+/// in common, split into the pieces of a format. `bare`: the text before the
+/// first call is the conversation up to it, not only what follows an answer;
+/// `skip` is then how much of the text is the template's own, to cut off
+/// before the pieces are written again.
+fn opening<'a>(lead: &'a str, call_to_call: &'a str, bare: bool) -> Option<Opening<'a>> {
+    let shared = common_suffix(call_to_call, lead);
+    let call_open = shared.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let mut before_calls = lead.strip_suffix(call_open)?;
+    let mut skip = 0;
+    if bare {
+        let white = before_calls.len()
+            - before_calls.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+        skip = before_calls.len() - white;
+        before_calls = &before_calls[skip..];
+    }
+    let closed = call_to_call.strip_suffix(call_open)?;
+    let call_close = closed.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let between_calls = &closed[call_close.len()..];
+    Some(Opening { call_open, before_calls, call_close, between_calls, skip })
+}
+
+struct Opening<'a> {
+    call_open: &'a str,
+    before_calls: &'a str,
+    call_close: &'a str,
+    between_calls: &'a str,
+    skip: usize,
+}
+
+/// The tagged form in `calls`, the text of the rendered message after its
+/// answer.
+fn tagged(calls: &str, bare: bool) -> Option<ToolFormat> {
     let mut rest = calls;
     let mut gaps = Vec::new();
     for probe in
@@ -69,12 +125,8 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
     // of the message to the name of the first: what both end with opens a
     // call, less the white space that separates.
     let call_to_call = value_to_call.strip_prefix(param_close)?;
-    let shared = common_suffix(call_to_call, lead);
-    let call_open = shared.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let before_calls = lead.strip_suffix(call_open)?;
-    let closed = call_to_call.strip_suffix(call_open)?;
-    let call_close = closed.trim_end_matches(|c: char| c.is_ascii_whitespace());
-    let between_calls = &closed[call_close.len()..];
+    let Opening { call_open, before_calls, call_close, between_calls, skip } =
+        opening(lead, call_to_call, bare)?;
 
     let format = ToolFormat {
         call_open: call_open.to_owned(),
@@ -98,7 +150,69 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
         return None;
     }
     // The pieces must write the three calls exactly as the template did.
-    calls.starts_with(&written(&format)).then_some(format)
+    calls[skip..].starts_with(&written(&format)).then_some(format)
+}
+
+/// What the three probe calls have as arguments.
+fn probe_arguments() -> [serde_json::Value; 3] {
+    use serde_json::json;
+    [json!({ TEXT_KEY: TEXT_VALUE, NUMBER_KEY: 7204 }), json!({ LAST_KEY: LAST_VALUE }), json!({})]
+}
+
+/// The form with the arguments as one JSON object in `calls`: the object is
+/// found by reading it after each name, and what stands around it is the
+/// pieces, found as in the tagged form.
+fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
+    let mut rest = calls;
+    let (mut gaps, mut closes, mut objects) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, arguments) in [FIRST, SECOND, THIRD].iter().zip(probe_arguments()) {
+        let at = rest.find(name)?;
+        gaps.push(&rest[..at]);
+        rest = &rest[at + name.len()..];
+        let start = rest.find('{')?;
+        closes.push(&rest[..start]);
+        let mut values =
+            serde_json::Deserializer::from_str(&rest[start..]).into_iter::<serde_json::Value>();
+        if values.next()?.ok()? != arguments {
+            return None;
+        }
+        let end = start + values.byte_offset();
+        objects.push(&rest[start..end]);
+        rest = &rest[end..];
+    }
+    let [lead, call_to_call, again] = gaps[..] else { return None };
+    let name_close = closes[0];
+    if call_to_call != again || closes.iter().any(|close| *close != name_close) {
+        return None;
+    }
+    let Opening { call_open, before_calls, call_close, between_calls, skip } =
+        opening(lead, call_to_call, bare)?;
+    let format = ToolFormat {
+        call_open: call_open.to_owned(),
+        name_close: name_close.to_owned(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: call_close.to_owned(),
+        before_calls: before_calls.to_owned(),
+        between_calls: between_calls.to_owned(),
+    };
+    let pieces = [&format.call_open, &format.name_close, &format.call_close];
+    // The marker that tells a call has begun is a tag: a call that starts with
+    // the bracket of its object has none, and any JSON in a reply would be one.
+    if pieces.iter().any(|piece| piece.is_empty()) || format.trigger().contains(['{', '"']) {
+        return None;
+    }
+    // The pieces and the objects the template wrote must write the three
+    // calls exactly as the template did.
+    let mut text = format.before_calls.clone();
+    for (index, (name, object)) in [FIRST, SECOND, THIRD].iter().zip(&objects).enumerate() {
+        if index > 0 {
+            text.push_str(&format.between_calls);
+        }
+        text.extend([&format.call_open, *name, &format.name_close, *object, &format.call_close]);
+    }
+    calls[skip..].starts_with(&text).then_some(format)
 }
 
 /// The calls of the probe message as the pieces of `format` write them.
@@ -129,7 +243,7 @@ fn written(format: &ToolFormat) -> String {
 }
 
 /// A conversation in which the assistant calls three tools, rendered.
-fn rendered(template: &ChatTemplate) -> Option<String> {
+fn rendered(template: &ChatTemplate, with_tools: bool) -> Option<String> {
     let call = |name: &str, arguments: Json| ToolCall {
         id: Some(format!("call_{name}")),
         name: name.to_owned(),
@@ -157,6 +271,7 @@ fn rendered(template: &ChatTemplate) -> Option<String> {
     }
     let tools: Vec<Tool> = [FIRST, SECOND, THIRD]
         .iter()
+        .take(if with_tools { 3 } else { 0 })
         .map(|name| Tool {
             name: (*name).to_owned(),
             description: "A tool.".to_owned(),
@@ -244,10 +359,48 @@ mod tests {
     }
 
     #[test]
-    fn a_template_that_writes_calls_as_json_or_not_at_all_has_no_format() {
-        assert_eq!(detect(&template(AS_JSON)), None);
+    fn a_template_that_writes_calls_in_no_known_form_has_no_format() {
+        // The arguments as a string of JSON, the name after the arguments, a
+        // call that has no tags to tell it by.
+        let as_string = AS_JSON.replace(
+            "(tool_call.function.arguments | tojson)",
+            "(tool_call.function.arguments | tojson | tojson)",
+        );
+        assert_eq!(detect(&template(&as_string)), None);
+        let arguments_first = r#"{%- for message in messages %}
+{{- message.content }}
+{%- for tool_call in message.tool_calls %}
+{{- '\n<tool_call>\n{"arguments": ' + (tool_call.function.arguments | tojson) + ', "name": "' + tool_call.function.name + '"}\n</tool_call>' }}
+{%- endfor %}
+{%- endfor %}"#;
+        assert_eq!(detect(&template(arguments_first)), None);
+        let no_tags = AS_JSON.replace("<tool_call>", "").replace("</tool_call>", "");
+        assert_eq!(detect(&template(&no_tags)), None);
         let plain = "{%- for m in messages %}{{- m.role + ': ' + m.content + '\n' }}{%- endfor %}";
         assert_eq!(detect(&template(plain)), None);
+    }
+
+    #[test]
+    fn a_call_as_a_json_object_between_tags_is_a_format() {
+        let format = detect(&template(AS_JSON)).expect("a format");
+        assert_eq!(
+            format,
+            ToolFormat {
+                call_open: "<tool_call>\n{\"name\": \"".into(),
+                name_close: "\", \"arguments\": ".into(),
+                param_open: String::new(),
+                key_close: String::new(),
+                param_close: String::new(),
+                call_close: "}\n</tool_call>".into(),
+                before_calls: "\n".into(),
+                between_calls: "\n".into(),
+            }
+        );
+        assert!(format.json_arguments());
+        assert_eq!(format.trigger(), "<tool_call>");
+        assert_eq!(format.after_trigger(), "\n{\"name\": \"");
+        // The tagged form is not.
+        assert!(!detect(&template(TAGGED)).expect("a format").json_arguments());
     }
 
     #[test]

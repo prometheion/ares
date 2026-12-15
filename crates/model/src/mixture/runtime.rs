@@ -602,6 +602,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.ram_tier_bytes = ram_bytes;
         (totals.vram_experts, totals.ram_experts) = held;
+        totals.total_experts =
+            self.layout.model_layers().len() as u64 * self.config.experts().count as u64;
         totals.picks += stats.picks;
         totals.hits += stats.hits;
         totals.from_ram += stats.miss_from_ram;

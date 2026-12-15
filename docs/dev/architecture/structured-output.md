@@ -196,6 +196,7 @@ Host time on the 0.8B's vocabulary, one core
 | `json_object` | median 2 µs |
 | llama.cpp's `json.gbnf` (read a character at a time, as in llama.cpp) | 6.8 ms a mask, 1.2 ms to compile |
 | a GBNF grammar of a few literals | 3 µs a mask |
+| a string argument of a call with `maxLength: 4000` | median 1.8 ms: a counted repeat is another state at every character, and with the negations that keep the closing tag out the engine's slicer cannot apply ([experiment](../experiments/grammar-counted-strings.md)); a quoted JSON string with the same bound takes 0.05 ms, `minLength` alone costs nothing |
 
 The mask is worked out on the conductor's thread before the step is launched, one row after the
 other, so it adds to the step. Working it out during the device's step (as vLLM does) is not

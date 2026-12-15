@@ -258,6 +258,10 @@ pub enum Command {
     /// `ares setup`: ask for a model, fetch it and write a preset.
     Setup(Box<Setup>),
     Help,
+    /// `--help-json`: print every option as data ([`options::help_json`]).
+    HelpJson,
+    /// `--check-preset`: check the preset file of the options ([`ares_server::check`]).
+    CheckPreset(Box<Options>),
     /// `--version`: print [`ares_server::BUILD_INFO`].
     Version,
     /// `--list-devices`: print the devices ([`ares_server::load::list_devices`]).
@@ -327,7 +331,7 @@ fn unknown(name: &str) -> CliError {
 /// The variable of the environment that gives `flag`: `ARES_` and its name in
 /// capitals, with underscores (`--top-p`: `ARES_TOP_P`).
 pub fn variable_of(flag: &str) -> String {
-    format!("ARES_{}", flag.trim_start_matches('-').replace('-', "_").to_ascii_uppercase())
+    options::variable_of(flag)
 }
 
 /// What is being read while options are put together.
@@ -444,6 +448,7 @@ pub fn parse_with(
     let mut self_check: Option<ares_server::selfcheck::Mode> = None;
     let mut check_places: Option<Vec<PathBuf>> = None;
     let mut check_out: Option<PathBuf> = None;
+    let mut check_preset: Option<PathBuf> = None;
     let mut seen: Vec<&'static str> = Vec::new();
     let mut args = args.into_iter().peekable();
     // `setup` is a word, not an option: the first one.
@@ -471,6 +476,14 @@ pub fn parse_with(
         };
         match flag {
             "--help" => return Ok(Command::Help),
+            "--help-json" => return Ok(Command::HelpJson),
+            "--check-preset" => {
+                if check_preset.is_some() {
+                    return Err(CliError::Repeated(flag));
+                }
+                check_preset = Some(PathBuf::from(value));
+                continue;
+            }
             "--version" => return Ok(Command::Version),
             "--list-devices" => return Ok(Command::ListDevices),
             "--config" => {
@@ -562,6 +575,12 @@ pub fn parse_with(
         (None, _, true) => return Err(only_with_self_check("--self-check-out")),
         _ => {}
     }
+    if check_preset.is_some() && (setup || self_check.is_some()) {
+        return Err(CliError::Conflict {
+            flags: ["--check-preset", if setup { "setup" } else { "--self-check" }],
+            reason: "they are two modes: run one, then the other".into(),
+        });
+    }
     if setup {
         if self_check.is_some() {
             return Err(CliError::Conflict {
@@ -618,6 +637,7 @@ pub fn parse_with(
         .rfind(|given| given.flag == "--vram")
         .map(|given| given.value.clone());
 
+    let preset_on_line = line.iter().any(|given| given.flag == "--models-preset");
     let mut reading = Reading {
         host: "127.0.0.1".to_owned(),
         port: 8000,
@@ -636,6 +656,18 @@ pub fn parse_with(
         })?;
     }
     let Reading { host, port, timeout, log, access, presets, vram, model, given } = reading;
+    // The file to check is the preset file of this run, and the command line holds over the
+    // environment and the configuration file.
+    let presets = match &check_preset {
+        Some(_) if preset_on_line => {
+            return Err(CliError::Conflict {
+                flags: ["--check-preset", "--models-preset"],
+                reason: "the first checks the file the second would serve: give one".into(),
+            });
+        }
+        Some(file) => Some(file.clone()),
+        None => presets,
+    };
     if setup {
         let setup = ares_server::setup::Options { given, vram: vram_given, log: log.file.clone() };
         return Ok(Command::Setup(Box::new(Setup { setup, vram, log })));
@@ -684,6 +716,9 @@ pub fn parse_with(
     model.check()?;
     let timeout = std::time::Duration::from_secs(timeout);
     let options = Options { host, port, timeout, log, access, presets, vram, model, given };
+    if check_preset.is_some() {
+        return Ok(Command::CheckPreset(Box::new(options)));
+    }
     Ok(Command::Run(Box::new(options)))
 }
 
@@ -747,10 +782,11 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
 #[cfg(test)]
 mod tests {
     use ares_api::Json;
+    use ares_core::GgmlType;
     use ares_cuda::{CacheFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
-    use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, SplitKind};
+    use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, NgramTable, SplitKind};
 
     use super::*;
 
@@ -852,6 +888,21 @@ mod tests {
         assert_eq!(load.kv, Some((CacheFormat::Q8, CacheFormat::F16)));
         assert_eq!(load.draft_vocabulary, Some(PathBuf::from("v.txt")));
         assert_eq!(run(&["--model=m", "--split=layer"]).model.load.split, Some(SplitKind::Layer));
+        // The n-gram table of another file or, by a type, of the model by name's list.
+        assert_eq!(run(&["--model=m"]).model.load.ngram_table, None);
+        assert_eq!(
+            run(&["--model=m", "--ngram-table", "/t/table.gguf_file"]).model.load.ngram_table,
+            Some(NgramTable::File(PathBuf::from("/t/table.gguf_file")))
+        );
+        for (name, ty) in
+            [("q8_0", GgmlType::Q8_0), ("BF16", GgmlType::BF16), ("Iq4_Nl", GgmlType::IQ4_NL)]
+        {
+            assert_eq!(
+                run(&["--model=qwen4-35b-a3b", "--ngram-table", name]).model.load.ngram_table,
+                Some(NgramTable::Type(ty)),
+                "{name}"
+            );
+        }
         // Pruning of experts only the SSD holds: off unless asked for.
         assert_eq!(run(&["--model=m"]).model.load.expert_prune, None);
         assert_eq!(run(&["--model=m", "--expert-prune", "off"]).model.load.expert_prune, None);
@@ -873,6 +924,14 @@ mod tests {
         assert_eq!(run(&["--model=m"]).model.load.watchdog, None);
         assert_eq!(run(&["--model=m", "--watchdog", "1200"]).model.load.watchdog, Some(1200));
         assert_eq!(run(&["--model=m", "--watchdog=0"]).model.load.watchdog, Some(0));
+        // The bound of one request's context: none unless named, at least 2 tokens.
+        assert_eq!(run(&["--model=m"]).model.load.max_request_context, None);
+        assert_eq!(
+            run(&["--model=m", "--max-request-context", "2048"]).model.load.max_request_context,
+            Some(2048)
+        );
+        assert!(parse_strs(&["--model=m", "--max-request-context=1"]).is_err());
+        assert!(parse_strs(&["--model=m", "--max-request-context=lots"]).is_err());
         // The step profile: none unless named, and never every 0 steps.
         assert_eq!(run(&["--model=m"]).model.load.step_profile, None);
         assert_eq!(run(&["--model=m", "--step-profile", "64"]).model.load.step_profile, Some(64));

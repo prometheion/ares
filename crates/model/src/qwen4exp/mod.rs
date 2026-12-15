@@ -15,7 +15,7 @@ pub mod synthetic;
 pub mod weights;
 
 pub use arch::Architecture;
-pub use config::{Config, FeedForward, SelectionRule};
+pub use config::{Config, FeedForward, NGRAM_TABLE, SelectionRule};
 pub use error::{Error, Result};
 pub use reference::{
     Inputs, LogitRows, MtpState, MtpWindow, Observer, Recorder, Reference, Routing, SequenceState,

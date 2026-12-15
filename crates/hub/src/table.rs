@@ -47,6 +47,10 @@ pub struct Named {
     pub older_mtp: &'static [Norm],
     /// The official DFlash drafter, where there is one.
     pub dflash: Option<Single>,
+    /// The n-gram table of the model in other precisions, files of their own: any quant takes
+    /// one of them in place of its own table (`--ngram-table`). Empty where the model has none
+    /// or no quant keeps the table apart ([`Quant::table`]).
+    pub tables: &'static [Table],
     /// The norms that tell a file of this model, whatever its quant, from other models' files.
     pub family: &'static [Norm],
     /// The metadata and the tensors every quant has (`data/<name>.shape`).
@@ -81,6 +85,17 @@ pub struct Source {
 pub struct Quant {
     pub name: &'static str,
     pub files: &'static [File],
+    /// Whether its last file holds only the n-gram table: a load that names another table
+    /// (`--ngram-table`) does not fetch it.
+    pub table: bool,
+}
+
+/// The n-gram table of a model in one precision, a file of its own ([`Named::tables`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Table {
+    /// The type its rows are stored in.
+    pub ty: GgmlType,
+    pub file: File,
 }
 
 /// One file of a repository.
@@ -147,10 +162,56 @@ impl Quant {
         self.files.iter().map(|file| file.bytes).sum()
     }
 
+    /// Its files but its own table, where it keeps that apart ([`Quant::table`]).
+    pub fn body(&self) -> &'static [File] {
+        match self.table {
+            true => &self.files[..self.files.len() - 1],
+            false => self.files,
+        }
+    }
+
+    /// The file of its own n-gram table, where it keeps that apart.
+    pub fn own_table(&self) -> Option<&'static File> {
+        self.table.then(|| &self.files[self.files.len() - 1])
+    }
+
+    /// The size of what a load takes of it with `table` in place of its own table: all of it
+    /// without one, its body and the table's file with a table of the model's list, its body
+    /// alone with a file of the operator's.
+    pub fn bytes_with(&self, table: TableChoice) -> u64 {
+        match table {
+            TableChoice::Own => self.bytes(),
+            TableChoice::Listed(table) => {
+                self.body().iter().map(|file| file.bytes).sum::<u64>() + table.file.bytes
+            }
+            TableChoice::Elsewhere => self.body().iter().map(|file| file.bytes).sum(),
+        }
+    }
+
+    /// The files a load takes of it with `table`, in the order of the download.
+    pub fn files_with(&self, table: TableChoice) -> Vec<&'static File> {
+        match table {
+            TableChoice::Own => self.files.iter().collect(),
+            TableChoice::Listed(table) => self.body().iter().chain([&table.file]).collect(),
+            TableChoice::Elsewhere => self.body().iter().collect(),
+        }
+    }
+
     /// Whether it is one of unsloth's dynamic quants, the ones Ares recommends from.
     pub fn is_dynamic(&self) -> bool {
         self.name.starts_with("UD-")
     }
+}
+
+/// Which n-gram table a load takes of a quant ([`Quant::files_with`]).
+#[derive(Debug, Clone, Copy)]
+pub enum TableChoice {
+    /// The quant's own.
+    Own,
+    /// One of the model's list ([`Named::tables`]), fetched.
+    Listed(&'static Table),
+    /// A file of the operator's.
+    Elsewhere,
 }
 
 impl File {
@@ -179,6 +240,9 @@ impl Tensor {
         self.ty.bytes_for(self.dims.iter().product()).expect("a size the table's test has seen")
     }
 }
+
+/// The tensor of the n-gram table, in the files of the models that have one.
+const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
 
 /// The data of a file that is not what `tools/hub-table.py` writes: a mistake of the build.
 const WRITTEN: &str = "the table's data is written by tools/hub-table.py";
@@ -210,10 +274,36 @@ impl Named {
         self.quants.iter().map(|quant| quant.name).collect::<Vec<_>>().join(", ")
     }
 
+    /// The n-gram table of this type in the model's list ([`Named::tables`]).
+    pub fn table(&self, ty: GgmlType) -> Option<&'static Table> {
+        self.tables.iter().find(|table| table.ty == ty)
+    }
+
+    /// The types of the model's tables as a sentence lists them: `bf16, q8_0, q5_1, iq4_nl`.
+    pub fn table_types(&self) -> String {
+        self.tables.iter().map(|table| table.ty.name()).collect::<Vec<_>>().join(", ")
+    }
+
     /// The tensors of `quant`, in the order of the shape: those of its file, or with `block` also
     /// those of the MTP block where the file has none, in Q4 (Q4_K, the small ones in F32) as a
     /// drafter fetched for it is kept.
     pub fn tensors(&self, quant: &Quant, block: bool) -> Vec<Tensor> {
+        self.tensors_with(quant, block, None)
+    }
+
+    /// [`Named::tensors`] with the n-gram table (`per_layer_token_embd.weight`) of type `table`
+    /// in place of the quant's own.
+    pub fn tensors_with(&self, quant: &Quant, block: bool, table: Option<GgmlType>) -> Vec<Tensor> {
+        let mut tensors = self.tensors_of(quant, block);
+        if let Some(ty) = table {
+            for tensor in tensors.iter_mut().filter(|tensor| tensor.name == NGRAM_TABLE) {
+                tensor.ty = ty;
+            }
+        }
+        tensors
+    }
+
+    fn tensors_of(&self, quant: &Quant, block: bool) -> Vec<Tensor> {
         let types = self
             .types
             .lines()
@@ -248,7 +338,17 @@ impl Named {
     /// from and the directory of its tensors ([`Named::tensors`]), without a tokenizer and without
     /// data. The second value is the size of the file it would be the header of.
     pub fn header(&self, quant: &Quant, block: bool) -> (Vec<u8>, u64) {
-        let tensors = self.tensors(quant, block);
+        self.header_with(quant, block, None)
+    }
+
+    /// [`Named::header`] with the n-gram table of type `table` in place of the quant's own.
+    pub fn header_with(
+        &self,
+        quant: &Quant,
+        block: bool,
+        table: Option<GgmlType>,
+    ) -> (Vec<u8>, u64) {
+        let tensors = self.tensors_with(quant, block, table);
         let blocks = |key: &str| format!("{}.{key}", self.architecture);
         // The 27B's smallest quants come without the MTP block, and their metadata says so.
         let nextn = blocks("nextn_predict_layers");

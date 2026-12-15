@@ -9,7 +9,7 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ares_api::{Engine, EngineError, Event, EventSink, FinishReason, GenerateRequest, RequestId};
 use ares_runtime::testing::{Gate, HostExecutor};
@@ -411,6 +411,41 @@ fn a_prompt_the_pool_cannot_hold_is_the_one_refusal() {
     assert_eq!((run.finish, run.usage.completion_tokens), (FinishReason::Length, 2));
 }
 
+/// The bound of one request (`--max-request-context`, #286) is below the model's context and the
+/// pool: a prompt that reaches it is refused naming it, a reply that reaches it ends with
+/// `length`, and the smaller of it and the request's own `max_tokens` ends the reply.
+#[test]
+fn a_request_holds_at_most_the_bound_of_the_server() {
+    let model = model(roomy);
+    let bounded = RuntimeConfig { max_request_context: Some(32), ..config(true, 4096) };
+    let rt = runtime_with(&model, bounded, |e| e);
+    assert_eq!(
+        start(&rt, request(&"y".repeat(32), Some(1))).unwrap_err(),
+        EngineError::ContextOverflow { prompt_tokens: 32, limit: 32 }
+    );
+    let run = run_one(&rt, request(&"y".repeat(20), None));
+    assert_eq!(run.finish, FinishReason::Length);
+    assert_eq!((run.usage.prompt_tokens, run.usage.completion_tokens), (20, 12));
+    // #287: the usage tells the bound the request ran under and what it had left.
+    assert_eq!((run.usage.context_limit, run.usage.context_remaining), (32, 0));
+    let run = run_one(&rt, request(&"y".repeat(20), Some(5)));
+    assert_eq!((run.finish, run.usage.completion_tokens), (FinishReason::Length, 5));
+    assert_eq!((run.usage.context_limit, run.usage.context_remaining), (32, 7));
+    // Beside a request that holds its whole bound a second one starts and runs.
+    let first = start(&rt, request(&"y".repeat(20), None)).unwrap();
+    let second = start(&rt, request(&"z".repeat(20), None)).unwrap();
+    for handle in [first, second] {
+        let run = handle.finish();
+        assert_eq!((run.usage.prompt_tokens, run.usage.completion_tokens), (20, 12));
+    }
+    // Without the bound the same prompt runs on to the model's context.
+    let rt = runtime_with(&model, config(true, 4096), |e| e);
+    let run = run_one(&rt, request(&"y".repeat(20), Some(100)));
+    assert_eq!(run.usage.completion_tokens, 100);
+    // The model's context and the pool bound it: 4096 pages of 16 cells.
+    assert_eq!((run.usage.context_limit, run.usage.context_remaining), (65_536, 65_536 - 120));
+}
+
 #[test]
 fn shutdown_ends_requests_in_flight_and_joins_the_conductor() {
     let model = model(|c| c.context_length = 4096);
@@ -653,6 +688,78 @@ fn one_fault_ends_one_request(after: u32) {
     assert_eq!(now.requests_faulted - before.requests_faulted, 1);
     assert_eq!(now.requests_cancelled - before.requests_cancelled, 1);
     assert_eq!(now.faults_passed_over, 0);
+}
+
+/// A request that finds no room in the RAM limit for its checkpoint ends with the lack of
+/// memory named (a 507 for the client, #305), counted as such, and the engine serves on.
+#[test]
+fn a_request_without_room_for_its_checkpoint_ends_with_no_memory_and_the_engine_serves_on() {
+    let model = model(repeating);
+    let reference = runtime(&model, true);
+    let fine = "the sequence of the next request is fine";
+    let expected = alone(&reference, fine, Some(40)).text;
+    let rt = runtime_with(&model, config(true, 4096), |e| {
+        e.faulting_for_memory_on(POISON, 0).with_delay(Duration::from_micros(200))
+    });
+    let doomed = start(&rt, request("this one is \u{1} wrong", Some(40))).unwrap();
+    let error = doomed.failure();
+    assert!(
+        matches!(&error, EngineError::NoMemory(m) if m.contains("hold token 1")
+            && m.contains("the engine goes on")),
+        "{error}"
+    );
+    assert_eq!(alone(&rt, fine, Some(40)).text, expected);
+    assert_eq!(rt.failure(), None);
+    let counters = snapshot(&rt).counters;
+    assert_eq!((counters.requests_no_memory, counters.requests_faulted), (1, 0));
+}
+
+/// A monitor that asks for the statistics while a long step runs gets those the conductor kept
+/// as the step began, in a fraction of the step, and not the answer after it (#311).
+#[test]
+fn the_statistics_are_answered_while_a_long_prompt_step_runs() {
+    let model = model(repeating);
+    let rt =
+        runtime_with(&model, config(true, 4096), |e| e.with_delay(Duration::from_millis(1500)));
+    let handle = start(&rt, request("the prompt of a step that takes a while", Some(2))).unwrap();
+    // The step of the prompt runs now.
+    std::thread::sleep(Duration::from_millis(300));
+    let asked = Instant::now();
+    let snapshot = rt.snapshot_quick().expect("the statistics come while the step runs");
+    let took = asked.elapsed();
+    assert!(took < Duration::from_millis(1000), "answered after {took:?}");
+    assert_eq!(snapshot.active, 1, "the request that runs is counted");
+    handle.finish();
+    // Between steps the conductor itself answers, with the steps run since.
+    let after = rt.snapshot_quick().expect("answered");
+    assert!(after.counters.steps >= snapshot.counters.steps);
+}
+
+/// A monitor never reads a counter that falls: a decode step that outlasts the monitor's wait is
+/// answered from a copy kept while it runs, and that copy is no older than the last answer the
+/// conductor gave between steps (#311). The steps of a reply cost 600 ms, a prompt's almost
+/// nothing, so a scrape lands in the middle of a decode step again and again.
+#[test]
+fn the_statistics_a_monitor_reads_during_decode_steps_never_go_back() {
+    let model = model(repeating);
+    let rt = runtime_with(&model, config(true, 4096), |e| {
+        e.with_step_cost(|rows| {
+            if rows > 2 { Duration::from_millis(1) } else { Duration::from_millis(600) }
+        })
+    });
+    let handle =
+        start(&rt, request("the prompt of a request whose reply takes long steps", Some(4)))
+            .unwrap();
+    let mut seen = 0;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(2600) {
+        let steps = rt.snapshot_quick().expect("answered").counters.steps;
+        assert!(steps >= seen, "the steps fell from {seen} to {steps}");
+        seen = steps;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(seen >= 1, "the request's steps ran meanwhile: {seen}");
+    handle.finish();
 }
 
 #[test]

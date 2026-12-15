@@ -703,3 +703,78 @@ fn random_strings_are_sentences_exactly_when_they_follow_the_rules() {
         assert_eq!(is_sentence(&toy, &lark, &text), follows, "{value:?}");
     }
 }
+
+fn json_format() -> ToolFormat {
+    ToolFormat {
+        call_open: "<tool_call>\n{\"name\": \"".into(),
+        name_close: "\", \"arguments\": ".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: "}\n</tool_call>".into(),
+        before_calls: "\n".into(),
+        between_calls: "\n".into(),
+    }
+}
+
+fn json_lark(rule: &Rule) -> String {
+    let (weather, format) = (weather(), json_format());
+    let tools = [
+        Callable { name: "get_weather", parameters: Some(&weather) },
+        Callable { name: "get", parameters: None },
+    ];
+    CallRule { format: &format, tools: &tools, parallel: rule.parallel, triggered: rule.triggered }
+        .lark()
+        .expect("a grammar")
+}
+
+fn json_call(name: &str, arguments: &str) -> String {
+    format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {arguments}}}\n</tool_call>")
+}
+
+#[test]
+fn a_call_as_a_json_object_is_a_sentence_when_its_arguments_are_the_tools() {
+    let toy = toy();
+    let lark = json_lark(&WHOLE);
+    let sentence =
+        |name: &str, arguments: &str| is_sentence(&toy, &lark, &json_call(name, arguments));
+    assert!(sentence("get_weather", r#"{"city": "Köln", "days": 3}"#));
+    assert!(sentence("get_weather", r#"{"city": "Köln", "days": 3, "unit": "celsius"}"#));
+    assert!(sentence("get_weather", r#"{"city": "a", "days": 3, "where": {"lat": 50.5}}"#));
+    // A tool with no schema takes no arguments, and a name that starts another's is a name.
+    assert!(sentence("get", "{}"));
+    assert!(!sentence("get", r#"{"city": "a"}"#));
+    // What the schema does not allow: a missing argument, a wrong type, a value outside the
+    // enum, a property nobody offered, a tool nobody offered.
+    assert!(!sentence("get_weather", r#"{"city": "a"}"#));
+    assert!(!sentence("get_weather", r#"{"city": "a", "days": "three"}"#));
+    assert!(!sentence("get_weather", r#"{"city": "a", "days": 3, "unit": "kelvin"}"#));
+    assert!(!sentence("get_weather", r#"{"city": "a", "days": 3, "zip": 1}"#));
+    assert!(!sentence("get_time", "{}"));
+    // The white space the template writes before the first call, and several calls.
+    let plain = json_call("get", "{}");
+    assert!(is_sentence(&toy, &lark, &format!("\n{plain}\n{plain}")));
+    // A reply does not end inside a call.
+    let long = json_call("get_weather", r#"{"city": "Köln", "days": 3}"#);
+    for cut in [10, 30, long.len() - 1] {
+        assert_eq!(taken(&toy, &lark, &long[..cut]), (cut, false), "cut at {cut}");
+    }
+    // A single call, after the trigger.
+    let single = json_lark(&Rule { parallel: false, triggered: true });
+    let after = &json_call("get", "{}")["<tool_call>".len()..];
+    assert!(is_sentence(&toy, &single, after));
+    assert!(!is_sentence(&toy, &single, &format!("{after}\n{}", json_call("get", "{}"))));
+}
+
+#[test]
+fn a_tool_that_the_json_form_cannot_write_is_refused() {
+    let format = json_format();
+    let rule = |name: &str| {
+        let tools = [Callable { name, parameters: None }];
+        CallRule { format: &format, tools: &tools, parallel: true, triggered: true }.lark()
+    };
+    assert!(rule("get_weather").is_ok());
+    assert!(rule("a\"b").is_err());
+    assert!(rule("a\\b").is_err());
+    assert!(rule("a\nb").is_err());
+}

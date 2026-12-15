@@ -213,8 +213,21 @@ pub(crate) fn quant(
     Ok(Found { quant, why: found.why })
 }
 
-/// What a load of `quant` would mean on this machine, in words, with whether it fits.
+/// What a load of `quant` would mean on this machine, in words, with whether it fits. The download
+/// is what the load takes of it: with the n-gram table `--ngram-table` names in place of the
+/// quant's own (a table by type is fetched, a file is not).
 pub(crate) fn view(
+    named: &'static Named,
+    quant: &'static Quant,
+    options: &LoadOptions,
+    machine: &Machine,
+) -> Result<View, String> {
+    let mut found = view_of(named, quant, options, machine)?;
+    found.download_bytes = quant.bytes_with(crate::names::table_choice(options, named));
+    Ok(found)
+}
+
+fn view_of(
     named: &'static Named,
     quant: &'static Quant,
     options: &LoadOptions,
@@ -224,7 +237,7 @@ pub(crate) fn view(
         return Err(why.clone());
     }
     let hollow = |block| {
-        let (header, bytes) = named.header(quant, block);
+        let (header, bytes) = named.header_with(quant, block, crate::names::table_type(options));
         Gguf::hollow(&header, bytes).map_err(|e| e.to_string())
     };
     let said = |e: LoadError| e.to_string();

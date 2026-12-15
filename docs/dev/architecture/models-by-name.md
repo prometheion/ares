@@ -38,6 +38,12 @@ moved; `--check` compares.
   the fifteen quants up to `UD-Q4_K_XL` (IQ4_NL, 11.5 GB), for the three `UD-Q5_K_*` (Q5_1,
   15.4 GB) and for `UD-Q6_K`, `UD-Q6_K_XL`, `Q8_0` and `UD-Q8_K_XL` (Q8_0, 21.8 GB); BF16 is
   three parts. Every quant carries the MTP block; there is no DFlash drafter of it.
+- The same repository's `engram/` folder holds the table alone in four types (`*.gguf_file`, so
+  that no tool that scans for models takes them): `Named::tables`, each by its type. A quant
+  whose last file holds only its table says so (`Quant::table`), and a load that names another
+  table (`--ngram-table`) fetches `Quant::files_with`: the quant without that file, and the
+  table of the type if it is named by type. `tools/hub-table.py` reads which quants and which
+  files from their headers.
 - `/resolve/<revision>/<path>` answers with a 302 whose `x-linked-etag` is the sha256,
   `x-linked-size` the size and `x-repo-commit` the revision; the target is a signed URL on a host
   of `hf.co`, which takes ranges.

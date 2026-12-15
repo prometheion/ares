@@ -69,6 +69,7 @@ where
         ssd: budget.ssd.clone(),
         max_rows: engine.max_rows,
         warm_up_prices: !engine.prices_later,
+        max_request_context: options.max_request_context,
         generation_floor: options
             .generation_floor
             .unwrap_or(RuntimeConfig::default().generation_floor),
@@ -90,6 +91,7 @@ where
         }),
         ..GpuConfig::new(&runtime_config, &**model)
     };
+    crate::progress::phase("uploading");
     tracing::info!("loading the weights");
     let loading = Instant::now();
     let machine = Some(ram::machine());
@@ -125,6 +127,9 @@ where
     })?;
     let runtime = runtime.with_chat_template(template);
     tracing::info!(
+        event = "model_loaded",
+        load_ms = u64::try_from(loading.elapsed().as_millis()).unwrap_or(u64::MAX),
+        since_start_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX),
         "loaded in {:.1} s ({:.1} s since the start)",
         loading.elapsed().as_secs_f64(),
         begun.elapsed().as_secs_f64()

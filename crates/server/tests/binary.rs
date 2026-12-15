@@ -103,6 +103,155 @@ fn help_prints_every_option_and_exits_cleanly() {
 }
 
 #[test]
+fn help_json_gives_every_option_as_data() {
+    let output = ares(&["--help-json"]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty(), "no log noise for --help-json");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["ares"], ares_server::BUILD_INFO);
+    let options = document["options"].as_array().unwrap();
+    assert_eq!(options.len(), ares_server::options::OPTIONS.len(), "the help's options, all");
+    let of = |flag: &str| {
+        options.iter().find(|option| option["flag"] == flag).unwrap_or_else(|| panic!("{flag}"))
+    };
+    // A number of the model, with its default as the help states it.
+    let context = of("--context");
+    assert_eq!(context["key"], "context");
+    assert_eq!(context["env"], "ARES_CONTEXT");
+    assert_eq!(
+        (context["kind"].as_str(), context["scope"].as_str()),
+        (Some("number"), Some("model"))
+    );
+    assert_eq!(context["value"], "<TOKENS>");
+    assert!(context["default"].as_str().unwrap().starts_with("the model's own context"));
+    assert_eq!(context["group"], "Sequence state.");
+    assert!(context["help"].as_str().unwrap().contains("Tokens of sequence state"));
+    // A choice, a size, a switch with the spelling that switches it off.
+    assert_eq!(of("--split")["kind"], "choice");
+    assert_eq!(of("--split")["choices"], json!(["single", "tensor", "layer"]));
+    assert_eq!(of("--mmproj-weights")["choices"], json!(["ram", "vram"]));
+    assert_eq!(of("--ram")["kind"], "size");
+    let preserve = of("--reasoning-preserve");
+    assert_eq!(preserve["kind"], "switch");
+    assert_eq!(preserve["off"], "--no-reasoning-preserve");
+    assert_eq!(preserve["value"], serde_json::Value::Null);
+    assert_eq!(of("--temperature")["kind"], "number");
+    assert_eq!(of("--samplers")["kind"], "list");
+    // A server's option, and one of the command line alone, which has no key in a file.
+    assert_eq!(
+        (of("--port")["scope"].as_str(), of("--port")["default"].as_str()),
+        (Some("server"), Some("8000"))
+    );
+    let config = of("--config");
+    assert_eq!(config["scope"], "command");
+    assert_eq!(
+        (&config["key"], &config["env"]),
+        (&serde_json::Value::Null, &serde_json::Value::Null)
+    );
+    assert_eq!(of("--help-json")["scope"], "command");
+    assert_eq!(of("--check-preset")["kind"], "path");
+    // The keys only a preset file has, which no option row names.
+    let keys: Vec<&str> = document["preset_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["aliases", "load-on-startup", "idle-unload"]);
+}
+
+/// The preset file `text` in a directory of the test `name`, with the model files it names
+/// there.
+fn preset(name: &str, text: &str) -> PathBuf {
+    let dir = scratch(name);
+    host_model_in(&dir, "host.gguf");
+    let toy = dir.join("toy.gguf");
+    GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .tensor_f32("w", &[4], &[1.0, 2.0, 3.0, 4.0])
+        .write(&toy)
+        .unwrap();
+    let file = dir.join("preset.ini");
+    std::fs::write(&file, text.replace("DIR", dir.to_str().unwrap())).unwrap();
+    file
+}
+
+fn host_model_in(dir: &std::path::Path, name: &str) {
+    GgufBuilder::new()
+        .str("general.architecture", "ares-host")
+        .tensor_f32("w", &[1], &[0.0])
+        .write(dir.join(name))
+        .unwrap();
+}
+
+#[test]
+fn check_preset_says_ok_for_a_preset_the_server_would_start_on() {
+    let file = preset("check-ok", "[*]\nram = 4G\n[a]\nmodel = DIR/host.gguf\ncontext = 4096\n");
+    let output = ares(&["--check-preset", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{}: ok, 1 model\n", file.display())
+    );
+    // The options of the command line are those a start would get.
+    let output = ares(&["--check-preset", file.to_str().unwrap(), "--context", "0"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+#[test]
+fn check_preset_names_every_problem_with_its_section_and_exits_with_1() {
+    let file = preset(
+        "check-bad",
+        "[*]\n\
+         [one]\nmodel = DIR/host.gguf\nspeed = 3\n\
+         [two]\nmodel = DIR/missing.gguf\n\
+         [three]\nmodel = DIR/toy.gguf\n\
+         [four]\nmodel = DIR/host.gguf\ncontext = lots\n\
+         [five]\nmodel = DIR/host.gguf\n",
+    );
+    let output = ares(&["--check-preset", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    let said = stderr(&output);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 4, "a line for every problem:\n{said}");
+    let name = file.display().to_string();
+    assert!(lines[0].starts_with(&format!("{name}:4: ")) && lines[0].contains("speed"), "{said}");
+    assert!(
+        lines[1].starts_with(&format!("{name}:6: ")) && lines[1].contains("missing.gguf"),
+        "{said}"
+    );
+    assert!(
+        lines[2].starts_with(&format!("{name}:11: ")) && lines[2].contains("context"),
+        "{said}"
+    );
+    // What the file's metadata says is checked for the sections that read.
+    assert!(
+        lines[3].starts_with(&format!("{name}: [three]: "))
+            && lines[3].contains("architecture 'toy'"),
+        "{said}"
+    );
+}
+
+#[test]
+fn check_preset_is_a_mode_of_its_own() {
+    let file = preset("check-modes", "[a]\nmodel = DIR/host.gguf\n");
+    let at = file.to_str().unwrap();
+    for args in [
+        vec!["--check-preset", at, "--models-preset", at],
+        vec!["--check-preset", at, "--model", "x.gguf"],
+        vec!["--check-preset", at, "--self-check", "quick"],
+        vec!["--check-preset", at, "--check-preset", at],
+    ] {
+        let output = ares(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+    }
+    let output = ares(&["--check-preset", "/nowhere/preset.ini"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("cannot read the preset file"), "{}", stderr(&output));
+}
+
+#[test]
 fn version_prints_what_the_binary_is_and_exits_cleanly() {
     for flag in ["--version", "-V"] {
         let output = ares(&[flag]);
