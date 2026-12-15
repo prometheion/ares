@@ -1549,3 +1549,21 @@ its rows (the drive busy), and the second turn ran at a load of 9-24; neither ca
 a repeat. The binary of these runs was `sp-v3` with streaming switched off by a knob
 (`ARES_SP_NOSTREAM=1`), not the branch's last commit. Streaming with the first round gained
 nothing over the read ahead alone, and is left out.
+
+**The branch's last commit against main** (2026-12-15, 02:44-03:24, release builds of 2e421934
+and a64bdeff, one RTX 4070, `--devices 0 --context 131072 --ram 16G`, under `quiet.sh exclusive`;
+each run waited for the 1-minute load to fall below 1.5, or 4 minutes, and the load at its start is
+noted). The runs came in the order below. A main run at 01:21 is left out: it ran while /home's
+btrfs was stalled on metadata space, and took 7.20, 48.51 and 163.59 s.
+
+| run (load) | 4K | 32K | 121K |
+|---|---:|---:|---:|
+| read ahead, 1 (1.41) | 2.41 | 19.07 | 65.02 |
+| main, 1 (1.39) | 3.14 | 21.34 | 71.99 |
+| main, 2 (1.44) | 2.45 | 17.94 | 59.61 |
+| read ahead, 2 (1.46) | 2.41 | 17.15 | 51.24 |
+
+At 4K and 32K the read ahead is not slower: 2.41 s in both runs against 2.45-3.14 s, and
+17.15-19.07 s against 17.94-21.34 s. At 121K the best runs are 51.24 s against 59.61 s (14 % less),
+and the spread between runs of the same binary is 12-14 s. The store's counters agree between the
+sides (RAM misses 4939-4978 at warm-up, 21523-21646 at 121K; drive misses 927-1001 at 121K).
