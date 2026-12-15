@@ -1064,7 +1064,7 @@ struct TierYield<'a, B: MixtureGpu> {
 }
 
 impl<B: MixtureGpu> Yield for TierYield<'_, B> {
-    fn give(&mut self, ram: &PinnedRam) -> Result<bool, ModelError> {
+    fn give(&mut self, ram: &PinnedRam, _waits: bool) -> Result<bool, ModelError> {
         // The tier gives up what its allowance no longer has room for. It tries again what it
         // found busy before: what is free now goes.
         let store = &mut self.feed.store;

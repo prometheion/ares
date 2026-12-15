@@ -109,7 +109,9 @@ experts of an 82 GB file on a QLC drive, which every pass of a prompt read again
 
 `conductor/room.rs`, `Model::make_room`, `FarPools::make_room` (`blocks/far/pools.rs`), which
 both pipelines drive: the mixture's tier of experts gives way through `Flow`'s `Yield`; a dense
-model has no tier (`NoTier`).
+model has no tier (`NoTier`). `NoTier` waits 20 ms between the tries of `FarPools::before_step`
+only; `make_room` answers at once, since the conductor asks again after the prompt cache gave
+way.
 
 1. Before the conductor writes a step, it hands the model the pool pages in use (held by a
    sequence or by the prompt cache).
