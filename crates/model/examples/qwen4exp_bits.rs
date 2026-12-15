@@ -154,9 +154,12 @@ fn open<'g>(
     let spread = match args.spread.as_str() {
         "auto" => Spread::Auto,
         "layers" => Spread::Layers,
-        "pinned" => {
-            Spread::Tensor { mixer: Some(0), core_share: Some(0.76), shared_on_mixer: Some(false) }
-        }
+        "pinned" => Spread::Tensor {
+            mixer: Some(0),
+            core_share: Some(0.76),
+            shared_on_mixer: Some(false),
+            worker_shares: None,
+        },
         other => return Err(format!("--spread {other}: auto, layers or pinned").into()),
     };
     let mut model = ModelOptions {

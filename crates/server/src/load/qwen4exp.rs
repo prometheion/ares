@@ -169,7 +169,7 @@ where
             <D::Gpu as ares_gpu::Gpu>::NAME
         )));
     }
-    // How two devices share every layer is measured at load, and the state of
+    // How the devices share every layer is measured at load, and the state of
     // a sequence is laid out by it: the prompt cache on SSD keeps state that
     // another load reads only with the same split. With `--cache` the split
     // measured once for this model on these devices is kept next to the
@@ -177,14 +177,15 @@ where
     let saved = options.cache.as_ref().and_then(|dir| {
         let saved = SavedSpread::read::<D::Gpu>(dir, &options.model, &devices)?;
         tracing::info!(
-            "plan: the split of the two devices is the one measured before for the prompt \
+            "plan: the split of the devices is the one measured before for the prompt \
              cache's state on SSD ({})",
             saved.file.display()
         );
         Some(saved)
     });
     let spread = match (spread, &saved) {
-        (Spread::Auto | Spread::Tensor { .. }, Some(saved)) => saved.spread(),
+        (Spread::Auto, Some(saved)) => saved.spread(),
+        (Spread::Tensor { .. }, Some(saved)) if saved.choice.is_some() => saved.spread(),
         (spread, _) => spread,
     };
     // The rows of a step in the memory the parts keep: the devices decide, by
@@ -232,11 +233,16 @@ where
     let longest = context.tokens.min(config.n_ctx as u32);
     let (spread, max_rows, pass_rows) = planning.steps(longest, pages, near, context.spread)?;
     let (placement, page_bytes) =
-        planning.place(&planning.session(longest, pages, near, spread, max_rows))?;
+        planning.place(&planning.session(longest, pages, near, spread.clone(), max_rows))?;
     let opts =
         ModelOptions { pass_rows, ..planning.session(longest, pages, near, spread, max_rows) };
-    if let (Some(dir), None, Some(tensor)) = (&options.cache, &saved, &placement.tensor) {
-        SavedSpread::write::<D::Gpu>(dir, &options.model, &devices, &tensor.choice);
+    // What a load measured: every device on every layer, or by layers where a trial chose it.
+    let measured = match &placement.tensor {
+        Some(tensor) => Some(Some(&tensor.choice)),
+        None => placement.trial.as_ref().map(|_| None),
+    };
+    if let (Some(dir), None, Some(choice)) = (&options.cache, &saved, measured) {
+        SavedSpread::write::<D::Gpu>(dir, &options.model, &devices, choice);
     }
     log_split(&held, &placement, why_split);
     log_context(options, context.tokens, &context.why, pages, longest, parallel);
@@ -578,7 +584,13 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
             // Devices `--devices` names in an order make the first the mixer (the main device);
             // else the fastest at a read of a stream mixer, measured at open.
             let mixer = options.devices.is_some().then_some(0);
-            (Spread::Tensor { mixer, core_share: None, shared_on_mixer: None }, "as asked")
+            let spread = Spread::Tensor {
+                mixer,
+                core_share: None,
+                shared_on_mixer: None,
+                worker_shares: None,
+            };
+            (spread, "as asked")
         }
         Some(SplitKind::Layer) => (Spread::Layers, "as asked"),
         Some(SplitKind::Single) => (Spread::Layers, "as asked"),
@@ -586,10 +598,14 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         None if backend == Backend::Vulkan => {
             (Spread::Layers, "a range of layers each (Vulkan devices share no layer)")
         }
-        None => (
+        None if held.len() == 2 => (
             Spread::Auto,
             "both on every layer when each can write the other's memory, otherwise a range of \
              layers each",
+        ),
+        None => (
+            Spread::Auto,
+            "all on every layer or a range of layers each, as a trial at load finds faster",
         ),
     };
     let tower_at = asked.projector.as_ref().map(|p| tower_of(&held, p.home()));
@@ -748,7 +764,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             trial,
             plan::pool_pages(trial, parallel),
             (None, 0, MtpWindow::default()),
-            spread,
+            spread.clone(),
             self.own_rows,
         );
         let (placement, page_bytes) =
@@ -1335,10 +1351,10 @@ impl<B: MixtureGpu> Planning<'_, B> {
     ) -> Result<(Spread, u32, u32), LoadError> {
         let (own_rows, batch) = (self.own_rows, self.options.batch);
         let (placement, page_bytes) =
-            self.place(&self.session(longest, pages, near, spread, own_rows))?;
+            self.place(&self.session(longest, pages, near, spread.clone(), own_rows))?;
         log_trial(&placement, self.held);
         let spread = pinned(spread, &placement);
-        let own = self.session(longest, pages, near, spread, own_rows);
+        let own = self.session(longest, pages, near, spread.clone(), own_rows);
         if !B::EXPERT_ROWS {
             tracing::info!(
                 "steps of up to {own_rows} rows: the many-row expert kernels are not built on \
@@ -1913,21 +1929,33 @@ fn expert_prune(
     Ok(Some(PruneSetup { prune, near }))
 }
 
-/// Says what the trial of the second device's role measured, when `placement`
-/// made one (every device on every layer, the role not remembered).
+/// Says what the trial of the workers' roles measured, when `placement` made one (every
+/// device on every layer, or more than two devices against the split by layers).
 fn log_trial(placement: &Placement, held: &[Held]) {
-    let Some((tensor, trial)) =
-        placement.tensor.as_ref().and_then(|t| Some((t, t.trial.as_ref()?)))
-    else {
-        return;
+    let Some(trial) = &placement.trial else { return };
+    let ordinals = |devices: &mut dyn Iterator<Item = usize>| {
+        join(devices.map(|d| held.get(d).map_or(d, |h| h.device.ordinal() as usize)), ", ")
     };
-    let worker = held[1 - tensor.mixer].device.ordinal();
-    let role = |choice: &TensorChoice| {
-        if choice.core_share >= 1.0 && choice.shared_on_mixer {
+    let mixer = trial.times.iter().find_map(|t| t.choice.as_ref().map(|c| c.mixer));
+    let workers = match mixer {
+        Some(mixer) => ordinals(&mut (0..held.len()).filter(|d| *d != mixer)),
+        None => ordinals(&mut (0..held.len())),
+    };
+    let role = |choice: Option<&TensorChoice>| match choice {
+        None => "a range of layers each".to_owned(),
+        Some(choice) if choice.core_share >= 1.0 && choice.shared_on_mixer => {
             "experts only".to_owned()
-        } else {
+        }
+        Some(choice) => {
+            let shares = match choice.worker_shares.as_slice() {
+                [] | [_] => String::new(),
+                shares => format!(
+                    " (between them {})",
+                    join(shares.iter().map(|s| format!("{:.0} %", 100.0 * s)), " : ")
+                ),
+            };
             format!(
-                "{:.0} % of the recurrent heads{}",
+                "{:.0} % of the recurrent heads{shares}{}",
                 100.0 * (1.0 - choice.core_share),
                 if choice.shared_on_mixer { "" } else { " and the shared experts" }
             )
@@ -1946,7 +1974,7 @@ fn log_trial(placement: &Placement, held: &[Held]) {
         RoleMemory::None => ("timed at load (in".to_owned(), String::new()),
     };
     tracing::info!(
-        "plan: the role of device {worker}, {when} {:.1} s: {}): {}; kept: {}{kept_in}",
+        "plan: the role of device(s) {workers}, {when} {:.1} s: {}): {}; kept: {}{kept_in}",
         trial.took.as_secs_f64(),
         if trial.wide_rows > 0 {
             format!("a decode step and a step of {} rows each", trial.wide_rows)
@@ -1959,36 +1987,44 @@ fn log_trial(placement: &Placement, held: &[Held]) {
                 .iter()
                 .map(|t| format!(
                     "{} {:.2} ms{}",
-                    role(&t.choice),
+                    role(t.choice.as_ref()),
                     t.decode.as_secs_f64() * 1e3,
                     t.wide
                         .map_or(String::new(), |w| format!(" and {:.0} ms", w.as_secs_f64() * 1e3))
                 ))
-                .chain(trial.refused.iter().map(|(c, why)| format!("{} refused: {why}", role(c)))),
+                .chain(
+                    trial
+                        .refused
+                        .iter()
+                        .map(|(c, why)| format!("{} refused: {why}", role(c.as_ref())))
+                ),
             ", "
         ),
-        role(&trial.kept),
+        role(trial.kept.as_ref()),
     );
 }
 
 /// The spread that places the model again as `placement` does: its split of
-/// devices that share every layer, measured or given.
+/// devices that share every layer, measured or given, or by layers where a trial chose it.
 fn pinned(spread: Spread, placement: &Placement) -> Spread {
     match &placement.tensor {
         Some(tensor) => Spread::Tensor {
             mixer: Some(tensor.choice.mixer),
             core_share: Some(tensor.choice.core_share),
             shared_on_mixer: Some(tensor.choice.shared_on_mixer),
+            worker_shares: Some(tensor.choice.worker_shares.clone()),
         },
+        None if placement.trial.is_some() => Spread::Layers,
         None => spread,
     }
 }
 
-/// The split of devices that share every layer as a load measured it,
-/// kept in a file next to the prompt cache's stores, by model file and for
-/// the devices it was measured on.
+/// The split of devices that share every layer as a load measured it (or the split by layers,
+/// where a trial over more than two devices chose it), kept in a file next to the prompt
+/// cache's stores, by model file and for the devices it was measured on.
 struct SavedSpread {
-    choice: TensorChoice,
+    /// `None`: by layers.
+    choice: Option<TensorChoice>,
     file: PathBuf,
 }
 
@@ -2012,35 +2048,52 @@ impl SavedSpread {
         if devices.len() < 2 || value("devices")? != Self::devices::<B>(devices) {
             return None;
         }
+        if value("split") == Some("layers") {
+            return Some(Self { choice: None, file });
+        }
+        let worker_shares = match value("worker_shares") {
+            None | Some("") => Vec::new(),
+            Some(list) => list.split(',').map(|s| s.trim().parse().ok()).collect::<Option<_>>()?,
+        };
         let choice = TensorChoice {
             mixer: value("mixer")?.parse().ok()?,
             core_share: value("core_share")?.parse().ok()?,
             shared_on_mixer: value("shared_on_mixer")?.parse().ok()?,
+            worker_shares,
         };
-        (choice.mixer < 2 && (0.0..=1.0).contains(&choice.core_share))
-            .then_some(Self { choice, file })
+        (choice.mixer < devices.len() && (0.0..=1.0).contains(&choice.core_share))
+            .then_some(Self { choice: Some(choice), file })
     }
 
-    /// Keeps `choice` for `model` on `devices`; a file that cannot be written
-    /// costs the next load the measurement, which the log says.
+    /// Keeps `choice` (`None`: by layers) for `model` on `devices`; a file that cannot be
+    /// written costs the next load the measurement, which the log says.
     fn write<B: MixtureGpu>(
         dir: &Path,
         model: &Path,
         devices: &[B::Device],
-        choice: &TensorChoice,
+        choice: Option<&TensorChoice>,
     ) {
         let file = Self::file(dir, model);
-        let text = format!(
-            "devices {}\nmixer {}\ncore_share {}\nshared_on_mixer {}\n",
-            Self::devices::<B>(devices),
-            choice.mixer,
-            choice.core_share,
-            choice.shared_on_mixer
-        );
+        let text = match choice {
+            None => format!("devices {}\nsplit layers\n", Self::devices::<B>(devices)),
+            Some(choice) => {
+                let worker_shares: Vec<String> =
+                    choice.worker_shares.iter().map(|s| s.to_string()).collect();
+                format!(
+                    "devices {}\nmixer {}\ncore_share {}\nshared_on_mixer {}\nworker_shares \
+                     {}\n",
+                    Self::devices::<B>(devices),
+                    choice.mixer,
+                    choice.core_share,
+                    choice.shared_on_mixer,
+                    worker_shares.join(",")
+                )
+            }
+        };
         if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&file, text))
         {
             tracing::warn!(
-                "the split of the two devices could not be kept in {} ({error}): the next load \
+                "the split of the devices could not be kept in {} ({error}): the next load \
                  measures its own, and the prompt cache's state on SSD of this one is not read \
                  there unless the measurement is the same",
                 file.display()
@@ -2049,10 +2102,14 @@ impl SavedSpread {
     }
 
     fn spread(&self) -> Spread {
-        Spread::Tensor {
-            mixer: Some(self.choice.mixer),
-            core_share: Some(self.choice.core_share),
-            shared_on_mixer: Some(self.choice.shared_on_mixer),
+        match &self.choice {
+            None => Spread::Layers,
+            Some(choice) => Spread::Tensor {
+                mixer: Some(choice.mixer),
+                core_share: Some(choice.core_share),
+                shared_on_mixer: Some(choice.shared_on_mixer),
+                worker_shares: Some(choice.worker_shares.clone()),
+            },
         }
     }
 }

@@ -53,6 +53,7 @@ fn tensor() -> Option<Spread> {
         mixer: Some(var("ARES_TEST_MIXER").and_then(|m| m.parse().ok()).unwrap_or(0)),
         core_share: Some(var("ARES_TEST_CORE_SHARE").and_then(|m| m.parse().ok()).unwrap_or(0.5)),
         shared_on_mixer: Some(var("ARES_TEST_SHARED").as_deref() == Some("mixer")),
+        worker_shares: None,
     })
 }
 
@@ -646,37 +647,40 @@ fn the_second_devices_role_is_timed_at_load() {
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
-    opts.model.spread = Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None };
+    opts.model.spread = Spread::Tensor {
+        mixer: None,
+        core_share: None,
+        shared_on_mixer: None,
+        worker_shares: None,
+    };
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
     let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the model opens");
     let tensor = session.placement().tensor.clone().expect("both devices on every layer");
     assert_eq!(tensor.route, route);
-    let trial = tensor.trial.clone().expect("the roles were timed");
+    let trial = session.placement().trial.clone().expect("the roles were timed");
+    let choice = |t: &ares_model::qwen4exp::device::RoleTime| t.choice.clone().unwrap();
     for time in &trial.times {
         eprintln!(
             "  core share {:.3}, the shared expert on the {}: decode {:.3} ms, a step of {} rows \
              {:.2} ms",
-            time.choice.core_share,
-            if time.choice.shared_on_mixer { "mixer" } else { "worker" },
+            choice(time).core_share,
+            if choice(time).shared_on_mixer { "mixer" } else { "worker" },
             time.decode.as_secs_f64() * 1e3,
             trial.wide_rows,
             time.wide.unwrap_or_default().as_secs_f64() * 1e3
         );
     }
-    eprintln!(
-        "  kept core share {:.3}, trial {:.2} s",
-        trial.kept.core_share,
-        trial.took.as_secs_f64()
-    );
+    let kept = trial.kept.clone().expect("two devices on every layer");
+    eprintln!("  kept core share {:.3}, trial {:.2} s", kept.core_share, trial.took.as_secs_f64());
     assert_eq!(trial.times.len(), 2, "both roles fit the cards: {trial:?}");
     assert_eq!(trial.wide_rows, 64);
     assert!(trial.times.iter().all(|t| t.wide.is_some()), "{trial:?}");
-    assert!(trial.times[0].choice.core_share < 1.0 && !trial.times[0].choice.shared_on_mixer);
-    assert!(trial.times[1].choice.core_share == 1.0 && trial.times[1].choice.shared_on_mixer);
+    assert!(choice(&trial.times[0]).core_share < 1.0 && !choice(&trial.times[0]).shared_on_mixer);
+    assert!(choice(&trial.times[1]).core_share == 1.0 && choice(&trial.times[1]).shared_on_mixer);
     let fastest = trial.times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).unwrap();
     assert_eq!(trial.kept, fastest.choice);
-    assert_eq!(tensor.choice, trial.kept);
+    assert_eq!(tensor.choice, kept);
     // The model as placed: a prompt in slices of the decode kernels and a wide step.
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
@@ -699,6 +703,167 @@ fn the_second_devices_role_is_timed_at_load() {
     assert!(worst < 0.15, "logits {worst:.2e}");
 }
 
+/// A prompt read in slices of eight rows and greedy tokens after it on `session`, against the
+/// reference: the prompt rows whose most likely token is the reference's, the worst relative
+/// RMS of their logits, and the greedy tokens (each side continuing its own text, the
+/// reference's beside).
+fn prompt_and_greedy(
+    session: &mut Session<'_, ares_gpu::Cuda>,
+    reference: &Reference<'_, '_>,
+    c: &Config,
+    prompt: &[u32],
+    n_new: usize,
+) -> (usize, f64, Vec<u32>, Vec<u32>) {
+    let mut state = SequenceState::new(c);
+    let (mut same, mut worst, mut last) = (0, 0.0f64, (0u32, 0u32));
+    for tokens in prompt.chunks(8) {
+        let picks = session
+            .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }])
+            .unwrap()
+            .to_vec();
+        let window = reference.window(&state, tokens, LogitRows::All).unwrap();
+        for (row, pick) in picks.iter().enumerate() {
+            let want = window.logits_of(row).unwrap();
+            worst = worst.max(rel_rms(session.logits(row).unwrap(), want));
+            same += usize::from(*pick == arg_max(want));
+            last = (*pick, arg_max(want));
+        }
+        reference.commit(&mut state, &window, tokens.len()).unwrap();
+    }
+    let (mut ours, mut theirs) = (vec![last.0], vec![last.1]);
+    for _ in 1..n_new {
+        let token = [*ours.last().unwrap()];
+        let picks = session
+            .step(&[Rows { slot: 0, tokens: &token, direct: true, wanted: Wanted::Last }])
+            .unwrap();
+        ours.push(picks[0]);
+        let token = [*theirs.last().unwrap()];
+        let window = reference.window(&state, &token, LogitRows::Last).unwrap();
+        theirs.push(arg_max(window.logits_of(0).unwrap()));
+        reference.commit(&mut state, &window, 1).unwrap();
+    }
+    (same, worst, ours, theirs)
+}
+
+/// Three devices (`ARES_TEST_DEVICES` naming three; on a machine of two cards one of them twice,
+/// `0,1,0`, whose parts' kernels then wait for each other on one card) are placed by a trial at
+/// load when nothing is asked (`roles.rs`): the workers computing shares of the recurrent heads
+/// by their read speeds and the first of them the shared expert, the workers holding experts
+/// only, and the split by layers, each timed in a decode step and a wide step; the least costly
+/// is kept. Each worker exchanges with the mixer on the route of their pair: with peer access
+/// everywhere all directly, without it the parts of one card directly and the others through
+/// host memory. Every placement the trial timed reads a prompt as the reference does, and all
+/// give the same greedy tokens as two devices on every layer and one device alone.
+#[test]
+fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
+    let Some(devices) = devices() else { return };
+    if devices.len() != 3 {
+        eprintln!("skipped: three devices (ARES_TEST_DEVICES=0,1,0 on two cards)");
+        return;
+    }
+    let synthetic = model(5);
+    let gguf = open("three", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let mut opts = options(3, c.n_layer, CacheFormat::Q8);
+    opts.model.spread = Spread::Auto;
+    opts.model.bounds = None;
+    opts.model.part.max_rows = 64;
+    let placed = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
+    let placement = placed.placement().clone();
+    drop(placed);
+    let trial = placement.trial.clone().expect("three devices are timed");
+    let label = |choice: &Option<ares_model::qwen4exp::device::TensorChoice>| match choice {
+        None => "by layers".to_owned(),
+        Some(c) => format!(
+            "mixer {}, core share {:.3}, workers {:?}, shared expert on the {}",
+            c.mixer,
+            c.core_share,
+            c.worker_shares,
+            if c.shared_on_mixer { "mixer" } else { "first worker" }
+        ),
+    };
+    for time in &trial.times {
+        eprintln!(
+            "  {}: decode {:.3} ms, a step of {} rows {:.2} ms",
+            label(&time.choice),
+            time.decode.as_secs_f64() * 1e3,
+            trial.wide_rows,
+            time.wide.unwrap_or_default().as_secs_f64() * 1e3
+        );
+    }
+    for (choice, why) in &trial.refused {
+        eprintln!("  {} refused: {why}", label(choice));
+    }
+    eprintln!("  kept {} (trial {:.2} s)", label(&trial.kept), trial.took.as_secs_f64());
+    assert_eq!(trial.times.len(), 3, "the three choices fit: {trial:?}");
+    assert!(trial.times.iter().any(|t| t.choice.is_none()), "the split by layers is timed");
+    let fastest = trial.times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).unwrap();
+    assert_eq!(trial.kept, fastest.choice);
+    assert_eq!(placement.tensor.as_ref().map(|t| t.choice.clone()), trial.kept);
+    let shares = trial.times[0].choice.clone().expect("the workers' shares first");
+    assert_eq!(shares.worker_shares.len(), 2, "{shares:?}");
+    assert!((shares.worker_shares.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{shares:?}");
+
+    // Every placement the trial timed, pinned, then two devices on every layer and one alone.
+    let mut runs: Vec<(String, Vec<u32>)> = Vec::new();
+    let prompt = synthetic.shape.tokens(40, 9);
+    let n_expert = c.experts().count as u32;
+    let mut placements: Vec<(String, Vec<Device>, Spread)> = trial
+        .times
+        .iter()
+        .map(|t| {
+            let spread = match &t.choice {
+                None => Spread::Layers,
+                Some(choice) => Spread::Tensor {
+                    mixer: Some(choice.mixer),
+                    core_share: Some(choice.core_share),
+                    shared_on_mixer: Some(choice.shared_on_mixer),
+                    worker_shares: Some(choice.worker_shares.clone()),
+                },
+            };
+            (label(&t.choice), devices.clone(), spread)
+        })
+        .collect();
+    let two = Spread::Tensor {
+        mixer: Some(0),
+        core_share: Some(0.5),
+        shared_on_mixer: Some(false),
+        worker_shares: None,
+    };
+    placements.push(("two devices on every layer".into(), devices[..2].to_vec(), two));
+    placements.push(("one device".into(), devices[..1].to_vec(), Spread::Layers));
+    for (what, on, spread) in placements {
+        let mut opts = options(on.len(), c.n_layer, CacheFormat::Q8);
+        (opts.model.spread, opts.model.bounds) = (spread, None);
+        let mut session = Session::open(&gguf, &c, &w, on, opts).expect("it opens");
+        if let Some(tensor) = &session.placement().tensor {
+            for worker in session.placement().workers() {
+                let pair = Route::pair(&devices[tensor.mixer], &devices[worker]).unwrap();
+                assert_eq!(tensor.route_of(worker), pair, "{what}: worker {worker}");
+            }
+            eprintln!("  {what}: routes with the mixer {:?}", tensor.routes);
+        }
+        session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+        let (same, worst, ours, theirs) =
+            prompt_and_greedy(&mut session, &reference, &c, &prompt, 24);
+        let equal = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "  {what}: the most likely token is the reference's in {same} of {} prompt rows, \
+             logits within {worst:.2e}; {equal} of {} greedy tokens the reference's; {ours:?}",
+            prompt.len(),
+            ours.len()
+        );
+        assert!(worst < 0.15, "{what}: logits {worst:.2e}");
+        assert!(same * 10 >= prompt.len() * 9, "{what}: {same} of {} rows", prompt.len());
+        runs.push((what, ours));
+    }
+    for (what, tokens) in &runs[1..] {
+        assert_eq!(tokens, &runs[0].1, "{what} against {}", runs[0].0);
+    }
+}
+
 /// With a directory to keep it in, the first load times the roles and writes what it
 /// kept; the next load of the same model on the same cards takes it from there and
 /// times nothing; a file that is not whole is measured again. (Two devices only.)
@@ -718,15 +883,21 @@ fn the_second_devices_role_is_remembered_between_loads() {
     let w = Weights::load(&gguf, &c).unwrap();
     let dir = common::TempDir::new("roles");
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
-    opts.model.spread = Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None };
+    opts.model.spread = Spread::Tensor {
+        mixer: None,
+        core_share: None,
+        shared_on_mixer: None,
+        worker_shares: None,
+    };
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
     opts.model.roles_dir = Some(dir.path().to_owned());
     let trial_of = |opts: &SessionOptions| {
         let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
-        let tensor = session.placement().tensor.clone().expect("both devices on every layer");
-        assert_eq!(Some(tensor.choice), tensor.trial.as_ref().map(|t| t.kept));
-        tensor.trial.expect("the roles were timed or remembered")
+        let placement = session.placement().clone();
+        let tensor = placement.tensor.expect("both devices on every layer");
+        assert_eq!(Some(Some(tensor.choice)), placement.trial.as_ref().map(|t| t.kept.clone()));
+        placement.trial.expect("the roles were timed or remembered")
     };
     let first = trial_of(&opts);
     let RoleMemory::Written(path) = &first.memory else { panic!("{:?}", first.memory) };
@@ -734,7 +905,7 @@ fn the_second_devices_role_is_remembered_between_loads() {
     let second = trial_of(&opts);
     assert_eq!(second.memory, RoleMemory::Remembered(path.clone()));
     assert_eq!((second.kept, &second.times), (first.kept, &first.times));
-    std::fs::write(path, "ares roles 1\nkept 0\n").unwrap();
+    std::fs::write(path, "ares roles 2\nkept 0\n").unwrap();
     let third = trial_of(&opts);
     assert_eq!(third.memory, RoleMemory::Written(path.clone()), "measured again");
     // Without a directory it is timed at every load.
@@ -758,8 +929,12 @@ fn the_experts_owners_do_not_follow_the_free_vram() {
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
-    opts.model.spread =
-        Spread::Tensor { mixer: Some(0), core_share: Some(0.5), shared_on_mixer: Some(false) };
+    opts.model.spread = Spread::Tensor {
+        mixer: Some(0),
+        core_share: Some(0.5),
+        shared_on_mixer: Some(false),
+        worker_shares: None,
+    };
     opts.model.bounds = None;
     let owners = || {
         let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();

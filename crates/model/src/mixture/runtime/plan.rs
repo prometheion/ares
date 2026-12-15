@@ -309,11 +309,12 @@ fn lend_pieces(slots: u64, floor: u64, sizes: &[(u64, usize)], largest: u64) -> 
 
 /// Where the layers of the model in `gguf` would go on `devices` with `opts`,
 /// and the bytes one page of the pools would take on each device. Nothing is
-/// kept on the devices; the placement of two devices that share every layer
+/// kept on the devices; the placement of devices that share every layer
 /// measures a read of a stream mixer on each and, unless `opts.spread` gives
-/// the worker's role, times both roles with parts opened for the trial and
-/// closed again (`roles.rs`): the placement's `TensorPlan::trial` says what
-/// that found. A caller that places the model again pins the choice.
+/// the workers' role, times the roles with parts opened for the trial and
+/// closed again, and for more than two devices the split by layers beside them
+/// (`roles.rs`): the placement's `Placement::trial` says what that found. A
+/// caller that places the model again pins the choice.
 pub fn place<B: MixtureGpu>(
     gguf: &Gguf,
     devices: &[B::Device],
@@ -396,8 +397,9 @@ pub fn place_for<C: ares_gpu::PlanConfig>(
             mixer: faster.min(memory.len() - 1),
             core_share: 1.0 / memory.len() as f64,
             shared_on_mixer: false,
+            worker_shares: Vec::new(),
         };
-        Placement::tensor(config, &weights, opts, memory, &choice, route)?
+        Placement::tensor(config, &weights, opts, memory, &choice, route, &[])?
     } else {
         Placement::plan(config, &weights, opts, memory)?
     })

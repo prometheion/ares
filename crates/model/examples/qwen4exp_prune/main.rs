@@ -252,6 +252,7 @@ fn session_options(args: &Args, c: &Config, rows: u32) -> SessionOptions {
             mixer: args.mixer,
             core_share: args.core_share,
             shared_on_mixer: args.shared.as_deref().map(|s| s == "mixer"),
+            worker_shares: None,
         }
     } else {
         Spread::Auto

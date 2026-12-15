@@ -156,6 +156,7 @@ fn options(
                 mixer: Some(0),
                 core_share: Some(0.5),
                 shared_on_mixer: Some(false),
+                worker_shares: None,
             },
             _ => Spread::Layers,
         },
@@ -348,8 +349,12 @@ fn start_drafting_experts_only(seed: u64) -> (Runtime, Arc<Qwen4Exp>) {
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    opts.spread =
-        Spread::Tensor { mixer: Some(0), core_share: Some(1.0), shared_on_mixer: Some(true) };
+    opts.spread = Spread::Tensor {
+        mixer: Some(0),
+        core_share: Some(1.0),
+        shared_on_mixer: Some(true),
+        worker_shares: None,
+    };
     let mut inner =
         Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the MTP block fits");

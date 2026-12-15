@@ -95,9 +95,11 @@ or 40) have not run, splits and placements over them included.
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
 | `--shares 0.625,0.375` | each device's share of the weights under a split (27B only); default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured) |
 
-The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next, `--split tensor`
-takes exactly two devices, and how the two share a layer is measured at load. The start log says
-what each device holds.
+The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4
+35B-A3B, `--split tensor` takes two or more devices, and how they share a layer is measured at
+load; three or more devices share every layer by default only when that measures faster than a
+range of layers each. Only two cards have run here: three devices were tested as two parts on one
+card. The start log says what each device holds.
 
 ## The roles of the cards
 

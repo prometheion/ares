@@ -7,25 +7,25 @@ use ares_runtime::expert_store::Serve;
 
 use super::part::Options;
 
-/// How a model is spread over two devices.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How a model is spread over its devices.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Spread {
-    /// Both devices on every layer when they can (two devices, each able to
-    /// write the other's memory, mixers the fused read takes) and no layer
-    /// bounds are given; otherwise by layers. ([`Spread::Tensor`] puts two
-    /// devices without peer access on every layer too, through host memory.)
+    /// Two devices on every layer when they can (each able to write the other's memory, mixers
+    /// the fused read takes) and no layer bounds are given; more than two as a trial at load
+    /// finds faster, on every layer or by layers (`roles.rs`); otherwise by layers.
+    /// ([`Spread::Tensor`] puts devices without peer access on every layer too, through host
+    /// memory.)
     Auto,
     /// A range of layers per device: one sequence uses one device at a time.
     Layers,
-    /// Both devices on every layer. What is `None` is taken from a
-    /// measurement at load: the mixer is the device whose read of a stream
-    /// mixer is faster. With neither the share nor the shared expert given, a
-    /// trial at load times the worker computing a share of the recurrent
-    /// heads and the shared expert (the mixer's share the worker's read time
-    /// over the sum of both) against the worker holding experts only (share
-    /// 1, the shared expert on the mixer), and keeps the faster (`roles.rs`).
-    /// With one of them given, the share is that of the read times and the
-    /// shared expert the worker's, unless said otherwise.
+    /// Every device on every layer. What is `None` is taken from a measurement at load: the
+    /// mixer is the device whose read of a stream mixer is fastest, the workers' shares of
+    /// the recurrent heads the mixer leaves follow their read speeds. With neither the share
+    /// nor the shared expert given, a trial at load times the workers computing a share of
+    /// the recurrent heads and the shared expert (the mixer's share its read speed's share of
+    /// all) against the workers holding experts only (share 1, the shared expert on the
+    /// mixer), and keeps the faster (`roles.rs`). With one of them given, the share is that
+    /// of the read speeds and the shared expert the first worker's, unless said otherwise.
     Tensor {
         /// The device that holds the streams and runs the mixers.
         mixer: Option<usize>,
@@ -33,6 +33,9 @@ pub enum Spread {
         core_share: Option<f64>,
         /// Whether it computes the shared expert.
         shared_on_mixer: Option<bool>,
+        /// The workers' shares of the key heads the mixer leaves, in the order of the
+        /// workers (every device but the mixer, in the order of the devices), summing to 1.
+        worker_shares: Option<Vec<f64>>,
     },
 }
 
@@ -68,7 +71,7 @@ pub struct ModelOptions {
     pub part: Options,
     /// Bytes of every device that stay free.
     pub headroom: u64,
-    /// How two devices share the model.
+    /// How the devices share the model.
     pub spread: Spread,
     /// The first layer of every device and the number of layers, to place
     /// the layers by hand; `None` lets [`Placement::plan`] decide.
@@ -117,8 +120,9 @@ pub struct ModelOptions {
     /// `max_rows` says). 0: none; a prompt read alone takes lent steps of up to
     /// [`Options::max_rows`] rows.
     pub pass_rows: u32,
-    /// Where the trial of the second device's role is kept between loads, per model,
-    /// cards, driver and binary (`roles.rs`); `None` measures it at every placement.
+    /// Where the trial of the workers' roles (and of more than two devices on every layer
+    /// against by layers) is kept between loads, per model, cards, driver and binary
+    /// (`roles.rs`); `None` measures it at every placement.
     pub roles_dir: Option<std::path::PathBuf>,
     /// For tests: the worker's thread comes late to the layers of a pass.
     pub worker_lag: Option<WorkerLag>,
