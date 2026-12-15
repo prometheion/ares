@@ -329,7 +329,7 @@ impl Module {
             device.raw().create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
         }
         .map_err(|(_, code)| Error::vk("vkCreateComputePipelines", code))?;
-        device.count_pipeline(begun.elapsed());
+        let took = begun.elapsed();
         if let Some(stats) = &device.0.pipeline_stats {
             print_pipeline_stats(stats, pipelines[0], name);
         }
@@ -343,11 +343,9 @@ impl Module {
             let values: Vec<String> = constants.iter().map(|(_, v)| v.to_string()).collect();
             label = format!("{label}[{}]", values.join(","));
         }
-        Ok(Function(Arc::new(FunctionInner {
-            module: self.clone(),
-            raw: pipelines[0],
-            name: Arc::from(label),
-        })))
+        let name: Arc<str> = Arc::from(label);
+        device.count_pipeline(&name, took);
+        Ok(Function(Arc::new(FunctionInner { module: self.clone(), raw: pipelines[0], name })))
     }
 }
 

@@ -19,7 +19,7 @@ pub enum Error {
     #[error("{what}: {detail}")]
     Invalid { what: &'static str, detail: String },
     /// A submission failed while the process held more of a heap than the driver allows it
-    /// ([`submission_error`]): on RADV a submission whose memory the kernel cannot make resident
+    /// (`submission_error`): on RADV a submission whose memory the kernel cannot make resident
     /// fails as a lost device ("Not enough memory for command submission", #346). Not an
     /// allocation that can be retried smaller, and not a crash of the device.
     #[error("{call} failed ({name}) for want of memory in heap {heap}: {detail}")]

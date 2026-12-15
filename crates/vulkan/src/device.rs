@@ -262,7 +262,13 @@ pub(crate) struct Inner {
     /// Pipelines made for the device and the nanoseconds the driver took to make them.
     pipelines: AtomicU64,
     pipeline_ns: AtomicU64,
+    /// The pipelines that took the driver longest to make, the slowest first
+    /// ([`SLOWEST_PIPELINES`] at most).
+    slowest: Mutex<Vec<(Arc<str>, std::time::Duration)>>,
 }
+
+/// How many of the slowest pipelines a device keeps the names of ([`Device::slowest_pipelines`]).
+const SLOWEST_PIPELINES: usize = 3;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -453,6 +459,7 @@ impl Device {
             host_wait_ns: AtomicU64::new(0),
             pipelines: AtomicU64::new(0),
             pipeline_ns: AtomicU64::new(0),
+            slowest: Mutex::new(Vec::new()),
         }));
         let mut open = lock(&OPEN);
         open.retain(|d| d.strong_count() > 0);
@@ -497,9 +504,18 @@ impl Device {
         (self.0.pipelines.load(Ordering::Relaxed), std::time::Duration::from_nanos(ns))
     }
 
-    pub(crate) fn count_pipeline(&self, took: std::time::Duration) {
+    /// The pipelines that took the driver longest to make, with their times, the slowest first.
+    pub fn slowest_pipelines(&self) -> Vec<(Arc<str>, std::time::Duration)> {
+        lock(&self.0.slowest).clone()
+    }
+
+    pub(crate) fn count_pipeline(&self, name: &Arc<str>, took: std::time::Duration) {
         self.0.pipelines.fetch_add(1, Ordering::Relaxed);
         self.0.pipeline_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        let mut slowest = lock(&self.0.slowest);
+        slowest.push((name.clone(), took));
+        slowest.sort_by_key(|(_, took)| std::cmp::Reverse(*took));
+        slowest.truncate(SLOWEST_PIPELINES);
     }
 
     /// The device's submissions to its queue and host waits for a timeline, with the host's

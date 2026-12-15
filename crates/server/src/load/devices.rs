@@ -1265,12 +1265,18 @@ pub(crate) fn log_pipelines(held: &[Held]) {
         if let Opened::Vulkan(device, info) = &h.device {
             let (made, took) = device.pipelines_made();
             if made > 0 {
+                let slowest: Vec<String> = device
+                    .slowest_pipelines()
+                    .iter()
+                    .map(|(name, took)| format!("{name} {:.1} s", took.as_secs_f64()))
+                    .collect();
                 tracing::info!(
                     "device {}: {made} pipelines of the kernels made in {:.1} s by the driver \
                      (it compiles them at a first start and takes them from its cache on disk \
-                     at later ones)",
+                     at later ones); the slowest: {}",
                     info.ordinal,
-                    took.as_secs_f64()
+                    took.as_secs_f64(),
+                    slowest.join(", ")
                 );
             }
         }
