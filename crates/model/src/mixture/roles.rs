@@ -133,8 +133,8 @@ pub(super) type Routes<'a> = (Route, &'a [Route]);
 
 /// Times the workers' roles as [`trial`] does, or reads what a trial of the
 /// same model, cards, driver, routes between the cards and binary kept in `dir`
-/// when the choice it kept fits the devices now; a trial measured now is written
-/// there.
+/// when the choice it kept is of the kind asked now ([`of_the_choices`]) and fits the
+/// devices now; a trial measured now is written there.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remembered_or_trial<B: MixtureGpu>(
     gguf: &Gguf,
@@ -152,6 +152,7 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
     };
     let path = dir.join(memory_name::<B>(gguf, devices, routes, wide_rows(part)));
     if let Some(mut kept) = std::fs::read_to_string(&path).ok().and_then(|text| parse(&text))
+        && of_the_choices(kept.kept.as_ref(), choices)
         && place(c, w, part, memory, kept.kept.as_ref(), routes).is_ok()
     {
         kept.memory = RoleMemory::Remembered(path);
@@ -170,6 +171,18 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
         };
     }
     Ok(trial)
+}
+
+/// Whether a remembered trial's `kept` choice answers a trial of `choices`: the split by
+/// layers where it is one of them, devices on every layer with a mixer one of them has. A
+/// trial of the same devices asked for another mixer, or asked to share every layer, times
+/// its own (the key of the file is the devices, not what was asked of them).
+fn of_the_choices(kept: Option<&TensorChoice>, choices: &[Option<TensorChoice>]) -> bool {
+    choices.iter().any(|c| match (c, kept) {
+        (None, None) => true,
+        (Some(c), Some(kept)) => c.mixer == kept.mixer,
+        _ => false,
+    })
 }
 
 /// The rows of the trial's wide step for a model with `part`'s options (0 for none).
@@ -754,6 +767,24 @@ mod tests {
         assert_eq!(kept(&three(layers(19.0, Some(900.0)))), None, "17.1 against 17.7");
         assert_eq!(kept(&three(layers(19.0, Some(950.0)))), Some(0.75), "18.05 against 17.7");
         assert_eq!(faster(&[]), None);
+    }
+
+    /// A remembered trial is keyed by the devices, not by what a load asks of them: one that
+    /// kept mixer 0 was taken for a load that asked for mixer 1 (before 2026-12-15), and one
+    /// that kept the split by layers would be for a load asked to share every layer.
+    #[test]
+    fn a_remembered_choice_answers_only_a_trial_of_its_kind() {
+        let on = |mixer| Some(TensorChoice { mixer, ..time(0.5, 1.0, None).choice.unwrap() });
+        let shared = [on(0), on(0).map(|c| TensorChoice { core_share: 1.0, ..c })];
+        let with_layers = [shared[0].clone(), shared[1].clone(), None];
+        // Another core share or role of the same mixer: the remembered trial chose among them.
+        assert!(of_the_choices(on(0).as_ref(), &shared));
+        assert!(of_the_choices(on(0).as_ref(), &with_layers));
+        assert!(of_the_choices(None, &with_layers));
+        // A split by layers kept for a load that may take it, not for one asked to share
+        // every layer; a mixer that was not asked.
+        assert!(!of_the_choices(None, &shared));
+        assert!(!of_the_choices(on(1).as_ref(), &shared));
     }
 
     /// A trial written to its file reads back as it was, bit for bit, the workers' shares and
