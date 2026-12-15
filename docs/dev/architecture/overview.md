@@ -435,8 +435,10 @@ and Vulkan launch kernel by kernel.
   next layers' experts, is enqueued behind the piece's launch (`Part::after_router`), and the
   store sees a layer only once that is.
 - Bits: `qwen4exp_device`, `decode_layers_as_graphs_change_no_bits` (misses uploaded while
-  later pieces are recorded, steps of 8, 4 and 1 rows). `qwen4exp_run --graphs-ab` measures
-  both on one context.
+  later pieces are recorded, steps of 8, 4 and 1 rows). `qwen4exp_run --graphs alternate`
+  launches and records the steps of one context in turn: recorded steps were 0.4 to 0.6 ms
+  faster than launched ones that missed alike (the 35B on the RTX 4070; "Decode layers as CUDA
+  graphs" in [`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 
 ### When a device fails
 
