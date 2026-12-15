@@ -1050,7 +1050,9 @@ where
             direct: true,
             wanted: Wanted::All,
         };
-        picks.extend(session.step(&[rows]).unwrap().iter().map(|p| p.token));
+        let got = session.step(&[rows]);
+        let got = got.unwrap_or_else(|e| panic!("the step of rows from {}: {e}", i * step));
+        picks.extend(got.iter().map(|p| p.token));
     }
     let mut text = prompt.to_vec();
     text.push(*picks.last().unwrap());
@@ -1062,7 +1064,9 @@ where
             direct: true,
             wanted: Wanted::Last,
         };
-        let pick = session.step(&[rows]).unwrap()[0].token;
+        let got = session.step(&[rows]);
+        let pick =
+            got.unwrap_or_else(|e| panic!("the step of row {}: {e}", text.len() - 1))[0].token;
         picks.push(pick);
         text.push(pick);
     }

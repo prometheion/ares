@@ -826,8 +826,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             pages,
             max_slots,
             table_stride,
-            // A draft block keeps a table of its own where the model's names exact entries.
-            block.is_some_and(|b| b.main_exact || exact_slots > 0),
+            // A draft block keeps a table of its own where the model's names exact entries, and
+            // so does a group whose K and V lie partly in host memory: its table names a far
+            // page by its far slot (`kv::converted_entry`), the step's by its page, and without
+            // exact entries nothing else would write the far slots (Q9).
+            block.is_some_and(|b| b.main_exact || exact_slots > 0) || opts.near_of(pages).is_some(),
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
