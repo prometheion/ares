@@ -341,7 +341,9 @@ impl JsonDrift {
     /// object whose first key is the name's, with the name of a tool.
     pub fn opening(&self, text: &str) -> Opening {
         let mut at = 1;
-        let skip = |at: &mut usize| *at += text[*at..].len() - text[*at..].trim_start_matches(is_space).len();
+        let skip = |at: &mut usize| {
+            *at += text[*at..].len() - text[*at..].trim_start_matches(is_space).len()
+        };
         let expect = |at: &mut usize, piece: &str| -> Option<bool> {
             let rest = &text[*at..];
             if rest.starts_with(piece) {
@@ -368,7 +370,9 @@ impl JsonDrift {
         }
         let rest = &text[at..];
         match rest.find('"') {
-            Some(end) if end > 0 && !rest[..end].contains(|c: char| c == '\\' || c.is_control()) => {
+            Some(end)
+                if end > 0 && !rest[..end].contains(|c: char| c == '\\' || c.is_control()) =>
+            {
                 Opening::Call(rest[..end].to_owned())
             }
             Some(_) => Opening::No,
@@ -421,10 +425,11 @@ impl JsonDrift {
         let given = arguments.as_object()?;
         let properties = schema.get("properties").and_then(Json::as_object).unwrap_or(&[]);
         let known = |key: &str| properties.iter().any(|(name, _)| name == key);
-        let typed = given.iter().all(|(key, value)| {
-            known(key) && ValueTypes::of(Some(schema), key).allows(value)
-        });
-        let once = given.iter().enumerate().all(|(i, (key, _))| given[..i].iter().all(|(k, _)| k != key));
+        let typed = given
+            .iter()
+            .all(|(key, value)| known(key) && ValueTypes::of(Some(schema), key).allows(value));
+        let once =
+            given.iter().enumerate().all(|(i, (key, _))| given[..i].iter().all(|(k, _)| k != key));
         let required = schema.get("required").and_then(Json::as_array).unwrap_or(&[]);
         let all_there = required
             .iter()

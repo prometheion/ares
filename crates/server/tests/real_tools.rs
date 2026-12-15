@@ -573,7 +573,8 @@ async fn the_27b_calls_the_same_with_drafts_and_without() {
     // request takes the drafts of the model's MTP block, up to the token that
     // makes the rule bind.
     let thinking = |extra: Value| {
-        let mut body = json!({"chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 1500});
+        let mut body =
+            json!({"chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 1500});
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         body
     };
@@ -584,7 +585,9 @@ async fn the_27b_calls_the_same_with_drafts_and_without() {
         ("required, thinking", thinking(json!({"tool_choice": "required"}))),
         (
             "named, thinking",
-            thinking(json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}})),
+            thinking(
+                json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
+            ),
         ),
     ] {
         let body = request(WEATHER, extra);

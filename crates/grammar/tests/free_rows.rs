@@ -64,10 +64,7 @@ fn check(toy: &Toy, structure: &Structure, text: &str, reply: usize) -> usize {
         let mut masks = toy.compiler.guide(structure).expect("a guide");
         let want = (0..=tokens.len())
             .take_while(|&k| {
-                masks
-                    .mask(before, &tokens[..k])
-                    .unwrap()
-                    .is_none_or(|mask| unending(toy, &mask))
+                masks.mask(before, &tokens[..k]).unwrap().is_none_or(|mask| unending(toy, &mask))
             })
             .count();
         let got = counted.free_rows(before, tokens).unwrap();
