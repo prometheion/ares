@@ -1558,6 +1558,46 @@ resolve short of slots. Main's second run refused the 128k request: "the tier of
 (it cannot give up 48.6 MiB)", with 19 near pages; not looked into either (main's code, not the
 branch's).
 
+**124K, 384K and 768K on one context, A B A B** (2026-12-15, `qwen4exp_run --devices 0 --cells
+786432 --ram-gib 8 --rows 2048 --serve stream --near-pages 1 --far-copies 1024 --far-ab
+--decode-at 124000,384000,768000 --decode-steps 64 --breakdown --windows 1,4 --text-file
+corpus.md,filler.txt`; branch at 48cbdecc with the selection's warp-aggregated counts, since
+dropped; `quiet.sh exclusive` 01:47 to 02:41, load 8.3 at the start, 1.1 to 2.8 during the
+measures). Separate runs per arm took 50 minutes for each reading of a 768K context, so
+`--far-ab` measures each depth four times on the one context: the copies paused (every far block
+read in place, as without them), used, paused, used. Each arm decodes on from where the one before
+stopped (about 270 positions later), so the tokens differ, the context barely. Passes of 2048 rows
+with every miss uploaded (the default, the CPU computing misses, left the card idle and read the
+context at under 270 tokens a second). Milliseconds: the median of 64 decode steps (untimed, then
+timed by kind), the attention's device time per step, the median of 64 windows of 4 rows and their
+attention; the share of far blocks read from copies (rows, windows of 4):
+
+| Depth | Arm | step | attention | window of 4 | attention | from copies |
+| --- | --- | --- | --- | --- | --- | --- |
+| 124K | paused | 29.26 / 23.17 | 2.72 | 60.06 | 6.72 | |
+| 124K | used | 20.35 / 20.51 | 1.97 | 54.58 | 3.25 | 75 % / 81 % |
+| 124K | paused | 22.52 / 20.69 | 2.93 | 58.32 | 6.95 | |
+| 124K | used | 20.42 / 22.51 | 2.13 | 53.97 | 3.38 | 68-75 % / 81 % |
+| 384K | paused | 36.01 / 35.43 | 3.54 | 194.60 | 7.60 | |
+| 384K | used | 48.75 / 67.28 | 2.87 | 144.78 | 4.35 | 54-60 % / 77 % |
+| 384K | paused | 55.15 / 65.32 | 3.50 | 74.28 | 7.57 | |
+| 384K | used | 35.60 / 43.41 | 2.77 | 68.81 | 4.74 | 64-71 % / 77 % |
+| 768K | paused | 47.46 / 45.00 | 4.68 | 89.68 | 9.07 | |
+| 768K | used | 35.25 / 36.39 | 3.86 | 69.28 | 5.32 | 66-69 % / 79 % |
+| 768K | paused | 34.36 / 33.74 | 4.72 | 68.63 | 8.93 | |
+| 768K | used | 33.06 / 29.88 | 3.84 | 59.37 | 5.65 | 68-71 % / 77 % |
+
+The attention of a decode step takes 0.67 to 0.88 ms less with the copies at every depth and in
+every pair (124K 2.72 and 2.93 to 1.97 and 2.13, 384K 3.5 to 2.8, 768K 4.7 to 3.85), that of a
+window of four rows 2.8 to 3.8 ms less. The steps' medians follow the experts instead: with
+`--ram-gib 8` every miss is uploaded and some are read from the drive, and the experts' device
+time of the timed steps moved from 12 to 14 ms at 124K, 23 to 60 ms at 384K (a stretch of text
+whose experts were read from the drive: 20 to 26 MB a step) and fell from 31 to 18 ms over the
+768K measures as the tiers took in the text's experts. The used arm's median is lower in five of
+six pairs untimed and four of six timed; it comes second in each pair, with the warmer tiers,
+and the clearest pair against it (384K, the first) is the drive's. Windows of four rows ran short of slots in 600 to 680 of 690 resolves
+and still read 77 to 81 % of their far blocks from copies.
+
 ## The selection of long rows in chunks (2026-12-15, branch `model/decode-speed`, #300)
 
 Past 32 768 blocks (131 072 cells at the 35B's block of 4) a row's scores no longer fit in the
