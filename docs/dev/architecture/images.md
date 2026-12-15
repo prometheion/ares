@@ -175,12 +175,14 @@ images (`ImageSpan`, `Spans`) and its cells' names.
 
 **4. The part that embeds** (`blocks::rows::splice`) copies the staged rows over the rows it
 gathered, before the first layer reads them: on one device, the first device of a layer split,
-the embedding device of a tensor split (`qwen35`), and Flash-Next's embedding part, also for each
+the embedding device of a tensor split (`qwen35`, a dense Qwen4), and Flash-Next's embedding
+part, also for each
 micro-batch of a prompt read layer by layer ([flash-next-prompts.md](flash-next-prompts.md),
 "Long prompts layer by layer"). Records a part builds itself (a split's groups, Flash-Next's step
 record, a pass's micro-batches) carry the rows' rotary positions. Flash-Next's n-gram embedding
 hashes an image cell's pad token, which is `ple.image_token_id` (the model refuses a projector
-when the two differ).
+when the two differ). A dense Qwen4 (#321, the dense pipeline) splices into the row it then puts
+into every stream (`Part::enqueue_input`), as its tokens' rows are.
 
 **5. The prefix cache** names an image's cells by image and row (`cell_name`: top bit set, 63
 bits mixed from the image's name and the row), in the 64-bit names the chain hashes, tails, the

@@ -337,8 +337,8 @@ RadixArk states no licence for its drafter, so `--drafters dflash` fetches none 
 ## Images
 
 `--mmproj <FILE>` names the model's projector: the `mmproj` GGUF (architecture `clip`) beside the
-model file. The projector of another model is refused. Without it, a request with an image is
-refused. Images come as data URLs in all three API styles ([api.md](api.md#images),
+model file. Every model above reads images, a dense Qwen4 too. The projector of another model is
+refused. Without it, a request with an image is refused. Images come as data URLs in all three API styles ([api.md](api.md#images),
 [options.md](options.md#images)).
 
 ## What was run

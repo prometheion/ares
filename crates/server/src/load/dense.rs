@@ -84,7 +84,8 @@ pub(super) const QWEN4_DENSE: Kind = Kind {
         "a DFlash drafter does not read a residual of several streams on the dense \
                      pipeline yet",
     ),
-    images: false,
+    // The tower's rows go into every stream (#321).
+    images: true,
 };
 
 /// The shape of the model of `gguf` as the load plans with it: its whole context (an attention

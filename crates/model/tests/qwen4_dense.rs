@@ -1160,3 +1160,118 @@ fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_vulkan() {
     );
     assert_eq!(vram, ram, "K and V in RAM changed a pick on Vulkan");
 }
+
+/// #321: images on a dense Qwen4. An image's rows on the dense pipeline (`dense::Harness`, the
+/// rows copied over the gathered ones as the runtime's image stage is, into every stream) at the
+/// rotary positions an image takes (`Spans::rotary`: the image's rows `(p, p + j / nx, p + j %
+/// nx)`, the text after it `max(nx, ny)` on), against the CPU reference given the same rows and
+/// positions, on the made-up dense Qwen4 at the kernels' sizes; then rows of text one at a time.
+/// The reference with the rows at their cells is far enough away for the test to tell.
+#[test]
+fn the_dense_qwen4_reads_an_images_rows_at_their_rotary_positions_as_the_reference() {
+    use ares_cuda::{CacheFormat, Precision, Segment};
+    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::qwen4exp::{Architecture, Inputs};
+    use ares_runtime::{ImageInput, ImageSpan, Spans};
+    let Some(device) = common::gpu::gpu() else { return };
+    let model = dense_at_kernel_sizes(5);
+    let gguf = open("dense-image", &model.bytes());
+    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tensors = Architecture::tensors(&gguf, &config).unwrap();
+    let dense = Architecture::shape(&config);
+    // Text, an image of 4 x 3 rows, text; the image's rows are made of two token embeddings
+    // each, so that their size is a token's.
+    let (nx, ny, first) = (4u32, 3u32, 6u32);
+    let text = model.shape.tokens(14, 3);
+    let mut tokens = text[..first as usize].to_vec();
+    tokens.extend(std::iter::repeat_n(9, (nx * ny) as usize));
+    tokens.extend_from_slice(&text[first as usize..]);
+    let n = tokens.len();
+    let embedding = |t: u32| {
+        let mut row = vec![0.0f32; config.n_embd];
+        weights.token_embd.decode_row(t as usize, &mut row);
+        row
+    };
+    let image_rows: Vec<(u32, Vec<f32>)> = (0..nx * ny)
+        .map(|j| {
+            let (a, b) = (embedding(10 + 3 * j % 80), embedding(12 + 7 * j % 78));
+            (first + j, a.iter().zip(&b).map(|(x, y)| 0.7 * x + 0.9 * y).collect())
+        })
+        .collect();
+    let spans = Spans::new(vec![ImageSpan {
+        first,
+        image: Arc::new(ImageInput {
+            name: [3; 32],
+            width: nx * 32,
+            height: ny * 32,
+            pixels: Vec::new(),
+            nx,
+            ny,
+        }),
+    }]);
+    let after = model.shape.tokens(6, 11);
+    let rotary3: Vec<[usize; 3]> =
+        (0..(n + after.len()) as u32).map(|cell| spans.rotary(cell).map(|p| p as usize)).collect();
+    let rotary4: Vec<[i32; 4]> =
+        rotary3.iter().map(|[t, h, w]| [*t as i32, *h as i32, *w as i32, 0]).collect();
+    let (p, last) = (first as usize, first as usize + 5);
+    assert_eq!(rotary3[last], [p, p + 1, p + 1], "row 5 of 4 x 3: (p, p + 1, p + 1)");
+
+    // The reference: the prompt in one window, then rows of text one at a time.
+    let inputs = Inputs {
+        rows: image_rows.iter().map(|(r, v)| (*r as usize, v.clone())).collect(),
+        rotary: Some(rotary3[..n].to_vec()),
+    };
+    let mut state = SequenceState::new(&config);
+    let window = reference.window_with(&state, &tokens, &inputs, LogitRows::All).unwrap();
+    reference.commit(&mut state, &window, n).unwrap();
+    let mut want: Vec<Vec<f32>> = (0..n).map(|r| window.logits_of(r).unwrap().to_vec()).collect();
+    for (i, token) in after.iter().enumerate() {
+        let one = Inputs { rows: Vec::new(), rotary: Some(vec![rotary3[n + i]]) };
+        let window = reference.window_with(&state, &[*token], &one, LogitRows::All).unwrap();
+        reference.commit(&mut state, &window, 1).unwrap();
+        want.push(window.logits_of(0).unwrap().to_vec());
+    }
+    // Without the positions the image's rows and the text after it are elsewhere.
+    let plain = Inputs { rows: inputs.rows.clone(), rotary: None };
+    let window = reference
+        .window_with(&SequenceState::new(&config), &tokens, &plain, LogitRows::All)
+        .unwrap();
+    let moved =
+        (0..n).map(|r| rel_rms(window.logits_of(r).unwrap(), &want[r])).fold(0.0f64, f64::max);
+
+    let opts = Options {
+        precision: Precision::Exact,
+        kv: (CacheFormat::F16, CacheFormat::F16),
+        max_rows: 32,
+        logit_rows: 32,
+        window_rows: 8,
+        ..Options::default()
+    };
+    let mut harness =
+        Harness::<ares_gpu::Cuda, Architecture>::open(device, &dense, &tensors, &opts, 1, 256)
+            .unwrap();
+    let all: Vec<u32> = (0..n as u32).collect();
+    let segment = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: true }];
+    let got = harness.step_with(&segment, &tokens, Some(&rotary4[..n]), &image_rows, &all).unwrap();
+    let vocab = got.len() / n;
+    let mut worst = 0.0f64;
+    for (r, want) in want.iter().enumerate().take(n) {
+        worst = worst.max(rel_rms(&got[r * vocab..(r + 1) * vocab], want));
+    }
+    for (i, token) in after.iter().enumerate() {
+        let cell = n + i;
+        let one = [Segment { row0: 0, n_rows: 1, slot: 0, pos0: cell as i32, direct: true }];
+        let got =
+            harness.step_with(&one, &[*token], Some(&rotary4[cell..cell + 1]), &[], &[0]).unwrap();
+        worst = worst.max(rel_rms(&got, &want[cell]));
+    }
+    eprintln!(
+        "RES dense Qwen4 image rows at their rotary positions: logits within {worst:.2e} of the \
+         reference; the reference with the rows at their cells is up to {moved:.2e} away"
+    );
+    assert!(worst < 2e-2, "{worst}");
+    assert!(moved > 3.0 * worst, "the positions should matter: {moved} against {worst}");
+}
