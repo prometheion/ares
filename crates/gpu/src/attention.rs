@@ -95,9 +95,10 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         far_pool: DevicePtr,
         rows: (DevicePtr, u32),
         lists: (DevicePtr, DevicePtr, u32),
+        window: u32,
         tables: DevicePtr,
     ) -> Result<()> {
-        let _ = (stream, geo, far, far_pool, rows, lists, tables);
+        let _ = (stream, geo, far, far_pool, rows, lists, window, tables);
         Err(no_far_blocks())
     }
     unsafe fn far_forget(

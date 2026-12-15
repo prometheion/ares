@@ -447,6 +447,8 @@ impl<B: MixtureGpu> Ops for Part<B> {
             // the dense limit. A step that reads a copy of the far slots does not, nor one whose
             // sequences have no far page.
             if stage.is_none() && step_plan.far {
+                // Rows without lists read every cell they see, or a link's window (#327).
+                let window = if step_plan.hands.is_none() { self.link_window() } else { 0 };
                 let lists = match step_plan.hands {
                     Some(_) => {
                         let (s, base) = (self.f.s, self.inbox_at(self.f.inbox.plan));
@@ -461,6 +463,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                     &layer,
                     (buffers.rows(), env.record.dims().n_rows),
                     lists,
+                    window,
                     self.tables.ptr(),
                 )?;
             }

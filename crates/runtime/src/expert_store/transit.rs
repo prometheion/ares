@@ -233,6 +233,13 @@ impl Transit {
         }
     }
 
+    /// What is under way, in words ([`ExpertStore::ram_held_by`]).
+    pub(super) fn busy_text(&self) -> String {
+        let uploads: usize = self.uploads.iter().map(VecDeque::len).sum();
+        let adoptions: usize = self.adoptions.iter().map(VecDeque::len).sum();
+        format!("{} read(s), {uploads} upload(s), {adoptions} adoption(s)", self.reads.len())
+    }
+
     /// Whether a read or a copy of transit is on its way.
     pub(super) fn is_busy(&self) -> bool {
         !self.reads.is_empty()

@@ -1304,6 +1304,63 @@ fn long_prompts_that_come_together_are_read_one_at_a_time() {
     e.consistent();
 }
 
+/// A prompt longer than the widest step, on a model that reads it layer by layer, is read in
+/// the fewest steps of equal rows: 150 rows under a widest step of 64 in three steps of 50,
+/// not 64, 64 and 22. A pass of a few rows brings every expert as a wide one does, and its
+/// CPU share holds the device (#304: the last pass of a 33 689-row prompt on an RTX 4070 was
+/// 921 rows and took 1.9 s of 17.6). The answer is the one of a fresh run.
+#[test]
+fn a_prompt_longer_than_a_pass_is_read_in_passes_of_equal_rows() {
+    let mut rng = Rng(23);
+    let prompt = rng.prompt(150);
+    let shape = |c: &mut SyntheticConfig| {
+        c.own_rows = 16;
+        c.pauses_wide_steps = true;
+    };
+    let model = model(Some(CHECKPOINT), shape);
+    let seen: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let observed = seen.clone();
+    let e = engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 4)
+            .with_observer(move |view| observed.lock().unwrap().push(view.rows()))
+    });
+    let done = run_one(&e.rt, request(&prompt, Some(4)));
+    assert_eq!(done.text, fresh_run(shape, &prompt, 4).text);
+    // A paused step runs again with the same rows: each wide step is seen once a piece.
+    let wide: Vec<u32> = seen.lock().unwrap().iter().copied().filter(|r| *r > 16).collect();
+    let (least, most) = (wide.iter().min().copied(), wide.iter().max().copied());
+    assert!(most.zip(least).is_some_and(|(m, l)| m < 64 && m - l <= 1), "{wide:?}");
+    e.consistent();
+}
+
+/// The same prompt on a model whose passes read experts from the drive is cut at the widest
+/// step of 64 rows, the last one shorter: each pass reads the experts its rows pick from the drive, and a short
+/// last one picks fewer (Flash-Next's prompt of 33 678 tokens read 101 GiB from the drive in
+/// passes of 32 768 and 910 rows, 119 GiB in two of 16 839).
+#[test]
+fn a_prompt_whose_passes_read_the_drive_is_cut_at_the_widest_pass() {
+    let mut rng = Rng(23);
+    let prompt = rng.prompt(150);
+    let shape = |c: &mut SyntheticConfig| {
+        c.own_rows = 16;
+        c.pauses_wide_steps = true;
+        c.passes_read_the_drive = true;
+    };
+    let model = model(Some(CHECKPOINT), shape);
+    let seen: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let observed = seen.clone();
+    let e = engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 4)
+            .with_observer(move |view| observed.lock().unwrap().push(view.rows()))
+    });
+    let done = run_one(&e.rt, request(&prompt, Some(4)));
+    assert_eq!(done.text, fresh_run(shape, &prompt, 4).text);
+    let wide: Vec<u32> = seen.lock().unwrap().iter().copied().filter(|r| *r > 16).collect();
+    assert_eq!(wide.iter().max(), Some(&64), "{wide:?}");
+    assert!(wide.iter().any(|r| *r < 64), "{wide:?}");
+    e.consistent();
+}
+
 /// The rows of the prompt in slot `slot` that the steps in `steps` read in pieces: segments
 /// of that slot of more than one row and at most `own` (a generating sequence's rounds have
 /// one row here, `window_rows` being 1).

@@ -370,3 +370,36 @@ Chat requests take the same path (the review's check, `/v1/chat/completions`, on
 about 3800 tokens each, the second sent 1.5 s after the first, the same model and options, one
 session each under the shared quiet lock, load 2.4 and 14.0 at the start): before, 287.0 s and
 249.9 s of prompt eval; after, 24.8 s and 41.5 s.
+
+## Equal passes and the inbox by the cores on Flash-Next (2026-12-15, `model/prompts-2`, #304)
+
+*Measured* (the fix round of `model/prompts-2`: the UD-Q4_K_XL file on the RTX 4070 alone,
+`--devices 0 --context 65536 --ram 16G`, a fresh server and prompt cache each run, a warm prompt
+of 5018 tokens first, 16 tokens written; each table one exclusive hold, A B B A, the load 1.39 to
+1.48 at every start; main is ee121af9; drive is what the process read, in GiB):
+
+| run | 4K (4025 tokens), s | drive | 32K (33 678 tokens), s | drive |
+|---|---:|---:|---:|---:|
+| main, 1 | 45.50 | 57.3 | 89.91 | 101.3 |
+| branch 719bfd55, 1 | 45.49 | 57.6 | 103.72 | 119.1 |
+| branch 719bfd55, 2 | 45.40 | 57.4 | 103.47 | 118.6 |
+| main, 2 | 45.39 | 57.3 | 89.88 | 101.2 |
+
+The inbox by the cores and the guesses after a layer's first micro-batches change nothing at 4K
+(one pass). The equal passes made the 32K prompt 15 % slower: cut in two of 16 839 rows, the second
+pass reads from the drive nearly every expert the first did, where main's second pass of 910 rows
+picked fewer (18 GiB more). On the 35B the tiers hold every expert and the equal passes gain; here
+they cannot. So the conductor now cuts at the widest pass when the model's passes read the drive
+(`Model::passes_read_the_drive`, 50bedc99; the load logs "the tiers lack a place for some
+experts"):
+
+| run | 32K, s | drive |
+|---|---:|---:|
+| main, 1 | 90.85 | 103.0 |
+| branch 50bedc99, 1 | 90.87 | 102.8 |
+| branch 50bedc99, 2 | 90.70 | 102.7 |
+| main, 2 | 90.44 | 102.6 |
+
+The same as main. A 4K prompt on Flash-Next reads 57 GiB from the drive (88 tokens/s): a pass reads
+every expert its rows pick that the tiers do not hold (1584 VRAM slots, 6.4 % of the experts, and
+a RAM tier of 15.7 GiB here).

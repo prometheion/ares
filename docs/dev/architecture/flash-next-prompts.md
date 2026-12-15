@@ -235,7 +235,7 @@ every other request waiting for seconds.
   share the rest when the last would be narrower than 16 rows). For each layer, every micro-batch
   runs the layer up to its router and shared expert, as a step of its own rows would (its record
   and attention plan, made when the pass starts, go to the inbox from a ring of four page-locked
-  buffers); then the layer's routed experts run once for every row (`Misses` over all rows, rounds
+  buffers, `PASS_RING`); then the layer's routed experts run once for every row (`Misses` over all rows, rounds
   over the chunks below); then the next layer. Each micro-batch's K/V and recurrent state of a layer
   are written before the next micro-batch's of that layer and after its own of the layer before, so
   every row sees what a step of all rows would. Only the `red.add` order of the experts' outputs and
@@ -262,7 +262,19 @@ every other request waiting for seconds.
   - The last micro-batch's residual is copied to the own scratch, where the MTP block reads it at the
     next step's start, so no step after the pass reads the loan.
   - The widest pass is what every device's slots can lend for (`pass_span`, the model's
-    `max_rows`), at most `--batch-size` (32 768 by default).
+    `max_rows`), at most `--batch-size` (32 768 by default). A prompt longer than that is read in
+    the fewest passes of equal rows (`Conductor::limits`): 33 689 rows in two of 16 845, not
+    32 768 and 921. The pass of 921 rows brought every expert as a wide one does and held the
+    device for its CPU share (1.9 s of the prompt's 17.6 s on an RTX 4070), and the loan of the
+    wider pass evicted twice the experts (#304, #248;
+    `a_prompt_longer_than_a_pass_is_read_in_passes_of_equal_rows`). Only where the tiers start
+    with a place for every expert of each layer (`places_for_every_expert`, the store's slots in
+    VRAM and RAM): else every pass reads the experts its rows pick from the drive, and the model
+    says so (`Model::passes_read_the_drive`), so the prompt is cut at the widest pass, whose
+    short last pass picks fewer. Flash-Next's 33 678-token prompt on an RTX 4070 at `--ram 16G`
+    read 119 GiB from the drive in two passes of 16 839 rows and took 104 s, against 101 GiB and
+    90 s cut at 32 768 (`a_prompt_whose_passes_read_the_drive_is_cut_at_the_widest_pass`). The
+    load's log names the cut ("the tiers hold a place for every expert" or "lack").
 - *Interruptible.* Before every micro-batch but a step's first, the pass may **pause**
   (`DeviceModel::paused`, `StepOutput::paused`): when the engine was asked something since the
   conductor last took its commands (`StepContext::asks`, raised on every request and cancellation),
@@ -308,9 +320,16 @@ every other request waiting for seconds.
   mixed input to the host where they lie among the pass's rows, the misses are split between the CPU
   and the link from the pass's picks as a wide step's are, and the CPU's sums go into their chunks'
   rows (`a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses`).
-- *Guesses.* A pass guesses the whole next layer while a layer's micro-batches run ("Guesses in wide
-  steps and passes" in [`experts.md`](experts.md)); it does not run the wide step's next-layer
-  router.
+- *Guesses.* A pass guesses a layer's experts once its first micro-batches are on their way (as many
+  as the ring sends ahead; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
+  does not run the wide step's next-layer router.
+- *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its
+  embeddings go up by a copy kernel (`ares_copy_bytes`) that reads the ring's buffer, mapped for the
+  device. A copy on the link's copy engine queued behind every upload enqueued before it on another
+  stream: guessed before a layer, the uploads held the layer's first inbox back (3.3 ms a layer of
+  a 4K prompt on an RTX 4070, after the last round of the layer before); guessed after its first
+  micro-batches, they held the next one's (#304). Vulkan reads no prompt in passes (its
+  many-row expert kernels are not built); its `copy_bytes` is the plain copy.
 - *Exact?* `a_prompt_read_layer_by_layer_gives_the_reference_answer` (`tests/qwen4exp_runtime.rs`)
   reads a 400-row prompt in micro-batches of 16 and 32 rows (one chunk and several) in every
   placement: the first tokens are the reference's and those of the same prompt in own-row steps.

@@ -376,7 +376,19 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         }
         let mut fetched: Option<Vec<u8>> = None;
         let ngram_at = self.part.ngram_layer();
-        for i in 0..self.part.n_layers() {
+        // A step of few rows: its layers in pieces recorded as CUDA graphs (#219).
+        let recorded = self.part.records_layers(stream, rows);
+        if recorded {
+            for piece in self.part.layer_pieces() {
+                if ngram_at.is_some_and(|at| piece.contains(&at)) && fetched.is_none() {
+                    fetched = Some(self.flow.await_rows()?);
+                }
+                let env = env!(fetched.as_deref(), None);
+                self.flow.enqueue_piece(&mut self.part, self.index, &env, piece)?;
+                self.flow.pump()?;
+            }
+        }
+        for i in (0..self.part.n_layers()).filter(|_| !recorded) {
             if ngram_at == Some(i) && fetched.is_none() {
                 fetched = Some(self.flow.await_rows()?);
             }
@@ -636,5 +648,9 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
         }
         let left = self.flow.lock_feed().store.rows_left();
         out.extend((0..32).filter(|row| left >> row & 1 != 0));
+    }
+
+    fn graph_counts(&self) -> ares_runtime::GraphCounts {
+        self.part.graph_counts()
     }
 }

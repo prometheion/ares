@@ -51,7 +51,8 @@ pub use harness::{GraphProbe, Harness};
 pub use part::{
     CopyTimes, Exchange, MTP_KV, MtpBytes, MtpChain, MtpStep, MtpTimes, Options, PAGE_ENTRY,
     PHASES, Part, PartSetup, Phase, Profile, StepEnv, TAILS_PER_SLOT, attention_state_bytes,
-    checkpoint_bytes, exact_bytes, page_bytes, partial_state_bytes, state_slot_bytes,
+    checkpoint_bytes, exact_bytes, page_bytes, page_parts, partial_state_bytes, state_slot_bytes,
+    vram_page_bytes,
 };
 pub use placement::{BlockSlice, DevicePlan, DraftPlan, Placement, PlacementError};
 pub use plan::{Estimate, Footprint, Whole, attention_by_room, fit_shares, heads_for_context};

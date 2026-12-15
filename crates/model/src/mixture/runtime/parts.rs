@@ -33,7 +33,7 @@ use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
 use super::{Qwen4Exp, pass, widest_rows};
-use crate::blocks::far::{FarPool, FarTotals};
+use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
@@ -551,6 +551,25 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         for (d, kept) in build.kept.iter().enumerate().take(n) {
             store.keep_for_loans(d, kept);
         }
+        // Where the tiers lack a place for some expert a pass reads the drive, and the
+        // conductor cuts a long prompt at the widest pass rather than in equal ones.
+        let layers: Vec<usize> = layout.model_layers().collect();
+        let n_experts = c.experts().count as u32;
+        let placed = super::places_for_every_expert(&layers, layout.per_layer, n_experts, |at| {
+            store.slots(at)
+        });
+        let _ = self.drive_passes.set(!placed);
+        if let Some(log) = &self.log
+            && build.pass_rows > 0
+        {
+            log(if placed {
+                "the tiers hold a place for every expert: a prompt longer than a pass is read in \
+                 passes of equal rows"
+            } else {
+                "the tiers lack a place for some experts: a prompt longer than a pass is read in \
+                 the widest passes, the last one short"
+            });
+        }
         for d in 0..n {
             let PartPlan { first, shares, .. } = self.placement.part(c, d);
             let layers = first..first + shares.len();
@@ -612,7 +631,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             lent_at: build.lent_at.clone(),
             pass_rows: build.pass_rows,
             pass_sizes: std::mem::take(&mut build.pass_sizes),
-            far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
+            far: FarPools::new(
+                build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
+                ram.clone(),
+            ),
             far_totals: build.far_totals.iter().flatten().cloned().collect(),
             ordinals,
             log: self.log.clone(),

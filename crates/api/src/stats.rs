@@ -53,6 +53,9 @@ pub struct ExpertStats {
     /// VRAM holds among them), over the model's layers.
     pub vram_experts: u64,
     pub ram_experts: u64,
+    /// Experts that neither VRAM nor the RAM tier holds now, over the model's layers: a pick
+    /// of one reads the drive.
+    pub outside_experts: u64,
     /// The experts the model has over its layers (layers times experts of a layer), what
     /// `vram_experts` and `ram_experts` are shares of; 0 for a model without experts.
     pub total_experts: u64,

@@ -760,6 +760,18 @@ pub trait Model: Send + Sync + 'static {
         false
     }
 
+    /// Whether a step of one prompt wider than [`Model::own_rows`] reads weights from the
+    /// drive: the tiers in VRAM and RAM lack a place for some expert. Each such step then
+    /// reads every expert its rows pick that no tier holds, so the conductor cuts a prompt
+    /// longer than a step at the widest step, and the last step's few rows pick fewer
+    /// experts; where every expert has a place it reads the prompt in steps of equal rows
+    /// (Flash-Next's prompt of 33 678 tokens on an RTX 4070 read 101 GiB from the drive in
+    /// steps of 32 768 and 910 rows and took 90 s, in two of 16 839 rows 119 GiB and 104 s).
+    /// The default reads nothing from the drive.
+    fn passes_read_the_drive(&self) -> bool {
+        false
+    }
+
     /// The page-locked RAM the model's device parts hold besides what the
     /// runtime books for the step record and the read-back (the buffers a
     /// step needs, whatever the cache of checkpoints or a tier of experts
@@ -898,6 +910,17 @@ pub trait Model: Send + Sync + 'static {
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         let _ = live;
         Ok(0)
+    }
+
+    /// [`Model::make_room`] once the prompt cache has given up all it can now and the RAM
+    /// limit still lacks room: the elastic users above the prompt cache give past their
+    /// allowances too (the tier of experts down to its floor), since the K and V of running
+    /// sequences rank above them. Their allowances leave the prompt cache its floor, and what
+    /// the cache holds above it may be in a transfer or with the writer for a while (#258).
+    /// Returns the bytes still lacking; the conductor then ends a request. By default what
+    /// [`Model::make_room`] does.
+    fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
+        self.make_room(live)
     }
 
     /// The step of `record` is about to be handed to the devices: the place

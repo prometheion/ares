@@ -1665,6 +1665,22 @@ impl Conductor {
             };
         if pass {
             limits = wide;
+            // A prompt longer than a pass is read in the fewest passes of equal rows: cut at
+            // the widest, its last pass could be a few hundred rows, which bring every expert
+            // as a wide one does for the CPU's share and the link to compute in a few rows
+            // each (#304: 921 rows after 32 768 took 1.9 s of a 33 689-row prompt's 17.6 s
+            // on an RTX 4070). Not where a pass reads experts from the drive: a short last
+            // pass then reads fewer ([`Model::passes_read_the_drive`]).
+            let tokens = self.requests.iter().find_map(|r| match r.want {
+                Want::Prefill { tokens } if !self.model.passes_read_the_drive() => Some(tokens),
+                Want::Prefill { .. } | Want::Window { .. } => None,
+            });
+            if let Some(tokens) = tokens {
+                let even = tokens.div_ceil(tokens.div_ceil(wide_rows.max(1)));
+                limits.max_rows = even.min(wide_rows);
+                limits.shared_rows = limits.max_rows;
+                limits.prefill_rows_with_windows = limits.max_rows;
+            }
         } else if let Turn::Piece { .. } = turn
             && wide_rows > piece
             && self.model.pauses_wide_steps()

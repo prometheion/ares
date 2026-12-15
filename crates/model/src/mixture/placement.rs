@@ -61,6 +61,11 @@ pub struct DeviceMemory<C = ares_cuda::PlanConfig> {
     /// How the device's attention planner cuts a step (`MixtureGpu::frame_plan`): it bounds
     /// the partial states, and with them the scratch, of a part's frame there.
     pub plan: C,
+    /// What the experts' owners of devices that share every layer are divided by in place of
+    /// `budget`: the budget the device would give if nothing else held any of its memory
+    /// (`ares_gpu::Device::room_of_whole`, less the same headroom), which does not move
+    /// between two loads as the free memory does (#167). `None`: the budget.
+    pub share_basis: Option<u64>,
 }
 
 impl DeviceMemory {
@@ -68,7 +73,16 @@ impl DeviceMemory {
     /// `budget` bytes.
     pub fn cuda(budget: u64, multiprocessors: u32) -> Self {
         let plan = super::part::frame_plan_config(multiprocessors);
-        Self { budget, multiprocessors, plan }
+        Self { budget, multiprocessors, plan, share_basis: None }
+    }
+}
+
+impl<C> DeviceMemory<C> {
+    /// The memory with `basis` as what the experts' owners are divided by
+    /// ([`DeviceMemory::share_basis`]).
+    pub fn with_share_basis(mut self, basis: u64) -> Self {
+        self.share_basis = Some(basis);
+        self
     }
 }
 
@@ -338,6 +352,8 @@ impl Placement {
         let all_experts: u64 =
             (0..c.n_layer).map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
         let mut plans = Vec::with_capacity(n);
+        // Per device the room its share of the experts is figured from.
+        let mut share_room = Vec::with_capacity(n);
         for (device, memory) in devices.iter().enumerate() {
             let role = if device == choice.mixer { Role::Mixer } else { Role::Worker };
             let shape = PartShape {
@@ -375,14 +391,17 @@ impl Placement {
                 slots: left,
                 experts: 0,
             });
+            share_room.push(memory.share_basis.map_or(left, |basis| basis.saturating_sub(fixed)));
         }
         // A device owns the share of the experts that its slots are of all
         // slots; with more room than experts, every expert has a slot. The
-        // share is taken in steps of `SHARE_STEPS`: the room follows the free
-        // VRAM at load, which moves by megabytes between two loads, and an
-        // expert whose point lay at the edge of the shares changed owner and was
-        // summed into the other partial (GitHub issue #167).
-        let room: u64 = plans.iter().map(|p| p.slots).sum();
+        // slots follow the free VRAM at load, which moves by megabytes between
+        // two loads, and an expert whose point lay at the edge of the shares
+        // changed owner and was summed into the other partial (GitHub issue
+        // #167). So the share is figured from the room the device would have
+        // if nothing else held its memory (`share_basis`, where the caller
+        // gives it), and taken in steps of `SHARE_STEPS`.
+        let room: u64 = share_room.iter().sum();
         let mut expert_share = Vec::with_capacity(n);
         let mut given = 0.0;
         for (device, plan) in plans.iter_mut().enumerate() {
@@ -390,8 +409,11 @@ impl Placement {
             let share = if device + 1 == n {
                 1.0 - given
             } else {
-                let share =
-                    if room == 0 { 1.0 / n as f64 } else { plan.slots as f64 / room as f64 };
+                let share = if room == 0 {
+                    1.0 / n as f64
+                } else {
+                    share_room[device] as f64 / room as f64
+                };
                 ((share * SHARE_STEPS).round() / SHARE_STEPS).min(1.0 - given)
             };
             given += share;
@@ -772,6 +794,7 @@ pub(super) fn choose<B: MixtureGpu>(
             budget: free.saturating_sub(opts.headroom),
             multiprocessors: B::multiprocessors(device),
             plan: B::frame_plan(device)?,
+            share_basis: Some(device.room_of_whole()?.saturating_sub(opts.headroom)),
         });
     }
     let fused = || reads_fused(c, w);
@@ -930,6 +953,36 @@ mod tests {
         let share = &a.tensor.as_ref().unwrap().expert_share;
         assert!((share[0] + share[1] - 1.0).abs() < 1e-12, "{share:?}");
         assert!(share[0] > 0.5, "the device with more room owns more: {share:?}");
+
+        // Steps alone do not hold at the edge of a step: a megabyte more free moves the share
+        // by a step there. Divided by what the devices would give with nothing else on them
+        // (the same at every load), the shares and owners are those of the same basis.
+        let shares = |budgets: [u64; 2], basis: Option<[u64; 2]>| {
+            let memory: Vec<DeviceMemory> = (0..2)
+                .map(|d| {
+                    let memory = DeviceMemory::cuda(budgets[d], 46);
+                    match basis {
+                        Some(basis) => memory.with_share_basis(basis[d]),
+                        None => memory,
+                    }
+                })
+                .collect();
+            let placement =
+                Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+            let owners = placement.owners(&c);
+            (placement.tensor.unwrap().expert_share, owners)
+        };
+        let edge = (9_000..10_000)
+            .map(|free| [11_000 * mib, free * mib])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| shares(pair[0], None) != shares(pair[1], None))
+            .map(|pair| (pair[0], pair[1]))
+            .expect("a megabyte that moves the share by a step");
+        let basis = Some([12_000 * mib, 12_000 * mib]);
+        let (before, after) = (shares(edge.0, basis), shares(edge.1, basis));
+        assert_eq!(before, after, "{edge:?}");
+        assert_eq!(before, shares([6_000 * mib, 7_000 * mib], basis));
     }
 
     fn small(name: &str) -> (Gguf, Config) {
@@ -1239,7 +1292,7 @@ mod tests {
         let opts = Options { max_slots: 2, max_rows: 8, cells: 4096, ..Options::default() };
         let budget = 8u64 << 30;
         let vulkan = ares_vulkan::PlanConfig::new(3 * 184, 16);
-        let memory = [DeviceMemory { budget, multiprocessors: 0, plan: vulkan }];
+        let memory = [DeviceMemory { budget, multiprocessors: 0, plan: vulkan, share_basis: None }];
         let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
         let shape = PartShape::whole(&c, 0..c.n_layer, true);
         let part = Frame::new_for(&c, &opts, &shape, 0, &[], vulkan).unwrap();

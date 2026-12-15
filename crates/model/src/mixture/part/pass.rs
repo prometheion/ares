@@ -56,8 +56,9 @@ pub fn chunk_rows(own: u32) -> u32 {
     CHUNK_ROWS.min(CHUNK_MICRO * own.max(1))
 }
 
-/// Page-locked buffers the inbox of a micro-batch is sent from, in turn.
-const RING: usize = 4;
+/// Page-locked buffers the inbox of a micro-batch is sent from, in turn: the host sends this
+/// many micro-batches of a layer ahead of the device.
+pub const PASS_RING: usize = 4;
 
 /// The fewest rows of a micro-batch: more than the decode kernels take, so that every
 /// micro-batch runs on the many-row kernels.
@@ -348,7 +349,7 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     /// The micro-batch that runs, while one does.
     running: Option<usize>,
     /// Page-locked buffers the inbox is sent from, each with the event behind its copy.
-    ring: Vec<(B::PinnedBuffer, B::Event)>,
+    ring: Vec<(B::PinnedBuffer, DevicePtr, B::Event)>,
     ring_at: usize,
     /// The buffer of the ring the running micro-batch was sent from.
     pub(super) host: Option<usize>,
@@ -377,12 +378,12 @@ impl<B: MixtureGpu> Part<B> {
         if self.pass.is_some() || !self.pass_ring.is_empty() {
             return Ok(());
         }
-        self.pass_ring = (0..RING)
+        // Mapped for the device: the inbox goes up by the device's cores reading it
+        // (`pass_enter`).
+        self.pass_ring = (0..PASS_RING)
             .map(|_| {
-                Ok((
-                    B::PinnedBuffer::new(&self.device, self.f.inbox.host_len as usize)?,
-                    B::Event::new(&self.device)?,
-                ))
+                let (buffer, at) = B::mapped_pinned(&self.device, self.f.inbox.host_len as usize)?;
+                Ok((buffer, at, B::Event::new(&self.device)?))
             })
             .collect::<Result<_, ModelError>>()?;
         Ok(())
@@ -643,7 +644,7 @@ impl<B: MixtureGpu> Part<B> {
     /// which then never comes.
     pub fn pass_inbox_read(&self) -> Option<&B::Event> {
         let state = self.pass.as_ref()?;
-        state.ring.get(state.ring_at).map(|(_, event)| event)
+        state.ring.get(state.ring_at).map(|(_, _, event)| event)
     }
 
     /// Ends micro-batch `m` after the part's last layer: writes the last layer's output to
@@ -696,8 +697,9 @@ impl<B: MixtureGpu> Part<B> {
         let k = state.ring_at;
         state.ring_at = (k + 1) % state.ring.len();
         state.host = Some(k);
-        state.ring[k].1.synchronize()?;
+        state.ring[k].2.synchronize()?;
         let host = state.ring[k].0.as_mut_ptr();
+        let mapped = state.ring[k].1;
         self.pending = state.pending[m].take();
         self.flipped = false;
         std::mem::swap(&mut self.plan, &mut plan.0);
@@ -740,12 +742,17 @@ impl<B: MixtureGpu> Part<B> {
                 sent = ib.hands + bytes.len() as u64;
             }
         }
-        // SAFETY: the inbox holds the sections; the pinned buffer stays unchanged until its
-        // event says the copy has run.
+        // The device's cores read the inbox from the buffer, mapped for the device: a copy
+        // over the link's copy engine queued behind the experts a guess uploads on another
+        // stream meanwhile, and the micro-batch waited for all of them (3.4 to 4.1 ms a layer
+        // of a 4K prompt on an RTX 4070, #304).
+        // SAFETY: the inbox holds the sections, and the buffer at `mapped` is the one at
+        // `host`; it stays unchanged until its event says the micro-batch has run.
         unsafe {
-            stream.copy_from_host(
+            self.kernels.copy_bytes(
+                stream,
                 self.inbox_at(ib.record),
-                host.add(ib.record as usize).cast_const(),
+                mapped.offset(ib.record),
                 (sent - ib.record) as usize,
             )?;
         }
@@ -783,7 +790,15 @@ impl<B: MixtureGpu> Part<B> {
         // goes on with a paused pass stages them again).
         unsafe {
             let (at, x) = (self.inbox_at(ib.rows), self.inbox_at(ib.x));
-            stream.copy_from_host(at, host.add(ib.rows as usize).cast_const(), bytes)?;
+            // By the device's cores, as the inbox (`pass_enter`).
+            match self.staging_mapped() {
+                Some(mapped) => {
+                    self.kernels.copy_bytes(stream, at, mapped.offset(ib.rows), bytes)?
+                }
+                None => {
+                    stream.copy_from_host(at, host.add(ib.rows as usize).cast_const(), bytes)?
+                }
+            }
             let source = crate::blocks::rows::source(&table.shape(), ares_gpu::KeptRows::NONE, at);
             self.layers.embed_gather(stream, self.inbox_at(ib.record), dims, &source, x)?;
             // Rows another source computed (an image's) go over theirs.
@@ -817,10 +832,16 @@ impl<B: MixtureGpu> Part<B> {
             state.redirects.clear();
             state.running = None;
             if let Some(k) = state.host.take() {
-                state.ring[k].1.record(stream)?;
+                state.ring[k].2.record(stream)?;
             }
         }
         Ok(())
+    }
+
+    /// The address the device reads the buffer of [`Part::staging_host`] at, while a pass
+    /// runs a micro-batch (its ring's buffers are mapped for the device).
+    pub(super) fn staging_mapped(&self) -> Option<DevicePtr> {
+        self.pass.as_ref().and_then(|p| p.host.map(|k| p.ring[k].1))
     }
 
     /// The page-locked buffer the running micro-batch's inbox is sent from, while a pass

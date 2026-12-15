@@ -14,7 +14,7 @@ memory back in time when another program grows, with or without a named limit.
 | User | Kind | When memory is short |
 | --- | --- | --- |
 | What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (two checkpoint places, and with `--cache` 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
-| K and V of running sequences beyond VRAM (a mixture: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
+| K and V of running sequences beyond VRAM (a mixture and a dense Qwen4: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
 | K and V beyond VRAM of the one conversation used last, once its request is over (#246) | Above the tier | The tier gives way for it. Only a running sequence takes it ("Room before a step"). |
 | RAM tier of MoE experts | Elastic, highest | Gets all that is not required, as far as it can use it and as far as its slots spare a step more per byte than the prompt cache's pages (below). Shrinks last: only when the prompt cache has nothing left in RAM. |
 | Staging of experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up. |
@@ -130,7 +130,11 @@ experts of an 82 GB file on a QLC drive, which every pass of a prompt read again
 
 ## Room before a step
 
-`conductor/room.rs`, `Model::make_room`, `Flow::make_room`.
+`conductor/room.rs`, `Model::make_room`, `FarPools::make_room` (`blocks/far/pools.rs`), which
+both pipelines drive: the mixture's tier of experts gives way through `Flow`'s `Yield`; a dense
+model has no tier (`NoTier`). `NoTier` waits 20 ms between the tries of `FarPools::before_step`
+only; `make_room` answers at once, since the conductor asks again after the prompt cache gave
+way.
 
 1. Before the conductor writes a step, it hands the model the pool pages in use (held by a
    sequence or by the prompt cache).
@@ -143,11 +147,23 @@ experts of an 82 GB file on a QLC drive, which every pass of a prompt read again
    drive has first, then RAM, then far pages unwritten, the kept conversation's last; then its
    pages in RAM and its checkpoints down to the floor (`Cache::give_way`, #331). It unlocks every
    chunk of places that holds no checkpoint any more (`PinnedRam::release_unused_checkpoints`).
-4. The model is asked again. When nothing more can go, the request that holds the most pages
-   beyond VRAM ends (the step's prompts first) with an error that says what was short
-   (`EngineError::NoMemory`, HTTP 507 `insufficient_memory`). The step runs without it.
+4. The model is asked again. When the prompt cache had nothing more to give, the model is
+   asked past its allowances (`Model::make_room_past_allowances`, `Flow::make_room(live, past)`):
+   the tier aims at what it holds less what the K and V lack (`tier_target` in `TierYield`, the
+   mixture's `Yield` of `FarPools`), down to its floor. The allowances leave the cache its floor,
+   and what the cache holds above it may not go at once (a place in a transfer or with the
+   writer); until 2026-12-15 a request of 338K tokens on the 35B ended with 507 for 1.1 MiB
+   while the tier held 14.4 GiB above a floor of 48.6 MiB (#258). The tier takes its allowance
+   again when the cache has given its surplus back.
+5. When nothing more can go, the request that holds the most pages beyond VRAM ends (the step's
+   prompts first) with an error that says what was short (`EngineError::NoMemory`, HTTP 507
+   `insufficient_memory`). The step runs without it. When the wait for room ends and the tier
+   has not settled (it gave nothing although it holds more than its allowance, or it gave
+   pieces but not enough), the log says how many pieces it gave and what held it
+   (`ExpertStore::ram_held_by`: a step running, reads from the file, copies to the devices,
+   CPU jobs, a busy transit, or no piece it can give).
 
-`Flow::before_step` still locks what a record names, for steps the conductor writes without
+`FarPools::before_step` still locks what a record names, for steps the conductor writes without
 planning (the warm-up), and fails the step when it cannot.
 
 Rules that keep this from standing still:
@@ -397,9 +413,9 @@ Consequences:
 
 - What a step needs locked is locked before it is handed over, on the conductor's thread: the
   chunks of the places the record's copies and saves use (`PinnedRam::hold_places`, also before
-  a transfer that brings checkpoints in), and in a mixture the pieces of the far pools the
-  record's tables name and a piece more of the tier when it may hold more
-  (`Model::before_step`, `Flow::before_step`). A wrapper of a model must pass the hook on; a
+  a transfer that brings checkpoints in), the pieces of the far pools the record's tables name
+  (`Model::before_step`, `FarPools::before_step`), and in a mixture a piece more of the tier when
+  it may hold more (`Flow::before_step`). A wrapper of a model must pass the hook on; a
   step with far pools that was not prepared so fails.
 - The buffers a prompt read layer by layer reads its picks into and sends its inbox from are
   taken when a part is opened.

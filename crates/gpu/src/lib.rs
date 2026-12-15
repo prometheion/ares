@@ -288,6 +288,13 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     /// cap where the server set one (`ares_cuda::Device::room`; on Vulkan the free memory, as
     /// `VK_EXT_memory_budget` reports it).
     fn room(&self) -> Result<u64>;
+    /// What [`Device::room`] would be if nothing else held any of the device's memory: the
+    /// whole memory, less the reserve or under the cap. It does not move between two loads,
+    /// so a division of work by it (the experts' owners of devices that share every layer)
+    /// is the same at every load. By default the whole memory.
+    fn room_of_whole(&self) -> Result<u64> {
+        Ok(self.mem_info()?.1)
+    }
     /// The device for the books of page-locked host memory.
     fn host(&self) -> HostDevice;
     /// The bytes of the device's last-level cache as the driver reports it; 0 where it does
@@ -411,6 +418,12 @@ pub trait Event<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     /// An event that also takes the time it is reached.
     fn timed(device: &B::Device) -> Result<Self>;
     fn record(&self, stream: &B::Stream) -> Result<()>;
+    /// [`Event::record`] on a stream that may be recording a CUDA graph: the graph records the
+    /// event each time it runs, so that the host and other streams can wait for that point of
+    /// it (`ares_cuda::Event::record_in_graph`). Elsewhere a record like any other.
+    fn record_in_graph(&self, stream: &B::Stream) -> Result<()> {
+        self.record(stream)
+    }
     fn is_done(&self) -> Result<bool>;
     fn synchronize(&self) -> Result<()>;
     /// Milliseconds from `start` to this event, both timed and reached.

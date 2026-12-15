@@ -104,8 +104,10 @@ fn a_dense_file_of_the_architecture_goes_to_the_dense_load_which_refuses_by_name
         stderr
     };
     // The dense load's check names its kind of model (its MTP block drafts since chunk G2, so
-    // `--drafters mtp` is no longer refused here).
-    refused(&["--mmproj", "tower.gguf"], "--mmproj: a dense qwen4exp model takes no image tower");
+    // `--drafters mtp` is no longer refused here). It reads images since #321: the file named
+    // by `--mmproj` is opened and checked as a projector.
+    let stderr = refused(&["--mmproj", path], "the file is not a projector");
+    assert!(!stderr.contains("takes no image tower"), "{stderr}");
     refused(&["--expert-prune", "similar:8"], "it has no mixture of experts");
 }
 
