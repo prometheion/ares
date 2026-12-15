@@ -1591,7 +1591,9 @@ mod tests {
         let config = planned::<Architecture>(&gguf).unwrap();
         let options = LoadOptions::new("dense.gguf");
         let asked = Asked::read::<Architecture>(&gguf, &config, &options, false, &QWEN4_DENSE);
-        let part = asked.unwrap().part_options(&options).unwrap();
+        // Without the MTP block's drafts, whose head keeps every row of this small vocabulary on
+        // the device, the host stages the table's rows: the table lies in page-locked RAM.
+        let part = Options { mtp: false, ..asked.unwrap().part_options(&options).unwrap() };
         let plan = Planning {
             estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
             part: &part,
