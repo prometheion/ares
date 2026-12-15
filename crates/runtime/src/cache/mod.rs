@@ -800,9 +800,12 @@ impl Cache {
     /// drive lacks is written ahead first ([`Cache::write_far_ahead`]) and goes once it is
     /// there, as a page that only RAM holds does (#331: given up unwritten, an older
     /// conversation came back from the drive without its far pages, though the drive had room).
-    fn evict_far_unkept(&mut self, pool: &mut PagePool) -> bool {
+    ///
+    /// `free` is [`Cache::far_free`] as the trim began: giving a page up changes no other
+    /// page's due state, so the set is made once for every page a trim gives up (review 4: made
+    /// for each, a trim that gave up n far pages walked the index n times).
+    fn evict_far_unkept(&mut self, pool: &mut PagePool, free: &HashSet<ChainHash>) -> bool {
         let newest = std::mem::take(&mut self.far_newest);
-        let free = self.far_free(pool);
         let went = self
             .evict_far_where(pool, |page, hash| !newest.contains(&page) && free.contains(&hash));
         self.far_newest = newest;
@@ -843,26 +846,24 @@ impl Cache {
     /// The bytes of the far pages not kept above the tier that only the index holds and that
     /// are due on the drive ([`Cache::far_due`]), and of those the writer has and has not
     /// stored yet. Both go once they are written; until then they count as going, as what only
-    /// RAM holds does while the writer has it.
+    /// RAM holds does while the writer has it. Only those the far eviction reaches count, in
+    /// the order the write-ahead takes them ([`Cache::write_far_ahead`]): a far page behind a
+    /// near one (a text whose later pages were near ones that came free) or a kept one is not
+    /// written ahead and does not go (review 1 of the ssdwrites lane: counted as going, it was
+    /// never written, and the cache stayed busy and above its allowance for good).
     pub(super) fn far_waiting(&self, pool: &PagePool) -> (u64, u64) {
         let Some(far) = self.far else { return (0, 0) };
         let Some(ssd) = self.ssd.as_ref().filter(|_| !self.draining) else { return (0, 0) };
-        let only_index = |page: PageId| pool.refcount(page) == 1 && pool.is_cached(page);
-        let (mut due, mut queued) = (0, 0);
-        for page in self.index.each_page() {
-            if page.page.0 < far.first
-                || !only_index(page.page)
-                || self.far_newest.contains(&page.page)
-            {
-                continue;
-            }
-            if self.far_due(&page) {
-                due += far.page_bytes;
-            } else if ssd.queued.contains(&(Kind::Page, page.hash)) {
-                queued += far.page_bytes;
-            }
-        }
-        (due, queued)
+        let queued = |page: &CachedPage| ssd.queued.contains(&(Kind::Page, page.hash));
+        let order = self.index.eviction_order(
+            pool,
+            |page, _| page.0 >= far.first && !self.far_newest.contains(&page),
+            |page| queued(page) || self.far_due(page),
+            usize::MAX,
+        );
+        let queued = order.iter().filter(|page| queued(page)).count() as u64;
+        let due = order.len() as u64 - queued;
+        (due * far.page_bytes, queued * far.page_bytes)
     }
 
     /// Writes ahead the far pages only the index holds that are due on the drive

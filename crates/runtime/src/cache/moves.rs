@@ -387,7 +387,10 @@ impl Cache {
         }
         let target = self.allowance();
         // Far pages that go for nothing first: one the drive lacks waits for it (below).
-        while self.held() > target && self.far_held > 0 && self.evict_far_unkept(pool) {}
+        if self.held() > target && self.far_held > 0 {
+            let free = self.far_free(pool);
+            while self.held() > target && self.far_held > 0 && self.evict_far_unkept(pool, &free) {}
+        }
         // The far pages the cut left beyond the deepest checkpoint it kept lead nowhere.
         if self.far_held > 0 && self.evict_dead_far(pool, exec) {
             self.count_far(pool);

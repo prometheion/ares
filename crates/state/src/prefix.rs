@@ -1144,7 +1144,9 @@ impl PrefixIndex {
     /// The pages [`PrefixIndex::evict_where`] would give up one after the other with `which`,
     /// as far as the first `limit` of them that `wanted` takes, without giving any up: the
     /// ends of chains first, a page once every page and tail after it would have gone. Tails
-    /// go in that order too but are not returned. Every cached page is visited at most once.
+    /// go in that order too but are not returned. Every cached page is visited at most once, and
+    /// a leaf `which` does not take is not looked at again: it stays, and so does every page
+    /// before it.
     pub fn eviction_order(
         &self,
         pool: &PagePool,
@@ -1156,15 +1158,17 @@ impl PrefixIndex {
         let mut gone: HashMap<ChainHash, u32> = HashMap::new();
         let mut order = Vec::new();
         while order.len() < limit {
-            let next = leaves.iter().find(|(_, _, hash)| match self.entries.get(hash) {
-                Some(entry) => pool.refcount(entry.page) == 1 && which(entry.page, *hash),
-                None => self
-                    .tail_page(*hash)
-                    .is_some_and(|page| pool.refcount(page) == 1 && which(page, *hash)),
-            });
-            let Some(&key) = next else { break };
-            leaves.remove(&key);
+            let Some(key) = leaves.pop_first() else { break };
             let hash = key.2;
+            let taken = match self.entries.get(&hash) {
+                Some(entry) => pool.refcount(entry.page) == 1 && which(entry.page, hash),
+                None => self
+                    .tail_page(hash)
+                    .is_some_and(|page| pool.refcount(page) == 1 && which(page, hash)),
+            };
+            if !taken {
+                continue;
+            }
             let parent = match self.entries.get(&hash) {
                 Some(entry) => {
                     let page = CachedPage {
@@ -1391,6 +1395,10 @@ mod tests {
         let which = |page: PageId, _| page != a_pages[1];
         let order = pages(index.eviction_order(&pool, which, |_| true, 8));
         assert_eq!(order, [a_pages[2], b_pages[1], b_pages[0]]);
+        // A leaf it does not take is passed over, and what comes after it in the order goes.
+        let which = |page: PageId, _| page != a_pages[2];
+        let order = pages(index.eviction_order(&pool, which, |_| true, 8));
+        assert_eq!(order, [b_pages[1], b_pages[0]]);
         // And it is what evict does.
         let given: Vec<PageId> =
             std::iter::from_fn(|| index.evict(&mut pool).map(|e| e.page)).collect();

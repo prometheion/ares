@@ -1783,3 +1783,41 @@ fn a_run_from_the_drive_ends_at_a_page_whose_parent_left_the_index() {
     assert!(f.cache.ssd.as_ref().unwrap().test_failed(id));
     again.release(&mut f.pool);
 }
+
+#[test]
+fn far_pages_behind_a_near_page_do_not_keep_the_cache_busy() {
+    // Review 1 of the ssdwrites lane: the trim counted the due far pages of a text whose last
+    // page is near as going, though neither the write-ahead nor the far eviction passes a near
+    // page; they were never written, and the cache stayed busy and above its allowance.
+    // Pages 0..6 are near, 6.. far.
+    let mut f = Following::with("far-behind-near", true, STATE + RESERVE * PAGE);
+    f.cache.far = Some(FarPages { first: 6, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    // A holder takes the near pages 3, 4, 5 and is never published.
+    let mut holder = Sequence::new();
+    holder.append(&mut f.pool, 12).unwrap();
+    // Text X gets far pages while the near ones are taken ...
+    let tokens: Vec<u64> = (0..68).map(|t| 777_000 + t).collect();
+    let mut chain = f.cache.chain(&tokens);
+    let mut x = Sequence::new();
+    x.append(&mut f.pool, 64).unwrap();
+    holder.release(&mut f.pool);
+    // ... and its last page is near: the near pages came free meanwhile.
+    x.append(&mut f.pool, 4).unwrap();
+    let pages = x.pages().to_vec();
+    assert!(pages[..pages.len() - 1].iter().all(|page| page.0 >= 6) && pages.last().unwrap().0 < 6);
+    f.cache.index.publish(&mut f.pool, &mut x, &mut chain, &tokens, 68, Priority::NORMAL);
+    x.release(&mut f.pool);
+    // Newer texts, the last kept above the tier.
+    for i in 50..52 {
+        f.text(i);
+    }
+    for _ in 0..50 {
+        f.trimmed(&mut devices);
+        f.pumped(&mut devices);
+        f.written();
+    }
+    assert_eq!(f.cache.far_waiting(&f.pool).0, 0, "nothing the trim can take waits for the drive");
+    assert!(!f.cache.busy(), "the cache stays busy for nothing");
+    assert!(pages.iter().all(|page| f.pool.refcount(*page) == 1), "X's pages stay where they are");
+}

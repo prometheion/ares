@@ -74,8 +74,9 @@ only at its floor; an older conversation lost its history while the drive had ro
   taking room: the next request takes them then. What stays is written when the engine ends.
 - The trim first evicts far pages that go for nothing (the drive has them, or their text is too
   short to write), then gives up what RAM holds for nothing, then counts the due far pages it
-  still needs gone as going, as it counts dirty RAM pages. The conductor stays busy while any
-  wait.
+  still needs gone as going, as it counts dirty RAM pages: only those the far eviction reaches
+  (`Cache::far_waiting` walks the same order as the write-ahead), so a far page behind a near or
+  a kept one does not count. The conductor stays busy while any wait.
 - `give_way` takes only what the running sequence lacks (`short`), least loss first: far pages of
   other conversations that the drive has, then any that the drive has, then RAM, then the others
   unwritten, the kept conversation last. Before, it took every far page and everything above the
