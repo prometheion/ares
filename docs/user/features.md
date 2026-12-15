@@ -18,6 +18,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | DFlash2 drafts | chains, one card or tensor split | chains, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj` | with `--mmproj` |
+| N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (`--backend vulkan`) | one card; no image tower, no DFlash2 | one card or split by layers, K and V in RAM, steps of up to eight rows, the MTP block; no tensor split, DFlash2 or image tower ([hardware.md](hardware.md#vulkan)) |
 
 ## Speed
@@ -88,6 +89,8 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Watchdog | a step longer than `--watchdog` (600 s) ends its requests with 503, and the server restarts in place |
 | Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go ([options.md](options.md#the-line-of-requests)) |
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
+| Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
+| The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope ([options.md](options.md)) |
 | Version | `ares --version` names the version, the commit and the build day; so do the log's first line and `/props` |
 | Turing on CUDA | a build with `ARES_CUDA_ARCHS=75` runs RTX 20 and GTX 16 cards on CUDA; untested on a real card ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the engine against its CPU reference, fixed benchmarks; a report sent nowhere ([self-check.md](self-check.md)) |

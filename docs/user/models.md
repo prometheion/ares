@@ -80,6 +80,23 @@ other programs keep, or with `--vram`.
     [hardware.md](hardware.md#ssd)).
 - Delete a quant by deleting its files.
 
+### The 35B's n-gram table from another file
+
+The 35B's n-gram table is the largest tensor of the model and the one whose precision can change
+without touching the rest. Unsloth ships it in four types as files of their own (`engram/` of
+its repository: BF16 38.1 GiB, Q8_0 20.3 GiB, Q5_1 14.3 GiB, IQ4_NL 10.7 GiB). With
+`--ngram-table` (`ngram-table =` in a preset) a quant reads one of them in place of its own, and
+its second file, which holds only the table, is not needed:
+
+- `--model qwen4-35b-a3b --quant UD-Q4_K_XL --ngram-table q8_0` fetches the quant's first file
+  and the Q8_0 table, and not the quant's own IQ4_NL table.
+- `--model <FIRST-PART.gguf> --ngram-table <TABLE.gguf>` takes the table from a file; the
+  second part may be missing. A file of unsloth's `engram/` folder (`.gguf_file`) works as it is.
+- The table's own type is used. A table whose rows are not the model's (another width, or fewer
+  rows than the model's hash heads address) is refused by name.
+- A different table is a different model for what Ares keeps of it: the usage profile of the
+  experts, the prompt cache on the SSD and the drafters made for the model are keyed to it.
+
 ## Weight types
 
 All 28 GGUF weight types load, in every tensor:

@@ -84,6 +84,12 @@ pub struct RuntimeConfig {
     /// token every sequence gets in each step of prompt. A prompt that is read
     /// faster is read at the cost of the sequences that generate.
     pub generation_floor: f64,
+    /// The most context one request may hold, prompt and reply together (`--max-request-context`,
+    /// #286): a bound of the server, below what the model and the pool allow and never above.
+    /// A prompt that reaches it is refused ([`ares_api::EngineError::ContextOverflow`] naming
+    /// it), and a reply that reaches it ends with `length`. `None`: a request may hold what the
+    /// model and the pool hold.
+    pub max_request_context: Option<u32>,
     /// How much better than a running request a waiting one's priority must be
     /// for the running one to give way to it: the difference of the two
     /// numbers has to be more than this (10, SGLang's default and rule: a
@@ -155,6 +161,7 @@ impl Default for RuntimeConfig {
             ngram: NgramConfig::default(),
             draft_prior: 0.6,
             generation_floor: 20.0,
+            max_request_context: None,
             priority_gap: 10,
             piece_ms: 500.0,
             starvation_steps: 8,

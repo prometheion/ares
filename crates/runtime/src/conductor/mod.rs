@@ -223,6 +223,7 @@ pub(crate) enum Command {
 /// The conductor's measurements, copied out. The percentiles are computed from
 /// the copy by whoever asked, so that sorting the samples never takes the
 /// conductor's time.
+#[derive(Clone)]
 pub(crate) struct StatsCopy {
     stats: Stats,
     calibration: Option<Calibration>,
@@ -448,7 +449,9 @@ impl Active {
         self.cells.len() >= u64::from(self.known)
     }
 
-    fn usage(&self) -> Usage {
+    /// What the request reports of itself when it ends, in a context of at most `limit` tokens
+    /// ([`Conductor::request_limit`]).
+    fn usage(&self, limit: u32) -> Usage {
         Usage {
             prompt_tokens: self.prompt_len,
             completion_tokens: self.completion,
@@ -459,6 +462,8 @@ impl Active {
             replayed_prompt_tokens: self.progress.replayed(self.replayed),
             prompt_time: self.stop.prompt_time(),
             drafts: Some(self.drafts.clone()),
+            context_limit: limit,
+            context_remaining: limit.saturating_sub(self.tokens.len() as u32),
         }
     }
 
@@ -824,6 +829,10 @@ pub(crate) struct Conductor {
     /// The text of all sequences, which drafts are looked up in.
     corpus: NgramCorpus,
     stats: Stats,
+    /// The statistics as they were when a step began or last looked, for whoever asks while
+    /// a step runs and the conductor cannot answer ([`Conductor::published`]).
+    published: Arc<std::sync::Mutex<Option<StatsCopy>>>,
+    published_at: Option<Instant>,
     step_no: u64,
     after_idle: bool,
     /// When the last device finished the previous step, on the executor's clock.
@@ -939,7 +948,10 @@ impl Conductor {
             image_runs: Vec::new(),
             staged: Vec::new(),
             spec: model.context(),
-            context_length: model.card().context_length,
+            context_length: model
+                .card()
+                .context_length
+                .min(config.max_request_context.unwrap_or(u32::MAX)),
             span: model.attention_span(),
             pool: PagePool::new(config.pages, config.cells_per_page),
             cache: model.prefix_cache().map(|spec| {
@@ -959,6 +971,8 @@ impl Conductor {
             next_seq: 0,
             corpus: NgramCorpus::new(config.ngram),
             stats: Stats::new(exec.devices(), config.stats_window),
+            published: Arc::default(),
+            published_at: None,
             output: StepOutput {
                 paused: false,
                 picks: Vec::with_capacity(max_rows as usize),
@@ -1145,27 +1159,16 @@ impl Conductor {
                 None => {}
             },
             Command::Stats { reset, reply } => {
-                self.stats.counters.device_wakes = self.exec.device_wakes();
-                if let Some(cache) = &mut self.cache {
-                    self.stats.counters.ssd = cache.ssd_counters();
-                    self.stats.counters.ram = cache.ram_counters();
-                    self.stats.counters.cache_transfers = cache.transfer_counters();
-                }
-                let copy = StatsCopy {
-                    stats: self.stats.clone(),
-                    calibration: self.calibration.clone(),
-                    step_ms: self.prices.points().collect(),
-                    chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
-                    pages_free: self.pool.free_pages(),
-                    pages_capacity: self.pool.capacity(),
-                    cached_pages: self.cache.as_ref().map_or(0, |cache| cache.index.len() as u32),
-                    checkpoint_ram: self.exec.checkpoint_ram(),
-                    active: self.active as u32,
-                    waiting: self.waiting.len() as u32,
-                    ssd_problem: self.cache.as_ref().and_then(|cache| cache.ssd_problem.clone()),
-                };
+                let copy = self.stats_copy();
+                // What a monitor is told while the next step runs never goes back behind what
+                // it was told here: a counter that falls reads as a reset (#311).
                 if reset {
                     self.stats.reset();
+                    *self.published.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.published_at = None;
+                } else {
+                    *self.published.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy.clone());
+                    self.published_at = Some(Instant::now());
                 }
                 let _ = reply.send(copy);
             }
@@ -1219,9 +1222,58 @@ impl Conductor {
         self.failure.clone()
     }
 
+    /// The most context one request may hold: the model's, the pool's and the server's bound
+    /// (`RuntimeConfig::max_request_context`), whichever is smallest.
+    fn request_limit(&self) -> u32 {
+        let pool = self.config.pages.saturating_mul(self.config.cells_per_page);
+        self.context_length.min(pool)
+    }
+
     /// When the step in flight began, for the watchdog.
     pub(crate) fn heartbeat(&self) -> Arc<Heartbeat> {
         self.heartbeat.clone()
+    }
+
+    /// The statistics as the conductor last kept them for whoever asks while a step runs
+    /// (`ares_server`'s `/metrics`, #311): it answers its commands between steps, and a long
+    /// prompt's step outlasts a monitor's timeout. [`Conductor::publish`] writes it.
+    pub(crate) fn published(&self) -> Arc<std::sync::Mutex<Option<StatsCopy>>> {
+        self.published.clone()
+    }
+
+    /// A copy of the statistics as they are now.
+    fn stats_copy(&mut self) -> StatsCopy {
+        self.stats.counters.device_wakes = self.exec.device_wakes();
+        if let Some(cache) = &mut self.cache {
+            self.stats.counters.ssd = cache.ssd_counters();
+            self.stats.counters.ram = cache.ram_counters();
+            self.stats.counters.cache_transfers = cache.transfer_counters();
+        }
+        StatsCopy {
+            stats: self.stats.clone(),
+            calibration: self.calibration.clone(),
+            step_ms: self.prices.points().collect(),
+            chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
+            pages_free: self.pool.free_pages(),
+            pages_capacity: self.pool.capacity(),
+            cached_pages: self.cache.as_ref().map_or(0, |cache| cache.index.len() as u32),
+            checkpoint_ram: self.exec.checkpoint_ram(),
+            active: self.active as u32,
+            waiting: self.waiting.len() as u32,
+            ssd_problem: self.cache.as_ref().and_then(|cache| cache.ssd_problem.clone()),
+        }
+    }
+
+    /// Keeps the statistics for those who ask while a step runs, when the copy kept is a
+    /// second old ([`progress::LOOK`]): called before every step and every
+    /// second while it runs, a few hundred microseconds each.
+    pub(super) fn publish_due(&mut self) {
+        if self.published_at.is_some_and(|at| at.elapsed() < progress::LOOK) {
+            return;
+        }
+        let copy = self.stats_copy();
+        *self.published.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
+        self.published_at = Some(Instant::now());
     }
 
     /// One pass of the admission accounting: the pages the parts in

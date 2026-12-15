@@ -941,6 +941,25 @@ impl Frame {
             + self.owner_bytes
             + self.exact_device
             + self.predict_bytes()
+            + self.far_copies_bytes(opts)
+    }
+
+    /// Bytes of the copies in VRAM of the far blocks the steps read (`blocks/far/copies.rs`),
+    /// as the part allocates them where the backend keeps them.
+    pub(crate) fn far_copies_bytes(&self, opts: &Options) -> u64 {
+        match opts.far_copies() {
+            0 => 0,
+            slots => {
+                let geos: Vec<_> =
+                    self.attention.iter().flatten().map(|at| kv_layer(self, at).geo).collect();
+                let far_slots = opts.pages() - opts.near_pages();
+                crate::blocks::far::copies_bytes(
+                    &geos,
+                    far_slots,
+                    slots.max(ares_gpu::FAR_MIN_SLOTS),
+                )
+            }
+        }
     }
 
     /// Bytes of the predictions on the device, as `predict::State::open` allocates them.

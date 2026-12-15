@@ -5,7 +5,8 @@
 //!
 //! A step reads the pooled keys of each attention layer once, and a layer's keys are larger
 //! than an L2 cache at long contexts, so the launches walk `--layers` key pools of their own.
-//! The selection reads the scores the launch before wrote, as in a step. The launches are timed
+//! The selection reads the scores the launch before wrote, as in a step (and uses them up: the
+//! selection alone is timed after an untimed burst of scores). The launches are timed
 //! in bursts back to back on one stream, and the fastest burst counts.
 //!
 //! ```sh
@@ -167,6 +168,13 @@ fn bench(
         let mut best = [f32::INFINITY; 3];
         for round in 0..=ROUNDS {
             for (k, best) in best.iter_mut().enumerate() {
+                // The selection uses its scores up (the chunks of long rows): the layers are
+                // scored again before a burst of selections alone.
+                if k == 1 {
+                    for layer in 0..layers {
+                        launch(1, layer)?;
+                    }
+                }
                 start.record(&stream)?;
                 for layer in 0..layers {
                     launch(k as u32 + 1, layer)?;

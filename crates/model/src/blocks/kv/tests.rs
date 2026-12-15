@@ -318,6 +318,7 @@ impl<'a> Rig<'a> {
                     self.pages.exact(),
                     self.converted.ptr(),
                     DevicePtr::NULL,
+                    DevicePtr::NULL,
                     self.status.ptr(),
                 )
                 .unwrap();
@@ -493,6 +494,8 @@ impl<'a> Rig<'a> {
             exact_pool: self.pages.exact(),
             converted_pool: self.converted.ptr(),
             far_pool: DevicePtr::NULL,
+            far_map: DevicePtr::NULL,
+            far_blocks: DevicePtr::NULL,
             q: q_dev.ptr(),
             gate: None,
             out: out.ptr(),

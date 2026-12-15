@@ -42,17 +42,27 @@ impl Conductor {
             let slot = fault.slot;
             let Some(a) = self.slots[slot as usize].as_mut() else { continue };
             a.emitted.clear();
-            let _ = a.sink.send(Event::Error(EngineError::Internal(format!(
-                "a check found the state of request {}'s sequence wrong in a step, and the \
-                 request ended (the engine goes on): {}",
-                a.id, fault.message
-            ))));
+            let error = match fault.no_memory {
+                true => EngineError::NoMemory(format!(
+                    "request {} ended in a step for lack of memory (the engine goes on): {}",
+                    a.id, fault.message
+                )),
+                false => EngineError::Internal(format!(
+                    "a check found the state of request {}'s sequence wrong in a step, and the \
+                     request ended (the engine goes on): {}",
+                    a.id, fault.message
+                )),
+            };
+            let _ = a.sink.send(Event::Error(error));
             let owner = a.owner;
             if let Some(cache) = &mut self.cache {
                 self.stats.counters.checkpoints_forgotten +=
                     u64::from(cache.forget_slot(slot, owner));
             }
-            self.stats.counters.requests_faulted += 1;
+            match fault.no_memory {
+                true => self.stats.counters.requests_no_memory += 1,
+                false => self.stats.counters.requests_faulted += 1,
+            }
             self.retire_with(slot, FinishReason::Cancelled, false);
         }
     }

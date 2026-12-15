@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ares_core::units::Bytes;
 use ares_gguf::Gguf;
-use ares_hub::{Dir, FetchError, File, Hub, Named, Progress, Quant, Source};
+use ares_hub::{Dir, FetchError, File, Hub, Named, Progress, Quant, Source, TableChoice};
 
 use super::{LoadError, drafters, refuse};
 use crate::names;
@@ -52,7 +52,8 @@ fn model(
             (found.quant, Some(found.why))
         }
     };
-    let (header, bytes) = named.header(quant, false);
+    let choice = names::table_choice(options, named);
+    let (header, bytes) = named.header_with(quant, false, names::table_type(options));
     let hollow = Gguf::hollow(&header, bytes)?;
     drafters::check(&hollow, options)?;
     let view = recommend::view(named, quant, options, &machine)
@@ -77,7 +78,7 @@ fn model(
         dir.keep_recommended(named, quant, why)
             .map_err(|e| refuse(format!("{}: {e}", path.display())))?;
     }
-    let fetched = files(hub, &dir, named, quant, stop);
+    let fetched = files(hub, &dir, named, quant, choice, stop);
     if let (Err(FetchError::Space { .. }), Some(_)) = (&fetched, &why) {
         // Nothing was begun: another directory or more room may make another quant the one.
         let _ = std::fs::remove_file(dir.recommendation(named));
@@ -91,42 +92,61 @@ fn files(
     dir: &Dir,
     named: &'static Named,
     quant: &'static Quant,
+    choice: TableChoice,
     stop: &AtomicBool,
 ) -> Result<(), FetchError> {
+    let wanted = quant.files_with(choice);
+    let bytes = quant.bytes_with(choice);
     tracing::info!(
         "{} {}: {} in {} file{} of {} at {}, sha256 checked, into {}; the model's licence is {} \
          ({}); the model is served when they are there",
         named.title,
         quant.name,
-        Bytes(quant.bytes()),
-        quant.files.len(),
-        if quant.files.len() == 1 { "" } else { "s" },
+        Bytes(bytes),
+        wanted.len(),
+        if wanted.len() == 1 { "" } else { "s" },
         named.source.repository,
         named.source.revision,
         dir.repository(&named.source).display(),
         named.licence.name,
         named.licence.link,
     );
-    if let Some(have) = dir.begun(named, quant) {
+    match choice {
+        TableChoice::Own => {}
+        TableChoice::Listed(table) => tracing::info!(
+            "{} {}: the n-gram table is the {} one ({}), not the quant's own",
+            named.title,
+            quant.name,
+            table.ty,
+            Bytes(table.file.bytes)
+        ),
+        TableChoice::Elsewhere => tracing::info!(
+            "{} {}: the n-gram table is the file --ngram-table names, not the quant's own, which \
+             is not fetched",
+            named.title,
+            quant.name
+        ),
+    }
+    if let Some(have) = dir.begun_of(&named.source, &wanted) {
         tracing::info!(
             "{} {}: continuing at {} of {}",
             named.title,
             quant.name,
             Bytes(have),
-            Bytes(quant.bytes())
+            Bytes(bytes)
         );
     }
-    get(hub, dir, &named.source, quant.files, stop)?;
+    get(hub, dir, &named.source, &wanted, stop)?;
     tracing::info!("{} {}: every file is there and checked", named.title, quant.name);
     Ok(())
 }
 
 /// Fetches files of one repository, with its progress in the log.
-pub(crate) fn get(
+pub(crate) fn get<F: std::borrow::Borrow<File>>(
     hub: &Hub,
     dir: &Dir,
     source: &Source,
-    files: &[File],
+    files: &[F],
     stop: &AtomicBool,
 ) -> Result<(), FetchError> {
     let mut said = Instant::now();
@@ -243,7 +263,7 @@ mod tests {
                 let (file, data) = file(&format!("{name}.gguf"), 3000 + usize::from(seed), seed);
                 let kept: &'static [File] = Box::leak(Box::new([file]));
                 files.push((&kept[0], data));
-                Quant { name, files: kept }
+                Quant { name, files: kept, table: false }
             })
             .collect();
         let drafter = || Single { source: SOURCE, file: file("mtp.gguf", 10, 9).0 };
@@ -258,6 +278,7 @@ mod tests {
             mtp_by_default: true,
             older_mtp: &[],
             dflash: Some(drafter()),
+            tables: &[],
             family: real.family,
             shape: real.shape,
             types: real.types,

@@ -229,6 +229,78 @@ fn opens_split_models_from_any_part() {
     assert!(err.to_string().contains("does not end in"), "{err}");
 }
 
+/// A two-part model whose second part holds only `table`, and a file with another `table`.
+#[test]
+fn a_replacing_file_stands_in_for_the_part_that_held_only_its_tensors() {
+    let dir = TempDir::new("replacing");
+    let part1 = GgufBuilder::new()
+        .str("general.architecture", "testarch")
+        .u16("split.no", 0)
+        .u16("split.count", 2)
+        .tensor_f32("a", &[2], &[1.0, 2.0]);
+    let part2 = GgufBuilder::new().u16("split.no", 1).u16("split.count", 2).tensor_f32(
+        "table",
+        &[2],
+        &[3.0, 4.0],
+    );
+    let other = GgufBuilder::new().tensor_f32("table", &[2], &[5.0, 6.0]);
+    let p1 = dir.file("m-00001-of-00002.gguf", &part1.build());
+    let p2 = dir.file("m-00002-of-00002.gguf", &part2.build());
+    let other = dir.file("elsewhere.gguf_file", &other.build());
+
+    // With its own second part: the table of the file replaces the part's, and the part is no
+    // part of the model.
+    let gguf = Gguf::open_replacing(&p1, &other, &["table"]).unwrap();
+    assert_eq!(gguf.n_parts(), 2);
+    assert_eq!(gguf.path(1), other);
+    assert_eq!(gguf.replacing(), Some(other.as_path()));
+    let table = gguf.tensor("table").unwrap();
+    assert_eq!(gguf.path(table.part), other);
+    assert_eq!(gguf.data(table), [5.0f32.to_le_bytes(), 6.0f32.to_le_bytes()].concat());
+    assert_eq!(gguf.tensor("a").unwrap().part, 0);
+    // Without the part, the same model.
+    std::fs::remove_file(&p2).unwrap();
+    let missing = Gguf::open_replacing(&p1, &other, &["table"]).unwrap();
+    assert_eq!(missing.n_parts(), 2);
+    assert_eq!(missing.data(missing.tensor("table").unwrap()), gguf.data(table));
+    // Opened again as it was.
+    let again = missing.reopen().unwrap();
+    assert_eq!(again.replacing(), Some(other.as_path()));
+    assert_eq!(again.data(again.tensor("table").unwrap()), gguf.data(table));
+    // Without a replacement the missing part is still an error.
+    assert!(matches!(Gguf::open(&p1), Err(Error::MissingSplit { part: 2, .. })));
+    // A file that carries another tensor, or none, is refused by name.
+    let stray =
+        GgufBuilder::new().tensor_f32("table", &[2], &[0.0; 2]).tensor_f32("a", &[2], &[0.0; 2]);
+    let stray = dir.file("stray.gguf", &stray.build());
+    let err = Gguf::open_replacing(&p1, &stray, &["table"]).unwrap_err();
+    assert!(err.to_string().contains("holds the tensor 'a'"), "{err}");
+    let empty = dir.file("empty.gguf", &GgufBuilder::new().u32("x", 1).build());
+    let err = Gguf::open_replacing(&p1, &empty, &["table"]).unwrap_err();
+    assert!(err.to_string().contains("holds no tensor"), "{err}");
+}
+
+#[test]
+fn a_replacing_file_replaces_a_tensor_of_a_single_file() {
+    let dir = TempDir::new("replacing-single");
+    let model = GgufBuilder::new()
+        .str("general.architecture", "testarch")
+        .tensor_f32("a", &[2], &[1.0, 2.0])
+        .tensor_f32("table", &[2], &[3.0, 4.0]);
+    let model = dir.file("model.gguf", &model.build());
+    let other =
+        dir.file("t.gguf", &GgufBuilder::new().tensor_f32("table", &[2], &[7.0, 8.0]).build());
+    let gguf = Gguf::open_replacing(&model, &other, &["table"]).unwrap();
+    assert_eq!(gguf.n_parts(), 2);
+    assert_eq!(gguf.tensors().len(), 2);
+    let table = gguf.tensor("table").unwrap();
+    assert_eq!(gguf.data(table), [7.0f32.to_le_bytes(), 8.0f32.to_le_bytes()].concat());
+    assert_eq!(
+        gguf.data(gguf.tensor("a").unwrap()),
+        [1.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat()
+    );
+}
+
 #[test]
 fn a_hollow_model_has_the_header_of_its_file_and_zeros_for_its_data() {
     let whole = sample().build();
@@ -345,4 +417,18 @@ fn a_writer_that_does_not_end_leaves_nothing() {
     let dims = Dims::new(&[100]).unwrap();
     let odd = Planned { name: "odd".to_owned(), dims, ty: GgmlType::Q4_K };
     assert!(Writer::create(&dir.0.join("odd.gguf"), &meta, &[odd]).is_err());
+}
+
+#[test]
+fn a_file_is_opened_alone_whatever_its_name_says() {
+    let dir = TempDir::new("alone");
+    let part = GgufBuilder::new().u16("split.no", 1).u16("split.count", 2).tensor_f32(
+        "table",
+        &[2],
+        &[3.0, 4.0],
+    );
+    let path = dir.file("m-00002-of-00002.gguf", &part.build());
+    assert!(Gguf::open(&path).is_err(), "its first part is not there");
+    let gguf = Gguf::open_alone(&path).unwrap();
+    assert_eq!((gguf.n_parts(), gguf.tensors().len()), (1, 1));
 }

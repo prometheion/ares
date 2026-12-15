@@ -45,6 +45,12 @@ const JSON_GBNF: &str = include_str!("../tests/grammars/json.gbnf");
 /// `text` is true for a tool whose arguments are strings (a random walk then
 /// stays in the text of one), false for one whose arguments are JSON.
 fn calls(text: bool) -> String {
+    calls_with(text, r#"{"type": "string"}"#)
+}
+
+/// The same with `content`, the second string argument of the tool of text,
+/// held to the schema `content` (a string with a `maxLength`, for one).
+fn calls_with(text: bool, content: &str) -> String {
     let format = ToolFormat {
         call_open: "<tool_call>\n<function=".into(),
         name_close: ">\n".into(),
@@ -55,9 +61,9 @@ fn calls(text: bool) -> String {
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
     };
-    let write: ares_api::Json = serde_json::from_str(
-        r#"{"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}"#,
-    )
+    let write: ares_api::Json = serde_json::from_str(&format!(
+        r#"{{"type": "object", "properties": {{"path": {{"type": "string"}}, "content": {content}}}, "required": ["path", "content"]}}"#
+    ))
     .unwrap();
     let set: ares_api::Json = serde_json::from_str(
         r#"{"type": "object", "properties": {"level": {"type": "integer"}, "mode": {"enum": ["quiet", "loud"]}, "on": {"type": "boolean"}, "tags": {"type": "array", "items": {"type": "number"}}}, "required": ["level", "mode", "on", "tags"]}"#,
@@ -85,14 +91,33 @@ fn main() {
     println!("{}", peak_memory());
 
     let (text_calls, json_calls) = (calls(true), calls(false));
-    for (name, source) in [
+    let bounded = |bounds: &str| calls_with(true, &format!(r#"{{"type": "string", {bounds}}}"#));
+    let (short, long, least) = (
+        bounded(r#""minLength": 1, "maxLength": 40"#),
+        bounded(r#""minLength": 1, "maxLength": 4000"#),
+        bounded(r#""minLength": 20"#),
+    );
+    let quoted = r#"{"type": "object", "properties": {"s": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["s"], "additionalProperties": false}"#;
+    // Grammars of one's own in Lark syntax, one file each, to measure beside the rest.
+    let own: Vec<(String, String)> = std::env::var("ARES_MASK_LARK")
+        .iter()
+        .flat_map(|files| files.split(',').map(str::to_owned).collect::<Vec<_>>())
+        .map(|file| (file.clone(), std::fs::read_to_string(&file).expect("a Lark file")))
+        .collect();
+    let mut cases = vec![
         ("tool calls, string arguments", Source::Lark(&text_calls)),
         ("tool calls, JSON arguments", Source::Lark(&json_calls)),
+        ("tool calls, strings of 1 to 40 characters", Source::Lark(&short)),
+        ("tool calls, strings of 1 to 4000 characters", Source::Lark(&long)),
+        ("tool calls, strings of 20 characters or more", Source::Lark(&least)),
+        ("json schema, a string of 1 to 4000 characters", Source::JsonSchema(quoted)),
         ("json schema (moderate)", Source::JsonSchema(SCHEMA)),
         ("json_object", Source::JsonSchema(r#"{"type":"object"}"#)),
         ("llama.cpp json.gbnf", Source::Gbnf(JSON_GBNF)),
         ("gbnf: yes or no", Source::Gbnf(r#"root ::= "yes" | "no""#)),
-    ] {
+    ];
+    cases.extend(own.iter().map(|(file, text)| (file.as_str(), Source::Lark(text))));
+    for (name, source) in cases {
         let t = Instant::now();
         let mut grammar = compiler.compile(source).unwrap();
         let compile = ms(t);

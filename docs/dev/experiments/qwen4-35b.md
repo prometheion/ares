@@ -1486,6 +1486,213 @@ store computes on the CPU (the window medians of main differ by 3.9 ms between i
 the device times do not. The reads of the contexts (342 to 427 s for 124K) move the same way and
 say nothing about the kernels.
 
+## Copies of the far blocks in VRAM (2026-12-14, branch `model/decode-speed`, #318)
+
+A decode row past the dense limit reads the 512 blocks of 4 cells its indexer picks; where they lie
+in the far pool it read them over the link at every step. Each attention layer now keeps copies of
+such blocks in VRAM (`ares_cuda::FarBlocks`, after Strata's `kv_stream_resolve`; how it works:
+"Copies of the far blocks in VRAM" in [`../architecture/flash-next.md`](../architecture/flash-next.md)).
+
+**Same bits.** The CUDA tests read the same output with copies as in place (`far_blocks`: picked
+lists, rows within the dense limit, the map's forgetting, both cards, the Turing paths);
+`qwen4exp_runtime`'s `copies_of_far_blocks_change_no_token` gives the same tokens with 1 024 copies
+as with none in every placement of the made-up model, most blocks read from copies.
+
+**The tool, A B A B** (`qwen4exp_run --devices 0 --cells 393216 --ram-gib 10 --rows 512
+--near-pages 1 --far-copies 0|1024 --decode-at 124000,384000 --decode-steps 64 --breakdown --windows
+1,4 --text-file corpus.md`, 2.2 MB of the repository's sources; the 35B UD-Q4_K_XL on the RTX 4070
+alone, every page far but page 0; release build of the branch at cd883de7; `quiet.sh exclusive`,
+18:25 to 19:41, loads 0.9, 8.0, 8.3 and 6.3 at the starts from other agents' builds).
+Milliseconds a step: the median and the fastest of 64 decode steps, the device time of the
+attention (indexer included) in the steps timed by kind, and the median of 64 windows of 4 rows
+with its attention; the share of the far blocks read from copies after the reading of the context:
+
+| Run | 124K: step | fastest | attention | window of 4 | attention | from copies (1 / 4 rows) | 384K: step | fastest | attention | window of 4 | attention | from copies (1 / 4 rows) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| none | 16.33 | 13.27 | 2.50 | 50.25 | 6.47 | | 18.68 | 15.70 | 3.91 | 37.15 | 7.85 | |
+| 1 024 | 14.41 | 12.25 | 1.70 | 26.81 | 2.78 | 77 % / 83 % | 18.22 | 14.86 | 3.10 | 33.57 | 4.80 | 64 % / 77 % |
+| none | 14.40 | 12.96 | 2.49 | 33.00 | 6.45 | | 18.38 | 15.69 | 3.92 | 38.42 | 7.96 | |
+| 1 024 | 14.91 | 12.68 | 1.69 | 27.59 | 2.76 | 74 % / 82 % | 18.45 | 14.98 | 3.13 | 38.09 | 4.92 | 61 % / 77 % |
+
+The attention of a decode step takes 0.8 ms less at both depths in every run (2.50 to 1.70 ms at
+124K, 3.91 to 3.11 at 384K), that of a window of four rows 3.7 and 3.0 ms less; the fastest steps
+fall by 0.3 to 1.0 ms. The medians move with the experts instead: at `--ram-gib 10` the CPU
+computes a share of the misses, and the experts' device time of the same configuration differs by
+up to 2 ms a step between runs (5.0 to 6.9 ms at 124K, 7.1 to 10.1 at 384K), more than the copies
+save. The copies hold 74 to 80 % of a row's far picks at 124K and 60 to 65 % at 384K (the picks move
+more from step to step in a longer context), which is `worth::FAR_KEPT` (0.62, the lower). A window of
+four rows reads 2 000 picks and more a layer: with 1 024 copies 75 to 98 % of its resolves had
+more misses than slots (the rest read in place). The windows' shares from copies in the table
+(77 to 83 %) are upper bounds: the counters of these runs took every read that was not a copy
+for a hit, the reads in place of blocks left without a slot too (fixed later: the resolve counts
+those as `in_place`). Where no resolve was short, as for the rows alone here, the shares are
+exact.
+
+**The load's choice.** With no usage profile of the experts the load of the 35B on the RTX 4070
+(`--ram 14G --context 262144 --parallel 1`) took no copies: 1 024 a layer would spare a decode row
+at 262 144 tokens 745 us of reads from RAM and cost the expert slots 1 611 us (every expert counted
+as hot as any, so the last slot of a layer was worth 65 to 78 us a step). With the profile of one
+warm-up run it took them: 762 against 695 us, "with them 23 near pages pay instead of 61"
+(45.2 MiB of copies; main kept 55 and 56 pages in two runs, 19 in a third).
+
+**The server, A B A B, #245** (`srv-245.sh`: `ares --devices 0 --ram 14G --context 262144
+--parallel 1 --drafters none`, every start from the same usage profile; a 1k and a 32k request, a
+128k one that then stays in the prompt cache, a 1k and a 32k again, each its own text, greedy, 256
+tokens; main at a64bdeff against the branch at a2c20c9e; `quiet.sh exclusive`, 20:35 to 21:00,
+loads 3.3 to 5.3 at the starts; decode tokens/s):
+
+| Run | near pages | 1k | 32k | 128k | 1k after | 32k after |
+| --- | --- | --- | --- | --- | --- | --- |
+| main | 55 | 93.6 | (58.0, 146 tokens) | 64.6 | 80.2 | 71.7 |
+| branch | 23 + copies | 93.7 | 72.2 | 69.4 | 86.4 | 76.3 |
+| main | 19 | 92.8 | (60.5, 194 tokens) | refused (507) | | |
+| branch | 24 + copies | 93.0 | (67.4, 204 tokens) | 70.5 | 85.9 | 76.2 |
+| main | 56 | 76.1 | (63.0, 219 tokens) | 66.5 | 82.4 | 70.6 |
+| branch | 24 + copies | 92.8 | (64.2, 147 tokens) | 69.8 | 80.7 | 77.0 |
+
+(Replies that ended before 256 tokens are in brackets: the misses the CPU computes make greedy
+replies differ from run to run.) The 128k decodes 6 % faster (69.4 to 70.5 against 64.6 and 66.5),
+the 32k after it 8 % (76.2 to 77.0 against 70.6 and 71.7). #245, the requests after the 128k one,
+whose pages now lie in the far pool: the 1k decodes 80.7 to 86.4 against 80.2 and 82.4 on main, 7
+to 13 % below the 1k before the 128k (main 14 %; its third run's first 1k was slow, 76.1). So
+the copies take part of #245's loss, not all of it; what is left was not looked into (at `--ram
+14G` the 128k's K and V in RAM take memory from the tier of experts). `/metrics` after a branch
+run: 4.1 to 4.7 million far blocks read, 82 to 84 % from copies, 0.72 to 0.77 million copied, no
+resolve short of slots. Main's second run refused the 128k request: "the tier of experts 12.99 GiB
+(it cannot give up 48.6 MiB)", with 19 near pages; not looked into either (main's code, not the
+branch's).
+
+**124K, 384K and 768K on one context, A B A B** (2026-12-15, `qwen4exp_run --devices 0 --cells
+786432 --ram-gib 8 --rows 2048 --serve stream --near-pages 1 --far-copies 1024 --far-ab
+--decode-at 124000,384000,768000 --decode-steps 64 --breakdown --windows 1,4 --text-file
+corpus.md,filler.txt`; branch at 48cbdecc with the selection's warp-aggregated counts, since
+dropped; `quiet.sh exclusive` 01:47 to 02:41, load 8.3 at the start, 1.1 to 2.8 during the
+measures). Separate runs per arm took 50 minutes for each reading of a 768K context, so
+`--far-ab` measures each depth four times on the one context: the copies paused (every far block
+read in place, as without them), used, paused, used. Each arm decodes on from where the one before
+stopped (about 270 positions later), so the tokens differ, the context barely. Passes of 2048 rows
+with every miss uploaded (the default, the CPU computing misses, left the card idle and read the
+context at under 270 tokens a second). Milliseconds: the median of 64 decode steps (untimed, then
+timed by kind), the attention's device time per step, the median of 64 windows of 4 rows and their
+attention; the share of far blocks read from copies (rows, windows of 4):
+
+| Depth | Arm | step | attention | window of 4 | attention | from copies |
+| --- | --- | --- | --- | --- | --- | --- |
+| 124K | paused | 29.26 / 23.17 | 2.72 | 60.06 | 6.72 | |
+| 124K | used | 20.35 / 20.51 | 1.97 | 54.58 | 3.25 | 75 % / 81 % |
+| 124K | paused | 22.52 / 20.69 | 2.93 | 58.32 | 6.95 | |
+| 124K | used | 20.42 / 22.51 | 2.13 | 53.97 | 3.38 | 68-75 % / 81 % |
+| 384K | paused | 36.01 / 35.43 | 3.54 | 194.60 | 7.60 | |
+| 384K | used | 48.75 / 67.28 | 2.87 | 144.78 | 4.35 | 54-60 % / 77 % |
+| 384K | paused | 55.15 / 65.32 | 3.50 | 74.28 | 7.57 | |
+| 384K | used | 35.60 / 43.41 | 2.77 | 68.81 | 4.74 | 64-71 % / 77 % |
+| 768K | paused | 47.46 / 45.00 | 4.68 | 89.68 | 9.07 | |
+| 768K | used | 35.25 / 36.39 | 3.86 | 69.28 | 5.32 | 66-69 % / 79 % |
+| 768K | paused | 34.36 / 33.74 | 4.72 | 68.63 | 8.93 | |
+| 768K | used | 33.06 / 29.88 | 3.84 | 59.37 | 5.65 | 68-71 % / 77 % |
+
+The attention of a decode step takes 0.67 to 0.88 ms less with the copies at every depth and in
+every pair (124K 2.72 and 2.93 to 1.97 and 2.13, 384K 3.5 to 2.8, 768K 4.7 to 3.85), that of a
+window of four rows 2.8 to 3.8 ms less. The steps' medians follow the experts instead: with
+`--ram-gib 8` every miss is uploaded and some are read from the drive, and the experts' device
+time of the timed steps moved from 12 to 14 ms at 124K, 23 to 60 ms at 384K (a stretch of text
+whose experts were read from the drive: 20 to 26 MB a step) and fell from 31 to 18 ms over the
+768K measures as the tiers took in the text's experts. The used arm's median is lower in five of
+six pairs untimed and four of six timed; it comes second in each pair, with the warmer tiers,
+and the clearest pair against it (384K, the first) is the drive's. Windows of four rows ran short of slots in 600 to 680 of 690 resolves;
+their 77 to 81 % from copies are upper bounds, counted before the resolve counted the reads in
+place (see the sweep above).
+
+## The selection of long rows in chunks (2026-12-15, branch `model/decode-speed`, #300)
+
+Past 32 768 blocks (131 072 cells at the 35B's block of 4) a row's scores no longer fit in the
+registers of a block of 1024 threads, and the selection read them again from memory on each of
+its four radix passes, on one multiprocessor a row. Now a launch of no more rows than
+multiprocessors whose longest row is past that picks in two kernels: `ares_q4_select_chunks`, a
+block of 256 threads per chunk of at most 8 192 blocks, takes each chunk's best blocks (what the
+row takes, equal scores by the lower block first, as before) and writes their keys and numbers
+over the start of the chunk's scores; `ares_q4_select_merge` then picks the row's blocks among
+those candidates (24 chunks of 513 at 786 432 cells: 12 312, in registers). The picks are the
+same by construction; the q4 tests check them against the host's selection at 32 768 to 196 608
+blocks, rows of other lengths beside them (at the edge of the chunks, within the dense limit),
+scores of few levels (many ties) and both rules, on the
+default kernels and on the Turing paths. A step's scores are used up by it (the selection is
+the last to read them). Tried and dropped: counting the histogram's digits once per warp
+(`__match_any_sync`), 4 to 15 us slower at every length (one run each under the shared lock).
+
+`qsa_select_bench --rows 1,4` (10 layers, top_k 2048, the 35B's 4 heads of 128), release builds
+of main (a64bdeff) and the branch, A B A B under the exclusive lock at 01:05 (loads 14.6, 13.9,
+13.2 and 12.6 at the starts, falling from other agents' builds just ended; the card idle).
+Microseconds of the selection per layer, the two runs of each (they agree within 1 %, but for
+main's first row of 786 432 cells, 133 and 150):
+
+| Card | Cells | main, 1 row | branch, 1 row | main, 4 rows | branch, 4 rows |
+| --- | --- | --- | --- | --- | --- |
+| RTX 4070 | 131 072 | 25.2 | 26.7 | 25.5 | 27.0 |
+| RTX 4070 | 163 840 | 43.4 | 28.5 | 43.9 | 29.2 |
+| RTX 4070 | 262 144 | 60.6 | 29.3 | 61.5 | 30.5 |
+| RTX 4070 | 393 216 | 82.4 | 30.4 | 83.6 | 34.4 |
+| RTX 4070 | 786 432 | 133 / 150 | 32.4 | 135 | 41.8 |
+| RTX 3060 | 131 072 | 35.2 | 39.0 | 35.4 | 39.6 |
+| RTX 3060 | 163 840 | 55.2 | 36.2 | 55.6 | 36.9 |
+| RTX 3060 | 393 216 | 104 | 38.7 | 105 | 45.6 |
+| RTX 3060 | 786 432 | 189 | 45.3 | 214 | 67.2 |
+
+From 163 840 cells on the selection takes 30 to 45 us whatever the length; a decode step of the
+35B (10 layers) saves 0.5 ms at 393 216 cells and 1.0 ms at 786 432 on the RTX 4070, 0.65 and 1.45
+ms on the RTX 3060. The rows of 131 072 cells pay 1.5 to 4 us for a chunk kernel with nothing to
+do: the bench's stride is a block past the row, which starts the two kernels for a row that
+needs only one. A step's stride is its longest row's blocks, so in the engine the chunks start
+only for rows past 32 768 blocks.
+
+## Decode from 5K to 508K, main against the branch (2026-12-15, `model/decode-speed`, #318 and #300)
+
+How flat decode stays with depth, through the server as it runs: `ares --devices 0 --ram 20G
+--context 532480 --parallel 1 --drafters none` on the RTX 4070 alone, every start from the same
+usage profile of the experts. Five requests of one text, each a prefix of the next (the prompt
+cache keeps the shorter): 5 283, 40 938, 167 706, 337 498 and 508 257 tokens, then a question,
+greedy, 256 tokens each. Release builds of main (a64bdeff) and the branch (c8e2576f's code: #318,
+#300, main 9ff45848 merged), A B three times under the exclusive lock, 03:47 to 04:40, loads at
+the starts 8.0 (main's first), 2.5, 2.5, 1.5, 2.4, 1.9. At `--ram 16G` both refused the 337K
+request (507: the tier of experts kept 13.4 GiB and could not give K and V room), hence 20G.
+
+The load: main keeps 872 to 917 pages of K and V in VRAM (pages of 128 cells: the first 112K to
+117K cells); the branch takes 1 024 copies of far blocks a layer (47.8 MiB: "they spare a decode
+row 640.3 us of reads from RAM ..., their VRAM as slots 47.5 us; with them 376 near pages pay
+instead of 949") and keeps 361 to 376 pages (46K to 48K cells), the rest of the VRAM going to
+expert slots. Decode tokens per second (in brackets: replies that ended
+before 256 tokens):
+
+| Run | 5K | 41K | 168K | 337K | 508K |
+| --- | --- | --- | --- | --- | --- |
+| main | 79.5 | 58.6 | 52.8 | 62.3 | 57.1 |
+| branch | 83.0 | 77.3 | 69.7 | 66.9 | 46.1 |
+| main | 67.6 | 60.9 | 70.7 | 63.5 | 60.7 |
+| branch | 86.7 | 80.3 | 73.4 | 68.0 | 65.9 |
+| main | (69.9) | 75.7 | 69.2 | 62.8 | 59.6 |
+| branch | (77.3) | 79.0 | 73.6 | 67.0 | 65.3 |
+| median, main | 69.9 | 60.9 | 69.2 | 62.8 | 59.6 |
+| median, branch | 83.0 | 79.0 | 73.4 | 67.0 | 65.3 |
+| best, main | 79.5 | 75.7 | 70.7 | 63.5 | 60.7 |
+| best, branch | 86.7 | 80.3 | 73.6 | 68.0 | 65.9 |
+
+The branch decodes faster at every depth, by the median 6 % at 168K, 7 % at 337K and 10 % at
+508K, and by 19 to 30 % at 5K and 41K, where no far block is read: there the VRAM the near pages
+no longer take holds expert slots (the experts' hits over a run 66.8 to 68.8 % against 63.8 to
+66.7 %). It does not make decode flatter: the best of three falls 24 % from 5K to 508K on both
+(main 12.6 to 16.5 ms a token, +3.9 ms; the branch 11.5 to 15.2 ms, +3.6 ms). The medians of main
+spread too much to read a slope from (5K: 79.5, 67.6, 69.9). One branch run fell to 46.1 at
+508K (the other two 65.9 and 65.3). The tokens are the same only at the start of a reply: past a
+few lines each run's reply at depth goes its own way (the CPU's sums of missed experts differ
+from run to run), and with it the experts it picks. The far blocks a branch run read: 2.75 to
+2.78 million, 74 % from copies, none short of slots. Prompts read at 1 290 to 2 160 tokens a
+second on both, 1 420 to 1 470 at 508K.
+
+What a step still pays with depth, from the tool's breakdown at 768K (above): the attention's
+device time 3.85 ms with the copies against 1.97 at 124K, most of the rest the indexer's block
+scores, which read every pooled key of the context in every step (222 us a layer at 786 432
+cells, 10 layers; `qsa_select_bench`), and the far blocks the copies miss.
+
 ## Prompt speed: the n-gram rows and streamed experts (2026-12-14, branch `model/prompt-speed`, #304)
 
 UD-Q4_K_XL on the RTX 4070 alone (`--devices 0 --context 131072 --ram 16G`), greedy, prompts of

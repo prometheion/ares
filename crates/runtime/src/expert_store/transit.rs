@@ -1068,7 +1068,8 @@ impl StoreConfig {
     /// - A device's transit holds half of the experts of a layer that the device computes and
     ///   that have no slot in VRAM, so that two rounds bring a layer's misses: one batch is
     ///   computed while the next is uploaded. At least two rows' picks, at most an eighth of
-    ///   the device's bytes for slots.
+    ///   the device's bytes for slots, and no more than its largest buffer holds
+    ///   ([`StoreConfig::largest_buffer`]): the pool is one buffer.
     /// - Staging holds twice the experts of a layer that are in no tier (the reads of a layer,
     ///   and those read ahead for the next), at least twice what the drives take at once, at
     ///   most an eighth of the bytes of the RAM tier, and never so much that the tier keeps less
@@ -1107,7 +1108,10 @@ impl StoreConfig {
                     .filter(|spec| spec.device == device)
                     .map(|spec| spec.slot_bytes * tier_floor)
                     .sum();
-                let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(device).max(1);
+                let stride = stride_of(device).max(1);
+                // The transit pool is one buffer: no more than the device's largest (#322).
+                let most = ((bytes / 8).min(bytes.saturating_sub(kept)) / stride)
+                    .min(self.largest_buffer(device) / stride);
                 let most = most.min(u64::from(u32::MAX)) as u32;
                 let wanted = (n_experts / plan.per_layer as f64 * outside_vram / 2.0).ceil() as u32;
                 let slots = plan.slots.unwrap_or(wanted.max(floor)).min(most);

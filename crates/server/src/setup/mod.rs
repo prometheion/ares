@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ares_core::units::Bytes;
-use ares_hub::{Dir, Named, Quant};
+use ares_hub::{Dir, Named, Quant, TableChoice};
 
 pub use self::dialogue::{Ended, run};
 use crate::load::DeviceLoader;
@@ -187,7 +187,9 @@ impl Steps for DeviceSteps {
         self.busy.store(true, Ordering::Release);
         let fetching = std::thread::spawn(move || loader.fetch(&preset, ram));
         let begun = Instant::now();
-        let first = watched.as_ref().map_or(0, |(dir, named, quant)| there(dir, named, quant));
+        let first = watched
+            .as_ref()
+            .map_or(0, |(dir, named, quant, table)| there(dir, named, quant, *table));
         let (mut said, mut last) = (false, begun);
         // The drafters that follow the model: looked for once its files are there.
         let mut drafters: Option<Vec<DrafterDownload>> = None;
@@ -197,10 +199,11 @@ impl Steps for DeviceSteps {
                 continue;
             }
             last = Instant::now();
-            let Some((dir, named, quant)) = &watched else { continue };
-            let have = there(dir, named, quant);
-            if have < quant.bytes() {
-                let line = progress(dir, named, quant, have - first.min(have), begun.elapsed());
+            let Some((dir, named, quant, table)) = &watched else { continue };
+            let have = there(dir, named, quant, *table);
+            if have < quant.bytes_with(*table) {
+                let line =
+                    progress(dir, named, quant, *table, have - first.min(have), begun.elapsed());
                 say(&format!("\r  {line:<72}"));
                 said = true;
                 continue;
@@ -330,12 +333,13 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// The files a fetch of `options` brings, to be watched: none for a model by path.
-fn watched(options: &LoadOptions) -> Option<(Dir, &'static Named, &'static Quant)> {
+/// The files a fetch of `options` brings, to be watched: none for a model by path. The quant's
+/// files, with the n-gram table `--ngram-table` names in place of its own.
+fn watched(options: &LoadOptions) -> Option<(Dir, &'static Named, &'static Quant, TableChoice)> {
     let named = options.named?;
     let dir = crate::names::dir(options).ok()?;
     let quant = crate::names::quant(options, named, &dir).ok()??;
-    Some((dir, named, quant))
+    Some((dir, named, quant, crate::names::table_choice(options, named)))
 }
 
 /// The bytes of `file` there now: all of it, or the part of it as far as it is written.
@@ -346,26 +350,34 @@ fn file_there(dir: &Dir, named: &Named, file: &ares_hub::File) -> u64 {
     }
 }
 
-/// The bytes of `quant` there now, the part of a download as far as it is written.
-fn there(dir: &Dir, named: &Named, quant: &Quant) -> u64 {
-    quant.files.iter().map(|file| file_there(dir, named, file)).sum::<u64>().min(quant.bytes())
+/// The bytes of `quant` with `table` there now, the part of a download as far as it is written.
+fn there(dir: &Dir, named: &Named, quant: &Quant, table: TableChoice) -> u64 {
+    let files = quant.files_with(table);
+    files.iter().map(|file| file_there(dir, named, file)).sum::<u64>().min(quant.bytes_with(table))
 }
 
 /// The line of the model's download: `Qwen3.8 27B UD-Q4_K_XL, 1 file   42 %   6.90 GiB of
 /// 16.45 GiB   88.1 MiB/s   1 min 52 s left`, and of a quant in parts `Qwen3.8 Flash-Next
 /// UD-IQ3_XXS, file 3 of 4   ...`, the part that is being fetched now. `fetched` is what came since
 /// the line began, in `time`.
-fn progress(dir: &Dir, named: &Named, quant: &Quant, fetched: u64, time: Duration) -> String {
-    let have = there(dir, named, quant);
-    let whole = quant.files.iter().take_while(|f| file_there(dir, named, f) == f.bytes).count();
-    let label = quant_label(named, quant, whole + 1);
-    rate_line(&label, have, quant.bytes(), fetched, time)
+fn progress(
+    dir: &Dir,
+    named: &Named,
+    quant: &Quant,
+    table: TableChoice,
+    fetched: u64,
+    time: Duration,
+) -> String {
+    let have = there(dir, named, quant, table);
+    let files = quant.files_with(table);
+    let whole = files.iter().take_while(|f| file_there(dir, named, f) == f.bytes).count();
+    let label = quant_label(named, quant, files.len(), whole + 1);
+    rate_line(&label, have, quant.bytes_with(table), fetched, time)
 }
 
 /// `Qwen3.8 Flash-Next UD-IQ3_XXS, file 3 of 4`: the quant and the part being fetched, counted
 /// from 1; `Qwen3.8 27B UD-Q4_K_XL, 1 file` where it is one file.
-fn quant_label(named: &Named, quant: &Quant, part: usize) -> String {
-    let count = quant.files.len();
+fn quant_label(named: &Named, quant: &Quant, count: usize, part: usize) -> String {
     match count {
         1 => format!("{} {}, 1 file", named.title, quant.name),
         _ => format!("{} {}, file {} of {count}", named.title, quant.name, part.min(count)),

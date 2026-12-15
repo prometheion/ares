@@ -179,6 +179,11 @@ that is not enough, it still places the buffer in system memory, and the log say
 
 </details>
 
+A Vulkan driver names the largest buffer it makes (`maxBufferSize`: 4 GiB on AMD's RADV and
+Intel's ANV). The engine keeps every buffer under it: the weights, the K and V, and a mixture's
+expert slots, which then lie in several buffers (the log says how many). A context whose K and V
+would pass it is refused by name.
+
 ## Peer access between cards
 
 At load the log names every link between two devices: `peer access` or `no peer access`.
@@ -267,6 +272,10 @@ The 35B's n-gram table is the second part of every quant:
 | `UD-Q5_K_*` | 14.3 GiB in Q5_1 |
 | `UD-Q6_K` and up | 20.3 GiB in Q8_0 |
 | `BF16` | 38.1 GiB in BF16 |
+
+`--ngram-table` reads another of these in place of the quant's own, and the quant's own file need
+not be there. The table takes no VRAM and no RAM beyond its row cache of 16 MiB in any type: a row
+(128 values, 72 bytes in IQ4_NL, 136 in Q8_0, 256 in BF16) is read from the file as a token needs it.
 
 ## CPU
 

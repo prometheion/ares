@@ -734,6 +734,12 @@ pub trait Model: Send + Sync + 'static {
         None
     }
 
+    /// What the copies in VRAM of the far blocks of K and V did since the engine started, for
+    /// a model that keeps such copies; `None` for any other.
+    fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {
+        None
+    }
+
     /// Whether the model saves a sequence's state at positions inside a step of
     /// one prompt wider than [`Model::own_rows`] (a prompt read layer by layer
     /// saves each layer's state as it goes past the position), as the fewest

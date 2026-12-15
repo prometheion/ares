@@ -33,7 +33,7 @@ use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
 use super::{Qwen4Exp, pass, widest_rows};
-use crate::blocks::far::FarPool;
+use crate::blocks::far::{FarPool, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
@@ -90,6 +90,8 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     /// The K and V of the MTP block beyond VRAM, if any: the flow locks its
     /// pieces with the parts'.
     mtp_far: Option<Arc<Mutex<FarPool>>>,
+    /// Per part: the counters of its copies of far blocks, if any.
+    far_totals: Vec<Option<FarTotals<B>>>,
 }
 
 impl<B: MixtureGpu> Build<B> {
@@ -123,6 +125,7 @@ impl<B: MixtureGpu> Build<B> {
             pass_sizes: Vec::new(),
             far: vec![None; n],
             mtp_far: None,
+            far_totals: (0..n).map(|_| None).collect(),
         }
     }
 }
@@ -186,12 +189,14 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         let (peer, board, holds_mtp) = (Peer::of(&part), part.board(), block.is_some());
         let lent = part.lent_bytes();
+        let far_totals = part.far_totals();
         let plan = (B::multiprocessors(cx.device), B::frame_plan(cx.device)?);
         self.meeting.meet(
             n,
             |build| {
                 build.lent[index] = lent;
                 build.far[index] = far.clone();
+                build.far_totals[index] = far_totals.clone();
                 if mtp_far.is_some() {
                     build.mtp_far = mtp_far.clone();
                 }
@@ -465,6 +470,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             vram,
             ram_start,
             &build.room,
+            build
+                .devices
+                .iter()
+                .map(|d| d.as_ref().map_or(u64::MAX, ares_gpu::Device::max_buffer_bytes))
+                .collect(),
         );
         config.ram_bytes = reach;
         config.ram_piece = self.opts.ram_piece.unwrap_or(PIECE) as u64;
@@ -484,6 +494,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 e.to_string()
             })
         })?;
+        if let Some(log) = &self.log {
+            let ordinals: Vec<Option<u32>> =
+                build.devices.iter().map(|d| d.as_ref().map(|d| d.ordinal())).collect();
+            for line in buffer_lines(&plan, layout, &ordinals) {
+                log(&line);
+            }
+        }
         build.plan = Some(PlanBox { plan, map, reader, ram_start });
         Ok(())
     }
@@ -593,6 +610,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pass_rows: build.pass_rows,
             pass_sizes: std::mem::take(&mut build.pass_sizes),
             far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
+            far_totals: build.far_totals.iter().flatten().cloned().collect(),
             ordinals,
             seat: Some(seat),
             worker_lag: self.opts.worker_lag,
@@ -728,6 +746,59 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         Ok(())
     }
+}
+
+/// The log lines of the buffers the expert slots of `plan` take where a device's largest buffer
+/// cuts them (#322): the buffers of each such device, and each layer whose slots alone pass it
+/// and that has fewer than the others of its device. `ordinals[d]` names device `d`.
+fn buffer_lines(
+    plan: &StorePlan,
+    layout: &super::super::feed::Layout,
+    ordinals: &[Option<u32>],
+) -> Vec<String> {
+    use ares_core::units::Bytes;
+    let name = |d: usize| ordinals.get(d).copied().flatten().unwrap_or(d as u32);
+    let mut lines = Vec::new();
+    for (d, largest) in plan.config().largest_buffer.iter().enumerate() {
+        let mut pools = plan.device_pools(d);
+        if plan.transit_slots(d).0 > 0 {
+            pools.pop();
+        }
+        let mut strides: Vec<u64> = pools.iter().map(|(stride, _)| *stride).collect();
+        strides.dedup();
+        if pools.len() == strides.len() {
+            continue;
+        }
+        lines.push(format!(
+            "device {}: the expert slots lie in {} buffers ({}), none larger than the device's \
+             largest buffer of {}",
+            name(d),
+            pools.len(),
+            pools
+                .iter()
+                .map(|(stride, slots)| Bytes(stride * u64::from(*slots)).to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            Bytes(*largest)
+        ));
+    }
+    for cut in plan.vram_cut() {
+        let spec = &layout.specs[cut.layer];
+        let layer = match cut.layer.checked_sub(layout.base) {
+            Some(l) => format!("layer {}", l / layout.per_layer.max(1)),
+            None => "the MTP block's layer".to_owned(),
+        };
+        lines.push(format!(
+            "device {}: {layer} has {} expert slots in VRAM, not the {} the others of the device \
+             have: one buffer of {} holds no more of its slots of {}",
+            name(spec.device),
+            cut.slots,
+            cut.wanted,
+            Bytes(plan.config().largest_buffer(spec.device)),
+            Bytes(spec.slot_bytes)
+        ));
+    }
+    lines
 }
 
 /// The log line of a shrink of the tier of experts in VRAM, on the device of

@@ -602,6 +602,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.ram_tier_bytes = ram_bytes;
         (totals.vram_experts, totals.ram_experts) = held;
+        totals.total_experts =
+            self.layout.model_layers().len() as u64 * self.config.experts().count as u64;
         totals.picks += stats.picks;
         totals.hits += stats.hits;
         totals.from_ram += stats.miss_from_ram;
@@ -821,6 +823,24 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.take_store_stats()?;
         let totals = self.flow.get()?.totals.lock().unwrap_or_else(|e| e.into_inner());
         Some(*totals)
+    }
+
+    fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {
+        let flow = self.flow.get()?;
+        if flow.far_totals.is_empty() {
+            return None;
+        }
+        let mut sum = ares_gpu::FarCounters::default();
+        for totals in &flow.far_totals {
+            sum += totals.read();
+        }
+        Some(ares_api::FarBlockStats {
+            reads: sum.lookups,
+            hits: sum.hits(),
+            copies: sum.copied,
+            short: u64::from(sum.short),
+            in_place: sum.in_place,
+        })
     }
 
     fn max_rows(&self) -> u32 {

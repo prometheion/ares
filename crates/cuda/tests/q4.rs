@@ -1486,14 +1486,18 @@ fn run_select(
     let rows_b = gpu.bytes(&AttnRow::to_bytes(attn_rows));
     let lists = gpu.empty(n as u64 * u64::from(cap) * 12);
     let counts = gpu.empty(n as u64 * 16);
+    // The selection uses the scores up (the chunks of long rows, #300): it takes a copy, so
+    // that the caller's stay for the next rule.
+    let scores_copy = gpu.empty(scores.len());
     unsafe {
+        gpu.stream.copy(scores_copy.ptr(), scores.ptr(), scores.len() as usize).unwrap();
         gpu.q4
             .select(
                 &gpu.stream,
                 shape,
                 rule,
                 rows_b.ptr(),
-                scores.ptr(),
+                scores_copy.ptr(),
                 tables.map(DeviceBuffer::ptr),
                 lists.ptr(),
                 counts.ptr(),
@@ -2168,6 +2172,44 @@ fn the_selection_holds_where_its_paths_change() {
                 }
             }
         }
+        // Long rows picked in chunks (#300): a launch of few rows whose stride is past 32 768
+        // blocks, rows of other lengths beside the longest (at the edge of the chunks, in
+        // registers, within the dense limit, past it by little), and chunks of many lengths; ties
+        // of few levels.
+        for longest in [32_770usize, 98_311, 196_608] {
+            let lengths = [longest, longest - 5, 32_769, 32_768, 8193, 3000, 600, 400];
+            for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                let positions: Vec<usize> =
+                    lengths.iter().enumerate().map(|(i, &b)| b * block + (i % block)).collect();
+                let attn_rows: Vec<AttnRow> = positions
+                    .iter()
+                    .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
+                    .collect();
+                let stride = longest + 1;
+                let mut scores = vec![0.0f32; lengths.len() * stride];
+                for (row, chunk) in scores.chunks_exact_mut(stride).enumerate() {
+                    let levels = [0u64, 2, 3, 700][row % 4];
+                    for s in chunk.iter_mut() {
+                        *s = match levels {
+                            0 => rng.unit().abs(),
+                            _ => rng.below(levels) as f32 * 0.25,
+                        };
+                    }
+                }
+                let scores_b = gpu.floats(&scores);
+                let cap = shape.max_ranges(0);
+                let selected =
+                    run_select(&gpu, shape, rule, &attn_rows, &scores_b, stride as u32, None, cap);
+                for (row, &p) in positions.iter().enumerate() {
+                    let row_scores = &scores[row * stride..][..(p + 1) / block];
+                    let want = select_cells(rule, &shape, p + 1, row_scores);
+                    assert_eq!(
+                        selected.cells[row][0], want,
+                        "chunks: longest {longest} blocks, row at cell {p}, {rule:?}"
+                    );
+                }
+            }
+        }
         eprintln!("  {}: the selection holds at the edges of its paths", gpu.name());
     }
 }
@@ -2293,6 +2335,7 @@ fn lists_reach_the_attention(
                     exact_pool.ptr(),
                     conv_pool.ptr(),
                     ares_cuda::DevicePtr::NULL,
+                    ares_cuda::DevicePtr::NULL,
                     status.ptr(),
                 )
                 .unwrap();
@@ -2397,6 +2440,8 @@ fn lists_reach_the_attention(
         let (u_b, q_b) = (gpu.floats(&u), gpu.floats(&q));
         let stride = n_blocks as u32;
         let scores_b = gpu.empty(n as u64 * u64::from(stride) * 4);
+        // The scores as the block scores wrote them: the selection uses the long rows' up.
+        let scores_kept = gpu.empty(scores_b.len());
         let counts = gpu.empty(n as u64 * 16);
         let hands_b = gpu.bytes(&ListHandOver::to_bytes(&hands));
         let out = gpu.empty((n * kv_heads * g * hd * 4) as u64);
@@ -2419,6 +2464,7 @@ fn lists_reach_the_attention(
                     stride,
                 )
                 .unwrap();
+            gpu.stream.copy(scores_kept.ptr(), scores_b.ptr(), scores_b.len() as usize).unwrap();
             gpu.q4
                 .select(
                     &gpu.stream,
@@ -2455,6 +2501,8 @@ fn lists_reach_the_attention(
                         exact_pool: exact_pool.ptr(),
                         converted_pool: conv_pool.ptr(),
                         far_pool: ares_cuda::DevicePtr::NULL,
+                        far_map: ares_cuda::DevicePtr::NULL,
+                        far_blocks: ares_cuda::DevicePtr::NULL,
                         q: q_b.ptr(),
                         gate: None,
                         out: out.ptr(),
@@ -2467,7 +2515,7 @@ fn lists_reach_the_attention(
 
         // The plan on the device: the pieces of a row cover exactly the cells the rule selects,
         // each in entries of its item's kind, the same for every KV head.
-        let scores = gpu.read(&scores_b, n * stride as usize);
+        let scores = gpu.read(&scores_kept, n * stride as usize);
         let after = gpu.read_bytes(&plan_b, 0, layout.bytes as usize);
         let word = |at: usize| u32::from_le_bytes(after[at..at + 4].try_into().unwrap());
         let mut empty_pieces = 0;

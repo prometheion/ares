@@ -30,6 +30,8 @@ use std::path::Path;
 use ares_core::GgmlType;
 use ares_gguf::{Dims, GgufBuilder, Planned, Writer};
 
+use crate::qwen4exp::config::NGRAM_TABLE;
+
 /// The n-gram embedding of a made-up model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NgramShape {
@@ -920,6 +922,46 @@ impl Synthetic {
         file.put(|f| f.str_array::<&str>("tokenizer.ggml.merges", &[]));
     }
 
+    /// The n-gram table as `ty` into `file`.
+    fn table(&self, file: &mut File, ty: GgmlType) {
+        let s = &self.shape;
+        let g = s.ngram.as_ref().expect("a model with an n-gram table");
+        let heads = (g.ngram_size - 1) * g.heads_per_ngram;
+        let rows = (g.head_vocab.iter().sum::<u64>() + g.spare_rows) as usize;
+        let dim = s.n_embd / heads;
+        file.matrix(NGRAM_TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
+    }
+
+    /// The model as a split model of two files, the way unsloth's quants of Qwen4 35B-A3B are:
+    /// the first has everything but the n-gram table, the second only the table, as `table`
+    /// where given (as [`Synthetic::bytes`] has it otherwise). Written as
+    /// `<name>-00001-of-00002.gguf` and `<name>-00002-of-00002.gguf`, or the second one as any
+    /// file for a load with `--ngram-table`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the model has no n-gram table.
+    pub fn bytes_split(&self, table: Option<GgmlType>) -> (Vec<u8>, Vec<u8>) {
+        let split = |file: &mut File, no: u16| {
+            file.put(|f| f.u16("split.no", no).u16("split.count", 2));
+        };
+        let mut first = File::new(self);
+        self.metadata(&mut first);
+        split(&mut first, 0);
+        let mut whole = File::keeping(self);
+        self.tensors(&mut whole, None, None);
+        for (name, dims, ty, content) in whole.take_kept() {
+            if name != NGRAM_TABLE {
+                first.content(&name, &dims, ty, content);
+            }
+        }
+        let mut second = File::new(self);
+        split(&mut second, 1);
+        let own = self.lazy_type.unwrap_or(GgmlType::F32);
+        self.table(&mut second, table.unwrap_or(own));
+        (first.build(), second.build())
+    }
+
     fn tensors(
         &self,
         file: &mut File,
@@ -948,11 +990,8 @@ impl Synthetic {
         matrix(file, "output.weight", &[n, s.n_vocab], 3.0, ends);
         exact(file, "output_hc_down.weight", &[wide, lr], 2.0);
         exact(file, "output_hc_up.weight", &[lr, wide], 2.0);
-        if let Some(g) = &s.ngram {
-            let heads = (g.ngram_size - 1) * g.heads_per_ngram;
-            let rows = (g.head_vocab.iter().sum::<u64>() + g.spare_rows) as usize;
-            let dim = n / heads;
-            matrix(file, "per_layer_token_embd.weight", &[dim, rows], (dim as f32).sqrt(), lazy);
+        if self.shape.ngram.is_some() {
+            self.table(file, lazy);
         }
         for layer in 0..s.n_layer {
             let name = |what: &str| format!("blk.{layer}.{what}");

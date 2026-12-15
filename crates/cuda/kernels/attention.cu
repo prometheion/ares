@@ -10,6 +10,7 @@
 #include "attn_kernel.cuh"
 #include "attn_direct.cuh"
 #include "attn_prompt.cuh"
+#include "attn_far.cuh"
 
 // The tensor-core attention kernels (kernels/attn_kernel.cuh). Per head size: s8, s16 and s48
 // are the decode shapes (up to 8, 16 and 48 vectors, i.e. query heads of the rows of a window), w64 the wide

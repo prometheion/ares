@@ -394,8 +394,8 @@ one by writing the call into its reply in the form the template uses for earlier
 **The format is read off the template** (`ToolFormat::detect` in `ares-tokenizer`): it renders an
 assistant message calling made-up tools with made-up arguments, takes the texts between names,
 keys and values as the format's pieces, and accepts them only if they reproduce the rendered calls
-exactly. One form is understood, the one Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen3.5-0.8B write
-(llama.cpp's Qwen3-Coder format):
+exactly. Two forms are understood. The first is the one Qwen3.8-27B, Qwen3.8-Flash-Next and
+Qwen3.5-0.8B write (llama.cpp's Qwen3-Coder format):
 
 ```text
 <tool_call>
@@ -408,9 +408,36 @@ VALUE
 ```
 
 A string value stands as it is; every other value is JSON. The template writes an empty line
-between a message's text and the first call, and a line break between calls. A template in another
-form (Hermes' JSON object between tags) has no format here; a request with tools for it gets a 400
+between a message's text and the first call, and a line break between calls.
+
+The second is Hermes' and Qwen2.5's, one JSON object between tags with the name first and the
+arguments as an object (what the models of earlier Qwen generations and many fine-tunes write):
+
+```text
+<tool_call>
+{"name": "NAME", "arguments": {"KEY": VALUE}}
+</tool_call>
+```
+
+It has the same pieces without the three of an argument (`ToolFormat::json_arguments`: the
+pieces of an argument are empty): `call_open` runs to the opening quote of the name, `name_close`
+from its closing quote to the arguments, and `call_close` starts with the bracket that closes the
+object. A template in any other form (the arguments as a string of JSON, the name after the
+arguments, several calls in one array) has no format here; a request with tools for it gets a 400
 that says so.
+
+Hermes' own templates write no text for an assistant turn that calls tools (the turn is
+`<|im_start|>assistant` and then the calls), so the probe's answer text is not in the rendering.
+Detection then renders once more without the list of tools, so that the names stand only in the
+calls, reads from the start of the conversation, and takes as `before_calls` the white space
+before the first call. Tests read the published templates of Hermes-2-Pro, Hermes-3, Qwen2.5 and
+QwQ (`crates/tokenizer/tests/templates/`, from llama.cpp's `models/templates`) and pass their
+rendered calls through the splitter.
+
+In the JSON form the call is returned once its arguments are seen to begin with a bracket: a
+`"arguments": null` or a string of JSON is no call, and the whole text of it stays content (counted
+as unread). White space before the closing `}` of the call and inside `call_close` is any white
+space.
 
 ### The grammar of calls
 
@@ -431,6 +458,10 @@ engine's Lark syntax, after llama-server's grammar for this format
   no closing tag, so the value still ends at the first one.
 - A value that may be a string or something else is text up to the closing tag, without the
   string's rules.
+- In the form with a JSON object, the arguments are one object the engine's JSON compiler holds to
+  the tool's schema as a whole: its properties in the order of the schema, the required ones
+  there, and no property the schema does not name unless it says `additionalProperties` (or puts
+  the schema together from others). A tool name that needs an escape in a JSON string is refused.
 - A call may be followed by white space and, when several are allowed, another call; then the
   reply ends. `strict` changes nothing.
 - A rule that makes no sense (`minLength` above `maxLength`; a pattern that is no regular

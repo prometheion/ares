@@ -4,14 +4,15 @@
 
 use std::path::PathBuf;
 
-use ares_hub::{Dir, Kept, Named, Quant, table};
+use ares_hub::{Dir, Kept, Named, Quant, TableChoice, table};
 
 use crate::defaults::Conflict;
 use crate::load::{LoadError, refuse};
-use crate::plan::LoadOptions;
+use crate::plan::{LoadOptions, NgramTable};
 
-/// Whether `model` and `quant` hold together.
+/// Whether `model` and `quant` hold together, and `model` and a table by type.
 pub(crate) fn check(load: &LoadOptions) -> Result<(), Conflict> {
+    check_table(load)?;
     let Some(quant) = &load.quant else { return Ok(()) };
     let flags = ["--quant", "--model"];
     match load.named {
@@ -34,6 +35,63 @@ pub(crate) fn check(load: &LoadOptions) -> Result<(), Conflict> {
             ),
         }),
         Some(_) => Ok(()),
+    }
+}
+
+/// Whether a table by type (`--ngram-table q8_0`) is one the model by name has.
+fn check_table(load: &LoadOptions) -> Result<(), Conflict> {
+    let Some(NgramTable::Type(ty)) = &load.ngram_table else { return Ok(()) };
+    let flags = ["--ngram-table", "--model"];
+    match load.named {
+        _ if load.model.as_os_str().is_empty() => Ok(()),
+        None => Err(Conflict {
+            flags,
+            reason: format!(
+                "ngram-table = {ty} is a table of a model by name ({}), and model = {} is a \
+                 file: name the file of the table",
+                table::names(),
+                load.model.display()
+            ),
+        }),
+        Some(named) if named.table(*ty).is_none() && named.tables.is_empty() => Err(Conflict {
+            flags,
+            reason: format!("{} has no n-gram table of its own to replace", named.name),
+        }),
+        Some(named) if named.table(*ty).is_none() => Err(Conflict {
+            flags,
+            reason: format!(
+                "{} has no n-gram table of type {ty}: there are {}",
+                named.name,
+                named.table_types()
+            ),
+        }),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Which n-gram table a load of `named` takes of its quant: the quant's own, the model's table
+/// of a type (fetched), or a file of the operator's.
+pub(crate) fn table_choice(options: &LoadOptions, named: &'static Named) -> TableChoice {
+    match &options.ngram_table {
+        None => TableChoice::Own,
+        Some(NgramTable::File(_)) => TableChoice::Elsewhere,
+        Some(NgramTable::Type(ty)) => match named.table(*ty) {
+            Some(table) => TableChoice::Listed(table),
+            None => TableChoice::Own,
+        },
+    }
+}
+
+/// The type of the n-gram table that replaces the quant's own, for a plan of what a load would be
+/// before the model's files are there: that of a table by type, or the type of the file `options`
+/// name when it can be read (a file that cannot is refused by the load).
+pub(crate) fn table_type(options: &LoadOptions) -> Option<ares_core::GgmlType> {
+    match options.ngram_table.as_ref()? {
+        NgramTable::Type(ty) => Some(*ty),
+        NgramTable::File(path) => {
+            let file = ares_gguf::Gguf::open_alone(path).ok()?;
+            Some(file.tensor(ares_model::qwen4exp::NGRAM_TABLE)?.ty)
+        }
     }
 }
 
@@ -72,14 +130,20 @@ pub(crate) fn missing(options: &LoadOptions) -> Option<String> {
     let named = options.named?;
     let dir = dir(options).ok()?;
     match quant(options, named, &dir).ok()? {
-        Some(quant) if dir.has(named, quant) => None,
-        Some(quant) => Some(format!(
-            "{} {} ({} of {})",
-            named.title,
-            quant.name,
-            ares_core::units::Bytes(quant.bytes()),
-            named.source.repository
-        )),
+        Some(quant) => {
+            let files = quant.files_with(table_choice(options, named));
+            if dir.has_files(&named.source, &files) {
+                return None;
+            }
+            let bytes = quant.bytes_with(table_choice(options, named));
+            Some(format!(
+                "{} {} ({} of {})",
+                named.title,
+                quant.name,
+                ares_core::units::Bytes(bytes),
+                named.source.repository
+            ))
+        }
         None => Some(format!(
             "{} in the quant recommended for this machine (of {})",
             named.title, named.source.repository
@@ -100,7 +164,9 @@ pub(crate) fn resolve(options: &LoadOptions) -> Result<LoadOptions, LoadError> {
             named.quant_names()
         )));
     };
-    let absent = quant.files.iter().find(|file| dir.kept(&named.source, file) != Kept::Ready);
+    let choice = table_choice(options, named);
+    let files = quant.files_with(choice);
+    let absent = files.iter().find(|file| dir.kept(&named.source, file) != Kept::Ready);
     if let Some(file) = absent {
         return Err(refuse(format!(
             "{} {} is not downloaded: {} is not there, or was not checked yet",
@@ -111,6 +177,9 @@ pub(crate) fn resolve(options: &LoadOptions) -> Result<LoadOptions, LoadError> {
     }
     let mut resolved = options.clone();
     resolved.model = dir.first(named, quant);
+    if let TableChoice::Listed(table) = choice {
+        resolved.ngram_table = Some(NgramTable::File(dir.path(&named.source, &table.file)));
+    }
     resolved.name.get_or_insert_with(|| named.name.to_owned());
     Ok(resolved)
 }
@@ -242,5 +311,67 @@ mod tests {
         let load = options(&[("--model", "/m.gguf")]).load;
         assert_eq!(missing(&load), None);
         assert_eq!(resolve(&load).unwrap(), load);
+    }
+
+    #[test]
+    fn a_table_by_type_is_one_the_model_by_name_has_and_comes_in_place_of_the_quants_own() {
+        let ok = |given: &[(&'static str, &str)]| options(given).check().map_err(|e| e.to_string());
+        ok(&[("--model", "qwen4-35b-a3b"), ("--ngram-table", "Q8_0")]).unwrap();
+        // A file is a table for any model: whether the model has an n-gram table is for the load.
+        ok(&[("--model", "qwen3.8-27b"), ("--ngram-table", "/t/table.gguf_file")]).unwrap();
+        ok(&[("--model", "/m.gguf"), ("--ngram-table", "/t/table.gguf_file")]).unwrap();
+        let error = ok(&[("--model", "qwen3.8-27b"), ("--ngram-table", "q8_0")]).unwrap_err();
+        assert!(error.contains("qwen3.8-27b has no n-gram table of its own"), "{error}");
+        let error = ok(&[("--model", "/m.gguf"), ("--ngram-table", "bf16")]).unwrap_err();
+        assert!(error.contains("name the file of the table"), "{error}");
+        assert!(options::set(&mut ModelOptions::default(), "--ngram-table", " ").is_err());
+
+        let root = std::env::temp_dir().join(format!("ares-names-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let text = root.to_str().unwrap().to_owned();
+        let given =
+            [("--model", "qwen4-35b-a3b"), ("--models-dir", &text), ("--quant", "UD-Q4_K_XL")];
+        let own = options(&given).load;
+        let named = own.named.unwrap();
+        let quant = named.quant("UD-Q4_K_XL").unwrap();
+        let by_type = options(&[given.as_slice(), &[("--ngram-table", "q8_0")]].concat()).load;
+        let elsewhere =
+            options(&[given.as_slice(), &[("--ngram-table", "/t/t.gguf")]].concat()).load;
+        let (own_files, listed, apart) = (
+            quant.files_with(table_choice(&own, named)),
+            quant.files_with(table_choice(&by_type, named)),
+            quant.files_with(table_choice(&elsewhere, named)),
+        );
+        // The quant's own table is its last file, and a table by type is a file of the model's list.
+        assert_eq!(own_files.len(), 2);
+        assert_eq!(&apart[..], &own_files[..1], "a file of the operator's is not fetched");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0], own_files[0]);
+        let table = named.table(ares_core::GgmlType::Q8_0).unwrap();
+        assert_eq!(listed[1], &table.file);
+        assert_ne!(listed[1], own_files[1], "another file than the quant's own table");
+        assert_eq!(
+            quant.bytes_with(table_choice(&by_type, named)),
+            own_files[0].bytes + table.file.bytes
+        );
+        assert_eq!(quant.bytes_with(table_choice(&elsewhere, named)), own_files[0].bytes);
+        assert_eq!(table_type(&by_type), Some(ares_core::GgmlType::Q8_0));
+        assert_eq!(table_type(&own), None);
+        // What is missing is the quant without its own table, and the table by type.
+        let said = missing(&by_type).unwrap();
+        assert!(said.contains("UD-Q4_K_XL"), "{said}");
+        let error = resolve(&by_type).unwrap_err().to_string();
+        assert!(error.contains("UD-Q4_K_XL-00001-of-00002.gguf is not there"), "{error}");
+        // With the files there (their markers are what says so), nothing is missing, and the
+        // table by type is a file at its place in the models directory.
+        let dir = dir(&by_type).unwrap();
+        for file in [listed[0], listed[1]] {
+            let path = dir.path(&named.source, file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; 1]).unwrap();
+        }
+        // Not checked yet: they are still to be looked at by a fetch.
+        assert!(missing(&by_type).is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -373,6 +373,115 @@ pub fn near_pages(devices: &[NearDevice], most: u32) -> NearChoice {
     NearChoice { pages: lo, next_gain, next_loss }
 }
 
+/// The share of the far blocks a decode row reads that copies holding twice a row's picks had
+/// from the steps before (#318). Measured with the 35B on the RTX 4070, 1 024 copies a layer:
+/// 77 to 79 % of a row's picks at 124 000 tokens, 62 to 64 % at 384 000 (the picks move more
+/// between steps in a longer context); the longer contexts are where the copies are weighed, so
+/// the lower value. See `docs/dev/experiments/qwen4-35b.md` ("Copies of the far blocks in VRAM").
+pub const FAR_KEPT: f64 = 0.62;
+
+/// The copies in VRAM of the far blocks a decode step reads (#318, `ares_cuda::FarBlocks`): each
+/// attention layer keeps a number of blocks of the far pages that its indexer picked, from step
+/// to step. Consecutive steps pick mostly the same blocks, so copies that hold a row's far picks
+/// spare the next step the share of them it picks again ([`FarCopies::kept`]) at the price of a
+/// far cell; and a near page then spares only what the copies do not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FarCopies {
+    /// What a far cell costs a decode row on the device, and its attention layers.
+    pub kv: KvPages,
+    /// Cells of a block: the unit of the indexer's picks and of the copies.
+    pub block_cells: u32,
+    /// VRAM a slot takes over the device's attention layers.
+    pub slot_bytes: u64,
+    /// The share of the far blocks a row reads that the copies hold from the steps before
+    /// ([`FAR_KEPT`]).
+    pub kept: f64,
+    /// The sequences a step serves at once (`--parallel`), whose rows read blocks of their own.
+    pub sequences: u32,
+}
+
+impl FarCopies {
+    /// The slots a layer keeps: twice the blocks a decode row reads of it beyond the dense
+    /// limit for every sequence a step serves, so that the picks of a step and those of the
+    /// step before fit, as a power of two, and at least `least`.
+    pub fn slots(&self, least: u32) -> u32 {
+        let row = (self.kv.read_cells / self.block_cells.max(1)).max(1);
+        (2 * row * self.sequences.max(1)).next_power_of_two().max(least)
+    }
+
+    /// What the copies spare a decode row of a sequence of `cells` cells whose first
+    /// `near_cells` lie in VRAM: the share of its reads beyond them (spread over the sequence
+    /// as [`KvPages::gain`] counts them), `kept` of those, at the price of a far cell on every
+    /// layer. Nothing within the dense limit, where a row reads its cells without picks.
+    pub fn gain(&self, cells: u32, near_cells: u32) -> f64 {
+        if cells <= self.kv.read_cells || cells <= near_cells {
+            return 0.0;
+        }
+        let far = f64::from(cells - near_cells) / f64::from(cells);
+        let reads = f64::from(self.kv.read_cells) * far;
+        self.kept * reads * self.kv.far_cell * f64::from(self.kv.layers)
+    }
+
+    /// What a near page spares where the copies serve the far reads: only the reads they miss.
+    pub fn near_pages(&self) -> KvPages {
+        KvPages { far_cell: self.kv.far_cell * (1.0 - self.kept).max(0.0), ..self.kv }
+    }
+}
+
+/// One device's part of the choice of copies of far blocks ([`far_copies`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FarDevice {
+    /// What the copies spare there.
+    pub copies: FarCopies,
+    /// The bytes they take whatever their number (the map of the far pages' blocks).
+    pub fixed: u64,
+    /// The bytes the expert slots have there, which the copies take from.
+    pub room: u64,
+    /// What the slots spare with so many bytes.
+    pub slots: Curve,
+}
+
+impl FarDevice {
+    /// The bytes `slots` copies a layer take there.
+    pub fn bytes(&self, slots: u32) -> u64 {
+        self.fixed + self.copies.slot_bytes * u64::from(slots)
+    }
+}
+
+/// The copies of far blocks chosen, and what they weighed ([`far_copies`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FarChoice {
+    /// Slots a layer keeps, 0 for none.
+    pub slots: u32,
+    /// The slots weighed (also where they did not pay).
+    pub weighed: u32,
+    /// What they spare a decode row over all devices, and what their VRAM spares as expert
+    /// slots there (seconds).
+    pub gain: f64,
+    pub loss: f64,
+}
+
+/// Whether the attention layers keep copies of the far blocks they read, and how many: as many
+/// as [`FarCopies::slots`] says on every device (the same count everywhere: the pool's tables
+/// are shared) where what they spare a decode row of a sequence of `cells` cells with
+/// `near_cells` of them near beats what their VRAM spares as expert slots; none otherwise, and
+/// none where a device's room does not hold them.
+pub fn far_copies(devices: &[FarDevice], (cells, near_cells): (u32, u32), least: u32) -> FarChoice {
+    let slots = devices.iter().map(|d| d.copies.slots(least)).max().unwrap_or(0);
+    let gain: f64 = devices.iter().map(|d| d.copies.gain(cells, near_cells)).sum();
+    let mut loss = 0.0;
+    for d in devices {
+        let bytes = d.bytes(slots);
+        if bytes > d.room {
+            loss = f64::INFINITY;
+            break;
+        }
+        loss += d.slots.at(d.room) - d.slots.at(d.room - bytes);
+    }
+    let pays = slots > 0 && gain > loss;
+    FarChoice { slots: if pays { slots } else { 0 }, weighed: slots, gain, loss }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +510,60 @@ mod tests {
         // RAM's slots begin where VRAM's end, priced at the drive.
         let ram = ram_gains(&picks, 2, short);
         assert!((ram[0] - 0.2 * 1000e-6).abs() < 1e-12 && ram.len() == 2);
+    }
+
+    #[test]
+    fn copies_of_far_blocks_hold_two_rows_of_picks_and_spare_what_the_next_step_reads_again() {
+        let copies = FarCopies {
+            kv: kv(100e-9),
+            block_cells: 4,
+            slot_bytes: 43_520,
+            kept: 0.9,
+            sequences: 1,
+        };
+        assert_eq!(copies.slots(1024), 1024, "2 x 512 blocks");
+        assert_eq!(copies.slots(4096), 4096);
+        assert_eq!(FarCopies { sequences: 3, ..copies }.slots(1024), 4096, "3 x 2 x 512 blocks");
+        // Nothing within the dense limit or the near pages; beyond, the far share of the reads.
+        assert_eq!(copies.gain(2048, 0), 0.0);
+        assert_eq!(copies.gain(100_000, 100_000), 0.0);
+        let half = copies.gain(200_000, 100_000);
+        assert!((half - 0.9 * 1024.0 * 100e-9 * 10.0).abs() < 1e-12, "{half}");
+        assert!(copies.gain(400_000, 100_000) > half);
+        // A near page spares only the reads the copies miss.
+        assert!((copies.near_pages().far_cell - 10e-9).abs() < 1e-18);
+    }
+
+    #[test]
+    fn copies_of_far_blocks_are_kept_where_they_spare_more_than_their_vram_as_slots() {
+        let copies = FarCopies {
+            kv: kv(100e-9),
+            block_cells: 4,
+            slot_bytes: 43_520,
+            kept: 0.9,
+            sequences: 1,
+        };
+        let bytes = 43_520 * 1024;
+        // Slots that spare 1 us per MiB in a room they fill: 42.5 us for the copies' 42.5 MiB.
+        let slots = Curve::of(&[Ask { unit: 1 << 20, floor: 0, gains: vec![1e-6; 1000] }]);
+        let full = 1000 << 20;
+        let device = |room| FarDevice { copies, fixed: 0, room, slots: slots.clone() };
+        let deep = far_copies(&[device(full)], (400_000, 100_000), 1024);
+        assert_eq!((deep.slots, deep.weighed), (1024, 1024));
+        let loss = bytes as f64 / f64::from(1 << 20) * 1e-6;
+        assert!(deep.gain > deep.loss && (deep.loss - loss).abs() < 1e-9, "{deep:?}");
+        // Where the room holds more than the slots want, the copies cost them less.
+        assert!(far_copies(&[device(full + bytes / 2)], (400_000, 100_000), 1024).loss < loss);
+        // A context within the near pages gains nothing: no copies.
+        let short = far_copies(&[device(full)], (100_000, 100_000), 1024);
+        assert_eq!((short.slots, short.weighed), (0, 1024));
+        // A room that does not hold them: none.
+        let tight = far_copies(&[device(bytes - 1)], (400_000, 100_000), 1024);
+        assert_eq!(tight.slots, 0);
+        assert!(tight.loss.is_infinite());
+        // Two devices: the gains and losses of both.
+        let two = far_copies(&[device(full), device(full)], (400_000, 100_000), 1024);
+        assert!((two.gain - 2.0 * deep.gain).abs() < 1e-12 && two.slots == 1024);
     }
 
     #[test]

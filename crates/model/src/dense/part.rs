@@ -1957,6 +1957,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 DevicePtr::NULL,
                 pages.offset(at.pool),
                 DevicePtr::NULL,
+                DevicePtr::NULL,
                 self.at(self.s.status),
             )?;
         }

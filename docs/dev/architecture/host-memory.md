@@ -62,6 +62,15 @@ what the tier gave up. Until the cache's worth is measured, the tier holds all i
 
 </details>
 
+**A checkpoint with no room in `--ram` ends its request, not the engine** (#305). The places of
+the checkpoints are page-locked chunks booked as the K and V are (`PinnedRam::book_checkpoints`,
+which says `NoRoom`, the same lack of memory as for K and V). `Places::pointer` that finds no
+room refuses the place for that slot, skips the copies into and out of it, and reports a
+`SequenceFault::no_memory` after the step; the conductor ends that request with `NoMemory` (507
+with `Retry-After`) and goes on (`docs/dev/architecture/overview.md`, "When a sequence fails").
+`fit_saves` still keeps the plan from asking for more places than the limit holds; this is the
+way down where it was wrong or the machine's memory moved.
+
 **Experts left on the drive are said at load** (`load/qwen4exp.rs`, `log_on_the_drive`). After
 the tiers are filled, the load says how many experts have a slot in neither VRAM nor the tier
 (at least: the tier may hold copies of experts VRAM holds) and their bytes. A step reads the

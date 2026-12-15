@@ -22,6 +22,8 @@
 //! the pieces' addresses, each locked piece being an import at an address of
 //! its own (`docs/dev/architecture/vulkan.md`, "The far pool").
 
+pub(crate) mod copies;
+
 use std::sync::Arc;
 
 use ares_cuda::{DevicePtr, FAR_ENTRY};
@@ -29,6 +31,8 @@ use ares_gpu::FarTable;
 use ares_runtime::{ContextLock, ContextRegion, ContextShort, ModelError, PinnedRam};
 
 use super::{PAGE_ENTRY, invalid};
+
+pub(crate) use copies::{FarCopies, FarTotals, copies_bytes, far_copies_paused};
 
 /// The bytes a piece of the pool takes over all its layers, about: what is
 /// locked at a time. A lock costs about half a millisecond per MiB, so a piece

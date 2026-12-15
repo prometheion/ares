@@ -143,7 +143,8 @@ fn qwen4_35b_answers_in_every_placement() {
 /// steps of up to eight rows, its K and V beyond the near pages in page-locked RAM as on CUDA (the
 /// near pages by the price measured at load, which every device logs), and answers in German and
 /// in English and begins the hash table's answer as the reference does, with every pick of an
-/// expert a hit or a miss.
+/// expert a hit or a miss. With `ARES_TEST_VULKAN_MAX_BUFFER` (a driver's small largest buffer)
+/// the log names the buffers the expert slots are cut into (#322).
 #[test]
 fn qwen4_35b_answers_on_vulkan_devices() {
     if std::env::var_os("ARES_TEST_VULKAN").is_none() {
@@ -186,6 +187,14 @@ fn qwen4_35b_answers_on_vulkan_devices() {
         assert!(log.contains("the indexer's keys of every page"), "{devices}: {log}");
         if devices.contains(',') {
             assert!(log.contains("Vulkan devices share no layer"), "{devices}: {log}");
+        }
+        // With a small largest buffer (`ARES_TEST_VULKAN_MAX_BUFFER`, RADV's 4 GiB) the expert
+        // slots lie in several buffers under it (#322).
+        if std::env::var_os("ARES_TEST_VULKAN_MAX_BUFFER").is_some() {
+            assert!(log.contains("the expert slots lie in"), "{devices}: {log}");
+            for line in log.lines().filter(|l| l.contains("the expert slots lie in")) {
+                eprintln!("RES Vulkan {devices}: {line}");
+            }
         }
         let client: &Client = &server;
         let ask = |question: &str| {
@@ -442,6 +451,92 @@ fn drafts_change_no_token_on(
         }
     }
     server.stop();
+}
+
+/// `--ngram-table` (#185): the first part of a quant alone in a directory of its own (a link,
+/// the quant's own second part not there) and the table of its second part named as the table
+/// give the model of the whole quant: the replies at temperature 0 are the same up to a near tie
+/// (the CPU serving misses where a device serves them), the log names the table and its type, and
+/// a table whose rows are not the model's is refused by name. `ARES_TEST_QWEN4_35B` names the
+/// first part; its second part, next to it, is the table.
+#[test]
+fn qwen4_35b_reads_its_table_from_another_file() {
+    let Some(model) = model() else { return };
+    let name = model.file_name().and_then(|n| n.to_str()).expect("a file name").to_owned();
+    let Some(second) = name.strip_suffix("-00001-of-00002.gguf") else {
+        eprintln!("SKIP: {name} is not the first of two parts");
+        return;
+    };
+    let table = model.with_file_name(format!("{second}-00002-of-00002.gguf"));
+    assert!(table.is_file(), "{}", table.display());
+    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4-35b-table");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let alone = scratch.join(&name);
+    std::os::unix::fs::symlink(&model, &alone).unwrap();
+
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    let ram = ram();
+    let flags = |more: &[&'static str]| -> Vec<String> {
+        let mut flags: Vec<String> = ["--devices", &devices, "--ram", &ram, "--drafters", "none"]
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect();
+        flags.extend(["--chat-var", "enable_thinking=false"].map(str::to_owned));
+        flags.extend(more.iter().map(|flag| (*flag).to_owned()));
+        flags
+    };
+    let run = |model: &std::path::Path, extra: &[String], port: u16| {
+        let flags: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let mut server = serve_model(model, port, &flags, SLOW);
+        let log = server.logged().join("\n");
+        let client: &Client = &server;
+        let ask = |question: &str| {
+            let body = client.chat(
+                question,
+                json!({"max_tokens": 80, "temperature": 0, "logprobs": true, "top_logprobs": 8}),
+            );
+            client.post("/v1/chat/completions", &body)
+        };
+        let replies = [ask(HASH_TABLE), ask(GERMAN), ask(HASH_TABLE), ask(GERMAN)];
+        let texts: Vec<String> = replies.iter().map(answer).collect();
+        let tokens: Vec<_> = replies.iter().map(tokens).collect();
+        server.stop();
+        (log, texts, tokens)
+    };
+
+    // The quant as it is, with its own table.
+    let (_, whole, whole_tokens) = run(&model, &flags(&[]), port(9));
+    assert!(mentions(&whole[0], &["hash function"]) && whole[0].starts_with(HASH_TABLE_START));
+    // The first part alone, and the table of the second part named.
+    let table_text = table.to_str().expect("a path");
+    let mut by_file = flags(&["--ngram-table"]);
+    by_file.push(table_text.to_owned());
+    let (log, text, text_tokens) = run(&alone, &by_file, port(8));
+    assert!(log.contains("opened the model file") && log.contains("parts=2"), "{log}");
+    assert!(log.contains("the n-gram table is read from") && log.contains("in place of"), "{log}");
+    eprintln!("RES a table of another file: {:?}", text[0]);
+    assert!(mentions(&text[1], GERMAN_WORDS), "{:?}", text[1]);
+    // The first and the third reply are of one prompt, the second and the fourth of another: the
+    // other of a pair is the noise of the run.
+    for (at, (got, want)) in text.iter().zip(&whole).enumerate() {
+        match parting(&text_tokens[at], &whole_tokens[at], &whole_tokens[(at + 2) % 4]) {
+            None => assert_eq!(got, want, "reply {at}"),
+            Some((near, said)) => {
+                eprintln!("RES a table of another file, reply {at} parts at {said}");
+                assert!(near, "reply {at} parts from the whole quant's at {said}");
+            }
+        }
+    }
+    // Without the table, the first part alone is refused by name.
+    let mut command = common::process::ares();
+    command.arg("--model").arg(&alone).args(["--port", &port(7).to_string()]);
+    command.args(["--devices", &devices, "--ram", &ram, "--drafters", "none"]);
+    let mut refused = common::process::Server::spawn(command, SLOW);
+    assert!(!refused.wait_exit().success(), "the first part alone loads");
+    let said = refused.logged().join("\n");
+    assert!(said.contains("00002-of-00002"), "{said}");
+    std::fs::remove_dir_all(&scratch).unwrap();
 }
 
 /// A list of `lines` facts that only `seed` decides (about 16 tokens a line), as `real_cache`

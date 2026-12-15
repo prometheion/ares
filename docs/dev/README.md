@@ -176,6 +176,7 @@ variable, the same in every crate:
 | `ARES_TEST_VULKAN_SUBGROUP` | every Vulkan pipeline requires subgroups of this width; a device that cannot is skipped by name | the device's own |
 | `ARES_TEST_VULKAN_PLAIN` | `1` hides cooperative matrices, so the tiled prompt kernels run on a card that has them | off |
 | `ARES_TEST_VULKAN_STEP` | read by `ares` itself: records the Vulkan steps without the levers named (`barriers`, `batches`, `independent`, `all`), to time each one | off |
+| `ARES_TEST_VULKAN_MAX_BUFFER` | read by `ares` itself: every Vulkan device makes no buffer larger than these bytes, as a driver with a small `maxBufferSize` says (AMD's RADV and Intel's ANV: `4294967292`), so the paths that cut buffers under it run on any card (#322) | the driver's |
 | `ARES_TEST_SPREAD` | `tensor`: both devices on every layer in `qwen4exp_device` | split by layers |
 | `ARES_TEST_MIXER` | which of the two devices holds the streams under `ARES_TEST_SPREAD=tensor` | `0` |
 | `ARES_TEST_SHARED` | `mixer`: the shared expert on the mixer's device | off |

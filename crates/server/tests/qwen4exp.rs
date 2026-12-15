@@ -213,3 +213,20 @@ fn a_draft_vocabulary_of_the_block_is_read_before_a_device_is_touched() {
     let stderr = refuses(&["--drafters", block, "--draft-vocab", list.to_str().unwrap()], "line 4");
     assert!(stderr.contains("'seven' is not a token id"), "{stderr}");
 }
+
+/// `--ngram-table` (#185) for a model that has no n-gram block is refused by name before a device
+/// is touched: the table would be read by no one. A table by type is for a model by name.
+#[test]
+fn an_ngram_table_for_a_model_without_one_is_refused_by_name() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen4exp-binary");
+    let table = dir.join("table.gguf_file");
+    let (_, second) = Synthetic::small(3).bytes_split(None);
+    std::fs::write(&table, second).unwrap();
+    let stderr = refuses(&["--ngram-table", table.to_str().unwrap()], "--ngram-table");
+    assert!(stderr.contains("has no n-gram table to replace"), "{stderr}");
+    // A mistake of the options is a usage error, as for a quant of a model that is a file.
+    let output = ares(&["--ngram-table", "q8_0"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("name the file of the table"), "{stderr}");
+}

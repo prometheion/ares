@@ -53,6 +53,9 @@ pub struct ExpertStats {
     /// VRAM holds among them), over the model's layers.
     pub vram_experts: u64,
     pub ram_experts: u64,
+    /// The experts the model has over its layers (layers times experts of a layer), what
+    /// `vram_experts` and `ram_experts` are shares of; 0 for a model without experts.
+    pub total_experts: u64,
     /// Experts a wide step read from the file that were kept in the RAM tier afterwards
     /// (each a copy out of staging), and experts that took a VRAM slot from their transit
     /// slot.
@@ -160,6 +163,8 @@ pub struct EngineStats {
     pub page_copies: u64,
     /// Sequences running when the copy was made.
     pub sequences: u32,
+    /// Requests in line for a sequence when the copy was made.
+    pub waiting: u32,
     /// Pages of sequence state that are free.
     pub pages_free: u32,
     /// All pages of sequence state.
@@ -191,6 +196,29 @@ pub struct EngineStats {
     pub graph_instances: u64,
     #[serde(default)]
     pub graph_failures: u64,
+    /// The copies in VRAM of the far blocks of K and V the decode steps read, for a model that
+    /// keeps K and V beyond VRAM and such copies.
+    #[serde(default)]
+    pub far_blocks: FarBlockStats,
+}
+
+/// What the copies in VRAM of the far blocks of K and V did since the engine started (#318):
+/// summed over the attention layers and devices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FarBlockStats {
+    /// Blocks of K and V beyond VRAM that the rows of steps read (a block a row reads counted
+    /// for every row): `reads = hits + copies + in_place`.
+    pub reads: u64,
+    /// The reads from a copy in VRAM that was there or that the step made for another row.
+    pub hits: u64,
+    /// Blocks copied over the link into VRAM (the read that missed counted here).
+    pub copies: u64,
+    /// Steps of a layer that missed more blocks than the copies had slots for (the rest read
+    /// over the link).
+    pub short: u64,
+    /// The reads of blocks that got no slot, over the link.
+    #[serde(default)]
+    pub in_place: u64,
 }
 
 impl EngineStats {

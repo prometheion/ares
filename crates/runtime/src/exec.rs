@@ -121,11 +121,20 @@ pub struct StepOutput {
 pub struct SequenceFault {
     pub slot: u32,
     pub message: String,
+    /// The fault is a lack of memory (the RAM limit had no room for what the sequence
+    /// needs, such as a checkpoint), not a state found wrong: its request ends with
+    /// [`EngineError::NoMemory`](ares_api::EngineError::NoMemory).
+    pub no_memory: bool,
 }
 
 impl SequenceFault {
     pub fn new(slot: u32, message: impl Into<String>) -> Self {
-        Self { slot, message: message.into() }
+        Self { slot, message: message.into(), no_memory: false }
+    }
+
+    /// A fault of `slot` for lack of memory.
+    pub fn no_memory(slot: u32, message: impl Into<String>) -> Self {
+        Self { slot, message: message.into(), no_memory: true }
     }
 
     /// Adds `fault` to `faults` unless they hold one of its slot already: a

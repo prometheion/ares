@@ -78,6 +78,15 @@ value or is a switch (and its off spelling, `--no-reasoning-preserve`), whether 
 the server or a model, whether it may repeat, and its help. A default of a request field also
 has how the field is read, shown and filled (`defaults::Setting`). `ares --help` is printed from
 the table.
+`ares --help-json` prints the same table as data (`options::help_json`: flag, short, off
+spelling, key, environment variable, kind, choices, default as the help states it, scope, repeats,
+group, help; an option that `Opt::choices` lists tells its words), and `ares --check-preset
+<FILE>` reads a preset file the way the server does (`preset::Presets::read_all` keeps going past
+a bad section and says one problem for each, with file and line) and checks each model without
+loading it (`load::check_model`: its file opens, the architecture and the tokenizer are known,
+the chat options and the drafters are valid; not the devices' memory, and not a model by name
+that is not downloaded yet). An option written in the table gets a kind from its placeholder
+(`Opt::value_kind`); an unknown placeholder is `text`.
 
 | Source | Form | Precedence |
 | --- | --- | --- |
@@ -276,7 +285,7 @@ llama.cpp's and written for a person. A request's lines begin with `request <id>
 
 | When | What |
 | --- | --- |
-| taken | its API, model and the parameters it gives |
+| taken | its API, model and the parameters it gives; a call that only counts tokens (`/v1/chat/completions/input_tokens`, `/tokenize` with messages: `Purpose::Count` of `generate::prepare`) writes `request <id> counted` instead, so a client that asks the size of its conversation does not look like a request taken |
 | started (first progress event) | the prompt, what the cache gave, the time since the hand-over |
 | a long prompt | `prompt processing, n_tokens = , progress = , t = s / tokens per second` (llama.cpp's `print_timings_pp`): from 3 s in, at each tenth or every 10 s, never within 3 s of the last |
 | a long reply | `n_gen = , tg = t/s, tg_3s = t/s` (llama.cpp's `print_timings_tg`): from the 100th token, at most every 3 s; the rate since the first token and since the last line, from `Event::Generated` |
@@ -284,6 +293,15 @@ llama.cpp's and written for a person. A request's lines begin with `request <id>
 | the end, trace level | a `spec statistics` line per draft source (`Drafts::by_source`): windows, mean length, drafts tested and accepted at each position and the share of windows that accepted it, as llama.cpp's `common_speculative_print_stats`. A draft counts as tested when the drafts before it in its window were accepted (the engine's `drafts_tested_at`/`drafts_accepted_at` for this request, filled in `conductor/commit.rs`) |
 
 The same fields are the debug lines `request` and `request finished`.
+
+With `--log-format json` the figures are fields beside the text, and a line that says something a
+supervisor reads has an `event` field (under `fields`, where `tracing`'s JSON puts them):
+`load_plan` (split, devices), `device_loaded` (bytes of weights, state, K and V, taken and free,
+upload time), `model_loaded` (`load_ms`, `since_start_ms`), `request_started` (`waited_ms`,
+prompt, cached and compute tokens), `request_finished` (`ended`: `stop`, `length`, `cancelled`,
+`error` or `refused`; the token counts and the times), `request_drafts`, `request_counted` and
+`exit` (the last line of a server that stopped for a failure: `code`, `reason`). A request's own
+expert figures are not in the fields: the engine counts the experts per model, not per request.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an
@@ -298,6 +316,17 @@ The same fields are the debug lines `request` and `request finished`.
   priorities) and, per model, histograms of requests that ended with a reply
   (`metrics/latency.rs`): the wait in line (`ares_request_queue_seconds`), the prompt after it,
   the time to the first token, the time per later token, and the whole request.
+  `/metrics` is answered while a step runs: the conductor keeps a copy of its statistics
+  (`Conductor::publish_due`, at the start of every step and every `progress::LOOK` of it, and
+  every answer the conductor gives itself, so a monitor's counters never fall back) and `Runtime::snapshot_quick` asks it for fresh ones, waiting at most `MONITOR_WAIT`
+  (250 ms) before it takes the kept copy (at most about a second old, or the last answer the conductor gave). A step of any kind
+  that outlasts the wait, a mixture's decode step streaming experts among them, is answered so. The model's own gauges come from the server, not the engine:
+  `progress.rs` keeps a load's account (phase, bytes uploaded since it began: `ares_model::
+  uploaded_bytes`, a counter of `blocks/arena.rs`'s `Reader::upload`) for `GET /v1/models` and
+  `/models/sse`, and at its end the load's time and the VRAM it took of each device
+  (`Lease::loaded_in`), for `ares_last_load_seconds` and `ares_vram_bytes{device}`.
+  `ares_thinking_tokens_total` is added by the request's stream when it ends (`bridge.rs`,
+  `Flight::counters_text`).
 
 ## Prompt progress
 
@@ -310,16 +339,16 @@ prompt (in `Conductor::deliver`, before the step's text, so the step that ends t
 it whole first). Never after the first token. `processed` only rises. What is left counts the rows
 still to run (replayed rows included), spread over the uncached tokens, so a replay moves it.
 
-A long step of one prompt is waited for in slices of a second (`Executor::wait_for_step`, only
-when the step's one part is a prompt that still reports). After each slice the conductor reports
-the share the model says is done (`Executor::step_share`, from `StepContext::share`):
+Every step is waited for in slices of a second (`Executor::wait_for_step`; it returns at once
+when the step ends, so a short step costs no slice, but the wake counts of `conductor_wakes` then
+see the step as ended while spinning). After each slice, when the step's one part is a prompt that
+still reports, the conductor reports the share the model says is done (`Executor::step_share`, from `StepContext::share`):
 
 - Flash-Next's pass raises it after every micro-batch of its layers, and at every pause;
 - the dense pipeline's part with the output head reads the events it recorded behind each block
   (`DeviceModel::wait_sharing`, `dense/part/progress.rs`, #86).
 
-A model that says nothing of its steps costs one slice per long step. Steps of generation are
-waited for whole.
+A model that says nothing of its steps costs one slice per long step.
 
 The bridge uses every event for the log and drops one that finds the queue half full.
 `Generation::reporting` passes them to a stream that asked (`return_progress` on chat, completions

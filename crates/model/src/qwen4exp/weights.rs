@@ -23,7 +23,7 @@ use ares_gguf::Gguf;
 
 pub use crate::files::Matrix;
 use crate::files::{FileError, Table};
-use crate::qwen4exp::config::{Config, FeedForward};
+use crate::qwen4exp::config::{Config, FeedForward, NGRAM_TABLE};
 use crate::qwen4exp::error::{Error, Result};
 
 /// What a tensor of the file that the table does not take is not part of.
@@ -822,7 +822,7 @@ fn norm_plus_one(t: &mut Table<'_>, name: &str, len: usize) -> Result<Vec<f32>> 
 }
 
 fn ngram_table<'g>(t: &mut Table<'g>, row_dim: usize, rows: u64) -> Result<NgramTable<'g>> {
-    let info = t.info("per_layer_token_embd.weight", &[row_dim as u64, rows])?;
+    let info = t.info(NGRAM_TABLE, &[row_dim as u64, rows])?;
     let data = t.rows(info, row_dim, rows)?;
     let row_bytes = data.len() / rows as usize;
     Ok(NgramTable { ty: info.ty, rows, row_dim, row_bytes, data })

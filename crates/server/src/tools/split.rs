@@ -87,6 +87,8 @@ pub(crate) struct CallSplitter {
     /// The text of the opening and the name of a drifted call being read,
     /// and the name.
     drifted: (String, String),
+    /// How many times the model opened a call that was not read as one.
+    unread: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,12 @@ enum State {
     /// In a call that drifted from the format, of the tool of this name: it
     /// is read whole, then told.
     Drifted,
+    /// In the arguments of a call whose format writes them as one JSON
+    /// object: `depth` is how many brackets are open (none before the
+    /// object starts), `in_string` and `escaped` where the last text ended.
+    Object { depth: u32, in_string: bool, escaped: bool },
+    /// After that object: the end of the call.
+    ObjectEnd,
 }
 
 /// `text` as the inside of a JSON string.
@@ -144,6 +152,7 @@ impl CallSplitter {
             schema: None,
             arguments: 0,
             finished: false,
+            unread: 0,
         }
     }
 
@@ -158,6 +167,14 @@ impl CallSplitter {
         self.format.trigger()
     }
 
+    /// How many calls the model wrote that were not read as calls so far: a
+    /// marker that no call followed, the opening of a call of a tool the
+    /// request does not offer, a drifted call that failed its schema, and a
+    /// call the end of the reply cut.
+    pub fn unread(&self) -> usize {
+        self.unread
+    }
+
     /// Takes the next piece of the answer.
     pub fn push(&mut self, text: &str) -> Vec<Part> {
         self.buffer.push_str(text);
@@ -168,7 +185,11 @@ impl CallSplitter {
     /// call that the end cuts stays as far as it came.
     pub fn finish(&mut self) -> Vec<Part> {
         self.finished = true;
-        self.sort()
+        let parts = self.sort();
+        if !matches!(self.state, State::Text | State::ObjectEnd) {
+            self.unread += 1;
+        }
+        parts
     }
 
     fn sort(&mut self) -> Vec<Part> {
@@ -211,6 +232,10 @@ impl CallSplitter {
             State::Json => self.json(parts),
             State::Either(kinds) => self.either(parts, kinds),
             State::Drifted => self.drifted(parts),
+            State::Object { depth, in_string, escaped } => {
+                self.object(parts, depth, in_string, escaped)
+            }
+            State::ObjectEnd => self.object_end(),
         }
     }
 
@@ -300,6 +325,7 @@ impl CallSplitter {
             }
             Some(_) => {
                 // Not a call: the opener is text, and so is what follows.
+                self.unread += 1;
                 let end = at + opener.len();
                 Self::content(parts, &self.buffer[..end]);
                 self.buffer.drain(..end);
@@ -334,6 +360,7 @@ impl CallSplitter {
             None => {
                 // Not a call after all: its text is content, and what follows
                 // its opening is read again.
+                self.unread += 1;
                 Self::content(parts, &std::mem::take(&mut self.layout));
                 Self::content(parts, &head);
             }
@@ -345,6 +372,7 @@ impl CallSplitter {
     /// The buffer is not a call after all: `seen`, the markup read so far, is
     /// content with the white space before it, and so is what follows.
     fn not_a_call(&mut self, parts: &mut Vec<Part>, seen: &str) -> bool {
+        self.unread += 1;
         Self::content(parts, &std::mem::take(&mut self.layout));
         Self::content(parts, seen);
         self.state = State::Text;
@@ -384,15 +412,94 @@ impl CallSplitter {
             // At the end: the name is cut, and there is no call to return.
             return self.wait();
         };
+        let after = open.len() + len + self.format.name_close.len();
+        if self.format.json_arguments() {
+            // The arguments are an object, or this is no call: the call is
+            // returned only once the bracket is there, so that text that is
+            // none (`"arguments": null`, a string of JSON) can still stay text.
+            match self.buffer[after..].trim_start_matches(is_space).chars().next() {
+                None => return self.wait(),
+                Some('{') => {}
+                Some(_) => {
+                    let seen = format!("{trigger}{}", &self.buffer[..after]);
+                    self.buffer.drain(..after);
+                    return self.not_a_call(parts, &seen);
+                }
+            }
+        }
         let name = self.buffer[open.len()..open.len() + len].to_owned();
-        self.buffer.drain(..open.len() + len + self.format.name_close.len());
+        self.buffer.drain(..after);
         self.schema = self.tools.get(&name).cloned();
         let index = self.calls;
         self.calls += 1;
         self.arguments = 0;
         parts.push(Part::Call { index, id: format!("{}{index}", self.id), name });
-        self.fragment(parts, "{");
-        self.state = State::Arguments;
+        if self.format.json_arguments() {
+            self.state = State::Object { depth: 0, in_string: false, escaped: false };
+        } else {
+            self.fragment(parts, "{");
+            self.state = State::Arguments;
+        }
+        true
+    }
+
+    /// The arguments as the model wrote them, up to the bracket that closes
+    /// the object: they are JSON already, and go out as they come.
+    fn object(
+        &mut self,
+        parts: &mut Vec<Part>,
+        depth: u32,
+        in_string: bool,
+        escaped: bool,
+    ) -> bool {
+        let (mut depth, mut in_string, mut escaped) = (depth, in_string, escaped);
+        if depth == 0 {
+            let blank = self.buffer.len() - self.buffer.trim_start_matches(is_space).len();
+            self.buffer.drain(..blank);
+        }
+        let mut end = None;
+        for (at, c) in self.buffer.char_indices() {
+            if in_string {
+                match (escaped, c) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_string = false,
+                    _ => {}
+                }
+            } else {
+                match c {
+                    '"' => in_string = true,
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(at + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let text: String = self.buffer.drain(..end.unwrap_or(self.buffer.len())).collect();
+        self.fragment(parts, &text);
+        if end.is_some() {
+            self.state = State::ObjectEnd;
+            return true;
+        }
+        self.state = State::Object { depth, in_string, escaped };
+        self.wait()
+    }
+
+    /// What closes the call after its arguments: the rest of the format's
+    /// end. Anything else ends the call all the same, and is content.
+    fn object_end(&mut self) -> bool {
+        match loose_prefix(&self.buffer, &self.format.call_close) {
+            Loose::Is(len) => self.buffer.drain(..len).for_each(drop),
+            Loose::Not => {}
+            Loose::More => return self.wait(),
+        }
+        self.state = State::Text;
         true
     }
 
@@ -509,4 +616,37 @@ impl CallSplitter {
         self.state = State::Arguments;
         true
     }
+}
+
+/// Whether a text starts with a piece, white space in the piece standing for
+/// any white space in the text.
+enum Loose {
+    /// It does, with this many bytes.
+    Is(usize),
+    /// It does not.
+    Not,
+    /// It is too short to tell.
+    More,
+}
+
+/// Compares `text` with the start of `piece`, a run of white space in `piece`
+/// matching a run of any length (also none) in `text`: the model writes
+/// ` }\n</tool_call>` as often as `}\n</tool_call>`.
+fn loose_prefix(text: &str, piece: &str) -> Loose {
+    // White space before the piece is no part of it.
+    let mut at = text.len() - text.trim_start_matches(is_space).len();
+    let mut want = piece.chars().peekable();
+    while let Some(c) = want.next() {
+        if is_space(c) {
+            while want.next_if(|c| is_space(*c)).is_some() {}
+            at += text[at..].len() - text[at..].trim_start_matches(is_space).len();
+            continue;
+        }
+        match text[at..].chars().next() {
+            None => return Loose::More,
+            Some(t) if t == c => at += t.len_utf8(),
+            Some(_) => return Loose::Not,
+        }
+    }
+    Loose::Is(at)
 }

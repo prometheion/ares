@@ -965,6 +965,7 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
         // SAFETY: as above.
@@ -981,6 +982,7 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
                 exact_pool,
                 converted_pool,
                 far_pool,
+                far_map,
                 status,
             )
         }?)
@@ -995,6 +997,7 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         exact_pool: DevicePtr,
         converted_pool: DevicePtr,
         far_pool: DevicePtr,
+        far_map: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
         // SAFETY: as above.
@@ -1008,9 +1011,47 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
                 exact_pool,
                 converted_pool,
                 far_pool,
+                far_map,
                 status,
             )
         }?)
+    }
+
+    fn far_blocks(&self) -> bool {
+        true
+    }
+
+    unsafe fn far_reset(&self, stream: &Stream, far: &ares_cuda::FarBlocks) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::AttentionKernels::far_reset(self, stream, far) }?)
+    }
+
+    unsafe fn far_resolve(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        far: &ares_cuda::FarBlocks,
+        far_pool: DevicePtr,
+        rows: (DevicePtr, u32),
+        lists: (DevicePtr, DevicePtr, u32),
+        tables: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::AttentionKernels::far_resolve(
+                self, stream, geo, far, far_pool, rows, lists, tables,
+            )
+        }?)
+    }
+
+    unsafe fn far_forget(
+        &self,
+        stream: &Stream,
+        far: &ares_cuda::FarBlocks,
+        slots: std::ops::Range<u32>,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::AttentionKernels::far_forget(self, stream, far, slots) }?)
     }
 
     unsafe fn encode_tile_f32(

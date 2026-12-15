@@ -1,7 +1,9 @@
 //! Written by tools/hub-table.py from what Hugging Face answered: do not edit. Every path, size
 //! and sha256 is the API's at the revision named beside it.
 
-use super::{File, Licence, Named, Norm, Quant, Single, Source};
+use ares_core::GgmlType;
+
+use super::{File, Licence, Named, Norm, Quant, Single, Source, Table};
 
 #[rustfmt::skip]
 pub(super) static MODELS: &[Named] = &[
@@ -28,6 +30,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ1_M",
@@ -39,6 +42,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ2_XXS",
@@ -50,6 +54,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ2_XS",
@@ -61,6 +66,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ2_S",
@@ -72,6 +78,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q2_K_XL",
@@ -83,6 +90,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ3_XXS",
@@ -94,6 +102,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ3_S",
@@ -105,6 +114,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q3_K_XL",
@@ -116,6 +126,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ4_XS",
@@ -127,6 +138,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q4_K_S",
@@ -138,6 +150,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "Q4_0",
@@ -149,6 +162,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q4_K_M",
@@ -160,6 +174,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "Q4_1",
@@ -171,6 +186,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q4_K_XL",
@@ -182,6 +198,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q5_K_S",
@@ -193,6 +210,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q5_K_M",
@@ -204,6 +222,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q5_K_XL",
@@ -215,6 +234,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q6_K",
@@ -226,6 +246,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q6_K_M",
@@ -237,6 +258,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q6_K_L",
@@ -248,6 +270,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q6_K_XL",
@@ -259,6 +282,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q8_K_L",
@@ -270,6 +294,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "Q8_0",
@@ -281,6 +306,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q8_K_XL",
@@ -292,6 +318,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "BF16",
@@ -309,8 +336,10 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
         ],
+        tables: &[],
         mtp: Single {
             source: Source {
                 repository: "unsloth/Qwen3.8-27B-GGUF",
@@ -389,6 +418,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ1_M",
@@ -412,6 +442,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q2_0",
@@ -435,6 +466,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ2_XS",
@@ -458,6 +490,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q2_K_XL",
@@ -487,6 +520,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ3_XXS",
@@ -516,6 +550,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q3_K_XL",
@@ -545,6 +580,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-IQ4_XS",
@@ -574,6 +610,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q4_K_XL",
@@ -603,6 +640,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q5_K_XL",
@@ -644,6 +682,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "UD-Q6_K_XL",
@@ -685,6 +724,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "Q8_0",
@@ -726,6 +766,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
             Quant {
                 name: "BF16",
@@ -779,8 +820,10 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: false,
             },
         ],
+        tables: &[],
         mtp: Single {
             source: Source {
                 repository: "unsloth/Qwen3.8-Flash-Next-GGUF",
@@ -855,6 +898,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ1_M",
@@ -874,6 +918,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ2_XXS",
@@ -893,6 +938,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ2_XS",
@@ -912,6 +958,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ2_S",
@@ -931,6 +978,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ2_M",
@@ -950,6 +998,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q2_K_XL",
@@ -969,6 +1018,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ3_XXS",
@@ -988,6 +1038,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ3_S",
@@ -1007,6 +1058,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q3_K_XL",
@@ -1026,6 +1078,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ4_XS",
@@ -1045,6 +1098,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-IQ4_NL",
@@ -1064,6 +1118,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q4_K_S",
@@ -1083,6 +1138,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q4_K_M",
@@ -1102,6 +1158,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q4_K_XL",
@@ -1121,6 +1178,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q5_K_S",
@@ -1140,6 +1198,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q5_K_M",
@@ -1159,6 +1218,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q5_K_XL",
@@ -1178,6 +1238,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q6_K",
@@ -1197,6 +1258,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q6_K_XL",
@@ -1216,6 +1278,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "Q8_0",
@@ -1235,6 +1298,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "UD-Q8_K_XL",
@@ -1254,6 +1318,7 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
             },
             Quant {
                 name: "BF16",
@@ -1279,6 +1344,45 @@ pub(super) static MODELS: &[Named] = &[
                         older: &[],
                     },
                 ],
+                table: true,
+            },
+        ],
+        tables: &[
+            Table {
+                ty: GgmlType::BF16,
+                file: File {
+                    path: "engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+                    bytes: 40960917696,
+                    sha256: "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f",
+                    older: &[],
+                },
+            },
+            Table {
+                ty: GgmlType::Q8_0,
+                file: File {
+                    path: "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+                    bytes: 21760487616,
+                    sha256: "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+                    older: &[],
+                },
+            },
+            Table {
+                ty: GgmlType::Q5_1,
+                file: File {
+                    path: "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file",
+                    bytes: 15360344256,
+                    sha256: "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae",
+                    older: &[],
+                },
+            },
+            Table {
+                ty: GgmlType::IQ4_NL,
+                file: File {
+                    path: "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+                    bytes: 11520258240,
+                    sha256: "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b",
+                    older: &[],
+                },
             },
         ],
         mtp: Single {

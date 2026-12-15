@@ -904,9 +904,14 @@ static __device__ void attn_prompt_body(
     extern "C" __global__ void __launch_bounds__(32 * prompt_warps<D>(), 1) NAME(                          \
         const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids, \
         const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,                \
-        const uint8_t* far_pool, const float* q, const float* gate, float* out, float* st_acc,      \
-        float* st_lse, uint64_t cfg, float scale_log2, uint32_t rawcap) {                            \
+        const uint8_t* far_pool, const int* far_map, const uint8_t* far_blocks, const float* q,     \
+        const float* gate, float* out, float* st_acc, float* st_lse, uint64_t cfg, float scale_log2, \
+        uint32_t rawcap) {                                                                            \
+        /* The launch is the tensor-core kernels'; a prompt row reads in place (the copies of far    \
+           blocks hold the same bytes, attn_far.cuh). */                                              \
         (void)rawcap;                                                                                 \
+        (void)far_map;                                                                                \
+        (void)far_blocks;                                                                             \
         attn_prompt_body<D, I8>(                                                                      \
             items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, q, gate, out,      \
             st_acc, st_lse, cfg, scale_log2);                                                         \
