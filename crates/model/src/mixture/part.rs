@@ -36,9 +36,10 @@
 //! its partial output into its region of the mixer's exchange buffer, where
 //! the next read waits for every region and adds them to the mixer's own
 //! partial in the order of the workers. The router runs on the mixer, whose
-//! split kernel gives each device the record of the experts it owns. On peer
-//! access nothing of this passes through the host; without it the writes go
-//! to a mailbox in host memory that the receiving part relays.
+//! split kernel gives each device the record of the experts it owns. Each
+//! worker and the mixer exchange on the route of their pair: with peer access
+//! nothing of this passes through the host; without it the writes go to a
+//! mailbox in host memory that the receiving part relays.
 //!
 //! Windows and commits: rows of a segment that is *direct* (a slice of a
 //! prompt, a generated token without drafts) advance the recurrent state in
@@ -478,14 +479,18 @@ pub(super) type RegionFlags = (DevicePtr, Option<HostFlags>);
 
 /// A device a part exchanges with on every layer: a mixer's worker, or a worker's mixer.
 #[derive(Clone, Debug)]
-struct PeerLink {
-    /// Where its kernels take what this part sends (memory this part's device can write).
-    ports: Ports,
+pub struct PeerLink {
+    /// Where its kernels take what this part sends (memory this part's device can write): its
+    /// ports, or on the host route its mailbox.
+    pub ports: Ports,
     /// Per layer whether it computes a share of the recurrent or attention half.
-    core: Vec<bool>,
+    pub core: Vec<bool>,
     /// Where it takes the input of a half block in a step on the VRAM its expert slots lend,
     /// when the parts run such steps.
-    lent_raw: Option<DevicePtr>,
+    pub lent_raw: Option<DevicePtr>,
+    /// The route of the pair: on [`Route::Host`] what it sends this part arrives in this
+    /// part's mailbox, and what this part sends it goes to its mailbox.
+    pub route: Route,
 }
 
 /// What a mixer sends a layer's workers in a read: the input of the recurrent half (to
@@ -537,6 +542,9 @@ enum Pending {
 struct Crossing {
     no: u32,
     regions: u32,
+    /// On a mixer, the regions whose worker sends on the host route, into the mailbox: bit
+    /// `k` for region `k`, which the mixer's relays carry to its exchange buffer.
+    relayed: u64,
 }
 
 /// The attention plan of a step on the device.
@@ -655,8 +663,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     keys_step: bool,
     /// The flags and the partial output a peer writes here.
     exchange: Option<B::DeviceBuffer>,
-    /// Where the peer writes on the host route (devices without peer access), which the
-    /// part relays to its ports ([`mailbox`]); `None` on the peer route.
+    /// Where the peers on the host route write (devices without peer access), which the
+    /// part relays to its ports ([`mailbox`]); `None` when every peer is on the peer route.
     mailbox: Option<Mailbox<B>>,
     /// Per layer and expert, which worker owns the expert (a mixer's: 0 for its own, `k + 1`
     /// for worker `k`).
@@ -1365,10 +1373,11 @@ impl<B: MixtureGpu> Part<B> {
         Ok(Some((flags, n)))
     }
 
-    /// Takes the route to the peer: on [`Route::Host`] the part opens its mailbox, where the
-    /// peer's kernels write instead of into its ports ([`Part::inbound`]), and relays what
-    /// arrives there in front of every kernel that waits for it. Before [`Part::set_peers`] on
-    /// both parts.
+    /// Takes the route to its peers: on [`Route::Host`] (a worker's pair with its mixer, or a
+    /// mixer any of whose workers is on it) the part opens its mailbox, where the peers on the
+    /// host route write instead of into its ports ([`Part::mailbox_ports`]), and relays what
+    /// arrives there from them in front of every kernel that waits for it. Before
+    /// [`Part::set_peers`] on every part.
     pub fn take_route(&mut self, route: Route) -> Result<(), ModelError> {
         if route == Route::Host && self.role != Role::Whole && self.mailbox.is_none() {
             self.mailbox = Some(Mailbox::new(&self.device, &self.f)?);
@@ -1382,13 +1391,10 @@ impl<B: MixtureGpu> Part<B> {
         Mailbox::<B>::bytes(f)
     }
 
-    /// Where the peer's kernels write what they send to this part: its ports, or on the host
-    /// route its mailbox; `None` for a part that holds whole layers.
-    pub fn inbound(&self) -> Option<Ports> {
-        match &self.mailbox {
-            Some(mailbox) => self.ports().map(|_| mailbox.ports()),
-            None => self.ports(),
-        }
+    /// Where a peer's kernels write what they send to this part on the host route: its
+    /// mailbox's ports; `None` for a part without a mailbox ([`Part::take_route`]).
+    pub fn mailbox_ports(&self) -> Option<Ports> {
+        self.ports().and(self.mailbox.as_ref().map(|m| m.ports()))
     }
 
     /// On the host route, enqueues the relay of exchange `token` in front of the kernel that
@@ -1416,16 +1422,16 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// Tells a mixer about its workers or a worker about its mixer, in the order of the
-    /// devices: per peer its ports (memory this device can write: the peer's, or its mailbox
-    /// on the host route), per layer whether it computes a share of the recurrent or attention
-    /// half, and where it takes the input of a half block in a step on the VRAM its expert
-    /// slots lend, when the parts run such steps. A worker is told its regions of the mixer's
-    /// exchange buffer as well: per layer the one its share of the recurrent half goes to, and
-    /// the one of its experts' output. A mixer writes its lists of departures (waits for the
-    /// device).
+    /// devices (`PeerLink`): per peer its ports (memory this device can write: the peer's,
+    /// or its mailbox on the host route), per layer whether it computes a share of the
+    /// recurrent or attention half, where it takes the input of a half block in a step on the
+    /// VRAM its expert slots lend, when the parts run such steps, and the route of the pair. A
+    /// worker is told its regions of the mixer's exchange buffer as well: per layer the one its
+    /// share of the recurrent half goes to, and the one of its experts' output. A mixer writes
+    /// its lists of departures (waits for the device).
     pub fn set_peers(
         &mut self,
-        peers: Vec<(Ports, Vec<bool>, Option<DevicePtr>)>,
+        peers: Vec<PeerLink>,
         regions: Option<(Vec<u32>, u32)>,
     ) -> Result<(), ModelError> {
         let layers = self.w.layers.len();
@@ -1436,28 +1442,39 @@ impl<B: MixtureGpu> Part<B> {
             }
             Role::Mixer => !peers.is_empty() && regions.is_none(),
         };
-        if !fits || peers.iter().any(|p| p.1.len() != layers) {
+        if !fits || peers.iter().any(|p| p.core.len() != layers) {
             return Err(invalid("peers for a part that shares no layers, or of other layers"));
+        }
+        if peers.iter().any(|p| p.route == Route::Host) && self.mailbox.is_none() {
+            return Err(invalid("a peer on the host route of a part without its mailbox"));
+        }
+        if peers.len() > 64 {
+            return Err(invalid(format!("{} workers: a mixer relays for 64 at most", peers.len())));
         }
         // The mixer waits for as many regions as the list of the recurrent half's input has
         // entries; its workers write into theirs (`regions::worker_regions`).
-        let core = |k: usize, i: usize| peers[k].1[i];
+        let core = |k: usize, i: usize| peers[k].core[i];
         self.core_peers = (0..layers)
             .map(|i| regions::receivers(peers.len(), LIST_CORE, |k| core(k, i)).count() as u32)
             .collect();
         if let Some(buffer) = &self.departures {
-            let ports: Vec<Ports> = peers.iter().map(|p| p.0).collect();
+            let ports: Vec<Ports> = peers.iter().map(|p| p.ports).collect();
             buffer
                 .write(0, &regions::departure_table(&ports, layers, buffer.len() as usize, core))?;
         } else if self.role == Role::Mixer {
             return Err(invalid("a mixer without its lists of departures"));
         }
-        self.peers = peers
-            .into_iter()
-            .map(|(ports, core, lent_raw)| PeerLink { ports, core, lent_raw })
-            .collect();
+        self.peers = peers;
         self.regions = regions;
         Ok(())
+    }
+
+    /// The regions of a mixer's exchange buffer that the workers of list `list` of layer `i`
+    /// write on the host route: bit `k` for region `k` ([`Crossing::relayed`]).
+    fn relayed(&self, list: usize, i: usize) -> u64 {
+        let core = |k: usize| self.peers[k].core[i];
+        let host = |k: usize| self.peers[k].route == Route::Host;
+        regions::relayed(self.peers.len(), list, core, host)
     }
 
     /// The departures of a mixer's push: its list in the table.
@@ -1472,7 +1489,7 @@ impl<B: MixtureGpu> Part<B> {
     fn peer_raw(&self, peer: &PeerLink) -> Result<DevicePtr, ModelError> {
         // On the host route the rows go to the peer's mailbox, and the peer's relay carries
         // them to its lent VRAM.
-        if !self.on_loan || self.mailbox.is_some() {
+        if !self.on_loan || peer.route == Route::Host {
             return Ok(peer.ports.raw);
         }
         peer.lent_raw.ok_or_else(|| invalid("the peer's lent VRAM is not known"))
@@ -2340,14 +2357,15 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The read of a stream mixer, after the write `write` of the half block
-    /// before it: leaves the mixed input as activations at `m` (with `push`
-    /// in the peer's memory as well) and the inject values in `inj`.
+    /// before it (with the regions its peers on the host route send, [`Part::take_write`]):
+    /// leaves the mixed input as activations at `m` (with `push` in the peer's memory as
+    /// well) and the inject values in `inj`.
     #[allow(clippy::too_many_arguments)]
     fn read(
         &mut self,
         stream: &B::Stream,
         mixer: &StreamMixerW,
-        write: Option<ReadWrite>,
+        (write, relayed): (Option<ReadWrite>, u64),
         inj: Option<DevicePtr>,
         m: DevicePtr,
         push: Option<Push>,
@@ -2355,7 +2373,7 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let s = self.f.s;
         let (n, wide, rank) = (self.n, self.wide, self.rank);
-        self.relay_partial(stream, write, rows)?;
+        self.relay_partial(stream, write, relayed, rows)?;
         let xn = self.act_values(s.xn, wide, rows);
         let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
         let weights = MixerWeights {
@@ -2452,17 +2470,19 @@ impl<B: MixtureGpu> Part<B> {
         self.mark(stream, Phase::Mixers)
     }
 
-    /// On the host route, the relays of the peers' partial outputs that `write` waits for:
-    /// per peer a row of `n` values and a flag per row, in its region.
+    /// The relays of the partial outputs that `write` waits for from the peers on the host
+    /// route (the regions of `relayed`): per peer a row of `n` values and a flag per row, in
+    /// its region.
     fn relay_partial(
         &self,
         stream: &B::Stream,
         write: Option<ReadWrite>,
+        relayed: u64,
         rows: u32,
     ) -> Result<(), ModelError> {
         let Some(arrivals) = write.and_then(|w| w.peers) else { return Ok(()) };
         let bytes = u64::from(rows) * u64::from(self.n) * 4;
-        for k in 0..arrivals.count {
+        for k in (0..arrivals.count).filter(|k| relayed >> k & 1 == 1) {
             let at = u64::from(k) * arrivals.stride;
             let place = |p: &Ports| (p.partial.offset(at), p.flags.offset(at));
             self.relay(stream, arrivals.first.token, place, None, rows, bytes)?;
@@ -2470,21 +2490,31 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// The pending output as the write in front of a read takes it.
-    fn take_write(&mut self) -> Option<ReadWrite> {
+    /// The pending output as the write in front of a read takes it, with the regions of the
+    /// exchange buffer whose peers send on the host route ([`Crossing::relayed`]).
+    fn take_write(&mut self) -> (Option<ReadWrite>, u64) {
         let s = self.f.s;
-        Some(match self.pending.take()? {
-            Pending::Core { own, exchange } => ReadWrite {
-                own: own.then(|| self.at(s.p)),
-                inj: self.at(s.inj_a),
-                peers: exchange.and_then(|x| self.arrivals(x)),
-            },
-            Pending::Moe { exchange, .. } => ReadWrite {
-                own: Some(self.at(s.out)),
-                inj: self.at(s.inj_f),
-                peers: exchange.and_then(|x| self.arrivals(x)),
-            },
-        })
+        let relayed = |x: Option<Crossing>| x.map_or(0, |x| x.relayed);
+        let write = match self.pending.take() {
+            None => return (None, 0),
+            Some(Pending::Core { own, exchange }) => (
+                ReadWrite {
+                    own: own.then(|| self.at(s.p)),
+                    inj: self.at(s.inj_a),
+                    peers: exchange.and_then(|x| self.arrivals(x)),
+                },
+                relayed(exchange),
+            ),
+            Some(Pending::Moe { exchange, .. }) => (
+                ReadWrite {
+                    own: Some(self.at(s.out)),
+                    inj: self.at(s.inj_f),
+                    peers: exchange.and_then(|x| self.arrivals(x)),
+                },
+                relayed(exchange),
+            ),
+        };
+        (Some(write.0), write.1)
     }
 
     /// A worker's exchange: sends the pending partial output to the mixer,
@@ -2568,10 +2598,10 @@ impl<B: MixtureGpu> Part<B> {
         if self.role == Role::Worker {
             return if self.pending.is_some() { self.swap(env, None, None, None) } else { Ok(()) };
         }
-        let Some(write) = self.take_write() else { return Ok(()) };
+        let (Some(write), relayed) = self.take_write() else { return Ok(()) };
         let s = self.f.s;
         let rows = env.record.dims().n_rows;
-        self.relay_partial(env.stream, Some(write), rows)?;
+        self.relay_partial(env.stream, Some(write), relayed, rows)?;
         let r = self.r();
         // SAFETY: scratch of this part; the write names the last half
         // block's results, a peer's share arrives in the exchange buffer.
@@ -2684,6 +2714,7 @@ impl<B: MixtureGpu> Part<B> {
             exchange: push.map(|_| Crossing {
                 no: self.exchange_no(env, i, X_CORE_PARTIAL),
                 regions: core_peers,
+                relayed: self.relayed(LIST_CORE, i),
             }),
         });
         // The mixture of experts. Its input stays where the host can copy it
@@ -2704,6 +2735,7 @@ impl<B: MixtureGpu> Part<B> {
             exchange: push.map(|_| Crossing {
                 no: self.exchange_no(env, i, X_MOE_PARTIAL),
                 regions: n_peers,
+                relayed: self.relayed(LIST_MOE, i),
             }),
             shared: layer.moe.shared.is_some(),
         });
@@ -2749,6 +2781,7 @@ impl<B: MixtureGpu> Part<B> {
                     exchange: Some(Crossing {
                         no: self.exchange_no(env, i, X_CORE_PARTIAL),
                         regions,
+                        relayed: 0,
                     }),
                 });
             }
@@ -2776,6 +2809,7 @@ impl<B: MixtureGpu> Part<B> {
             exchange: Some(Crossing {
                 no: self.exchange_no(env, i, X_MOE_PARTIAL),
                 regions: self.regions.as_ref().map_or(0, |r| r.1),
+                relayed: 0,
             }),
             shared: layer.moe.shared.is_some() && !in_pass,
         });

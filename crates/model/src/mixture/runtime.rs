@@ -243,8 +243,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             };
             // The entries the store copies through are a ring of 256 KiB.
             pinned += frame.pinned_bytes(&opts.part, layers) + shares + (256 << 10);
-            // Without peer access the peer writes to the part through host memory.
-            if placement.tensor.as_ref().is_some_and(|t| t.route == ares_gpu::Route::Host) {
+            // A peer without peer access to the part writes to it through host memory.
+            if placement.tensor.as_ref().is_some_and(|t| t.route_of(index) == ares_gpu::Route::Host)
+            {
                 pinned += super::part::Part::<B>::mailbox_bytes(&frame);
             }
         }
