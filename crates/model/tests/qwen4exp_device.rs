@@ -2437,8 +2437,7 @@ fn pruning_touches_only_what_the_file_alone_holds() {
 /// the activations of its quantized products and its keys and values as the decode kernels and
 /// the `q8` cache do (#183; 2026-12-15, the 35B in steps of eight rows: recurrent core 1.6e-3,
 /// attention core 7.8e-3, experts 1.3e-2, 1354 of 1360 rows with the reference's experts);
-/// `ARES_TEST_KV=f16` keeps K and V in f16 on the device and in the reference, and
-/// `ARES_TEST_SERVE=cpu` has the CPU compute every expert.
+/// `ARES_TEST_KV=f16` keeps K and V in f16 on the device and in the reference.
 #[test]
 fn every_layer_of_a_real_model_against_the_reference() {
     let Some(devices) = devices() else { return };
@@ -2492,13 +2491,7 @@ fn every_layer_of_a_real_model_against_the_reference() {
                 continue;
             }
             let mut opts = options_of_real(devices.len(), c.n_layer);
-            // `ARES_TEST_SERVE=cpu`: the CPU computes every expert (none has a slot), #183.
-            if std::env::var("ARES_TEST_SERVE").is_ok_and(|v| v == "cpu") {
-                opts.model.serve = Serve::Cpu;
-                opts.model.in_ram = InRam::Never;
-            } else {
-                opts.model.serve = Serve::Stream;
-            }
+            opts.model.serve = Serve::Stream;
             let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
             session.fill(&mut |_| Vec::new()).unwrap();
             let mut state = SequenceState::new(&c);
