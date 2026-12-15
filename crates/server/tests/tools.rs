@@ -276,6 +276,29 @@ async fn a_reply_without_a_call_is_text_as_before() {
 }
 
 #[tokio::test]
+async fn a_call_the_model_opened_and_did_not_write_is_text_and_counted() {
+    // The marker is followed by what is no call of the format: the reply keeps
+    // it as text, the log warns, and /metrics counts it (#313).
+    let said = format!("{THINKS}Looking.\n<tool_call>\nnot a call at all");
+    let (engine, app) = serve(says(&said, 4, FinishReason::Stop), qwen()).await;
+    engine.set_stats(ares_api::EngineStats::default());
+    let (status, body) = json(post(&app, CHAT, &chat(json!({}))).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["choices"][0]["message"].get("tool_calls").is_none(), "{body}");
+    let text = body["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(text.contains("<tool_call>"), "{text}");
+    let metrics = body_text(get(&app, "/metrics").await).await;
+    assert!(metrics.contains("\nares_unread_tool_calls_total 1\n"), "{metrics}");
+    // A reply with a call and one without count nothing more.
+    let said = format!("{THINKS}{NOW}");
+    let (engine, app) = serve(says(&said, 4, FinishReason::Stop), qwen()).await;
+    engine.set_stats(ares_api::EngineStats::default());
+    post(&app, CHAT, &chat(json!({}))).await;
+    let metrics = body_text(get(&app, "/metrics").await).await;
+    assert!(metrics.contains("\nares_unread_tool_calls_total 0\n"), "{metrics}");
+}
+
+#[tokio::test]
 async fn several_calls_come_back_in_order_and_a_stream_equals_the_whole_reply() {
     let said = format!("{THINKS}Two things.\n\n{CALL}\n{NOW}\n");
     let expected = Reply {

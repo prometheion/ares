@@ -188,6 +188,8 @@ pub(crate) struct Flight {
     pub latency: Latency,
     /// The tokens of the replies' thinking, over the requests that ended.
     thinking_tokens: AtomicU64,
+    /// The tool calls the models wrote that could not be read as calls.
+    unread_calls: AtomicU64,
 }
 
 impl Flight {
@@ -199,6 +201,7 @@ impl Flight {
             last: Mutex::new(engine.stats().map(|stats| (0, stats))),
             latency: Latency::default(),
             thinking_tokens: AtomicU64::new(0),
+            unread_calls: AtomicU64::new(0),
         }
     }
 
@@ -214,6 +217,10 @@ impl Flight {
             "thinking_tokens_total",
             "Tokens of replies that were thinking, of the generated tokens",
             &self.thinking_tokens,
+        ) + &counter(
+            "unread_tool_calls_total",
+            "Tool calls the model wrote that could not be read as calls and stayed text",
+            &self.unread_calls,
         )
     }
 
@@ -697,6 +704,12 @@ impl Run {
             drafts,
             output_hash: Some(usage.output_hash),
         }
+    }
+
+    /// Counts `n` tool calls the model wrote in this reply that could not be
+    /// read as calls (`ares_unread_tool_calls_total`).
+    pub fn count_unread_calls(&self, n: usize) {
+        self.seat.flight.unread_calls.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// The timings of the reply so far, for llama.cpp's `timings_per_token`:

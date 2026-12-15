@@ -323,6 +323,7 @@ impl Generation {
                     let rest = self.sorter.finish();
                     let unread = self.sorter.unread_calls();
                     if unread > 0 {
+                        self.run.count_unread_calls(unread);
                         tracing::warn!(
                             unread,
                             "the model wrote tool calls that could not be read as calls"

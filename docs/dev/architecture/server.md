@@ -326,7 +326,8 @@ expert figures are not in the fields: the engine counts the experts per model, n
   `/models/sse`, and at its end the load's time and the VRAM it took of each device
   (`Lease::loaded_in`), for `ares_last_load_seconds` and `ares_vram_bytes{device}`.
   `ares_thinking_tokens_total` is added by the request's stream when it ends (`bridge.rs`,
-  `Flight::counters_text`).
+  `Flight::counters_text`); `ares_unread_tool_calls_total` by the reply when it ends
+  (`generate.rs`, from `Sorter::unread_calls`): the calls the model opened that stayed text.
 
 ## Prompt progress
 
