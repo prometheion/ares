@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use ash::vk;
 
-use crate::error::{Check, Error, Result};
+use crate::error::{Check, Error, HeapState, Result};
 use crate::instance::{Instance, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance};
 use crate::memory::DevicePtr;
 use crate::placement::KernelMemory;
@@ -650,7 +650,37 @@ impl Device {
         let submitted = unsafe { self.0.raw.queue_submit(*queue, &[submit], fence) };
         self.0.submit_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.0.submits.fetch_add(1, Ordering::Relaxed);
-        submitted.check("vkQueueSubmit")
+        submitted.map_err(|result| {
+            crate::error::submission_error("vkQueueSubmit", result, &self.heaps())
+        })
+    }
+
+    /// What each memory heap of the device holds and allows now, in the heaps' order.
+    pub fn heaps(&self) -> Vec<HeapState> {
+        let memory = &self.0.physical.memory;
+        let (budget, usage) = self.budget().unzip();
+        memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+            .map(|(index, heap)| HeapState {
+                index: index as u32,
+                size: heap.size,
+                budget: budget.as_ref().and_then(|b| b.get(index).copied()),
+                usage: usage.as_ref().and_then(|u| u.get(index).copied()),
+                device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            })
+            .collect()
+    }
+
+    /// The heap that page-locked host memory for this device lives in: the driver's memory the
+    /// host maps ([`crate::PinnedBuffer::for_device`]) and imports of host pages alike (amdgpu's
+    /// GTT, which every submission must be able to make resident, #346). `None` where the device
+    /// has no memory type for it.
+    pub fn host_heap(&self) -> Option<HeapState> {
+        let memory = &self.0.physical.memory;
+        let ty = crate::memory::pick_memory_type(memory, u32::MAX, crate::memory::HOST_RULES)?;
+        let heap = memory.memory_types[ty as usize].heap_index as usize;
+        self.heaps().into_iter().nth(heap)
     }
 
     /// Waits until the timeline `semaphore` has reached `value`, in the way
