@@ -38,6 +38,20 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
     ) -> Result<()>;
 
+    /// Copies `len` bytes from `src` to `dst` with the device's cores, so that a copy from
+    /// mapped host memory does not queue at the link's copy engine behind other streams'
+    /// copies. A backend without such a kernel copies as [`crate::Stream::copy_any`] does.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::copy_bytes`.
+    unsafe fn copy_bytes(
+        &self,
+        stream: &B::Stream,
+        dst: DevicePtr,
+        src: DevicePtr,
+        len: usize,
+    ) -> Result<()>;
     /// RMS normalisation of `rows` rows of `n` values with `weight` (null: none).
     ///
     /// # Safety

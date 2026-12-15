@@ -80,7 +80,7 @@ mod watch;
 pub mod worth;
 
 pub use ares_state::Boundary;
-pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, TransferCounters};
+pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, SsdLog, TransferCounters};
 pub use conductor::{HOLD_STEPS_WHILE, SequenceInfo, token_hash};
 pub use config::RuntimeConfig;
 pub use engine::Runtime;
@@ -100,8 +100,8 @@ pub use model::{
 };
 pub use profile::ProfileLog;
 pub use ram::{
-    CacheBuffer, ContextLock, ContextRegion, ContextShort, LockedChunk, Look, Machine, Meminfo,
-    MemorySource, MomentBooking, PinnedRam, PlaceChunks, Rule, Verdict,
+    CacheBuffer, ContextLock, ContextRegion, ContextShort, KeptConversation, LockedChunk, Look,
+    Machine, Meminfo, MemorySource, MomentBooking, PinnedRam, PlaceChunks, Rule, Verdict,
 };
 pub use record::{
     Commit, DraftChances, FREED_PER_RECORD, ImageRun, InnerSave, PageCopy, RecordFull, RecordView,

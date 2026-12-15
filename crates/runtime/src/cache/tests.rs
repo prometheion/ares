@@ -413,6 +413,37 @@ impl Following {
         chain.hashes().to_vec()
     }
 
+    /// A request of text `i`, `pages` full pages long, that ended: the index holds its pages
+    /// and the cache knows it ended ([`Cache::ended`]).
+    fn ended(&mut self, i: u32, pages: usize) -> Vec<ChainHash> {
+        let cells = pages * PER_PAGE as usize;
+        let tokens: Vec<u64> =
+            (0..cells as u64).map(|t| 100_000 * (u64::from(i) + 1) + t).collect();
+        let mut chain = self.cache.chain(&tokens);
+        let mut seq = Sequence::new();
+        seq.append(&mut self.pool, cells as u64).unwrap();
+        let pool = &mut self.pool;
+        self.cache.index.publish(
+            pool,
+            &mut seq,
+            &mut chain,
+            &tokens,
+            cells as u64,
+            Priority::NORMAL,
+        );
+        seq.release(&mut self.pool);
+        self.cache.ended(chain.hashes(), None);
+        chain.hashes().to_vec()
+    }
+
+    /// The pool pages of the pages of `hashes` the index holds.
+    fn pages_of(&self, hashes: &[ChainHash]) -> Vec<PageId> {
+        hashes
+            .iter()
+            .filter_map(|hash| self.cache.index.page(*hash).map(|(page, ..)| page))
+            .collect()
+    }
+
     /// The devices give up every page nobody holds: into RAM.
     fn all_into_ram(&mut self, devices: &mut Devices) {
         self.cache.evict(&mut self.pool, u32::MAX);
@@ -429,6 +460,21 @@ impl Following {
 
     fn trimmed(&mut self, devices: &mut Devices) -> u32 {
         self.cache.trim(&mut self.pool, devices)
+    }
+
+    /// Trims, pumps and waits for the writer until nothing more is written: far pages the drive
+    /// lacks leave once they are written (#331), as the conductor's loop has them go.
+    fn settled(&mut self, devices: &mut Devices) -> u32 {
+        let mut dropped = self.trimmed(devices);
+        for _ in 0..100 {
+            let asked = self.pumped(devices);
+            self.written();
+            dropped += self.trimmed(devices);
+            if !asked.iter().any(|(kind, _)| *kind == TransferKind::PageOut) {
+                return dropped;
+            }
+        }
+        panic!("the far pages are written and go");
     }
 
     /// Waits until the writer has written what it was given.
@@ -903,6 +949,26 @@ fn a_page_that_leaves_the_devices_goes_to_ram_and_comes_back_from_there() {
 }
 
 #[test]
+fn ram_writes_a_checkpoint_ahead_only_once_its_save_has_run() {
+    // Room for the floor and four pages more: RAM writes what is beyond its reserve.
+    let mut f = Following::with("unsaved-ahead", true, STATE + RESERVE * PAGE + 4 * PAGE);
+    let mut devices = Devices::default();
+    // A request's end state at its last page waits for the next record, and the devices give
+    // the pages up before that record: into RAM, the checkpoint still in its place.
+    assert!(f.cache.save(0, f.hashes[2], Owner(1), false).taken);
+    f.all_into_ram(&mut devices);
+    let asked = f.pumped(&mut devices);
+    let out = of(&asked, TransferKind::StateOut);
+    assert!(out.is_empty(), "the place holds no state yet: {asked:?}");
+    assert!(f.written().pages_written > 0, "the pages went ahead of it");
+    // Once the record has run, it goes too.
+    written(&mut f.cache);
+    let asked = f.pumped(&mut devices);
+    assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "{asked:?}");
+    assert_eq!(f.written().states_written, 1);
+}
+
+#[test]
 fn a_page_that_finds_no_room_in_ram_counts_as_dropped_only_when_the_drive_lacks_it() {
     let mut f = Following::new("lost");
     let mut devices = Devices::default();
@@ -974,8 +1040,10 @@ fn far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive(
     // RAM holds the one place and the reserve of pages that pass through it; the
     // model keeps the pages from page 3 on in host memory, so every text's pages
     // are far: once only the index holds them they rank as prompt cache, the
-    // lowest user of the RAM, and leave the devices at the next trim.
-    let mut f = Following::with("far", true, STATE + RESERVE * PAGE);
+    // lowest user of the RAM, and leave the devices at the next trim. Their texts are
+    // too short for the drive here (`far_pages_due_on_the_drive_are_written_ahead...`
+    // has those).
+    let mut f = Following::with_least("far", true, STATE + RESERVE * PAGE, 64 * PER_PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     let mut devices = Devices::default();
     let texts = 12;
@@ -994,9 +1062,138 @@ fn far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive(
     assert!(f.cache.held() <= f.cache.allowance());
     assert_eq!(ram.pages_in + ram.pages_dropped + still, far, "{ram:?}");
     assert!(ram.pages_in <= RESERVE, "{ram:?}");
-    assert!(ram.pages_dropped > 0, "{ram:?}");
     assert_eq!(of(&devices.asked, TransferKind::PageOut).len() as u64, ram.pages_in);
     assert_eq!(f.written().pages_written, 0, "nothing of them went to the drive");
+}
+
+#[test]
+fn far_pages_due_on_the_drive_are_written_ahead_and_go_once_they_are_there() {
+    // #331: the far pages of an older conversation were given up unwritten although the drive
+    // had room (a running request takes them, and nothing may wait for the writer there; the
+    // trim dropped what RAM had no room for). They are the prompt cache's pages in RAM: the
+    // pump writes them ahead through the buffers RAM has room for, never waiting, the ends of
+    // their texts first, and the trim gives them up once the drive has them.
+    let mut f = Following::with("far-ahead", true, STATE + RESERVE * PAGE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    for i in 0..12 {
+        f.text(i);
+    }
+    f.trimmed(&mut devices);
+    // Nothing was dropped: what RAM had no room for stays until it is written.
+    assert_eq!(f.cache.ram_counters().pages_dropped, 0);
+    let cached = f.ram.context_cached();
+    let mut rounds = 0;
+    while f.cache.held() > f.cache.allowance() {
+        let asked = f.pumped(&mut devices);
+        assert!(
+            of(&asked, TransferKind::PageOut).len() <= RESERVE as usize / 2,
+            "half the floor at most is with the writer: {asked:?}"
+        );
+        f.written();
+        f.trimmed(&mut devices);
+        rounds += 1;
+        assert!(rounds < 100, "the far pages are written and go");
+    }
+    let written = f.written();
+    let ram = f.cache.ram_counters();
+    assert!(written.pages_written > 0, "{written:?}");
+    assert_eq!(ram.pages_dropped, 0, "{ram:?}");
+    assert!(f.cache.held() <= f.cache.allowance());
+    // Every far page that left was written first; the newest conversation stays.
+    let left = (cached - f.ram.context_cached()) / PAGE;
+    assert!(left > 0 && written.pages_written >= left, "{left} {written:?} {ram:?}");
+    // Only as many as had to go were written: the rest waits until it must go.
+    assert!(f.ram.context_cached() > f.ram.context_kept(), "unkept far pages stay");
+    let before = f.written().pages_written;
+    for _ in 0..4 {
+        assert!(of(&f.pumped(&mut devices), TransferKind::PageOut).is_empty());
+        f.trimmed(&mut devices);
+    }
+    assert_eq!(f.written().pages_written, before, "nothing more is written while all fits");
+    // A request runs and takes a page's room: from then on every far page due on the drive is
+    // written ahead, the conversation kept above the tier's last, as the request may take them
+    // next; when it takes them all, nothing more is lost.
+    let mut running = Sequence::new();
+    running.append(&mut f.pool, 1).unwrap();
+    f.cache.give_way(&mut f.pool, &mut devices, PAGE);
+    let dropped = f.cache.ram_counters().pages_dropped;
+    assert!(dropped <= 1, "one page's room at most: {dropped}");
+    while f.pumped(&mut devices).iter().any(|(kind, _)| *kind == TransferKind::PageOut) {
+        f.written();
+    }
+    f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
+    assert_eq!(f.ram.context_cached(), 0);
+    assert_eq!(f.cache.ram_counters().pages_dropped, dropped);
+    running.release(&mut f.pool);
+}
+
+#[test]
+fn a_running_request_takes_as_many_far_pages_as_it_needs_those_the_drive_has_first() {
+    // #331: giving way took every far page the cache held, unwritten, for a request that
+    // needed one piece of a far pool. It takes what goes for nothing first, then the ends of
+    // older texts, the conversation kept above the tier last, and only as much as is short.
+    let mut f = Following::with("far-short", true, STATE + RESERVE * PAGE + 64 * PAGE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    let older = f.ended(1, 6);
+    let newer = f.ended(2, 6);
+    f.trimmed(&mut devices);
+    let kept = f.ram.context_kept();
+    assert_eq!(kept, 6 * PAGE, "the newer conversation is kept");
+    let cached = f.ram.context_cached();
+    let mut running = Sequence::new();
+    running.append(&mut f.pool, 1).unwrap();
+    let (_, gone) = f.cache.give_way(&mut f.pool, &mut devices, 2 * PAGE);
+    assert!(gone);
+    assert_eq!(f.ram.context_cached(), cached - 2 * PAGE, "two pages for two pages short");
+    assert_eq!(f.ram.context_kept(), kept, "the older text's went");
+    assert_eq!(f.pages_of(&older).len(), 4, "from its end");
+    assert_eq!(f.pages_of(&newer).len(), 6);
+    // Room was short: what is due on the drive is written ahead while the request runs, and
+    // the older text's pages go for nothing next, before the kept one's.
+    while f.pumped(&mut devices).iter().any(|(kind, _)| *kind == TransferKind::PageOut) {
+        f.written();
+    }
+    f.cache.give_way(&mut f.pool, &mut devices, 4 * PAGE);
+    assert_eq!(f.ram.context_kept(), kept);
+    assert!(f.pages_of(&older).is_empty());
+    assert_eq!(f.cache.ram_counters().pages_dropped, 2, "the two before they were written");
+    running.release(&mut f.pool);
+}
+
+#[test]
+fn a_short_side_request_does_not_displace_the_long_conversation_kept_above_the_tier() {
+    // #332: the conversation kept above the tier was the chain of the far page used last, so an
+    // agent's short side request (a title, a summary) displaced the long history it served. It
+    // is the request that holds the most pages for the requests that ended after it.
+    let mut f = Following::with("side", true, STATE + RESERVE * PAGE + 64 * PAGE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    let long = f.ended(1, 20);
+    let side = f.ended(2, 2);
+    f.ram.want_experts(f.ram.limit(), 0);
+    f.trimmed(&mut devices);
+    let kept = |f: &Following, hashes: &[ChainHash]| {
+        let pages = f.pages_of(hashes);
+        !pages.is_empty() && pages.iter().all(|page| f.cache.far_newest.contains(page))
+    };
+    assert!(kept(&f, &long), "the long one stays");
+    assert!(!kept(&f, &side));
+    let of = f.ram.kept_conversation().expect("the cache names it");
+    assert_eq!((of.cells, of.requests_after, of.among), (20 * u64::from(PER_PAGE), 1, 2));
+    // Two more side requests: 20 pages three requests ago still outweigh 2 pages now.
+    f.ended(3, 2);
+    f.ended(4, 2);
+    f.trimmed(&mut devices);
+    assert!(kept(&f, &long));
+    // A conversation the client goes on with takes the rank once it outweighs the older one's
+    // age: 8 pages now against 20 pages four requests ago.
+    let other = f.ended(5, 8);
+    f.trimmed(&mut devices);
+    assert!(kept(&f, &other));
+    assert!(!kept(&f, &long));
+    assert_eq!(f.ram.kept_conversation().map(|of| of.requests_after), Some(0));
 }
 
 #[test]
@@ -1015,9 +1212,9 @@ fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
     }
     f.trimmed(&mut devices);
     assert!(f.ram.context_cached() > 0, "the cache keeps what its allowance holds");
-    // The tier wants all the room there is.
+    // The tier wants all the room there is: the far pages go, once the drive has them (#331).
     f.ram.want_experts(f.ram.limit(), 0);
-    f.trimmed(&mut devices);
+    f.settled(&mut devices);
     // The floor's places, which no checkpoint uses here, keep a few; so does the conversation
     // used last (it ranks above the tier).
     let kept = f.ram.context_cached() - f.ram.context_kept();
@@ -1037,7 +1234,7 @@ fn the_far_pages_of_the_conversation_used_last_rank_above_the_tier_of_experts() 
     let mut devices = Devices::default();
     let texts: Vec<Vec<ChainHash>> = (0..12).map(|i| f.text(i)).collect();
     f.ram.want_experts(f.ram.limit(), 0);
-    f.trimmed(&mut devices);
+    f.settled(&mut devices);
     let kept = f.ram.context_kept();
     assert!(kept > 0, "the newest conversation's far pages are kept");
     assert_eq!(kept, f.cache.far_kept);
@@ -1066,7 +1263,7 @@ fn the_far_pages_of_the_conversation_used_last_rank_above_the_tier_of_experts() 
     assert_eq!(f.ram.context_kept(), 3 * PAGE);
     assert_eq!(f.ram.context_kept(), f.cache.far_kept);
     // A running sequence outranks it (`give_way`): then nothing is kept.
-    f.cache.give_way(&mut f.pool, &mut devices);
+    f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
     assert_eq!(f.ram.context_kept(), 0);
 }
 
@@ -1123,7 +1320,7 @@ fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowa
     let held = f.ram.prompt_cache();
     assert_eq!(held, 3 * STATE);
     assert!(held <= f.ram.cache_allowance(), "the cache is within its allowance");
-    let (dropped, gone) = f.cache.give_way(&mut f.pool, &mut devices);
+    let (dropped, gone) = f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
     assert!(gone && dropped == 1, "{dropped}");
     assert_eq!(f.cache.index.checkpoints(), 2, "the floor keeps the newest and one more");
     assert_eq!(f.ram.prompt_cache(), 2 * STATE, "the chunk of the place that went is unlocked");
@@ -1468,17 +1665,17 @@ fn the_coldest_of_a_full_ram_is_written_ahead_and_the_rest_waits() {
 #[test]
 fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // The server refuses a limit below the prompt cache's floor and names the floor at load:
-    // two checkpoint places as the devices lock them (#198). Where places share a chunk, that
-    // is place 0, which lies alone, and the chunk of place 1 (#78 review: the plan named one
-    // place of the 0.8B split over two cards, about 19 MiB, while the cache kept a chunk of
-    // three places on each card).
+    // two checkpoint places as the devices lock them (#198). Where places share a chunk, the
+    // two lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
+    // place locked a chunk of three; #78 review: the plan named one place of the 0.8B split
+    // over two cards, about 19 MiB, while the cache kept a chunk of three places on each card).
     const MIB: u64 = 1 << 20;
     let spec = PrefixCache {
         checkpoint_bytes: vec![10 * MIB, 9 * MIB],
         tails_per_slot: None,
         chunk_bytes: 32 * MIB,
     };
-    assert_eq!(spec.floor_bytes(), 4 * 10 * MIB + 4 * 9 * MIB);
+    assert_eq!(spec.floor_bytes(), 2 * 10 * MIB + 2 * 9 * MIB);
     let ram = PinnedRam::new(1 << 30);
     let _parts: Vec<_> = (spec.checkpoint_bytes.iter())
         .map(|&bytes| ram.place_chunks(None, bytes, 64, spec.chunk_bytes as usize))
@@ -1510,8 +1707,8 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
     let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
-    // Places 0 to 9 taken, then 2, 5 and 6 given back: place 0 alone, chunks 1-4 and 5-8
-    // with places in use, and 9 in the next chunk.
+    // Places 0 to 9 taken, then 2, 5 and 6 given back: the floor's chunk of places 0 and 1,
+    // and chunks 2-5 and 6-9, each with places in use.
     for _ in 0..10 {
         cache.unused_place().unwrap();
     }
@@ -1521,11 +1718,11 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
     let in_use: Vec<u32> = cache.places_in_use().collect();
     assert_eq!(in_use, [0, 1, 3, 4, 7, 8, 9]);
     assert_eq!(cache.places_held(), ram.places_held(&in_use).unwrap());
-    assert_eq!(cache.places_held(), 100 + 3 * 400);
+    assert_eq!(cache.places_held(), 2 * 100 + 2 * 400);
     let (chunks, count) = cache.chunks_in_use();
     assert_eq!(cache.adds(chunks.as_ref(), count, 2), 0, "its chunk is held already");
-    assert_eq!(cache.adds(chunks.as_ref(), count, 10), 0);
-    assert_eq!(cache.adds(chunks.as_ref(), count, 13), 400, "a chunk nobody holds");
+    assert_eq!(cache.adds(chunks.as_ref(), count, 6), 0);
+    assert_eq!(cache.adds(chunks.as_ref(), count, 10), 400, "a chunk nobody holds");
     assert_eq!(cache.least_adds(), 0);
     // The newest place given back goes first, and what is free is known at once.
     assert_eq!(cache.free_places.pop(), Some(6));
@@ -1585,4 +1782,42 @@ fn a_run_from_the_drive_ends_at_a_page_whose_parent_left_the_index() {
     assert!(f.cache.index.page(names[3]).is_none(), "it entered under a name nobody knows");
     assert!(f.cache.ssd.as_ref().unwrap().test_failed(id));
     again.release(&mut f.pool);
+}
+
+#[test]
+fn far_pages_behind_a_near_page_do_not_keep_the_cache_busy() {
+    // Review 1 of the ssdwrites lane: the trim counted the due far pages of a text whose last
+    // page is near as going, though neither the write-ahead nor the far eviction passes a near
+    // page; they were never written, and the cache stayed busy and above its allowance.
+    // Pages 0..6 are near, 6.. far.
+    let mut f = Following::with("far-behind-near", true, STATE + RESERVE * PAGE);
+    f.cache.far = Some(FarPages { first: 6, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    // A holder takes the near pages 3, 4, 5 and is never published.
+    let mut holder = Sequence::new();
+    holder.append(&mut f.pool, 12).unwrap();
+    // Text X gets far pages while the near ones are taken ...
+    let tokens: Vec<u64> = (0..68).map(|t| 777_000 + t).collect();
+    let mut chain = f.cache.chain(&tokens);
+    let mut x = Sequence::new();
+    x.append(&mut f.pool, 64).unwrap();
+    holder.release(&mut f.pool);
+    // ... and its last page is near: the near pages came free meanwhile.
+    x.append(&mut f.pool, 4).unwrap();
+    let pages = x.pages().to_vec();
+    assert!(pages[..pages.len() - 1].iter().all(|page| page.0 >= 6) && pages.last().unwrap().0 < 6);
+    f.cache.index.publish(&mut f.pool, &mut x, &mut chain, &tokens, 68, Priority::NORMAL);
+    x.release(&mut f.pool);
+    // Newer texts, the last kept above the tier.
+    for i in 50..52 {
+        f.text(i);
+    }
+    for _ in 0..50 {
+        f.trimmed(&mut devices);
+        f.pumped(&mut devices);
+        f.written();
+    }
+    assert_eq!(f.cache.far_waiting(&f.pool).0, 0, "nothing the trim can take waits for the drive");
+    assert!(!f.cache.busy(), "the cache stays busy for nothing");
+    assert!(pages.iter().all(|page| f.pool.refcount(*page) == 1), "X's pages stay where they are");
 }

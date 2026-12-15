@@ -190,6 +190,12 @@ impl<D: SlotDevice> ExpertStore<D> {
         (self.vram.sets[layer].len(), self.ram.sets[layer].len())
     }
 
+    /// Whether VRAM or the RAM tier holds `expert` of `layer` (else a pick of it reads the
+    /// drive, #248).
+    pub fn holds(&self, layer: usize, expert: u32) -> bool {
+        self.vram.sets[layer].contains(expert) || self.ram.sets[layer].contains(expert)
+    }
+
     /// Whether no read from the file and no copy to or from a device is on
     /// its way: what a fill started has all arrived.
     pub fn is_quiet(&self) -> bool {

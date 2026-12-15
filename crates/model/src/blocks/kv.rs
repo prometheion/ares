@@ -62,6 +62,12 @@ pub(crate) fn newest_cells(k: CacheFormat, v: CacheFormat) -> u32 {
     of(k).max(of(v))
 }
 
+/// The first cell a row at cell `pos` reads when it attends over the newest `window` cells of
+/// its sequence (#327): 0 while it sees no more than those.
+pub(crate) fn window_start(pos: u32, window: u32) -> u32 {
+    (pos + 1).saturating_sub(window)
+}
+
 /// Whether a group with these formats keeps exact entries.
 pub(crate) fn has_exact(k: CacheFormat, v: CacheFormat) -> bool {
     k.has_mean() || v.has_mean()
@@ -357,6 +363,8 @@ impl<B: Gpu> Group<B> {
     /// Brings the far blocks the rows of a step read in `layer` into its copies (when the group
     /// keeps some): `rows` the plan's rows, `lists` the lists of the indexer's selection as the
     /// select kernel wrote them for `rows.1` rows with `cap` triples a row, and their counts.
+    /// Rows without lists read every cell they see, or with `window` above 0 their newest
+    /// `window` cells ([`Group::plan_windows`]).
     ///
     /// # Safety
     ///
@@ -370,6 +378,7 @@ impl<B: Gpu> Group<B> {
         layer: &Layer,
         rows: (DevicePtr, u32),
         lists: (DevicePtr, DevicePtr, u32),
+        window: u32,
         step_table: DevicePtr,
     ) -> Result<(), ModelError> {
         let (Some(copies), Some(i)) = (&self.copies, self.index_of(layer)) else {
@@ -388,6 +397,7 @@ impl<B: Gpu> Group<B> {
                 far_pool,
                 rows,
                 lists,
+                window,
                 self.table(step_table),
             )?;
         }
@@ -886,6 +896,41 @@ impl<B: Gpu> Group<B> {
                 }
             }
         }
+    }
+
+    /// Plans the rows of the links of an MTP block that attend over the newest `window` cells
+    /// of their sequences instead of the indexer's picks (#327): a row that sees no more than
+    /// `window` cells reads them all, as a row alone ([`Group::plan_rows`]), a later one the
+    /// range of its newest `window` cells. Links are rows of their own in every sequence: a
+    /// segment of several rows is refused (a link reads no draft window).
+    pub(crate) fn plan_windows(
+        &self,
+        planner: &mut B::Planner,
+        segments: &[Segment],
+        conductor: &[u32],
+        stride: u32,
+        window: u32,
+    ) -> Result<(), ModelError> {
+        for s in segments {
+            if s.n_rows != 1 {
+                return Err(invalid(format!(
+                    "a link over a window of the newest cells has one row a sequence, not {}",
+                    s.n_rows
+                )));
+            }
+            let table = s.slot * stride;
+            let pos = s.pos0 as u32;
+            let need = (pos + 1).div_ceil(ENTRY_CELLS) as usize;
+            let entries = &self.entries(conductor)[table as usize..table as usize + need];
+            match window_start(pos, window) {
+                0 => planner.window(table, entries, s.row0, 1, pos, None),
+                first => {
+                    let newest = first..pos + 1;
+                    planner.sparse(table, entries, s.row0, pos, std::slice::from_ref(&newest))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The attention plans of a step of `n_rows` rows with `segments`

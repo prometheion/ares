@@ -65,9 +65,27 @@ use ares_store::Aligned;
 pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
+use crate::FLOOR_PLACES;
 use crate::error::RuntimeError;
 use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
+
+/// The conversation whose K and V beyond VRAM rank above the tier of experts (#246), as the
+/// prompt cache chose it among the requests that ended last (#332): the one that holds the
+/// most of its text in the cache for how many requests ended after it, so that a short side
+/// request does not displace a long history and a conversation the client went on with takes
+/// the rank after a few turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptConversation {
+    /// The request's number among those that ended: names the conversation in the log.
+    pub request: u64,
+    /// The cells of its text the cache holds, on the devices and beyond.
+    pub cells: u64,
+    /// How many requests ended after it.
+    pub requests_after: u64,
+    /// Of how many recent requests it was chosen.
+    pub among: usize,
+}
 
 /// Who holds the engine's page-locked memory, by rank: what the executor
 /// cannot run without and the K/V of running sequences beyond VRAM first,
@@ -95,6 +113,8 @@ struct Books {
     /// 2026-12-09 (#246) ranks them above the tier of experts, so its next turn resumes from the
     /// cache. They count like the K/V of running sequences: in neither share of the elastic users.
     context_kept: u64,
+    /// Which conversation that is and why ([`PinnedRam::set_kept_conversation`]).
+    kept_conversation: Option<KeptConversation>,
     /// The prompt cache in RAM: checkpoints of recurrent state and pages.
     cache: u64,
     /// The bytes of `cache` that are pages; the rest are checkpoints.
@@ -460,6 +480,7 @@ impl PinnedRam {
             context_target: 0,
             context_cached: 0,
             context_kept: 0,
+            kept_conversation: None,
             cache: 0,
             pages: 0,
             experts: 0,
@@ -584,6 +605,17 @@ impl PinnedRam {
     /// tier of experts ([`PinnedRam::set_context_kept`]).
     pub fn context_kept(&self) -> u64 {
         self.books().context_kept
+    }
+
+    /// Which conversation holds the K/V that rank above the tier of experts, and why it was
+    /// chosen, for the log (#332). `None` while the prompt cache knows no request that ended.
+    pub fn set_kept_conversation(&self, kept: Option<KeptConversation>) {
+        self.books().kept_conversation = kept;
+    }
+
+    /// [`PinnedRam::set_kept_conversation`].
+    pub fn kept_conversation(&self) -> Option<KeptConversation> {
+        self.books().kept_conversation
     }
 
     /// `len` bytes of address space for the K/V of the context beyond VRAM
@@ -1538,10 +1570,12 @@ impl ChunkUse {
 }
 
 /// The places of one device part's checkpoints on the host. See
-/// [`PinnedRam::place_chunks`]. The first chunk holds place 0 alone: the one
-/// place the prompt cache keeps whatever the machine has is then as large as
-/// its lock, however small a place is next to a chunk. The other chunks hold
-/// `per_chunk` places each.
+/// [`PinnedRam::place_chunks`]. The first chunk holds the places of the
+/// prompt cache's floor alone ([`FLOOR_PLACES`], places 0 and 1): the places
+/// it keeps whatever the machine has are then as large as their lock, however
+/// small a place is next to a chunk (review 1 of #198: with place 0 alone, the
+/// second place of the floor locked a chunk of `per_chunk`). The other chunks
+/// hold `per_chunk` places each.
 #[derive(Debug)]
 pub struct PlaceChunks {
     ram: PinnedRam,
@@ -1568,19 +1602,18 @@ impl PlaceChunks {
     fn chunk_of(&self, place: u32) -> usize {
         match (place, self.per_chunk) {
             (_, 1) => place as usize,
-            (0, _) => 0,
-            (place, per_chunk) => (1 + (place - 1) / per_chunk) as usize,
+            (place, _) if place < FLOOR_PLACES => 0,
+            (place, per_chunk) => (1 + (place - FLOOR_PLACES) / per_chunk) as usize,
         }
     }
 
     /// The first place of chunk `index` and how many places it holds.
     fn chunk_places(&self, index: usize) -> (u32, u32) {
-        let first = match (index, self.per_chunk) {
-            (_, 1) => index as u32,
-            (0, _) => 0,
-            (index, per_chunk) => 1 + (index as u32 - 1) * per_chunk,
+        let (first, places) = match (index, self.per_chunk) {
+            (_, 1) => (index as u32, 1),
+            (0, _) => (0, FLOOR_PLACES),
+            (index, per_chunk) => (FLOOR_PLACES + (index as u32 - 1) * per_chunk, per_chunk),
         };
-        let places = if index == 0 { 1 } else { self.per_chunk };
         (first, places.min(self.capacity.saturating_sub(first)))
     }
 
@@ -1724,17 +1757,20 @@ mod tests {
     #[test]
     fn places_without_a_device_are_booked_a_chunk_at_a_time_and_kept_until_the_sweep() {
         let ram = PinnedRam::new(100 * MIB);
-        // Places of 1 MiB, four to a chunk after the first, which holds place
-        // 0 alone, as the host executor has them.
+        // Places of 1 MiB, four to a chunk after the first, which holds the
+        // two places of the prompt cache's floor alone, as the host executor
+        // has them.
         let places = ram.place_chunks(None, MIB, 9, 4 * MIB as usize);
-        assert_eq!(ram.places_lock(&[0, 1, 2]), 5 * MIB);
+        assert_eq!(ram.places_lock(&[0, 1]), 2 * MIB, "the floor locks its two places");
+        assert_eq!(ram.places_lock(&[0, 1, 2]), 6 * MIB);
         assert!(places.pointer(0).unwrap().1, "the first copy locks the chunk");
+        assert!(!places.pointer(1).unwrap().1, "the floor's second place shares the first chunk");
         assert!(places.pointer(2).unwrap().1);
         assert!(!places.pointer(3).unwrap().1, "a place of a locked chunk takes nothing");
-        assert_eq!((ram.checkpoints(), places.locked()), (5 * MIB, 5 * MIB));
-        // Places 3 and 4 lie in a chunk that is there, 5 in one that is not.
-        assert_eq!(ram.places_lock(&[3, 4, 5]), 4 * MIB);
-        assert!(places.held(5).is_none());
+        assert_eq!((ram.checkpoints(), places.locked()), (6 * MIB, 6 * MIB));
+        // Places 3 and 5 lie in a chunk that is there, 6 in the last, of the three places left.
+        assert_eq!(ram.places_lock(&[3, 5, 6]), 3 * MIB);
+        assert!(places.held(6).is_none());
 
         // A place the conductor calls unused keeps its chunk while the prompt
         // cache is within its allowance; the sweep gives back only chunks
@@ -1743,12 +1779,12 @@ mod tests {
         ram.place_live(2, true);
         assert_eq!(ram.sweep_checkpoints(), 0);
         ram.want_experts(GIB, 0);
-        assert_eq!(ram.sweep_checkpoints(), MIB);
+        assert_eq!(ram.sweep_checkpoints(), 2 * MIB);
         assert_eq!((ram.checkpoints(), places.locked()), (4 * MIB, 4 * MIB));
         assert!(places.held(0).is_none() && places.held(2).is_some());
         // Its next copy books the chunk again, where the limit has room.
         assert!(places.pointer(0).unwrap().1);
-        assert_eq!(ram.checkpoints(), 5 * MIB);
+        assert_eq!(ram.checkpoints(), 6 * MIB);
     }
 
     /// #305: a place whose chunk the limit has no room for is a lack of room that the part

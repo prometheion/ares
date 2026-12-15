@@ -14,7 +14,7 @@ memory back in time when another program grows, with or without a named limit.
 | User | Kind | When memory is short |
 | --- | --- | --- |
 | What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (two checkpoint places, and with `--cache` 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
-| K and V of running sequences beyond VRAM (a mixture: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
+| K and V of running sequences beyond VRAM (a mixture and a dense Qwen4: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
 | K and V beyond VRAM of the one conversation used last, once its request is over (#246) | Above the tier | The tier gives way for it. Only a running sequence takes it ("Room before a step"). |
 | RAM tier of MoE experts | Elastic, highest | Gets all that is not required, as far as it can use it and as far as its slots spare a step more per byte than the prompt cache's pages (below). Shrinks last: only when the prompt cache has nothing left in RAM. |
 | Staging of experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up. |
@@ -30,8 +30,9 @@ what the tier gave up. Until the cache's worth is measured, the tier holds all i
 **How the prompt cache gives way.**
 
 - Far pages only it holds leave the devices first: into RAM when its allowance has room,
-  otherwise nowhere. They never wait for the drive. The exception is the conversation used
-  last: its far pages stay (below).
+  otherwise nowhere. They never wait for the drive: with `--cache` the pages of a text worth
+  writing are written ahead, between steps, and leave once the drive has them (below, #331).
+  The exception is the conversation kept above the tier: its far pages stay (below).
 - What the devices or the drive also hold goes at once.
 - What only RAM holds: with `--cache` it is written to the drive first and goes when written;
   without `--cache` it goes at once.
@@ -40,28 +41,50 @@ what the tier gave up. Until the cache's worth is measured, the tier holds all i
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
 - Of its checkpoints, the one used last goes last (`give_up_index_checkpoint`).
 
-**The conversation used last** (#246, the owner, 2026-12-09). The far K and V of the one most
-recently used conversation outrank the tier of experts: its next turn finds its history in the
+**The conversation kept above the tier** (#246, the owner, 2026-12-09; chosen by #332). The far
+K and V of one conversation outrank the tier of experts: its next turn finds its history in the
 cache instead of reading it again (at `--ram 24G` the 35B's tier left the newest 512k
-conversation 298k of 524k tokens, and the next turn took 593 s). The conversation is the chain of
-the index that ends at the most recently used page or tail with a far page
-(`PrefixIndex::newest_chain`), whichever request made it; older conversations stay prompt cache.
-The books count its bytes in neither elastic share (`PinnedRam::set_context_kept`), like the K/V
-of running sequences, so the tier's allowance leaves them, and the cache's trim does not take
-them (`Cache::evict_far_unkept`); a running sequence that needs the room does (`Cache::give_way`).
-When the tier gives up pieces, its log line says how much the conversation holds (`shrink_line`).
-When a running sequence takes it, the model's log says how much of it the cache gives up and that
-the conversation's next turn reads its history again (`kept_given_line`).
-Far pages that a running sequence
-takes from the cache (`Cache::give_way`: the conversation kept above the tier, or an older one) are
-not written to the drive first: nothing there waits for the writer, as a running request waits
-for that memory (found in the #246 review: five 300-token texts at a hungry tier wrote no page,
-before the kept rule a trim after each request moved them into RAM, where the cleaner wrote them;
-an attempt to let far pages wait for the writer outside `give_way` wrote none either, so the
-loss is at `give_way`; a fix needs a copy of the kept pages made while the request runs).
-The cost on a tight `--ram` is more misses from the drive while it is kept. Where another program
-takes the machine's memory, the machine takes the tier and the prompt cache first; this K/V is
-given back only to a running sequence.
+conversation 298k of 524k tokens, and the next turn took 593 s). Which one (`Cache::kept_chain`):
+the conductor notes the text of every request that ends (`Cache::ended`, the last 64), and of
+those the one whose far pages the index still holds most, divided by one more than the requests
+that ended after it, a tie to the newer. A short side request (a title, a tool's summary) after a
+long conversation does not displace it: 80k tokens held one request ago score 40k against the
+side request's few hundred. A newer conversation takes the rank once it holds more than the older
+one's score. Without a noted end (the warm-up, tests that publish texts) it is the chain that
+ends at the most recently used page or tail with a far page (`PrefixIndex::newest_chain`).
+Older conversations stay prompt cache. The books count its bytes in neither elastic share
+(`PinnedRam::set_context_kept`), like the K/V of running sequences, so the tier's allowance leaves
+them, and the cache's trim does not take them (`Cache::evict_far_unkept`); a running sequence
+that needs the room does (`Cache::give_way`). The books also keep which conversation it is
+(`PinnedRam::kept_conversation`): when the tier gives up pieces, its log line names it, its
+tokens and how many requests ago it ended (`shrink_line`); when a running sequence takes from it,
+the model's log says so once per conversation (`kept_given_line`).
+
+**Far pages and the drive** (#331, with `--cache`). Before, far pages the cache gave up went
+unwritten: `give_way` took all of them at once with no RAM to put them in, and the trim found RAM
+only at its floor; an older conversation lost its history while the drive had room. Now:
+
+- Between steps the pump writes ahead far pages of texts worth writing that the drive lacks
+  (`Cache::write_far_ahead`), in the order the far eviction gives them up
+  (`PrefixIndex::eviction_order`, the end of a text first), at most half the page floor in
+  flight, through the floor's buffers. A buffer of the floor that RAM holds a page in which the
+  drive also has is taken for it. Late, and no more than must go: as many as the trim wants gone,
+  of conversations other than the kept one. After a running request had to take room
+  (`give_way`), every due far page, the kept conversation's last, until a request runs without
+  taking room: the next request takes them then. What stays is written when the engine ends.
+- The trim first evicts far pages that go for nothing (the drive has them, or their text is too
+  short to write), then gives up what RAM holds for nothing, then counts the due far pages it
+  still needs gone as going, as it counts dirty RAM pages: only those the far eviction reaches
+  (`Cache::far_waiting` walks the same order as the write-ahead), so a far page behind a near or
+  a kept one does not count. The conductor stays busy while any wait.
+- `give_way` takes only what the running sequence lacks (`short`), least loss first: far pages of
+  other conversations that the drive has, then any that the drive has, then RAM, then the others
+  unwritten, the kept conversation last. Before, it took every far page and everything above the
+  floor.
+
+What is still lost: a far page that `give_way` must take before the writer got to it (a request
+that grows faster than about eight pages a pump are written). Counted in
+`ares_cache_ram_pages_dropped_total`.
 
 <details>
 <summary>Far pages of a finished request, dead far pages, and the checkpoint budget</summary>
@@ -107,7 +130,11 @@ experts of an 82 GB file on a QLC drive, which every pass of a prompt read again
 
 ## Room before a step
 
-`conductor/room.rs`, `Model::make_room`, `Flow::make_room`.
+`conductor/room.rs`, `Model::make_room`, `FarPools::make_room` (`blocks/far/pools.rs`), which
+both pipelines drive: the mixture's tier of experts gives way through `Flow`'s `Yield`; a dense
+model has no tier (`NoTier`). `NoTier` waits 20 ms between the tries of `FarPools::before_step`
+only; `make_room` answers at once, since the conductor asks again after the prompt cache gave
+way.
 
 1. Before the conductor writes a step, it hands the model the pool pages in use (held by a
    sequence or by the prompt cache).
@@ -116,14 +143,27 @@ experts of an 82 GB file on a QLC drive, which every pass of a prompt read again
    users' allowances leave that room, so the tier gives the pieces up before the step, with no
    step running. The tier gives what its allowance no longer holds, down to its floor. What the
    limit still lacks comes back as a number.
-3. The prompt cache gives up what it holds, at once and without a write (its far pages, its
-   pages in RAM, its checkpoints down to the floor: `Cache::give_way`), and unlocks every chunk
-   of places that holds no checkpoint any more (`PinnedRam::release_unused_checkpoints`).
-4. The model is asked again. When nothing more can go, the request that holds the most pages
-   beyond VRAM ends (the step's prompts first) with an error that says what was short
-   (`EngineError::NoMemory`, HTTP 507 `insufficient_memory`). The step runs without it.
+3. The prompt cache gives up as much as is short, at once and without a write: far pages the
+   drive has first, then RAM, then far pages unwritten, the kept conversation's last; then its
+   pages in RAM and its checkpoints down to the floor (`Cache::give_way`, #331). It unlocks every
+   chunk of places that holds no checkpoint any more (`PinnedRam::release_unused_checkpoints`).
+4. The model is asked again. When the prompt cache had nothing more to give, the model is
+   asked past its allowances (`Model::make_room_past_allowances`, `Flow::make_room(live, past)`):
+   the tier aims at what it holds less what the K and V lack (`tier_target` in `TierYield`, the
+   mixture's `Yield` of `FarPools`), down to its floor. The allowances leave the cache its floor,
+   and what the cache holds above it may not go at once (a place in a transfer or with the
+   writer); until 2026-12-15 a request of 338K tokens on the 35B ended with 507 for 1.1 MiB
+   while the tier held 14.4 GiB above a floor of 48.6 MiB (#258). The tier takes its allowance
+   again when the cache has given its surplus back.
+5. When nothing more can go, the request that holds the most pages beyond VRAM ends (the step's
+   prompts first) with an error that says what was short (`EngineError::NoMemory`, HTTP 507
+   `insufficient_memory`). The step runs without it. When the wait for room ends and the tier
+   has not settled (it gave nothing although it holds more than its allowance, or it gave
+   pieces but not enough), the log says how many pieces it gave and what held it
+   (`ExpertStore::ram_held_by`: a step running, reads from the file, copies to the devices,
+   CPU jobs, a busy transit, or no piece it can give).
 
-`Flow::before_step` still locks what a record names, for steps the conductor writes without
+`FarPools::before_step` still locks what a record names, for steps the conductor writes without
 planning (the warm-up), and fails the step when it cannot.
 
 Rules that keep this from standing still:
@@ -274,10 +314,12 @@ second. The process's resident memory went from 192 to 1216 MiB and back to 192 
   16 pages. There the conductor gives checkpoints up only after they left for the drive (see
   "RAM" under "On SSD").
 - *Counting places as the books do* (`Cache::places_held`, #78): the chunks they lie in, a chunk
-  once however many of its places are in use, and the floor as the books lock it (a whole chunk
-  where places share one; the first chunk of every device part holds place 0 alone, which a new
-  checkpoint takes when the allowance has room for nothing larger). A place whose chunk is not
-  locked yet counts as locked in the sweep: its save waits for the next record, which locks it.
+  once however many of its places are in use, and the floor as the books lock it: where places
+  share chunks, the first chunk of every device part holds the floor's two places alone, which
+  new checkpoints take when the allowance has room for nothing larger (#237: with place 0 alone,
+  the second place of the floor locked a whole chunk of up to `per_chunk` places). A place whose
+  chunk is not locked yet counts as locked in the sweep: its save waits for the next record,
+  which locks it.
 - The first use of a place waits for its lock before the step, on the conductor's thread (21 to
   22.5 ms for 93.5 MiB, 11.8 ms for 56.1 MiB, measured with the 27B). Locking ahead in the
   background is not built.
@@ -371,9 +413,9 @@ Consequences:
 
 - What a step needs locked is locked before it is handed over, on the conductor's thread: the
   chunks of the places the record's copies and saves use (`PinnedRam::hold_places`, also before
-  a transfer that brings checkpoints in), and in a mixture the pieces of the far pools the
-  record's tables name and a piece more of the tier when it may hold more
-  (`Model::before_step`, `Flow::before_step`). A wrapper of a model must pass the hook on; a
+  a transfer that brings checkpoints in), the pieces of the far pools the record's tables name
+  (`Model::before_step`, `FarPools::before_step`), and in a mixture a piece more of the tier when
+  it may hold more (`Flow::before_step`). A wrapper of a model must pass the hook on; a
   step with far pools that was not prepared so fails.
 - The buffers a prompt read layer by layer reads its picks into and sends its inbox from are
   taken when a part is opened.

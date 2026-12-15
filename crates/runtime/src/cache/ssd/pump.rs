@@ -2,6 +2,7 @@
 //! back from the drive and write what leaves RAM, and the drain at the end.
 
 use super::*;
+use ares_core::units::Bytes;
 
 impl Cache {
     /// Whether anything waits to move or is moving: the conductor comes back
@@ -10,12 +11,13 @@ impl Cache {
         !self.leaving.is_empty()
             || !self.states_out.is_empty()
             || self.ssd.as_ref().is_some_and(Ssd::busy)
+            || self.far_writes_waiting
     }
 
     /// What the level on SSD has done, when there is one.
     pub(crate) fn ssd_counters(&mut self) -> SsdCounters {
         self.collect();
-        self.ssd.as_ref().map_or_else(SsdCounters::default, Ssd::counters)
+        self.ssd.as_mut().map_or_else(SsdCounters::default, Ssd::counters)
     }
 
     /// Whether a prompt waits or is computed (`hold`): the writer holds the
@@ -189,6 +191,7 @@ impl Cache {
         ssd.queued.remove(&(done.kind, done.hash));
         ssd.counters.write_ns += done.ns;
         match (done.bytes, done.kind) {
+            (None, _) if done.over_budget => ssd.counters.writes_over_budget += 1,
             (None, _) => ssd.counters.write_errors += 1,
             (Some(0), _) => {}
             (Some(bytes), Kind::Page) => {
@@ -199,6 +202,9 @@ impl Cache {
                 ssd.counters.states_written += 1;
                 ssd.counters.bytes_written += bytes;
             }
+        }
+        if let Some(bytes) = done.bytes {
+            ssd.day.add(bytes, super::day::now());
         }
         match done.kind {
             Kind::State if done.bytes.is_some() => {
@@ -211,6 +217,12 @@ impl Cache {
                 let ok = done.bytes.is_some();
                 let away = ram.get(done.hash).is_some_and(|entry| entry.parts.is_none());
                 if !away {
+                    // A page of the devices written ahead ([`Cache::write_far_ahead`]): one that
+                    // cannot be written goes for nothing and is not tried again. One the budget
+                    // kept from the drive is not due while it is spent.
+                    if !ok && !done.over_budget {
+                        self.far_unwritable.insert(done.hash);
+                    }
                     ram.recycle(done.parts);
                     return;
                 }
@@ -361,12 +373,25 @@ impl Cache {
     /// it holds when it is too full. Called between steps.
     pub(crate) fn pump(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         self.collect();
+        if let Some(ssd) = &mut self.ssd {
+            let now = super::day::now();
+            ssd.day.sync(now, false);
+            let spent = ssd.spent();
+            if spent != ssd.over_budget {
+                ssd.over_budget = spent;
+                tell_budget(ssd);
+            }
+            if let Some((bytes, hours, day)) = ssd.day.ended(now) {
+                ssd.tell(false, written_line(bytes, hours, day, ssd.counters.bytes_written));
+            }
+        }
         match self.ssd.is_some() {
             true => self.round(pool, exec),
             false => self.settle_leaving(pool, exec),
         }
         self.clean_ahead();
         self.settle_leaving(pool, exec);
+        self.write_far_ahead(pool, exec);
     }
 
     /// One round of [`Cache::pump`] with a level on SSD: what the readers
@@ -799,4 +824,36 @@ impl Cache {
         ssd.jobs.clear();
         ssd.close();
     }
+}
+
+/// The log's line of what the level wrote in the `hours` that ended since its last line (one,
+/// unless the engine did not look for longer), in the last day by every model on the directory,
+/// and since the engine started.
+pub(super) fn written_line(bytes: u64, hours: u64, day: u64, total: u64) -> String {
+    let span = match hours {
+        1 => "the last hour".to_string(),
+        hours => format!("the last {hours} hours"),
+    };
+    format!(
+        "the prompt cache wrote {} to SSD in {span}, {} in the last day, {} since the start",
+        Bytes(bytes),
+        Bytes(day),
+        Bytes(total)
+    )
+}
+
+/// The log's line when the day's write budget is spent, and when it is not any longer.
+fn tell_budget(ssd: &Ssd) {
+    let budget = Bytes(ssd.budget().unwrap_or(0));
+    let line = if ssd.over_budget {
+        format!(
+            "the prompt cache wrote its budget of {budget} to SSD in the last day: it keeps only \
+             what RAM holds until the oldest of that is a day old, and reads what the drive has"
+        )
+    } else {
+        format!(
+            "the prompt cache writes to SSD again: less than its budget of {budget} in the last day"
+        )
+    };
+    ssd.tell(ssd.over_budget, line);
 }

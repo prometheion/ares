@@ -147,6 +147,25 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             ssd.bytes_written,
         ),
         (
+            "cache_ssd_written_bytes_day",
+            "gauge",
+            "Bytes written to the prompt cache's directory on SSD in the last 24 hours",
+            ssd.bytes_written_day,
+        ),
+        (
+            "cache_ssd_write_budget_bytes",
+            "gauge",
+            "The most bytes the prompt cache writes to SSD in a day (0: no limit)",
+            ssd.write_budget,
+        ),
+        (
+            "cache_ssd_writes_over_budget_total",
+            "counter",
+            "Pages and checkpoints the prompt cache did not write to SSD because its day's \
+             write budget was spent",
+            ssd.writes_over_budget,
+        ),
+        (
             "cache_ssd_write_nanoseconds_total",
             "counter",
             "Time the prompt cache's writer spent writing and syncing",
@@ -513,6 +532,12 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             "gauge",
             "Experts in the RAM tier now, copies of those in VRAM among them",
             stats.experts.ram_experts,
+        ),
+        (
+            "expert_outside_experts",
+            "gauge",
+            "Experts in neither VRAM nor the RAM tier now: a pick of one reads the drive",
+            stats.experts.outside_experts,
         ),
         (
             "expert_total_experts",

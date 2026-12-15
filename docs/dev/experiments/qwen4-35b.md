@@ -96,6 +96,78 @@ RMS behind), and the answers go on sane. So neither engine is the reference up t
 llama.cpp parts from it at fewer tokens of fewer answers here, but its English answer parts at
 the same four tokens as the device's runtime answer.
 
+## The drift is the kernels' rounding (2026-12-15, branch `model/miss-path`, #183)
+
+**What changed since 2026-12-06.** The file's second part is now the n-gram table in Q8_0
+(hardlinked in place 2026-12-12; it was IQ4_NL). With it the reference itself starts the English
+sky answer with "Sun" (29108, as the device did) and the hash table answer with "A hash table
+is": its answers (`the_reference_answers_in_german_and_in_english`, 19 s each) are "Das
+Sonnenlicht, das die Erdatmosphäre erreicht, besteht aus allen Farben des sichtbaren Spektrums,
+...", "Sunlight reaching Earth's atmosphere contains all colors of the visible spectrum, ..." and
+"A hash table is a data structure that stores key-value pairs by using a hash function ...".
+
+**A reference that rounds as the kernels do.** `Reference::round_activations(&[RoundedPart])`
+multiplies the quantized matrices of the named parts with their input rounded as
+`ares_quant::act` rounds it for the decode kernels (int8 codes, a scale per 32 values; the routed
+experts in every type, as `EngExpertFloat` does), and `RoundedPart::Cache` keeps K and V as a
+`q8` cache gives them back. The stream mixers, the n-gram block's projections, the routers and
+the indexer's projections (BF16 in this file) multiply exact values on the device too and are
+not rounded. Against the exact reference, the English question's prompt (34 tokens) in one
+window on the CPU (`qwen4exp_35b`, `rounded_activations_against_the_exact_reference`, load 25 to
+45): the residual's relative RMS difference after layers 0 to 39, each layer reading the rounded
+reference's own residual, and one layer alone fed the exact input:
+
+| Rounded | after 0 | 7 | 15 | 19 | 23 | 31 | 39 | one layer alone, worst | last row's logits |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| every part with the cache | 0.012 | 0.019 | 0.024 | 0.042 | 0.076 | 0.081 | 0.198 | 1.2e-2 | 0.168 |
+| every part but the cache | 0.012 | 0.018 | 0.024 | 0.042 | 0.071 | 0.083 | 0.229 | 1.2e-2 | 0.112 |
+| attention projections | 0.000 | 0.003 | 0.010 | 0.015 | 0.028 | 0.033 | 0.025 | 4.9e-3 | 0.096 |
+| recurrent projections | 0.011 | 0.017 | 0.020 | 0.032 | 0.056 | 0.068 | 0.097 | 1.1e-2 | 0.195 |
+| routed experts | 0.004 | 0.008 | 0.016 | 0.031 | 0.052 | 0.062 | 0.086 | 7.6e-3 | 0.162 |
+| shared expert | 0.002 | 0.009 | 0.012 | 0.016 | 0.035 | 0.043 | 0.066 | 1.8e-3 | 0.061 |
+| K and V in q8 | 0.000 | 0.006 | 0.011 | 0.015 | 0.032 | 0.039 | 0.059 | 3.2e-3 | 0.052 |
+| head | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0.006 |
+| indexer projections (BF16) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The rounding alone carries the residual as far over the 40 layers as the device went on
+2026-12-06 (0.21 after layer 39 in steps of eight rows), from a difference of one layer alone
+(1.2e-2) of the size of the device's (1.5e-2). Every part's rounding alone grows several times
+over the layers; the last row's token stays the reference's here.
+
+**The rounded reference's answers judged by the exact one** (48 tokens each, `ARES_TEST_ROUNDED_ANSWERS`,
+then `answers_of_an_engine_are_the_references_up_to_near_ties`): German "Wenn Sonnenlicht in die
+Erdatmosphäre einfällt, werden die kurzen Wellenlängen des blauen Lichts viel stärker von den
+Gasmolekülen in der Luft gestreut (Rayleigh-Streuung) als die längeren" (token 0 a near tie,
+0.086 of the RMS behind), English "Sunlight reaching Earth's atmosphere is scattered by gas
+molecules ..." (token 6 " is" 0.401 behind " contains", token 35 0.282), hash table "A hash table
+is a data structure that stores key-value pairs and uses ..." (tokens 12 and 47, 0.185 and 0.198).
+**The arithmetic of the kernels, done exactly on the CPU, fails the near-tie judge as the engines
+did**: 4 of 144 tokens beyond a near tie, the furthest 0.401 (llama.cpp 6 of 144 at 0.709, Ares
+through the server 11 of 339 at 0.976, both with the IQ4_NL table). The near-tie bound is one
+step's error; a token read after a prompt and an answer of rounded layers moves further.
+
+**The device against the rounded reference, layer by layer** (`qwen4exp_device`,
+`every_layer_of_a_real_model_against_the_reference` with `ARES_TEST_LAYER_STEPS=eight` and
+`ARES_TEST_REFERENCE_ROUNDED=1`, every layer fed the reference's input, every miss uploaded, the
+RTX 4070; 08:12 to 09:29, loads 1.4 to 20): the worst relative RMS difference of a layer of each
+kind:
+
+| Steps of eight rows against | recurrent core | attention core | experts, rows with the reference's picks (recurrent / attention layers) | rows with the reference's experts | last row's logits |
+| --- | --- | --- | --- | --- | --- |
+| the exact reference | 1.52e-2 | 2.73e-2 | 2.02e-2 / 1.82e-2 | 1301 of 1360 | 8.9e-3 |
+| the reference rounding the products, K and V exact | 1.35e-3 | 2.50e-2 | 1.05e-2 / 2.12e-2 | 1345 of 1360 | 9.3e-3 |
+| the reference rounding the products and K and V | 1.61e-3 | 7.78e-3 | 7.08e-3 / 1.29e-2 | 1354 of 1360 | 6.8e-3 |
+| K and V in f16 on the device (`ARES_TEST_KV=f16`), the reference rounding the products | 1.35e-3 | 7.71e-3 | 1.05e-2 / 1.32e-2 | 1359 of 1360 | 8.5e-3 |
+
+Held to the arithmetic it does, every part of the device is within 1.3e-2 of it, the recurrent
+layers ten times closer than to the exact reference and the attention layers' core (once the
+cache's `q8` is counted) three and a half times; what is left is the order of the f16 steps
+inside attention and the experts' hidden values. **No part drifts beyond its rounding**: the
+drift over the layers and the answers that leave the near ties are the 35B's sensitivity to the
+8-bit activations and the `q8` cache, which llama.cpp's CPU build shares. More precision (f16
+activations in the decode kernels, K and V in f16) is the only lever, at a cost in speed and
+VRAM; that the weak multilingual output is the model's stands (the owner's note).
+
 ## The MTP block (2026-12-06)
 
 The reference on the hash table answer (`the_mtp_block_guesses_what_the_trunk_writes`, 48
@@ -1693,6 +1765,126 @@ device time 3.85 ms with the copies against 1.97 at 124K, most of the rest the i
 scores, which read every pooled key of the context in every step (222 us a layer at 786 432
 cells, 10 layers; `qsa_select_bench`), and the far blocks the copies miss.
 
+## Decode layers as CUDA graphs (2026-12-15, branch `model/decode-2`, #219)
+
+A decode step of the mixture now runs its layers as CUDA graphs on a part that routes alone (one
+device, or each device of a split by layers): pieces of 1, 2, 4 and 8 layers, recorded each step
+and laid over an instance of the same shape (`mixture/part/graphs.rs`; how it works: "CUDA graphs"
+in [`../architecture/overview.md`](../architecture/overview.md)). About 23 instances serve the
+35B on one card (made in the conductor's warm-up and the first steps); none failed in any run.
+
+**Same bits.** `qwen4exp_device`'s `decode_layers_as_graphs_change_no_bits`: steps of 8, 4 and 1
+rows of the made-up model with half the experts of every layer outside VRAM, so that misses are
+uploaded while later pieces are recorded; the logits' bits with graphs and without. One card: 124
+pieces, 10 instances; two cards by layers: 186 pieces, 14 instances; the tensor split runs no
+piece. The whole of `qwen4exp_device` (39) and `qwen4exp_runtime` (55) pass on the RTX 4070 and
+on both cards with graphs on.
+
+**What it spares.** `qwen4exp_run` (release, UD-Q4_K_XL, RTX 4070 alone, `--ram-gib 14`, 1 000
+tokens of context, under the exclusive lock).
+
+- A B A B of 64 decode steps and 64 windows of 4 rows each (`--graphs-ab`, one fill, loads 7.3 to
+  9.6): medians launched 12.65 and 14.04 ms, recorded 13.84 and 12.59; the host's launches fell
+  from 1.34 and 0.99 ms a step to 0.72 and 0.70, and the host then waited the longer at the end.
+  The arms differ by what the steps miss more than by the graphs: 20 to 35 experts outside VRAM a
+  step, half the steps reading the file.
+- So the same run step by step (`--graphs alternate`: odd steps recorded, even ones launched, 256
+  steps, load 2.3 at the start), each half sorted by what its steps missed:
+
+  | Steps | Launched | Recorded |
+  | --- | --- | --- |
+  | misses served from RAM or the CPU only | 11.70 ms (45 steps) | 11.31 ms (35) |
+  | at least one read from the file | 16.36 ms (83) | 15.78 ms (93) |
+  | fastest | 10.68 ms | 10.16 ms |
+
+  0.4 to 0.6 ms a step, the time the launches took the host and the gaps between kernels. The
+  graphs stay on.
+
+**The server, main against the branch.** `ares --devices 0 --ram 20G --context 532480 --parallel
+1` on the RTX 4070 alone, every start from the same usage profile of the experts. Three requests
+of one text, each a prefix of the next: 5 240, 126 868 and 512 207 tokens, then a question,
+greedy, 256 tokens each. Release builds of main (ee121af9) and the branch (00483202: the graphs,
+and the block scores of a window reading two keys a turn, below), under the exclusive lock,
+09:39 to 11:04. Decode tokens per second:
+
+| Run (load at the start) | Drafters | 5K | 127K | 512K |
+| --- | --- | --- | --- | --- |
+| main (3.9) | none | 66.3 | 71.4 | 63.5 |
+| branch (1.9) | none | 86.8 | 72.9 | 64.7 |
+| main (8.4) | MTP | 79.0 | 71.7 | refused |
+| branch (1.4) | MTP | 96.6 | 80.8 | 63.9 |
+| branch (4.6) | MTP | 79.8 | 63.7 | 47.0 |
+| main (4.9) | MTP | 81.4 | 62.7 | 42.6 |
+
+- The branch was faster in 6 of the 8 pairs. Runs of one build spread more than the builds
+  differ, though: the branch with MTP gave 96.6 and 79.8 at 5K, and 63.9 and 47.0 at 512K. The
+  server runs show no loss, and they cannot resolve a gain of 0.5 ms a step.
+- Main's first run without drafters read its first prompt at 531 tokens/s, against 1 658 to
+  1 679 in the other first runs: that run was disturbed.
+- The last two runs read their prompts 6 to 10 % slower than the others: other work was on the
+  machine.
+- **Main with MTP refused the 512K request with 507:** the tier of experts kept 14.80 GiB and
+  could not give up 48.6 MiB for K and V. The branch's next run served the same request (nothing
+  of the RAM plan differs between the builds).
+- With MTP, 84 to 279 resolves of a run were short of copies of far blocks. Without drafters
+  there were none.
+
+Both cards with MTP (`--devices 0,1`, the rest as above, 11:32 to 11:50, loads 2.2 and 2.1). The
+load splits every layer between the cards, and the tensor split launches its kernels one by one,
+so only the block scores' change reaches it:
+
+| Run | 5K | 127K | 512K |
+| --- | --- | --- | --- |
+| main | 99.5 | 80.9 | 72.4 |
+| branch | 99.4 | 79.4 | 71.9 |
+
+The same within the runs' spread.
+
+## Decode at depth: the block scores and the copies for windows (2026-12-15, branch `model/decode-2`, #333)
+
+Decode still falls about 24 % from 5K to 508K (above). Two parts of what a step pays with depth:
+
+**The block scores read every pooled key, at the card's bandwidth.** `qsa_select_bench` (10
+layers, the 35B's 4 heads of 128, RTX 4070, under the exclusive lock, loads 1.4 to 3.2), the
+microseconds of the block scores per layer:
+
+| Cells | Keys | 1 row | 4 rows, one key a turn | 4 rows, two keys a turn |
+| --- | --- | --- | --- | --- |
+| 131 072 | f32 | 38.7 to 39.0 | 48.1 to 51.0 | 43.4 / 44.3 |
+| 131 072 | f16 | 21.8 to 22.5 | 43.1 to 47.5 | 42.0 / 42.5 |
+| 524 288 | f32 | 148.0 to 148.7 | 163.9 to 170.2 | 158.1 / 158.7 |
+| 524 288 | f16 | 76.9 to 77.8 | 137.6 to 150.9 | 135.0 / 141.6 |
+
+- One row at 524 288 cells reads 64 MiB of f32 keys a layer in 148 us: 453 GB/s, about 90 % of
+  the card. A decode step of the 35B pays 1.5 ms for them at 512K, and no kernel of the same
+  bytes can spare much of it.
+- f16 keys halve the bytes and the time of one row (0.7 ms a step at 512K) and the VRAM the keys
+  take (1.22 MiB per 1000 cells as f32, 640 MiB at 512K). The engine keeps f32 (the reference's
+  definition; the fork keeps the pooled keys in the cache's type, and either format can flip
+  near-equal scores). f16 becomes the default only after a measurement of what it changes:
+  the picks, the logits and the greedy tokens at 128K to 512K (the owner's plan on #333). Until
+  then it is an option (`mixture::Options::keys`, `qwen4exp_run --keys f16`).
+- The scores of a group of rows (a window of drafts) now read two keys a turn of the warp
+  (`q4_block_scores` in `q4_indexer.cuh`): 6 to 12 % faster at four rows with f32 keys, the bits
+  of every score the same (`windows_score_and_select_as_one_row_at_a_time`). One row keeps one
+  key a turn: two read its f32 keys no faster and its f16 keys 8 % slower.
+
+**The copies of far blocks, sized for one row, are short for windows; more cost more.**
+`qwen4exp_run` (release, RTX 4070 alone, 131 072 tokens of context in 262 144 cells, every page
+far but page 0, `--ram-gib 14`, 64 decode steps and 64 windows of 4 rows; A B A B over the
+copies a layer, 08:16 to 08:41, loads 6.0 to 7.8):
+
+| Copies a layer | Decode step | Window of 4 | Window resolves short of slots | Far blocks from copies (windows) |
+| --- | --- | --- | --- | --- |
+| 1 024 | 15.71 ms | 22.93 ms | 387 of 690 | 80.1 % |
+| 4 096 | 16.04 ms | 23.49 ms | 0 | 93.7 % |
+| 1 024 | 14.93 ms | 23.03 ms | 486 of 690 | 78.7 % |
+| 4 096 | 16.10 ms | 23.70 ms | 0 | 93.6 % |
+
+4 096 copies serve every window from its slots, but their VRAM (about 130 MiB more) is expert
+slots, and both a decode step and a window are slower by 0.5 to 0.8 ms. The load's size (twice a
+row's picks for every sequence) stays.
+
 ## Prompt speed: the n-gram rows and streamed experts (2026-12-14, branch `model/prompt-speed`, #304)
 
 UD-Q4_K_XL on the RTX 4070 alone (`--devices 0 --context 131072 --ram 16G`), greedy, prompts of
@@ -1774,3 +1966,221 @@ At 4K and 32K the read ahead is not slower: 2.41 s in both runs against 2.45-3.1
 17.15-19.07 s against 17.94-21.34 s. At 121K the best runs are 51.24 s against 59.61 s (14 % less),
 and the spread between runs of the same binary is 12-14 s. The store's counters agree between the
 sides (RAM misses 4939-4978 at warm-up, 21523-21646 at 121K; drive misses 927-1001 at 121K).
+
+## The MTP links over a window (2026-12-15, branch `model/drafting`, #327)
+
+Strata's drafter attends densely over its newest 32 768 cells in a ring in VRAM. The branch lets
+the 35B's MTP links do the same past the indexer's dense limit (`--mtp-window on`): the load
+measures what a link's attention costs over the indexer's picks at depth and over windows in
+VRAM, and takes the widest window that costs no more. On the RTX 4070 it took 19 068 to 22 364
+cells, held by copies of 4 769 to 5 593 far blocks (11.4 to 13.0 MiB).
+
+`ares --devices 0 --ram 20G --context 532480 --parallel 1 --drafters <unsloth's MTP file, Q8_0>`,
+UD-Q4_K_XL on the RTX 4070 alone, release builds of main (ee121af9) and the branch (998f6201),
+the usage profile copied fresh for every start. One text, each prompt a prefix of the next (the
+prompt cache keeps the shorter), then a question; each depth at temperature 0.6, 0.95 and 1.0
+(top-k 20), 256 tokens. Under `quiet.sh exclusive`, main then the branch in each round, the load
+at each start noted. Decode tokens per second, and tokens per verified window
+(1 + accepted / windows, `drafts.windows`), at 0.6 / 0.95 / 1.0:
+
+| Round (load) | Depth | main tok/s | branch tok/s | main tok/window | branch tok/window |
+| --- | --- | --- | --- | --- | --- |
+| 1 (2.8, 2.0) | 168K | 61.8 / 67.8 / 68.5 | 62.4 / 67.9 / 70.3 | 1.59 / 1.57 / 1.60 | 1.57 / 1.55 / 1.56 |
+| 1 | 508K | 56.7 / 63.5 / 72.9 | 53.8 / 59.4 / 69.2 | 1.83 / 1.62 / 1.66 | 1.33 / 1.40 / 1.57 |
+| 2 (3.8, 2.8) | 128K | 63.6 / 68.1 / 74.2 | 61.7 / 65.1 / 68.3 | 1.61 / 1.56 / 1.62 | 1.58 / 1.49 / 1.64 |
+| 2 | 384K | 63.1 / 61.8 / 68.6 | 66.6 / 59.6 / 71.4 | 1.96 / 1.79 / 1.82 | 1.70 / 1.74 / 1.70 |
+| 2 | 508K | 62.6 / 70.7 / 80.8 | 60.5 / 48.6 / 65.8 | 2.05 / 2.01 / 2.18 | 1.95 / 2.01 / 2.03 |
+| 3 (8.9, 2.9) | 128K | 60.3 / 68.8 / 75.2 | 56.8 / 65.4 / 73.7 | 1.51 / 1.57 / 1.67 | 1.43 / 1.49 / 1.61 |
+| 3 | 384K | 70.5 / 74.5 / 72.6 | 66.2 / 62.6 / 63.8 | 1.71 / 1.70 / 1.58 | 1.59 / 1.69 / 1.67 |
+| 3 | 508K | 57.4 / 72.1 / 73.3 | 60.4 / 69.8 / 64.3 | 1.63 / 1.62 / 1.62 | 1.79 / 1.91 / 1.73 |
+
+(Round 1 asked 168K and 508K; two 384K replies of the branch ended at 128 and 145 tokens.
+Round 3's main side began at a load of 8.9.) A link cost
+1.40 to 1.42 ms with the window against 1.43 to 1.50 ms over the indexer's picks: the indexer's
+part of a link is small beside the block's experts and the draft head. What the links drafted
+right fell: the first link 442 of 745 verified drafts against 475 of 756 over round 2 (0.59
+against 0.63), and about 0.53 against 0.60 over the 128K requests alone, where the window of 19K
+cells leaves out 109K cells the indexer could pick. In two of five 508K starts of the branch the
+block's first chains after the prompt drafted badly (4 of 26 and 10 of 53 drafts right in the
+first request) and the policy then asked it little (26 and 49 links in its three 508K requests,
+against 266 of main's in round 1 and 333 in another start of the branch); main did the same once
+(17 of 77 in round 3), so that is not the window's. Read where it lies, without the
+copies, a window of 29 156 cells cost 2.57 ms a link at 508K.
+
+No depth was faster in every round (384K gained at two temperatures in round 2 and lost at all
+three in round 3; the branch's faster 508K run at 0.6 came where main's chains had failed), so
+the window is off by default; the indexer's picks stay the
+links' attention at every context length. The option stays for longer contexts and other cards,
+where the indexer's scores over every pooled key cost a link more (about 1.1 ms at 768K on an RTX
+4080).
+
+## Prompt speed: the inbox by the cores, equal passes, a loan's experts in RAM (2026-12-15, branch `model/prompts-2`, #304, #248)
+
+UD-Q4_K_XL on the RTX 4070 alone (`--devices 0 --context 131072 --ram 16G`), greedy, prompts of
+929, 4036, 33689 and 121352 tokens after a warm prompt of 5029, 16 tokens written; a fresh server
+and prompt cache each run, under `quiet.sh exclusive`, each run after the 1-minute load fell below
+1.5 or 4 minutes (the load at its start is noted). A `btrfs balance` of /home (not ours) ran from
+about 11:00; the runs after it name it.
+
+**The gap between a layer's last round and the next layer's first kernel** (nsys, 4K prompt, main):
+3.4-4.1 ms a layer, no kernel running. The host had enqueued the next layer's guesses (about 85
+experts, uploads on the upload stream) and then the layer's first micro-batch, whose inbox
+(record, plan, hands; about 30 KB) went up by a copy on the compute stream. Copies reach the
+link's copy engine in the order their streams get to them, so the inbox waited behind every
+guessed upload (802-806 ms in the trace). Guessing a layer after its first four micro-batches
+instead (the ring sends four ahead) moved the wait into the layer: the second micro-batch's inbox
+waited behind them (M phase 27.6 ms against 23.6; span 2554 ms against 2444).
+
+**The inbox by the cores.** A copy kernel (`ares_copy_bytes`, 16-byte words) reads the inbox,
+the n-gram rows and the embeddings from the ring's page-locked buffer, mapped for the device; no
+copy engine, no queue. Trace of the 4K prompt: the gap 0.5 ms a layer (4.1), span 2364 ms (2444);
+the layer's GEMMs ran about 10 % slower while the guessed uploads crossed the link beside them
+(`mm_f16_q8_0` 10.3 ms a layer against 9.2), and the kernel adds 40 ms over the prompt.
+
+**Equal passes.** A prompt longer than a pass (32768 rows) was read as 32768 rows and the rest:
+the 33689-token prompt's second pass of 921 rows took 1.9 s of 17.6 (every expert brought for a
+few rows, the CPU's share waited for). Read in the fewest passes of equal rows (two of 16845), the
+loan is half as large (the VRAM tier kept 3237 slots during the prompt instead of 2920) and the
+drive misses of that prompt fell from 359-382 to 4-6.
+
+**First A/B** (`ab1`, 2026-12-15 09:30-10:30, one run a hold). `c3` is main with the inbox by
+the cores, a layer guessed after its first micro-batches, equal passes, and guesses holding the
+share of transit slots their class is named; `t1` is `c3` with a transit pool of a whole layer's
+misses. Seconds; the plan's slots in VRAM after the name (see below):
+
+| run (load) | 1K | 4K | 32K | 121K |
+|---|---:|---:|---:|---:|
+| main, 1 (1.44), 3600 | 0.84 | 2.29 | 17.46 | 59.09 |
+| c3, 1 (1.38), 3600 | 0.81 | 2.13 | 13.84 | 50.19 |
+| t1, 1 (1.41), 3760 | 0.88 | 1.93 | 13.70 | 51.48 |
+| main, 2 (1.48), 3840 | 0.81 | 2.27 | 17.60 | 79.73 |
+| c3, 2 (1.48), 3600 | 0.82 | 2.13 | 13.84 | 50.13 |
+| t1, 2 (1.39), 3520 | 0.89 | 1.94 | 13.62 | 50.19 |
+
+The 32K prompt's drive misses: main 359 and 382, `c3` 4 and 6. Main's second 121K run waited on
+the drive throughout (79.73 s).
+
+**Pieces that gained nothing** (`ab2`, one binary with a knob per piece, two rounds, the 4K prompt
+in 2.13-2.15 s in every run of 3600 slots): guesses holding the share of transit slots their class is
+named (not half), guesses of a pass named by the rows the expert's heat expects (not alike), and
+the CPU's share not counting experts a guess has brought into transit. All three are left out:
+
+| side (3600 slots) | 1K | 4K | 32K |
+|---|---:|---:|---:|
+| guess share half, 1 / 2 (1.38 / 1.40) | 0.83 / 0.85 | 2.13 / 2.14 | 13.96 / 13.95 |
+| guesses alike, 1 / 2 (1.41 / 1.39) | 0.81 / 0.84 | 2.15 / 2.14 | 13.92 / 13.84 |
+| CPU's share as on main, 1 / 2 (1.42 / 1.42) | 0.85 / 0.84 | 2.14 / 2.14 | 13.88 / 13.86 |
+| `c3` above (none of the three but the share) | 0.81 / 0.82 | 2.13 / 2.13 | 13.84 / 13.84 |
+
+Each piece switched off alone left the times where they were with all of them, and `c3`, which
+lacks two of them, is as fast.
+
+A transit pool of a whole layer's misses (not half) read the 4K prompt in 1.92-1.96 s against
+2.13-2.15, the 1K prompt in 0.85-0.90 s against 0.81-0.85, and took 80 expert slots from VRAM
+(3520 against 3600): left out, as for decode the slots count.
+
+**The plan of the load flips.** At `--context 131072` the near pages of K and V are planned by
+a price measured at load (a cell read from RAM, 62.5-66.0 ns a decode row and layer here): below
+about 64 ns the plan keeps the first 275 pages near and 3840 expert slots, above it 755 pages and
+3600 slots. Runs of the two plans are not comparable (this branch's 4K prompt: 2.33-2.69 s with
+3840 slots, 2.13 s with 3600); the bench loads again until the plan keeps 755 pages (`NEAR=755`).
+
+**The inbox by the cores, and #248's loan, each switched off** (`ab3`, one binary `c5` with
+knobs, every run of 3600 slots; `c5` is the branch's last commit plus the #248 change below;
+`no #248` is its behaviour without that change, the branch as committed; `inbox by copy engine`
+also guesses the next layer after the layer's last round, as main):
+
+| run (load) | 1K | 4K | 32K | 121K |
+|---|---:|---:|---:|---:|
+| main, 1 (1.43) | 0.86 | 2.29 | 15.65 | 67.51 |
+| c5, 1 (1.48) | 0.83 | 2.15 | 13.92 | 50.17 |
+| inbox by copy engine, 1 (1.49) | 0.81 | 2.28 | 14.18 | 50.64 |
+| no #248, 1 (1.45) | 0.82 | 2.14 | 13.89 | 50.24 |
+| no #248, 2 (1.46) | 0.81 | 2.14 | 13.92 | 50.26 |
+| inbox by copy engine, 2 (1.49) | 0.83 | 2.31 | 14.18 | 50.64 |
+| c5, 2 (1.42) | 0.85 | 2.15 | 14.01 | 50.58 |
+| main, 2 (1.48) | 0.83 | 2.28 | 17.57 | 51.30 |
+
+The second round ran in the reverse order. The inbox by the cores reads the 4K prompt 6 % faster
+(2.14-2.15 s against 2.28-2.31), the 32K one 1-2 % (13.89-14.01 against 14.18), and the 1K and
+121K ones as fast (0.81-0.85 and 50.2-50.6 s both). The branch as committed (`no #248`) against
+main: 0.81-0.82 s against 0.83-0.86 at 1K, 2.14 against 2.28-2.29 at 4K (-6 %), 13.89-13.92
+against 15.65-17.57 at 32K (-11 to -21 %), 50.24-50.26 against 51.30-67.51 at 121K; main's 121K
+prompt varies with the drive (51.3 to 79.7 s in four runs today), the branch's by 0.4 s. The
+32K prompt's drive misses: 2-6 on the branch, 354-380 on main.
+
+**#248, a loan's experts in RAM.** At `--ram 16G` the tiers have 10 720 places for 10 240 experts
+(3600 in VRAM, 7120 in RAM: 178 a layer for its 166 experts beyond VRAM), yet 230-250 experts
+were outside both after each prompt and 460-550 during the 121K one (the new gauge
+`ares_expert_outside_experts`), while RAM held 700-730 copies of VRAM experts. A pass lends VRAM
+for its rows: a 30K-row pass of the 121K prompt takes about 650 slots, 16 a layer, which evicts
+each layer's coldest VRAM experts while it holds, and the pass picks nearly all of them. Their
+RAM copies are worth keeping then, so the 12 spare RAM slots of a layer do not cover the 16, and
+an outside expert, colder than every RAM member, never gets in: the coldest 4-6 of a layer stay
+on the drive, about 800 drive misses over the prompt's four passes, waited for 65-276 ms of 50 s.
+A change that counted the loan's evictions in the RAM tier's worth and plan (the fewest VRAM slots
+a layer kept while lent, and a tier planned for the widest loan) left the drive misses where they
+were (801 against 797 at 121K): the tier has no room for them at 16G, and is left out. The 32K
+prompt's 359-382 drive misses were the loan of its 32768-row pass, gone with equal passes.
+
+**Two cards** (`f2`, 14:07-14:22, RTX 4070 + RTX 3060 with the P2P driver, `--devices 0,1
+--context 131072 --ram 16G`, one hold, A B B A; `branch` is `c5` without #248, the branch as
+committed). The cards share every layer, each owning the experts its VRAM room says (98 and 142
+slots a layer):
+
+| run (load) | 4K | 32K | 121K |
+|---|---:|---:|---:|
+| main, 1 (1.48) | 6.16 | 26.33 | 83.97 |
+| branch, 1 (1.40) | 6.26 | 24.86 | 83.55 |
+| branch, 2 (1.49) | 6.02 | 24.93 | 86.27 |
+| main, 2 (1.40) | 5.83 | 26.00 | 82.68 |
+
+The branch reads the 32K prompt 5 % faster (equal passes) and the others as main does. On two cards
+the branch reads prompts 1.7 (121K) to 2.9 (4K) times slower than on the RTX 4070 alone (#196). The
+store waited 0.15-0.57 s a prompt for the drive, though it counted 1500-8000 drive misses (its RAM
+tier is 1120 slots, as VRAM holds 9600 of the 10 240 experts). The RTX 3060 owns about 60 % of each
+layer's experts with less than half the RTX 4070's compute, so a pass, which is compute-bound, waits
+for it at every layer.
+
+**Two cards again** (fix round, the review's finding that `f2`'s means leaned slower). A second
+hold (`g2`, 17:11-17:33, A B A B, `branch` = 719bfd55) drew different load plans by side: both
+branch runs kept 734-745 near pages and 3680 expert slots on the RTX 4070, both main runs 275 and
+3920, so it compares plans as much as builds (4K 5.92 and 5.76 s against main's 6.19 and 5.71,
+121K 85.70 and 81.61 against 84.25 and 82.24). A third (`g3`, 18:35-18:53, A B A B, `branch` =
+the fix round's 50bedc99, every run loaded until it kept at most 500 near pages, as `f2`'s all
+did; load 1.41-1.49 at each start, the first main run's five-minute load 17.9):
+
+| run | 4K | 121K |
+|---|---:|---:|
+| main, 1 | 6.09 | 89.33 |
+| branch, 1 | 5.82 | 83.30 |
+| main, 2 | 5.81 | 82.76 |
+| branch, 2 | 5.92 | 83.00 |
+
+Over `f2` and `g3`, four runs a side of one plan: 4K main 5.97 s, the branch 6.01 (+0.6 %); 121K
+main 84.69 (83.14 without the disturbed 89.33, which also wrote at 14.7 tokens/s against 29-35),
+the branch 84.03. The branch is as fast as main on two cards.
+
+**One card, the fix round's tree** (`g1`, 19:24-19:33, `--devices 0`, every run with at least 500
+near pages and 3600 slots, A B A B, load 1.39-1.46 at each start; `branch` = 50bedc99, which cuts
+at the widest pass only where passes read the drive and logs that the tiers here hold a place for
+every expert): 4K main 2.42 and 2.42 s, the branch 2.28 and 2.29 (-6 %); 32K main 17.42 and 17.18,
+the branch 14.01 and 13.94 (-19 %). Both sides read a little slower than at noon (ab3: 2.28 and
+2.14), the gains are the same.
+
+**384K on one card** (`f384a`, 14:49-15:06, `--devices 0 --context 401408 --ram 20G`, one hold,
+A B B A, a prompt of 363 217 tokens after the warm one; 3640 VRAM slots in every run):
+
+| run (load) | 363K, s | tokens/s | drive misses |
+|---|---:|---:|---:|
+| main, 1 (1.45) | 182.08 | 1994.9 | 3978 |
+| branch, 1 (1.46) | 180.11 | 2016.7 | 3307 |
+| branch, 2 (1.37) | 180.38 | 2013.7 | 3458 |
+| main, 2 (1.24) | 182.15 | 1994.0 | 3778 |
+
+One per cent: twelve passes of about 30 270 rows against eleven of 32 768 and one of 2769, and the
+inbox by the cores. On both cards (`f384b`, 15:27-15:52, `--devices 0,1`, same prompt, A B B A):
+main 277.21 and 283.53 s, the branch 291.64 and 273.80 s, the same within the spread (1245-1327
+tokens/s, against 1994-2017 on the RTX 4070 alone). The store counted 23 000 drive misses on two
+cards and waited 0.54-0.56 s for the drive in each run. The prompt indexer's scores on tensor
+cores (item 7 of the Strata report) were not taken up.

@@ -19,6 +19,10 @@ fn rate(bytes_per_second: f64) -> String {
     }
 }
 
+fn tb(bytes: u64) -> String {
+    format!("{:.1} TB", bytes as f64 / 1e12)
+}
+
 fn or_dash<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
@@ -134,6 +138,28 @@ pub(super) fn summary(report: &Report) -> String {
                 (None, true) => String::new(),
             }
         );
+        match (&drive.wear, &drive.wear_error) {
+            (Some(wear), _) => {
+                let _ = writeln!(
+                    s,
+                    "| Drive wear | {} % of its rated endurance used, {} written over its life, {} \
+                     % spare (threshold {} %), {} hours on{} |",
+                    wear.used_percent,
+                    tb(wear.written_bytes),
+                    wear.spare_percent,
+                    wear.spare_threshold_percent,
+                    wear.power_on_hours,
+                    match wear.critical_warning {
+                        0 => String::new(),
+                        bits => format!("; critical warning {bits:#04x}"),
+                    }
+                );
+            }
+            (None, Some(why)) => {
+                let _ = writeln!(s, "| Drive wear | not read: {why} |");
+            }
+            (None, None) => {}
+        }
     }
     s.push('\n');
 

@@ -597,6 +597,14 @@ pub const OPTIONS: &[Opt] = &[
          first [default: 32G]",
     ),
     Opt::model(
+        "--cache-write-budget",
+        "<SIZE>",
+        "The most the prompt cache writes to SSD in a day, such as 20G, to spare a drive that \
+         wears: the day counts what every model wrote to the --cache directory, over unloads \
+         and restarts; once written, it keeps only what RAM holds until the oldest of it is a \
+         day old, and still reads what the drive has [default: no limit]",
+    ),
+    Opt::model(
         "--drafters",
         "<LIST>",
         "The model drafters that take part, by their kind: mtp (the model's MTP block, from \
@@ -669,6 +677,15 @@ pub const OPTIONS: &[Opt] = &[
          or RAM holds, similar the one most like it there (from a table of the model file \
          kept beside the usage profile). Changes the output; similar:8 touches the 8th to \
          10th of ten picks [default: off]",
+    ),
+    Opt::model(
+        "--mtp-window",
+        "<on|off>",
+        "For a mixture of experts with an MTP block (Qwen4 35B-A3B, Flash-Next): on lets its \
+         links past the indexer's first 2 051 cells attend over the newest cells of a \
+         sequence instead of the indexer's picks, as wide a window as the load measures to \
+         cost a link no more, held in VRAM by copies of far blocks where they pay. On the 35B \
+         it drafted no faster from 128K to 508K tokens [default: off]",
     ),
     Opt::model(
         "--mmproj",
@@ -1452,6 +1469,12 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             let size = plan::parse_size(value).filter(|size| *size >= 1 << 30);
             load.cache_size = Some(size.ok_or_else(|| invalid("--cache-size", value, expected))?);
         }
+        "--cache-write-budget" => {
+            let expected = "a size such as 20G, at least 1G";
+            let size = plan::parse_size(value).filter(|size| *size >= 1 << 30);
+            load.cache_write_budget =
+                Some(size.ok_or_else(|| invalid("--cache-write-budget", value, expected))?);
+        }
         "--drafters" => load.drafters = Some(drafters(value)?),
         "--window" => {
             let expected = "a number of rows, at least 2";
@@ -1526,6 +1549,13 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.step_profile = Some(steps);
         }
         "--expert-prune" => load.expert_prune = expert_prune(value)?,
+        "--mtp-window" => {
+            load.mtp_window = match value {
+                "on" => true,
+                "off" => false,
+                _ => return Err(invalid("--mtp-window", value, "on or off")),
+            }
+        }
         "--chat-var" => {
             let (name, value) = chat_variable(value)?;
             set_chat_variable(load, &name, value);

@@ -155,11 +155,15 @@ pub(crate) fn log_started(
                 ssd.dir.display()
             ),
             None => tracing::info!(
-                "prompt cache on SSD: {}, at most {} for everything in it; this model's store \
+                "prompt cache on SSD: {}, at most {} for everything in it{}; this model's store \
                  holds {} pages and {} checkpoints in {}; texts of {} tokens and more are \
                  written when they leave RAM, and when the model is unloaded",
                 ssd.dir.display(),
                 Bytes(ssd.max_bytes),
+                ssd.write_budget.map_or(String::new(), |day| format!(
+                    ", and it writes at most {} a day",
+                    Bytes(day)
+                )),
                 held.store_pages,
                 held.store_states,
                 Bytes(held.store_bytes),

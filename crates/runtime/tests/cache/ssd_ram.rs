@@ -35,14 +35,14 @@ fn model() -> Arc<SyntheticModel> {
     Arc::new(SyntheticModel::new(config).unwrap())
 }
 
-/// The checkpoints' part of the floor: two places as the books lock them (#198), place 0
-/// alone and the chunk of four places that the host executor locks together (#78).
-const PLACE_FLOOR: u64 = 5 * CHECKPOINT;
+/// The checkpoints' part of the floor: two places (#198), which the books lock in a chunk of
+/// their own however many places the host executor locks together after them (#78).
+const PLACE_FLOOR: u64 = 2 * CHECKPOINT;
 
 /// Checkpoints at every second page boundary of a prompt and while
-/// generating, a budget of nine of them in RAM (place 0 and two chunks of
-/// four, as the host executor locks them), and with a level on SSD the floor
-/// of pages.
+/// generating, a budget of ten of them in RAM (the floor's two places and two
+/// chunks of four, as the host executor locks them), and with a level on SSD
+/// the floor of pages.
 fn config(ssd: Option<SsdConfig>) -> RuntimeConfig {
     RuntimeConfig {
         pages: 256,
@@ -50,7 +50,7 @@ fn config(ssd: Option<SsdConfig>) -> RuntimeConfig {
         max_slots: 8,
         window_rows: 1,
         warm_up: false,
-        cache_ram: 9 * CHECKPOINT + if ssd.is_some() { FLOOR } else { 0 },
+        cache_ram: 10 * CHECKPOINT + if ssd.is_some() { FLOOR } else { 0 },
         checkpoint_prompt_interval: 2 * PAGE,
         checkpoint_generation_interval: 2 * PAGE,
         ssd,
@@ -137,7 +137,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
             }
         })),
     );
-    assert_eq!(e.ram.cache_allowance(), 9 * CHECKPOINT + FLOOR);
+    assert_eq!(e.ram.cache_allowance(), 10 * CHECKPOINT + FLOOR);
     let b = e.ask(&first, 20);
     assert_eq!(b.run.text, a.run.text);
     assert_eq!(b.run.text, fresh(&first, 20));
@@ -196,7 +196,7 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     // The checkpoints of the rest of the text went through places too, one
     // at a time: a place whose restore is under way and the place of the
     // next save, never more than the floor's two places as the books lock
-    // them (place 0 and the chunk of place 1).
+    // them (places 0 and 1, in a chunk of their own).
     assert!(s.counters.checkpoints_saved > 0, "{s}");
     assert!(e.peak.load(Ordering::SeqCst) <= PLACE_FLOOR, "{}", e.peak.load(Ordering::SeqCst));
     e.consistent();
@@ -264,7 +264,7 @@ fn memory_that_comes_back_is_taken_again_and_the_level_on_ssd_never_notices() {
     for _ in 0..100 {
         memory.has(PLENTY);
     }
-    assert_eq!(e.ram.cache_allowance(), 9 * CHECKPOINT + FLOOR, "all of the budget again");
+    assert_eq!(e.ram.cache_allowance(), 10 * CHECKPOINT + FLOOR, "all of the budget again");
     let third = format!("{second}{}{}", b.run.text, text_of(23, 40));
     let c = e.ask(&third, 20);
     assert_eq!(c.run.text, fresh(&third, 20));

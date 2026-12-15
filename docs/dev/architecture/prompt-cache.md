@@ -130,6 +130,15 @@ state checkpoint at its end, in one directory per fingerprint.
   driver mapping) goes through a 1 MiB transit buffer per thread, still with direct I/O.
 - Pages and checkpoints lie in separate segment files of 256 MiB. A conversation's pages sit
   together; its checkpoints, which later turns leave behind, age and go without taking pages.
+- A new segment takes its 256 MiB at once (`fallocate`): its records lie together and a write
+  does not grow the file. It is cut to its records when the store moves on to the next segment,
+  closes, or opens again after a crash (the zeros past the last record end it as a torn record
+  does). At most one segment of each kind is longer than its records. Not on tmpfs, where it
+  would take RAM.
+- On btrfs the store's directory is made without copy on write (`chattr +C`, `FS_NOCOW_FL`), and
+  the segments take that from it: a record is written once, in place, without data checksums and
+  the metadata copy on write adds to each write (the store has its own checksums). Segments made
+  before keep what they have. `lsattr` on a segment shows `C`.
 - The index is rebuilt from the record headers when the store opens.
 - One process per store (a lock file). A second server on the same directory and fingerprint
   waits a second for the lock, then runs without the level and says so. The wait covers the
@@ -160,6 +169,7 @@ drive's rate for up to a minute.
 | What | When |
 | --- | --- |
 | A page | when it leaves RAM, or ahead of that when RAM is full, if its text is worth writing. Then all its pages are, from the first, and a written page makes the one before it worth writing, so a text on the drive is found from its start. |
+| A far page (K and V beyond VRAM of a page only the cache holds) | late, between steps, if its text is worth writing: as many as the trim wants gone, in the order the index gives pages up, through the page floor's buffers, half the floor at a time (`Cache::write_far_ahead`, #331); it leaves the devices once the drive has it. After a running request had to take room (`Cache::give_way`), every one that is due, the kept conversation's last, until a request runs without taking room. One that stays is written when the engine ends. |
 | A checkpoint | when it leaves RAM, if its text is worth writing (deep enough, or a page of such a text: `Cache::text_worth`); and every checkpoint of such a text that the index gives up while the devices keep its pages (`Cache::index_state_out`) |
 | A short text's checkpoint | waits unwritten in a spare buffer (`Ssd::parked`, one at a time, first to go when a buffer is wanted) and goes to the drive once a long enough prompt shares it (`Cache::probe`, `Cache::write_parked`). An agent's first turn is under 2048 cells and the index gives its anchor up between turns; the second turn makes the text long. |
 | A tail with its end state (a prompt's anchor at the end of its last message, a request's end) | like a page: a page record under its tail hash, one deeper than the page it hangs under, and a state record beside it. Not a tail whose state has gone, nor one of a text shorter than the level's least. |
@@ -271,6 +281,27 @@ State of another fingerprint is never read; it counts against the size limit and
 
 Several models loaded at once each keep within the limit.
 
+### What it costs the drive
+
+- Bytes written: `ares_cache_ssd_written_bytes_total`, `ares_cache_ssd_written_bytes_day` (the
+  last 24 hours, by the hour, of the directory: see below), and a log line for the hours that
+  ended with something written (this load's bytes in them, the directory's day, since the
+  start). It comes at the next pump after the hour, so after a quiet spell one line covers every
+  hour since the last (`ssd/day.rs`, `WrittenDay::ended`).
+- The day is the drive's, not one load's: every level on a directory adds what it wrote to the
+  file `written-hours` in it (a line `<hour since the epoch> <bytes>` for each hour of the last
+  day) and reads the others' bytes, under a lock on the file, once a minute and as it opens and
+  closes. An unload and load, a restart and two models on one directory share one day; a level
+  sees the others' writes up to a minute late. A file that cannot be read or written leaves
+  each load its own count.
+- `--cache-write-budget <SIZE>` (`SsdConfig::write_budget`): the most a day may take. Once the
+  directory's last 24 hours hold that much, a record handed to the writer comes back unwritten
+  (`ares_cache_ssd_writes_over_budget_total`, not a write error): a RAM page stays in RAM as one
+  not worth writing, a checkpoint's buffer goes back, a far page is not due on the drive and goes
+  when it must. What is on its way to the writer when the budget runs out is written (at most
+  half the page floor and the checkpoint buffers). Reads go on. The log says when the budget is
+  spent and when it is free again.
+
 ### Failure
 
 The level is a cache and never reaches a request:
@@ -302,10 +333,13 @@ The SSD level lies below the RAM level, which follows what the machine has
   first began. With one place, every later follow-up replayed the whole history (71 to 85 s
   after 121 316 tokens on the 35B; host test
   `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`).
-- **Places count as the devices lock them.** Place 0 lies alone; where places share a 32 MiB
-  chunk (a place of 16 MiB or less on a device part, such as the 0.8B over two cards), the chunk
-  of place 1 counts. The cache's floor (`Cache::with_ram`) and the server's plan and refusal of
-  a limit (`PrefixCache::floor_bytes`) count the same.
+- **Places count as the devices lock them.** Where places share a 32 MiB chunk (a place of
+  16 MiB or less on a device part, such as the 0.8B over two cards), places 0 and 1 lie in a
+  chunk of their own, so the floor locks two places and no more (#237: with place 0 alone, the
+  second place locked a chunk of up to three). The far pages of a history leave at the floor
+  through the page floor's buffers, written ahead ([host-memory.md](host-memory.md), #331),
+  not through the other places of that chunk. The cache's floor (`Cache::with_ram`) and the
+  server's plan and refusal of a limit (`PrefixCache::floor_bytes`) count the same.
 - **A checkpoint leaves its place before the place is called unused.** The trim copies what it
   gives up out of the places first; a place whose copy has not run keeps its memory. A device
   part asked to read a checkpoint out of a place whose memory went back fails that transfer

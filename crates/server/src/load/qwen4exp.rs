@@ -29,10 +29,10 @@ use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
-    DeviceMemory, MixtureGpu, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp,
-    RoleMemory, Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes,
-    near_price, page_parts, page_parts_for, place, place_for, profile_key, reads_layer_by_layer,
-    slot_floors, step_rows, step_rows_for, tier_want,
+    DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
+    Qwen4Exp, RoleMemory, Spread, TensorChoice, batch_rows, drafter_bytes, memory_of,
+    mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for, profile_key,
+    reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
@@ -228,7 +228,7 @@ where
     // Context: tokens of state for all sequences together, then the rows of
     // the steps, then the placement for both.
     let context = planning.context(&config, spread)?;
-    let (pages, near) = (context.pages, (context.near, context.far_copies));
+    let (pages, near) = (context.pages, (context.near, context.far_copies, context.mtp_window));
     let longest = context.tokens.min(config.n_ctx as u32);
     let (spread, max_rows, pass_rows) = planning.steps(longest, pages, near, context.spread)?;
     let (placement, page_bytes) =
@@ -311,7 +311,7 @@ where
     log_expert_costs(&model);
     log_taken(&model, &config, &held, options.ram)?;
     match near {
-        (Some(near), copies) => tracing::info!(
+        (Some(near), copies, _) => tracing::info!(
             "context: {} tokens of sequence state; K and V in page-locked RAM as the sequences \
              grow into it (booked in --ram above the tier of experts, which gives the memory up; \
              in VRAM the first {near} {}, as many as the measurement at load says pay{}), the \
@@ -332,7 +332,7 @@ where
             ),
             if options.cache.is_some() { ", or brings it back from the drive" } else { "" },
         ),
-        (None, _) => tracing::info!(
+        (None, _, _) => tracing::info!(
             "context: {} tokens of sequence state, all of it in VRAM",
             context.tokens
         ),
@@ -611,6 +611,8 @@ struct Context {
     near: Option<u32>,
     /// The copies of far blocks each attention layer keeps in VRAM (#318), 0 for none.
     far_copies: u32,
+    /// The window of the newest cells the MTP block's links attend over (#327).
+    mtp_window: MtpWindow,
     /// What the K and V of the pages beyond VRAM take at their most.
     far_most: u64,
     /// What the K and V of one page beyond VRAM take, the MTP block's with the model's.
@@ -627,8 +629,11 @@ struct NearPlan {
     pages: u32,
     /// Copies of far blocks a layer, 0 for none.
     far_copies: u32,
-    /// The VRAM the copies take per part (empty for none).
+    /// The VRAM the copies take per part (empty for none), the MTP block's window's with the
+    /// model's on the device with the head.
     copies_bytes: Vec<u64>,
+    /// The window of the newest cells the MTP block's links attend over (#327).
+    mtp_window: MtpWindow,
 }
 
 /// The bytes of a copy's state beside its K and V (`ares_cuda::FarBlocks::state_bytes`).
@@ -657,13 +662,13 @@ struct Planning<'a, B: MixtureGpu> {
 
 impl<B: MixtureGpu> Planning<'_, B> {
     /// The model's options for `context` tokens in `pages` pages (`near` of
-    /// them in VRAM, with `far_copies` copies of far blocks a layer), spread as `spread`, with
-    /// steps of up to `max_rows` rows.
+    /// them in VRAM, with `far_copies` copies of far blocks a layer, and the MTP block's links
+    /// over `mtp_window`), spread as `spread`, with steps of up to `max_rows` rows.
     fn session(
         &self,
         context: u32,
         pages: u32,
-        (near, far_copies): (Option<u32>, u32),
+        (near, far_copies, mtp_window): (Option<u32>, u32, MtpWindow),
         spread: Spread,
         max_rows: u32,
     ) -> ModelOptions {
@@ -682,6 +687,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 far_copies,
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
+                mtp_window,
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
@@ -741,7 +747,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let trial_options = self.session(
             trial,
             plan::pool_pages(trial, parallel),
-            (None, 0),
+            (None, 0, MtpWindow::default()),
             spread,
             self.own_rows,
         );
@@ -795,7 +801,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // The first pages of K and V that pay to stay in VRAM, measured on the devices, in room
         // the keys of the context wanted leave above the slots' floors as they are fitted.
         let heat = value::usage_heat(self.options, &gguf, config);
-        let NearPlan { pages: near, far_copies, copies_bytes } = self.near(
+        let NearPlan { pages: near, far_copies, copies_bytes, mtp_window } = self.near(
             (config, &gguf),
             &placement,
             (&slots, &floors),
@@ -940,6 +946,10 @@ impl<B: MixtureGpu> Planning<'_, B> {
             pages: all,
             near: near_pages,
             far_copies: if near_pages.is_some() { far_copies } else { 0 },
+            mtp_window: MtpWindow {
+                copies: if near_pages.is_some() { mtp_window.copies } else { 0 },
+                ..mtp_window
+            },
             far_most,
             far_page,
             why: plan.why(),
@@ -1019,7 +1029,12 @@ impl<B: MixtureGpu> Planning<'_, B> {
                         "plan: the price of K and V in RAM could not be measured on device \
                          {ordinal} ({e}); K and V of page 0 alone stay in VRAM"
                     );
-                    return NearPlan { pages: 1, far_copies: 0, copies_bytes: Vec::new() };
+                    return NearPlan {
+                        pages: 1,
+                        far_copies: 0,
+                        copies_bytes: Vec::new(),
+                        mtp_window: MtpWindow::default(),
+                    };
                 }
             };
             let layers = (*kv / price.layer_bytes.max(1)) as u32;
@@ -1135,6 +1150,30 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 )
             }
         };
+        // The MTP block's links over a window of the newest cells (#327), on the device with the
+        // head, in the room the near pages and the copies leave there.
+        let head = indices.iter().position(|d| placement.devices[*d].head);
+        let (mtp_window, window_bytes, window_said) = match head {
+            Some(i) if self.asked.mtp.is_some() && self.options.mtp_window => {
+                let d = indices[i];
+                let taken = copies_bytes.get(d).copied().unwrap_or(0)
+                    + devices[i].page_bytes * u64::from(choice.pages.saturating_sub(1));
+                let room = devices[i].room.saturating_sub(taken);
+                self.mtp_window(
+                    (config, d),
+                    (&devices[i].slots, room),
+                    (far_choice.slots > 0, choice.pages < wanted, copies[i].is_some()),
+                    (wanted, longest),
+                )
+            }
+            _ => (MtpWindow::default(), 0, String::new()),
+        };
+        if window_bytes > 0 {
+            copies_bytes.resize(parts.len(), 0);
+            if let Some(i) = head {
+                copies_bytes[indices[i]] += window_bytes;
+            }
+        }
         let verdict = if choice.pages >= most {
             format!(
                 "K and V of the first {} pages stay in VRAM, {}",
@@ -1161,7 +1200,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         });
         tracing::info!(
             "plan: near pages of K and V by value per byte: {}; {drive_said}; the slots' worth \
-             from {}; {copies_said}; {verdict}; per device: {}",
+             from {}; {copies_said}; {verdict}{window_said}; per device: {}",
             join(said.iter(), "; "),
             if heat.is_some() {
                 "the usage profile's heat per layer"
@@ -1170,7 +1209,112 @@ impl<B: MixtureGpu> Planning<'_, B> {
             },
             join(splits, "; "),
         );
-        NearPlan { pages: choice.pages, far_copies: far_choice.slots, copies_bytes }
+        NearPlan { pages: choice.pages, far_copies: far_choice.slots, copies_bytes, mtp_window }
+    }
+
+    /// The window of the newest cells the MTP block's links attend over instead of the
+    /// indexer's picks (#327), measured on device `d`, which holds the head: the widest window
+    /// whose attention in VRAM costs a link no more than the indexer's picks at depth
+    /// ([`WindowPrice::widest`](ares_model::mixture::WindowPrice::widest): the picks' far cells
+    /// from RAM, `kept` of them from copies where the model's layers keep some, which the block
+    /// keeps too), so that a link spares the scores and the selection over the context and its
+    /// cost no longer grows with it. Where some pages are far (`far`) and the device keeps
+    /// copies of far blocks (`far_blocks`), copies of the window's blocks in VRAM keep it there,
+    /// `--parallel` windows and two blocks a window more: while
+    /// what they spare a decode step's links in reads from RAM beats what their VRAM spares as
+    /// expert slots (`slots` at `room`). Without them the window is the cells a row of the
+    /// indexer reads, read where they lie. Returns the window, the VRAM its copies take on the
+    /// device, and the log's words; no window where the measurement fails.
+    fn mtp_window(
+        &self,
+        (config, d): (&Config, usize),
+        (slots, room): (&worth::Curve, u64),
+        (kept, far, far_blocks): (bool, bool, bool),
+        (wanted, longest): (u32, u32),
+    ) -> (MtpWindow, u64, String) {
+        let ordinal = self.held[d].device.ordinal();
+        let price = match window_price::<B>(&self.devices[d], config) {
+            Ok(price) => price,
+            Err(e) => {
+                return (
+                    MtpWindow::default(),
+                    0,
+                    format!(
+                        "; the MTP block's links attend over the indexer's picks: the price of \
+                         a window could not be measured on device {ordinal} ({e})"
+                    ),
+                );
+            }
+        };
+        let block = config.indexer.block.max(1) as u32;
+        let least = config.indexer.dense_limit() as u32;
+        let kept_share = if kept { worth::FAR_KEPT } else { 0.0 };
+        let cells = price.widest(kept_share, block, (least, longest.max(least)));
+        let measured = format!(
+            "a link's attention over the indexer's picks of {} cells costs {:.1} us at depth \
+             ({:.1} in VRAM, {:.1} from RAM{}), over the newest {} cells in VRAM {:.1} us and \
+             {:.2} ns more a cell (measured in {} ms on device {ordinal})",
+            price.picks,
+            price.picks_at(kept_share) * 1e6,
+            price.picks_near * 1e6,
+            price.picks_far * 1e6,
+            if kept {
+                format!(", {:.0} % of the far ones from copies", worth::FAR_KEPT * 100.0)
+            } else {
+                String::new()
+            },
+            price.short,
+            price.window * 1e6,
+            price.per_cell * 1e9,
+            price.took.as_millis(),
+        );
+        let in_place = |why: String| {
+            let window = MtpWindow { cells: least.next_multiple_of(block), copies: 0 };
+            let said = format!(
+                "; the MTP block's links attend over the newest {} cells of a sequence, where \
+                 they lie ({why}): {measured}",
+                window.cells
+            );
+            (window, 0, said)
+        };
+        if !far {
+            let said = format!(
+                "; the MTP block's links attend over the newest {cells} cells of a sequence, in \
+                 VRAM with the pages: {measured}"
+            );
+            return (MtpWindow { cells, copies: 0 }, 0, said);
+        }
+        if !far_blocks {
+            return in_place(format!("{} keeps no copies of far blocks", B::NAME));
+        }
+        // The copies of the window: a block of `block` cells each, its K and V and the state
+        // beside, and the map of every far page.
+        let copies =
+            (self.asked.parallel * (cells.div_ceil(block) + 2)).max(ares_cuda::FAR_MIN_SLOTS);
+        let slot_bytes =
+            price.layer_bytes * u64::from(block) / u64::from(plan::CELLS_PER_PAGE) + FAR_SLOT_STATE;
+        let bytes = u64::from(copies) * slot_bytes + FarBlocksMap::bytes(wanted, 1);
+        let links = self.asked.window.saturating_sub(1).max(1);
+        let gain = f64::from(links) * f64::from(cells) * price.far_cell();
+        let loss = slots.at(room) - slots.at(room.saturating_sub(bytes));
+        if gain <= loss {
+            return in_place(format!(
+                "copies of a window of {cells} would spare a decode step's {links} links {:.1} us \
+                 of reads from RAM, and their {} cost the slots {:.1} us",
+                gain * 1e6,
+                Bytes(bytes),
+                loss * 1e6
+            ));
+        }
+        let said = format!(
+            "; the MTP block's links attend over the newest {cells} cells of a sequence, held in \
+             VRAM by copies of {copies} blocks ({}): they spare a decode step's {links} links \
+             {:.1} us of reads from RAM, their VRAM as slots {:.1} us; {measured}",
+            Bytes(bytes),
+            gain * 1e6,
+            loss * 1e6
+        );
+        (MtpWindow { cells, copies }, bytes, said)
     }
 
     /// The rows of the steps for `longest` tokens in `pages` pages: a prompt
@@ -1186,7 +1330,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         &self,
         longest: u32,
         pages: u32,
-        near: (Option<u32>, u32),
+        near: (Option<u32>, u32, MtpWindow),
         spread: Spread,
     ) -> Result<(Spread, u32, u32), LoadError> {
         let (own_rows, batch) = (self.own_rows, self.options.batch);

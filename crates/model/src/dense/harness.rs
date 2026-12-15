@@ -72,6 +72,11 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         if placement.n_devices() != 1 {
             return Err(ModelError::Invalid("a harness drives one device".into()));
         }
+        if opts.near_pages.is_some() {
+            return Err(ModelError::Invalid(
+                "a harness keeps every page's K and V in VRAM: no near pages".into(),
+            ));
+        }
         let device = ares_gpu::device_of(device);
         let kernels = B::Kernels::load(device)?;
         let stream = B::Stream::new(device)?;

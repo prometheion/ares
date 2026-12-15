@@ -90,6 +90,9 @@ the first that loads with the check's context is measured.
 2. **The drive** of the first place named: its model and file system, and how fast the largest
    model file there reads past the page cache, in order by one reader in blocks of 8 MiB (1 GiB
    quick, 4 GiB full) and in reads of 1 MiB at random places from four threads (256 MiB, 1 GiB).
+   For an NVMe drive, how worn it is from its SMART / health log (the share of its rated
+   endurance used, what was written over its life, its spare blocks), when the check runs as
+   root: Linux gives that log to root alone, and the summary says so otherwise.
    From the machine and the drive it also says, for each model by name, which quant Ares
    recommends here and what every quant would mean ([models.md](models.md#models-by-name));
    nothing is fetched for it.
@@ -168,7 +171,7 @@ does not tell is `null`.
 | `machine.ram` | `total_bytes`, `available_bytes` at the start, `limit_bytes` (`--ram`) |
 | `machine.cuda` | `driver_api` (the CUDA version of the driver), `kernel_module` (the NVIDIA driver's version), `library` (`ARES_LIBCUDA`), `error`, `built_classes`; `devices[]`: `ordinal`, `name`, `compute_capability`, `class`, `runs`, `refused`, `vram_bytes`, `multiprocessors`, `memory_bus_bits`, `memory_clock_mhz`, `l2_cache_bytes`, `pci`, `pcie` (`speed`, `width`, `max_speed`, `max_width`), `display`, `others_bytes` (what other programs held); `links[]`: `from`, `to`, `peer_access`, `rank` |
 | `machine.vulkan` | `error`; `devices[]`: `ordinal`, `name`, `vendor`, `device_id`, `kind`, `api_version`, `driver_version`, `driver_name`, `driver_info`, `vram_bytes`, `pci`, `cuda_ordinal` (the same GPU in CUDA), `subgroup_size`, `subgroup_range` (min and max a pipeline may require), `required_subgroup`, `shader_float16`, `shader_float64`, `cooperative_matrix` (the shapes), `integer_dot_product`, and why the engine cannot use the device (`unusable`) or its weight kernels, attention or sampler (`quantized_unsupported`, `attention_unsupported`, `sampler_unsupported`) |
-| `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error` |
+| `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error`; `wear` of an NVMe drive (`used_percent` of its rated endurance, `spare_percent`, `spare_threshold_percent`, `written_bytes`, `read_bytes`, `power_on_hours`, `critical_warning`) or why it was not read (`wear_error`) |
 | `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`, `qwen4`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` (of a model by name the first file of the quant recommended here, `null` where none is) |
 | `passed_over` | files that were no model of the check, or could not be read |
 | `recommendations[]` | per model by name: `model`, `title`, `quant` (the recommended one, `null` where none runs here), `why`, `quants[]` (`quant`, `download_bytes`, `fits`, `refused` (why this build does not load it at all), `context` and `bits` a weight for the 27B, `vram_share` and `ram_share` of the experts for Flash-Next and the 35B, `text`) |

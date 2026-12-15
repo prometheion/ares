@@ -467,6 +467,23 @@ impl PrefixIndex {
         pages.into_iter().map(|(_, page)| page).collect()
     }
 
+    /// Every cached page (the tails not), in no order: [`PrefixIndex::cached_pages`] without
+    /// the sort, for a caller that only counts or filters.
+    pub fn each_page(&self) -> impl Iterator<Item = CachedPage> + '_ {
+        self.entries.iter().map(|(hash, entry)| CachedPage {
+            hash: *hash,
+            page: entry.page,
+            parent: entry.parent,
+            depth: entry.depth,
+            checkpoint: entry.checkpoint,
+        })
+    }
+
+    /// Every tail the index holds, by its name and its page, in no order.
+    pub fn each_tail(&self) -> impl Iterator<Item = (ChainHash, PageId)> + '_ {
+        self.tails.values().flatten().map(|tail| (tail.hash, tail.page))
+    }
+
     /// Every tail the index holds that carries the state at its end, the
     /// least recently used first: what an engine that ends writes to the
     /// drive besides its pages.
@@ -1074,22 +1091,23 @@ impl PrefixIndex {
     /// it the least recently used. A leaf goes whole, with its checkpoint.
     /// `None` when every cached page is in use by a sequence.
     pub fn evict(&mut self, pool: &mut PagePool) -> Option<Evicted> {
-        self.evict_where(pool, |_| true)
+        self.evict_where(pool, |_, _| true)
     }
 
     /// [`PrefixIndex::evict`] of the first page in that order whose number
-    /// `which` takes: the pages of a model that keeps some of its pages in
-    /// slower memory than the others, which go first when memory is short.
+    /// and name `which` takes: the pages of a model that keeps some of its
+    /// pages in slower memory than the others, which go first when memory is
+    /// short.
     pub fn evict_where(
         &mut self,
         pool: &mut PagePool,
-        which: impl Fn(PageId) -> bool,
+        which: impl Fn(PageId, ChainHash) -> bool,
     ) -> Option<Evicted> {
         let key = *self.leaves.iter().find(|(_, _, hash)| match self.entries.get(hash) {
-            Some(entry) => pool.refcount(entry.page) == 1 && which(entry.page),
-            None => {
-                self.tail_page(*hash).is_some_and(|page| pool.refcount(page) == 1 && which(page))
-            }
+            Some(entry) => pool.refcount(entry.page) == 1 && which(entry.page, *hash),
+            None => self
+                .tail_page(*hash)
+                .is_some_and(|page| pool.refcount(page) == 1 && which(page, *hash)),
         })?;
         let hash = key.2;
         let Some(entry) = self.entries.remove(&hash) else {
@@ -1117,9 +1135,68 @@ impl PrefixIndex {
         })
     }
 
-    fn tail_page(&self, hash: ChainHash) -> Option<PageId> {
+    /// The page of the tail `hash`, when the index holds it.
+    pub fn tail_page(&self, hash: ChainHash) -> Option<PageId> {
         let prior = self.tail_prior.get(&hash)?;
         Some(self.tails.get(prior)?.iter().find(|tail| tail.hash == hash)?.page)
+    }
+
+    /// The pages [`PrefixIndex::evict_where`] would give up one after the other with `which`,
+    /// as far as the first `limit` of them that `wanted` takes, without giving any up: the
+    /// ends of chains first, a page once every page and tail after it would have gone. Tails
+    /// go in that order too but are not returned. Every cached page is visited at most once, and
+    /// a leaf `which` does not take is not looked at again: it stays, and so does every page
+    /// before it.
+    pub fn eviction_order(
+        &self,
+        pool: &PagePool,
+        which: impl Fn(PageId, ChainHash) -> bool,
+        wanted: impl Fn(&CachedPage) -> bool,
+        limit: usize,
+    ) -> Vec<CachedPage> {
+        let mut leaves = self.leaves.clone();
+        let mut gone: HashMap<ChainHash, u32> = HashMap::new();
+        let mut order = Vec::new();
+        while order.len() < limit {
+            let Some(key) = leaves.pop_first() else { break };
+            let hash = key.2;
+            let taken = match self.entries.get(&hash) {
+                Some(entry) => pool.refcount(entry.page) == 1 && which(entry.page, hash),
+                None => self
+                    .tail_page(hash)
+                    .is_some_and(|page| pool.refcount(page) == 1 && which(page, hash)),
+            };
+            if !taken {
+                continue;
+            }
+            let parent = match self.entries.get(&hash) {
+                Some(entry) => {
+                    let page = CachedPage {
+                        hash,
+                        page: entry.page,
+                        parent: entry.parent,
+                        depth: entry.depth,
+                        checkpoint: entry.checkpoint,
+                    };
+                    if wanted(&page) {
+                        order.push(page);
+                    }
+                    entry.parent
+                }
+                None => match self.tail_prior.get(&hash) {
+                    Some(prior) => *prior,
+                    None => continue,
+                },
+            };
+            if let Some(entry) = self.entries.get(&parent) {
+                let count = gone.entry(parent).or_default();
+                *count += 1;
+                if *count == entry.children {
+                    leaves.insert((entry.class, entry.last_used, parent));
+                }
+            }
+        }
+        order
     }
 
     /// How many pages [`PrefixIndex::evict`] can give up, one after the
@@ -1292,6 +1369,40 @@ mod tests {
         assert_eq!(index.evict(&mut pool).map(|e| e.page), Some(a_pages[0]));
         assert_eq!(index.evict(&mut pool), None);
         assert_eq!(pool.free_pages(), 16);
+    }
+
+    #[test]
+    fn the_eviction_order_is_the_order_evict_gives_pages_up_in() {
+        let mut pool = PagePool::new(16, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"m");
+        let (old, new): (Vec<u64>, Vec<u64>) = ((0..12).collect(), (50..58).collect());
+        let (mut a, mut b) = (Sequence::new(), Sequence::new());
+        cache(&mut pool, &mut index, root, &mut a, &old);
+        cache(&mut pool, &mut index, root, &mut b, &new);
+        let (a_pages, b_pages) = (a.pages().to_vec(), b.pages().to_vec());
+        // Nothing while the sequences hold their pages.
+        assert!(index.eviction_order(&pool, |_, _| true, |_| true, 8).is_empty());
+        a.release(&mut pool);
+        b.release(&mut pool);
+        let pages = |order: Vec<CachedPage>| order.iter().map(|p| p.page).collect::<Vec<_>>();
+        let all = pages(index.eviction_order(&pool, |_, _| true, |_| true, 8));
+        assert_eq!(all, [a_pages[2], a_pages[1], a_pages[0], b_pages[1], b_pages[0]]);
+        // As far as `limit` pages that `wanted` takes, past those it does not.
+        let wanted = |p: &CachedPage| p.page != a_pages[2];
+        assert_eq!(pages(index.eviction_order(&pool, |_, _| true, wanted, 2)), all[1..3]);
+        // Pages `which` does not take stay, and so does every page before them in their chain.
+        let which = |page: PageId, _| page != a_pages[1];
+        let order = pages(index.eviction_order(&pool, which, |_| true, 8));
+        assert_eq!(order, [a_pages[2], b_pages[1], b_pages[0]]);
+        // A leaf it does not take is passed over, and what comes after it in the order goes.
+        let which = |page: PageId, _| page != a_pages[2];
+        let order = pages(index.eviction_order(&pool, which, |_| true, 8));
+        assert_eq!(order, [b_pages[1], b_pages[0]]);
+        // And it is what evict does.
+        let given: Vec<PageId> =
+            std::iter::from_fn(|| index.evict(&mut pool).map(|e| e.page)).collect();
+        assert_eq!(given[..all.len()], all);
     }
 
     #[test]

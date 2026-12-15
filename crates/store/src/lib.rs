@@ -54,6 +54,16 @@
 //! direct I/O. On a filesystem without direct I/O, or with a buffer that is
 //! not aligned, the same calls go through the page cache.
 //!
+//! A new segment takes its whole size on the drive at once (`fallocate`), so
+//! that its records lie together and a write does not grow the file, and it
+//! is cut to its records when the store moves on to the next one, closes or
+//! opens again: at most one segment of each kind is longer than what it
+//! holds. Not on a file system in memory (tmpfs), where that would take RAM.
+//! On btrfs the store's directory and segments are made without copy on
+//! write (`chattr +C`): a record is written once, in place, without the
+//! checksums and the metadata that copy on write adds to each write; the
+//! store's own checksums find damage.
+//!
 //! # Threads
 //!
 //! The index is one object behind `&mut self`; the bytes are moved outside of
@@ -67,8 +77,11 @@
 //! the caller's.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -294,6 +307,79 @@ fn record_bytes(lens: impl Iterator<Item = u32>) -> u64 {
     BLOCK as u64 + lens.map(|len| padded(len as usize) as u64).sum::<u64>()
 }
 
+/// The file system under a store, as far as the way its segments are made
+/// depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileSystem {
+    /// Copy on write: segments are made without it.
+    Btrfs,
+    /// In memory (tmpfs, ramfs): nothing is preallocated.
+    Memory,
+    Other,
+}
+
+impl FileSystem {
+    fn of(path: &Path) -> Self {
+        let Ok(name) = CString::new(path.as_os_str().as_bytes()) else { return Self::Other };
+        // SAFETY: `statfs` is plain data, for which zeros are a valid value.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is a C string and `stat` a place for the answer,
+        // both alive for the call.
+        if unsafe { libc::statfs(name.as_ptr(), &mut stat) } != 0 {
+            return Self::Other;
+        }
+        // The magic numbers are 32 bits wide; `f_type` is as wide as a long.
+        match stat.f_type as u32 {
+            0x9123_683e => Self::Btrfs,
+            0x0102_1994 | 0x8584_58f6 => Self::Memory,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// `FS_NOCOW_FL` of `linux/fs.h`: `chattr +C`.
+const NO_COW: libc::c_int = 0x0080_0000;
+
+/// Turns copy on write off for `file`, a directory or a file that is still
+/// empty (btrfs takes the flag only then; the files a directory gets later
+/// take it from the directory).
+fn no_cow(file: &File) -> io::Result<()> {
+    let mut flags: libc::c_int = 0;
+    // SAFETY: `FS_IOC_GETFLAGS` writes an `int` into `flags`, which outlives
+    // the call.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & NO_COW != 0 {
+        return Ok(());
+    }
+    flags |= NO_COW;
+    // SAFETY: `FS_IOC_SETFLAGS` reads an `int` from `flags`.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether `file` is made without copy on write.
+#[cfg(test)]
+pub(crate) fn has_no_cow(file: &File) -> bool {
+    let mut flags: libc::c_int = 0;
+    // SAFETY: as in [`no_cow`].
+    let read = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+    read == 0 && flags & NO_COW != 0
+}
+
+/// Gives `file` its `len` bytes on the drive at once; they read as zeros.
+fn preallocate(file: &File, len: u64) -> io::Result<()> {
+    let len = libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    // SAFETY: a call on a file descriptor that `file` keeps open.
+    if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// A segment file, opened for the page cache and, where the filesystem has
 /// it, for direct I/O.
 #[derive(Debug)]
@@ -469,6 +555,10 @@ pub struct PageStore {
     bytes: u64,
     now: Now,
     evicted: u64,
+    /// Whether a new segment takes its size on the drive at once, and
+    /// whether segments are made without copy on write.
+    pub(crate) preallocate: bool,
+    no_cow: bool,
 }
 
 impl std::fmt::Debug for PageStore {
@@ -666,6 +756,14 @@ impl PageStore {
         let root = root.as_ref();
         let dir = root.join(fingerprint.hex());
         fs::create_dir_all(&dir).map_err(io_error(&dir))?;
+        let file_system = FileSystem::of(&dir);
+        let no_cow = file_system == FileSystem::Btrfs;
+        if no_cow {
+            // The segments made from now on take it from the directory; one
+            // made before keeps what it has. Where the flag cannot be set
+            // the store works as before.
+            let _ = File::open(&dir).and_then(|dir| self::no_cow(&dir));
+        }
 
         let lock_path = dir.join("LOCK");
         let lock = OpenOptions::new()
@@ -696,6 +794,8 @@ impl PageStore {
             bytes: 0,
             now,
             evicted: 0,
+            preallocate: file_system != FileSystem::Memory,
+            no_cow,
         };
 
         // Own segments, least recently modified first, so the order of use
@@ -946,9 +1046,19 @@ impl PageStore {
         let id = match self.active[which].filter(|id| self.segments.get(id).is_some_and(has_room)) {
             Some(id) => id,
             None => {
+                if let Some(full) = self.active[which] {
+                    self.trim(full);
+                }
                 let id = self.segments.keys().next_back().map_or(0, |last| last + 1);
                 let path = segment_path(&self.dir, id, kind);
                 let file = SegFile::open(&path, true).map_err(io_error(&path))?;
+                // Both only help: a segment without them works as before.
+                if self.no_cow {
+                    let _ = no_cow(&file.buffered);
+                }
+                if self.preallocate {
+                    let _ = preallocate(&file.buffered, self.config.segment_bytes);
+                }
                 self.segments.insert(
                     id,
                     Segment {
@@ -1124,6 +1234,16 @@ impl PageStore {
         segments
     }
 
+    /// Cuts the segment `id` to its records: what was preallocated past them
+    /// goes back to the drive.
+    fn trim(&self, id: u32) {
+        let Some(segment) = self.segments.get(&id) else { return };
+        let long = segment.file.buffered.metadata().is_ok_and(|meta| meta.len() > segment.len);
+        if long {
+            let _ = segment.file.buffered.set_len(segment.len);
+        }
+    }
+
     fn remove_segment(&mut self, id: u32) {
         let Some(segment) = self.segments.remove(&id) else { return };
         for hash in &segment.hashes {
@@ -1179,6 +1299,15 @@ impl PageStore {
             self.remove_segment(id);
         }
         before - self.bytes
+    }
+}
+
+impl Drop for PageStore {
+    /// The segments being written are cut to their records.
+    fn drop(&mut self) {
+        for id in self.active.into_iter().flatten() {
+            self.trim(id);
+        }
     }
 }
 

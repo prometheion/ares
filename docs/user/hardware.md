@@ -262,7 +262,7 @@ What UD-Q4_K_XL held on one and on two 12 GiB cards is in
 | Experts of a mixture | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
 | Models by name | kept in `--models-dir`: 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next and 20 to 105 GiB for Qwen4 35B-A3B; the free space is checked before a download, with 1 GiB to spare |
 | The n-gram table of Flash-Next and Qwen4 35B-A3B | read row by row from the model file as tokens need them, through a cache of 16 MiB; it never takes VRAM, and RAM only as the system's page cache keeps it |
-| Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart |
+| Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart; segments are preallocated, on btrfs without copy on write, and `--cache-write-budget` caps what it writes in a day |
 
 The 35B's n-gram table is the second part of every quant:
 

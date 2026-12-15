@@ -13,7 +13,7 @@
 use std::sync::{Arc, OnceLock};
 
 use ares_core::units::Bytes;
-use ares_runtime::{Machine, Meminfo, Model, SsdConfig, required_ram};
+use ares_runtime::{Machine, Meminfo, Model, SsdConfig, SsdLog, required_ram};
 
 use super::{LoadError, refuse, short};
 use crate::models::Site;
@@ -124,10 +124,14 @@ impl Budget {
         // holds once they are in use: they are not page-locked, so they are
         // not in the books of page-locked memory, and they count against the
         // limit here.
-        let ssd = options
-            .cache
-            .as_ref()
-            .map(|dir| SsdConfig::new(dir, options.cache_size.unwrap_or(plan::DEFAULT_CACHE_SIZE)));
+        let ssd = options.cache.as_ref().map(|dir| SsdConfig {
+            write_budget: options.cache_write_budget,
+            log: Some(SsdLog(Arc::new(|warn, line| match warn {
+                true => tracing::warn!("{line}"),
+                false => tracing::info!("{line}"),
+            }))),
+            ..SsdConfig::new(dir, options.cache_size.unwrap_or(plan::DEFAULT_CACHE_SIZE))
+        });
         let durable = ssd.as_ref().and_then(|_| model.durable(CELLS_PER_PAGE));
         let transit = durable.as_ref().map_or(0, SsdConfig::transit_ram);
         // The one place the cache keeps whatever the machine has, as the

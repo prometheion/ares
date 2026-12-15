@@ -50,13 +50,16 @@ impl<K> Default for StepGraphs<K> {
 
 impl<K: Hash + Eq + Copy> StepGraphs<K> {
     /// Records what `body` enqueues on `stream` and launches it there as one graph. An error
-    /// of `body` ends the recording first; what it had enqueued does not run.
+    /// of `body` ends the recording first; what it had enqueued does not run. `before_instance`
+    /// runs before an instance is made: a pipeline whose kernels may wait for the host lets the
+    /// device run empty there (`mixture/part/graphs.rs`).
     pub(crate) fn run<T>(
         &mut self,
         stream: &Stream,
         key: K,
         target: &mut T,
         body: impl FnOnce(&mut T) -> Result<(), ModelError>,
+        before_instance: impl FnOnce() -> Result<(), ModelError>,
     ) -> Result<(), ModelError> {
         stream.begin_capture()?;
         let enqueued = body(target);
@@ -77,6 +80,7 @@ impl<K: Hash + Eq + Copy> StepGraphs<K> {
                 if execs.len() == PER_KEY {
                     execs.pop();
                 }
+                before_instance()?;
                 let exec = match graph.instantiate() {
                     Ok(exec) => exec,
                     // An instance takes memory of the driver's own, outside the plan's

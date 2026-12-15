@@ -217,6 +217,8 @@ struct Step {
     /// The lists and their counts; none for dense rows.
     lists: Option<(DeviceBuffer, DeviceBuffer)>,
     cap: u32,
+    /// Rows without lists read the newest `window` cells they see, or all with 0.
+    window: u32,
     rows: u32,
     q: DeviceBuffer,
     blocks: Vec<BTreeSet<u32>>,
@@ -262,6 +264,7 @@ impl Step {
             plan: plan.upload(device).unwrap(),
             lists: Some((upload(device, &u32_bytes(&lists)), upload(device, &u32_bytes(&counts)))),
             cap,
+            window: 0,
             rows,
             q: upload(device, &f32_bytes(&q)),
             blocks,
@@ -292,9 +295,40 @@ impl Step {
             plan: plan.upload(device).unwrap(),
             lists: None,
             cap: 0,
+            window: 0,
             rows,
             q: upload(device, &f32_bytes(&q)),
             blocks,
+        }
+    }
+
+    /// One row at cell `pos` of the sequence that reads its newest `window` cells, as the
+    /// links of an MTP block over a window do (#327): a range of the planner's, and no lists.
+    fn window(
+        kernels: &AttentionKernels,
+        geo: &CacheGeometry,
+        pos: u32,
+        window: u32,
+        seed: u64,
+    ) -> Self {
+        let device = kernels.device();
+        let mut rng = Rng(seed);
+        let entries: Vec<u32> = (0..TILES).map(|t| t | CONVERTED | FAR_ENTRY).collect();
+        let mut planner = Planner::new(*geo, kernels.plan_config(), 1);
+        let first = (pos + 1).saturating_sub(window);
+        planner.sparse(0, &entries, 0, pos, std::slice::from_ref(&(first..pos + 1)));
+        let plan = planner.finish();
+        let q_len = (geo.kv_heads * geo.q_per_kv * D) as usize;
+        let q: Vec<f32> = (0..q_len).map(|_| rng.normal()).collect();
+        Self {
+            state_bytes: plan.state_bytes(geo),
+            plan: plan.upload(device).unwrap(),
+            lists: None,
+            cap: 0,
+            window,
+            rows: 1,
+            q: upload(device, &f32_bytes(&q)),
+            blocks: vec![(first / 4..=pos / 4).collect()],
         }
     }
 
@@ -339,6 +373,7 @@ impl Step {
                         self.lists.as_ref().map_or((DevicePtr::NULL, DevicePtr::NULL, 0), |l| {
                             (l.0.ptr(), l.1.ptr(), self.cap)
                         }),
+                        self.window,
                         seq.table.ptr(),
                     )
                     .unwrap();
@@ -455,6 +490,45 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
                 );
                 assert_eq!(copies.counters().copied, after.copied, "{what}: dense hits");
             }
+        }
+    }
+}
+
+#[test]
+fn a_window_of_the_newest_cells_takes_only_its_blocks() {
+    // The links of an MTP block over a window (#327): a row reads the newest cells through a
+    // range of the plan and the resolve brings only the window's blocks into the copies, from
+    // a first cell inside a block or at its start.
+    let Some(devices) = gpus() else { return };
+    let device = &devices[0];
+    let kernels = AttentionKernels::load(device).unwrap();
+    let stream = Stream::new(device, 0).unwrap();
+    for geo in geometries() {
+        let what = format!("{:?} x {}", geo.k, geo.q_per_kv);
+        let seq = FarSequence::new(device, &kernels, &stream, geo);
+        let copies = Copies::new(device, &geo, 4096);
+        // SAFETY: the copies' buffers have their sizes.
+        unsafe { kernels.far_reset(&stream, &copies.far).unwrap() };
+        for (pos, window) in [(TILES * TILE - 1, 1000), (TILES * TILE - 2, 1024), (900, 4096)] {
+            let step = Step::window(&kernels, &geo, pos, window, 13);
+            let in_place = step.attend(&kernels, &stream, &seq, None);
+            let before = copies.counters();
+            assert_eq!(
+                step.attend(&kernels, &stream, &seq, Some(&copies)),
+                in_place,
+                "{what}: a window of {window} at {pos}"
+            );
+            let after = copies.counters();
+            assert_eq!(after.lookups - before.lookups, step.lookups(), "{what}: {window}");
+            assert_eq!(after.in_place, before.in_place, "{what}: every block got a slot");
+            let map = copies.map();
+            assert_eq!(step.split(&map), (step.lookups(), 0), "{what}: the window is held");
+            assert_eq!(
+                step.attend(&kernels, &stream, &seq, Some(&copies)),
+                in_place,
+                "{what}: a window of {window} at {pos}, hits"
+            );
+            assert_eq!(copies.counters().copied, after.copied, "{what}: hits copy nothing");
         }
     }
 }

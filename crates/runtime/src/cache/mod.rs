@@ -65,15 +65,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use ares_state::{
-    Boundary, Chain, ChainHash, CheckpointId, CheckpointPolicy, CheckpointRank, Evicted, Owner,
-    PageId, PagePool, PageState, PrefixIndex, PrefixMatch, Priority, Resume, Sequence, best_tail,
+    Boundary, CachedPage, Chain, ChainHash, CheckpointId, CheckpointPolicy, CheckpointRank,
+    Evicted, Owner, PageId, PagePool, PageState, PrefixIndex, PrefixMatch, Priority, Resume,
+    Sequence, best_tail,
 };
 use ares_store::Kind;
 
 use crate::config::RuntimeConfig;
 use crate::exec::{Executor, Transfer, TransferKind};
 use crate::model::{Durable, FarPages, PrefixCache};
-use crate::ram::{ChunkUse, PinnedRam};
+use crate::ram::{ChunkUse, KeptConversation, PinnedRam};
 use crate::record::{PageCopy, RecordFull, RecordWriter, StateCopy, StateCopyKind};
 
 /// The checkpoint places the prompt cache keeps whatever the machine and the tier of experts
@@ -101,7 +102,7 @@ pub struct TransferCounters {
     pub ns: u64,
 }
 use ram::{Class, Entry, Held, Item, RamLevel};
-pub use ssd::{SsdConfig, SsdCounters};
+pub use ssd::{SsdConfig, SsdCounters, SsdLog};
 
 /// The pages RAM keeps room for at any time: when it is full, the coldest of
 /// what only it holds is written ahead, so that this many pages can come in
@@ -136,6 +137,20 @@ pub(crate) struct Saved {
     pub taken: bool,
     /// The checkpoints that went to make room for it.
     pub dropped: u32,
+}
+
+/// How many of the requests that ended last the conversation kept above the tier of experts is
+/// chosen among (#332): an agent's side requests between two turns of its conversation are
+/// a handful, and every one of them ages the conversation by one.
+const RECENT_ENDS: usize = 64;
+
+/// A request that took part in the cache and ended ([`Cache::ended`]).
+struct Ended {
+    /// The names of the full pages of its text, the first first, and of its tail.
+    pages: Vec<ChainHash>,
+    tail: Option<ChainHash>,
+    /// Its number among the requests that ended.
+    request: u64,
 }
 
 /// A page or tail that has left the devices and waits for its copy into RAM,
@@ -411,6 +426,23 @@ pub(crate) struct Cache {
     far_newest: HashSet<PageId>,
     far_newest_at: Option<(u64, usize)>,
     far_kept: u64,
+    /// The requests that ended last, the newest last, at most [`RECENT_ENDS`], and how many
+    /// have ended in all: the conversation kept above the tier is chosen among them (#332).
+    ended: std::collections::VecDeque<Ended>,
+    requests: u64,
+    /// Far pages whose write to the drive failed: they go for nothing from then on, and are not
+    /// tried again.
+    far_unwritable: HashSet<ChainHash>,
+    /// Far pages wait for the write ahead at the last trim: the conductor comes back soon.
+    far_writes_waiting: bool,
+    /// The bytes of far pages the trim wants gone and can take only once the drive has them
+    /// ([`Cache::write_far_ahead`]).
+    far_write_want: u64,
+    /// A running request took room from the cache ([`Cache::give_way`]) since the last request
+    /// ended (`far_pressed_now`), or before it ended (`far_pressed`): every far page due on the
+    /// drive is written ahead, until a whole request ran without taking room.
+    far_pressed: bool,
+    far_pressed_now: bool,
     /// The cache gives way to running sequences ([`Cache::give_way`]): what
     /// leaves the devices finds no buffer in RAM.
     giving_way: bool,
@@ -518,6 +550,13 @@ impl Cache {
             far_newest: HashSet::new(),
             far_newest_at: None,
             far_kept: 0,
+            ended: std::collections::VecDeque::new(),
+            requests: 0,
+            far_unwritable: HashSet::new(),
+            far_writes_waiting: false,
+            far_write_want: 0,
+            far_pressed: false,
+            far_pressed_now: false,
             giving_way: false,
             yielding: false,
         }
@@ -569,10 +608,10 @@ impl Cache {
     /// drive and back.
     pub(crate) fn with_ram(mut self, books: Option<PinnedRam>) -> Self {
         let through = self.ssd.is_some();
-        // The places of the floor as the books lock them: place 0 alone and, where places share
-        // a chunk of locked memory, the chunk of place 1, so that the second checkpoint the floor
-        // keeps may lie in any place of it (#78: the one place of the floor lay in a chunk of
-        // four, which the books held beyond the allowance of one place).
+        // The places of the floor as the books lock them: places 0 and 1, which lie in a chunk
+        // of their own where places share chunks of locked memory (#78: the one place of the
+        // floor lay in a chunk of four, which the books held beyond the allowance of one place;
+        // review 1 of #198: the second place locked the chunk of four after place 0).
         let places: Vec<u32> = (0..self.capacity.min(FLOOR_PLACES)).collect();
         let bare = self.bytes * places.len() as u64;
         let place = match (self.recurrent && self.capacity > 0, &books) {
@@ -667,16 +706,79 @@ impl Cache {
         if self.far_newest_at != Some(self.index.version()) {
             self.far_newest_at = Some(self.index.version());
             let dead = self.dead_far(pool);
-            self.far_newest = self
-                .index
-                .newest_chain(|page| page.0 >= far.first && !dead.contains(&page))
-                .into_iter()
-                .collect();
+            let (chain, of) = self.kept_chain(|page| page.0 >= far.first && !dead.contains(&page));
+            self.far_newest = chain;
+            if let Some(books) = &self.books {
+                books.set_kept_conversation(of);
+            }
         }
         let kept =
             self.far_newest.iter().filter(|page| page.0 >= far.first && only_index(**page)).count();
         self.far_kept = kept as u64 * far.page_bytes;
         self.tell_far();
+    }
+
+    /// A request that took part in the cache ended: the full pages of its text are named by
+    /// `pages`, its last, partly used page by `tail`. An earlier turn of the same conversation,
+    /// whose last page is in this one's text, gives way to it.
+    pub(crate) fn ended(&mut self, pages: &[ChainHash], tail: Option<ChainHash>) {
+        self.requests += 1;
+        let names: HashSet<ChainHash> = pages.iter().copied().collect();
+        self.ended.retain(|old| !old.pages.last().is_some_and(|last| names.contains(last)));
+        if self.ended.len() == RECENT_ENDS {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(Ended { pages: pages.to_vec(), tail, request: self.requests });
+        self.far_newest_at = None;
+        self.far_pressed = std::mem::take(&mut self.far_pressed_now);
+    }
+
+    /// The pool pages of the conversation whose far K and V rank above the tier of experts
+    /// (#246), and which it is. Of the requests that ended last, the one that holds the most
+    /// pages of its text in the index for the requests that ended after it (its pages over one
+    /// more than those), among those that hold a page `wanted` takes; a tie goes to the newer.
+    /// So an agent's short side request does not displace the long conversation it serves
+    /// (#332: by the page used last it did), and a conversation the client went on with takes
+    /// the rank once it has outlived the older one's age. With no such request (a run that
+    /// came back from the drive and has not ended yet), the chain used last as before.
+    fn kept_chain(
+        &self,
+        wanted: impl Fn(PageId) -> bool,
+    ) -> (HashSet<PageId>, Option<KeptConversation>) {
+        // The index holds a text from its first page on: it gives pages up from the ends.
+        let held = |pages: &[ChainHash]| pages.partition_point(|hash| self.index.holds(*hash));
+        let mut scored: Vec<(usize, u64, &Ended)> = self
+            .ended
+            .iter()
+            .map(|ended| (held(&ended.pages), self.requests - ended.request, ended))
+            .filter(|(held, ..)| *held > 0)
+            .collect();
+        // Most pages for their age first: a / (1 + x) against b / (1 + y), in integers.
+        scored.sort_by(|(a, x, one), (b, y, other)| {
+            let (a, b) = (*a as u128 * u128::from(1 + y), *b as u128 * u128::from(1 + x));
+            b.cmp(&a).then(other.request.cmp(&one.request))
+        });
+        for (held, after, ended) in &scored {
+            let mut pages: HashSet<PageId> = ended.pages[..*held]
+                .iter()
+                .filter_map(|hash| self.index.page(*hash).map(|(page, ..)| page))
+                .collect();
+            if *held == ended.pages.len()
+                && let Some(page) = ended.tail.and_then(|tail| self.index.tail_page(tail))
+            {
+                pages.insert(page);
+            }
+            if pages.iter().any(|page| wanted(*page)) {
+                let kept = KeptConversation {
+                    request: ended.request,
+                    cells: *held as u64 * u64::from(self.cells_per_page),
+                    requests_after: *after,
+                    among: scored.len(),
+                };
+                return (pages, Some(kept));
+            }
+        }
+        (self.index.newest_chain(wanted).into_iter().collect(), None)
     }
 
     /// Tells the books how much the cache holds on the far side.
@@ -692,28 +794,152 @@ impl Cache {
         self.far.is_some_and(|far| page.0 >= far.first)
     }
 
-    /// Gives up a far page that only the index holds, from the end of a
-    /// chain: it leaves the devices as any evicted page does, into RAM when
-    /// the allowance has room, and otherwise nowhere: it never waits for the
-    /// drive ([`Cache::push_leaving`]). Whether one went.
-    fn evict_far(&mut self, pool: &mut PagePool) -> bool {
-        self.evict_far_where(pool, |_| true)
-    }
-
-    /// [`Cache::evict_far`] of a page that is not the conversation used last's: those rank
-    /// above the tier of experts and only a running sequence takes them ([`Cache::give_way`]).
-    fn evict_far_unkept(&mut self, pool: &mut PagePool) -> bool {
+    /// Gives up a far page that only the index holds, from the end of a chain, that is not the
+    /// kept conversation's (those rank above the tier of experts and only a running sequence
+    /// takes them, [`Cache::give_way`]) and that goes for nothing ([`Cache::far_free`]): one the
+    /// drive lacks is written ahead first ([`Cache::write_far_ahead`]) and goes once it is
+    /// there, as a page that only RAM holds does (#331: given up unwritten, an older
+    /// conversation came back from the drive without its far pages, though the drive had room).
+    ///
+    /// `free` is [`Cache::far_free`] as the trim began: giving a page up changes no other
+    /// page's due state, so the set is made once for every page a trim gives up (review 4: made
+    /// for each, a trim that gave up n far pages walked the index n times).
+    fn evict_far_unkept(&mut self, pool: &mut PagePool, free: &HashSet<ChainHash>) -> bool {
         let newest = std::mem::take(&mut self.far_newest);
-        let went = self.evict_far_where(pool, |page| !newest.contains(&page));
+        let went = self
+            .evict_far_where(pool, |page, hash| !newest.contains(&page) && free.contains(&hash));
         self.far_newest = newest;
         went
     }
 
-    /// [`Cache::evict_far`] of a far page that `which` takes.
-    fn evict_far_where(&mut self, pool: &mut PagePool, which: impl Fn(PageId) -> bool) -> bool {
+    /// The far pages only the index holds that leave the devices for nothing, by name: every
+    /// one without a level on SSD; with one, those the drive has or has been given, those whose
+    /// text is not worth writing ([`Cache::text_worth`]), and those whose write failed.
+    fn far_free(&self, pool: &PagePool) -> HashSet<ChainHash> {
+        let Some(far) = self.far else { return HashSet::new() };
+        let only_index = |page: PageId| pool.refcount(page) == 1 && pool.is_cached(page);
+        let mut free: HashSet<ChainHash> = self
+            .index
+            .each_page()
+            .filter(|page| page.page.0 >= far.first && only_index(page.page))
+            .filter(|page| !self.far_due(page))
+            .map(|page| page.hash)
+            .collect();
+        // Tails go for nothing: the drive keeps a tail with the state at its end only, which
+        // goes with it ([`Cache::lost`]).
+        free.extend(self.index.each_tail().map(|(hash, _)| hash));
+        free
+    }
+
+    /// The far page `page`, which only the index holds, is due on the drive before it goes:
+    /// there is a level on SSD, the drive lacks it, its text is worth writing, and its write
+    /// did not fail.
+    fn far_due(&self, page: &CachedPage) -> bool {
+        self.ssd
+            .as_ref()
+            .is_some_and(|ssd| !ssd.over_budget && !ssd.has_or_queued(Kind::Page, page.hash))
+            && !self.far_unwritable.contains(&page.hash)
+            && !self.in_ram.as_ref().is_some_and(|ram| ram.get(page.hash).is_some())
+            && self.text_worth(page.hash, page.parent, page.depth)
+    }
+
+    /// The bytes of the far pages not kept above the tier that only the index holds and that
+    /// are due on the drive ([`Cache::far_due`]), and of those the writer has and has not
+    /// stored yet. Both go once they are written; until then they count as going, as what only
+    /// RAM holds does while the writer has it. Only those the far eviction reaches count, in
+    /// the order the write-ahead takes them ([`Cache::write_far_ahead`]): a far page behind a
+    /// near one (a text whose later pages were near ones that came free) or a kept one is not
+    /// written ahead and does not go (review 1 of the ssdwrites lane: counted as going, it was
+    /// never written, and the cache stayed busy and above its allowance for good).
+    pub(super) fn far_waiting(&self, pool: &PagePool) -> (u64, u64) {
+        let Some(far) = self.far else { return (0, 0) };
+        let Some(ssd) = self.ssd.as_ref().filter(|_| !self.draining) else { return (0, 0) };
+        let queued = |page: &CachedPage| ssd.queued.contains(&(Kind::Page, page.hash));
+        let order = self.index.eviction_order(
+            pool,
+            |page, _| page.0 >= far.first && !self.far_newest.contains(&page),
+            |page| queued(page) || self.far_due(page),
+            usize::MAX,
+        );
+        let queued = order.iter().filter(|page| queued(page)).count() as u64;
+        let due = order.len() as u64 - queued;
+        (due * far.page_bytes, queued * far.page_bytes)
+    }
+
+    /// Writes ahead the far pages only the index holds that are due on the drive
+    /// ([`Cache::far_due`]), in the order the index gives them up (the ends of chains first),
+    /// through buffers of RAM that are spare or that its room lets it make: the pages stay where
+    /// they are, and the buffers come back when the writer is done. At most half of
+    /// [`RESERVE`] pages are with the writer, as reads take at most half the floor; nothing
+    /// waits. Between steps, with a level on SSD (#331).
+    ///
+    /// Late, and only what must go: as many as the trim wants gone and can take only once they
+    /// are written (`far_write_want`), the pages of other conversations than the one kept above
+    /// the tier. Once a running request had to take room ([`Cache::give_way`]), every due page,
+    /// the kept conversation's last, until a whole request ran without taking room: the next
+    /// request takes them, and then nothing may wait for the writer. A far page that stays until
+    /// the engine ends is written then, if the drive lacks it.
+    pub(super) fn write_far_ahead(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
+        let (Some(far), Some(ssd)) = (self.far, &self.ssd) else { return };
+        if self.draining || self.giving_way || self.far_held == 0 {
+            return;
+        }
+        let pressed = self.far_pressed || self.far_pressed_now;
+        let wanted = match pressed {
+            true => usize::MAX,
+            false => self.far_write_want.div_ceil(far.page_bytes.max(1)) as usize,
+        };
+        let room = (RESERVE as usize / 2).saturating_sub(ssd.writing).min(wanted);
+        if room == 0 {
+            return;
+        }
+        // The order in which the trim and `give_way` give far pages up: a far page behind a
+        // near one or a kept one does not go before it.
+        let kept = (!pressed).then_some(&self.far_newest);
+        let order = self.index.eviction_order(
+            pool,
+            |page, _| page.0 >= far.first && !kept.is_some_and(|kept| kept.contains(&page)),
+            |page| page.page.0 >= far.first && self.far_due(page),
+            room,
+        );
+        let (mut batch, mut notes) = (Vec::new(), Vec::new());
+        for page in order {
+            // A page that RAM holds for nothing gives its buffer up for one that would be lost.
+            let mut parts = self.ram_buffer_spare();
+            if parts.is_none()
+                && let Some(hash) = self.in_ram.as_ref().and_then(RamLevel::first_free_page)
+            {
+                self.ram_give_up(Item::Page, hash);
+                parts = self.ram_buffer_spare();
+            }
+            let Some(parts) = parts else { break };
+            self.ssd.as_mut().expect("checked above").queue(Kind::Page, page.hash);
+            batch.push(Transfer {
+                kind: TransferKind::PageOut,
+                object: page.page.0,
+                keep_form: false,
+                tail: false,
+                parts,
+                ok: false,
+            });
+            notes.push(Note::CardsOut { hash: page.hash, parent: page.parent, depth: page.depth });
+        }
+        self.carry_out(pool, exec, batch, notes);
+    }
+
+    /// Gives up a far page that only the index holds and that `which` takes, by its number and
+    /// name, from the end of a chain: it leaves the devices as any evicted page does, into RAM
+    /// when the allowance has room, and otherwise nowhere: it never waits for the drive
+    /// ([`Cache::push_leaving`]). Whether one went.
+    fn evict_far_where(
+        &mut self,
+        pool: &mut PagePool,
+        which: impl Fn(PageId, ChainHash) -> bool,
+    ) -> bool {
         let Some(far) = self.far else { return false };
         let left_behind = self.left_behind();
-        let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first && which(page))
+        let Some(evicted) =
+            self.index.evict_where(pool, |page, hash| page.0 >= far.first && which(page, hash))
         else {
             return false;
         };
@@ -803,7 +1029,7 @@ impl Cache {
         self.giving_way = true;
         let mut gone = false;
         // A dead page has only dead pages below it: they go from the chain's end.
-        while self.evict_far_where(pool, |page| dead.contains(&page)) {
+        while self.evict_far_where(pool, |page, _| dead.contains(&page)) {
             gone = true;
         }
         self.settle_leaving(pool, exec);
@@ -821,8 +1047,9 @@ impl Cache {
     fn policy_now(&self) -> CheckpointPolicy {
         let allowed = self.allowance().saturating_sub(self.page_floor);
         let budget = self.policy.budget_bytes.min(allowed);
-        // As many places as the budget holds as the books count them: place 0
-        // alone, then whole chunks where places share one (#78).
+        // As many places as the budget holds as the books count them: the
+        // floor's two in a chunk of their own, then whole chunks where places
+        // share one (#78).
         let budget = match self.books.as_ref() {
             Some(_) if self.bytes > 0 => {
                 let most = (budget / self.bytes).min(u64::from(self.capacity)) as u32;
@@ -845,9 +1072,8 @@ impl Cache {
                         fit += 1;
                     }
                 }
-                // At the floor the cache keeps its places and no more, though the chunk the
-                // second lies in has room for others: the floor is the two checkpoints, and the
-                // rest of it is for the pages that leave the devices.
+                // At the floor the cache keeps its two places and no more: the rest of it is
+                // for the pages that leave the devices.
                 if allowed <= self.place_floor {
                     fit = fit.min(FLOOR_PLACES);
                 }

@@ -213,26 +213,32 @@ impl Cache {
         }
         let mut dropped = 0;
         loop {
-            let ram = self.in_ram.as_mut()?;
-            if let Some(parts) = ram.spare() {
-                return Some(parts);
-            }
-            // The floor of pages is the level's whatever else the allowance
-            // holds; and the room in the limit that saves of the next record
-            // will lock is theirs.
-            let (bytes, page) = (ram.bytes(), ram.page_bytes());
-            let room = self.held() + page <= self.allowance() || bytes + page <= self.page_floor;
-            let unbooked = self.books.as_ref().map_or(u64::MAX, PinnedRam::unbooked);
-            if room
-                && unbooked >= page + self.pending_locks()
-                && let Ok(parts) = self.in_ram.as_mut()?.make()
-            {
+            if let Some(parts) = self.ram_buffer_spare() {
                 return Some(parts);
             }
             if !self.give_up_free(&mut dropped) {
                 return None;
             }
         }
+    }
+
+    /// A buffer for a page in RAM that holds nothing, or a new one when the allowance or the
+    /// floor of pages has room: [`Cache::ram_buffer`] without giving anything up.
+    pub(super) fn ram_buffer_spare(&mut self) -> Option<Vec<crate::exec::TransitPart>> {
+        let ram = self.in_ram.as_mut()?;
+        if let Some(parts) = ram.spare() {
+            return Some(parts);
+        }
+        // The floor of pages is the level's whatever else the allowance
+        // holds; and the room in the limit that saves of the next record
+        // will lock is theirs.
+        let (bytes, page) = (ram.bytes(), ram.page_bytes());
+        let room = self.held() + page <= self.allowance() || bytes + page <= self.page_floor;
+        let unbooked = self.books.as_ref().map_or(u64::MAX, PinnedRam::unbooked);
+        if room && unbooked >= page + self.pending_locks() {
+            return self.in_ram.as_mut()?.make().ok();
+        }
+        None
     }
 
     /// [`Cache::ram_buffer`] for a page that is added to `batch`. A
@@ -276,14 +282,17 @@ impl Cache {
         let Some(ram) = &self.in_ram else { return };
         let reserve = RESERVE * ram.page_bytes() + self.bytes;
         let room = self.allowance().saturating_sub(reserve);
-        // Every turn takes one thing out of the dirty part of the order.
-        for _ in 0..=ram.len() * 2 {
+        // The places as the books count them (#331: where places share a chunk, the index's
+        // checkpoints counted a place each, and a RAM level full of what only it holds beside
+        // the chunks of two places was taken for one with room: the far pages that left the
+        // devices after it found none and were dropped unwritten).
+        let places = self.places_held();
+        // The coldest first; what cannot be written yet stays for a later turn.
+        for (item, hash) in ram.dirty_in_order() {
             let Some(ram) = &self.in_ram else { return };
-            let index = self.index.checkpoints() as u64 * self.bytes;
-            if ram.dirty_bytes(self.bytes) + index <= room {
+            if ram.dirty_bytes(self.bytes) + places <= room {
                 return;
             }
-            let Some((_, item, hash)) = ram.first_from(Class::Dirty) else { return };
             self.clean(item, hash);
         }
     }
@@ -316,6 +325,14 @@ impl Cache {
             }
             Item::Checkpoint => {
                 let Some(held) = entry.checkpoint else { return };
+                // A save into its place that waits for the next record has not put it there
+                // yet: the place holds what it held before, and a copy now would write that
+                // under this name (a tail's end state reached the drive as the 192 cells of
+                // the checkpoint before it in the place, and the next turn resumed from it at
+                // 309).
+                if self.saves.iter().any(|copy| copy.place == held.place) {
+                    return;
+                }
                 if ssd.has_or_queued(Kind::State, hash) {
                     ram.update(hash, |entry| {
                         if let Some(held) = &mut entry.checkpoint {
@@ -369,7 +386,11 @@ impl Cache {
             self.count_far(pool);
         }
         let target = self.allowance();
-        while self.held() > target && self.far_held > 0 && self.evict_far_unkept(pool) {}
+        // Far pages that go for nothing first: one the drive lacks waits for it (below).
+        if self.held() > target && self.far_held > 0 {
+            let free = self.far_free(pool);
+            while self.held() > target && self.far_held > 0 && self.evict_far_unkept(pool, &free) {}
+        }
         // The far pages the cut left beyond the deepest checkpoint it kept lead nowhere.
         if self.far_held > 0 && self.evict_dead_far(pool, exec) {
             self.count_far(pool);
@@ -377,8 +398,17 @@ impl Cache {
         self.settle_leaving(pool, exec);
         let mut dropped = 0;
         while self.held() > target && self.give_up_free(&mut dropped) {}
+        // Far pages due on the drive, as many as must still go, are written ahead and go once
+        // they are there ([`Cache::write_far_ahead`]): until then they count as going, as what
+        // only RAM holds does while the writer has it (#331). Not more: what may stay is
+        // written when it must go, or when the engine ends.
+        let over = self.held().saturating_sub(target);
+        let (due, queued) = if over > 0 { self.far_waiting(pool) } else { (0, 0) };
+        let waiting = over.min(due + queued);
+        self.far_write_want = waiting.saturating_sub(queued);
+        self.far_writes_waiting = self.far_write_want > 0;
         // What is being written goes once it is: it counts as gone.
-        let mut going = self.in_ram.as_ref().map_or(0, RamLevel::away_bytes);
+        let mut going = self.in_ram.as_ref().map_or(0, RamLevel::away_bytes) + waiting;
         while self.held().saturating_sub(going) > target {
             let next = self.in_ram.as_ref().and_then(|ram| ram.first_from(Class::Dirty));
             match next {
@@ -431,15 +461,24 @@ impl Cache {
     }
 
     /// Makes room in the RAM limit for the K and V beyond VRAM of running
-    /// sequences, which outrank all the prompt cache holds: the far pages only
-    /// the index holds leave the devices for nothing (the cache's floor keeps
-    /// them from the tier of experts, not from these), and the pages in RAM and
-    /// the checkpoints go at once, without waiting for the drive (one due
-    /// there is written only when a buffer is free), down to the places of
-    /// the floor ([`super::FLOOR_PLACES`]) and the pages the level on SSD moves
-    /// state through (a running request waits for the memory). Returns the
+    /// sequences, which outrank all the prompt cache holds, `short` bytes of it: the far pages
+    /// only the index holds leave the devices and find no buffer in RAM (the cache's floor keeps
+    /// them from the tier of experts, not from these), in the order that loses least, as many
+    /// as `short` asks (#331): those that go for nothing (the drive has them, written ahead by
+    /// [`Cache::write_far_ahead`]), then the others from the ends of chains, the conversation
+    /// kept above the tier last; then what RAM holds for nothing. Only when that is not enough
+    /// do the pages in RAM and the checkpoints go, at once and without waiting for the drive
+    /// (one due there is written only when a buffer is free), down to the places of the floor
+    /// ([`super::FLOOR_PLACES`]) and the pages the level on SSD moves state through (a
+    /// running request waits for the memory). The conductor asks the model again after each
+    /// call: a piece of a far pool goes back once no page in it is in use. Returns the
     /// checkpoints that went and whether anything went at all. Between steps.
-    pub(crate) fn give_way(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) -> (u32, bool) {
+    pub(crate) fn give_way(
+        &mut self,
+        pool: &mut PagePool,
+        exec: &mut dyn Executor,
+        short: u64,
+    ) -> (u32, bool) {
         if self.books.is_none() {
             return (0, false);
         }
@@ -451,15 +490,45 @@ impl Cache {
         // that finds none is not written (review 2 of #90: the checkpoints #90
         // writes keep the writer busy more often than main's).
         self.yielding = true;
+        // From now on every far page due on the drive is written ahead: the next room taken
+        // finds them there ([`Cache::write_far_ahead`]).
+        self.far_pressed_now |= short > 0;
         // The far pages leave first, and find no buffer in RAM: what they free is
         // what the running sequences need.
         self.giving_way = true;
         self.count_far(pool);
-        while self.far_held > 0 && self.evict_far(pool) {
-            gone = true;
+        let mut freed = 0;
+        let page_bytes = self.far.map_or(0, |far| far.page_bytes);
+        let newest = std::mem::take(&mut self.far_newest);
+        let free = self.far_free(pool);
+        let stages: [&dyn Fn(PageId, ChainHash) -> bool; 4] = [
+            &|page, hash| !newest.contains(&page) && free.contains(&hash),
+            &|_, hash| free.contains(&hash),
+            &|page, _| !newest.contains(&page),
+            &|_, _| true,
+        ];
+        for (stage, which) in stages.into_iter().enumerate() {
+            // What RAM holds for nothing goes before a far page that is lost.
+            if stage == 2 && freed < short {
+                let from_ram = self.give_way_free(short - freed, &mut dropped);
+                freed += from_ram;
+                gone |= from_ram > 0;
+            }
+            while freed < short && self.far_held > 0 && self.evict_far_where(pool, which) {
+                freed += page_bytes;
+                gone = true;
+            }
         }
+        // `evict_far_where` kept the books of the kept pages in `far_newest`, which was taken.
+        self.far_newest = newest;
+        self.count_far(pool);
         self.settle_leaving(pool, exec);
         self.giving_way = false;
+        if freed >= short && gone {
+            self.release_places(pool, exec);
+            self.yielding = false;
+            return (dropped, gone);
+        }
         // What is in a transfer or with the writer goes when it is back.
         let ready: Vec<ChainHash> = self.in_ram.as_ref().map_or_else(Vec::new, |ram| {
             ram.in_order().into_iter().filter(|hash| ram.ready(*hash)).collect()
@@ -492,6 +561,26 @@ impl Cache {
         }
         self.yielding = false;
         (dropped, gone)
+    }
+
+    /// Gives up what RAM holds for nothing while the cache gives way (pages and checkpoints the
+    /// devices or the drive hold too, or not worth writing, and the buffers that hold nothing),
+    /// until `need` bytes went, and returns the bytes of RAM that went.
+    fn give_way_free(&mut self, need: u64, dropped: &mut u32) -> u64 {
+        let Some(before) = self.in_ram.as_ref().map(RamLevel::bytes) else { return 0 };
+        // A buffer given up goes back to the system with the others that hold nothing.
+        let spare = |cache: &Self| cache.in_ram.as_ref().map_or(0, RamLevel::free_bytes);
+        while spare(self) < need
+            && let Some((Class::Copy | Class::Free, item, hash)) =
+                self.in_ram.as_ref().and_then(RamLevel::first)
+        {
+            *dropped += self.ram_give_up(item, hash);
+        }
+        let ram = self.in_ram.as_mut().expect("checked above");
+        if ram.bytes() > self.page_floor {
+            ram.shed();
+        }
+        before.saturating_sub(ram.bytes())
     }
 
     /// The owner a run that comes back from RAM or the drive is announced to
@@ -768,6 +857,7 @@ impl Cache {
                         true => ssd.write(Kind::Page, hash, parent, depth, parts),
                         false => {
                             ssd.unqueue(Kind::Page, hash);
+                            self.far_unwritable.insert(hash);
                             if let Some(ram) = &mut self.in_ram {
                                 ram.recycle(parts);
                             }

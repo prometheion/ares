@@ -8,9 +8,9 @@
 //! was the right state.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use ares_runtime::{RuntimeConfig, SsdConfig, SyntheticConfig, SyntheticModel};
+use ares_runtime::{RuntimeConfig, SsdConfig, SsdLog, SyntheticConfig, SyntheticModel};
 
 use super::*;
 
@@ -135,6 +135,45 @@ fn what_the_devices_gave_up_comes_back_from_ssd() {
 }
 
 #[test]
+fn a_spent_write_budget_keeps_what_leaves_the_devices_in_ram_alone() {
+    let dir = TempDir::new("budget");
+    let model = model(1, |_| {});
+    let told: Arc<Mutex<Vec<(bool, String)>>> = Arc::default();
+    let sink = told.clone();
+    // A page's record is 8 KiB here: the budget is five of them.
+    let budget = 5 * (8 << 10);
+    let at = SsdConfig {
+        write_budget: Some(budget),
+        log: Some(SsdLog(Arc::new(move |warn, line| sink.lock().unwrap().push((warn, line))))),
+        ..store(&dir.0)
+    };
+    // As in `what_the_devices_gave_up_comes_back_from_ssd`: the second text makes room.
+    let e = engine(&model, config(32, 4, Some(at)));
+    let (one, two) = (text_of(3, 300), text_of(4, 300));
+    let a = e.ask(&one, 10);
+    let b = e.ask(&two, 10);
+    assert_eq!((&a.run.text, &b.run.text), (&fresh(&one, 10), &fresh(&two, 10)));
+    let s = e.written();
+    assert!(s.counters.cache_pages_evicted > 0, "the second text made room: {s}");
+    // What was on its way to the writer when the budget ran out went on; nothing after it.
+    let ssd = s.counters.ssd;
+    assert!(ssd.bytes_written >= budget, "{s}");
+    assert!(ssd.bytes_written <= budget + 16 * (8 << 10), "{s}");
+    assert!(ssd.writes_over_budget > 0, "{s}");
+    assert_eq!(ssd.write_errors, 0, "a record the budget kept back is no error: {s}");
+    assert_eq!((ssd.write_budget, ssd.bytes_written_day), (budget, ssd.bytes_written), "{s}");
+    let warned: Vec<_> = told.lock().unwrap().iter().filter(|(warn, _)| *warn).cloned().collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].1.contains("budget of 40.0 KiB"), "{warned:?}");
+
+    // The first text again: what RAM and the drive hold of it comes back, the rest is
+    // computed, and the answer is the same.
+    let again = e.ask(&one, 10);
+    assert_eq!(again.run.text, a.run.text);
+    e.consistent();
+}
+
+#[test]
 fn only_an_engine_with_a_drive_runs_the_end_states_record_as_it_ends() {
     // The rows and the state copies of every record the devices run.
     let watched = || {
@@ -205,7 +244,10 @@ fn state_of_another_fingerprint_is_never_used_and_makes_room_first() {
     let a = e.ask(&prompt, 10);
     drop(e);
     let old_bytes = stored(&model(1, |_| {}), &dir.0).store_bytes;
-    let stores = || std::fs::read_dir(&dir.0).unwrap().count();
+    // The stores are directories; the day's bytes written lie beside them in a file.
+    let stores = || {
+        std::fs::read_dir(&dir.0).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count()
+    };
     assert_eq!(stores(), 1);
 
     // Other weights, the same text: nothing is taken from the store.
@@ -342,7 +384,12 @@ fn damaged_and_missing_files_cost_only_time() {
     // recently used first, so the first text's come first.
     drop(e);
 
-    let fingerprint = std::fs::read_dir(&dir.0).unwrap().next().unwrap().unwrap().path();
+    // The store's directory; the day's bytes written lie beside it in a file.
+    let fingerprint = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
     let mut pages: Vec<PathBuf> = std::fs::read_dir(&fingerprint)
         .unwrap()
         .map(|entry| entry.unwrap().path())

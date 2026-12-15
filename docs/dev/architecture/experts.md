@@ -290,11 +290,15 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
   a slot keeps the guesses out: when only RAM's misses did, the guesses took the slots the staged
   ones waited for, and a drive-bound 8k prompt took 71.0 s against 47.7 without the uploads; with
   the rule 45.0 s.
-- *A pass* (a prompt read layer by layer) guesses the whole next layer of the part while its
-  micro-batches run (`guess_layer`, `mixture/runtime/pass.rs`): every expert counts as named by
-  the rows that pick one of the layer's experts on average (the pass's rows times `top_k` over the
-  experts), what no tier holds is read into staging, and what RAM holds goes up into free transit
-  slots.
+- *A pass* (a prompt read layer by layer) guesses a layer of the part once the layer's first
+  micro-batches are enqueued, as many as the ring of inboxes sends ahead (`guess_layer`,
+  `mixture/runtime/pass.rs`): what no tier holds is read into staging, and what RAM holds goes up
+  into free transit slots while the micro-batches run. Every expert counts as named by the rows
+  that pick one of the layer's experts on average (the pass's rows times `top_k` over the
+  experts). Guessed before the layer's first micro-batch, the uploads queued at the
+  link's copy engine ahead of the micro-batch's inbox, and no kernel ran until they had arrived;
+  the inbox now goes up by the device's cores ("The inbox by the cores" in
+  [`flash-next-prompts.md`](flash-next-prompts.md)).
 
 <details>
 <summary>Measured: guesses in wide steps</summary>

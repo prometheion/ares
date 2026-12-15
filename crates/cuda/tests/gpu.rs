@@ -391,6 +391,51 @@ fn add_and_rms_norm_match_the_cpu() {
     }
 }
 
+/// `copy_bytes` against a host copy: from mapped host memory (a pass's inbox) and from device
+/// memory, at addresses that allow words of 16 bytes and at ones that do not, lengths around a
+/// word and one past the largest grid (1024 blocks of 256 words), so that the byte loop, the
+/// tail after the words and the stride loop all run. The bytes around the copy stay as they were.
+#[test]
+fn copy_bytes_matches_a_host_copy_at_any_alignment_and_length() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x2545f4914f6cdd1d);
+    let largest = (16usize << 20) + 5;
+    let room = largest + 64;
+    let source: Vec<u8> = (0..room).map(|_| rng.next() as u8).collect();
+    for device in gpus {
+        let kernels = Kernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let (mut host, mapped) = PinnedBuffer::mapped(device, room).unwrap();
+        host.copy_from_slice(&source);
+        let on_device = DeviceBuffer::new(device, room as u64).unwrap();
+        on_device.write(0, &source).unwrap();
+        let dst = DeviceBuffer::new(device, room as u64).unwrap();
+        // (source offset, destination offset): both words, then either one off a word.
+        let places = [(0usize, 0usize), (16, 48), (1, 0), (0, 3), (7, 7), (15, 33)];
+        for (from, src) in [("mapped host memory", mapped), ("device memory", on_device.ptr())] {
+            for len in [0usize, 1, 15, 16, 17, 255, 4096 + 7, largest] {
+                for (src_at, dst_at) in places {
+                    // SAFETY: `dst` holds `room` bytes on this device; `src_at + len` and
+                    // `dst_at + len` stay within `room`, and the two buffers are apart.
+                    unsafe {
+                        stream.fill(dst.ptr(), 0xa5, room).unwrap();
+                        let (to, at) = (dst.ptr().offset(dst_at as u64), src.offset(src_at as u64));
+                        kernels.copy_bytes(&stream, to, at, len).unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    let seen = (dst_at + len + 16).min(room);
+                    let mut got = vec![0u8; seen];
+                    dst.read(0, &mut got).unwrap();
+                    let case = format!("from {from}, {len} bytes, at {src_at} to {dst_at}");
+                    assert!(got[..dst_at].iter().all(|b| *b == 0xa5), "{case}: wrote before");
+                    assert!(got[dst_at..][..len] == source[src_at..][..len], "{case}: wrong bytes");
+                    assert!(got[dst_at + len..].iter().all(|b| *b == 0xa5), "{case}: wrote after");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn data_moves_between_devices_in_stream_order() {
     let Some(gpus) = gpus() else { return };

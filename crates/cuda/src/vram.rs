@@ -60,6 +60,18 @@ pub fn room_under(free: u64, limit: Option<VramLimit>, own: Option<u64>) -> Opti
     }
 }
 
+/// What a plan could take of a device of `total` bytes under `limit` if nothing else held any of
+/// it: the whole memory, less the reserve, or the cap. It does not move with what other programs
+/// and this process hold when it is asked, so what is divided by it (the experts' owners of
+/// devices that share every layer, #167) is the same from one load to the next.
+pub fn room_of_whole(total: u64, limit: Option<VramLimit>) -> u64 {
+    match limit {
+        None => total,
+        Some(VramLimit::Reserve(reserve)) => total.saturating_sub(reserve),
+        Some(VramLimit::Cap(cap)) => total.min(cap),
+    }
+}
+
 /// Screens' worth of memory a display is given: a compositor keeps three
 /// frames of every display it drives (one shown, one drawn, one queued) and
 /// every window draws into two or three buffers of its own, so 32 holds the
@@ -267,6 +279,11 @@ mod tests {
         assert_eq!(room_under(4 * GIB, cap, Some(3 * GIB)), Some(4 * GIB));
         assert_eq!(room_under(10 * GIB, cap, Some(9 * GIB)), Some(0));
         assert_eq!(room_under(10 * GIB, cap, None), None);
+        // Of the whole memory: the same whatever is free.
+        assert_eq!(room_of_whole(12 * GIB, None), 12 * GIB);
+        assert_eq!(room_of_whole(12 * GIB, Some(VramLimit::Reserve(GIB))), 11 * GIB);
+        assert_eq!(room_of_whole(12 * GIB, Some(VramLimit::Cap(8 * GIB))), 8 * GIB);
+        assert_eq!(room_of_whole(4 * GIB, Some(VramLimit::Cap(8 * GIB))), 4 * GIB);
     }
 
     #[test]

@@ -71,11 +71,13 @@ use std::time::{Duration, Instant};
 use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, PrefixMatch, Priority, Sequence};
 use ares_store::{Aligned, Fingerprint, Kind, Located, PageStore, Part};
 
+use self::day::WrittenDay;
 use super::ram::{Entry, Item};
 use super::{Cache, Note, RESERVE, StateOut, deepest, keeps_form, run_of, run_pages};
 use crate::exec::{Executor, HostBytes, Transfer, TransferKind, TransitPart};
 use crate::model::Durable;
 
+mod day;
 mod pump;
 
 /// The longest tail under `prior` with the state at its end that `rest`
@@ -143,7 +145,33 @@ pub struct SsdConfig {
     /// the tests of the level, which count what was written, give it a time that a loaded
     /// machine does not exhaust.
     pub patience: Duration,
+    /// The most bytes the level writes in a day (any 24 hours), `--cache-write-budget`:
+    /// once they are written, it keeps only what RAM holds until the oldest of them is a day
+    /// old, and reads on as before. `None`: no limit.
+    pub write_budget: Option<u64>,
+    /// Takes the level's lines for the log: what it wrote in each hour, and when the write
+    /// budget is spent and free again. `None`: they are not told.
+    pub log: Option<SsdLog>,
 }
+
+/// Where the level on SSD tells its lines ([`SsdConfig::log`]); `true` with a line that is a
+/// warning.
+#[derive(Clone)]
+pub struct SsdLog(pub Arc<dyn Fn(bool, String) + Send + Sync>);
+
+impl std::fmt::Debug for SsdLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SsdLog")
+    }
+}
+
+impl PartialEq for SsdLog {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SsdLog {}
 
 impl SsdConfig {
     /// The most host memory the level on SSD takes for checkpoints in
@@ -173,6 +201,8 @@ impl SsdConfig {
             segment_bytes: ares_store::Config::default().segment_bytes,
             min_cells: 2048,
             patience: PATIENCE,
+            write_budget: None,
+            log: None,
         }
     }
 }
@@ -219,6 +249,13 @@ pub struct SsdCounters {
     pub transit_bytes: u64,
     /// Pages and checkpoints that are being written.
     pub pending: u64,
+    /// Bytes written in the last 24 hours and in the hour that runs.
+    pub bytes_written_day: u64,
+    pub bytes_written_hour: u64,
+    /// The write budget of a day ([`SsdConfig::write_budget`], 0: none), and the records not
+    /// written because it was spent.
+    pub write_budget: u64,
+    pub writes_over_budget: u64,
 }
 
 struct Shared {
@@ -328,6 +365,8 @@ struct WriteDone {
     /// The bytes written, or `None` when the record could not be.
     bytes: Option<u64>,
     ns: u64,
+    /// The record was not handed to the writer: the day's write budget is spent.
+    over_budget: bool,
 }
 
 /// How long the writer waits for the next record before it syncs what it
@@ -426,7 +465,7 @@ fn write_one(
     let bytes = shared.write(kind, hash, parent, depth, &parts).ok();
     *unsynced = unsynced.or(Some(begun));
     let ns = begun.elapsed().as_nanos() as u64;
-    done.send(WriteDone { kind, hash, parts, bytes, ns }).is_ok()
+    done.send(WriteDone { kind, hash, parts, bytes, ns, over_budget: false }).is_ok()
 }
 
 /// The index of a read that is a run's checkpoint and not one of its pages.
@@ -535,11 +574,20 @@ pub(crate) struct Ssd {
     /// [`Cache::write_parked`]: super::Cache::write_parked
     parked: Option<(ChainHash, ChainHash, u32, Vec<TransitPart>)>,
     /// What is with the writer or on its way there.
-    queued: HashSet<(Kind, ChainHash)>,
+    pub(super) queued: HashSet<(Kind, ChainHash)>,
     to_writer: Option<Sender<WriteJob>>,
     from_writer: Receiver<WriteDone>,
+    /// The writer's way back, for a record the budget keeps from it: it comes back as one the
+    /// writer could not write.
+    back: Sender<WriteDone>,
     writer: Option<JoinHandle<()>>,
-    writing: usize,
+    pub(super) writing: usize,
+    /// What was written in the last day, and the most a day may take.
+    pub(super) day: WrittenDay,
+    budget: Option<u64>,
+    pub(super) log: Option<SsdLog>,
+    /// The budget was spent when the pump last looked ([`Ssd::spent`]).
+    pub(super) over_budget: bool,
     to_readers: Option<Sender<ReadJob>>,
     from_readers: Receiver<ReadDone>,
     readers: Vec<JoinHandle<()>>,
@@ -683,6 +731,7 @@ impl Ssd {
         });
         let (to_writer, writer_jobs) = mpsc::channel();
         let (writer_done, from_writer) = mpsc::channel();
+        let back = writer_done.clone();
         let writer = {
             let shared = shared.clone();
             spawn("ares-cache-write", move || writer(shared, writer_jobs, writer_done))?
@@ -708,8 +757,13 @@ impl Ssd {
             queued: HashSet::new(),
             to_writer: Some(to_writer),
             from_writer,
+            back,
             writer: Some(writer),
             writing: 0,
+            day: WrittenDay::new(Some(config.dir.join(day::FILE)), day::now()),
+            budget: config.write_budget,
+            log: config.log.clone(),
+            over_budget: false,
             to_readers: Some(to_readers),
             from_readers,
             readers,
@@ -732,9 +786,13 @@ impl Ssd {
     }
 
     /// What the level has done and holds.
-    pub(crate) fn counters(&self) -> SsdCounters {
+    pub(crate) fn counters(&mut self) -> SsdCounters {
+        let (day, hour) = self.day.sums(day::now());
         let store = self.shared.store();
         SsdCounters {
+            bytes_written_day: day,
+            bytes_written_hour: hour,
+            write_budget: self.budget.unwrap_or(0),
             store_pages: store.len() as u64,
             store_states: store.states() as u64,
             store_bytes: store.bytes(),
@@ -800,6 +858,15 @@ impl Ssd {
         parts: Vec<TransitPart>,
     ) {
         self.queued.insert((kind, hash));
+        // The day's budget is spent: the record comes back as one the writer could not write,
+        // so that its buffer goes where a failed write's goes and it is not tried again.
+        if self.spent() {
+            let done = WriteDone { kind, hash, parts, bytes: None, ns: 0, over_budget: true };
+            if self.back.send(done).is_ok() {
+                self.writing += 1;
+            }
+            return;
+        }
         let job = WriteJob { kind, hash, parent, depth, parts };
         match &self.to_writer {
             Some(writer) => match writer.send(job) {
@@ -808,6 +875,25 @@ impl Ssd {
             },
             None => self.refused(job),
         }
+    }
+
+    /// Tells the log `line`, a warning when `warn`.
+    pub(super) fn tell(&self, warn: bool, line: String) {
+        if let Some(log) = &self.log {
+            (log.0)(warn, line);
+        }
+    }
+
+    /// The most the level writes in a day, if it has a limit.
+    pub(super) fn budget(&self) -> Option<u64> {
+        self.budget
+    }
+
+    /// The day's write budget is spent ([`SsdConfig::write_budget`]): nothing more is written
+    /// until the oldest of what was written is a day old.
+    pub(super) fn spent(&mut self) -> bool {
+        let budget = self.budget;
+        budget.is_some_and(|budget| self.day.sums(day::now()).0 >= budget)
     }
 
     /// The writer is gone: a record that was for it is not written.
@@ -1095,11 +1181,28 @@ impl Ssd {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
+        // What it wrote counts against the day's budget of the next load too.
+        self.day.sync(day::now(), true);
     }
 }
 
 impl Drop for Ssd {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hourly_line_names_the_hour_the_day_and_the_whole() {
+        let line = pump::written_line(3 << 30, 1, 20 << 30, 100 << 30);
+        assert!(line.contains("3.00 GiB to SSD in the last hour"), "{line}");
+        assert!(line.contains("20.00 GiB in the last day"), "{line}");
+        assert!(line.contains("100.00 GiB since the start"), "{line}");
+        let line = pump::written_line(3 << 30, 4, 20 << 30, 100 << 30);
+        assert!(line.contains("3.00 GiB to SSD in the last 4 hours"), "{line}");
     }
 }

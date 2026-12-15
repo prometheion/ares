@@ -9,6 +9,10 @@
 //! The random reads are of 1 MiB at places spread over the file, from four
 //! threads at once: about the size of an expert that Flash-Next reads while it
 //! runs, and a queue the drive can serve in parallel.
+//!
+//! An NVMe drive's wear comes from its SMART / health log, where the check may
+//! read it: Linux gives that log to root alone (`CAP_SYS_ADMIN`). It is what
+//! `--cache-write-budget` spares.
 
 use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -36,6 +40,26 @@ pub struct Drive {
     pub sequential: Option<Rate>,
     pub random: Option<Rate>,
     pub error: Option<String>,
+    /// What the drive says of its wear, or why it could not be read.
+    pub wear: Option<Wear>,
+    pub wear_error: Option<String>,
+}
+
+/// An NVMe drive's SMART / health log (log page 2), as far as wear goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Wear {
+    /// The share of the drive's rated endurance used up, in percent; past 100 the drive is
+    /// beyond it.
+    pub used_percent: u8,
+    /// The spare blocks left, in percent, and the drive's threshold for them.
+    pub spare_percent: u8,
+    pub spare_threshold_percent: u8,
+    /// The bytes the host wrote and read over the drive's life.
+    pub written_bytes: u64,
+    pub read_bytes: u64,
+    pub power_on_hours: u64,
+    /// The drive's critical warning bits; 0: none.
+    pub critical_warning: u8,
 }
 
 /// What one read test gave.
@@ -82,7 +106,14 @@ pub fn test(dir: &Path, file: Option<&Path>, amount: Amount) -> Drive {
         sequential: None,
         random: None,
         error: None,
+        wear: None,
+        wear_error: None,
     };
+    match device.as_deref().map(wear) {
+        Some(Ok(wear)) => drive.wear = Some(wear),
+        Some(Err(why)) => drive.wear_error = Some(why),
+        None => {}
+    }
     let Some(file) = file else {
         drive.error = Some("no model file to read".into());
         return drive;
@@ -146,6 +177,107 @@ fn block_device(source: &str) -> Option<String> {
         return Some(parent.file_name()?.to_string_lossy().into_owned());
     }
     Some(name)
+}
+
+/// `struct nvme_passthru_cmd` of `linux/nvme_ioctl.h`.
+#[repr(C)]
+#[derive(Default)]
+struct NvmeCommand {
+    opcode: u8,
+    flags: u8,
+    rsvd1: u16,
+    nsid: u32,
+    cdw2: u32,
+    cdw3: u32,
+    metadata: u64,
+    addr: u64,
+    metadata_len: u32,
+    data_len: u32,
+    cdw10: u32,
+    cdw11: u32,
+    cdw12: u32,
+    cdw13: u32,
+    cdw14: u32,
+    cdw15: u32,
+    timeout_ms: u32,
+    result: u32,
+}
+
+/// `NVME_IOCTL_ADMIN_CMD`: `_IOWR('N', 0x41, struct nvme_admin_cmd)`.
+const NVME_IOCTL_ADMIN_CMD: libc::c_ulong =
+    (3 << 30) | ((std::mem::size_of::<NvmeCommand>() as libc::c_ulong) << 16) | (0x4e << 8) | 0x41;
+/// Get Log Page, and the page of SMART / health information, 512 bytes.
+const GET_LOG_PAGE: u8 = 0x02;
+const HEALTH_LOG: u32 = 0x02;
+const HEALTH_LOG_BYTES: usize = 512;
+
+/// The wear of the NVMe drive `device` (`nvme0n1`), from its health log: asked of its
+/// controller (`/dev/nvme0`), else of the namespace.
+fn wear(device: &str) -> Result<Wear, String> {
+    if !device.starts_with("nvme") {
+        return Err("read from NVMe drives only".into());
+    }
+    let controller = std::fs::canonicalize(format!("/sys/block/{device}/device"))
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with("nvme") && !name.starts_with("nvme-subsys"));
+    let mut last = String::new();
+    for path in controller.iter().chain(std::iter::once(&device.to_owned())) {
+        let path = format!("/dev/{path}");
+        match health_log(&path) {
+            Ok(log) => return Ok(parse_health(&log)),
+            Err(e) => last = format!("{path}: {e}"),
+        }
+    }
+    let root = if last.contains("ermission") || last.contains("not permitted") {
+        " (Linux gives the health log to root alone)"
+    } else {
+        ""
+    };
+    Err(format!("{last}{root}"))
+}
+
+fn health_log(path: &str) -> std::io::Result<[u8; HEALTH_LOG_BYTES]> {
+    let file = File::open(path)?;
+    let mut log = [0u8; HEALTH_LOG_BYTES];
+    let dwords = (HEALTH_LOG_BYTES / 4 - 1) as u32;
+    let mut command = NvmeCommand {
+        opcode: GET_LOG_PAGE,
+        nsid: u32::MAX,
+        addr: log.as_mut_ptr() as u64,
+        data_len: HEALTH_LOG_BYTES as u32,
+        cdw10: (dwords << 16) | HEALTH_LOG,
+        ..NvmeCommand::default()
+    };
+    // SAFETY: the command names `log`, which lives through the call and is `data_len` bytes
+    // long, for the kernel to fill; `command` lives through the call too.
+    let done = unsafe {
+        libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&file), NVME_IOCTL_ADMIN_CMD as _, &mut command)
+    };
+    match done {
+        0 => Ok(log),
+        e if e < 0 => Err(std::io::Error::last_os_error()),
+        status => Err(std::io::Error::other(format!("the drive answered status {status:#x}"))),
+    }
+}
+
+/// The fields of a health log that say how worn the drive is (NVM Express base specification,
+/// "SMART / Health Information"): data units are thousands of 512-byte units.
+fn parse_health(log: &[u8; HEALTH_LOG_BYTES]) -> Wear {
+    let wide = |at: usize| {
+        let bytes: [u8; 16] = log[at..at + 16].try_into().expect("16 bytes");
+        u128::from_le_bytes(bytes)
+    };
+    let narrow = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+    Wear {
+        critical_warning: log[0],
+        spare_percent: log[3],
+        spare_threshold_percent: log[4],
+        used_percent: log[5],
+        read_bytes: narrow(wide(32).saturating_mul(512_000)),
+        written_bytes: narrow(wide(48).saturating_mul(512_000)),
+        power_on_hours: narrow(wide(128)),
+    }
 }
 
 /// A buffer whose start meets the alignment of direct I/O.
@@ -262,6 +394,34 @@ fn rate(bytes: u64, block: usize, threads: u32, seconds: f64) -> Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_health_log_says_how_worn_the_drive_is() {
+        assert_eq!(std::mem::size_of::<NvmeCommand>(), 72);
+        assert_eq!(NVME_IOCTL_ADMIN_CMD, 0xc048_4e41);
+        let mut log = [0u8; HEALTH_LOG_BYTES];
+        log[3] = 100;
+        log[4] = 10;
+        log[5] = 7;
+        // 40 000 000 data units written: 20.48 TB; 1234 hours.
+        log[48..52].copy_from_slice(&40_000_000u32.to_le_bytes());
+        log[32..36].copy_from_slice(&80_000_000u32.to_le_bytes());
+        log[128..130].copy_from_slice(&1234u16.to_le_bytes());
+        let worn = parse_health(&log);
+        assert_eq!(
+            worn,
+            Wear {
+                used_percent: 7,
+                spare_percent: 100,
+                spare_threshold_percent: 10,
+                written_bytes: 20_480_000_000_000,
+                read_bytes: 40_960_000_000_000,
+                power_on_hours: 1234,
+                critical_warning: 0,
+            }
+        );
+        assert!(wear("sda").unwrap_err().contains("NVMe"));
+    }
 
     #[test]
     fn the_longest_mount_point_holds_a_path() {

@@ -99,6 +99,9 @@ pub struct SyntheticConfig {
     /// rows between pieces ([`Model::pauses_wide_steps`]); the executor plays
     /// the pauses (`HostExecutor::with_pauses`).
     pub pauses_wide_steps: bool,
+    /// Whether the model says that such a step reads weights from the drive
+    /// ([`Model::passes_read_the_drive`]).
+    pub passes_read_the_drive: bool,
     /// For a layer split: how many layers each device holds. Empty: even.
     pub layers_per_device: Vec<u32>,
     /// For a tensor split: each device's share of the rows of every block, as
@@ -180,6 +183,7 @@ impl SyntheticConfig {
             own_rows: 0,
             inner_saves: false,
             pauses_wide_steps: false,
+            passes_read_the_drive: false,
             layers_per_device: Vec::new(),
             tensor_shares: Vec::new(),
             state_bytes_per_cell: 0,
@@ -670,6 +674,10 @@ impl Model for SyntheticModel {
 
     fn pauses_wide_steps(&self) -> bool {
         self.config.pauses_wide_steps
+    }
+
+    fn passes_read_the_drive(&self) -> bool {
+        self.config.passes_read_the_drive
     }
 
     fn own_rows(&self) -> u32 {

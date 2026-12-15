@@ -279,6 +279,33 @@ impl<D: SlotDevice> ExpertStore<D> {
             && !self.transit.is_busy()
     }
 
+    /// What keeps the tier from giving pieces up now, in words, or `None` when nothing does: a
+    /// step that runs, or what reads or writes its memory ([`ExpertStore::shrink_ram`]). For the
+    /// log line of a tier that gave K and V beyond VRAM nothing (#258).
+    pub fn ram_held_by(&self) -> Option<String> {
+        if self.in_step {
+            return Some("a step runs".to_owned());
+        }
+        let mut held = Vec::new();
+        if !self.reads.is_empty() {
+            held.push(format!("{} read(s) from the file", self.reads.len()));
+        }
+        let ops: usize = self.device_ops.iter().flatten().map(|queue| queue.len()).sum();
+        if ops > 0 {
+            held.push(format!("{ops} copy(ies) to or from a device"));
+        }
+        if let Some((open, promoting)) = self.cpu_busy() {
+            held.push(format!("{open} job(s) of the CPU, {promoting} promotion(s)"));
+        }
+        if self.transit.is_busy() {
+            held.push(format!("transit: {}", self.transit.busy_text()));
+        }
+        if self.pieces.at_floor {
+            held.push("no piece it can give".to_owned());
+        }
+        (!held.is_empty()).then(|| held.join(", "))
+    }
+
     /// Gives up pieces until the tier holds no more than its target, if no
     /// step runs and nothing touches the tier's memory; waits up to `wait`
     /// for what is on its way. Returns the pieces given up; they wait in

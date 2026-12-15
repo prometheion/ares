@@ -77,3 +77,20 @@ ARES_KERNEL ares_rms_norm_f32(const float* x, const float* weight, float* y, uin
         yr[i] = xr[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
     }
 }
+
+// dst[i] = src[i] for the n bytes at src, by the cores: src may be page-locked host memory
+// mapped for the device, which the loads read over the link, so the copy does not queue at the
+// link's copy engine behind other streams' copies. Words of 16 bytes where both addresses
+// allow, single bytes for the rest. A grid-stride loop: any grid copies all of it.
+ARES_KERNEL ares_copy_bytes(unsigned char* dst, const unsigned char* src, unsigned long long n) {
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    const unsigned long long first = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15) == 0;
+    const unsigned long long words = aligned ? n / 16 : 0;
+    for (unsigned long long i = first; i < words; i += stride) {
+        reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    }
+    for (unsigned long long i = words * 16 + first; i < n; i += stride) {
+        dst[i] = src[i];
+    }
+}
