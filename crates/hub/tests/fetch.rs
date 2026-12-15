@@ -422,6 +422,7 @@ fn an_outage_too_long_ends_it_and_says_what_is_kept() {
     // waits say nothing of patience left, while every wait of this one counts it down.
     let took = begun.elapsed();
     assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(!waits.is_empty(), "the outage made it wait");
     assert!(waits.iter().all(Option::is_some), "a wait that gives up after tries: {waits:?}");
     assert_eq!(said, Some((900 + 1300, 900 + 2500, dir.part(&SOURCE, &two))));
     // A part of an earlier start is waited for as well.

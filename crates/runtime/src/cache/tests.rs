@@ -1533,3 +1533,56 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
     assert_eq!(cache.free_places.remove(0), 2);
     assert_eq!(cache.free_places.iter().collect::<Vec<_>>(), [5]);
 }
+
+#[test]
+fn a_run_from_the_drive_ends_at_a_page_whose_parent_left_the_index() {
+    // The pages of a run come in one by one. A page that enters under a name the index no
+    // longer knows would count as the first of a chain and leave the page before it a leaf that
+    // can go while the page lives: the chain is cut (#260). The run ends at it instead.
+    let mut f = Following::new("parent-left");
+    let mut devices = Devices::default();
+    let tokens: Vec<u64> = (0..16).map(|t| 90_000 + t).collect();
+    let chain = f.cache.chain(&tokens);
+    let names = chain.hashes().to_vec();
+    let root = f.cache.root;
+    let mut held = Sequence::new();
+    held.append(&mut f.pool, 4 * u64::from(PER_PAGE)).unwrap();
+    let pages = held.pages().to_vec();
+    let mut come = |f: &mut Following, id: u64, index: usize, page: PageId| {
+        let parts = f.cache.ram_buffer().expect("a buffer");
+        f.cache.page_in(&mut f.pool, id, index, page.0, parts, true, None);
+    };
+
+    // With its parent in the index, a page enters.
+    let id = f
+        .cache
+        .ssd
+        .as_mut()
+        .unwrap()
+        .test_import(vec![(names[0], root, 1), (names[1], names[0], 2)]);
+    come(&mut f, id, 0, pages[0]);
+    come(&mut f, id, 1, pages[1]);
+    assert!(f.cache.index.page(names[0]).is_some() && f.cache.index.page(names[1]).is_some());
+    assert!(!f.cache.ssd.as_ref().unwrap().test_failed(id));
+
+    // Its parent gone from the index while the run was on its way: the run ends there, and
+    // the page is not in the index.
+    let id = f
+        .cache
+        .ssd
+        .as_mut()
+        .unwrap()
+        .test_import(vec![(names[2], names[1], 3), (names[3], names[2], 4)]);
+    come(&mut f, id, 0, pages[2]);
+    assert!(f.cache.index.page(names[2]).is_some());
+    held.release(&mut f.pool);
+    f.cache.evict(&mut f.pool, u32::MAX);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    assert!(f.cache.index.page(names[2]).is_none(), "the page the run follows left");
+    let mut again = Sequence::new();
+    again.append(&mut f.pool, u64::from(PER_PAGE)).unwrap();
+    come(&mut f, id, 1, again.pages()[0]);
+    assert!(f.cache.index.page(names[3]).is_none(), "it entered under a name nobody knows");
+    assert!(f.cache.ssd.as_ref().unwrap().test_failed(id));
+    again.release(&mut f.pool);
+}

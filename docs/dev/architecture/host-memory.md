@@ -50,6 +50,15 @@ The books count its bytes in neither elastic share (`PinnedRam::set_context_kept
 of running sequences, so the tier's allowance leaves them, and the cache's trim does not take
 them (`Cache::evict_far_unkept`); a running sequence that needs the room does (`Cache::give_way`).
 When the tier gives up pieces, its log line says how much the conversation holds (`shrink_line`).
+When a running sequence takes it, the model's log says how much of it the cache gives up and that
+the conversation's next turn reads its history again (`kept_given_line`).
+Far pages that a running sequence
+takes from the cache (`Cache::give_way`: the conversation kept above the tier, or an older one) are
+not written to the drive first: nothing there waits for the writer, as a running request waits
+for that memory (found in the #246 review: five 300-token texts at a hungry tier wrote no page,
+before the kept rule a trim after each request moved them into RAM, where the cleaner wrote them;
+an attempt to let far pages wait for the writer outside `give_way` wrote none either, so the
+loss is at `give_way`; a fix needs a copy of the kept pages made while the request runs).
 The cost on a tight `--ram` is more misses from the drive while it is kept. Where another program
 takes the machine's memory, the machine takes the tier and the prompt cache first; this K/V is
 given back only to a running sequence.

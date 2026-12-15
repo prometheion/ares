@@ -1044,6 +1044,37 @@ impl Ssd {
         Some((hash, owner))
     }
 
+    /// A run of `pages` (name, the name it follows, number in the chain) as if a prompt had asked
+    /// for it, for tests that hand its pages in one by one. Returns the run's id.
+    #[cfg(test)]
+    pub(super) fn test_import(&mut self, pages: Vec<(ChainHash, ChainHash, u32)>) -> u64 {
+        let id = self.next_job;
+        self.jobs.push_back(Import {
+            id,
+            owner: Owner(u64::MAX - id),
+            pages,
+            state: None,
+            tail: None,
+            state_parts: None,
+            state_asked: false,
+            asked: 0,
+            outstanding: 0,
+            done: 0,
+            ready: BTreeMap::new(),
+            held: Sequence::new(),
+            failed: false,
+            alone: false,
+        });
+        self.next_job += 1;
+        id
+    }
+
+    /// Whether the run `id` is over because a page of it did not come ([`Cache::page_in`]).
+    #[cfg(test)]
+    pub(super) fn test_failed(&self, id: u64) -> bool {
+        self.jobs.iter().find(|job| job.id == id).is_some_and(|job| job.failed)
+    }
+
     /// The import of the run that ends at `last` was cut ([`Ssd::want`]).
     /// Runs that nobody looks for again are forgotten as more are cut.
     pub(super) fn cut(&mut self, last: Option<ChainHash>) {
