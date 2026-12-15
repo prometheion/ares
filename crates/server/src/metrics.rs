@@ -515,6 +515,12 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             stats.experts.ram_experts,
         ),
         (
+            "expert_outside_experts",
+            "gauge",
+            "Experts in neither VRAM nor the RAM tier now: a pick of one reads the drive",
+            stats.experts.outside_experts,
+        ),
+        (
             "expert_total_experts",
             "gauge",
             "The experts the model has over its layers: what the two gauges above are shares of",

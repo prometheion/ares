@@ -593,15 +593,16 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         flow.fold_wide();
         let (stats, ram_bytes, held) = {
             let mut feed = flow.lock_feed();
-            let held = self.layout.model_layers().fold((0, 0), |(vram, ram), at| {
+            let held = self.layout.model_layers().fold((0, 0, 0), |(vram, ram, out), at| {
                 let (in_vram, in_ram) = feed.store.held(at);
-                (vram + in_vram as u64, ram + in_ram as u64)
+                let outside = feed.store.outside(at) as u64;
+                (vram + in_vram as u64, ram + in_ram as u64, out + outside)
             });
             (feed.store.take_stats(), feed.store.ram_bytes().0, held)
         };
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.ram_tier_bytes = ram_bytes;
-        (totals.vram_experts, totals.ram_experts) = held;
+        (totals.vram_experts, totals.ram_experts, totals.outside_experts) = held;
         totals.total_experts =
             self.layout.model_layers().len() as u64 * self.config.experts().count as u64;
         totals.picks += stats.picks;

@@ -190,6 +190,15 @@ impl<D: SlotDevice> ExpertStore<D> {
         (self.vram.sets[layer].len(), self.ram.sets[layer].len())
     }
 
+    /// The experts of `layer` that neither VRAM nor the RAM tier holds: a pick of one reads
+    /// the drive (#248).
+    pub fn outside(&self, layer: usize) -> usize {
+        let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
+        (0..self.heat.layer(layer).len() as u32)
+            .filter(|e| !vram.contains(*e) && !ram.contains(*e))
+            .count()
+    }
+
     /// Whether no read from the file and no copy to or from a device is on
     /// its way: what a fill started has all arrived.
     pub fn is_quiet(&self) -> bool {
