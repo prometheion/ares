@@ -967,25 +967,12 @@ fn t2_picks_the_references_tokens_on_every_placement() {
     picks_on_every_placement("T2", &path, &Shape::dense_35b().tokens(40, 7), 12, 16, 0);
 }
 
-/// Every placement of the model at `path` (one device; two by layers, whole and in groups;
-/// two by tensors, whole and in groups) picks the reference's best or a near tie at every row
-/// of `prompt` in steps of `step` rows and of `written` tokens written after it, with room for
-/// draft windows of `window_rows` rows.
-fn picks_on_every_placement(
-    label: &str,
-    path: &Path,
-    prompt: &[u32],
-    written: usize,
-    step: u32,
-    window_rows: u32,
-) {
+/// The placements of the dense pipeline's tests: one device; two by layers, whole and in groups
+/// of eight rows; two by tensors, whole and in groups (where there are two devices), as (name,
+/// spread, ordinals, rows of a group).
+fn placements(label: &str) -> Vec<(&'static str, ares_model::dense::Spread, Vec<u32>, u32)> {
     use ares_cuda::{Device, Wait};
-    use ares_model::dense::{Dense, Options, Rows, Session, Spread, Wanted};
-    use ares_model::qwen4exp::Architecture;
-    let gguf = Gguf::open(path).unwrap();
-    let config = Config::from_gguf(&gguf).unwrap();
-    let weights = Weights::load(&gguf, &config).unwrap();
-    let reference = Reference::new(&config, &weights);
+    use ares_model::dense::Spread;
     let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
     if ares_cuda::device_count().unwrap_or(0) >= 2 {
         placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
@@ -998,55 +985,109 @@ fn picks_on_every_placement(
         ]);
         eprintln!("RES {label}: the two devices exchange by the route {route:?}");
     }
-    for (name, spread, ordinals, pipeline_rows) in placements {
-        let options = Options {
-            max_rows: 16,
-            logit_rows: 16,
-            window_rows,
-            pipeline_rows,
-            ..Options::default()
+    placements
+}
+
+/// The cells of a sequence in the sessions of [`session_picks`]: two pages.
+const SESSION_CELLS: u32 = 256;
+
+/// The CUDA devices of `ordinals`.
+fn cuda_devices(ordinals: &[u32]) -> Vec<ares_cuda::Device> {
+    use ares_cuda::{Device, Wait};
+    ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect()
+}
+
+/// The picks of the model at `path` placed as `spread` on `devices` (prompts handed over in
+/// groups of `pipeline_rows` rows) through the executor (`dense::Session`, one sequence): every
+/// row of `prompt` in steps of `step` rows and `written` tokens written after it, with room for
+/// draft windows of `window_rows` rows; with the K and V of the pages from `near` on in
+/// page-locked host memory (`None`: every page in VRAM). Returns the picks and the text written.
+#[allow(clippy::too_many_arguments)]
+fn session_picks<D: ares_gpu::GpuDevice>(
+    path: &Path,
+    (spread, devices, pipeline_rows): (&ares_model::dense::Spread, Vec<D>, u32),
+    prompt: &[u32],
+    written: usize,
+    step: u32,
+    window_rows: u32,
+    near: Option<u32>,
+) -> (Vec<u32>, Vec<u32>)
+where
+    D::Gpu: ares_runtime::Backend,
+{
+    use ares_model::dense::{Dense, Options, Rows, Session, Wanted};
+    use ares_model::qwen4exp::Architecture;
+    let options = Options {
+        max_rows: 16,
+        logit_rows: 16,
+        window_rows,
+        pipeline_rows,
+        // The session's pool: a sequence of two pages.
+        pool_pages: SESSION_CELLS / 128,
+        near_pages: near,
+        ..Options::default()
+    };
+    let tokenizer = common::model::byte_tokenizer(None);
+    let dense = Arc::new(
+        Dense::<Architecture>::new(
+            Gguf::open(path).unwrap(),
+            tokenizer,
+            "d",
+            spread,
+            options,
+            SESSION_CELLS,
+        )
+        .unwrap(),
+    );
+    let mut session = Session::start(dense, devices, 1, SESSION_CELLS, 256 << 20).unwrap();
+    let mut picks = Vec::new();
+    let step = step as usize;
+    for (i, chunk) in prompt.chunks(step).enumerate() {
+        let rows = Rows {
+            slot: 0,
+            position: (i * step) as u32,
+            tokens: chunk,
+            direct: true,
+            wanted: Wanted::All,
         };
-        let tokenizer = common::model::byte_tokenizer(None);
-        let dense = Arc::new(
-            Dense::<Architecture>::new(
-                Gguf::open(path).unwrap(),
-                tokenizer,
-                "d",
-                &spread,
-                options,
-                256,
-            )
-            .unwrap(),
-        );
-        let devices: Vec<Device> =
-            ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
-        let mut session = Session::start(dense, devices, 1, 256, 256 << 20).unwrap();
-        let mut picks = Vec::new();
-        let step = step as usize;
-        for (i, chunk) in prompt.chunks(step).enumerate() {
-            let rows = Rows {
-                slot: 0,
-                position: (i * step) as u32,
-                tokens: chunk,
-                direct: true,
-                wanted: Wanted::All,
-            };
-            picks.extend(session.step(&[rows]).unwrap().iter().map(|p| p.token));
-        }
-        let mut text = prompt.to_vec();
-        text.push(*picks.last().unwrap());
-        while text.len() < prompt.len() + written {
-            let rows = Rows {
-                slot: 0,
-                position: (text.len() - 1) as u32,
-                tokens: &text[text.len() - 1..],
-                direct: true,
-                wanted: Wanted::Last,
-            };
-            let pick = session.step(&[rows]).unwrap()[0].token;
-            picks.push(pick);
-            text.push(pick);
-        }
+        picks.extend(session.step(&[rows]).unwrap().iter().map(|p| p.token));
+    }
+    let mut text = prompt.to_vec();
+    text.push(*picks.last().unwrap());
+    while text.len() < prompt.len() + written {
+        let rows = Rows {
+            slot: 0,
+            position: (text.len() - 1) as u32,
+            tokens: &text[text.len() - 1..],
+            direct: true,
+            wanted: Wanted::Last,
+        };
+        let pick = session.step(&[rows]).unwrap()[0].token;
+        picks.push(pick);
+        text.push(pick);
+    }
+    (picks, text)
+}
+
+/// Every placement of the model at `path` (one device; two by layers, whole and in groups;
+/// two by tensors, whole and in groups) picks the reference's best or a near tie at every row
+/// of `prompt` in steps of `step` rows and of `written` tokens written after it, with room for
+/// draft windows of `window_rows` rows.
+fn picks_on_every_placement(
+    label: &str,
+    path: &Path,
+    prompt: &[u32],
+    written: usize,
+    step: u32,
+    window_rows: u32,
+) {
+    let gguf = Gguf::open(path).unwrap();
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    for (name, spread, ordinals, pipeline_rows) in placements(label) {
+        let placed = (&spread, cuda_devices(&ordinals), pipeline_rows);
+        let (picks, text) = session_picks(path, placed, prompt, written, step, window_rows, None);
         // Every pick against the reference's logits of its row, along the text written.
         let window =
             reference.window(&SequenceState::new(&config), &text[..text.len() - 1], LogitRows::All);
@@ -1063,4 +1104,59 @@ fn picks_on_every_placement(
         );
         assert!(worst < 0.13, "{label} {name}: a pick {worst:.3} of the RMS behind the best");
     }
+}
+
+/// K and V in RAM for the dense pipeline (Q9 of `docs/dev/architecture/pipelines.md`): the dense
+/// Qwen4 with the K and V of its second page in page-locked host memory (`Options::near_pages`
+/// of 1, the far pools of `blocks/far.rs` locked before each step by `Model::before_step`) picks
+/// the same tokens as with every page in VRAM, bit for bit, on every placement ([`placements`]),
+/// at every row of a prompt of 160 tokens and of 30 written after it: the rows from cell 128 on
+/// write their K and V there and every row from there reads them, past the indexer's dense limit
+/// of 131 cells from the device-made lists. The attention reads the same bytes from either pool.
+/// The made-up model's MTP block follows the rows into its own far pool.
+#[test]
+fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_every_placement() {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+        return;
+    }
+    let model = dense_at_kernel_sizes(11);
+    let path = dir().join("q4d-dense-far.gguf");
+    std::fs::write(&path, model.bytes()).unwrap();
+    let prompt = model.shape.tokens(160, 13);
+    for (name, spread, ordinals, pipeline_rows) in placements("T1 far") {
+        let placed = || (&spread, cuda_devices(&ordinals), pipeline_rows);
+        let (vram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, None);
+        let (ram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, Some(1));
+        let first = vram.iter().zip(&ram).position(|(a, b)| a != b);
+        eprintln!(
+            "RES dense Qwen4 T1 {name}: {} picks with the K and V of page 1 in RAM, the first \
+             that differs from all in VRAM at {first:?}",
+            ram.len()
+        );
+        assert_eq!(vram, ram, "{name}: K and V in RAM changed a pick");
+    }
+}
+
+/// [`the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_every_placement`] on one
+/// Vulkan device: the far pools of `blocks/far.rs` in host memory the device imports, read by
+/// the attention's shaders.
+#[test]
+fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_vulkan() {
+    use ares_model::dense::Spread;
+    let Some(device) = common::gpu::vulkan() else { return };
+    let model = dense_at_kernel_sizes(11);
+    let path = dir().join("q4d-dense-far-vulkan.gguf");
+    std::fs::write(&path, model.bytes()).unwrap();
+    let prompt = model.shape.tokens(160, 13);
+    let placed = || (&Spread::Single, vec![device.clone()], 0);
+    let (vram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, None);
+    let (ram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, Some(1));
+    let first = vram.iter().zip(&ram).position(|(a, b)| a != b);
+    eprintln!(
+        "RES dense Qwen4 T1 on Vulkan: {} picks with the K and V of page 1 in RAM, the first \
+         that differs from all in VRAM at {first:?}",
+        ram.len()
+    );
+    assert_eq!(vram, ram, "K and V in RAM changed a pick on Vulkan");
 }
