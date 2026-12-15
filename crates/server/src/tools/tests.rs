@@ -702,3 +702,99 @@ fn calls_written_by_a_published_template_are_read_back() {
         assert_eq!((got.calls[1].1.as_str(), got.calls[1].2.as_str()), ("now", "{}"), "{name}");
     }
 }
+
+/// A call of the JSON form without its marker, bare or in a code fence.
+const BARE: &str = "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Köln\", \"days\": 3}}";
+
+fn every_cut(text: &str) -> Vec<usize> {
+    (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect()
+}
+
+/// Sorted the same however the text is cut; returns it.
+fn json_drift(text: &str, parallel: bool) -> (Sorted, usize) {
+    let whole = json_sorted_in(text, &[], parallel);
+    assert_eq!(json_sorted_in(text, &every_cut(text), parallel), whole, "{text:?} cut everywhere");
+    for step in [2, 3, 5, 11] {
+        let cuts: Vec<usize> = every_cut(text).into_iter().step_by(step).collect();
+        assert_eq!(json_sorted_in(text, &cuts, parallel), whole, "{text:?} every {step}");
+    }
+    whole
+}
+
+#[test]
+fn a_json_call_without_its_marker_is_read_back_when_it_ends_the_reply() {
+    let args = "{\"city\":\"Köln\",\"days\":3}";
+    for text in [
+        BARE.to_owned(),
+        format!("Let me check.\n\n{BARE}"),
+        format!("Let me check.\n\n{BARE}\n"),
+        format!("Let me check.\n\n```json\n{BARE}\n```"),
+        format!("Let me check.\n```\n{BARE}\n```\n"),
+        // The spacing the model writes is its own.
+        "{ \"name\" :\"get_weather\",\"arguments\":{\"city\": \"Köln\", \"days\": 3}}".to_owned(),
+    ] {
+        let (got, unread) = json_drift(&text, true);
+        assert_eq!(calls(&got), [call("get_weather", args)], "{text:?}");
+        assert_eq!(unread, 0, "{text:?}");
+        let before = if text.starts_with("Let me") { "Let me check." } else { "" };
+        assert_eq!(got.content, before, "{text:?}");
+    }
+    // Calls in a row, when the request allows several.
+    let two = format!("{BARE}\n{{\"name\": \"now\", \"arguments\": {{}}}}");
+    let (got, _) = json_drift(&two, true);
+    assert_eq!(calls(&got), [call("get_weather", args), call("now", "{}")]);
+    let (got, unread) = json_drift(&two, false);
+    assert_eq!((got.calls.len(), got.content.as_str(), unread), (0, two.as_str(), 1));
+}
+
+#[test]
+fn a_json_object_that_is_no_call_stays_text() {
+    for text in [
+        // An example inside an explanation.
+        format!("You call it like this: {BARE} and that is all."),
+        format!("Like this:\n```json\n{BARE}\n```\nThat is all."),
+        // A fence that is not closed, or text after the object.
+        format!("```json\n{BARE}\n"),
+        format!("{BARE} and then"),
+        // A tool nobody offered, other keys, the keys in another order.
+        "{\"name\": \"nothing\", \"arguments\": {}}".to_owned(),
+        "{\"name\": \"now\", \"arguments\": {}, \"id\": 1}".to_owned(),
+        "{\"arguments\": {}, \"name\": \"now\"}".to_owned(),
+        // Arguments that are not the tool's: an unknown key, a wrong kind,
+        // not an object, cut by the end.
+        "{\"name\": \"get_weather\", \"arguments\": {\"zip\": 1}}".to_owned(),
+        "{\"name\": \"get_weather\", \"arguments\": {\"days\": \"three\"}}".to_owned(),
+        "{\"name\": \"now\", \"arguments\": null}".to_owned(),
+        "{\"name\": \"now\", \"arguments\": \"{}\"}".to_owned(),
+        BARE[..BARE.len() - 3].to_owned(),
+        // Braces that are code.
+        "fn main() { println!(\"{}\", 1); }".to_owned(),
+        "{\"name\": \"get_weather\"".to_owned(),
+        "{\"na".to_owned(),
+        "{".to_owned(),
+    ] {
+        let (got, _) = json_drift(&text, true);
+        assert_eq!((got.calls.len(), got.content.as_str()), (0, text.as_str()), "{text:?}");
+    }
+    // What was the marker's stays the marker's.
+    let (got, unread) = json_drift(HERMES, true);
+    assert_eq!((got.calls.len(), unread), (2, 0));
+}
+
+#[test]
+fn a_reply_that_read_a_json_object_as_text_counts_it_unread() {
+    let (_, unread) = json_drift(&format!("Example: {BARE} done."), true);
+    assert_eq!(unread, 1);
+    // Plain braces are not an object that opens a call.
+    let (_, unread) = json_drift("a { b } c", true);
+    assert_eq!(unread, 0);
+}
+
+#[test]
+fn the_tagged_form_has_no_json_drift() {
+    let mut splitter = splitter();
+    let mut sorted = Sorted::default();
+    sorted.take(splitter.push(BARE));
+    sorted.take(splitter.finish());
+    assert_eq!((sorted.calls.len(), sorted.content.as_str()), (0, BARE));
+}

@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use ares_api::{Json, ToolFormat};
 use ares_grammar::calls::ValueTypes;
 
-use super::recover::Drift;
+use super::recover::{Drift, JsonDrift, Opening};
 use crate::sorter::{is_space, partial_suffix};
 
 /// What a splitter found in a piece of the answer.
@@ -84,11 +84,18 @@ pub(crate) struct CallSplitter {
     /// The form of a call that has drifted from the format, if the format
     /// has one.
     drift: Option<Drift>,
+    /// The same for the form with one JSON object.
+    json_drift: Option<JsonDrift>,
     /// The text of the opening and the name of a drifted call being read,
     /// and the name.
     drifted: (String, String),
     /// How many times the model opened a call that was not read as one.
     unread: usize,
+    /// Whether the text held as calls of the JSON form began in a code fence.
+    fenced: bool,
+    /// Whether a request that allows one call met several in a row without
+    /// their markers: the rest of the reply is read for none.
+    json_off: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +116,10 @@ enum State {
     /// In a call that drifted from the format, of the tool of this name: it
     /// is read whole, then told.
     Drifted,
+    /// In text that may be calls of the form with one JSON object, written
+    /// without their marker: it is held from the first brace and decided
+    /// whole, calls or content.
+    JsonDrifted,
     /// In the arguments of a call whose format writes them as one JSON
     /// object: `depth` is how many brackets are open (none before the
     /// object starts), `in_string` and `escaped` where the last text ended.
@@ -140,6 +151,7 @@ impl CallSplitter {
     ) -> Self {
         Self {
             drift: Drift::of(&format),
+            json_drift: JsonDrift::of(&format),
             drifted: (String::new(), String::new()),
             format,
             tools,
@@ -153,6 +165,8 @@ impl CallSplitter {
             arguments: 0,
             finished: false,
             unread: 0,
+            fenced: false,
+            json_off: false,
         }
     }
 
@@ -232,6 +246,7 @@ impl CallSplitter {
             State::Json => self.json(parts),
             State::Either(kinds) => self.either(parts, kinds),
             State::Drifted => self.drifted(parts),
+            State::JsonDrifted => self.json_drifted(parts),
             State::Object { depth, in_string, escaped } => {
                 self.object(parts, depth, in_string, escaped)
             }
@@ -251,6 +266,12 @@ impl CallSplitter {
             && trigger_at.is_none_or(|trigger_at| at < trigger_at)
         {
             return self.drift_opened(parts, at, opener);
+        }
+        let json_at = self.json_opening();
+        if let Some(at) = json_at
+            && trigger_at.is_none_or(|trigger_at| at < trigger_at)
+        {
+            return self.json_opened(parts, at);
         }
         if let Some(at) = trigger_at {
             // The white space before a call is the template's.
@@ -272,12 +293,150 @@ impl CallSplitter {
         // The end may be the start of the trigger, or of a drifted call,
         // after white space that would then be the layout before a call.
         let held = partial_suffix(&self.buffer, trigger)
-            .max(opener.as_deref().map_or(0, |opener| partial_suffix(&self.buffer, opener)));
+            .max(opener.as_deref().map_or(0, |opener| partial_suffix(&self.buffer, opener)))
+            .max(self.fence_tail());
         let text = &self.buffer[..self.buffer.len() - held];
         let ready = text.trim_end_matches(is_space).len();
         Self::content(parts, &self.buffer[..ready]);
         self.buffer.drain(..ready);
         false
+    }
+
+    /// How much of the end of the buffer may be the code fence a call of the
+    /// JSON form written without its marker stands in (` ```json `, and the
+    /// white space after it): held back until the brace of the object shows
+    /// whether it is one.
+    fn fence_tail(&self) -> usize {
+        if self.json_drift.is_none() || self.calls > 0 || self.json_off {
+            return 0;
+        }
+        let Some(at) = self.buffer.rfind("```") else {
+            return partial_suffix(&self.buffer, "```");
+        };
+        let rest = &self.buffer[at + 3..];
+        let core = rest.trim_end_matches(is_space);
+        let blank_after = core.len() < rest.len();
+        let fits = "json".starts_with(core) && (!blank_after || core.is_empty() || core == "json");
+        if fits { self.buffer.len() - at } else { 0 }
+    }
+
+    /// Where a call of the JSON form written without its marker may begin in
+    /// the buffer: the first brace that opens an object with the key of the
+    /// name and the name of a tool (or may still become that), when no call
+    /// has come yet.
+    fn json_opening(&self) -> Option<usize> {
+        let drift = self.json_drift.as_ref().filter(|_| self.calls == 0 && !self.json_off)?;
+        self.buffer.match_indices('{').find_map(|(at, _)| match drift.opening(&self.buffer[at..]) {
+            Opening::Call(name) if self.tools.contains_key(&name) => Some(at),
+            Opening::Maybe => Some(at),
+            Opening::Call(_) | Opening::No => None,
+        })
+    }
+
+    /// An object that may be a call stands at `at` of the buffer: the text
+    /// before it, but for the white space and the code fence a call is written
+    /// in, goes out, and the rest is held until it is decided.
+    fn json_opened(&mut self, parts: &mut Vec<Part>, at: usize) -> bool {
+        let before = &self.buffer[..at];
+        let fence = before.trim_end_matches(is_space);
+        let fence = fence.strip_suffix("json").unwrap_or(fence);
+        let fenced = fence.ends_with("```");
+        let text = if fenced { &fence[..fence.len() - 3] } else { before };
+        let text = text.trim_end_matches(is_space);
+        self.layout = self.buffer[text.len()..at].to_owned();
+        Self::content(parts, text);
+        self.buffer.drain(..at);
+        self.state = State::JsonDrifted;
+        // The fence that opened the object is only a fence when it closes too.
+        self.fenced = fenced;
+        true
+    }
+
+    /// Calls of the JSON form without their marker, as far as the text is
+    /// one: every object an acceptable call, with nothing between them and
+    /// after the last but white space and the fence that closes the one that
+    /// opened. Held until the reply ends when it is; content as soon as it is
+    /// not.
+    fn json_drifted(&mut self, parts: &mut Vec<Part>) -> bool {
+        match self.judge_json() {
+            Judged::Wait => false,
+            Judged::Calls(calls) => {
+                for (name, arguments) in calls {
+                    let index = self.calls;
+                    self.calls += 1;
+                    parts.push(Part::Call { index, id: format!("{}{index}", self.id), name });
+                    self.fragment(parts, &serde_json::to_string(&arguments).expect("JSON"));
+                }
+                self.layout.clear();
+                self.buffer.clear();
+                self.state = State::Text;
+                false
+            }
+            judged @ (Judged::Text | Judged::Several) => {
+                // Not calls: the text is content, read again from the next
+                // brace; for a request that allows one call, not again.
+                // Text that only began like a call (a brace and a key) is no call
+                // the model failed to write.
+                let drift = self.json_drift.as_ref().expect("a drifted call has a form");
+                let looked = matches!(drift.opening(&self.buffer),
+                    Opening::Call(name) if self.tools.contains_key(&name));
+                self.unread += usize::from(looked);
+                self.json_off |= matches!(judged, Judged::Several);
+                Self::content(parts, &std::mem::take(&mut self.layout));
+                let next = self.buffer[1..].find('{').map_or(self.buffer.len(), |at| at + 1);
+                Self::content(parts, &self.buffer[..next]);
+                self.buffer.drain(..next);
+                self.state = State::Text;
+                true
+            }
+        }
+    }
+
+    /// What the text held from the first brace comes to.
+    fn judge_json(&self) -> Judged {
+        let drift = self.json_drift.as_ref().expect("a drifted call has a form");
+        // The end of the text decides what is not yet decided.
+        let undecided = if self.finished { Judged::Text } else { Judged::Wait };
+        let mut calls = Vec::new();
+        let (mut at, mut fence_closed) = (0, false);
+        loop {
+            let rest = &self.buffer[at..];
+            let trimmed = rest.trim_start_matches(is_space);
+            at += rest.len() - trimmed.len();
+            if trimmed.is_empty() {
+                let done = !calls.is_empty() && (!self.fenced || fence_closed);
+                return match (self.finished, done) {
+                    (false, _) => Judged::Wait,
+                    (true, true) if self.parallel || calls.len() == 1 => Judged::Calls(calls),
+                    (true, true) => Judged::Several,
+                    (true, false) => Judged::Text,
+                };
+            }
+            if trimmed.starts_with('{') && !fence_closed {
+                match drift.opening(trimmed) {
+                    Opening::Call(name) if self.tools.contains_key(&name) => {}
+                    Opening::Maybe => return undecided,
+                    Opening::Call(_) | Opening::No => return Judged::Text,
+                }
+                let Some(len) = JsonDrift::object_end(trimmed) else { return undecided };
+                match drift.call(&self.tools, &trimmed[..len]) {
+                    Some(call) => calls.push(call),
+                    None => return Judged::Text,
+                }
+                at += len;
+            } else if self.fenced && !calls.is_empty() && !fence_closed {
+                if trimmed.starts_with("```") {
+                    at += 3;
+                    fence_closed = true;
+                } else if "```".starts_with(trimmed) {
+                    return undecided;
+                } else {
+                    return Judged::Text;
+                }
+            } else {
+                return Judged::Text;
+            }
+        }
     }
 
     /// The text after the one call a reply may have: content, but for the
@@ -616,6 +775,18 @@ impl CallSplitter {
         self.state = State::Arguments;
         true
     }
+}
+
+/// What text held as calls of the JSON form without their marker is.
+enum Judged {
+    /// Not decided yet.
+    Wait,
+    /// The calls it holds.
+    Calls(Vec<(String, Json)>),
+    /// Text.
+    Text,
+    /// Calls, and a request that allows one: text, and no more calls to read.
+    Several,
 }
 
 /// Whether a text starts with a piece, white space in the piece standing for

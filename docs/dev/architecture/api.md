@@ -555,6 +555,24 @@ can be no call (an opener in prose followed by words goes out at once). With
 `parallel_tool_calls: false` the first call is the one; a later drifted or marked call is content.
 The drifted form's pieces are the format's own without white space (`Drift::of`).
 
+**A JSON call without its marker** (the form with one JSON object, `JsonDrift` in `tools/recover.rs`).
+A model whose template writes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` now and
+then writes the object alone, bare or in a code fence. Where no rule binds, `CallSplitter` holds the
+text from a brace that opens an object whose first key is the name's and whose name is a tool of the
+request, and reads it back when everything from there to the end of the reply is calls:
+
+- each object has exactly the two keys of the format (any spacing), a tool of the request, and
+  arguments that are an object of that tool's schema (keys of its properties, once, the required
+  ones all there, each value of a kind the schema allows; no repairs);
+- between the objects and after the last only white space stands, and the fence that closes the one
+  they were opened in. An example inside an explanation, an object with text after it, a fence
+  that is not closed, an unknown tool or an object the end cut all stay text, byte for byte, and
+  count as unread (`ares_unread_tool_calls_total`).
+- With `parallel_tool_calls: false` several objects in a row are text.
+
+The text is held from the brace until decided (calls come out whole when the reply ends; text as
+soon as it can be no call), so a streamed call's arguments come in one fragment.
+
 ### Drafts under the tools' rule
 
 The text with drafts is the text without. A request with tools that may be called has a rule:

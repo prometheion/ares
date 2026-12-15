@@ -21,6 +21,8 @@
 //!
 //! Anything else stays text.
 
+use std::collections::HashMap;
+
 use ares_api::{Json, ToolFormat};
 use ares_grammar::calls::ValueTypes;
 
@@ -291,4 +293,152 @@ pub(crate) fn repaired(text: &str) -> Option<Json> {
         out.push(close);
     }
     serde_json::from_str(&out).ok()
+}
+
+/// A call of the form with one JSON object, written without its marker.
+///
+/// A model whose template writes `<tool_call>{"name": ..., "arguments": {...}}
+/// </tool_call>` now and then writes the object alone, bare or in a code
+/// fence. It is read back as a call when the text from its opening to the end
+/// of the reply is calls and nothing else (an example in the middle of an
+/// explanation is not one), each an object of exactly the two keys of the
+/// format: the name of a tool of the request, and its arguments as an object
+/// that is the tool's (keys of its schema, the required ones all there, each
+/// value of a kind the schema allows). Anything else stays text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JsonDrift {
+    name_key: String,
+    arguments_key: String,
+}
+
+/// What a text that starts with `{` may become.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// The start of a call's object, with the name of a tool.
+    Call(String),
+    /// Too short to tell.
+    Maybe,
+    /// Not the start of one.
+    No,
+}
+
+impl JsonDrift {
+    /// The keys of the form `format` writes, or `None` for a format that does
+    /// not write one JSON object.
+    pub fn of(format: &ToolFormat) -> Option<Self> {
+        if !format.json_arguments() {
+            return None;
+        }
+        // `{"name": "` opens the object up to the name; `", "arguments": `
+        // follows the name.
+        let name_key = quoted_word(format.after_trigger())?;
+        let after_comma = format.name_close.split_once(',')?.1;
+        let arguments_key = quoted_word(after_comma)?;
+        (name_key != arguments_key).then_some(Self { name_key, arguments_key })
+    }
+
+    /// What `text`, which starts with `{`, may become: the opening of an
+    /// object whose first key is the name's, with the name of a tool.
+    pub fn opening(&self, text: &str) -> Opening {
+        let mut at = 1;
+        let skip = |at: &mut usize| *at += text[*at..].len() - text[*at..].trim_start_matches(is_space).len();
+        let expect = |at: &mut usize, piece: &str| -> Option<bool> {
+            let rest = &text[*at..];
+            if rest.starts_with(piece) {
+                *at += piece.len();
+                Some(true)
+            } else if piece.starts_with(rest) {
+                None
+            } else {
+                Some(false)
+            }
+        };
+        skip(&mut at);
+        for piece in [format!("\"{}\"", self.name_key), ":".to_owned()] {
+            match expect(&mut at, &piece) {
+                None => return Opening::Maybe,
+                Some(false) => return Opening::No,
+                Some(true) => skip(&mut at),
+            }
+        }
+        match expect(&mut at, "\"") {
+            None => return Opening::Maybe,
+            Some(false) => return Opening::No,
+            Some(true) => {}
+        }
+        let rest = &text[at..];
+        match rest.find('"') {
+            Some(end) if end > 0 && !rest[..end].contains(|c: char| c == '\\' || c.is_control()) => {
+                Opening::Call(rest[..end].to_owned())
+            }
+            Some(_) => Opening::No,
+            None if rest.contains(|c: char| c == '\\' || c.is_control()) => Opening::No,
+            None => Opening::Maybe,
+        }
+    }
+
+    /// The byte length of the JSON object `text` starts with, if it has ended.
+    pub fn object_end(text: &str) -> Option<usize> {
+        let (mut depth, mut in_string, mut escaped) = (0u32, false, false);
+        for (at, c) in text.char_indices() {
+            if in_string {
+                match (escaped, c) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => in_string = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The call `object` is: the name of the tool and its arguments, when the
+    /// object has exactly the keys of the form and the arguments are the
+    /// tool's.
+    pub fn call(&self, schemas: &HashMap<String, Json>, object: &str) -> Option<(String, Json)> {
+        let Json::Object(members) = serde_json::from_str::<Json>(object).ok()? else {
+            return None;
+        };
+        if members.len() != 2 {
+            return None;
+        }
+        let name = members.iter().find(|(key, _)| *key == self.name_key)?.1.as_str()?.to_owned();
+        let arguments = &members.iter().find(|(key, _)| *key == self.arguments_key)?.1;
+        let schema = schemas.get(&name)?;
+        let given = arguments.as_object()?;
+        let properties = schema.get("properties").and_then(Json::as_object).unwrap_or(&[]);
+        let known = |key: &str| properties.iter().any(|(name, _)| name == key);
+        let typed = given.iter().all(|(key, value)| {
+            known(key) && ValueTypes::of(Some(schema), key).allows(value)
+        });
+        let once = given.iter().enumerate().all(|(i, (key, _))| given[..i].iter().all(|(k, _)| k != key));
+        let required = schema.get("required").and_then(Json::as_array).unwrap_or(&[]);
+        let all_there = required
+            .iter()
+            .filter_map(Json::as_str)
+            .all(|name| given.iter().any(|(key, _)| key == name));
+        (typed && once && all_there).then(|| (name, arguments.clone()))
+    }
+}
+
+/// The word between the first pair of double quotes of `text`.
+fn quoted_word(text: &str) -> Option<String> {
+    let start = text.find('"')? + 1;
+    let len = text[start..].find('"')?;
+    let word = &text[start..start + len];
+    (!word.is_empty() && !word.contains(|c: char| c == '\\' || c.is_whitespace()))
+        .then(|| word.to_owned())
 }
