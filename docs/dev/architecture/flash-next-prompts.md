@@ -262,7 +262,12 @@ every other request waiting for seconds.
   - The last micro-batch's residual is copied to the own scratch, where the MTP block reads it at the
     next step's start, so no step after the pass reads the loan.
   - The widest pass is what every device's slots can lend for (`pass_span`, the model's
-    `max_rows`), at most `--batch-size` (32 768 by default).
+    `max_rows`), at most `--batch-size` (32 768 by default). A prompt longer than that is read in
+    the fewest passes of equal rows (`Conductor::limits`): 33 689 rows in two of 16 845, not
+    32 768 and 921. The pass of 921 rows brought every expert as a wide one does and held the
+    device for its CPU share (1.9 s of the prompt's 17.6 s on an RTX 4070), and the loan of the
+    wider pass evicted twice the experts (#304, #248;
+    `a_prompt_longer_than_a_pass_is_read_in_passes_of_equal_rows`).
 - *Interruptible.* Before every micro-batch but a step's first, the pass may **pause**
   (`DeviceModel::paused`, `StepOutput::paused`): when the engine was asked something since the
   conductor last took its commands (`StepContext::asks`, raised on every request and cancellation),
