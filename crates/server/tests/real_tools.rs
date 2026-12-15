@@ -567,15 +567,25 @@ async fn the_27b_calls_the_same_with_drafts_and_without() {
     let Some(path) = gpu::large() else { return };
     let served = Served::start_drafting(path).await;
     // The replies of the first two are a call from their first token: the
-    // rule binds all of them, and the drafts are the n-gram drafter's. The third
-    // thinks first, which the rule leaves free: there the request takes the
-    // drafts of the model's MTP block, up to the token that makes the rule
-    // bind.
-    let thinking = json!({"chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 600});
+    // rule binds all of them, and the drafts are the n-gram drafter's. The
+    // others think first, which the rule leaves free (a required call too,
+    // #142: its thinking rows carry only the ban of the end tokens): there the
+    // request takes the drafts of the model's MTP block, up to the token that
+    // makes the rule bind.
+    let thinking = |extra: Value| {
+        let mut body = json!({"chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 1500});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
     for (what, extra) in [
         ("auto", json!({})),
         ("required", json!({"tool_choice": "required"})),
-        ("auto, thinking", thinking),
+        ("auto, thinking", thinking(json!({}))),
+        ("required, thinking", thinking(json!({"tool_choice": "required"}))),
+        (
+            "named, thinking",
+            thinking(json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}})),
+        ),
     ] {
         let body = request(WEATHER, extra);
         let before = served.drafts();
@@ -605,7 +615,12 @@ async fn the_27b_calls_the_same_with_drafts_and_without() {
         );
         if what.contains("thinking") {
             assert!(!reply.reasoning.is_empty(), "{what}: the 27B did not think: {reply:?}");
-            assert!(own.1 > 0, "{what}: no draft of the MTP block was accepted in the thinking");
+            // The chain runs in the thinking whatever the rule is (#142); how
+            // many of its drafts the model takes is its business.
+            assert!(own.0 > 0, "{what}: no draft of the MTP block was verified in the thinking");
+            if what == "auto, thinking" {
+                assert!(own.1 > 0, "{what}: no draft of the MTP block was accepted");
+            }
         }
         assert_eq!(without.hash, reply.hash, "{what}: the tokens with drafts are those without");
         assert_eq!(without, reply, "{what}");

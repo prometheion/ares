@@ -48,13 +48,12 @@ enum Rule {
 /// does not end in its reasoning with no answer after it.
 ///
 /// The rows of the reasoning are free (the reply asks the model for drafts
-/// there) for a structure without an interrupt or with a trigger, as they
-/// were before such a reply was kept from ending; their mask of every token
-/// but the end becomes bans of the end tokens in the sampler. A structure
-/// with an interrupt and no trigger (`tool_choice` `required` or a named
-/// tool) keeps its thinking rows bound, and takes the n-gram drafter's drafts
-/// there alone, until an A/B decides whether the model's drafts pay in its
-/// thinking.
+/// there) whatever the structure: their mask of every token but the end
+/// becomes bans of the end tokens in the sampler, and the window ends at the
+/// closing tag or at the interrupt, where the grammar binds. (A structure with
+/// an interrupt and no trigger, `tool_choice` `required` or a named tool, kept
+/// its thinking rows bound until #142's A/B: the chain runs there at 0.58-0.61
+/// accepted a token against 0.19-0.20 for the n-gram drafter alone.)
 ///
 /// [`mask`](Guide::mask) and [`admitted`](Guide::admitted) each take the tokens of the reply so far and the
 /// drafts that follow them, and answer for the position after the last draft.
@@ -77,9 +76,6 @@ pub struct Guide {
     /// Whether a reply may end while it thinks: only when the structure waits
     /// for a trigger, which a reply need not write.
     may_end_thinking: bool,
-    /// Whether the rows of the reasoning are free: not for a structure with
-    /// an interrupt and no trigger (see the type).
-    free_thinking: bool,
     /// Every token but the ones that end a reply: the mask of the reasoning
     /// of a reply that may not end there.
     unending: Option<Vec<u32>>,
@@ -148,7 +144,6 @@ impl Compiler {
             open,
             close,
             may_end_thinking: !trigger.is_empty(),
-            free_thinking: interrupt.is_none() || !trigger.is_empty(),
             trigger,
             interrupt: interrupt.map_or_else(Vec::new, |i| i.text.as_bytes().to_vec()),
             interrupted,
@@ -467,9 +462,8 @@ impl Guide {
         match phase {
             // A reply that has to reach a rule may not end while it thinks:
             // its thinking rows carry the mask of every token but the end,
-            // which leaves the model's drafts as open as no mask does. The
-            // thinking of required calls stays bound until its A/B.
-            Phase::Reasoning(_) => self.free_thinking,
+            // which leaves the model's drafts as open as no mask does.
+            Phase::Reasoning(_) => true,
             Phase::Waiting(_) => true,
             // A reply that may still open its reasoning is held to the tag or
             // to the grammar's first tokens, unless the grammar waits for a

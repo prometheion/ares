@@ -1,8 +1,7 @@
 //! The rows of a window a structure leaves free ([`ares_grammar::Guide::free_rows`]):
 //! what lets a reply ask the model for drafts. The count must be what the masks
 //! say, row for row: a row is free when it has no mask, or the mask of every
-//! token but the end of a reply (in the reasoning of a structure without an
-//! interrupt, or with a trigger).
+//! token but the end of a reply (in the reasoning of any structure).
 
 mod common;
 
@@ -51,14 +50,12 @@ fn unending(toy: &Toy, mask: &[u32]) -> bool {
 /// Checks `free_rows` against the masks for every way to cut `text` into a
 /// reply and the tokens of a window after it: the free rows are the rows from
 /// the first on for which there is no mask, or the mask of every token but the
-/// end where the structure leaves its reasoning free (no interrupt, or a
-/// trigger). `text` is text the structure allows, so such a row is a row the
+/// end (the reasoning). `text` is text the structure allows, so such a row is a row the
 /// structure does not bind.
 /// Returns the count for the cut after `reply` tokens.
 fn check(toy: &Toy, structure: &Structure, text: &str, reply: usize) -> usize {
     let path = bytes(text);
     let mut counted = toy.compiler.guide(structure).expect("a guide");
-    let free_thinking = structure.interrupt.is_none() || structure.trigger.is_some();
     let mut at_reply = None;
     for cut in 0..=path.len() {
         let (before, tokens) = path.split_at(cut);
@@ -70,7 +67,7 @@ fn check(toy: &Toy, structure: &Structure, text: &str, reply: usize) -> usize {
                 masks
                     .mask(before, &tokens[..k])
                     .unwrap()
-                    .is_none_or(|mask| free_thinking && unending(toy, &mask))
+                    .is_none_or(|mask| unending(toy, &mask))
             })
             .count();
         let got = counted.free_rows(before, tokens).unwrap();
@@ -171,25 +168,26 @@ fn a_reply_that_has_to_reach_a_rule_may_not_end_while_it_thinks() {
     // tokens out.
     let text = "hm, 1? </think>yes";
     let tag_ends = text.find("</think>").unwrap() + "</think>".len();
-    for (s, free) in [
-        // With an interrupt (required or named tools) the rows stay bound,
-        // as before the end was kept out: no row of the thinking is free.
-        (interrupted(None, Some("</think>"), None, Some("<call>")), 0),
-        // Without one (a schema or a grammar) they are free, as before.
-        (structure(None, Some("</think>"), None), tag_ends),
+    for s in [
+        // With an interrupt (required or named tools) too (#142): the rows of
+        // the thinking are free for the model's drafts.
+        interrupted(None, Some("</think>"), None, Some("<call>")),
+        structure(None, Some("</think>"), None),
     ] {
         let mut g = toy.compiler.guide(&s).expect("a guide");
         let thinking = bytes("hm, 1? ");
         let mask = g.mask(&thinking, &[]).unwrap().expect("a mask while it thinks");
         assert!(unending(&toy, &mask), "{s:?}");
         assert_eq!(g.admitted(&thinking, &[u32::from(b'a'), toy.eos]).unwrap(), 1);
-        assert_eq!(check(&toy, &s, text, 0), free, "{s:?}");
+        assert_eq!(check(&toy, &s, text, 0), tag_ends, "{s:?}");
     }
+    // The interrupt ends them where its text ends, and what follows is bound.
     let s = interrupted(None, Some("</think>"), None, Some("<call>"));
-    for text in ["hm, 1? </think>yes", "hm <call>no"] {
-        for reply in 0..text.len() {
-            assert_eq!(check(&toy, &s, text, reply), 0, "{text:?} after {reply}");
-        }
+    let text = "hm <call>no";
+    let marker_ends = text.find("<call>").unwrap() + "<call>".len();
+    for reply in 0..text.len() {
+        let want = marker_ends.saturating_sub(reply);
+        assert_eq!(check(&toy, &s, text, reply), want, "{text:?} after {reply}");
     }
     // With a trigger the reply need not reach the rule, and may end there.
     let s = structure(None, Some("</think>"), Some("<call>"));

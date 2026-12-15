@@ -564,9 +564,10 @@ The text with drafts is the text without. A request with tools that may be calle
   one that makes the rule bind (the trigger, also inside the thinking; see
   [Structured output](structured-output.md#drafts)). Inside a call it takes the n-gram drafter's
   drafts alone.
-- With `required` or a named function the thinking rows ban the end tokens without a mask. They
-  stay bound, so the request takes only n-gram drafts while it thinks, until an A/B decides
-  whether model drafts pay there (#142).
+- With `required` or a named function the thinking rows ban the end tokens without a mask and are
+  free for the model's drafts as well (#142): the request takes the chain's drafts while it thinks,
+  up to the token that ends the thinking (the closing tag or the marker of a call), and inside the
+  call the n-gram drafter's alone.
 
 Host tests on the synthetic model: `crates/runtime/tests/tools.rs` (under the rule) and
 `crates/server/tests/tools_engine.rs` (request to answer, whole and streamed the same), each with a

@@ -75,11 +75,11 @@ Such a reply may not end while it thinks:
   there is cut.
 - The sampler writes that mask as bans on the end tokens (`RequestSampler::row`), which the device
   draws the same with: a few entries instead of a word per 32 tokens.
-- Without an interrupt (a schema or a grammar) these rows count as free for the model's drafts
-  (`Guide::free_rows`): the chain is asked for while the reply thinks.
-- With an interrupt and no trigger (`required`, a named function) they stay bound, and the reply
-  takes only the n-gram drafter's drafts while it thinks, until an A/B decides whether the chain
-  pays there (#142).
+- These rows count as free for the model's drafts (`Guide::free_rows`) whatever the structure: the
+  chain is asked for while the reply thinks, with an interrupt (`required`, a named function) as
+  without. The window ends at the closing tag or at the interrupt's text, where the rule binds.
+  (Until #142 the thinking of `required` stayed bound and took only the n-gram drafter's drafts:
+  48 tok/s against 80-86 with the chain, on the 27B.)
 
 With a trigger (`auto` tools) a reply need not reach the rule and may end in its reasoning.
 llama-server reaches the same for a schema with a grammar over the whole reply. A reasoning that
