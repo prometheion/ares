@@ -99,6 +99,13 @@ pub struct SsdStats {
     /// Checkpoints brought back from the buffer they were written from,
     /// without a read.
     pub checkpoints_kept: u64,
+    /// Bytes written in the last 24 hours and in the hour that runs.
+    pub bytes_written_day: u64,
+    pub bytes_written_hour: u64,
+    /// The bytes it may write in a day (`--cache-write-budget`, 0: no limit), and the pages
+    /// and checkpoints it did not write because they were written.
+    pub write_budget: u64,
+    pub writes_over_budget: u64,
 }
 
 /// What the level of the prompt cache in RAM has done since the engine

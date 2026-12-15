@@ -597,6 +597,13 @@ pub const OPTIONS: &[Opt] = &[
          first [default: 32G]",
     ),
     Opt::model(
+        "--cache-write-budget",
+        "<SIZE>",
+        "The most the prompt cache writes to SSD in a day, such as 20G, to spare a drive that \
+         wears: once written, it keeps only what RAM holds until the oldest of it is a day \
+         old, and still reads what the drive has [default: no limit]",
+    ),
+    Opt::model(
         "--drafters",
         "<LIST>",
         "The model drafters that take part, by their kind: mtp (the model's MTP block, from \
@@ -1451,6 +1458,12 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             let expected = "a size such as 64G, at least 1G";
             let size = plan::parse_size(value).filter(|size| *size >= 1 << 30);
             load.cache_size = Some(size.ok_or_else(|| invalid("--cache-size", value, expected))?);
+        }
+        "--cache-write-budget" => {
+            let expected = "a size such as 20G, at least 1G";
+            let size = plan::parse_size(value).filter(|size| *size >= 1 << 30);
+            load.cache_write_budget =
+                Some(size.ok_or_else(|| invalid("--cache-write-budget", value, expected))?);
         }
         "--drafters" => load.drafters = Some(drafters(value)?),
         "--window" => {

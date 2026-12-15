@@ -208,6 +208,9 @@ pub struct LoadOptions {
     /// The most bytes everything in that directory may take
     /// ([`DEFAULT_CACHE_SIZE`]).
     pub cache_size: Option<u64>,
+    /// The most bytes the prompt cache writes to SSD in a day (`--cache-write-budget`):
+    /// once written, it keeps only what RAM holds until a day has passed. `None`: no limit.
+    pub cache_write_budget: Option<u64>,
     /// The model drafters that take part. `None`: every one that is
     /// available (the model's MTP block, if the file has one; for a model by
     /// name the official one where it has none). An empty list: none, and with
@@ -312,6 +315,7 @@ impl LoadOptions {
             ram: None,
             cache: None,
             cache_size: None,
+            cache_write_budget: None,
             drafters: None,
             window: None,
             batch: None,

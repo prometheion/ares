@@ -147,6 +147,7 @@ What is left out is decided from the devices and the model, and the log says how
 | --- | --- | --- |
 | `--cache <DIR>` | A directory where the engine keeps the state it computed (K and V, checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state left RAM, after an unload and after a restart. Texts of 2048 tokens and more are written when they leave RAM, and every checkpoint of recurrent state the cache gives up, so that a turn asked again or edited resumes from its own checkpoint; what RAM and the devices hold is written at an unload or a stop. One directory may serve all models. Flash-Next keeps the usage profile of its experts there. | none: nothing is written; the usage profiles go to `$XDG_CACHE_HOME/ares`, else `~/.cache/ares` |
 | `--cache-size <SIZE>` | The most the directory may take, at least `1G`; what was used least recently goes first. | `32G` |
+| `--cache-write-budget <SIZE>` | The most the prompt cache writes to the drive in a day (any 24 hours), at least `1G`, for a drive that wears: once that much is written, it keeps only what RAM holds until the oldest of it is a day old, and still reads what the drive has. The log says when the budget is spent and when it is free again, and every hour what was written; `/metrics` has `ares_cache_ssd_written_bytes_day` and `ares_cache_ssd_writes_over_budget_total`. | no limit |
 
 ## Drafts and steps
 

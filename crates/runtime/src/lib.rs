@@ -80,7 +80,7 @@ mod watch;
 pub mod worth;
 
 pub use ares_state::Boundary;
-pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, TransferCounters};
+pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, SsdLog, TransferCounters};
 pub use conductor::{HOLD_STEPS_WHILE, SequenceInfo, token_hash};
 pub use config::RuntimeConfig;
 pub use engine::Runtime;

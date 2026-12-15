@@ -280,6 +280,19 @@ State of another fingerprint is never read; it counts against the size limit and
 
 Several models loaded at once each keep within the limit.
 
+### What it costs the drive
+
+- Bytes written: `ares_cache_ssd_written_bytes_total`, `ares_cache_ssd_written_bytes_day` (the
+  last 24 hours, by the hour), and a log line every hour that something was written (the hour,
+  the day, since the start).
+- `--cache-write-budget <SIZE>` (`SsdConfig::write_budget`): the most a day may take. Once the
+  last 24 hours hold that much, a record handed to the writer comes back unwritten
+  (`ares_cache_ssd_writes_over_budget_total`, not a write error): a RAM page stays in RAM as one
+  not worth writing, a checkpoint's buffer goes back, a far page is not due on the drive and goes
+  when it must. What is on its way to the writer when the budget runs out is written (at most
+  half the page floor and the checkpoint buffers). Reads go on. The log says when the budget is
+  spent and when it is free again.
+
 ### Failure
 
 The level is a cache and never reaches a request:

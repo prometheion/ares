@@ -8,9 +8,9 @@
 //! was the right state.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use ares_runtime::{RuntimeConfig, SsdConfig, SyntheticConfig, SyntheticModel};
+use ares_runtime::{RuntimeConfig, SsdConfig, SsdLog, SyntheticConfig, SyntheticModel};
 
 use super::*;
 
@@ -132,6 +132,45 @@ fn what_the_devices_gave_up_comes_back_from_ssd() {
     drop(e);
     let pages = stored(&model, &dir.0).store_pages;
     assert!((2 * 19..=2 * 19 + 4).contains(&pages), "{pages}");
+}
+
+#[test]
+fn a_spent_write_budget_keeps_what_leaves_the_devices_in_ram_alone() {
+    let dir = TempDir::new("budget");
+    let model = model(1, |_| {});
+    let told: Arc<Mutex<Vec<(bool, String)>>> = Arc::default();
+    let sink = told.clone();
+    // A page's record is 8 KiB here: the budget is five of them.
+    let budget = 5 * (8 << 10);
+    let at = SsdConfig {
+        write_budget: Some(budget),
+        log: Some(SsdLog(Arc::new(move |warn, line| sink.lock().unwrap().push((warn, line))))),
+        ..store(&dir.0)
+    };
+    // As in `what_the_devices_gave_up_comes_back_from_ssd`: the second text makes room.
+    let e = engine(&model, config(32, 4, Some(at)));
+    let (one, two) = (text_of(3, 300), text_of(4, 300));
+    let a = e.ask(&one, 10);
+    let b = e.ask(&two, 10);
+    assert_eq!((&a.run.text, &b.run.text), (&fresh(&one, 10), &fresh(&two, 10)));
+    let s = e.written();
+    assert!(s.counters.cache_pages_evicted > 0, "the second text made room: {s}");
+    // What was on its way to the writer when the budget ran out went on; nothing after it.
+    let ssd = s.counters.ssd;
+    assert!(ssd.bytes_written >= budget, "{s}");
+    assert!(ssd.bytes_written <= budget + 16 * (8 << 10), "{s}");
+    assert!(ssd.writes_over_budget > 0, "{s}");
+    assert_eq!(ssd.write_errors, 0, "a record the budget kept back is no error: {s}");
+    assert_eq!((ssd.write_budget, ssd.bytes_written_day), (budget, ssd.bytes_written), "{s}");
+    let warned: Vec<_> = told.lock().unwrap().iter().filter(|(warn, _)| *warn).cloned().collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].1.contains("budget of 40.0 KiB"), "{warned:?}");
+
+    // The first text again: what RAM and the drive hold of it comes back, the rest is
+    // computed, and the answer is the same.
+    let again = e.ask(&one, 10);
+    assert_eq!(again.run.text, a.run.text);
+    e.consistent();
 }
 
 #[test]

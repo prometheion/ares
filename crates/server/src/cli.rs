@@ -920,6 +920,9 @@ mod tests {
         let load = run(&["--model=m", "--cache", "/var/cache/ares", "--cache-size=64G"]).model.load;
         assert_eq!(load.cache, Some(PathBuf::from("/var/cache/ares")));
         assert_eq!(load.cache_size, Some(64 << 30));
+        assert_eq!(load.cache_write_budget, None);
+        let load = run(&["--model=m", "--cache=/c", "--cache-write-budget", "20G"]).model.load;
+        assert_eq!(load.cache_write_budget, Some(20 << 30));
         // The watchdog: the runtime's limit unless named, 0 for none.
         assert_eq!(run(&["--model=m"]).model.load.watchdog, None);
         assert_eq!(run(&["--model=m", "--watchdog", "1200"]).model.load.watchdog, Some(1200));
@@ -1200,6 +1203,7 @@ mod tests {
             (&["--cache", ""], "--cache"),
             (&["--cache-size", "plenty"], "--cache-size"),
             (&["--cache-size", "100M"], "--cache-size"),
+            (&["--cache-write-budget", "100M"], "--cache-write-budget"),
             (&["--drafters", "none,mtp"], "--drafters"),
             (&["--chat-var", "novalue"], "--chat-var"),
             (&["--chat-var", "=x"], "--chat-var"),
