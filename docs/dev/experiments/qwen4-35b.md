@@ -1728,6 +1728,46 @@ tokens of context, under the exclusive lock).
   0.4 to 0.6 ms a step, the time the launches took the host and the gaps between kernels. The
   graphs stay on.
 
+**The server, main against the branch.** `ares --devices 0 --ram 20G --context 532480 --parallel
+1` on the RTX 4070 alone, every start from the same usage profile of the experts. Three requests
+of one text, each a prefix of the next: 5 240, 126 868 and 512 207 tokens, then a question,
+greedy, 256 tokens each. Release builds of main (ee121af9) and the branch (00483202: the graphs,
+and the block scores of a window reading two keys a turn, below), under the exclusive lock,
+09:39 to 11:04. Decode tokens per second:
+
+| Run (load at the start) | Drafters | 5K | 127K | 512K |
+| --- | --- | --- | --- | --- |
+| main (3.9) | none | 66.3 | 71.4 | 63.5 |
+| branch (1.9) | none | 86.8 | 72.9 | 64.7 |
+| main (8.4) | MTP | 79.0 | 71.7 | refused |
+| branch (1.4) | MTP | 96.6 | 80.8 | 63.9 |
+| branch (4.6) | MTP | 79.8 | 63.7 | 47.0 |
+| main (4.9) | MTP | 81.4 | 62.7 | 42.6 |
+
+- The branch was faster in 6 of the 8 pairs. Runs of one build spread more than the builds
+  differ, though: the branch with MTP gave 96.6 and 79.8 at 5K, and 63.9 and 47.0 at 512K. The
+  server runs show no loss, and they cannot resolve a gain of 0.5 ms a step.
+- Main's first run without drafters read its first prompt at 531 tokens/s, against 1 658 to
+  1 679 in the other first runs: that run was disturbed.
+- The last two runs read their prompts 6 to 10 % slower than the others: other work was on the
+  machine.
+- **Main with MTP refused the 512K request with 507:** the tier of experts kept 14.80 GiB and
+  could not give up 48.6 MiB for K and V. The branch's next run served the same request (nothing
+  of the RAM plan differs between the builds).
+- With MTP, 84 to 279 resolves of a run were short of copies of far blocks. Without drafters
+  there were none.
+
+Both cards with MTP (`--devices 0,1`, the rest as above, 11:32 to 11:50, loads 2.2 and 2.1). The
+load splits every layer between the cards, and the tensor split launches its kernels one by one,
+so only the block scores' change reaches it:
+
+| Run | 5K | 127K | 512K |
+| --- | --- | --- | --- |
+| main | 99.5 | 80.9 | 72.4 |
+| branch | 99.4 | 79.4 | 71.9 |
+
+The same within the runs' spread.
+
 ## Decode at depth: the block scores and the copies for windows (2026-12-15, branch `model/decode-2`, #333)
 
 Decode still falls about 24 % from 5K to 508K (above). Two parts of what a step pays with depth:
