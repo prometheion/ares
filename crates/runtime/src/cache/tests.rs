@@ -1665,17 +1665,17 @@ fn the_coldest_of_a_full_ram_is_written_ahead_and_the_rest_waits() {
 #[test]
 fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // The server refuses a limit below the prompt cache's floor and names the floor at load:
-    // two checkpoint places as the devices lock them (#198). Where places share a chunk, that
-    // is place 0, which lies alone, and the chunk of place 1 (#78 review: the plan named one
-    // place of the 0.8B split over two cards, about 19 MiB, while the cache kept a chunk of
-    // three places on each card).
+    // two checkpoint places as the devices lock them (#198). Where places share a chunk, the
+    // two lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
+    // place locked a chunk of three; #78 review: the plan named one place of the 0.8B split
+    // over two cards, about 19 MiB, while the cache kept a chunk of three places on each card).
     const MIB: u64 = 1 << 20;
     let spec = PrefixCache {
         checkpoint_bytes: vec![10 * MIB, 9 * MIB],
         tails_per_slot: None,
         chunk_bytes: 32 * MIB,
     };
-    assert_eq!(spec.floor_bytes(), 4 * 10 * MIB + 4 * 9 * MIB);
+    assert_eq!(spec.floor_bytes(), 2 * 10 * MIB + 2 * 9 * MIB);
     let ram = PinnedRam::new(1 << 30);
     let _parts: Vec<_> = (spec.checkpoint_bytes.iter())
         .map(|&bytes| ram.place_chunks(None, bytes, 64, spec.chunk_bytes as usize))
@@ -1707,8 +1707,8 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
     let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
-    // Places 0 to 9 taken, then 2, 5 and 6 given back: place 0 alone, chunks 1-4 and 5-8
-    // with places in use, and 9 in the next chunk.
+    // Places 0 to 9 taken, then 2, 5 and 6 given back: the floor's chunk of places 0 and 1,
+    // and chunks 2-5 and 6-9, each with places in use.
     for _ in 0..10 {
         cache.unused_place().unwrap();
     }
@@ -1718,11 +1718,11 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
     let in_use: Vec<u32> = cache.places_in_use().collect();
     assert_eq!(in_use, [0, 1, 3, 4, 7, 8, 9]);
     assert_eq!(cache.places_held(), ram.places_held(&in_use).unwrap());
-    assert_eq!(cache.places_held(), 100 + 3 * 400);
+    assert_eq!(cache.places_held(), 2 * 100 + 2 * 400);
     let (chunks, count) = cache.chunks_in_use();
     assert_eq!(cache.adds(chunks.as_ref(), count, 2), 0, "its chunk is held already");
-    assert_eq!(cache.adds(chunks.as_ref(), count, 10), 0);
-    assert_eq!(cache.adds(chunks.as_ref(), count, 13), 400, "a chunk nobody holds");
+    assert_eq!(cache.adds(chunks.as_ref(), count, 6), 0);
+    assert_eq!(cache.adds(chunks.as_ref(), count, 10), 400, "a chunk nobody holds");
     assert_eq!(cache.least_adds(), 0);
     // The newest place given back goes first, and what is free is known at once.
     assert_eq!(cache.free_places.pop(), Some(6));

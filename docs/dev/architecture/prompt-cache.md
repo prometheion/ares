@@ -325,10 +325,13 @@ The SSD level lies below the RAM level, which follows what the machine has
   first began. With one place, every later follow-up replayed the whole history (71 to 85 s
   after 121 316 tokens on the 35B; host test
   `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`).
-- **Places count as the devices lock them.** Place 0 lies alone; where places share a 32 MiB
-  chunk (a place of 16 MiB or less on a device part, such as the 0.8B over two cards), the chunk
-  of place 1 counts. The cache's floor (`Cache::with_ram`) and the server's plan and refusal of
-  a limit (`PrefixCache::floor_bytes`) count the same.
+- **Places count as the devices lock them.** Where places share a 32 MiB chunk (a place of
+  16 MiB or less on a device part, such as the 0.8B over two cards), places 0 and 1 lie in a
+  chunk of their own, so the floor locks two places and no more (#237: with place 0 alone, the
+  second place locked a chunk of up to three). The far pages of a history leave at the floor
+  through the page floor's buffers, written ahead ([host-memory.md](host-memory.md), #331),
+  not through the other places of that chunk. The cache's floor (`Cache::with_ram`) and the
+  server's plan and refusal of a limit (`PrefixCache::floor_bytes`) count the same.
 - **A checkpoint leaves its place before the place is called unused.** The trim copies what it
   gives up out of the places first; a place whose copy has not run keeps its memory. A device
   part asked to read a checkpoint out of a place whose memory went back fails that transfer

@@ -297,10 +297,12 @@ second. The process's resident memory went from 192 to 1216 MiB and back to 192 
   16 pages. There the conductor gives checkpoints up only after they left for the drive (see
   "RAM" under "On SSD").
 - *Counting places as the books do* (`Cache::places_held`, #78): the chunks they lie in, a chunk
-  once however many of its places are in use, and the floor as the books lock it (a whole chunk
-  where places share one; the first chunk of every device part holds place 0 alone, which a new
-  checkpoint takes when the allowance has room for nothing larger). A place whose chunk is not
-  locked yet counts as locked in the sweep: its save waits for the next record, which locks it.
+  once however many of its places are in use, and the floor as the books lock it: where places
+  share chunks, the first chunk of every device part holds the floor's two places alone, which
+  new checkpoints take when the allowance has room for nothing larger (#237: with place 0 alone,
+  the second place of the floor locked a whole chunk of up to `per_chunk` places). A place whose
+  chunk is not locked yet counts as locked in the sweep: its save waits for the next record,
+  which locks it.
 - The first use of a place waits for its lock before the step, on the conductor's thread (21 to
   22.5 ms for 93.5 MiB, 11.8 ms for 56.1 MiB, measured with the 27B). Locking ahead in the
   background is not built.

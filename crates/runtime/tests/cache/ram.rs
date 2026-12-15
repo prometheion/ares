@@ -466,9 +466,9 @@ fn pages_in_ram_never_leave_a_checkpoint_without_memory_the_limit_can_lock() {
 fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
     let dir = TempDir::new("chunk");
     // Checkpoints of 32 pages each, in chunks of four places after the first
-    // (place 0 alone), as a device part locks places under half a chunk. The
-    // limit holds the floor (two places as the books lock them: place 0 and a
-    // chunk of four), five places and 48 pages.
+    // (places 0 and 1, the floor's, alone), as a device part locks places
+    // under half a chunk. The limit holds the floor (its two places), two
+    // chunks of four places and 48 pages.
     let mut config = SyntheticConfig::small(Split::Single, 1);
     config.context_length = 2048;
     config.prefix_cache = Some(32 * PAGE_BYTES);
@@ -480,9 +480,9 @@ fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
         ..self::config(32, 0, Some(store(&dir.0)))
     };
     let place = 32 * PAGE_BYTES;
-    // The floor's two places as the books lock them: place 0 and the chunk of place 1 (#198).
-    let floor = 5 * place;
-    let limit = floor + FLOOR + 5 * place + 48 * PAGE_BYTES;
+    // The floor's two places, which the books lock alone (#198).
+    let floor = 2 * place;
+    let limit = floor + FLOOR + 8 * place + 48 * PAGE_BYTES;
     let (e, ram) = following(&model, budget, memory.machine(), limit);
     let ask = |i: u64| {
         let text = text_of(130 + i, 300);
@@ -495,7 +495,11 @@ fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
     // while the prompt cache is within its allowance.
     ask(0);
     ask(1);
-    assert!(ram.checkpoints() > floor, "place 0 and chunks of four: {}", ram.checkpoints());
+    assert!(
+        ram.checkpoints() > floor,
+        "the floor's chunk and chunks of four: {}",
+        ram.checkpoints()
+    );
 
     // The machine runs short: the cache gives its checkpoints and pages up
     // down to its floor, two places as the books count them (#78: the cache

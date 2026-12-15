@@ -1799,8 +1799,8 @@ fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
         assert_eq!(got.run.text, fresh(&turn, 10), "follow-up {k}");
         found.push((got.report.cached_tokens, got.report.replayed_rows));
     }
-    // The floor's places as the books lock them: place 0 alone and the chunk of place 1.
-    assert!(ram.checkpoints() <= 5 * CHECKPOINT, "{} at the floor", ram.checkpoints());
+    // The floor's two places, which the books lock in a chunk of their own: no more.
+    assert!(ram.checkpoints() <= 2 * CHECKPOINT, "{} at the floor", ram.checkpoints());
     // Each finds the history and replays at most the rows after its end (the reply's).
     for (k, (cached, replayed)) in found.iter().enumerate() {
         assert!(*cached >= 200, "follow-up {k} found the history: {found:?}");

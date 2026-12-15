@@ -608,10 +608,10 @@ impl Cache {
     /// drive and back.
     pub(crate) fn with_ram(mut self, books: Option<PinnedRam>) -> Self {
         let through = self.ssd.is_some();
-        // The places of the floor as the books lock them: place 0 alone and, where places share
-        // a chunk of locked memory, the chunk of place 1, so that the second checkpoint the floor
-        // keeps may lie in any place of it (#78: the one place of the floor lay in a chunk of
-        // four, which the books held beyond the allowance of one place).
+        // The places of the floor as the books lock them: places 0 and 1, which lie in a chunk
+        // of their own where places share chunks of locked memory (#78: the one place of the
+        // floor lay in a chunk of four, which the books held beyond the allowance of one place;
+        // review 1 of #198: the second place locked the chunk of four after place 0).
         let places: Vec<u32> = (0..self.capacity.min(FLOOR_PLACES)).collect();
         let bare = self.bytes * places.len() as u64;
         let place = match (self.recurrent && self.capacity > 0, &books) {
@@ -1046,8 +1046,9 @@ impl Cache {
     fn policy_now(&self) -> CheckpointPolicy {
         let allowed = self.allowance().saturating_sub(self.page_floor);
         let budget = self.policy.budget_bytes.min(allowed);
-        // As many places as the budget holds as the books count them: place 0
-        // alone, then whole chunks where places share one (#78).
+        // As many places as the budget holds as the books count them: the
+        // floor's two in a chunk of their own, then whole chunks where places
+        // share one (#78).
         let budget = match self.books.as_ref() {
             Some(_) if self.bytes > 0 => {
                 let most = (budget / self.bytes).min(u64::from(self.capacity)) as u32;
@@ -1070,9 +1071,8 @@ impl Cache {
                         fit += 1;
                     }
                 }
-                // At the floor the cache keeps its places and no more, though the chunk the
-                // second lies in has room for others: the floor is the two checkpoints, and the
-                // rest of it is for the pages that leave the devices.
+                // At the floor the cache keeps its two places and no more: the rest of it is
+                // for the pages that leave the devices.
                 if allowed <= self.place_floor {
                     fit = fit.min(FLOOR_PLACES);
                 }

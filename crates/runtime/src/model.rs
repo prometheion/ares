@@ -261,27 +261,16 @@ impl PrefixCache {
 
     /// The bytes the devices lock for the checkpoint places the prompt cache
     /// keeps whatever the machine has ([`crate::FLOOR_PLACES`]: the
-    /// newest checkpoint and the one its request resumed from): on each device
-    /// part place 0, which lies alone, and the chunk of place 1 where places
-    /// share one (a place of half a chunk or less), else a second place. It is
-    /// what the cache keeps as its floor once it has room for a chunk of places
-    /// (with fewer, the place's chunk holds fewer); the server plans and names
-    /// it (#78 review: the plan named one place, about 19 MiB for the 0.8B
-    /// split over two cards, while the cache kept a chunk of three places on
-    /// each, about 58 MiB).
+    /// newest checkpoint and the one its request resumed from): those places
+    /// on each device part, which the books lock in a chunk of their own where
+    /// places share one (`PlaceChunks`; review 1 of #198: with place 0 alone,
+    /// the second place locked a chunk of up to `per_chunk` places). It is what
+    /// the cache keeps as its floor; the server plans and names it (#78 review:
+    /// the plan named one place, about 19 MiB for the 0.8B split over two
+    /// cards, while the cache kept a chunk of three places on each, about
+    /// 58 MiB).
     pub fn floor_bytes(&self) -> u64 {
-        (self.checkpoint_bytes.iter())
-            .map(|&place| {
-                // Place 0 lies alone; the others in chunks of `per_chunk` places.
-                let others = u64::from(crate::FLOOR_PLACES - 1);
-                match self.chunk_bytes.checked_div(place) {
-                    Some(per_chunk) if per_chunk > 1 => {
-                        place + others.div_ceil(per_chunk) * per_chunk * place
-                    }
-                    _ => place + others * place,
-                }
-            })
-            .sum()
+        self.bytes() * u64::from(crate::FLOOR_PLACES)
     }
 }
 
