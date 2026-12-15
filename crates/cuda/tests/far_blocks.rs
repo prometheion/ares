@@ -316,7 +316,7 @@ impl Step {
         let entries: Vec<u32> = (0..TILES).map(|t| t | CONVERTED | FAR_ENTRY).collect();
         let mut planner = Planner::new(*geo, kernels.plan_config(), 1);
         let first = (pos + 1).saturating_sub(window);
-        planner.sparse(0, &entries, 0, pos, &[first..pos + 1]);
+        planner.sparse(0, &entries, 0, pos, std::slice::from_ref(&(first..pos + 1)));
         let plan = planner.finish();
         let q_len = (geo.kv_heads * geo.q_per_kv * D) as usize;
         let q: Vec<f32> = (0..q_len).map(|_| rng.normal()).collect();

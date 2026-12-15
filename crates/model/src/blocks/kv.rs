@@ -924,7 +924,10 @@ impl<B: Gpu> Group<B> {
             let entries = &self.entries(conductor)[table as usize..table as usize + need];
             match window_start(pos, window) {
                 0 => planner.window(table, entries, s.row0, 1, pos, None),
-                first => planner.sparse(table, entries, s.row0, pos, &[first..pos + 1]),
+                first => {
+                    let newest = first..pos + 1;
+                    planner.sparse(table, entries, s.row0, pos, std::slice::from_ref(&newest))
+                }
             }
         }
         Ok(())

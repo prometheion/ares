@@ -171,13 +171,13 @@ pub fn window_price<B: MixtureGpu>(
     let picks = picks(config, len);
     let cells: u32 = picks.iter().map(|r| r.end - r.start).sum();
     let short = read.min(len);
-    let (window, long) = ([len - short..len], [0..len]);
+    let (window, long) = (len - short..len, 0..len);
     let (mut near, mut far, mut first, mut all) = (f64::MAX, f64::MAX, f64::MAX, f64::MAX);
     for _ in 0..ROUNDS {
         near = near.min(bench.time(&picks, false)?);
         far = far.min(bench.time(&picks, true)?);
-        first = first.min(bench.time(&window, false)?);
-        all = all.min(bench.time(&long, false)?);
+        first = first.min(bench.time(std::slice::from_ref(&window), false)?);
+        all = all.min(bench.time(std::slice::from_ref(&long), false)?);
     }
     Ok(WindowPrice {
         picks_near: near,

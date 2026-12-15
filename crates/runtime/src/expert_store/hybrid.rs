@@ -1021,7 +1021,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// The CPU's open jobs and promotions, when it has any ([`ExpertStore::ram_held_by`]).
     pub(super) fn cpu_busy(&self) -> Option<(usize, usize)> {
         let h = self.hybrid.as_ref()?;
-        (!h.open.is_empty() || !h.promoting.is_empty()).then(|| (h.open.len(), h.promoting.len()))
+        (!h.open.is_empty() || !h.promoting.is_empty()).then_some((h.open.len(), h.promoting.len()))
     }
 
     /// Whether the CPU half has nothing open.
