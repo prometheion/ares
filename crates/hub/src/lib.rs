@@ -15,4 +15,4 @@ pub mod table;
 pub use client::Hub;
 pub use dir::{Dir, Kept};
 pub use fetch::{FetchError, Progress, fetch};
-pub use table::{File, Named, Quant, Single, Source};
+pub use table::{File, Named, Quant, Single, Source, Table, TableChoice};

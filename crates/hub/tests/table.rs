@@ -111,6 +111,7 @@ fn an_older_block_is_told_by_its_norm() {
         mtp_by_default: true,
         older_mtp: vec![Norm { tensor: "blk.40.nextn.enorm.weight", sha256: older.leak() }].leak(),
         dflash: None,
+        tables: &[],
         family: &[],
         shape: "",
         types: "",
@@ -224,6 +225,7 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         mtp_by_default: true,
         older_mtp: &[],
         dflash: Some(single()),
+        tables: &[],
         family: vec![
             Norm { tensor: "output_norm.weight", sha256: sha(b"the last norm") },
             Norm { tensor: "blk.0.attn_norm.weight", sha256: sha(b"the first norm") },
@@ -268,5 +270,59 @@ fn the_real_files_are_of_their_models() {
         let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
         let found = table::family(gguf.architecture().unwrap(), &data);
         assert_eq!(found.map(|model| model.name), name, "{variable}");
+    }
+}
+
+/// Qwen4 35B-A3B's n-gram table comes in four types as files of their own, every quant keeps its
+/// own as its last file, and a load that names another table takes the quant without that file.
+#[test]
+fn the_35b_has_its_table_in_four_types_and_every_quant_keeps_its_own_apart() {
+    use ares_core::GgmlType::{BF16, IQ4_NL, Q5_1, Q8_0};
+    use ares_hub::TableChoice;
+    let model = table::named("qwen4-35b-a3b").unwrap();
+    let types: Vec<_> = model.tables.iter().map(|table| table.ty).collect();
+    assert_eq!(types, [BF16, Q8_0, Q5_1, IQ4_NL]);
+    assert_eq!(model.table_types(), "bf16, q8_0, q5_1, iq4_nl");
+    for table in model.tables {
+        let file = &table.file;
+        assert!(hex(file.sha256, 64) && file.bytes > 1 << 30, "{}", file.path);
+        assert!(file.path.starts_with("engram/") && file.path.ends_with(".gguf_file"));
+        assert_eq!(model.table(table.ty), Some(table));
+    }
+    for quant in model.quants {
+        let at = format!("{} {}", model.name, quant.name);
+        assert!(quant.table, "{at}");
+        let own = quant.own_table().expect(&at);
+        assert_eq!(own, quant.files.last().unwrap(), "{at}");
+        assert_eq!(quant.body().len() + 1, quant.files.len(), "{at}");
+        // The quant's own table is the file of its type up to the three header integers.
+        let ty = model
+            .tensors(quant, false)
+            .iter()
+            .find(|tensor| tensor.name == "per_layer_token_embd.weight")
+            .expect(&at)
+            .ty;
+        let listed = model.table(ty).expect(&at);
+        assert_eq!(listed.file.bytes, own.bytes, "{at}");
+        // Every choice of a table: the files and the bytes agree.
+        for choice in [TableChoice::Own, TableChoice::Elsewhere, TableChoice::Listed(listed)] {
+            let files = quant.files_with(choice);
+            assert_eq!(
+                files.iter().map(|f| f.bytes).sum::<u64>(),
+                quant.bytes_with(choice),
+                "{at}"
+            );
+        }
+        assert_eq!(quant.bytes_with(TableChoice::Own), quant.bytes());
+        assert_eq!(quant.bytes_with(TableChoice::Elsewhere) + own.bytes, quant.bytes(), "{at}");
+        // Another table: its type in the header a plan is made of.
+        let (header, bytes) = model.header_with(quant, false, Some(BF16));
+        let gguf = Gguf::hollow(&header, bytes).unwrap();
+        let tensor = gguf.tensor("per_layer_token_embd.weight").expect(&at);
+        assert_eq!(tensor.ty, BF16, "{at}");
+    }
+    for other in table::models().iter().filter(|model| model.name != "qwen4-35b-a3b") {
+        assert!(other.tables.is_empty());
+        assert!(other.quants.iter().all(|quant| !quant.table && quant.own_table().is_none()));
     }
 }

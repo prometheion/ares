@@ -12,6 +12,10 @@ use ares_gguf::Gguf;
 use crate::files::{FileError, Keys, vocabulary};
 use crate::qwen4exp::error::{Error, Result};
 
+/// The tensor of the n-gram table: the one tensor a table file of its own may carry
+/// (`--ngram-table`).
+pub const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "qwen4exp";
 
@@ -622,9 +626,11 @@ impl Config {
             Some(_) => token("ple.image_token_id")?,
             None => eos_token,
         };
-        let name = "per_layer_token_embd.weight";
+        let name = NGRAM_TABLE;
         let table =
             gguf.tensor(name).ok_or_else(|| FileError::MissingTensor { name: name.into() })?;
+        // Where the table lies, for the messages: it may be a file of its own (`--ngram-table`).
+        let file = gguf.path(table.part).display();
         let mut ngram = Ngram {
             layer,
             ngram_size,
@@ -639,6 +645,13 @@ impl Config {
             table_rows: table.dims.get(1),
             table_type: table.ty,
         };
+        if table.dims.as_slice().len() != 2 || table.dims.get(0) != ngram.row_dim as u64 {
+            return inconsistent(format!(
+                "the n-gram table {name} in {file} is {:?}, the model's rows are {} values wide \
+                 (a table of the model's own vocabulary is [{}, rows])",
+                table.dims, ngram.row_dim, ngram.row_dim
+            ));
+        }
         let heads = ngram.n_heads();
         if heads * ngram.row_dim != config.n_embd {
             return inconsistent(format!(
@@ -668,7 +681,8 @@ impl Config {
             let fits = size > 0 && offset.checked_add(size).is_some_and(|e| e <= ngram.table_rows);
             if !fits {
                 return inconsistent(format!(
-                    "n-gram head {head} addresses rows {offset} + {size}, the table has {}",
+                    "n-gram head {head} addresses rows {offset} + {size}, the table {name} in \
+                     {file} has {}: it is not the table of this model's vocabulary",
                     ngram.table_rows
                 ));
             }

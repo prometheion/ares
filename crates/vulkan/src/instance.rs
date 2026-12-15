@@ -782,7 +782,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         max_buffer_size: max_buffer_size(
             has_maintenance4.then_some(maintenance4.max_buffer_size),
             maintenance3.max_memory_allocation_size,
-        ),
+        )
+        .min(test_max_buffer(std::env::var("ARES_TEST_VULKAN_MAX_BUFFER").ok().as_deref())),
         unified_memory: device_type == DeviceType::Integrated,
         max_workgroup_size,
         quantized_unsupported,
@@ -807,6 +808,14 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
 pub(crate) fn max_buffer_size(max_buffer: Option<u64>, max_allocation: u64) -> u64 {
     let allocation = if max_allocation == 0 { u64::MAX } else { max_allocation };
     max_buffer.filter(|b| *b > 0).unwrap_or(u64::MAX).min(allocation)
+}
+
+/// A switch for tests (`ARES_TEST_VULKAN_MAX_BUFFER`, bytes): every device makes no buffer
+/// larger, as if its driver said so, so that a card with a large `maxBufferSize` (NVIDIA's 1 TiB)
+/// runs the paths of a device with a small one (AMD's RADV and Intel's ANV, 4 GiB; #257, #322).
+/// Unset, or not a number of bytes: no limit of its own.
+fn test_max_buffer(value: Option<&str>) -> u64 {
+    value.and_then(|text| text.trim().parse::<u64>().ok()).filter(|b| *b > 0).unwrap_or(u64::MAX)
 }
 
 /// What the device can export and import, read from the loader's capability
@@ -867,6 +876,15 @@ fn describe_sharing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_switch_lowers_the_largest_buffer_only_when_it_names_bytes() {
+        assert_eq!(test_max_buffer(Some("4294967292")), 4_294_967_292);
+        assert_eq!(test_max_buffer(Some(" 1024\n")), 1024);
+        for unset in [None, Some(""), Some("4G"), Some("0")] {
+            assert_eq!(test_max_buffer(unset), u64::MAX, "{unset:?}");
+        }
+    }
 
     fn facts(own: u32, range: Option<(u32, u32)>) -> WidthFacts {
         WidthFacts { own, range, controlled: range.is_some(), max_subgroups: 64 }

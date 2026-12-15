@@ -8,8 +8,10 @@
 use std::path::PathBuf;
 
 use ares_api::Json;
+use ares_core::GgmlType;
 use ares_core::units::Bytes;
 use ares_cuda::{CacheFormat, PruneRule};
+use ares_gguf::Gguf;
 
 /// The cells of a page of sequence state: what the attention kernels store
 /// per page-table entry.
@@ -256,6 +258,20 @@ pub struct LoadOptions {
     /// The most rows (tokens) one image becomes; a larger image is shrunk to
     /// fit ([`IMAGE_MAX_TOKENS`] by default, as llama.cpp).
     pub image_max_tokens: u32,
+    /// The n-gram table of the model (`--ngram-table`), in place of the table its own files
+    /// hold. `None`: the model's own.
+    pub ngram_table: Option<NgramTable>,
+}
+
+/// Where the n-gram table of a model comes from when it is not the model's own
+/// (`--ngram-table`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum NgramTable {
+    /// A GGUF file that holds the table (`per_layer_token_embd.weight`) and nothing else.
+    File(PathBuf),
+    /// The model's table of this type, which a model by name has in its list
+    /// (`ares_hub::Named::tables`) and which is fetched with it.
+    Type(GgmlType),
 }
 
 /// The fewest and the most rows an image becomes: llama.cpp's limits for this
@@ -312,6 +328,24 @@ impl LoadOptions {
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
             image_max_tokens: IMAGE_MAX_TOKENS,
+            ngram_table: None,
+        }
+    }
+
+    /// Opens the model file, with the n-gram table `--ngram-table` names in place of its own.
+    pub fn open_model(&self) -> Result<Gguf, ares_gguf::Error> {
+        match &self.ngram_table {
+            None => Gguf::open(&self.model),
+            Some(NgramTable::File(file)) => {
+                Gguf::open_replacing(&self.model, file, &[ares_model::qwen4exp::NGRAM_TABLE])
+            }
+            Some(NgramTable::Type(ty)) => Err(ares_gguf::Error::Invalid {
+                path: self.model.clone(),
+                what: format!(
+                    "--ngram-table {ty} is a table by type, and only a model by name has those \
+                     (one that is fetched with it): name the file of a table"
+                ),
+            }),
         }
     }
 }
@@ -495,6 +529,56 @@ pub fn key_pages(room: &[u64], floor: &[u64], parts: &[(u64, u64)], share: u64) 
         .filter(|(_, (_, keys))| *keys > 0)
         .map(|((room, floor), (_, keys))| {
             u32::try_from(room.saturating_sub(*floor) / share.max(1) / keys).unwrap_or(u32::MAX)
+        })
+        .min()
+        .unwrap_or(u32::MAX)
+}
+
+/// What the alignment of each attention layer's K/V and key pools adds to a device's pool of
+/// pages at most: 64 bytes for each of the two, per layer of the model.
+pub fn pool_slack(layers: usize) -> u64 {
+    128 * layers as u64
+}
+
+/// The most pages whose K and V stay in VRAM (from `near`) that the pool of each device holds in
+/// one buffer of `largest[d]` bytes (`ares_gpu::Device::max_buffer_bytes`; the pool of K/V and
+/// the indexer's keys is one buffer a device, #322) beside the indexer's keys of `wanted` pages,
+/// or in half of the buffer where those keys alone take more than all; at least page 0. `parts[d]`
+/// is what a page takes on device `d` in K and V and in keys, `slack` the pool's alignment
+/// ([`pool_slack`]).
+pub fn buffer_near(
+    largest: &[u64],
+    parts: &[(u64, u64)],
+    wanted: u32,
+    near: u32,
+    slack: u64,
+) -> u32 {
+    largest
+        .iter()
+        .zip(parts)
+        .filter(|(_, (kv, _))| *kv > 0)
+        .map(|(largest, (kv, keys))| {
+            let room = largest.saturating_sub(slack);
+            let left = match room.checked_sub(keys.saturating_mul(u64::from(wanted))) {
+                Some(left) => left,
+                None => room / 2,
+            };
+            u32::try_from(left / kv).unwrap_or(u32::MAX)
+        })
+        .fold(near, u32::min)
+        .max(1)
+}
+
+/// The most pages whose indexer's keys the pool of each device holds in one buffer of
+/// `largest[d]` bytes beside the K and V of `near` pages ([`buffer_near`]).
+pub fn buffer_key_pages(largest: &[u64], parts: &[(u64, u64)], near: u32, slack: u64) -> u32 {
+    largest
+        .iter()
+        .zip(parts)
+        .filter(|(_, (_, keys))| *keys > 0)
+        .map(|(largest, (kv, keys))| {
+            let left = largest.saturating_sub(slack).saturating_sub(kv * u64::from(near));
+            u32::try_from(left / keys).unwrap_or(u32::MAX)
         })
         .min()
         .unwrap_or(u32::MAX)
@@ -1035,6 +1119,32 @@ mod tests {
         // A device without attention blocks does not bound the pool.
         assert_eq!(pages_that_fit(&[big, Room { per_page: 0, ..small }], 2), 80);
         assert_eq!(pages_that_fit(&[], 1), 0);
+    }
+
+    /// The 35B's pool of K/V and keys on a card with RADV's largest buffer of 4 GiB (#322): the
+    /// near pages yield to the keys of the context wanted, and the keys fit beside them.
+    #[test]
+    fn the_mixtures_pool_of_pages_stays_under_the_largest_buffer() {
+        let gib = 1u64 << 30;
+        let largest = [4 * gib - 4, u64::MAX];
+        // A page's K and V and its keys, on a device with attention and on one without.
+        let parts = [(2 << 20, 64 << 10), (0, 0)];
+        let slack = pool_slack(40);
+        // The keys of 16384 pages take 1 GiB: the near pages take the rest.
+        let near = buffer_near(&largest, &parts, 16384, 100_000, slack);
+        let keys = buffer_key_pages(&largest, &parts, near, slack);
+        assert!(keys >= 16384);
+        let pool = parts[0].0 * u64::from(near) + parts[0].1 * u64::from(keys) + slack;
+        assert!(pool <= largest[0], "{pool}");
+        // Keys of more than the buffer holds: the near pages take no more than half.
+        let near = buffer_near(&largest, &parts, 1 << 20, 100_000, slack);
+        assert_eq!(near, u32::try_from((largest[0] - slack) / 2 / parts[0].0).unwrap());
+        // Keys that take three quarters of the buffer leave the near pages the last quarter.
+        let near = buffer_near(&largest, &parts, 49152, 100_000, slack);
+        assert!(buffer_key_pages(&largest, &parts, near, slack) >= 49152);
+        // Without a limit nothing changes.
+        assert_eq!(buffer_near(&[u64::MAX; 2], &parts, 1 << 20, 777, slack), 777);
+        assert_eq!(buffer_key_pages(&[u64::MAX; 2], &parts, 777, slack), u32::MAX);
     }
 
     /// Review 1 of #257: the pool's pages are one buffer of each device, so a device whose

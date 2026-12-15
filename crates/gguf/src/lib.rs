@@ -112,6 +112,15 @@ pub struct Gguf {
     tensor_index: HashMap<String, usize>,
     /// Made from a header alone ([`Gguf::hollow`]).
     hollow: bool,
+    /// The file whose tensors replaced those of the model's own ([`Gguf::open_replacing`]).
+    replacing: Option<Replacing>,
+}
+
+/// A file of tensors that stand in place of the model's own, and the names it may carry.
+#[derive(Clone)]
+struct Replacing {
+    path: PathBuf,
+    names: Vec<String>,
 }
 
 impl std::fmt::Debug for Gguf {
@@ -133,13 +142,76 @@ impl Gguf {
     /// The files are mapped read-only and must not be truncated or rewritten
     /// while the model is open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_inner(path.as_ref(), None)
+    }
+
+    /// Opens exactly the file `path`, as a model of its own whatever its name says of a split:
+    /// the other parts of a split model are not looked for. For what is read from one file of a
+    /// set, such as a table file ([`Gguf::open_replacing`]).
+    pub fn open_alone(path: impl AsRef<Path>) -> Result<Self> {
+        Self::of_first(map_file(path.as_ref())?)
+    }
+
+    /// Opens a model whose tensors `names` come from the file `other` (a GGUF of its own, not a
+    /// part of the split: its metadata is not read and its name need not say anything). A tensor
+    /// of the model's with the same name is replaced; a part of the model whose tensors are all
+    /// replaced is not opened, and may be missing. `other` may hold these tensors and no
+    /// others, and at least one of them.
+    ///
+    /// The files are mapped read-only and must not be truncated or rewritten while the model is
+    /// open ([`Gguf::open`]).
+    pub fn open_replacing(
+        path: impl AsRef<Path>,
+        other: impl AsRef<Path>,
+        names: &[&str],
+    ) -> Result<Self> {
+        let replacing = Replacing {
+            path: other.as_ref().to_owned(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        Self::open_inner(path.as_ref(), Some(replacing))
+    }
+
+    /// The same model opened again, as it was opened, with its own mappings.
+    pub fn reopen(&self) -> Result<Self> {
+        match &self.replacing {
+            Some(r) => {
+                let names: Vec<&str> = r.names.iter().map(String::as_str).collect();
+                Self::open_replacing(self.path(0), &r.path, &names)
+            }
+            None => Self::open(self.path(0)),
+        }
+    }
+
+    /// The file whose tensors replaced the model's own ([`Gguf::open_replacing`]).
+    pub fn replacing(&self) -> Option<&Path> {
+        self.replacing.as_ref().map(|r| r.path.as_path())
+    }
+
+    fn open_inner(path: &Path, replacing: Option<Replacing>) -> Result<Self> {
         let first = match split_name(path) {
             Some(split) if split.part != 1 => split.path_of(1),
             _ => path.to_owned(),
         };
 
         let mut gguf = Self::of_first(map_file(&first)?)?;
+        // The file of the replacing tensors is read first: what it holds says which parts of the
+        // model are not needed.
+        // It is part 1 of what is opened, right behind the model's first part.
+        let other = match &replacing {
+            Some(r) => {
+                let (part, tensors) = open_replacement(r, 1)?;
+                gguf.parts.push(part);
+                Some(tensors)
+            }
+            None => None,
+        };
+        let replaced = |tensors: &[TensorInfo]| {
+            !tensors.is_empty()
+                && other.as_ref().is_some_and(|held| {
+                    tensors.iter().all(|t| held.iter().any(|h| h.name == t.name))
+                })
+        };
 
         let count = gguf.u64("split.count").unwrap_or(0);
         if count > 1 {
@@ -157,16 +229,28 @@ impl Gguf {
             for part in 2..=count {
                 let expected = split.path_of(part);
                 if !expected.is_file() {
+                    // What replaces a part's tensors may stand for the part itself: whatever
+                    // else it held is missing, and its absence is named when it is looked for.
+                    if replacing.is_some() {
+                        continue;
+                    }
                     return Err(Error::MissingSplit { path: first.clone(), part, count, expected });
                 }
                 let mapped = map_file(&expected)?;
                 let index = u16::try_from(gguf.parts.len())
                     .map_err(|_| invalid(&first, "too many parts".into()))?;
                 let parsed = parse(&mapped, index)?;
+                if replaced(&parsed.tensors) {
+                    continue;
+                }
                 gguf.parts.push(mapped);
                 gguf.add_tensors(parsed.tensors)?;
             }
         }
+        if let Some(tensors) = other {
+            gguf.replace_tensors(tensors);
+        }
+        gguf.replacing = replacing;
         Ok(gguf)
     }
 
@@ -205,6 +289,7 @@ impl Gguf {
             tensors: Vec::new(),
             tensor_index: HashMap::new(),
             hollow: false,
+            replacing: None,
         };
         for (i, entry) in parsed.meta.into_iter().enumerate() {
             if gguf.meta_index.insert(entry.key.clone(), i).is_some() {
@@ -228,6 +313,19 @@ impl Gguf {
             self.tensors.push(tensor);
         }
         Ok(())
+    }
+
+    /// Puts `tensors` in place of the tensors of the same names, or after the last one.
+    fn replace_tensors(&mut self, tensors: Vec<TensorInfo>) {
+        for tensor in tensors {
+            match self.tensor_index.get(&tensor.name) {
+                Some(&index) => self.tensors[index] = tensor,
+                None => {
+                    self.tensor_index.insert(tensor.name.clone(), self.tensors.len());
+                    self.tensors.push(tensor);
+                }
+            }
+        }
     }
 
     /// The GGUF format version of the file.
@@ -329,6 +427,27 @@ impl Gguf {
 
 fn invalid(path: &Path, what: String) -> Error {
     Error::Invalid { path: path.to_owned(), what }
+}
+
+/// The file of a replacement mapped as part `index`, and its tensors. It may hold the tensors
+/// of its names and no others.
+fn open_replacement(replacing: &Replacing, index: u16) -> Result<(Part, Vec<TensorInfo>)> {
+    let part = map_file(&replacing.path)?;
+    let parsed = parse(&part, index)?;
+    if let Some(stray) = parsed.tensors.iter().find(|t| !replacing.names.contains(&t.name)) {
+        return Err(invalid(
+            &replacing.path,
+            format!(
+                "holds the tensor '{}', and only {} may come from it",
+                stray.name,
+                replacing.names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+    if parsed.tensors.is_empty() {
+        return Err(invalid(&replacing.path, "holds no tensor".into()));
+    }
+    Ok((part, parsed.tensors))
 }
 
 fn map_file(path: &Path) -> Result<Part> {

@@ -3426,3 +3426,55 @@ fn a_vram_tier_that_starts_with_pieces_without_memory_grows_into_them() {
         assert_eq!(in_vram(&rig, layer), 7, "layer {layer}");
     }
 }
+
+/// A device whose largest buffer holds the slots of two layers (#322): the three layers of one
+/// slot size lie in two pools, every layer keeps its slots, a step finds what it picked where its
+/// layer's pool says, and a loan takes a piece of each pool and gives them back.
+#[test]
+fn layers_of_one_size_cut_into_pools_under_the_largest_buffer_serve_and_lend() {
+    let mut rig = rig(8, 16, |config| config.largest_buffer = vec![2 * 8 * SLOT_BYTES]);
+    let pools: Vec<usize> = (0..LAYERS).map(|layer| rig.store.place(layer).1).collect();
+    assert_eq!(pools[0], pools[1]);
+    assert_ne!(pools[1], pools[2]);
+    for step in 0..2 {
+        let picks: Vec<Vec<u32>> = (0..LAYERS)
+            .map(|l| (0..8).map(|e| (e + step * 3 + l as u32) % EXPERTS).collect())
+            .collect();
+        let picks: Vec<&[u32]> = picks.iter().map(Vec::as_slice).collect();
+        rig.step(&picks);
+    }
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.slots(layer).0, 8);
+        for expert in 0..EXPERTS {
+            if rig.store.device(0).entry(layer, expert) >= 0 {
+                rig.assert_usable(layer, expert);
+            }
+        }
+    }
+    // Each layer keeps two slots during a loan: the pool of two layers lends twelve slots,
+    // the pool of one six.
+    assert_eq!(rig.store.lendable_pieces(0), [12 * SLOT_BYTES, 6 * SLOT_BYTES]);
+    let loans = rig.store.lend_pieces(0, &[5 * SLOT_BYTES, 4 * SLOT_BYTES]).unwrap();
+    let loans = loans.expect("a loan");
+    assert_eq!(
+        loans.iter().map(|l| (l.pool, l.first, l.slots)).collect::<Vec<_>>(),
+        [(pools[0], 16 - 5, 5), (pools[2], 8 - 4, 4)]
+    );
+    rig.settle();
+    assert!(rig.store.scratch_ready(0).unwrap());
+    let lent = |layer: usize, entry: i32| {
+        loans.iter().any(|l| l.pool == pools[layer] && entry >= 0 && entry as u32 >= l.first)
+    };
+    for layer in 0..LAYERS {
+        for expert in 0..EXPERTS {
+            let entry = rig.store.device(0).entry(layer, expert);
+            assert!(!lent(layer, entry), "layer {layer} expert {expert} in lent slot {entry}");
+            if entry >= 0 {
+                rig.assert_usable(layer, expert);
+            }
+        }
+    }
+    rig.store.return_scratch(0).unwrap();
+    let slots: Vec<usize> = (0..LAYERS).map(|l| rig.store.slots(l).0).collect();
+    assert_eq!(slots, [8; LAYERS]);
+}

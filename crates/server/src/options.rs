@@ -649,6 +649,18 @@ pub const OPTIONS: &[Opt] = &[
          device]",
     ),
     Opt::model(
+        "--ngram-table",
+        "<FILE or TYPE>",
+        "For a model with an n-gram table (Qwen4 35B-A3B): the table to read in place of the one \
+         in the model's files, a GGUF that holds that one tensor, per_layer_token_embd.weight. \
+         Its own precision is used (BF16, Q8_0, Q5_1, IQ4_NL), and the quant's second file, \
+         where it holds only the table, need not be there. For a model by name a type (bf16, \
+         q8_0, q5_1, iq4_nl) names the table of that type that unsloth ships, which is fetched \
+         in place of the quant's own. RAM and VRAM stay as they are: rows are read from the \
+         file as a token needs them. The usage profile, the prompt cache on the SSD and the \
+         drafters are kept for the table too [default: the model's own]",
+    ),
+    Opt::model(
         "--expert-prune",
         "<RULE:RANK>",
         "For a mixture of experts: what a step does with a pick whose expert only the SSD \
@@ -1188,6 +1200,7 @@ pub fn other_name(name: &str) -> Option<&'static str> {
         "models-max" => {
             "nothing counts the loaded models: one is unloaded when another needs its memory"
         }
+        "ple" => "the n-gram table of another file is 'ngram-table'",
         "stop-timeout" => "an unload writes nothing and waits for nothing but running requests",
         "ngl" | "gpu-layers" | "n-gpu-layers" => "all of a model is on the devices",
         "fa" | "flash-attn" | "jinja" => "that is always on",
@@ -1311,6 +1324,17 @@ fn chat_variable(value: &str) -> Result<(String, Json), Invalid> {
 fn set_chat_variable(load: &mut LoadOptions, name: &str, value: Json) {
     load.chat_variables.retain(|(known, _)| known != name);
     load.chat_variables.push((name.to_owned(), value));
+}
+
+/// What `--ngram-table` names: a type of the tables a model by name has where the value is the name
+/// of one (any case of letters, `q8_0`), else a file.
+fn ngram_table(value: &str) -> plan::NgramTable {
+    let value = value.trim();
+    let tables = ares_hub::table::models().iter().flat_map(|model| model.tables);
+    match tables.map(|table| table.ty).find(|ty| ty.name().eq_ignore_ascii_case(value)) {
+        Some(ty) => plan::NgramTable::Type(ty),
+        None => plan::NgramTable::File(PathBuf::from(value)),
+    }
 }
 
 /// Sets the option `flag` (a name [`lookup`] gave) to `value`. A later
@@ -1443,6 +1467,12 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 return Err(invalid("--mmproj", value, "a projector file"));
             }
             load.mmproj = Some(PathBuf::from(value));
+        }
+        "--ngram-table" => {
+            if value.trim().is_empty() {
+                return Err(invalid("--ngram-table", value, "a table file or a type"));
+            }
+            load.ngram_table = Some(ngram_table(value));
         }
         "--mmproj-weights" => {
             load.mmproj_weights = match value {

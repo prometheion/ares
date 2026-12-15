@@ -761,6 +761,7 @@ idle-unload = never
             ("chat-template-kwargs = {\"reasoning_effort\": \"medium\"}", "'chat-var'"),
             ("spec-type = ngram-simple,draft-mtp", "'drafters'"),
             ("spec-draft-vocab = /v.txt", "'draft-vocab'"),
+            ("ple = /table.gguf", "'ngram-table'"),
             ("cache-ram = 12288", "'ram'"),
             ("cache-disk = /var/cache/llama", "'cache'"),
             ("cache-disk-size = 65536", "'cache-size'"),

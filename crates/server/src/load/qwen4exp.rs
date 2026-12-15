@@ -203,7 +203,7 @@ where
         Some(rows) => rows,
         None if !wide => MAX_ROWS,
         None => step_rows::<D::Gpu>(
-            &Gguf::open(&options.model)?,
+            &options.open_model()?,
             &devices,
             &Options {
                 kv: asked.kv,
@@ -413,8 +413,7 @@ impl Asked {
                 if gguf.is_hollow() {
                     None
                 } else {
-                    let file =
-                        Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
+                    let file = gguf.reopen().map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
                     Some((path, file))
                 }
             }
@@ -706,7 +705,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// Where the model opened with `opts` goes, and what a page takes on each
     /// device ([`place`]).
     fn place(&self, opts: &ModelOptions) -> Result<(Placement, Vec<u64>), LoadError> {
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         place::<B>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
     }
 
@@ -731,7 +730,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
         let trial = TRIAL_CONTEXT.min(model_context);
-        let gguf = Gguf::open(&self.options.model)?;
+        let gguf = self.options.open_model()?;
         let kind = plan::AttentionKind::of(&gguf);
         if !kind.kv_in_ram() {
             return Err(refuse(
@@ -804,6 +803,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
             (wanted, share),
             (held, heat.as_ref()),
         );
+        // The pool of K/V and keys is one buffer a device, under its largest (#322): the near
+        // pages yield to the keys of the context wanted, and the keys are bound beside them.
+        let largest: Vec<u64> =
+            self.devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
+        let slack = plan::pool_slack(config.n_layer);
+        let near = plan::buffer_near(&largest, &parts, wanted, near, slack);
+        let in_buffer = plan::buffer_key_pages(&largest, &parts, near, slack);
         let ram = match near {
             1 => alone,
             pages => ram_of(pages)?,
@@ -816,7 +822,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .zip(copies_bytes.iter().chain(std::iter::repeat(&0)))
             .map(|((floor, (kv, _)), copies)| floor + kv * u64::from(near) + copies)
             .collect();
-        let fit = plan::key_pages(&slots, &near_floors, &parts, share);
+        let fit = plan::key_pages(&slots, &near_floors, &parts, share).min(in_buffer);
         let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
@@ -836,6 +842,29 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 "; ",
             )
         };
+        if asked.is_some() && in_buffer < wanted {
+            let error = refuse(format!(
+                "--context {}: the indexer's keys of so many tokens and the K and V of the first {} \
+                 pages are one buffer on a device, larger than its largest buffer ({}); name a \
+                 smaller context",
+                plan.wanted,
+                near,
+                join(
+                    self.held
+                        .iter()
+                        .zip(&largest)
+                        .zip(&parts)
+                        .filter(|(_, (_, keys))| *keys > 0)
+                        .map(|((h, largest), _)| format!(
+                            "device {} makes no buffer over {}",
+                            h.device.ordinal(),
+                            Bytes(*largest)
+                        )),
+                    ", "
+                )
+            ));
+            return Err(short(self.site, error));
+        }
         if asked.is_some() && fit < wanted {
             let error = refuse(format!(
                 "--context {}: the devices have no room for the indexer's keys of so many tokens \
@@ -1180,7 +1209,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         } else {
             let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
             let max_rows = batch_rows::<B>(
-                &Gguf::open(&self.options.model)?,
+                &self.options.open_model()?,
                 self.devices,
                 &own,
                 &placement,
@@ -1343,9 +1372,12 @@ pub(super) fn outlook(
         drafter_bytes,
         ..Options::default()
     };
-    let total: Vec<u64> = devices
+    let total: Vec<(u64, u64)> = devices
         .iter()
-        .map(|device| memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal)))
+        .map(|device| {
+            let total = memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal));
+            (total, device.largest_buffer)
+        })
         .collect();
     let rows = match options.ubatch {
         Some(rows) => rows,

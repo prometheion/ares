@@ -782,10 +782,11 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
 #[cfg(test)]
 mod tests {
     use ares_api::Json;
+    use ares_core::GgmlType;
     use ares_cuda::{CacheFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
-    use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, SplitKind};
+    use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, NgramTable, SplitKind};
 
     use super::*;
 
@@ -887,6 +888,21 @@ mod tests {
         assert_eq!(load.kv, Some((CacheFormat::Q8, CacheFormat::F16)));
         assert_eq!(load.draft_vocabulary, Some(PathBuf::from("v.txt")));
         assert_eq!(run(&["--model=m", "--split=layer"]).model.load.split, Some(SplitKind::Layer));
+        // The n-gram table of another file or, by a type, of the model by name's list.
+        assert_eq!(run(&["--model=m"]).model.load.ngram_table, None);
+        assert_eq!(
+            run(&["--model=m", "--ngram-table", "/t/table.gguf_file"]).model.load.ngram_table,
+            Some(NgramTable::File(PathBuf::from("/t/table.gguf_file")))
+        );
+        for (name, ty) in
+            [("q8_0", GgmlType::Q8_0), ("BF16", GgmlType::BF16), ("Iq4_Nl", GgmlType::IQ4_NL)]
+        {
+            assert_eq!(
+                run(&["--model=qwen4-35b-a3b", "--ngram-table", name]).model.load.ngram_table,
+                Some(NgramTable::Type(ty)),
+                "{name}"
+            );
+        }
         // Pruning of experts only the SSD holds: off unless asked for.
         assert_eq!(run(&["--model=m"]).model.load.expert_prune, None);
         assert_eq!(run(&["--model=m", "--expert-prune", "off"]).model.load.expert_prune, None);

@@ -10,6 +10,7 @@
 //! once a byte of it came in this fetch); what came is safe from a
 //! crash and a loss of power (`part.rs`); and whatever ends the download, it says what is kept.
 
+use std::borrow::Borrow;
 use std::fs::{self, File as DiskFile};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -104,16 +105,17 @@ pub(crate) fn io_error(path: &Path) -> impl FnOnce(io::Error) -> FetchError + '_
 
 /// Brings `files` of `source` into `dir`, and returns their paths. `stop` ends it as soon as it is
 /// set; what came of a file stays for the next call.
-pub fn fetch(
+pub fn fetch<F: Borrow<File>>(
     hub: &Hub,
     dir: &Dir,
     source: &Source,
-    files: &[File],
+    files: &[F],
     stop: &AtomicBool,
     say: Say<'_>,
 ) -> Result<Vec<PathBuf>, FetchError> {
+    let files: Vec<&File> = files.iter().map(Borrow::borrow).collect();
     let mut missing = Vec::new();
-    for file in files {
+    for &file in &files {
         match dir.kept(source, file) {
             Kept::Ready => {}
             Kept::Unchecked => check(dir, source, file, stop, say)?,

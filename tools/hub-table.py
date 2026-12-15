@@ -85,6 +85,11 @@ MODELS = [
         "dflash": None,
         "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
         "family_quant": "UD-Q4_K_XL",
+        # The n-gram table: the one tensor of the last file of a quant that has it, and the files
+        # of another precision of it that the repository keeps in a folder of their own
+        # (`engram/*.gguf_file`, which no tool that scans for models picks up).
+        "table": "per_layer_token_embd.weight",
+        "tables": "engram/",
         # Every quant has every tensor, the block too; BF16 stores the shared experts' gates as
         # [2048, 1] where the others and the loader have [2048].
         "shape_quant": "UD-Q8_K_XL",
@@ -185,7 +190,7 @@ def header(url, path, keep):
         with open(kept) as file:
             return json.load(file)
     # Only the first part of a split file holds the metadata with the tokenizer.
-    n = 256 << 10 if re.search(r"-0000[2-9]-of-", path) else 12 << 20
+    n = 256 << 10 if re.search(r"-0000[2-9]-of-|\.gguf_file$", path) else 12 << 20
     while True:
         try:
             found = parse(get(url, 0, n - 1))
@@ -219,14 +224,14 @@ def tensor_bytes(dims, kind):
     return n // values * size
 
 
-def files(repository, revision):
+def files(repository, revision, ending=".gguf"):
     found = json.loads(get(f"{BASE}/api/models/{repository}/revision/{revision}?blobs=true"))
     if found["sha"] != revision:
         raise SystemExit(f"{repository}: asked for {revision}, answered {found['sha']}")
     return {
         s["rfilename"]: (s["size"], s["lfs"]["sha256"])
         for s in found["siblings"]
-        if s.get("lfs") and s["rfilename"].endswith(".gguf")
+        if s.get("lfs") and s["rfilename"].endswith(ending)
     }
 
 
@@ -371,13 +376,40 @@ def model(entry, keep, written):
     out.append(f"        source: Source {{\n            repository: \"{repository}\",\n"
                f"            revision: \"{revision}\",\n        }},")
     out.append("        quants: &[")
+    table = entry.get("table")
     for quant in order:
+        # Whether the last file of the quant holds the n-gram table and nothing else.
+        own = False
+        if table and len(quants[quant]) > 1:
+            last = [found for path, found in parts_of[quant] if path == quants[quant][-1]]
+            own = bool(last) and [t[0] for t in last[0]["tensors"]] == [table]
         out.append(f"            Quant {{\n                name: \"{quant}\",\n"
                    "                files: &[")
         for path in quants[quant]:
             out.append(rust_file(20, path, *listed[path], older_files.get(path, ())) + ",")
-        out.append("                ],\n            },")
+        out.append(f"                ],\n                table: {str(own).lower()},\n            }},")
     out.append("        ],")
+    tables = []
+    if entry.get("tables"):
+        found_tables = files(repository, revision, ".gguf_file")
+        for path in sorted(found_tables):
+            if not path.startswith(entry["tables"]):
+                continue
+            tensors = header(url(path), path, keep)["tensors"]
+            if [t[0] for t in tensors] != [table]:
+                raise SystemExit(f"{path}: not a file of the table {table} alone")
+            tables.append((tensors[0][2], path, found_tables[path]))
+        # From the most precise to the least, as the sizes say.
+        tables.sort(key=lambda t: -t[2][0])
+    if tables:
+        out.append("        tables: &[")
+        for kind, path, (size, sha) in tables:
+            out.append(f"            Table {{\n                ty: GgmlType::{kind},\n"
+                       f"                file: {rust_file(16, path, size, sha).lstrip()},\n"
+                       "            },")
+        out.append("        ],")
+    else:
+        out.append("        tables: &[],")
     out.append("        mtp: Single {")
     out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
                f"                revision: \"{mtp_revision}\",\n            }},")
@@ -423,7 +455,8 @@ def main():
     written["src/table/sources.rs"] = (
         "//! Written by tools/hub-table.py from what Hugging Face answered: do not edit. Every path, "
         "size\n//! and sha256 is the API's at the revision named beside it.\n\n"
-        "use super::{File, Licence, Named, Norm, Quant, Single, Source};\n\n"
+        "use ares_core::GgmlType;\n\n"
+        "use super::{File, Licence, Named, Norm, Quant, Single, Source, Table};\n\n"
         "#[rustfmt::skip]\npub(super) static MODELS: &[Named] = &[\n" + "\n".join(entries) + "\n];\n\n"
         "#[rustfmt::skip]\npub(super) static REFERENCE: Single = Single {\n"
         f"    source: Source {{\n        repository: \"{repository}\",\n"
