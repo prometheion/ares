@@ -1789,8 +1789,9 @@ microseconds of the block scores per layer:
 - f16 keys halve the bytes and the time of one row (0.7 ms a step at 512K) and the VRAM the keys
   take (1.22 MiB per 1000 cells as f32, 640 MiB at 512K). The engine keeps f32 (the reference's
   definition; the fork keeps the pooled keys in the cache's type, and either format can flip
-  near-equal scores). Whether f16 changes the model's answers is not measured; it stays an
-  option (`mixture::Options::keys`, `qwen4exp_run --keys f16`).
+  near-equal scores). f16 becomes the default only after a measurement of what it changes:
+  the picks, the logits and the greedy tokens at 128K to 512K (the owner's plan on #333). Until
+  then it is an option (`mixture::Options::keys`, `qwen4exp_run --keys f16`).
 - The scores of a group of rows (a window of drafts) now read two keys a turn of the warp
   (`q4_block_scores` in `q4_indexer.cuh`): 6 to 12 % faster at four rows with f32 keys, the bits
   of every score the same (`windows_score_and_select_as_one_row_at_a_time`). One row keeps one
