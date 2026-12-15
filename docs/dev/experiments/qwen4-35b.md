@@ -1883,3 +1883,39 @@ A change that counted the loan's evictions in the RAM tier's worth and plan (the
 a layer kept while lent, and a tier planned for the widest loan) left the drive misses where they
 were (801 against 797 at 121K): the tier has no room for them at 16G, and is left out. The 32K
 prompt's 359-382 drive misses were the loan of its 32768-row pass, gone with equal passes.
+
+**Two cards** (`f2`, 14:07-14:22, RTX 4070 + RTX 3060 with the P2P driver, `--devices 0,1
+--context 131072 --ram 16G`, one hold, A B B A; `branch` is `c5` without #248, the branch as
+committed). The cards share every layer, each owning the experts its VRAM room says (98 and 142
+slots a layer):
+
+| run (load) | 4K | 32K | 121K |
+|---|---:|---:|---:|
+| main, 1 (1.48) | 6.16 | 26.33 | 83.97 |
+| branch, 1 (1.40) | 6.26 | 24.86 | 83.55 |
+| branch, 2 (1.49) | 6.02 | 24.93 | 86.27 |
+| main, 2 (1.40) | 5.83 | 26.00 | 82.68 |
+
+The branch reads the 32K prompt 5 % faster (equal passes) and the others as main does. Both read
+prompts 1.7 to 2.7 times slower than the RTX 4070 alone (#196). The store waited 0.15-0.57 s a
+prompt for the drive, though it counted 1500-8000 drive misses (its RAM tier is 1120 slots, as
+VRAM holds 9600 of the 10 240 experts). The RTX 3060 owns about 60 % of each layer's experts with
+less than half the RTX 4070's compute, so a pass, which is compute-bound, waits for it at every
+layer.
+
+**384K on one card** (`f384a`, 14:49-15:06, `--devices 0 --context 401408 --ram 20G`, one hold,
+A B B A, a prompt of 363 217 tokens after the warm one; 3640 VRAM slots in every run):
+
+| run (load) | 363K, s | tokens/s | drive misses |
+|---|---:|---:|---:|
+| main, 1 (1.45) | 182.08 | 1994.9 | 3978 |
+| branch, 1 (1.46) | 180.11 | 2016.7 | 3307 |
+| branch, 2 (1.37) | 180.38 | 2013.7 | 3458 |
+| main, 2 (1.24) | 182.15 | 1994.0 | 3778 |
+
+One per cent: twelve passes of about 30 270 rows against eleven of 32 768 and one of 2769, and the
+inbox by the cores. On both cards (`f384b`, 15:27-15:52, `--devices 0,1`, same prompt, A B B A):
+main 277.21 and 283.53 s, the branch 291.64 and 273.80 s, the same within the spread (1245-1327
+tokens/s, against 1994-2017 on the RTX 4070 alone). The store counted 23 000 drive misses on two
+cards and waited 0.54-0.56 s for the drive in each run. The prompt indexer's scores on tensor
+cores (item 7 of the Strata report) were not taken up.
