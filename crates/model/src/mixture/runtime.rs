@@ -590,14 +590,19 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// parts are open.
     pub fn take_store_stats(&self) -> Option<StoreStats> {
         let flow = self.flow.get()?;
+        let n_experts = self.config.experts().count as u32;
         flow.fold_wide();
         let (stats, ram_bytes, held) = {
             let mut feed = flow.lock_feed();
-            let held = self.layout.model_layers().fold((0, 0, 0), |(vram, ram, out), at| {
+            let (vram, ram) = self.layout.model_layers().fold((0, 0), |(vram, ram), at| {
                 let (in_vram, in_ram) = feed.store.held(at);
-                let outside = feed.store.outside(at) as u64;
-                (vram + in_vram as u64, ram + in_ram as u64, out + outside)
+                (vram + in_vram as u64, ram + in_ram as u64)
             });
+            let layers: Vec<usize> = self.layout.model_layers().collect();
+            let outside = experts_outside(&layers, self.layout.per_layer, n_experts, |at, e| {
+                feed.store.holds(at, e)
+            });
+            let held = (vram, ram, outside);
             (feed.store.take_stats(), feed.store.ram_bytes().0, held)
         };
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
@@ -962,5 +967,41 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         cx: DeviceContext<'_, B>,
     ) -> Result<Box<dyn DeviceModel<B>>, ModelError> {
         self.open_part(cx).inspect_err(|error| self.meeting.fail(error.to_string()))
+    }
+}
+
+/// The experts of the model's layers that no tier holds: `layers` are the store's layers of
+/// the model, `per_layer` of them for each layer of the model (one per device when the devices
+/// share every layer, each holding its own experts of it), and `holds(at, e)` says whether
+/// store layer `at` holds expert `e` in VRAM or RAM. An expert counts once for its layer, as
+/// outside only when no device's store layer holds it.
+fn experts_outside(
+    layers: &[usize],
+    per_layer: usize,
+    n_experts: u32,
+    holds: impl Fn(usize, u32) -> bool,
+) -> u64 {
+    layers
+        .chunks(per_layer.max(1))
+        .map(|group| (0..n_experts).filter(|e| !group.iter().any(|at| holds(*at, *e))).count())
+        .sum::<usize>() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    /// Two devices that share every layer hold their own experts of it, each in a store layer
+    /// of its own: an expert one of them holds is not outside, though the other's store layer
+    /// lacks it (the gauge counted 9900 of 10 240 experts outside on two cards, #248).
+    #[test]
+    fn an_expert_counts_as_outside_only_when_no_device_holds_it() {
+        // Two layers of four experts on two devices: store layers 0 and 1 are the first
+        // layer's, 2 and 3 the second's. The first device holds experts 0 and 1, the second 2.
+        let holds = |at: usize, e: u32| match at % 2 {
+            0 => e < 2,
+            _ => e == 2,
+        };
+        assert_eq!(super::experts_outside(&[0, 1, 2, 3], 2, 4, holds), 2);
+        // One store layer a layer: each counts on its own.
+        assert_eq!(super::experts_outside(&[0, 1], 1, 4, holds), 2 + 3);
     }
 }
