@@ -1903,6 +1903,32 @@ tier is 1120 slots, as VRAM holds 9600 of the 10 240 experts). The RTX 3060 owns
 layer's experts with less than half the RTX 4070's compute, so a pass, which is compute-bound, waits
 for it at every layer.
 
+**Two cards again** (fix round, the review's finding that `f2`'s means leaned slower). A second
+hold (`g2`, 17:11-17:33, A B A B, `branch` = 719bfd55) drew different load plans by side: both
+branch runs kept 734-745 near pages and 3680 expert slots on the RTX 4070, both main runs 275 and
+3920, so it compares plans as much as builds (4K 5.92 and 5.76 s against main's 6.19 and 5.71,
+121K 85.70 and 81.61 against 84.25 and 82.24). A third (`g3`, 18:35-18:53, A B A B, `branch` =
+the fix round's 50bedc99, every run loaded until it kept at most 500 near pages, as `f2`'s all
+did; load 1.41-1.49 at each start, the first main run's five-minute load 17.9):
+
+| run | 4K | 121K |
+|---|---:|---:|
+| main, 1 | 6.09 | 89.33 |
+| branch, 1 | 5.82 | 83.30 |
+| main, 2 | 5.81 | 82.76 |
+| branch, 2 | 5.92 | 83.00 |
+
+Over `f2` and `g3`, four runs a side of one plan: 4K main 5.97 s, the branch 6.01 (+0.6 %); 121K
+main 84.69 (83.14 without the disturbed 89.33, which also wrote at 14.7 tokens/s against 29-35),
+the branch 84.03. The branch is as fast as main on two cards.
+
+**One card, the fix round's tree** (`g1`, 19:24-19:33, `--devices 0`, every run with at least 500
+near pages and 3600 slots, A B A B, load 1.39-1.46 at each start; `branch` = 50bedc99, which cuts
+at the widest pass only where passes read the drive and logs that the tiers here hold a place for
+every expert): 4K main 2.42 and 2.42 s, the branch 2.28 and 2.29 (-6 %); 32K main 17.42 and 17.18,
+the branch 14.01 and 13.94 (-19 %). Both sides read a little slower than at noon (ab3: 2.28 and
+2.14), the gains are the same.
+
 **384K on one card** (`f384a`, 14:49-15:06, `--devices 0 --context 401408 --ram 20G`, one hold,
 A B B A, a prompt of 363 217 tokens after the warm one; 3640 VRAM slots in every run):
 
