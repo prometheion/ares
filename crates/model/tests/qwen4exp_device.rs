@@ -24,15 +24,16 @@ use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, Precision, Prune, PruneRule,
-    PruneWeights, Route,
+    CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, KeyFormat, Precision, Prune,
+    PruneRule, PruneWeights, Route,
 };
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
-    InRam, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup,
-    RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
+    InRam, IndexerOut, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile,
+    PruneSetup, RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
 };
+use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
 use ares_runtime::expert_store::{ExpertNeighbours, Near, ProfileKey, Serve, StoreStats};
@@ -1474,6 +1475,94 @@ fn experts_read_ahead_of_their_router_change_nothing() {
         } else {
             assert!(stats.predicted > 0 && stats.predicted_picked > 0, "{stats:?}");
         }
+    }
+}
+
+/// The indexers a probe that asks for them was shown, by layer.
+struct Shown {
+    indexers: Vec<(usize, IndexerOut)>,
+}
+
+impl Probe for Shown {
+    fn before(&mut self, _layer: usize) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn after(&mut self, layer: usize, out: LayerOut<'_>) {
+        if let Some(indexer) = out.indexer {
+            self.indexers.push((layer, indexer));
+        }
+    }
+
+    fn indexer_slot(&self) -> Option<u32> {
+        Some(0)
+    }
+}
+
+/// What a probe that asks for the indexer is shown (#333 measures f16 pooled keys with it): an
+/// attention layer's queries and the sequence's pooled keys, from which every row past the
+/// dense limit scores its blocks as the reference does, the keys in the pool's format.
+#[test]
+fn the_probe_shows_the_indexers_queries_and_pooled_keys() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(11);
+    let gguf = open("indexer", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let steps = [8usize, 8, 1, 8, 8, 1];
+    let all = synthetic.shape.tokens(steps.iter().sum(), 5);
+    let (heads, dim, block) = (c.indexer.n_head, c.indexer.key_dim, c.indexer.block);
+    let attention = c.attention_layers.iter().filter(|a| **a).count();
+    for keys in [KeyFormat::F32, KeyFormat::F16] {
+        let mut opts = options(devices.len(), c.n_layer, CacheFormat::F16);
+        opts.model.part.keys = keys;
+        let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+        let n_expert = c.experts().count as u32;
+        session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+        let mut state = SequenceState::new(&c);
+        let (mut at, mut worst, mut scored, mut half_values) = (0, 0.0f64, 0, true);
+        for &count in &steps {
+            let tokens = &all[at..at + count];
+            let layers = expected(&reference, &c, &w, &state, tokens);
+            let mut probe = Shown { indexers: Vec::new() };
+            let rows = Rows { slot: 0, tokens, direct: true, wanted: Wanted::None };
+            session.step_probed(&[rows], &mut probe).unwrap();
+            assert_eq!(probe.indexers.len(), attention, "every attention layer once");
+            for (layer, shown) in &probe.indexers {
+                assert!(c.attention_layers[*layer]);
+                assert_eq!(shown.format, keys);
+                assert_eq!(shown.queries.len(), count * heads * dim);
+                assert_eq!(shown.keys.len(), (at + count) / block * dim, "the complete blocks");
+                half_values &= shown
+                    .keys
+                    .iter()
+                    .all(|v| ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v)) == *v);
+                for (row, selection) in layers[*layer].selections.iter().enumerate() {
+                    let Some((_, want)) = selection.as_ref().filter(|(_, s)| !s.is_empty()) else {
+                        continue;
+                    };
+                    let u = &shown.queries[row * heads * dim..][..heads * dim];
+                    let got: Vec<f32> = shown.keys[..want.len() * dim]
+                        .chunks_exact(dim)
+                        .map(|key| pieces::block_score(u, key))
+                        .collect();
+                    worst = worst.max(rel_rms(&got, want));
+                    scored += 1;
+                }
+            }
+            let window = reference.window(&state, tokens, LogitRows::None).unwrap();
+            reference.commit(&mut state, &window, count).unwrap();
+            at += count;
+        }
+        eprintln!(
+            "  keys {keys:?}: {scored} rows past the dense limit, their scores from what the \
+             probe shows {worst:.2e} from the reference's"
+        );
+        assert!(scored >= 4 * attention, "{scored} rows scored");
+        assert!(worst < 1e-2, "{worst:.2e}");
+        // The keys are the pool's: f16 values exactly when the pool keeps f16.
+        assert_eq!(half_values, keys == KeyFormat::F16);
     }
 }
 

@@ -90,6 +90,7 @@ use super::load::{
     DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
+use super::session::IndexerOut;
 use crate::blocks::far::{FarCopies, FarPool, copies};
 use crate::blocks::graphs::StepGraphs;
 use crate::blocks::indexer::{self, Carry, Indexer};
@@ -1678,23 +1679,81 @@ impl<B: MixtureGpu> Part<B> {
         Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 
+    /// The cells of a block of the indexer's pooled keys.
+    pub fn indexer_block(&self) -> u32 {
+        self.f.indexer.shape.block
+    }
+
+    /// What the indexer of the part's attention layer `i` holds once the layer has run, for a
+    /// probe: the queries of the step's `rows` rows as the block scores read them (normed and
+    /// rotated, `rows * heads * key_dim` values) and the pooled keys of the first `blocks`
+    /// blocks of the sequence in `slot` (`blocks * key_dim` values, widened to f32 from the
+    /// pool's format), out of the pools at `pools`. `None` where the part holds no attention of
+    /// the layer. Waits for the device: for measurements, after [`Part::flush`].
+    pub fn read_indexer(
+        &self,
+        pools: DevicePtr,
+        i: usize,
+        rows: usize,
+        slot: u32,
+        blocks: u32,
+    ) -> Result<Option<IndexerOut>, ModelError> {
+        let Some(at) = self.f.attention.get(i).copied().flatten() else { return Ok(None) };
+        let indexer = self.f.indexer;
+        let (heads, id) = (indexer.shape.n_head as usize, indexer.shape.key_dim as usize);
+        let queries = self.read_scratch(self.f.s.iq, rows * heads * id)?;
+        // The pool of the layer: a slot per page, the keys of the page's blocks in order.
+        let slot_bytes = indexer.key_slot_bytes() as usize;
+        let per_slot = indexer.shape.blocks_per_entry() as usize;
+        let pool =
+            self.read_device(pools.offset(at.key_pool), self.opts.pages() as usize * slot_bytes)?;
+        let stride = self.opts.table_stride() as usize;
+        let table = &self.entries[slot as usize * stride..][..stride];
+        let value_bytes = indexer.keys.bytes() as usize;
+        let mut keys = Vec::with_capacity(blocks as usize * id);
+        for j in 0..blocks as usize {
+            let page = Indexer::key_entry(table[j / per_slot]) as usize;
+            let at = page * slot_bytes + (j % per_slot) * id * value_bytes;
+            let key = &pool[at..at + id * value_bytes];
+            match indexer.keys {
+                KeyFormat::F32 => {
+                    keys.extend(key.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)))
+                }
+                KeyFormat::F16 => keys.extend(
+                    key.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| ares_quant::f16_to_f32(u16::from_le_bytes(*b))),
+                ),
+            }
+        }
+        let shape = indexer.shape;
+        Ok(Some(IndexerOut { queries, keys, shape, format: indexer.keys }))
+    }
+
     fn read_scratch(&self, offset: u64, n: usize) -> Result<Vec<f32>, ModelError> {
-        let mut bytes = vec![0u8; n * 4];
-        // SAFETY: the section at `offset` of the running step's scratch holds
-        // `n` values; the stream is waited for before the copy's target is read.
+        let bytes = self.read_device(self.at(offset), n * 4)?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    }
+
+    /// `n` bytes of the device's memory at `at`, once everything enqueued so far has run.
+    fn read_device(&self, at: DevicePtr, n: usize) -> Result<Vec<u8>, ModelError> {
+        let mut bytes = vec![0u8; n];
+        // SAFETY: the caller names memory of the part that holds `n` bytes; the stream is
+        // waited for before the copy's target is read.
         unsafe {
             if B::PAGEABLE_COPIES {
-                self.side.copy_to_host(bytes.as_mut_ptr(), self.at(offset), bytes.len())?;
+                self.side.copy_to_host(bytes.as_mut_ptr(), at, n)?;
                 self.side.synchronize()?;
             } else {
                 // Through page-locked memory (a probe's path: allocated for the copy).
-                let mut host = B::PinnedBuffer::new(&self.device, (n * 4).max(4))?;
-                self.side.copy_to_host(host.as_mut_ptr(), self.at(offset), n * 4)?;
+                let mut host = B::PinnedBuffer::new(&self.device, n.max(4))?;
+                self.side.copy_to_host(host.as_mut_ptr(), at, n)?;
                 self.side.synchronize()?;
-                bytes.copy_from_slice(&host[..n * 4]);
+                bytes.copy_from_slice(&host[..n]);
             }
         }
-        Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+        Ok(bytes)
     }
 
     /// What the host reads of the part's routers, shared with whoever feeds
