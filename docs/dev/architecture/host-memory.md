@@ -119,9 +119,18 @@ experts of an 82 GB file on a QLC drive, which every pass of a prompt read again
 3. The prompt cache gives up what it holds, at once and without a write (its far pages, its
    pages in RAM, its checkpoints down to the floor: `Cache::give_way`), and unlocks every chunk
    of places that holds no checkpoint any more (`PinnedRam::release_unused_checkpoints`).
-4. The model is asked again. When nothing more can go, the request that holds the most pages
-   beyond VRAM ends (the step's prompts first) with an error that says what was short
-   (`EngineError::NoMemory`, HTTP 507 `insufficient_memory`). The step runs without it.
+4. The model is asked again. When the prompt cache had nothing more to give, the model is
+   asked past its allowances (`Model::make_room_past_allowances`, `Flow::make_room_past`): the
+   tier gives what the K and V lack, down to its floor. The allowances leave the cache its floor,
+   and what the cache holds above it may not go at once (a place in a transfer or with the
+   writer); until 2026-12-15 a request of 338K tokens on the 35B ended with 507 for 1.1 MiB
+   while the tier held 14.4 GiB above a floor of 48.6 MiB (#258). The tier takes its allowance
+   again when the cache has given its surplus back.
+5. When nothing more can go, the request that holds the most pages beyond VRAM ends (the step's
+   prompts first) with an error that says what was short (`EngineError::NoMemory`, HTTP 507
+   `insufficient_memory`). The step runs without it. A tier above its allowance that gave
+   nothing says why in the log (`ExpertStore::ram_held_by`: a step running, reads from the
+   file, copies to the devices, CPU jobs, a busy transit, or no piece it can give).
 
 `Flow::before_step` still locks what a record names, for steps the conductor writes without
 planning (the warm-up), and fails the step when it cannot.

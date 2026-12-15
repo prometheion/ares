@@ -900,7 +900,14 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         match self.flow.get() {
-            Some(flow) => flow.make_room(live),
+            Some(flow) => flow.make_room(live, false),
+            None => Ok(0),
+        }
+    }
+
+    fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
+        match self.flow.get() {
+            Some(flow) => flow.make_room(live, true),
             None => Ok(0),
         }
     }

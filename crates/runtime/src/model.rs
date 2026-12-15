@@ -911,6 +911,17 @@ pub trait Model: Send + Sync + 'static {
         Ok(0)
     }
 
+    /// [`Model::make_room`] once the prompt cache has given up all it can now and the RAM
+    /// limit still lacks room: the elastic users above the prompt cache give past their
+    /// allowances too (the tier of experts down to its floor), since the K and V of running
+    /// sequences rank above them. Their allowances leave the prompt cache its floor, and what
+    /// the cache holds above it may be in a transfer or with the writer for a while (#258).
+    /// Returns the bytes still lacking; the conductor then ends a request. By default what
+    /// [`Model::make_room`] does.
+    fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
+        self.make_room(live)
+    }
+
     /// The step of `record` is about to be handed to the devices: the place
     /// where the model's page-locked memory changes (pieces locked for what
     /// the step reads, others given back). Called on the conductor's thread

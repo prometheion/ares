@@ -32,6 +32,12 @@ pub enum Failure {
     /// step: the part goes on with the step and reports a fault of each
     /// ([`DeviceModel::sequence_faults`]), as a check that names one slot does.
     Sequence { token: u32, after: u32 },
+    /// The model's elastic users hold all the room the RAM limit leaves within their
+    /// allowances: whenever a page beyond VRAM is in use ([`Model::far_pages`]) the limit lacks
+    /// `short` bytes for its K and V ([`Model::make_room`]) until they are asked past their
+    /// allowances ([`Model::make_room_past_allowances`]), which gives the room for good. The
+    /// device parts do not fail.
+    FarRoom { short: u64 },
 }
 
 /// What fails, where and when.
@@ -41,7 +47,7 @@ pub struct Fault {
     pub device: usize,
     /// The step of that part that fails, counted from 1 by the calls of
     /// `enqueue` it has had (the runtime's own warm-up steps are the first).
-    /// Ignored for [`Failure::Open`] and [`Failure::Sequence`].
+    /// Ignored for [`Failure::Open`], [`Failure::Sequence`] and [`Failure::FarRoom`].
     pub step: u64,
     pub how: Failure,
 }
@@ -52,11 +58,18 @@ pub struct Fault {
 pub struct Faulty<M> {
     inner: M,
     fault: Fault,
+    /// For [`Failure::FarRoom`]: the room was given past the allowances.
+    given_past: std::sync::atomic::AtomicBool,
 }
 
 impl<M: Model> Faulty<M> {
     pub fn new(inner: M, fault: Fault) -> Self {
-        Self { inner, fault }
+        Self { inner, fault, given_past: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// For [`Failure::FarRoom`]: whether the conductor asked past the allowances.
+    pub fn given_past(&self) -> bool {
+        self.given_past.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -162,7 +175,21 @@ impl<M: Model> Model for Faulty<M> {
     }
 
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
+        if let Failure::FarRoom { short } = self.fault.how
+            && !self.given_past()
+            && let Some(far) = self.inner.far_pages()
+            && live.iter().skip(far.first as usize).any(|l| *l)
+        {
+            return Ok(short);
+        }
         self.inner.make_room(live)
+    }
+
+    fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
+        if let Failure::FarRoom { .. } = self.fault.how {
+            self.given_past.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.inner.make_room_past_allowances(live)
     }
 
     fn own_rows(&self) -> u32 {
@@ -256,7 +283,7 @@ impl DeviceModel for FaultyPart {
                     )));
                 }
                 Failure::Panic => panic!("injected panic in step {}", self.steps),
-                Failure::Open | Failure::Sequence { .. } => {}
+                Failure::Open | Failure::Sequence { .. } | Failure::FarRoom { .. } => {}
             }
         }
         self.faults.clear();

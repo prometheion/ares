@@ -204,6 +204,9 @@ impl Model for Wrapped {
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         self.inner.make_room(live)
     }
+    fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
+        self.inner.make_room_past_allowances(live)
+    }
 
     fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         self.inner.before_step(record)
