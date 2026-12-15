@@ -1774,3 +1774,50 @@ At 4K and 32K the read ahead is not slower: 2.41 s in both runs against 2.45-3.1
 17.15-19.07 s against 17.94-21.34 s. At 121K the best runs are 51.24 s against 59.61 s (14 % less),
 and the spread between runs of the same binary is 12-14 s. The store's counters agree between the
 sides (RAM misses 4939-4978 at warm-up, 21523-21646 at 121K; drive misses 927-1001 at 121K).
+
+## The MTP links over a window (2026-12-15, branch `model/drafting`, #327)
+
+Strata's drafter attends densely over its newest 32 768 cells in a ring in VRAM. The branch lets
+the 35B's MTP links do the same past the indexer's dense limit (`--mtp-window on`): the load
+measures what a link's attention costs over the indexer's picks at depth and over windows in
+VRAM, and takes the widest window that costs no more. On the RTX 4070 it took 19 068 to 22 364
+cells, held by copies of 4 769 to 5 593 far blocks (11.4 to 13.0 MiB).
+
+`ares --devices 0 --ram 20G --context 532480 --parallel 1 --drafters <unsloth's MTP file, Q8_0>`,
+UD-Q4_K_XL on the RTX 4070 alone, release builds of main (ee121af9) and the branch (998f6201),
+the usage profile copied fresh for every start. One text, each prompt a prefix of the next (the
+prompt cache keeps the shorter), then a question; each depth at temperature 0.6, 0.95 and 1.0
+(top-k 20), 256 tokens. Under `quiet.sh exclusive`, main then the branch in each round, the load
+at each start noted. Decode tokens per second, and tokens per verified window
+(1 + accepted / windows, `drafts.windows`), at 0.6 / 0.95 / 1.0:
+
+| Round (load) | Depth | main tok/s | branch tok/s | main tok/window | branch tok/window |
+| --- | --- | --- | --- | --- | --- |
+| 1 (2.8, 2.0) | 168K | 61.8 / 67.8 / 68.5 | 62.4 / 67.9 / 70.3 | 1.59 / 1.57 / 1.60 | 1.57 / 1.55 / 1.56 |
+| 1 | 508K | 56.7 / 63.5 / 72.9 | 53.8 / 59.4 / 69.2 | 1.83 / 1.62 / 1.66 | 1.33 / 1.40 / 1.57 |
+| 2 (3.8, 2.8) | 128K | 63.6 / 68.1 / 74.2 | 61.7 / 65.1 / 68.3 | 1.61 / 1.56 / 1.62 | 1.58 / 1.49 / 1.64 |
+| 2 | 384K | 63.1 / 61.8 / 68.6 | 66.6 / 59.6 / 71.4 | 1.96 / 1.79 / 1.82 | 1.70 / 1.74 / 1.70 |
+| 2 | 508K | 62.6 / 70.7 / 80.8 | 60.5 / 48.6 / 65.8 | 2.05 / 2.01 / 2.18 | 1.95 / 2.01 / 2.03 |
+| 3 (8.9, 2.9) | 128K | 60.3 / 68.8 / 75.2 | 56.8 / 65.4 / 73.7 | 1.51 / 1.57 / 1.67 | 1.43 / 1.49 / 1.61 |
+| 3 | 384K | 70.5 / 74.5 / 72.6 | 66.2 / 62.6 / 63.8 | 1.71 / 1.70 / 1.58 | 1.59 / 1.69 / 1.67 |
+| 3 | 508K | 57.4 / 72.1 / 73.3 | 60.4 / 69.8 / 64.3 | 1.63 / 1.62 / 1.62 | 1.79 / 1.91 / 1.73 |
+
+(Round 1 asked 168K and 508K; two 384K replies of the branch ended at 128 and 145 tokens.
+Round 3's main side began at a load of 8.9.) A link cost
+1.40 to 1.42 ms with the window against 1.43 to 1.50 ms over the indexer's picks: the indexer's
+part of a link is small beside the block's experts and the draft head. What the links drafted
+right fell: the first link 442 of 745 verified drafts against 475 of 756 over round 2 (0.59
+against 0.63), and about 0.53 against 0.60 over the 128K requests alone, where the window of 19K
+cells leaves out 109K cells the indexer could pick. In two of five 508K starts of the branch the
+block's first chains after the prompt drafted badly (4 of 26 and 10 of 53 drafts right in the
+first request) and the policy then asked it little (26 and 49 links in its three 508K requests,
+against 266 of main's in round 1 and 333 in another start of the branch); main did the same once
+(17 of 77 in round 3), so that is not the window's. Read where it lies, without the
+copies, a window of 29 156 cells cost 2.57 ms a link at 508K.
+
+No depth was faster in every round (384K gained at two temperatures in round 2 and lost at all
+three in round 3; the branch's faster 508K run at 0.6 came where main's chains had failed), so
+the window is off by default; the indexer's picks stay the
+links' attention at every context length. The option stays for longer contexts and other cards,
+where the indexer's scores over every pooled key cost a link more (about 1.1 ms at 768K on an RTX
+4080).

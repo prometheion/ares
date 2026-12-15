@@ -1154,7 +1154,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // head, in the room the near pages and the copies leave there.
         let head = indices.iter().position(|d| placement.devices[*d].head);
         let (mtp_window, window_bytes, window_said) = match head {
-            Some(i) if self.asked.mtp.is_some() => {
+            Some(i) if self.asked.mtp.is_some() && self.options.mtp_window => {
                 let d = indices[i];
                 let taken = copies_bytes.get(d).copied().unwrap_or(0)
                     + devices[i].page_bytes * u64::from(choice.pages.saturating_sub(1));
@@ -1289,7 +1289,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
         }
         // The copies of the window: a block of `block` cells each, its K and V and the state
         // beside, and the map of every far page.
-        let copies = (self.asked.parallel * (cells.div_ceil(block) + 2)).max(ares_cuda::FAR_MIN_SLOTS);
+        let copies =
+            (self.asked.parallel * (cells.div_ceil(block) + 2)).max(ares_cuda::FAR_MIN_SLOTS);
         let slot_bytes =
             price.layer_bytes * u64::from(block) / u64::from(plan::CELLS_PER_PAGE) + FAR_SLOT_STATE;
         let bytes = u64::from(copies) * slot_bytes + FarBlocksMap::bytes(wanted, 1);

@@ -69,7 +69,10 @@ tokens first, the model's logits in that order.
   widest window that costs a link no more (`WindowPrice::widest`); the copies stay while what they
   spare the chain's links in reads from RAM beats what their VRAM spares as expert slots
   (`Planning::mtp_window` in `server/src/load/qwen4exp.rs`), else the window is the dense limit's
-  cells, read where they lie. The log's plan line says what was measured and chosen.
+  cells, read where they lie. The log's plan line says what was measured and chosen. Off unless
+  `--mtp-window on` asks for it: on the 35B on one RTX 4070 the window drafted no faster than the
+  indexer's picks from 128K to 508K tokens (a link 1.42 against 1.49 ms, and fewer drafts right
+  at depth; `experiments/qwen4-35b.md`, "The MTP links over a window").
 - *The chain stays on the device.* The device's sampler makes a link's pick and writes it into
   the next link's record, whose embedding the device gathers from the embedding rows it keeps
   (the head view's tokens: the whole table without a draft vocabulary, 337 MiB; the vocabulary's

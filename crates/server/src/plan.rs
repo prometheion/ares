@@ -250,6 +250,11 @@ pub struct LoadOptions {
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
+    /// Whether a mixture's MTP links attend over a window of the newest cells past the
+    /// indexer's dense limit, where the load measures that it costs a link no more than the
+    /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
+    /// from 128K to 508K tokens (`docs/dev/experiments/qwen4-35b.md`).
+    pub mtp_window: bool,
     /// The projector the model reads images through (`--mmproj`): the image
     /// tower's GGUF beside the model's. `None`: the model reads no images.
     pub mmproj: Option<PathBuf>,
@@ -325,6 +330,7 @@ impl LoadOptions {
             max_request_context: None,
             step_profile: None,
             expert_prune: None,
+            mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
             image_max_tokens: IMAGE_MAX_TOKENS,

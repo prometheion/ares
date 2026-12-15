@@ -671,6 +671,15 @@ pub const OPTIONS: &[Opt] = &[
          10th of ten picks [default: off]",
     ),
     Opt::model(
+        "--mtp-window",
+        "<on|off>",
+        "For a mixture of experts with an MTP block (Qwen4 35B-A3B, Flash-Next): on lets its \
+         links past the indexer's first 2 051 cells attend over the newest cells of a \
+         sequence instead of the indexer's picks, as wide a window as the load measures to \
+         cost a link no more, held in VRAM by copies of far blocks where they pay. On the 35B \
+         it drafted no faster from 128K to 508K tokens [default: off]",
+    ),
+    Opt::model(
         "--mmproj",
         "<FILE>",
         "The projector the model reads images through: the mmproj GGUF of its image tower \
@@ -1526,6 +1535,13 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.step_profile = Some(steps);
         }
         "--expert-prune" => load.expert_prune = expert_prune(value)?,
+        "--mtp-window" => {
+            load.mtp_window = match value {
+                "on" => true,
+                "off" => false,
+                _ => return Err(invalid("--mtp-window", value, "on or off")),
+            }
+        }
         "--chat-var" => {
             let (name, value) = chat_variable(value)?;
             set_chat_variable(load, &name, value);
