@@ -1044,6 +1044,34 @@ impl<B: MixtureGpu> Flow<B> {
         Ok(())
     }
 
+    /// Enqueues layers `layers` of `part` (the `index`-th) as one piece recorded as a CUDA
+    /// graph (`part/graphs.rs`), once the part is no more than [`LEAD_LAYERS`] ahead of the
+    /// route records the store has handled. A piece that needs an instance of its own first
+    /// lets the device run empty, serving the store: no kernel may wait for the host while an
+    /// instance is made.
+    pub(super) fn enqueue_piece(
+        &self,
+        part: &mut Part<B>,
+        index: usize,
+        env: &StepEnv<'_, B>,
+        layers: std::ops::Range<usize>,
+    ) -> Result<(), ModelError> {
+        self.throttle(index)?;
+        let began = Instant::now();
+        let mut idle = Duration::ZERO;
+        part.enqueue_piece(env, layers.clone(), || {
+            let waiting = Instant::now();
+            env.stream.flush()?;
+            let result = self.wait_until_idle(env.stream, "the device ran empty for an instance");
+            idle = waiting.elapsed();
+            result
+        })?;
+        HostClock::add(&self.host.launch, began + idle);
+        self.host.lead.fetch_add(idle.as_nanos() as u64, Ordering::Relaxed);
+        self.mark_enqueued(index, layers.end);
+        Ok(())
+    }
+
     /// The experts of layer `i` of `part` (the `index`-th), which it holds back on a device
     /// whose kernels cannot wait for a missing expert (`ares_gpu::ExpertHandoff::Split`,
     /// #214): what was enqueued goes to the device, the host serves the store until the

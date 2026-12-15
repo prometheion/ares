@@ -539,6 +539,19 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         self.flow.lock_feed().take_wide()
     }
 
+    /// Whether decode steps run their layers as CUDA graphs (`part/graphs.rs`): on unless a
+    /// test or a measurement compares them with the launches.
+    pub fn set_graphs(&mut self, on: bool) {
+        for part in &mut self.parts {
+            part.set_graphs(on);
+        }
+    }
+
+    /// How each part ran pieces of its steps as CUDA graphs so far.
+    pub fn graph_counts(&self) -> Vec<ares_runtime::GraphCounts> {
+        self.parts.iter().map(Part::graph_counts).collect()
+    }
+
     /// What the store counted since the last call.
     pub fn take_store_stats(&mut self) -> StoreStats {
         self.flow.lock_feed().store.take_stats()
@@ -839,7 +852,22 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             }
             inbound = None;
             let first_layer = self.parts[device].layer_range().start;
-            for i in 0..self.parts[device].n_layers() {
+            // A step of few rows without a probe: its layers in pieces recorded as CUDA graphs
+            // (#219).
+            let recorded = probe.is_none()
+                && self.parts[device].records_layers(&self.streams[device], dims.n_rows);
+            if recorded {
+                let ngram_at = self.parts[device].ngram_layer();
+                for piece in self.parts[device].layer_pieces() {
+                    if ngram_at.is_some_and(|at| piece.contains(&at)) {
+                        Self::fetch_rows(&self.flow, &mut fetched, waited_rows)?;
+                    }
+                    let env = step_env!(self, step, device, fetched, inbound);
+                    self.flow.enqueue_piece(&mut self.parts[device], device, &env, piece)?;
+                    self.flow.pump()?;
+                }
+            }
+            for i in (0..self.parts[device].n_layers()).filter(|_| !recorded) {
                 if self.parts[device].ngram_layer() == Some(i) {
                     Self::fetch_rows(&self.flow, &mut fetched, waited_rows)?;
                 }

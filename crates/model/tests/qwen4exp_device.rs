@@ -1096,6 +1096,78 @@ fn experts_read_in_ram_with_a_small_tier_change_nothing() {
     assert_eq!(worst, 0.0);
 }
 
+/// Decode steps whose layers run as CUDA graphs (#219) compute what the launches compute, to the
+/// bit. Half of every layer's experts have a slot and every miss is uploaded, so the kernels of
+/// a recorded piece wait on the device for experts the host brings while later pieces are
+/// recorded: steps of 8, 4 and 1 rows give the same logits with the graphs as launched kernel by
+/// kernel. On one device or split by layers the pieces ran as graphs, and only the first steps
+/// of each shape made instances.
+#[test]
+fn decode_layers_as_graphs_change_no_bits() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(31);
+    let gguf = open("graphs", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let text = synthetic.shape.tokens(64, 37);
+    let shape = ExpertShape {
+        n_embd: c.n_embd as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
+        gate_ty: GgmlType::IQ2_S,
+        down_ty: GgmlType::Q2_0,
+    };
+    let slots = c.experts().count / 2 * layers_per_device(c.n_layer, devices.len());
+    let run = |graphs: bool| {
+        let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+        opts.model.slot_bytes = Some(slots as u64 * shape.slot_bytes().unwrap());
+        opts.model.serve = Serve::Stream;
+        let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+        session.set_graphs(graphs);
+        let mut logits: Vec<Vec<u32>> = Vec::new();
+        let mut step = |session: &mut Session<'_, _>, tokens: &[u32]| {
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }]).unwrap();
+            for row in 0..tokens.len() {
+                logits.push(session.logits(row).unwrap().iter().map(|x| x.to_bits()).collect());
+            }
+        };
+        for tokens in text[..24].chunks(8) {
+            step(&mut session, tokens);
+        }
+        for tokens in text[24..40].chunks(4) {
+            step(&mut session, tokens);
+        }
+        for token in text[40..].chunks(1) {
+            step(&mut session, token);
+        }
+        let stats = session.take_store_stats();
+        (logits, session.graph_counts(), stats)
+    };
+    let (want, launched, _) = run(false);
+    let (got, counts, stats) = run(true);
+    let pieces: u64 = counts.iter().map(|g| g.pieces).sum();
+    let made: u64 = counts.iter().map(|g| g.instantiated).sum();
+    eprintln!(
+        "  {} device(s): {pieces} pieces as graphs, {made} instances made; {} of {} picks \
+         uploaded",
+        devices.len(),
+        stats.uploads,
+        stats.picks
+    );
+    assert_eq!(launched.iter().map(|g| g.pieces).sum::<u64>(), 0);
+    assert!(stats.uploads > 20, "the run was to miss experts: {stats:?}");
+    if tensor().is_none() {
+        assert!(pieces > 0, "{counts:?}");
+        // Each piece's key made one instance for every shape it met, not one a step.
+        assert!(made * 4 < pieces, "{counts:?}");
+    }
+    assert_eq!(got.len(), want.len());
+    for (row, (got, want)) in got.iter().zip(&want).enumerate() {
+        assert!(got == want, "row {row}: the logits differ with the graphs");
+    }
+}
+
 /// What a run of a text computes does not depend on what ran before it in the session (#73): on
 /// a session where half of every layer's experts have a slot, with every miss uploaded, a text
 /// read in steps of eight rows and then a token a step gives the same logits, bit for bit,

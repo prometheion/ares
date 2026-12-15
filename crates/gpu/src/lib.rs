@@ -411,6 +411,12 @@ pub trait Event<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     /// An event that also takes the time it is reached.
     fn timed(device: &B::Device) -> Result<Self>;
     fn record(&self, stream: &B::Stream) -> Result<()>;
+    /// [`Event::record`] on a stream that may be recording a CUDA graph: the graph records the
+    /// event each time it runs, so that the host and other streams can wait for that point of
+    /// it (`ares_cuda::Event::record_in_graph`). Elsewhere a record like any other.
+    fn record_in_graph(&self, stream: &B::Stream) -> Result<()> {
+        self.record(stream)
+    }
     fn is_done(&self) -> Result<bool>;
     fn synchronize(&self) -> Result<()>;
     /// Milliseconds from `start` to this event, both timed and reached.

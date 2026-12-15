@@ -1842,9 +1842,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         let mut step_graphs = std::mem::take(&mut self.graphs);
         let result = graphs::pieces(n_blocks).into_iter().try_for_each(|piece| {
-            step_graphs.run(stream, piece.start, self, |part| {
-                piece.clone().try_for_each(|i| block(part, i))
-            })
+            step_graphs.run(
+                stream,
+                piece.start,
+                self,
+                |part| piece.clone().try_for_each(|i| block(part, i)),
+                || Ok(()),
+            )
         });
         self.graphs = step_graphs;
         result

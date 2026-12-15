@@ -80,6 +80,10 @@
 //!   each `--decode-at` four times over, the copies paused, used, paused and used (A B A B on
 //!   the same context: `ares_model::pause_far_copies`; paused, every far block is read where
 //!   it lies), each time the decode steps and then the windows.
+//! - `--graphs off`: decode steps launch their layers kernel by kernel instead of as CUDA
+//!   graphs (#219). `--graphs-ab` measures each `--decode-at` four times over, launched,
+//!   recorded, launched and recorded (A B A B on the same context), each time the decode steps
+//!   and then the windows; the decode lines say how many pieces ran as graphs.
 //! - `--fingerprint FILE`: the logits of fixed steps over the first 600
 //!   tokens of the text (a prompt, generated tokens, windows of drafts), a line
 //!   per row with the pick, its logit's bits and a hash of the row, to compare
@@ -141,6 +145,8 @@ struct Args {
     rows: u32,
     breakdown: bool,
     far_ab: bool,
+    graphs: bool,
+    graphs_ab: bool,
     serve: Serve,
     in_ram: InRam,
     stall_s: u64,
@@ -196,6 +202,8 @@ fn parse() -> Result<Args, AnyError> {
         kv: (CacheFormat::Q8, CacheFormat::Q8),
         near_pages: None,
         far_copies: 0,
+        graphs: true,
+        graphs_ab: false,
         cpu_workers: None,
         windows: Vec::new(),
     };
@@ -261,6 +269,14 @@ fn parse() -> Result<Args, AnyError> {
             }
             "--breakdown" => args.breakdown = true,
             "--far-ab" => args.far_ab = true,
+            "--graphs" => {
+                args.graphs = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--graphs {other}: on or off").into()),
+                }
+            }
+            "--graphs-ab" => args.graphs_ab = true,
             "--near-pages" => args.near_pages = Some(value()?.parse()?),
             "--far-copies" => args.far_copies = value()?.parse()?,
             "--stall-s" => args.stall_s = value()?.parse()?,
@@ -798,6 +814,7 @@ fn run() -> Result<(), AnyError> {
 
     let opening = Instant::now();
     let mut session = Session::open(&gguf, &c, &w, devices, opts)?;
+    session.set_graphs(args.graphs);
     println!(
         "opened in {:.1} s (load average {}):",
         opening.elapsed().as_secs_f64(),
@@ -1170,14 +1187,22 @@ fn run() -> Result<(), AnyError> {
             }
         };
         let reading = started.elapsed();
-        // With `--far-ab` four times: the copies paused, used, paused, used.
-        let arms: &[Option<bool>] =
-            if args.far_ab { &[Some(true), Some(false), Some(true), Some(false)] } else { &[None] };
+        // With `--far-ab` four times: the copies paused, used, paused, used; with `--graphs-ab`
+        // launched, recorded, launched, recorded.
+        let arms: &[Option<bool>] = if args.far_ab || args.graphs_ab {
+            &[Some(true), Some(false), Some(true), Some(false)]
+        } else {
+            &[None]
+        };
         let mut written = vec![pick];
-        for &paused in arms {
-            if let Some(paused) = paused {
-                ares_model::pause_far_copies(paused);
-                println!("copies of far blocks {}:", if paused { "paused" } else { "used" });
+        for &arm in arms {
+            if let Some(a) = arm.filter(|_| args.far_ab) {
+                ares_model::pause_far_copies(a);
+                println!("copies of far blocks {}:", if a { "paused" } else { "used" });
+            }
+            if let Some(a) = arm.filter(|_| args.graphs_ab) {
+                session.set_graphs(!a);
+                println!("layers {}:", if a { "launched" } else { "recorded as graphs" });
             }
             // Twice with `--breakdown`: untimed steps for the speed, then
             // steps with timed events for where the time goes.
@@ -1285,6 +1310,13 @@ fn run() -> Result<(), AnyError> {
                     if timed { ", with timed events" } else { "" },
                 );
                 println!("  store: {}", store_line(&stats, ms.len()));
+                let graphs = session.graph_counts();
+                println!(
+                    "  graphs: {} pieces, {} instances made, {} failed (since the start)",
+                    graphs.iter().map(|g| g.pieces).sum::<u64>(),
+                    graphs.iter().map(|g| g.instantiated).sum::<u64>(),
+                    graphs.iter().map(|g| g.failed).sum::<u64>(),
+                );
                 far_line(&session, &mut far_before)?;
                 println!("  {}", wait_line(&stats, ms.len()));
                 println!("  drive: {}", drive_line(&stats, &session));

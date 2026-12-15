@@ -159,6 +159,10 @@ impl crate::Event<Cuda> for ares_cuda::Event {
         Ok(ares_cuda::Event::record(self, stream)?)
     }
 
+    fn record_in_graph(&self, stream: &ares_cuda::Stream) -> Result<()> {
+        Ok(ares_cuda::Event::record_in_graph(self, stream)?)
+    }
+
     fn is_done(&self) -> Result<bool> {
         Ok(ares_cuda::Event::is_done(self)?)
     }
