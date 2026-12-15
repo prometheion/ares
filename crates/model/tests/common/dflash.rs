@@ -7,9 +7,20 @@ use ares_gguf::GgufBuilder;
 pub const VOCAB: u64 = 96;
 
 /// A DFlash drafter of a model of width 256 and 4 layers, one layer of its own, its matrices
-/// normal numbers in Q8_0; `causal` is its `attention.causal`.
+/// normal numbers in Q8_0; `causal` is its `attention.causal`. Its heads of 64 are the CPU
+/// reference's alone.
 pub fn small(causal: bool) -> GgufBuilder {
-    let (d, ff, heads, head, rank, vocab) = (256u64, 512u64, 4u64, 64u64, 256u64, VOCAB);
+    shaped(causal, 4, 64)
+}
+
+/// [`small`] with two heads of 128, the width the device's kernels take.
+#[allow(dead_code)]
+pub fn on_device(causal: bool) -> GgufBuilder {
+    shaped(causal, 2, 128)
+}
+
+fn shaped(causal: bool, heads: u64, head: u64) -> GgufBuilder {
+    let (d, ff, rank, vocab) = (256u64, 512u64, 256u64, VOCAB);
     let key = |what: &str| format!("dflash.{what}");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut values = |n: u64| -> Vec<f32> {

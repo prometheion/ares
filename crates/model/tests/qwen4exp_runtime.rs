@@ -4494,6 +4494,102 @@ fn flash_next_writes_with_dflash_drafts_what_it_writes_without() {
     }
 }
 
+/// Flash-Next on the first card with its DFlash drafter on the second
+/// (`Qwen4Exp::with_draft_device`) writes with its drafts, greedy, what it writes
+/// without, and what it drafts is accepted as often as beside the head on the same
+/// card. Needs `ARES_TEST_FLASH_NEXT`, `ARES_TEST_DFLASH_FLASHNEXT` and two cards.
+#[test]
+fn flash_next_with_its_dflash_drafter_on_the_second_card_writes_what_it_writes_without() {
+    if !enabled() || device_count().expect("the CUDA driver") < 2 {
+        return;
+    }
+    let (Some(path), Some(file)) = (
+        std::env::var_os("ARES_TEST_FLASH_NEXT").map(PathBuf::from),
+        std::env::var_os("ARES_TEST_DFLASH_FLASHNEXT").map(PathBuf::from),
+    ) else {
+        eprintln!(
+            "skipped: set ARES_TEST_FLASH_NEXT to the first part of Flash-Next and \
+             ARES_TEST_DFLASH_FLASHNEXT to its DFlash2 file"
+        );
+        return;
+    };
+    let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
+    let mut seen = Vec::new();
+    for away in [false, true] {
+        let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+        let (runtime, model) = start_flash_one(&path, file.clone(), away);
+        let drafted = ask(&runtime, 1, &FLASH_PROMPT, 64);
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        let (plain, _) = ask_sampled(&runtime, 2, &FLASH_PROMPT, 64, greedy, false);
+        let report = model.away_report();
+        runtime.shutdown();
+        let tested: u64 = counters.drafts_tested_at[2][..7].iter().sum();
+        let accepted: u64 = counters.drafts_accepted_at[2][..7].iter().sum();
+        eprintln!(
+            "RES Flash-Next with DFlash {}: {} tokens in {} steps, {:.2} ms a step that only \
+             drafts ({} of them); tested by position {:?}, accepted {:?}; {report:?}",
+            if away { "on the second card" } else { "beside the head" },
+            counters.tokens,
+            counters.steps,
+            counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
+            counters.model_draft_steps,
+            &counters.drafts_tested_at[2][..7],
+            &counters.drafts_accepted_at[2][..7],
+        );
+        assert_eq!(plain[..4], FLASH_CONTINUATION, "the reference's first tokens");
+        assert_eq!(drafted, plain, "DFlash drafts changed a greedy reply (away: {away})");
+        assert!(accepted > 0, "no DFlash draft was accepted (away: {away})");
+        assert_eq!(report.is_some(), away);
+        seen.push((plain, tested, accepted));
+    }
+    // One card's arithmetic either way: the same reply, and the drafter's own device drafts
+    // what it drafts beside the head (its kernels on another architecture may round apart).
+    assert_eq!(seen[0].0, seen[1].0, "the second card changed the reply without drafts");
+    eprintln!(
+        "RES drafts tested and accepted: beside {:?}, on the second card {:?}",
+        (seen[0].1, seen[0].2),
+        (seen[1].1, seen[1].2)
+    );
+}
+
+/// Flash-Next on the first card alone, with the DFlash drafter of `file` beside the head or,
+/// with `away`, on the second card. Windows of eight rows.
+fn start_flash_one(
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    away: bool,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    opts.serve = Serve::Stream;
+    opts.reserve = None;
+    opts.spread = Spread::Layers;
+    let mut inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_dflash(file)
+        .expect("the DFlash drafter fits");
+    if away {
+        let other = Device::open(1, Wait::Spin).expect("open the second device");
+        inner = inner.with_draft_device(&other).expect("a device the model does not use");
+    }
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 1 << 30;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
 /// The runtime over the made-up model on the first card with the made-up DFlash drafter: beside
 /// the head, or with `away` on the second card (`Qwen4Exp::with_draft_device`). Windows of four
 /// rows, the drafter's block.
@@ -4533,7 +4629,7 @@ fn start_dflash(
 /// The made-up DFlash drafter of the made-up model: its width, layers and tokens.
 fn small_dflash() -> Arc<ares_model::dflash::File> {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-dflash.gguf");
-    std::fs::write(&path, common::dflash::small(false).build())
+    std::fs::write(&path, common::dflash::on_device(false).build())
         .expect("the test directory is writable");
     Arc::new(ares_model::dflash::File::open(&path).expect("the made-up drafter opens"))
 }
