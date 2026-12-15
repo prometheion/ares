@@ -456,6 +456,8 @@ async fn run(
         asked.restart_asked().await;
         raise(2);
     });
+    // The log says when the process's resident memory passes --ram, and of which kind (#343).
+    tokio::spawn(ares_server::resident::watch(|| ares_server::load::machine().cap()));
     let at = |stage: u8| {
         let mut staged = staged.clone();
         async move {

@@ -341,6 +341,16 @@ rows. Before #343 every read of a gather went to the reader at once, each with a
 for a row of 136 bytes, and the pool kept them: 2 GiB a pass of 32 768 rows, up to three gathers
 at once with the reads ahead (#335), none of it in the books.
 
+**What `top` shows** (#343). The process's resident memory is more than the books: anonymous
+memory beside them (the driver's, the server's: a few hundred MiB) and the pages of the files
+it maps (the model's files, which the loader reads through, and the token table,
+`HostTable::mapped`). The kernel drops file pages when it needs the memory; `--ram` does not
+count them. `GET /metrics` splits the resident memory
+(`ares_process_resident_bytes{kind="anonymous|file|shared"}`, `ares_process_swapped_bytes`),
+and the log says when it passes `--ram` and of which kind; anonymous memory past it by more than
+a GiB (or a sixteenth of the limit) is a warning: memory outside the books
+(`crates/server/src/resident.rs`).
+
 **How the users meet.** The limit is `GpuConfig::ram_limit`, which the server sets from `--ram`
 less the drive's buffers. The log states it, what the machine has available and the headroom.
 
