@@ -769,19 +769,20 @@ impl PrefixIndex {
         let entry = self.entries.get_mut(&hash).expect("the entry has just entered");
         entry.children = children;
         self.leaves.remove(&(entry.class, entry.last_used, hash));
-        // Down the tree, a level at a time: rare, so one look at every entry per level.
-        let mut level = vec![(hash, entry.depth)];
-        while !level.is_empty() {
-            let below: Vec<(ChainHash, u32)> = self
-                .entries
-                .iter_mut()
-                .filter_map(|(child, entry)| {
-                    let (_, depth) = level.iter().find(|(parent, _)| *parent == entry.parent)?;
-                    entry.depth = depth + 1;
-                    Some((*child, entry.depth))
-                })
-                .collect();
-            level = below;
+        let depth = entry.depth;
+        // Down the tree: rare, so one look at every entry, then at its descendants alone.
+        let mut below: HashMap<ChainHash, Vec<ChainHash>> = HashMap::new();
+        for (&child, entry) in &self.entries {
+            below.entry(entry.parent).or_default().push(child);
+        }
+        let mut level = vec![(hash, depth)];
+        while let Some((parent, depth)) = level.pop() {
+            let Some(kids) = below.get(&parent) else { continue };
+            for &child in kids {
+                let entry = self.entries.get_mut(&child).expect("a child is in the entries");
+                entry.depth = depth + 1;
+                level.push((child, entry.depth));
+            }
         }
     }
 

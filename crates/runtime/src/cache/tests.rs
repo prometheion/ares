@@ -1763,8 +1763,8 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
 #[test]
 fn a_run_from_the_drive_ends_at_a_page_whose_parent_left_the_index() {
     // The pages of a run come in one by one. A page that enters under a name the index no
-    // longer knows would count as the first of a chain and leave the page before it a leaf that
-    // can go while the page lives: the chain is cut (#260). The run ends at it instead.
+    // longer knows hangs on that missing parent until it enters (#260, `PrefixIndex::adopt`),
+    // out of reach meanwhile. The run ends at it instead: what follows hangs on nothing.
     let mut f = Following::new("parent-left");
     let mut devices = Devices::default();
     let tokens: Vec<u64> = (0..16).map(|t| 90_000 + t).collect();

@@ -126,7 +126,7 @@ impl Conductor {
             let shape = if rows <= window { Probe::Window } else { Probe::Prompt };
             let mut fastest = f64::INFINITY;
             for _ in 0..reps {
-                fastest = fastest.min(self.probe(rows, shape, pages)?.0);
+                fastest = fastest.min(self.probe(rows, shape, pages)?);
             }
             measured.push((rows, fastest));
         }
@@ -143,7 +143,7 @@ impl Conductor {
             for links in 1..longest {
                 let mut fastest = f64::INFINITY;
                 for _ in 0..2 {
-                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d), pages)?.0);
+                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d), pages)?);
                 }
                 self.drafting.chains[d].set(links, fastest);
             }
@@ -164,13 +164,13 @@ impl Conductor {
     /// One step of `rows` rows of the sequence in slot 0, from position 0, on
     /// `pages`, shaped as `shape` says (a chain is a step that only drafts,
     /// for a window of `rows` rows). Returns the time of the step in
-    /// milliseconds and what the model's own draft chain took of it.
+    /// milliseconds.
     pub(super) fn probe(
         &mut self,
         rows: u32,
         shape: Probe,
         pages: &Sequence,
-    ) -> Result<(f64, f64), ExecError> {
+    ) -> Result<f64, ExecError> {
         let mut ms = 0.0;
         let mut first = true;
         loop {
@@ -197,7 +197,7 @@ impl Conductor {
                 if shape == Probe::Window && rows > 1 {
                     self.pending_probe = Some(Commit { row0: 0, rows, slot: 0, accepted: 1 });
                 }
-                return Ok((ms, self.output.draft_ms));
+                return Ok(ms);
             }
             first = false;
         }
