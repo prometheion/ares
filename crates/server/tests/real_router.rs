@@ -67,7 +67,7 @@ fn complete(server: &Server, model: &str) -> Reply {
 /// Prints the lines of the log that say how long loads and unloads took.
 fn print_times(what: &str, log: &[String]) {
     for line in log {
-        let said = ["loaded in ", "the engine has stopped in ", "released of the "];
+        let said = ["the engine started in ", "the engine has stopped in ", "released of the "];
         if said.iter().any(|needle| line.contains(needle)) {
             eprintln!("{what}: {}", line.split("INFO").last().unwrap_or(line).trim());
         }
