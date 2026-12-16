@@ -1270,6 +1270,13 @@ impl Models {
         }
     }
 
+    /// The server's RAM limit (`--ram`), which all loaded models and their ordinary memory
+    /// hold within together; `None` without one. Not the room the models without a part of
+    /// their own share ([`Loader::share_room`]), which is less.
+    pub fn ram(&self) -> Option<u64> {
+        self.shared.ram
+    }
+
     /// Asks for the model `name` to be loaded, as `POST /models/load` does.
     /// Returns at once; the load is seen in the list and in the events.
     pub fn ask_load(&self, name: &str) -> Result<(), AcquireError> {

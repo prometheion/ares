@@ -590,6 +590,9 @@ ram = 12
     assert!(w.is("a", "loaded") && w.is("b", "loaded"));
     // Before b's load its part is out of what a shares.
     assert_eq!(w.machine.rooms.lock().unwrap()[..3], [Some(24), Some(24), Some(12)]);
+    // The process holds both, so its resident memory is held to the whole limit, not to the
+    // room a shares (#343).
+    assert_eq!(w.models.ram(), Some(24));
     w.models.ask_unload("b").unwrap();
     w.until("b", "unloaded").await;
     // Before a's load and after it, before b's load and after it, after b's unload.

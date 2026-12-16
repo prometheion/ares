@@ -177,13 +177,15 @@ pub fn gauges() -> String {
 /// How often [`watch`] looks.
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Looks at the process's memory every ten seconds against the limit `limit` gives (none: no
-/// look) and logs what [`next`] says. Runs until the server ends.
-pub async fn watch(limit: impl Fn() -> Option<u64>) {
+/// Looks at the process's memory every ten seconds against the server's limit `limit` (its
+/// `--ram` for all models together, [`crate::models::Models::ram`]; none: no look) and logs what
+/// [`next`] says. Runs until the server ends.
+pub async fn watch(limit: Option<u64>) {
+    let Some(limit) = limit else { return };
     let mut said = Past::Within;
     loop {
         tokio::time::sleep(EVERY).await;
-        let (Some(limit), Some(now)) = (limit(), Resident::of_this_process()) else { continue };
+        let Some(now) = Resident::of_this_process() else { continue };
         let (now_said, line) = next(said, &now, limit);
         said = now_said;
         match line {
