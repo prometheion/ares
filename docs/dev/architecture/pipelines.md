@@ -34,6 +34,7 @@ ares-model
     model.rs           the half of a Model impl both write (text_half!, pages, prefix cache, fingerprint)
     step.rs            the start of every step (settle: commit, pages freed, tables, MTP, copies)
     dflash.rs          DFlash's hooks
+    away.rs            a drafter on a device of its own: its device, lanes and copy of the head
   dense/             the dense pipeline: Dense<A>, Shape, Tensors, DenseArchitecture, placement,
                      plan, choose (measured layouts), part/ (graph, ops, tensor split, streams,
                      index, block, progress), session, harness
@@ -68,7 +69,7 @@ know (`Qwen35` is `Dense<qwen35::Architecture>`).
 | K and V | all in VRAM under full attention; with an indexer (a dense Qwen4) near pages in VRAM, far pages in RAM, indexer keys in VRAM (`Part::open_far`) | near pages in VRAM, far pages in RAM, indexer keys in VRAM | `blocks/kv.rs`, the far pools (`blocks/far.rs`) and their driver (`blocks/far/pools.rs`, `FarPools`); the near pages priced by `ares_runtime::worth` (#211) with each pipeline's input |
 | The RAM books | the embedding table, far pages (a dense Qwen4), checkpoints | the expert tier, far pages, the n-gram table, checkpoints | `PinnedRam` |
 | MTP | `dense/mtp.rs` (`PartLayer`), `dense/part/block.rs` for a dense Qwen4 | `mixture/mtp.rs` (`BlockLayer`), `part/mtp.rs` | The driver (`blocks/mtp.rs`); the adapter is the architecture's layer |
-| DFlash | `part/dflash.rs` | `part/dflash.rs` | `pipeline/dflash.rs` (`Hooks`) |
+| DFlash | `part/dflash.rs` | `part/dflash.rs`; on a device of its own (`--draft-device`) | `pipeline/dflash.rs` (`Hooks`); `pipeline/away.rs` (`Away`, `DraftHead`), so far built for the mixture alone |
 | The prompt cache | `part/resume.rs` | `resume.rs`, `part/resume.rs` | `blocks/slots.rs`, two adapters (`Copies`) |
 | Step recording | `blocks/graphs.rs` | `part/graphs.rs`: decode layers in pieces (#219) | `blocks/graphs.rs` (`StepGraphs`) |
 | A long step's progress (#86) | `part/progress.rs`: events behind each block of a prompt step over 16 rows, read by `DeviceModel::wait_sharing` | `runtime/pass.rs` and `runtime/device.rs`: raised as the host gets through layers | The runtime's share (`StepContext::share`) |

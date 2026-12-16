@@ -409,11 +409,21 @@ A worker of experts only holds no state a draft window changes, so its window co
 
 ### Drafters on the second card
 
-Not built (#209). The step that only drafts runs the chain on the drafter's card while every other
-card waits, so a chain on the slower card is only slower. The memory a drafter would free on the
-first card is room for context or slots, which the second card's attention heads (27B) and expert
-slots (mixtures) give already. A drafter there pays only with a pipeline that drafts the next
-window while the first card verifies this one (Strata's `--pipeline-windows`).
+`--draft-device <DEVICE>` puts a mixture's DFlash drafter on a device the model does not use
+([speculation.md](speculation.md#on-a-device-of-its-own)): the model on one card, the drafter, its
+ring, its buffers and a copy of the draft head on the other. The thread of the head's card drives
+it; the rows of its taps go there after each step and its drafts come back in the step that only
+drafts. What it frees on the model's card goes to the expert slots. The step that only drafts runs
+the pass on the drafter's card while the model's card waits, so a pass on the slower card is slower;
+whether the slots pay for that is measured at the first load where `--devices` leaves a card unused
+([two-cards.md](../experiments/two-cards.md#a-dflash-drafter-on-a-card-of-its-own-measured-2026-12-16)).
+
+Not built (#209): the MTP block there, the dense pipeline's drafter, a device of another backend
+(an integrated GPU on Vulkan beside a CUDA card), and a device the model uses too. When the model
+uses both cards, the memory a drafter would free on the first card is room for context or slots,
+which the second card's attention heads (27B) and expert slots (mixtures) give already; a drafter
+there would pay only with a pipeline that drafts the next window while the first card verifies this
+one (Strata's `--pipeline-windows`).
 
 ## VRAM
 

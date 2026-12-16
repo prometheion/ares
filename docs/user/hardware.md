@@ -132,6 +132,31 @@ The load log names the order, each device's measured rate and why:
 device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate measured at load first); CUDA0 is the main device (...
 ```
 
+### A drafter on a card of its own
+
+`--draft-device CUDA1` puts a mixture's DFlash drafter (`--drafters dflash`) on a card the model
+does not use (`--devices 0`): the model on the cards `--devices` names, the drafter with its
+context and buffers on the other one. The model's card keeps that room for its expert slots. The
+drafter makes there the drafts it makes beside the model.
+
+The drafter makes the drafts of a step that only drafts while the model's card waits, so a slower
+card makes them more slowly; the drafts of other steps cost the model's card nothing but the copy
+of the step's rows. The log names the card and what the drafter took there:
+
+```
+drafter: device CUDA1 holds the DFlash drafter, 1.77 GiB of the 11.57 GiB it had room for (...)
+```
+
+Where `--devices` leaves a CUDA card unused and `--draft-device` is not given, the first load
+measures which is faster, the drafter beside the model or on that card (three loads: beside,
+there, beside again), keeps the verdict for these options in the models directory and loads the
+faster; the later loads read it. `--draft-device head` keeps the drafter beside the model without a
+measurement. With the 35B on an RTX 4070 the drafter on an RTX 3060 decoded about a third faster:
+the 4070 kept 0.8 GiB more for experts.
+
+The card must be of the model's backend. Not built yet: the MTP block there, the 27B, and a card
+the model uses too.
+
 ### Device names
 
 `ares --list-devices` prints the devices with the names `--devices` takes. The names are

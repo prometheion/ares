@@ -488,7 +488,7 @@ pass, the selector, the walk, the list. A model gives four things:
 | Tap | the residual `x` before each target block; under a tensor split every device holds it after the merge, the drafter's device reads its own | the mean of the four hyper-connection streams before each target layer: the residual after the read of the layer's first mixer (the read applies the write before it), `hc` streams of `n` values per row |
 | Embedding of a token | its row of the table in page-locked host memory, decoded on the host | its row decoded on the host from the mapped file |
 | Draft head | the draft plan's (the first rows of the output head on the device that embeds, the draft vocabulary when there is one), in its own layout and products | the output head in the file's layout, the drafter's products |
-| Device | the draft plan's: one device, or a tensor split | the part that holds the streams and the head: one device, or the mixer of two devices on every layer |
+| Device | the draft plan's: one device, or a tensor split | the part that holds the streams and the head: one device, or the mixer of two devices on every layer; or a device of its own that part drives (below) |
 
 A mixture with a DFlash drafter does not read prompts layer by layer: the drafter reads the residual
 of a step's rows.
@@ -521,10 +521,20 @@ sequence slot); the scratch (the pass of every slot at once, the head's logits f
 the fusion of the widest step). The plan counts all of it; a start that cannot fit is refused by the
 ledger with what holds the device.
 
+**Several sequences at once.** A step's rows of every sequence go into their rings in one inject
+(each row at its slot), and a step that only drafts takes every window that asks for the drafter's
+drafts in one pass: the block of each window is its rows of the pass, one after the other, and the
+records name each window's slot, position and place in the list. Each row reads only its own
+sequence's cells and its own block, so a window drafts in a pass of four what it drafts alone, to the
+bit (`several_sequences_in_one_pass_draft_what_each_drafts_alone`).
+
 **Not built:**
 
 - Trees (#21): the lattice is computed and kept per pass (`Drafter::lattice`); the walk takes only its
   first-choice path.
+- On a device of its own: the MTP block, the dense pipeline's drafter, a drafter on a device of
+  another backend than the model's (CUDA with a Vulkan integrated GPU), and a device the model uses
+  too.
 - The ring in the prefix cache's checkpoints: a sequence that resumes starts its ring at the resume
   point.
 - A layer split (#22), in both pipelines: the drafter reads its taps on the device that embeds and holds
@@ -536,3 +546,45 @@ weight kernels round them: queries, keys and values equal to 3e-5, attention to 
 f16), the feed-forward input to 2e-3, and after five layers the hidden states to 1.4 % (27B) and 3 %
 (Flash-Next). Every draft of a pass is the reference's, and 14 to 16 of the 16 candidates per
 position are shared.
+
+### On a device of its own
+
+`--draft-device <DEVICE>` (`Qwen4Exp::with_draft_device`, `pipeline/away.rs`) puts a mixture's
+DFlash drafter on a device the model does not use, and the first load puts it there where that is
+measured faster (below): its weights, its ring, its scratch and a copy of
+the draft head (the first rows of the output head in the head view's order, as the file stores them,
+and their tokens) lie there. The runtime does not know the device: the thread of the device with the
+head drives it, with a stream, kernels and books of memory of its own. Two lanes of the backend
+(`ares_gpu::Lane`) connect the two devices: peer copies where each reaches the other's memory,
+page-locked host memory between them otherwise.
+
+- **Taps.** The tap hook takes the mean of the streams on the head's device. A step of up to 8
+  rows, which may run as recorded CUDA graphs, keeps them in rows of every tap at fixed addresses
+  (a row of `taps x n_embd`), and they go in one parcel after the model's last layer: nothing in
+  a graph waits for the other device. A wider step's tap goes in pieces of up to 1 024 rows as
+  soon as it is taken, and the drafter's device takes its share of the fusion of each piece at
+  once. The drafter's device fuses the taps and injects the rows; the model's step waits on its
+  device only for the drafter's device to have read the piece before the last.
+- **Pass.** In the step that only drafts, the pass runs on the drafter's device with its copy of the
+  head; the drafts go to its own list (the step record's tokens are not written: nothing reads them
+  in a step that only drafts) and back to the head's device by the other lane before the step ends,
+  where the runtime reads them as it reads any model drafts.
+- **Order.** The host waits for the drafter's device only before it writes host memory the
+  drafter's earlier work reads: the records of a step and of a pass, which the drafter's device
+  copies at the start of its share of a step, so the host waits for that copy of the step
+  before, not for the step's fusion and inject.
+- **Memory.** The head's device books the rows of the taps of a step of 8 rows and a piece of a
+  wider step's tap (10.4 MiB for Flash-Next's drafter, `away_bytes`); the plan keeps them and 32
+  MiB for the kernels and the lanes there in place of the drafter. The drafter's device has its
+  own books, started from its room when the drafter opens: two pieces of the lane, the copy of
+  the draft head, the drafter's weights, ring and scratch. A drafter that does not fit is
+  refused with what holds the device.
+- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a CUDA device of the machine
+  unused and `--draft-device` is not given, the first load with these options measures the model
+  with the drafter beside the head, on the unused device with the most room, and beside the head
+  again (`acceptance::speed`, as for the MTP block's verdict), and keeps the verdict beside the
+  drafter's files for the setup. The drafter goes there where it is surely faster than both
+  measurements beside the head; the later loads read the verdict. `--draft-device head` keeps it
+  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. On the RTX
+  4070 the 35B's drafter on the RTX 3060 left 0.8 GiB more for expert slots and decoded 25 to
+  36 % faster ([two-cards.md](../experiments/two-cards.md#a-dflash-drafter-on-a-card-of-its-own-measured-2026-12-16)).
