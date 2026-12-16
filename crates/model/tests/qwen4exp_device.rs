@@ -1478,14 +1478,16 @@ fn experts_read_ahead_of_their_router_change_nothing() {
     }
 }
 
-/// The indexers a probe that asks for them was shown, by layer.
+/// The indexers a probe that asks for them was shown, by layer; every layer reads the
+/// reference's input (`inputs`), so that what it shows is held to the reference's own.
 struct Shown {
+    inputs: Vec<Vec<f32>>,
     indexers: Vec<(usize, IndexerOut)>,
 }
 
 impl Probe for Shown {
-    fn before(&mut self, _layer: usize) -> Option<Vec<f32>> {
-        None
+    fn before(&mut self, layer: usize) -> Option<Vec<f32>> {
+        Some(self.inputs[layer].clone())
     }
 
     fn after(&mut self, layer: usize, out: LayerOut<'_>) {
@@ -1502,6 +1504,8 @@ impl Probe for Shown {
 /// What a probe that asks for the indexer is shown (#333 measures f16 pooled keys with it): an
 /// attention layer's queries and the sequence's pooled keys, from which every row past the
 /// dense limit scores its blocks as the reference does, the keys in the pool's format.
+/// Measured 2026-12-16 (RTX 4070): 46 rows past the dense limit, their scores 4.5e-7 from the
+/// reference's with f32 keys, 5.8e-4 with f16 keys (the rounding).
 #[test]
 fn the_probe_shows_the_indexers_queries_and_pooled_keys() {
     let Some(devices) = devices() else { return };
@@ -1525,7 +1529,8 @@ fn the_probe_shows_the_indexers_queries_and_pooled_keys() {
         for &count in &steps {
             let tokens = &all[at..at + count];
             let layers = expected(&reference, &c, &w, &state, tokens);
-            let mut probe = Shown { indexers: Vec::new() };
+            let inputs = layers.iter().map(|l| l.input.clone()).collect();
+            let mut probe = Shown { inputs, indexers: Vec::new() };
             let rows = Rows { slot: 0, tokens, direct: true, wanted: Wanted::None };
             session.step_probed(&[rows], &mut probe).unwrap();
             assert_eq!(probe.indexers.len(), attention, "every attention layer once");
