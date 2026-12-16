@@ -217,9 +217,9 @@ lanes, so 10G.
 - c8eaf754 failed four requests of its second round with 507 (K and V beyond VRAM found no room
   with the tier as small as it went), which later commits fixed; its numbers cover fewer prompts.
 
-Prompt rates of the first round (tokens a second, 4K / 16K / 32K / 64K / 124K): c8eaf754 469 /
-1228 / 1418 / 1152 / 947; main 369 / 903 / 1274 / 1316 / 1299; branch 482 / 1228 / 1457 / 1344 / 1902. Not an A/B:
-one run each, under shared load.
+- Prompt rates of the first round (tokens a second, 4K / 16K / 32K / 64K / 124K): c8eaf754
+  469 / 1228 / 1418 / 1152 / 947; main 369 / 903 / 1274 / 1316 / 1299; branch 482 / 1228 / 1457
+  / 1344 / 1902. Not an A/B: one run each, under shared load.
 - **On the branch** the anonymous memory and what was in swap stayed within 0.4 GiB of the
   limit throughout (the driver's and the server's own allocations beside the books). Its second
   round's 64K follow-up ended with `500 internal engine error: device 0: the checkpoint places
