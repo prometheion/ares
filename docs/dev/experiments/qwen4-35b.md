@@ -1863,7 +1863,8 @@ microseconds of the block scores per layer:
   definition; the fork keeps the pooled keys in the cache's type, and either format can flip
   near-equal scores). f16 becomes the default only after a measurement of what it changes:
   the picks, the logits and the greedy tokens at 128K to 512K (the owner's plan on #333). Until
-  then it is an option (`mixture::Options::keys`, `qwen4exp_run --keys f16`).
+  then it is an option (`mixture::Options::keys`, `qwen4exp_run --keys f16`). Measured in "f16
+  pooled keys" below; the server serves f16 since.
 - The scores of a group of rows (a window of drafts) now read two keys a turn of the warp
   (`q4_block_scores` in `q4_indexer.cuh`): 6 to 12 % faster at four rows with f32 keys, the bits
   of every score the same (`windows_score_and_select_as_one_row_at_a_time`). One row keeps one
@@ -2184,3 +2185,96 @@ main 277.21 and 283.53 s, the branch 291.64 and 273.80 s, the same within the sp
 tokens/s, against 1994-2017 on the RTX 4070 alone). The store counted 23 000 drive misses on two
 cards and waited 0.54-0.56 s for the drive in each run. The prompt indexer's scores on tensor
 cores (item 7 of the Strata report) were not taken up.
+
+## f16 pooled keys: what they change at 128K to 512K (2026-12-16, branch `model/keys-f16`, #333)
+
+The owner's rule on #333: f16 keys become the default if what they change is no larger than the
+q8-against-f16 noise of K and V, the drafter accepts no less, and only near ties flip.
+
+**How it was measured.** `qwen4exp_run --divergence DIR` (new, `examples/qwen4exp_divergence/`):
+the text read in steps of 2048 rows to each depth, then 16 probed steps of 8 rows (the next tokens
+of the text), whose logits it writes in f32 and, for every second row past the dense limit, each
+attention layer's queries and pooled keys (`Probe::indexer_slot`, `Part::read_indexer`): on the
+host it scores every block from the f32 keys and from the same keys rounded to f16 and selects by
+the model's rule both ways; then 256 greedy tokens. `--compare A,B` sets two such directories
+against each other (KL of every row's next-token distribution, top-1, the likelihood of the
+text's next tokens, the first greedy token that differs). UD-Q4_K_XL on the RTX 4070 alone, 532 480
+cells, every page far but page 0 with 1 024 copies of far blocks a layer, `--ram-gib 4 --serve
+stream --in-ram off` (every miss uploaded), the shared lock; loads 1.2 to 1.5 unless named.
+Runs: A f32 keys, K and V q8; B f16 keys, q8; C f32 keys, K and V f16.
+
+**Two runs of the same settings already differ** (16K, f32): a wide step's experts add with
+`red.add` in schedule order (experts.md), so the context's state differs from run to run. Two
+runs read in steps of 2048 rows: KL mean 0.19 (median 0.027), top-1 the same in 13 of 16 rows,
+greedy parts at token 7; at `--ram-gib` 10 against 6: KL mean 0.07, greedy parts at 11. Read in
+steps of 8 rows, the same settings give the same bits (KL 0, the same 32 greedy tokens), at
+170-200 tokens/s. So the logits of A against B carry the run's own noise; the picks are exact: they
+come from one run's own queries and keys, f32 against f16.
+
+**Picks** (A, f32 keys: each row's selection from its own keys against the same keys rounded to
+f16; rows of layers = 64 probed rows x 10 attention layers; run C, f32 keys beside f16 K and V,
+gives the same on its own prose context: cells differ in 152, 160 and 182 of 640, swapped ranks
+509 to 515):
+
+| Text, depth | Rows of layers with a block swapped | Rows whose cells differ | Tokens with a swap in some layer | Blocks in common | Ranks of the swapped blocks | Largest relative gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| prose, 131 072 | 127 of 640 (19.8 %) | 177 (27.7 %) | 57 of 64 | 99.960 % | 509-515 | 2.2e-4 |
+| prose, 393 216 | 140 (21.9 %) | 187 (29.2 %) | 59 of 64 | 99.957 % | 509-515 | 2.2e-4 |
+| prose, 524 288 | 135 (21.1 %) | 186 (29.1 %) | 57 of 64 | 99.958 % | 508-516 | 2.4e-4 |
+| code, 131 072 | 65 (10.2 %) | 99 (15.5 %) | 43 of 64 | 99.980 % | 510-515 | 1.8e-4 |
+| code, 393 216 | 136 (21.2 %) | 176 (27.5 %) | 57 of 64 | 99.958 % | 508-515 | 1.8e-4 |
+| code, 524 288 | 119 (18.6 %) | 168 (26.3 %) | 60 of 64 | 99.963 % | 509-516 | 1.8e-4 |
+@GERMANPICKS
+A row's cell budget takes 512 whole blocks and the first cells of a 513th (ranks 0 to 512 of the
+f32 order); every swapped block held a rank from 508 to 516, one block a row (two in 13 of 3 840
+rows), with scores within 2.4e-4 of the block it changed places with (relative). "Cells differ"
+adds the rows where only which block gives its partial cells changed. Every layer flips alike
+(4 to 26 of 64 rows each). Only near ties flip, but most tokens see one in some layer.
+
+**Logits** (128 rows a depth, prose; NLL is the mean negative log-likelihood of the text's next
+token, the difference with its standard error over the rows):
+
+| Depth | A against B (keys): KL mean / median / p90 | top-1 | NLL A, B | A against C (K and V): KL mean / median / p90 | top-1 | NLL A, C |
+| --- | --- | --- | --- | --- | --- | --- |
+| 131 072 | 0.034 / 0.017 / 0.067 | 91.4 % | 1.993, 2.001 (+0.008 +- 0.025) | 0.035 / 0.018 / 0.075 | 93.0 % | 1.993, 1.992 (-0.001 +- 0.024) |
+| 393 216 | 0.024 / 0.012 / 0.052 | 91.4 % | 2.408, 2.403 (-0.005 +- 0.019) | 0.020 / 0.009 / 0.050 | 92.2 % | 2.408, 2.406 (-0.002 +- 0.020) |
+| 524 288 | 0.021 / 0.010 / 0.046 | 89.8 % | 2.287, 2.275 (-0.012 +- 0.020) | 0.017 / 0.011 / 0.037 | 91.4 % | 2.287, 2.272 (-0.015 +- 0.014) |
+Code (128 rows a depth; no C run): A against B KL mean 0.0042, 0.0090 and 0.0055 (medians 2e-4,
+1e-3, 5e-5), top-1 96.9, 98.4 and 98.4 %, the NLL differences -0.006 +- 0.011, +0.003 +- 0.011 and
++0.007 +- 0.008 (A: 0.603, 0.721, 0.293 nats); greedy from 524 416 the same for 151 tokens.
+B against C: KL 0.036 / 0.022 / 0.021 (means), top-1 89 % at every depth. The three pairs differ
+alike, at the level two runs of one setting differ by: what f16 keys change in the logits is
+lost in what a wide step's order of sums changes, as is what f16 K and V change, and neither
+moves the text's likelihood measurably. Greedy from 524 416 tokens: A and B part at token 6, A
+and C at token 0.
+
+**Decode at depth and the drafts, through the server** (`ares --devices 0 --ram 14G --context
+532480 --parallel 1 --keys f32|f16`, release build of the branch, every start from the same usage
+profile of the experts; two requests of the prose, 131 072 tokens and then 524 288 (the prompt
+cache keeps the first), a question, greedy, 256 tokens; under the exclusive lock). The load's plan
+weighs copies of far blocks and near pages by prices it measures at load, which vary from start to
+start; with f16 keys the VRAM of 320 MiB more goes to expert slots (160 more in the tool's runs).
+
+| Round (time, load at the start) | Keys | Drafts | Slots in VRAM, copies | 131 072: tokens/s | 524 288: tokens/s | Drafts accepted |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 (01:02, 0.2) | f32 | MTP | 3 600, 1 024 copies | 75.1 | 46.3 | 132 of 225, 99 of 176 (57.6 %) |
+| 1 (01:10, 3.2) | f16 | MTP | 3 800, none | 75.3 | 45.5 | 111 of 165, 124 of 233 (59.0 %) |
+| 2 (03:39, 8.4) | f16 | none | 4 040, none | 69.5 | 51.3 | |
+| 2 (03:45, 1.5) | f32 | none | 3 880, none | 67.3 | 46.5 | |
+@ROUND3
+The tool's decode at 524 416 tokens in the passes above (pinned: page 0 near, 1 024 copies,
+`--ram-gib 4`, every miss uploaded; shared lock, loads 1.2 to 2.0), the median of 256 greedy
+steps: prose A 19.2 ms, B 17.0 ms, C 20.7 ms; code A 42.1 ms, B 39.0 ms.
+
+The agent replay (`tools/agent-replay.py`, its prompt growing to about 76K) was not run: at 76K
+the keys take 93 MiB as f32 and 46 as f16, which spares their scores about 0.1 ms of a step of about 13 ms
+and 23 expert slots, below the replay's spread from run to run.
+
+**The coarse index** (#333's plan: a run of 16 blocks keeps the per-dimension minimum and maximum
+of its keys; a run whose bound, the sum over heads of relu(sum over d of max(q_d min_d, q_d
+max_d)), stays below T, the score of the last block selected, is skipped): in every probed row
+of every layer, at every depth and in every text, **100 % of the runs reach T** (2 048 to 8 194
+runs a row), and 100 % reach T taken from the blocks of the 64 runs with the highest bounds.
+Each of 128 dimensions takes the larger of its two products, so a run's bound lies far above the
+scores of its blocks, and above T: no run can be skipped, and a pre-pass would only add its reads
+(an eighth of the keys' bytes). Not built.
