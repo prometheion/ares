@@ -425,16 +425,15 @@ pub fn quantile(values: &[f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+/// The text's next tokens of a file's rows: `(stem, depth, rows)` to the tokens, where the text
+/// is known.
+pub type Targets<'a> = dyn Fn(&str, usize, usize) -> Option<Vec<u32>> + 'a;
+
 /// `--compare A,B`: the logits and greedy tokens of two `--divergence` directories against
 /// each other, and the picks and coarse counts of each, as lines of text. `targets(stem, depth,
 /// rows)` gives the text's next tokens of a file's rows, where the text is known: the
 /// negative log-likelihood of each run is added.
-pub fn compare(
-    a: &str,
-    b: &str,
-    n_vocab: usize,
-    targets: &dyn Fn(&str, usize, usize) -> Option<Vec<u32>>,
-) -> std::io::Result<String> {
+pub fn compare(a: &str, b: &str, n_vocab: usize, targets: &Targets<'_>) -> std::io::Result<String> {
     use std::fmt::Write as _;
     let mut out = String::new();
     let mut names: Vec<PathBuf> = std::fs::read_dir(a)?
