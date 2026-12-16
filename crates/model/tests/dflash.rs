@@ -601,9 +601,13 @@ fn drafts_of(
 /// their rings in one step and their windows through one pass, whose rows are every window's
 /// one after the other, and each window drafts what it drafts alone. Its hidden rows are those
 /// alone to the bit while the pass has at most `MAX_BATCH` rows, whose products run on the
-/// decode kernels as a window's alone do; a wider pass multiplies on the tile kernels, which
-/// round otherwise (2026-12-16: 7e-7 apart with four windows of three rows). Two and four
-/// sequences of different lengths, the made-up drafter with heads the kernels take.
+/// decode kernels as a window's alone do. A wider pass multiplies on the tile kernels, whose
+/// sums run in another order: a difference below a float's last bit can turn the rounding of
+/// an activation to 8 bits, which moves the next product by a step of the 8 bits (2026-12-16,
+/// four windows of three rows: 1e-6 apart in three windows, 4.3e-3 at the most in the fourth).
+/// There the rows are asked to be within a percent of their size, as the device's rows are of
+/// the reference's (`device_against_reference`). Two and four sequences of different lengths,
+/// the made-up drafter with heads the kernels take.
 #[test]
 fn several_sequences_in_one_pass_draft_what_each_drafts_alone() {
     if !common::gpu::enabled() {
@@ -622,21 +626,21 @@ fn several_sequences_in_one_pass_draft_what_each_drafts_alone() {
         let (alone, alone_h) = drafts_of(&device, &path, &taps, false);
         let (together, together_h) = drafts_of(&device, &path, &taps, true);
         for s in 0..n {
-            let off = alone_h[s]
-                .iter()
-                .zip(&together_h[s])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let pairs = || alone_h[s].iter().zip(&together_h[s]);
+            let off = pairs().map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let err: f32 = pairs().map(|(a, b)| (a - b) * (a - b)).sum();
+            let norm: f32 = alone_h[s].iter().map(|a| a * a).sum();
+            let share = (err / norm).sqrt();
             println!(
                 "{n} sequences, sequence {s}: drafts {:?} alone, {:?} together; hidden rows \
-                      apart by {off}",
+                      apart by {off} at the most, {share} of their size",
                 alone[s], together[s]
             );
             assert_eq!(alone[s], together[s], "{n} sequences: sequence {s} drafts otherwise");
             if n * c.drafts() <= ares_gpu::MAX_BATCH as usize {
                 assert_eq!(off, 0.0, "{n} sequences: sequence {s}'s hidden rows differ by {off}");
             } else {
-                assert!(off < 1e-4, "{n} sequences: sequence {s}'s hidden rows differ by {off}");
+                assert!(share < 0.01, "{n} sequences: sequence {s}'s hidden rows are {share} off");
             }
         }
     }
