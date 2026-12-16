@@ -21,6 +21,21 @@ pub(super) fn saved_bytes(ngram: Option<&Ngram>) -> u64 {
     ngram.map_or(0, |g| 8 + 4 * g.ngram_size.saturating_sub(1) as u64)
 }
 
+/// The most bytes the feed of a model with the n-gram block `ngram` holds with a cache of
+/// `cache` bytes, for steps of at most `tokens` tokens: its reader's buffers and cache
+/// ([`RowReader::most_bytes`]) and the rows of the gathers, each with the table rows it was
+/// asked for: the step's (its gather and the rest of one, at most a step's rows together) and
+/// those read ahead. A gather given up reads nothing more and keeps no rows. Ordinary memory,
+/// which the engine's limit counts as memory it needs to run (#343: the gathers of a prompt's
+/// passes held up to 6 GiB beside `--ram`).
+pub(super) fn most_bytes(ngram: Option<&Ngram>, cache: usize, tokens: u32) -> u64 {
+    let Some(g) = ngram else { return 0 };
+    let row_bytes = g.table_type.bytes_for(g.row_dim as u64).unwrap_or(0) as usize;
+    let rows = tokens as usize * g.n_heads();
+    let gathers = 1 + AHEAD_KEPT;
+    RowReader::most_bytes(row_bytes, cache, gathers, rows) + (gathers * rows * 8) as u64
+}
+
 struct Sequence {
     position: u32,
     /// The last tokens of the sequence, as many as the n-gram hash reads.
@@ -373,11 +388,16 @@ impl NgramFeed {
         Ok(())
     }
 
-    /// Keeps a gather that is given up until its reads have come back: their
-    /// buffers return to the reader's pool and their rows go to the cache.
-    fn retire(&mut self, gather: RowGather) {
+    /// Keeps a gather that is given up until its reads at the reader have come back: their
+    /// buffers return to the reader's pool. What it has not submitted yet is not read.
+    fn retire(&mut self, mut gather: RowGather) {
         if gather.pending() > 0 {
-            self.stale.push(gather);
+            if let Some((_, row_reader)) = &mut self.rows {
+                row_reader.abandon(&mut gather);
+            }
+            if gather.pending() > 0 {
+                self.stale.push(gather);
+            }
         }
     }
 
@@ -388,17 +408,17 @@ impl NgramFeed {
         reader.poll(&mut self.completions);
         self.completed += self.completions.len() as u64;
         for completion in self.completions.drain(..) {
-            let mut left = row_reader.accept(&mut self.gather, completion);
+            let mut left = row_reader.accept(reader, &mut self.gather, completion);
             if let Some(completion) = left.take() {
-                left = row_reader.accept(&mut self.rest, completion);
+                left = row_reader.accept(reader, &mut self.rest, completion);
             }
             for ahead in &mut self.ahead {
                 let Some(completion) = left.take() else { break };
-                left = row_reader.accept(&mut ahead.gather, completion);
+                left = row_reader.accept(reader, &mut ahead.gather, completion);
             }
             for stale in &mut self.stale {
                 let Some(completion) = left.take() else { break };
-                left = row_reader.accept(stale, completion);
+                left = row_reader.accept(reader, stale, completion);
             }
         }
         self.stale.retain(|gather| gather.pending() > 0);
@@ -584,5 +604,36 @@ mod tests {
             assert_eq!(feed.rest.n_rows(), (asked - hinted.min(asked)) * heads);
             assert_eq!(wait(&mut feed), plain_rows(first, &next[..asked]), "{hinted} {asked}");
         }
+    }
+
+    /// #343: the engine's limit counts what the feed holds for the widest step: for a pass of
+    /// 32 768 tokens of the 35B's table (16 rows a token, 136 bytes a row), the rows of the
+    /// step's gathers and those read ahead, and a window of read buffers, not one buffer of
+    /// 4 KiB for each of its 524 288 rows (2 GiB a gather before).
+    #[test]
+    fn the_limit_counts_the_rows_of_the_widest_steps_gathers_and_a_window_of_reads() {
+        let ngram = Ngram {
+            layer: 1,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            conv_kernel: 4,
+            eos_token: 0,
+            image_token: 0,
+            row_dim: 128,
+            multipliers: vec![1, 2, 3],
+            head_vocab: vec![10_000_000; 16],
+            head_offset: (0..16).map(|h| h * 10_000_000).collect(),
+            table_rows: 160_000_000,
+            table_type: ares_core::GgmlType::Q8_0,
+        };
+        assert_eq!(most_bytes(None, 16 << 20, 32768), 0);
+        let rows = 32768 * 16u64;
+        let bytes = most_bytes(Some(&ngram), 16 << 20, 32768);
+        let gathers = 1 + AHEAD_KEPT as u64;
+        assert!(bytes > (16 << 20) + ares_io::READ_WINDOW as u64 + gathers * rows * 136);
+        assert!(bytes < 400 << 20, "{bytes}");
+        // A step of one token holds little beside the cache and the window.
+        let one = most_bytes(Some(&ngram), 16 << 20, 1);
+        assert!(one < (16 << 20) + ares_io::READ_WINDOW as u64 + (2 << 20), "{one}");
     }
 }

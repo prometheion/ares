@@ -206,7 +206,8 @@ impl Books {
     /// Who holds the limit.
     fn holders(&self) -> String {
         format!(
-            "the step record and read-back hold {}, the K/V beyond VRAM {} (of which the prompt \
+            "the buffers the engine needs to run (the step record, the read-back, the model's own) \
+             hold {}, the K/V beyond VRAM {} (of which the prompt \
              cache's {}, and of that the conversation used last {}), the tier of experts {} (it \
              cannot give up {}), the prompt cache {}",
             Bytes(self.required),
@@ -788,7 +789,7 @@ impl PinnedRam {
 
     /// Books `bytes` for what the executor cannot run without.
     pub(crate) fn require(&self, bytes: u64) -> Result<(), RuntimeError> {
-        self.book(User::Required, bytes, "the step record and read-back")
+        self.book(User::Required, bytes, "the buffers the engine needs to run")
             .map_err(RuntimeError::Pinned)
     }
 
@@ -1904,7 +1905,7 @@ mod tests {
         assert_eq!((ram.used(), ram.checkpoints(), ram.limit()), (4 * MIB, 0, 10 * MIB));
         // What the required users hold is not left to the checkpoints.
         let error = ram.require(7 * MIB).unwrap_err().to_string();
-        assert!(error.contains("step record and read-back"), "{error}");
+        assert!(error.contains("the buffers the engine needs to run"), "{error}");
         assert_eq!(ram.used(), 4 * MIB, "a refusal books nothing");
     }
 

@@ -783,7 +783,7 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
 mod tests {
     use ares_api::Json;
     use ares_core::GgmlType;
-    use ares_cuda::{CacheFormat, PruneRule};
+    use ares_cuda::{CacheFormat, KeyFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
     use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, NgramTable, SplitKind};
@@ -944,6 +944,10 @@ mod tests {
         assert_eq!(run(&["--model=m", "--step-profile", "64"]).model.load.step_profile, Some(64));
         assert!(parse_strs(&["--model=m", "--step-profile=0"]).is_err());
         // The formats that keep exact cells are accepted, for K and V apart.
+        // The indexer's pooled keys: the model's default unless named.
+        assert_eq!(run(&["--model=m"]).model.load.keys, None);
+        assert_eq!(run(&["--model=m", "--keys", "f16"]).model.load.keys, Some(KeyFormat::F16));
+        assert_eq!(run(&["--model=m", "--keys=f32"]).model.load.keys, Some(KeyFormat::F32));
         let load = run(&["--model=m", "--kv", "q5,q4"]).model.load;
         assert_eq!(load.kv, Some((CacheFormat::Q5, CacheFormat::Q4)));
         assert_eq!(
@@ -1202,6 +1206,8 @@ mod tests {
             (&["--window", "wide"], "--window"),
             (&["--kv", "q3"], "--kv"),
             (&["--kv", "q8,q8,q8"], "--kv"),
+            (&["--keys", "q8"], "--keys"),
+            (&["--keys", "f32,f16"], "--keys"),
             (&["--ram", "lots"], "--ram"),
             (&["--ram", "-1"], "--ram"),
             (&["--cache", ""], "--cache"),

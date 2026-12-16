@@ -46,5 +46,10 @@ name = "qwen35_run"
 # Its tests (the analysis of `--quality`) run with the crate's.
 test = true
 
+[[example]]
+name = "qwen4exp_run"
+# Its tests (the analysis of `--divergence`) run with the crate's.
+test = true
+
 [lints]
 workspace = true

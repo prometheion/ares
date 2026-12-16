@@ -988,12 +988,13 @@ fn mixture(gguf: &Gguf) -> bool {
 
 /// What a verdict on a drafter's speed holds for: the build of Ares and the way it measures
 /// ([`WEIGH`]), the devices and what of their memory the load may take, the split, the context,
-/// the sequences and the formats of K and V, and `--mtp-window` where it is on (named only then,
-/// so that the verdicts of before it stand).
+/// the sequences, the formats of K and V and of the indexer's pooled keys (the one served: a
+/// verdict measured with f32 keys does not stand for f16, which spares VRAM and decode time), and
+/// `--mtp-window` where it is on (named only then, so that the verdicts of before it stand).
 fn setup(options: &LoadOptions) -> String {
     format!(
         "ares {} weigh {WEIGH} devices {:?} split {:?} shares {:?} ram {:?} vram {} context {:?} \
-         parallel {:?} kv {:?} window {:?} vocabulary {:?}{}",
+         parallel {:?} kv {:?} keys {:?} window {:?} vocabulary {:?}{}",
         env!("CARGO_PKG_VERSION"),
         options.devices,
         options.split,
@@ -1003,6 +1004,7 @@ fn setup(options: &LoadOptions) -> String {
         options.context,
         options.parallel,
         options.kv,
+        crate::plan::served_keys(options.keys),
         options.window,
         options.draft_vocabulary,
         if options.mtp_window { " mtp-window on" } else { "" },

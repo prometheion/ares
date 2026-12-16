@@ -258,6 +258,9 @@ fn a_weigh_drops_the_block_only_where_both_measurements_say_so() {
     }
     let said = setup(&LoadOptions::new(""));
     assert!(said.starts_with(&format!("ares {} weigh {WEIGH} ", env!("CARGO_PKG_VERSION"))));
+    // The keys' format is part of it: a verdict of f32 keys does not stand for f16 (#333).
+    let f16 = LoadOptions { keys: Some(ares_cuda::KeyFormat::F16), ..LoadOptions::new("") };
+    assert!(said.contains(" keys F32 ") && setup(&f16).contains(" keys F16 "), "{said}");
 }
 
 fn plan_of(options: &LoadOptions, mode: Mode) -> Plan {

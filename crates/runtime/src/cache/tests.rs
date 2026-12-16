@@ -1300,6 +1300,35 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
 }
 
 #[test]
+fn a_save_that_a_restore_of_the_step_reads_names_the_restore_when_its_place_has_no_room() {
+    // 2026-12-16, the 35B at `--ram 10G`: a 64K follow-up resumed from the state its
+    // conversation's last turn saved with the same record, into a place whose memory was not
+    // locked yet. The K and V had taken that room; `fit_saves` may not give the save up while
+    // the restore reads it, so the step's lock of the place failed, and with it the engine. Now
+    // the cache names what the places lack and whose restore holds them: the conductor ends
+    // that request (or the tier gives the room first), and the save goes.
+    let mut f = Following::with("fit-restore", false, 4 * STATE);
+    let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    let id = f.cache.index.checkpoint(hashes[2]).expect("the save's checkpoint");
+    f.cache.restore(1, id, Owner(2));
+    assert_eq!(f.cache.places_short(), None, "room enough");
+    // Running sequences take all the room.
+    f.ram.require(f.ram.unbooked()).unwrap();
+    let mut inner = Vec::new();
+    assert_eq!(f.cache.fit_saves(&mut inner), 0, "the save a restore reads stays");
+    assert_eq!(f.cache.places_short(), Some((STATE, Some(1))));
+    assert!(f.ram.hold_places(&f.cache.pending_places()).is_err(), "the step's lock fails");
+    // The request that restores ends: its restore goes, and the save after it.
+    assert!(f.cache.cancel_restore(1));
+    assert_eq!(f.cache.fit_saves(&mut inner), 1);
+    assert_eq!(f.cache.places_short(), None);
+    assert_eq!(f.cache.pending_locks(), 0);
+    f.ram.hold_places(&f.cache.pending_places()).unwrap();
+}
+
+#[test]
 fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowance() {
     // #197 (2026-12-06, the 35B at `--ram 15G`): a request of 121k tokens after a 30k
     // conversation was refused (507) with the prompt cache holding 14 places of 63.1 MiB. The

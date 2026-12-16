@@ -800,4 +800,19 @@ mod tests {
         assert_eq!(thousands(161_792), "161 792");
         assert_eq!(thousands(512), "512");
     }
+
+    /// The outlook plans the pooled keys a load serves: with no `--keys`, those of
+    /// `plan::served_keys`, and f16 keys spare VRAM for experts against f32 (#333).
+    #[test]
+    fn the_outlook_plans_the_keys_a_load_serves() {
+        use ares_cuda::KeyFormat;
+        let machine = machine(vec![rtx_4070(0, 11.3)], false, 31);
+        let keys = |keys| of_with(QWEN4, &machine, &LoadOptions { keys, ..options() });
+        let unnamed = keys(None);
+        assert_eq!(unnamed, keys(Some(crate::plan::served_keys(None))));
+        assert_eq!(crate::plan::served_keys(Some(KeyFormat::F16)), KeyFormat::F16);
+        let share = |found: &Recommendation| view(found, "UD-Q4_K_XL").vram_share.unwrap();
+        let (f16, f32) = (keys(Some(KeyFormat::F16)), keys(Some(KeyFormat::F32)));
+        assert!(share(&f16) > share(&f32), "{} against {}", share(&f16), share(&f32));
+    }
 }

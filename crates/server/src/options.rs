@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use ares_api::Json;
+use ares_cuda::KeyFormat;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
@@ -543,6 +544,14 @@ pub const OPTIONS: &[Opt] = &[
         "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); both \
          models take every format. The formats from q7 on store a tile of 128 cells relative \
          to its mean and keep the first tile and the newest cells exact [default: q8]",
+    ),
+    Opt::model(
+        "--keys",
+        "<FORMAT>",
+        "Storage format of the pooled keys of a sparse attention's indexer (the qwen4 \
+         models): f32 or f16. f16 halves their VRAM and the time their scores take at depth \
+         and may swap two blocks whose scores are nearly equal; the dense pipeline keeps f32 \
+         [default: f32]",
     ),
     Opt::server(
         "--vram",
@@ -1452,6 +1461,13 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 [k, v] => (*k, *v),
                 _ => return Err(invalid("--kv", value, expected)),
             });
+        }
+        "--keys" => {
+            let format = [KeyFormat::F32, KeyFormat::F16]
+                .into_iter()
+                .find(|f| plan::key_format_name(*f) == value)
+                .ok_or_else(|| invalid("--keys", value, "f32 or f16"))?;
+            load.keys = Some(format);
         }
         "--ram" => {
             let expected = "a size such as 16G or 512M";

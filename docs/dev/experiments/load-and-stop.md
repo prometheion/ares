@@ -176,3 +176,50 @@ tail of its reply, which the stop before left out. With a quiet drive the stop i
 (the record of copies alone and those bytes). What the stop takes beyond that is the drive's: the
 first pair waited for the writer 9.6 and 13.7 s, the second about a second, with the same bytes;
 the two pairs differ by the drive, not by the build, and one pair of each is too few to say more.
+
+## A first start on Vulkan (GitHub issues #345 and #346, 2026-12-15)
+
+The development machine as above, the RTX 4070 through Vulkan (NVIDIA 615.78), load average 20
+to 48 throughout (other agents' builds). A tester's RX 9070 XT (RADV) logged `loaded in 81.5 s`
+for the 35B and then nothing for 9+ minutes; Flash-Next took 251 s to `loaded` and its warm-up
+was stopped after 333 s.
+
+**Submissions against the page-locked memory held** (`vk_tier_submit_bench`, device 0, pieces
+of 64 MiB as the tier's, medians):
+
+| Held | Empty submission | Upload of 1.75 MiB | Step of 32 uploads |
+| --- | --- | --- | --- |
+| 0 GiB | 18.6 us | 94.8 us | 2.37 ms |
+| 4 GiB | 18.3 us | 100.9 us | 2.39 ms |
+| 8 GiB | 23.4 us | 100.6 us | 2.39 ms |
+| 16 GiB | 23.4 us | 100.5 us | 2.39 ms |
+
+The device's own host memory (one device). As imports into both devices the step of 32 uploads
+was 2.38 to 2.40 ms at 0 to 16 GiB too. On NVIDIA neither grows with the memory held, so the
+tier stays the device's own host memory (#223); RADV is owed (testing owed of #345).
+
+**First and later starts** (`--ram 12G --context 32768` for the 35B UD-Q4_K_XL, `--ram 8G` for
+Flash-Next UD-Q4_K_XL; `XDG_CACHE_HOME` a fresh directory, which holds the usage profile and the
+NVIDIA driver's shader cache):
+
+| Start | To `loaded` | Pipelines made | Warm-up or fill | Prices | To `listening` |
+| --- | --- | --- | --- | --- | --- |
+| 35B, both caches cold (first run) | 286.4 s | (not counted yet) | warm-up 37.1 s, whole text | 0.7 s | ~345 s |
+| 35B, both caches cold (again) | 57.8 s | the device thread 57.8 s of CPU | warm-up ~75 s, whole text | 1 s | 134 s |
+| 35B, driver cache warm, no profile | 18.8 s | | warm-up 51.4 s, whole text | 0.6 s | ~97 s |
+| 35B, both warm | 8.2 s | | fill from the profile 14.6 s, 16.73 GiB | 1.0 s | ~25 s |
+| Flash-Next, both cold | 179.0 s | 75 in 169.5 s | warm-up cut at 120 s: 328 of 564 tokens, 82.86 GiB from the drive at 678 MiB/s | 8.2 s | ~316 s |
+| Flash-Next, both warm | 9.4 s | 75 in 0.3 s | fill from the profile 12.6 s, 12.98 GiB | 7.8 s | ~30 s |
+| Flash-Next, both cold, the fused read made at first use (load 1.5) | 43.0 s | 73 in 11.2 s; slowest `mm_f_q4_K` 1.2 s | warm-up cut at 120 s (120.6 s): 320 of 564 tokens; fill 5.6 s | 7.0 s | 180.7 s |
+
+- The silence before `loaded` on a first start was the driver compiling the kernels' pipelines,
+  one after another on the device's thread: 169.5 s of Flash-Next's 179 s, and of them
+  `q4_read_down` (the fused mixer read's first launch, which no step takes on Vulkan) 35.7 of
+  38.3 s in a quieter run. Made at its first use since, the 73 others took 11.2 s. The driver
+  keeps them on disk, and the next start takes them in 0.3 s.
+- The 35B's first run took 286 s to `loaded` and was not reproduced (57.8 s the second time with
+  both caches cold); the machine was at load 27 to 48 with /home's btrfs busy.
+- The usage profile is written after the first warm-up on Vulkan, and the next start fills from
+  it without one.
+- Flash-Next's warm-up at `--ram 8G` reads the drive for nearly every miss (82.86 GiB for 328
+  tokens); the bound of 120 s cut it, and the fill and the prices took 12 s more.
