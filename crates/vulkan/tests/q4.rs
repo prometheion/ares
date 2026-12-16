@@ -125,8 +125,6 @@ fn silu(x: f64) -> f64 {
     x * sigmoid(x)
 }
 
-/// The write of a block's output into the streams and the norm of the next read, apart and in
-/// one pass, at Flash-Next's and the 35B's widths.
 /// The fused read's two pipelines are made at their first use, not when the kernels load: no
 /// step takes them on Vulkan, and the driver took 35.7 to 165 s to compile `q4_read_down` at a
 /// first start (#345). The kernels that load make seven pipelines, eight with the selection.
@@ -142,6 +140,8 @@ fn loading_the_kernels_does_not_make_the_fused_reads_pipelines() {
     }
 }
 
+/// The write of a block's output into the streams and the norm of the next read, apart and in
+/// one pass, at Flash-Next's and the 35B's widths.
 #[test]
 fn the_stream_mixer_writes_and_norms_as_defined() {
     let Some(gpus) = gpus() else { return };

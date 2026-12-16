@@ -9,6 +9,16 @@
 //! for it (`VK_EXT_memory_budget`, which other programs' use lowers) or else its size, less what
 //! this process already holds there, less a headroom. CUDA locks host memory without such a
 //! heap: no cap there.
+//!
+//! Several models of one process (the router) share the heap. What an engine holds there grows
+//! after its load (the tier of experts and the prompt cache fill up to its limit), so what the
+//! process holds when the next model loads says too little: every loaded engine books its
+//! page-locked limit on the heaps of its devices ([`Booking`], for as long as its model is
+//! loaded), and a load's cap counts those bookings as held where they are more than the driver
+//! reports.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ares_core::units::Bytes;
 use ares_vulkan::HeapState;
@@ -28,34 +38,43 @@ pub(crate) struct HeapCap {
     /// The device whose heap allows the least, and that heap.
     pub(crate) ordinal: u32,
     pub(crate) heap: HeapState,
+    /// What the other engines of the process booked of that heap ([`Booking`]).
+    pub(crate) others: u64,
     /// What the engine may page-lock under it.
     pub(crate) cap: u64,
 }
 
 impl HeapCap {
     /// The cap that `heap` of device `ordinal` sets: what the driver allows the process in it
-    /// (its budget, never above its size), less what the process already holds there, less
-    /// [`HEADROOM_SHARE`] of its size.
-    pub(crate) fn of(ordinal: u32, heap: HeapState) -> Self {
+    /// (its budget, never above its size), less what the process holds there (what it holds
+    /// now, or what the other engines of the process booked of it, `others`, where that is
+    /// more: they grow into their limits after their loads), less [`HEADROOM_SHARE`] of its
+    /// size.
+    pub(crate) fn of(ordinal: u32, heap: HeapState, others: u64) -> Self {
         let allows = heap.budget.unwrap_or(heap.size).min(heap.size);
         let cap = allows
-            .saturating_sub(heap.usage.unwrap_or(0))
+            .saturating_sub(heap.usage.unwrap_or(0).max(others))
             .saturating_sub(heap.size / HEADROOM_SHARE);
-        Self { ordinal, heap, cap }
+        Self { ordinal, heap, others, cap }
     }
 
-    /// The smallest cap of the `heaps` of the devices of a load (ordinal and heap); `None`
-    /// without any (CUDA).
-    pub(crate) fn least(heaps: impl IntoIterator<Item = (u32, HeapState)>) -> Option<Self> {
-        heaps.into_iter().map(|(ordinal, heap)| Self::of(ordinal, heap)).min_by_key(|c| c.cap)
+    /// The smallest cap of the `heaps` of the devices of a load (ordinal, heap, and what the
+    /// other engines booked of it); `None` without any (CUDA).
+    pub(crate) fn least(heaps: impl IntoIterator<Item = (u32, HeapState, u64)>) -> Option<Self> {
+        heaps
+            .into_iter()
+            .map(|(ordinal, heap, others)| Self::of(ordinal, heap, others))
+            .min_by_key(|c| c.cap)
     }
 
-    /// The cap of the Vulkan devices of `held`; `None` on CUDA.
+    /// The cap of the Vulkan devices of `held`, with what the loaded engines booked of their
+    /// heaps; `None` on CUDA.
     pub(crate) fn of_held(held: &[Held]) -> Option<Self> {
-        Self::least(held.iter().filter_map(|h| match &h.device {
-            Opened::Vulkan(device, info) => Some((info.ordinal, device.host_heap()?)),
-            Opened::Cuda(_) => None,
-        }))
+        Self::least(
+            vulkan(held).filter_map(|(ordinal, device)| {
+                Some((ordinal, device.host_heap()?, booked(ordinal)))
+            }),
+        )
     }
 
     /// `limit`, the bytes the engine would page-lock, cut to the cap.
@@ -68,7 +87,7 @@ impl HeapCap {
         let h = &self.heap;
         format!(
             "on Vulkan page-locked memory is memory of the heap device {} reads over the bus \
-             (heap {}, {}{}{}), which every submission must be able to make resident: the \
+             (heap {}, {}{}{}{}), which every submission must be able to make resident: the \
              engine page-locks at most {}, the heap less {} kept free{}",
             self.ordinal,
             h.index,
@@ -78,10 +97,68 @@ impl HeapCap {
                 Some(held) if held > 0 => format!(", of which this process holds {}", Bytes(held)),
                 _ => String::new(),
             },
+            match self.others {
+                0 => String::new(),
+                booked => format!(
+                    ", and the models loaded beside this one may page-lock {} of it as they fill \
+                     up",
+                    Bytes(booked)
+                ),
+            },
             Bytes(self.cap),
             Bytes(h.size / HEADROOM_SHARE),
             if h.budget.is_some_and(|b| b < h.size) { " and what other programs hold" } else { "" },
         )
+    }
+}
+
+/// The Vulkan devices of `held`, by ordinal.
+fn vulkan(held: &[Held]) -> impl Iterator<Item = (u32, &ares_vulkan::Device)> {
+    held.iter().filter_map(|h| match &h.device {
+        Opened::Vulkan(device, info) => Some((info.ordinal, device)),
+        Opened::Cuda(_) => None,
+    })
+}
+
+/// What the loaded engines of the process booked of the host heaps of Vulkan devices: the
+/// booking's number, the device's ordinal, and the bytes.
+static BOOKED: Mutex<Vec<(u64, u32, u64)>> = Mutex::new(Vec::new());
+
+/// The number of the next booking.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// What the loaded engines booked of the host heap of Vulkan device `ordinal`.
+fn booked(ordinal: u32) -> u64 {
+    let booked = BOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    booked.iter().filter(|(_, o, _)| *o == ordinal).map(|(_, _, bytes)| bytes).sum()
+}
+
+/// An engine's page-locked limit, booked on the host heaps of its Vulkan devices for as long
+/// as its model is loaded (it is dropped with the model): the next load's cap counts it
+/// ([`HeapCap::of_held`]). Loads run one at a time, so a load books once it has started.
+#[derive(Debug)]
+pub(crate) struct Booking(u64);
+
+impl Booking {
+    /// Books `bytes` on the host heap of every Vulkan device of `held`; `None` on CUDA.
+    pub(crate) fn of(held: &[Held], bytes: u64) -> Option<Self> {
+        Self::on(vulkan(held).map(|(ordinal, _)| ordinal), bytes)
+    }
+
+    /// Books `bytes` on the host heap of each Vulkan device of `ordinals`; `None` without any.
+    fn on(ordinals: impl IntoIterator<Item = u32>, bytes: u64) -> Option<Self> {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut booked = BOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = booked.len();
+        booked.extend(ordinals.into_iter().map(|ordinal| (id, ordinal, bytes)));
+        (booked.len() > before).then_some(Self(id))
+    }
+}
+
+impl Drop for Booking {
+    fn drop(&mut self) {
+        let mut booked = BOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        booked.retain(|(id, _, _)| *id != self.0);
     }
 }
 
@@ -107,7 +184,7 @@ mod tests {
         // No --ram: the plan took what the machine had, and the tier alone came to 33.39 GiB.
         let tier = (33.39 * GIB as f64) as u64;
         let size = gtt(None, None).size;
-        let cap = HeapCap::least([(0, gtt(Some(size), Some(40 << 20)))]).unwrap();
+        let cap = HeapCap::least([(0, gtt(Some(size), Some(40 << 20)), 0)]).unwrap();
         let cut = HeapCap::cut(Some(&cap), 60 * GIB);
         assert!(cut < tier && cut < size, "{}", Bytes(cut));
         // A quarter of the heap stays free, and what the process holds there already.
@@ -128,15 +205,54 @@ mod tests {
     fn the_heap_that_allows_least_is_the_cap() {
         // Without VK_EXT_memory_budget the heap's size counts.
         let size = gtt(None, None).size;
-        assert_eq!(HeapCap::of(0, gtt(None, None)).cap, size - size / 4);
+        assert_eq!(HeapCap::of(0, gtt(None, None), 0).cap, size - size / 4);
         // Other programs' use lowers the driver's budget, and the cap with it.
-        let busy = HeapCap::of(1, gtt(Some(size - 8 * GIB), Some(0)));
+        let busy = HeapCap::of(1, gtt(Some(size - 8 * GIB), Some(0)), 0);
         assert_eq!(busy.cap, size - 8 * GIB - size / 4);
         assert!(busy.why().contains("and what other programs hold"));
-        let least = HeapCap::least([(0, gtt(Some(size), Some(0))), (1, busy.heap)]).unwrap();
+        let least = HeapCap::least([(0, gtt(Some(size), Some(0)), 0), (1, busy.heap, 0)]).unwrap();
         assert_eq!((least.ordinal, least.cap), (1, busy.cap));
         // A heap the process fills already leaves nothing.
-        assert_eq!(HeapCap::of(0, gtt(Some(size), Some(size))).cap, 0);
+        assert_eq!(HeapCap::of(0, gtt(Some(size), Some(size)), 0).cap, 0);
         assert_eq!(HeapCap::least([]), None);
+    }
+
+    #[test]
+    fn a_second_model_counts_what_the_first_may_grow_into() {
+        // #346 in the router: model A loads alone on the tester's card and may lock 23.47 GiB;
+        // its fill leaves 10 GiB in the heap, and its tier and prompt cache grow later.
+        let size = gtt(None, None).size;
+        let first = HeapCap::of(0, gtt(Some(size), Some(0)), 0);
+        assert_eq!(Bytes(first.cap).to_string(), "23.47 GiB");
+        // Model B counts A's limit, not the 10 GiB A holds when B loads: nothing is left, since
+        // A's limit and the quarter kept free take the heap.
+        let second = HeapCap::of(0, gtt(Some(size), Some(10 * GIB)), first.cap);
+        assert_eq!(second.cap, 0);
+        assert!(second.why().contains("the models loaded beside this one may page-lock 23.47 GiB"));
+        // Where A locked less: B gets what A's limit leaves, and A and B together stay under the
+        // heap less its quarter.
+        let second = HeapCap::of(0, gtt(Some(size), Some(2 * GIB)), 8 * GIB);
+        assert_eq!(second.cap, size - 8 * GIB - size / 4);
+        assert!(8 * GIB + second.cap <= size - size / 4);
+        // What the process holds counts where it is more than the bookings.
+        assert_eq!(
+            HeapCap::of(0, gtt(Some(size), Some(12 * GIB)), 8 * GIB).cap,
+            size - 12 * GIB - size / 4
+        );
+    }
+
+    #[test]
+    fn a_booking_holds_while_its_model_is_loaded() {
+        // Ordinals no other test books.
+        let (a, b) = (9_001, 9_002);
+        let first = Booking::on([a, b], 8 * GIB).unwrap();
+        let second = Booking::on([a], 2 * GIB).unwrap();
+        assert_eq!((booked(a), booked(b)), (10 * GIB, 8 * GIB));
+        drop(first);
+        assert_eq!((booked(a), booked(b)), (2 * GIB, 0));
+        drop(second);
+        assert_eq!(booked(a), 0);
+        // CUDA: no Vulkan device, no booking.
+        assert!(Booking::on([], GIB).is_none());
     }
 }

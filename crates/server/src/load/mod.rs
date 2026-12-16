@@ -154,6 +154,9 @@ pub struct Loaded {
     gone: Vec<(&'static str, DropWatch)>,
     /// What it drafts with, and what its load left out ([`drafters::load`]).
     drafting: crate::models::Drafting,
+    /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
+    /// the model is gone (`host_heap::Booking`).
+    booking: Option<host_heap::Booking>,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -229,7 +232,16 @@ impl Loaded {
             free_loaded,
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
+            booking: None,
         }
+    }
+
+    /// The model with its engine's page-locked limit booked on the host heaps of its Vulkan
+    /// devices (`host_heap::Booking::of`): the next load's cap counts it while this one is
+    /// loaded.
+    pub(crate) fn booking(mut self, booking: Option<host_heap::Booking>) -> Self {
+        self.booking = booking;
+        self
     }
 
     /// The unload waits for these, by name, before it counts what came back: parts of the model
@@ -276,7 +288,7 @@ impl Loaded {
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, gone, .. } = self;
+        let Self { mut runtime, held, name, free_loaded, gone, booking, .. } = self;
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -362,6 +374,9 @@ impl Loaded {
         // These handles go last; a device no other model is on closes with
         // its driver context.
         drop(held);
+        // The engine's page-locked memory is gone with them: the next load's cap no longer
+        // counts it.
+        drop(booking);
         // Allocation granularity aside, all of it comes back: what the process holds is what
         // it held before the load, by NVML's count (the expert slots gave and took VRAM while
         // the model ran), or by what the device has free without it. NVML counts after the

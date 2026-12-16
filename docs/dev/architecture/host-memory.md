@@ -209,10 +209,17 @@ heap of 31.35 GiB lost the device at the first submission. So the load cuts what
 page-locks (`Budget::lockable`, and the plan's `ram::lockable`) to the driver's budget for that
 heap (`VK_EXT_memory_budget`, else its size), less what the process holds there already, less a
 quarter of the heap (`HEADROOM_SHARE`: the driver's own use, and amdgpu's TTM limit of pages,
-which equals the GTT's size, so that a full heap swaps under every submission). One plan line
-says whether `--ram` was cut and to what. A submission that still fails for want of memory while
-the process holds more of a heap than its budget fails as `ares_vulkan::Error::HeapFull`, which
-names the heap, not as a lost device. CUDA has no such heap and no cap.
+which equals the GTT's size, so that a full heap swaps under every submission). Several models of
+one process (the router) share the heap, and an engine's tier and prompt cache grow to its limit
+after its load: so every loaded engine books its page-locked limit on the heaps of its Vulkan
+devices (`host_heap::Booking`, held by `Loaded` until the unload), and a load counts what the
+others booked where that is more than what the process holds now. A load the cap leaves too
+little beside other models is no room, so the router can unload them. One plan line says whether
+`--ram` was cut and to what, and the context's line names the heap where it cut the limit
+(`plan::RamFrom::Heap`). A submission that still fails for want of memory while the process holds
+more of a host heap than its budget fails as `ares_vulkan::Error::HeapFull`, which names the heap,
+not as a lost device; a device-local heap past its budget (VRAM another program took) keeps the
+plain code. CUDA has no such heap and no cap.
 
 An engine with a fixed limit (`PinnedRam::new`: tests and tools) holds what the limit allows.
 An engine that follows a `Machine` (`PinnedRam::following`: every engine of the server) has its

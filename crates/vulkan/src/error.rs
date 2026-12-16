@@ -45,8 +45,12 @@ pub struct HeapState {
 
 /// The error of a submission (`call`) that failed with `result` while the device's heaps were
 /// as `heaps` says. A failure for want of memory, or a lost device, while the process holds
-/// more of a heap than its budget (or, without one, its size) is [`Error::HeapFull`], which
-/// names the heap; any other failure is the plain code.
+/// more of a host heap (one that is not `DEVICE_LOCAL`, which the engine's page-locked memory
+/// fills) than its budget (or, without one, its size) is [`Error::HeapFull`], which names the
+/// heap; any other failure is the plain code. A device-local heap past its budget is not put on
+/// a heap: the driver moves VRAM out to the host when another program takes it, and a lost
+/// device then is no more likely for want of memory than for any other reason, while the plain
+/// code keeps the advice on VRAM and the context that an error for want of memory gets.
 pub(crate) fn submission_error(
     call: &'static str,
     result: vk::Result,
@@ -58,21 +62,19 @@ pub(crate) fn submission_error(
             | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
             | vk::Result::ERROR_OUT_OF_HOST_MEMORY
     );
-    let over = |h: &&HeapState| h.usage.is_some_and(|held| held > h.budget.unwrap_or(h.size));
+    let over = |h: &&HeapState| {
+        !h.device_local && h.usage.is_some_and(|held| held > h.budget.unwrap_or(h.size))
+    };
     match heaps.iter().find(over).filter(|_| memory) {
         Some(h) => Error::HeapFull {
             call,
             name: format!("{result:?}"),
             heap: h.index,
             detail: format!(
-                "this process holds {} of it ({}, {}{}), more than the driver can make resident \
-                 for a submission; the engine's page-locked memory (--ram) must stay under it",
+                "this process holds {} of it (host memory the device reads over the bus, {}{}), \
+                 more than the driver can make resident for a submission; the engine's \
+                 page-locked memory (--ram) must stay under it",
                 Bytes(h.usage.unwrap_or(0)),
-                if h.device_local {
-                    "the device's own memory"
-                } else {
-                    "host memory the device reads over the bus"
-                },
                 Bytes(h.size),
                 h.budget.map_or(String::new(), |b| format!(", the driver's budget {}", Bytes(b))),
             ),
@@ -177,6 +179,15 @@ mod tests {
         let error =
             submission_error("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST, &heaps(20 * GIB));
         assert!(error.is_device_lost(), "{error}");
+        // VRAM past its budget (another program took VRAM) is not the host heap's, and --ram
+        // is not the advice: the plain code, which keeps the advice on VRAM and the context.
+        let mut vram = heaps(20 * GIB);
+        vram[1].usage = Some(15 * GIB + 1);
+        let error = submission_error("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST, &vram);
+        assert!(error.is_device_lost() && !error.to_string().contains("--ram"), "{error}");
+        let error =
+            submission_error("vkQueueSubmit", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, &vram);
+        assert!(error.is_out_of_memory(), "{error}");
         // Another failure is never put on a heap.
         let full = heaps(40 * GIB);
         let error =

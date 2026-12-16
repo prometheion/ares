@@ -44,7 +44,7 @@ use super::devices::{
     DeviceFacts, Devices, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
 use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
-use super::host_heap::HeapCap;
+use super::host_heap::{Booking, HeapCap};
 use super::products::{experts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_prices, log_started};
@@ -342,7 +342,8 @@ where
         ),
     }
     let gone = model.gone();
-    Ok(Loaded::new(runtime, name, held, budget.takes(site)).waiting_for(gone))
+    let booking = Booking::of(&held, budget.lockable());
+    Ok(Loaded::new(runtime, name, held, budget.takes(site)).waiting_for(gone).booking(booking))
 }
 
 /// What the operator asked for, read and checked before a device is touched.

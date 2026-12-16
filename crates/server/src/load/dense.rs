@@ -35,7 +35,7 @@ use super::files::{
     DrafterFiles, MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector,
     read_vocabulary,
 };
-use super::host_heap::HeapCap;
+use super::host_heap::{Booking, HeapCap};
 use super::products::{mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
@@ -313,7 +313,8 @@ pub(super) fn load<A: DenseArchitecture>(
         ),
         None => tracing::info!("context: {context} tokens of sequence state, all of it in VRAM"),
     }
-    Ok(Loaded::new(runtime, name, held, budget.takes(site)))
+    let booking = Booking::of(&held, budget.lockable());
+    Ok(Loaded::new(runtime, name, held, budget.takes(site)).booking(booking))
 }
 
 /// What the operator asked for, read and checked before a device is touched.
@@ -979,10 +980,10 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         // The runtime gives K and V what the limit leaves beside what the engine needs to run
         // (`ares_runtime::required_ram`), which holds the model's page-locked RAM: the token
         // embedding table where the host stages its rows, and the image tower's weights in RAM.
-        let (lockable, named) = super::ram::lockable(options.ram, self.heap.as_ref());
+        let (lockable, from) = super::ram::lockable(options.ram, self.heap.as_ref());
         let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
-            (lockable.saturating_sub(held), named),
+            (lockable.saturating_sub(held), from),
             checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
             (0, 0),
             far_page,
