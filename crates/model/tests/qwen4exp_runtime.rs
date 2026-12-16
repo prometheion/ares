@@ -2128,7 +2128,19 @@ fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() 
         let passes_before = model.passes().expect("the parts are open");
         let begun = std::time::Instant::now();
         let (long_rx, long_first) = submit_timed(&runtime, 4, &long, 8);
-        std::thread::sleep(Duration::from_millis(5));
+        // The short request comes once the long prompt's pass has begun. The long prompt
+        // restores the history's checkpoint first, and a short request asked before its pass
+        // begins reads its own prompt as a pass of one micro-batch with a copy of the far
+        // slots (#195), the first of two, between no pieces (2026-12-16, the RTX 4070 under
+        // load: a fixed 5 ms was not always enough).
+        let waited = std::time::Instant::now();
+        while model.passes().expect("the parts are open") == passes_before {
+            assert!(
+                waited.elapsed() < Duration::from_secs(60),
+                "{placement:?}: the long prompt's pass never began"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        }
         let asked = begun.elapsed();
         let (short_rx, short_first) = submit_timed(&runtime, 5, &short, 8);
         let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
