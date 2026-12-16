@@ -182,7 +182,12 @@ cache took them (`Cache::free_place`). The far K and V locked before the step ou
 may take that room; the tier then gives what its allowance no longer holds as well. The
 conductor checks that what the places lock still fits (`Cache::fit_saves`). If not, what goes
 for nothing goes, then the saves (those inside the step first), and their checkpoints are not
-taken. No step fails for the lock of a place.
+taken. A save that a restore of the same step reads stays: a follow-up turn resumes from the
+state its conversation's last turn saves with that record. When its place has no room, the
+tier gives past its allowance what the place lacks (`Model::make_room_for_places`), and when
+that is not enough the request that restores ends with 507 while the others go on
+(`Conductor::make_places_room`; until 2026-12-16 the lock failed the engine). No step fails for
+the lock of a place.
 
 ## The books
 
@@ -349,7 +354,9 @@ count them. `GET /metrics` splits the resident memory
 (`ares_process_resident_bytes{kind="anonymous|file|shared"}`, `ares_process_swapped_bytes`),
 and the log says when it passes `--ram` by more than a GiB (or a sixteenth of the limit), and of
 which kind, once until it is back below the limit and half that: anonymous memory past it is a
-warning, memory outside the books (`crates/server/src/resident.rs`).
+warning, memory outside the books (`crates/server/src/resident.rs`). It compares against the
+server's whole `--ram` (`Models::ram`), not the room the models without a part of their own
+share of it: parts that presets name and the SSD transit memory are the same process's.
 
 **How the users meet.** The limit is `GpuConfig::ram_limit`, which the server sets from `--ram`
 less the drive's buffers. The log states it, what the machine has available and the headroom.

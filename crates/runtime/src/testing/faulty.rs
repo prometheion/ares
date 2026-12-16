@@ -192,6 +192,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.make_room_past_allowances(live)
     }
 
+    fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
+        self.inner.make_room_for_places(short)
+    }
+
     fn own_rows(&self) -> u32 {
         self.inner.own_rows()
     }

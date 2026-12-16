@@ -926,6 +926,13 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         }
     }
 
+    fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
+        match self.flow.get() {
+            Some(flow) => flow.make_room_for_places(short),
+            None => Ok(()),
+        }
+    }
+
     fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         match self.flow.get() {
             Some(flow) => flow.before_step(record),

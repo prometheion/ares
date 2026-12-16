@@ -923,6 +923,18 @@ pub trait Model: Send + Sync + 'static {
         self.make_room(live)
     }
 
+    /// The checkpoint places of the next step lack `short` bytes of the RAM limit once the
+    /// prompt cache has given up the saves it may: what is left are saves that a restore of
+    /// the step reads. The elastic users above the prompt cache give past their allowances
+    /// what the places lack, down to their floors, as for the K and V
+    /// ([`Model::make_room_past_allowances`]); the conductor then ends the request that
+    /// restores when the room is still not there. Called on the conductor's thread while no
+    /// step runs. By default nothing.
+    fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
+        let _ = short;
+        Ok(())
+    }
+
     /// The step of `record` is about to be handed to the devices: the place
     /// where the model's page-locked memory changes (pieces locked for what
     /// the step reads, others given back). Called on the conductor's thread
