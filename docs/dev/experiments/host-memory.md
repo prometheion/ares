@@ -217,9 +217,29 @@ lanes, so 10G.
 - c8eaf754 failed four requests of its second round with 507 (K and V beyond VRAM found no room
   with the tier as small as it went), which later commits fixed; its numbers cover fewer prompts.
 
-- Prompt rates of the first round (tokens a second, 4K / 16K / 32K / 64K / 124K): c8eaf754
-  469 / 1228 / 1418 / 1152 / 947; main 369 / 903 / 1274 / 1316 / 1299; branch 482 / 1228 / 1457
-  / 1344 / 1902. Not an A/B: one run each, under shared load.
+- **Rates, both rounds** (prompt tokens a second / generation tokens a second; one run each,
+  under shared load: 28 at c8eaf754's start, 33 at main's, 17 at the branch's, with swap in use
+  on c8eaf754 and main). Round 2's prompts are new texts, so they read from the start too; a
+  follow-up turn reads the prompt again with the conversation cached (124K's found a third of it).
+
+  | Request | c8eaf754 | main fc3b54d5 | branch 1e4349ec |
+  | --- | --- | --- | --- |
+  | 1: 4K / 16K / 32K / 64K / 124K | 469 / 1228 / 1418 / 1152 / 947 | 369 / 903 / 1274 / 1316 / 1299 | 482 / 1228 / 1457 / 1344 / 1902 |
+  | 1: generation | 8.9 / 8.6 / 6.1 / 11.0 / 10.6 | 6.4 / 6.8 / 6.0 / 6.3 / 10.9 | 8.0 / 8.6 / 6.8 / 10.7 / 21.9 |
+  | 1: follow-ups | 1 (21 tokens) / 206 (3593) / 1869 / 1923 / 1495 | 577 / 1237 / 1639 / 1693 / 570 | 646 / 1648 / 2039 / 1557 / 331 |
+  | 1: follow-ups' generation | 19.5 / 21.9 / 24.3 / 16.1 / 11.8 | 11.2 / 12.0 / 14.6 / 14.9 / 17.0 | 19.3 / 22.5 / 24.8 / 4.9 / 22.3 |
+  | 2: 4K / 16K / 32K / 64K / 124K | 287 / then 507 for all four | 563 / 1599 / 1939 / 2045 / 1619 | 605 / 1733 / 2095 / 2131 / 2047 |
+  | 2: generation | 20.8 / - / - / - / - | 21.4 / 21.6 / 20.9 / 22.3 / 8.9 | 20.8 / 23.8 / 24.4 / 25.4 / 23.2 |
+  | 2: follow-ups | 696 / - / - / - / - | 458 / 1304 / 1536 / 1821 / 1931 | 636 / 1723 / 2141 / 500 / 503 (failed, below) |
+  | 2: follow-ups' generation | 20.9 / - / - / - / - | 10.6 / 10.1 / 10.2 / 22.2 / 25.1 | 24.1 / 24.8 / 23.3 / - / - |
+
+  c8eaf754's 507s are the old K/V failure above; the branch's 500 and 503 are the failure
+  below. The branch was faster in most cells and slower in two: round 1's 124K follow-up (146.6 s
+  against 85.7 s, the same 47 685 prompt tokens) and its 64K follow-up's generation (4.9 against
+  14.9 tokens a second). The loads and the swap differ, so this measures no speed either way. **The
+  speed effect of the read window is unmeasured:** it changes how the n-gram rows reach the drive
+  on every step of the 35B (at most 16 MiB of reads at the reader, more submitted as the store's
+  pump or the step's wait polls the feed), and no A/B of a pass-heavy prompt was run.
 - **On the branch** the anonymous memory and what was in swap stayed within 0.4 GiB of the
   limit throughout (the driver's and the server's own allocations beside the books). Its second
   round's 64K follow-up ended with `500 internal engine error: device 0: the checkpoint places
@@ -228,4 +248,7 @@ lanes, so 10G.
   `Cache::fit_saves` can stop short (it never drops a save whose place a restore of the same
   step uses, and stops when no other is left), and `hold_places` then fails the engine where a
   request should end. That path is older than the branch; the 0.43 GiB the books now count for the
-  n-gram feed left the tier that much smaller. Not fixed here.
+  n-gram feed left the tier that much smaller. Main's run had no such failure (all 20
+  requests answered). Fixed afterwards in the conductor (`make_places_room`): the tier gives past
+  its allowance what the places lack, else the request that restores ends with 507 and the model
+  serves on. Not rerun on the GPU.

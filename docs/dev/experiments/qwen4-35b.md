@@ -2230,3 +2230,13 @@ A prompt of 221 850 tokens on main at `--context 262144 --ram 12G` (33 near page
 32 768 rows) read at 1871 tokens a second; by 16K: 2293 to 2430 up to 49K, 1766 to 1828 at 116K
 to 164K, 1619 to 1660 at 182K to 214K, 1423 in the last 7.6K. A steady fall with depth, no
 cliff, and no far block read in place.
+
+For #342 this rules the stage out. The report's 768K and 1M prompts ran on one load at
+`--context 1M`; a load whose stage does not fit has no passes for any prompt, so it would have
+read the 768K prompt slowly too, and the 1M prompt from its start. The 768K prompt read at about
+2186 tokens a second and the 1M prompt slowed only in its last ~250K: that load had passes. The
+stage is a limit at load time of its own (fix not built: passes without a stage where it does
+not fit). A rate that falls at a depth inside one load was not reproduced here. Left to look
+at: the MTP block's far reads over the link, far blocks read in place
+(`ares_far_block_in_place_total`), and whether the far copies of #318 run short of slots near
+790K cells (`ares_far_block_short_total`).
