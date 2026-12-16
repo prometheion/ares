@@ -200,7 +200,7 @@ pub struct Placement {
     /// How the devices share the layers when all work on every one.
     pub tensor: Option<TensorPlan>,
     /// What the trial at load measured of the devices' roles, when it chose this placement
-    /// (`roles.rs`): the workers' roles, and for more than two devices the split by layers
+    /// (`roles.rs`): the workers' roles, and under [`Spread::Trial`] the split by layers
     /// against every device on every layer; `None` when nothing was timed.
     pub trial: Option<RoleTrial>,
 }
@@ -810,10 +810,11 @@ pub(super) struct Chosen<C> {
 }
 
 /// Where the layers of the model go on `devices`: a range each, or every device on every
-/// layer when two can write each other's memory and the mixers run as fused reads, or when a
-/// trial finds more than two faster so. Measures a read of a stream mixer on each device that
-/// shares the layers, and, unless `spread` gives the workers' role, times the roles on them
-/// (`roles.rs`, a few seconds), and for more than two devices the split by layers beside them.
+/// layer when two can write each other's memory and the mixers run as fused reads, when asked
+/// ([`Spread::Tensor`]), or when a trial asked for ([`Spread::Trial`]) finds it faster.
+/// Measures a read of a stream mixer on each device that shares the layers, and, unless
+/// `spread` gives the workers' role, times the roles on them (`roles.rs`, a few seconds), and
+/// under [`Spread::Trial`] the split by layers beside them.
 pub(super) fn choose<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
@@ -870,8 +871,8 @@ pub(super) fn choose<B: MixtureGpu>(
             };
             let trial = match (shared.core_share, shared.shared_on_mixer) {
                 // The trial of the roles times the devices' steps with the workers computing
-                // their shares, and with the workers holding experts only; for more than two
-                // devices by default the split by layers beside them.
+                // their shares, and with the workers holding experts only; when asked
+                // (`Spread::Trial`), the split by layers beside them.
                 (None, None) => {
                     let alone =
                         TensorChoice { core_share: 1.0, shared_on_mixer: true, ..share.clone() };
@@ -992,8 +993,8 @@ pub(super) fn routes_with(pairs: &[Vec<Route>], mixer: usize) -> Vec<Route> {
 }
 
 /// What `Spread` asks of devices that share every layer: their route, the choices of
-/// `Spread::Tensor` (none for `Spread::Auto`), and whether the split by layers is timed beside
-/// them.
+/// `Spread::Tensor` (none for `Spread::Auto` and `Spread::Trial`), and whether the split by
+/// layers is timed beside them (`Spread::Trial`).
 #[derive(Clone, Debug, PartialEq)]
 struct Shared {
     route: Route,
@@ -1006,12 +1007,12 @@ struct Shared {
 
 /// Whether `n` devices share every layer under `spread` (`bounds` says the layers were given
 /// to them by range), and if so their route and the choices of `Spread::Tensor` (none for
-/// `Spread::Auto`). Two devices on every layer by default when each can write the other's
-/// memory and the mixers run as fused reads (`fused`); asked for, also through page-locked
-/// host memory, which is slower (docs/dev/experiments/pipelines.md). More than two by default
-/// where the mixers run as fused reads, as a trial at load finds faster than by layers (on the
-/// routes of their pairs). The `route` between the devices is asked for only where they may
-/// share every layer: on a backend without the exchange (`exchange`,
+/// `Spread::Auto` and `Spread::Trial`). Two devices on every layer by default when each can
+/// write the other's memory and the mixers run as fused reads (`fused`); asked for, also
+/// through page-locked host memory, which is slower (docs/dev/experiments/pipelines.md). More
+/// than two only when asked: as a tensor split, or as a trial at load that times the split by
+/// layers beside them (`Spread::Trial`, on any route). The `route` between the devices is asked
+/// for only where they may share every layer: on a backend without the exchange (`exchange`,
 /// [`MixtureGpu::EXCHANGE`]: Vulkan) they split by layers, and a tensor split is refused by
 /// name by the route ([`MixtureGpu::route_between`]).
 fn sharing(
@@ -1022,22 +1023,32 @@ fn sharing(
     fused: impl FnOnce() -> bool,
     route: impl FnOnce() -> Result<Route, Error>,
 ) -> Result<Option<Shared>, Error> {
-    let auto = |route| Shared {
+    let every = |route, by_layers| Shared {
         route,
         mixer: None,
         core_share: None,
         shared_on_mixer: None,
         worker_shares: None,
-        by_layers: n > 2,
+        by_layers,
     };
+    // More than two devices share every layer only when asked: the trial that times them
+    // against the split by layers favours every layer (its step there runs 40 % below a
+    // session's on two cards, by layers 12 %), and three cards on every layer have not run.
+    let unasked = *spread == Spread::Auto && n > 2;
+    let may_share = matches!(spread, Spread::Auto | Spread::Trial)
+        && exchange
+        && !bounds
+        && n >= 2
+        && !unasked
+        && fused();
     Ok(match spread {
         Spread::Layers => None,
-        Spread::Auto if !exchange || bounds || n < 2 || !fused() => None,
-        Spread::Auto if n > 2 => Some(auto(route()?)),
+        Spread::Auto | Spread::Trial if !may_share => None,
         Spread::Auto => match route()? {
-            Route::Peer => Some(auto(Route::Peer)),
+            Route::Peer => Some(every(Route::Peer, false)),
             Route::Host => None,
         },
+        Spread::Trial => Some(every(route()?, true)),
         Spread::Tensor { .. } if n < 2 => {
             return Err(Error::Invalid(format!(
                 "{n} device(s) cannot share every layer: two or more do"
@@ -1543,7 +1554,10 @@ mod tests {
 
     /// A backend without the exchange (Vulkan) splits two devices by layers, asked for or by
     /// default, and refuses a tensor split by its route's reason: the route was asked for
-    /// before the spread, so every placement of two Vulkan devices was refused.
+    /// before the spread, so every placement of two Vulkan devices was refused. With the
+    /// exchange, more than two devices go through the trial only when it is asked for: by
+    /// default (before the review of 2026-12-16) they did, on any route, and the trial favours
+    /// every layer.
     #[test]
     fn a_backend_without_the_exchange_splits_by_layers_and_refuses_a_tensor_split() {
         let no_route = || -> Result<Route, Error> { Err(Error::Invalid("no route".into())) };
@@ -1563,24 +1577,34 @@ mod tests {
             assert!(refused.to_string().contains("no route"), "{refused}");
         }
         // With the exchange: two devices on every layer by default where each writes the
-        // other's memory, by layers through host memory or by bounds; three or more as the
-        // trial finds faster, on any route, with the split by layers timed beside them.
+        // other's memory, by layers through host memory or by bounds; three or more by layers
+        // unless asked. A trial asked for times every layer on any route, with the split by
+        // layers beside it.
         let peer = || Ok(Route::Peer);
         let host = || Ok(Route::Host);
-        let auto = |bounds, n, route: fn() -> Result<Route, Error>| {
-            sharing(&Spread::Auto, true, bounds, n, || true, route)
+        let shared = |spread: &Spread, bounds, n, route: fn() -> Result<Route, Error>| {
+            sharing(spread, true, bounds, n, || true, route)
                 .unwrap()
                 .map(|s| (s.route, s.by_layers))
         };
-        assert_eq!(auto(false, 2, peer), Some((Route::Peer, false)));
-        assert_eq!(auto(false, 2, host), None);
-        assert_eq!(auto(true, 2, unasked), None);
-        assert_eq!(auto(false, 3, peer), Some((Route::Peer, true)));
-        assert_eq!(auto(false, 4, host), Some((Route::Host, true)));
-        assert_eq!(auto(true, 3, unasked), None);
-        assert_eq!(auto(false, 1, unasked), None);
-        assert!(sharing(&Spread::Auto, true, false, 2, || false, unasked).unwrap().is_none());
-        assert!(sharing(&Spread::Auto, true, false, 3, || false, unasked).unwrap().is_none());
+        let (auto, trial) = (&Spread::Auto, &Spread::Trial);
+        assert_eq!(shared(auto, false, 2, peer), Some((Route::Peer, false)));
+        assert_eq!(shared(auto, false, 2, host), None);
+        assert_eq!(shared(auto, true, 2, unasked), None);
+        assert_eq!(shared(auto, false, 3, unasked), None);
+        assert_eq!(shared(auto, false, 4, unasked), None);
+        assert_eq!(shared(auto, false, 1, unasked), None);
+        assert_eq!(shared(trial, false, 2, host), Some((Route::Host, true)));
+        assert_eq!(shared(trial, false, 3, peer), Some((Route::Peer, true)));
+        assert_eq!(shared(trial, false, 4, host), Some((Route::Host, true)));
+        assert_eq!(shared(trial, true, 3, unasked), None);
+        assert_eq!(shared(trial, false, 1, unasked), None);
+        for spread in [auto, trial] {
+            for n in [2, 3] {
+                assert!(sharing(spread, true, false, n, || false, unasked).unwrap().is_none());
+            }
+            assert!(sharing(spread, false, false, 3, || true, unasked).unwrap().is_none());
+        }
         let asked = sharing(&tensor, true, false, 3, || false, host).unwrap().unwrap();
         assert_eq!((asked.route, asked.by_layers), (Route::Host, false));
         assert!(sharing(&tensor, true, false, 1, || true, unasked).is_err());

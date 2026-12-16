@@ -745,8 +745,9 @@ fn prompt_and_greedy(
     (same, worst, ours, theirs)
 }
 
-/// Three devices (`ARES_TEST_DEVICES` naming three) are placed by a trial at load when nothing
-/// is asked (`roles.rs`): the workers computing shares of the recurrent heads by their read
+/// Three devices (`ARES_TEST_DEVICES` naming three) are placed by a trial at load when it is
+/// asked for (`Spread::Trial`, `roles.rs`; by default three go by layers): the workers
+/// computing shares of the recurrent heads by their read
 /// speeds and the first of them the shared expert, the workers holding experts only, and the
 /// split by layers, each timed in a decode step and a wide step; the least costly is kept. Each
 /// worker exchanges with the mixer on the route of their pair. Every placement the trial timed
@@ -767,9 +768,15 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
     let mut opts = options(3, c.n_layer, CacheFormat::Q8);
-    opts.model.spread = Spread::Auto;
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
+    // Unasked, three devices take the split by layers without a trial.
+    opts.model.spread = Spread::Auto;
+    let unasked = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
+    let (tensor, trial) = (&unasked.placement().tensor, &unasked.placement().trial);
+    assert!(tensor.is_none() && trial.is_none(), "three devices by default: {tensor:?}, {trial:?}");
+    drop(unasked);
+    opts.model.spread = Spread::Trial;
     let placed = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
     let placement = placed.placement().clone();
     drop(placed);

@@ -312,7 +312,7 @@ fn lend_pieces(slots: u64, floor: u64, sizes: &[(u64, usize)], largest: u64) -> 
 /// kept on the devices; the placement of devices that share every layer
 /// measures a read of a stream mixer on each and, unless `opts.spread` gives
 /// the workers' role, times the roles with parts opened for the trial and
-/// closed again, and for more than two devices the split by layers beside them
+/// closed again, and under `Spread::Trial` the split by layers beside them
 /// (`roles.rs`): the placement's `Placement::trial` says what that found. A
 /// caller that places the model again pins the choice.
 pub fn place<B: MixtureGpu>(

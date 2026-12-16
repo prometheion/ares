@@ -394,11 +394,13 @@ first card (an IQ2_XS expert in 0.4 ms against 0.1 ms), so it would be the slowe
 **The second card's role is timed at load** (`mixture/roles.rs`; no option). When both cards work on every
 layer and neither the share nor the shared expert is given (`Spread::Tensor` with both `None`,
 or `Spread::Auto`), the placement times both roles on the cards at hand. More than two devices
-are timed the same way, and by default with a third choice beside the two: the split by layers
-(`Spread::Auto` with three or more devices puts them on every layer only when the trial finds
-that faster). Two devices are not timed against it: on the two cards here the split by layers ran
-the 35B 12 to 26 % faster in decode, but the trial's decode step on every layer was 40 % below a
-session's and it kept every layer ([experiments/two-cards.md](../experiments/two-cards.md)).
+are timed the same way when they share every layer, which they do only when asked
+(`Spread::Tensor`; `Spread::Auto` places three or more by layers). Asked for (`Spread::Trial`),
+the trial also times a third choice beside the two, the split by layers, on any number of devices.
+It is not the default: on the two cards here the split by layers ran the 35B 12 to 26 % faster
+in decode, but the trial's decode step on every layer was 40 % below a session's and it kept
+every layer ([experiments/two-cards.md](../experiments/two-cards.md)), and three cards on every
+layer have not run.
 The workers then share the recurrent heads the mixer leaves by their reads'
 speeds (`placement.rs` `worker_shares`, in 64ths), and the first worker computes the shared
 expert in the first role:

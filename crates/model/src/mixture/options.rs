@@ -11,11 +11,20 @@ use super::part::Options;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Spread {
     /// Two devices on every layer when they can (each able to write the other's memory, mixers
-    /// the fused read takes) and no layer bounds are given; more than two as a trial at load
-    /// finds faster, on every layer or by layers (`roles.rs`); otherwise by layers.
-    /// ([`Spread::Tensor`] puts devices without peer access on every layer too, through host
-    /// memory.)
+    /// the fused read takes) and no layer bounds are given; otherwise, and for more than two
+    /// devices, by layers. ([`Spread::Tensor`] puts devices without peer access on every layer
+    /// too, through host memory; [`Spread::Trial`] times every layer against the split by
+    /// layers.)
     Auto,
+    /// Every device on every layer or a range of layers each, as a trial at load finds faster
+    /// (`roles.rs`): the workers' roles as for a [`Spread::Tensor`] that gives neither the share
+    /// nor the shared expert, and the split by layers timed beside them, on any route. By
+    /// layers where the devices cannot share every layer (one device, layer bounds, a backend
+    /// without the exchange, mixers the fused read does not take). Asked only, not
+    /// [`Spread::Auto`]: the trial's step on every layer runs faster than a session's (on two
+    /// cards 40 % below it, by layers 12 %), so it favours every layer, and more than two cards
+    /// on every layer have not run (docs/dev/experiments/two-cards.md).
+    Trial,
     /// A range of layers per device: one sequence uses one device at a time.
     Layers,
     /// Every device on every layer. What is `None` is taken from a measurement at load: the
@@ -120,7 +129,7 @@ pub struct ModelOptions {
     /// `max_rows` says). 0: none; a prompt read alone takes lent steps of up to
     /// [`Options::max_rows`] rows.
     pub pass_rows: u32,
-    /// Where the trial of the workers' roles (and of more than two devices on every layer
+    /// Where the trial of the workers' roles (and under [`Spread::Trial`] of every layer
     /// against by layers) is kept between loads, per model, cards, driver and binary
     /// (`roles.rs`); `None` measures it at every placement.
     pub roles_dir: Option<std::path::PathBuf>,

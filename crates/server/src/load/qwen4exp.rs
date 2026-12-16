@@ -605,7 +605,8 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         ),
         None => (
             Spread::Auto,
-            "all on every layer or a range of layers each, as a trial at load finds faster",
+            "a range of layers each (more than two devices share every layer only when asked: \
+             --split tensor)",
         ),
     };
     let tower_at = asked.projector.as_ref().map(|p| tower_of(&held, p.home()));
@@ -1930,7 +1931,7 @@ fn expert_prune(
 }
 
 /// Says what the trial of the workers' roles measured, when `placement` made one (every
-/// device on every layer, or more than two devices against the split by layers).
+/// device on every layer, or under `Spread::Trial` against the split by layers).
 fn log_trial(placement: &Placement, held: &[Held]) {
     let Some(trial) = &placement.trial else { return };
     let ordinals = |devices: &mut dyn Iterator<Item = usize>| {
@@ -2020,7 +2021,7 @@ fn pinned(spread: Spread, placement: &Placement) -> Spread {
 }
 
 /// The split of devices that share every layer as a load measured it (or the split by layers,
-/// where a trial over more than two devices chose it), kept in a file next to the prompt
+/// where a trial that timed it chose it: `Spread::Trial`), kept in a file next to the prompt
 /// cache's stores, by model file and for the devices it was measured on.
 struct SavedSpread {
     /// `None`: by layers.

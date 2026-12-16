@@ -406,8 +406,9 @@ slot, no route records handled on the host between layers) and without the decod
 CUDA graphs (which a session records for the split by layers and not on every layer, #354), so
 what costs every layer more in a session is not in it; which of the two it is was not measured.
 With the trial's choice the same as before, timing the split by layers on two cards is no gain
-here and stays out: two cards still share every layer by default, three or more as the trial
-finds faster. Asking `--split layer` is what makes agent runs on these two cards twice as fast.
+here and stays out: two cards still share every layer by default. For the same bias three or
+more devices stay by layers unless asked (the trial over them, `Spread::Trial`, is asked only;
+the review of 2026-12-16). Asking `--split layer` is what makes agent runs on these two cards twice as fast.
 
 For #196 (two cards read long prompts slower than one): the workers' shares by read speed change
 nothing on two cards (one worker takes all the mixer leaves). The split by layers narrows the gap

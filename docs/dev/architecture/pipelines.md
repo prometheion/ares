@@ -271,8 +271,10 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
   room or by a recorded routing. Who gets which list and region comes from one place
   (`mixture/part/regions.rs`, host-tested for three and four devices). Each worker exchanges
   with the mixer on the route of their pair (`TensorPlan::routes`). The roles trial times every
-  device's roles, and for three or more devices with nothing asked the split by layers beside
-  them; the load keeps what it finds faster ([Devices](devices.md#several-devices)). Open:
+  device's roles, and asked for (`Spread::Trial`) the split by layers beside them; the load keeps
+  what it finds faster ([Devices](devices.md#several-devices)). Three or more devices take the
+  split by layers unless asked: the trial favours every layer (below), and it has not run on
+  three cards. Open:
   - N=3 on every layer on a machine with three cards. Two parts of one card cannot share every
     layer (each waits for the other's kernels), so three devices on two cards run by layers;
     every layer over three is tested on the host and in the kernels that take three peers on one
@@ -282,6 +284,8 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
     6 % slower ([experiments/two-cards.md](../experiments/two-cards.md)). The trial cannot see it:
     its decode step on every layer is 40 % below a session's (no expert store, no graphs), so
     timing the split by layers beside two devices kept every layer and stays out. Two cards
-    share every layer by default until the trial measures what a session runs.
+    share every layer by default until the trial measures what a session runs; then the trial
+    with the split by layers can become the default of three or more too, after a run on three
+    cards.
 
 The dense pipeline's splits and the mixture's split by layers take N devices already.

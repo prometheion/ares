@@ -4,7 +4,8 @@
 //! ```text
 //! qwen4exp_run --model FIRST_PART.gguf [--devices 0,1] [--cells 4096]
 //!     [--ram-gib 8] [--headroom-mib 256] [--bounds 0,24,48] [--keys f32|f16]
-//!     [--spread auto|layers|tensor] [--mixer 0] [--core-share 0.6] [--shared mixer|worker]
+//!     [--spread auto|trial|layers|tensor] [--mixer 0] [--core-share 0.6]
+//!     [--shared mixer|worker]
 //!     [--owners rule|routing] [--worker-picks 0.35]
 //!     [--placement] [--read-time] [--profile A.q4route,B.q4route]
 //!     [--check DIR/NAME,...] [--chat] [--generate 64]
@@ -21,7 +22,8 @@
 //!   the device that holds the streams, `--core-share` its share of the
 //!   recurrent heads, `--shared` who computes the shared expert; what is not
 //!   given is measured at load). `auto`, the default, takes `tensor` when
-//!   the devices can write each other's memory. `--owners routing` divides
+//!   two devices can write each other's memory; `trial` times every layer
+//!   against the split by layers at load and keeps the faster. `--owners routing` divides
 //!   the experts between the two by the routing `--profile` gives instead of
 //!   the fixed rule; `--worker-picks` is the share of the picks the worker's
 //!   experts are to get then.
@@ -735,6 +737,7 @@ fn run() -> Result<(), AnyError> {
         headroom: args.headroom_mib << 20,
         spread: match args.spread.as_str() {
             "auto" => Spread::Auto,
+            "trial" => Spread::Trial,
             "layers" => Spread::Layers,
             "tensor" => Spread::Tensor {
                 mixer: args.mixer,
@@ -742,7 +745,7 @@ fn run() -> Result<(), AnyError> {
                 shared_on_mixer: args.shared.as_deref().map(|s| s == "mixer"),
                 worker_shares: None,
             },
-            other => return Err(format!("--spread {other}: auto, layers or tensor").into()),
+            other => return Err(format!("--spread {other}: auto, trial, layers or tensor").into()),
         },
         bounds: args.bounds.clone(),
         serve: args.serve,

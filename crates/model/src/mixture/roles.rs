@@ -8,9 +8,11 @@
 //! hold experts only and the mixer computes every dense part. A share takes work off the mixer
 //! in a decode step; it costs an exchange per recurrent layer, and in a wide step the workers'
 //! time for their heads, which a slower worker spends while the mixer waits. Which way is
-//! faster depends on the devices, so both are timed and the faster kept. With more than two
-//! devices and nothing asked, the split by layers is timed beside them: whether every device on
-//! every layer pays over more than two devices is the devices' and their links' to say.
+//! faster depends on the devices, so both are timed and the faster kept. Asked for
+//! (`Spread::Trial`), the split by layers is timed beside them: whether every device on every
+//! layer pays is the devices' and their links' to say. It is not the default: the trial's step
+//! on every layer runs faster than a session's, more than the step by layers does (on two cards
+//! 40 % below a session's against 12 %), so it favours every layer.
 //!
 //! A trial opens the parts of each choice in turn on the empty devices, as the choice places
 //! them, with every expert in a slot of zeros: a decode step and a wide step then run as they
@@ -152,7 +154,7 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
     };
     let path = dir.join(memory_name::<B>(gguf, devices, routes, wide_rows(part)));
     if let Some(mut kept) = std::fs::read_to_string(&path).ok().and_then(|text| parse(&text))
-        && of_the_choices(kept.kept.as_ref(), choices)
+        && of_the_choices(&kept, choices)
         && place(c, w, part, memory, kept.kept.as_ref(), routes).is_ok()
     {
         kept.memory = RoleMemory::Remembered(path);
@@ -173,16 +175,24 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
     Ok(trial)
 }
 
-/// Whether a remembered trial's `kept` choice answers a trial of `choices`: the split by
-/// layers where it is one of them, devices on every layer with a mixer one of them has. A
-/// trial of the same devices asked for another mixer, or asked to share every layer, times
-/// its own (the key of the file is the devices, not what was asked of them).
-fn of_the_choices(kept: Option<&TensorChoice>, choices: &[Option<TensorChoice>]) -> bool {
-    choices.iter().any(|c| match (c, kept) {
+/// Whether a remembered trial answers a trial of `choices`: what it kept is one of them (the
+/// split by layers where that is one, devices on every layer with a mixer one of them has),
+/// and where the split by layers is one of them, it timed or refused that too. A trial of the
+/// same devices asked for another mixer, asked to share every layer, or asked to time the split
+/// by layers where the remembered one was asked for a tensor split, times its own (the key of
+/// the file is the devices, not what was asked of them).
+fn of_the_choices(remembered: &RoleTrial, choices: &[Option<TensorChoice>]) -> bool {
+    let kept = remembered.kept.as_ref();
+    let of_kind = choices.iter().any(|c| match (c, kept) {
         (None, None) => true,
         (Some(c), Some(kept)) => c.mixer == kept.mixer,
         _ => false,
-    })
+    });
+    let by_layers = || {
+        let timed = remembered.times.iter().any(|t| t.choice.is_none());
+        timed || remembered.refused.iter().any(|(choice, _)| choice.is_none())
+    };
+    of_kind && (!choices.contains(&None) || by_layers())
 }
 
 /// The rows of the trial's wide step for a model with `part`'s options (0 for none).
@@ -777,21 +787,42 @@ mod tests {
     }
 
     /// A remembered trial is keyed by the devices, not by what a load asks of them: one that
-    /// kept mixer 0 was taken for a load that asked for mixer 1 (before 2026-12-15), and one
-    /// that kept the split by layers would be for a load asked to share every layer.
+    /// kept mixer 0 was taken for a load that asked for mixer 1 (before 2026-12-15), one that
+    /// kept the split by layers would be for a load asked to share every layer, and one asked
+    /// for a tensor split, which never timed the split by layers, answered a later trial that
+    /// asks to time it (before the review of 2026-12-16).
     #[test]
     fn a_remembered_choice_answers_only_a_trial_of_its_kind() {
         let on = |mixer| Some(TensorChoice { mixer, ..time(0.5, 1.0, None).choice.unwrap() });
         let shared = [on(0), on(0).map(|c| TensorChoice { core_share: 1.0, ..c })];
         let with_layers = [shared[0].clone(), shared[1].clone(), None];
+        let remembered = |kept: Option<TensorChoice>, choices: &[Option<TensorChoice>]| RoleTrial {
+            times: choices
+                .iter()
+                .map(|c| RoleTime { choice: c.clone(), ..time(0.5, 1.0, None) })
+                .collect(),
+            refused: Vec::new(),
+            wide_rows: 0,
+            kept,
+            took: Duration::ZERO,
+            memory: RoleMemory::None,
+        };
         // Another core share or role of the same mixer: the remembered trial chose among them.
-        assert!(of_the_choices(on(0).as_ref(), &shared));
-        assert!(of_the_choices(on(0).as_ref(), &with_layers));
-        assert!(of_the_choices(None, &with_layers));
+        assert!(of_the_choices(&remembered(on(0), &shared), &shared));
+        assert!(of_the_choices(&remembered(on(0), &with_layers), &with_layers));
+        assert!(of_the_choices(&remembered(on(0), &with_layers), &shared));
+        assert!(of_the_choices(&remembered(None, &with_layers), &with_layers));
         // A split by layers kept for a load that may take it, not for one asked to share
         // every layer; a mixer that was not asked.
-        assert!(!of_the_choices(None, &shared));
-        assert!(!of_the_choices(on(1).as_ref(), &shared));
+        assert!(!of_the_choices(&remembered(None, &with_layers), &shared));
+        assert!(!of_the_choices(&remembered(on(1), &shared), &shared));
+        // A tensor split remembered from a load that asked for one never timed the split by
+        // layers: a trial that times it measures its own, unless the split by layers was
+        // refused then (it would be again).
+        let tensor_only = remembered(on(0), &shared);
+        assert!(!of_the_choices(&tensor_only, &with_layers));
+        let refused = RoleTrial { refused: vec![(None, "twice".to_owned())], ..tensor_only };
+        assert!(of_the_choices(&refused, &with_layers));
     }
 
     /// A trial written to its file reads back as it was, bit for bit, the workers' shares and
