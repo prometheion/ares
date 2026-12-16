@@ -1045,13 +1045,21 @@ pub fn cache_format(name: &str) -> Option<CacheFormat> {
     CacheFormat::ALL.into_iter().find(|format| format_name(*format) == name)
 }
 
-/// The format of a mixture's indexer's pooled keys where `--keys` names none: f16 holds them in
-/// half the VRAM of f32 and scores them in half the time at depth, and changes the picks only
-/// where two blocks' scores lie within about 2.4e-4 of each other, which moves the logits no
-/// more than q8 against f16 K and V do (#333, "f16 pooled keys" in
-/// `docs/dev/experiments/qwen4-35b.md`). The engine's own default (`mixture::Options`) stays
-/// f32, the reference's definition its tests compare with.
-pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
+/// The format of a mixture's indexer's pooled keys where `--keys` names none: f32. f16 (`--keys
+/// f16`) holds them in half the VRAM and decodes 10 to 13 % faster at 512K, and swaps only blocks
+/// within about 3e-4 of the edge of a selection; its change of the next-token distribution at
+/// 128K is that of q8 against f16 K and V within the measurement (KL 1.03, 0.78 and 0.74 times
+/// it on prose, code and German, intervals reaching 1.22, 1.00 and 1.01), deeper it is measured
+/// only through run noise (#333's rule: no larger; "f16 pooled keys" in
+/// `docs/dev/experiments/qwen4-35b.md`). Whether f16 becomes the default is the owner's call.
+pub const SERVED_KEYS: KeyFormat = KeyFormat::F32;
+
+/// The format of the indexer's pooled keys a load serves: `asked` (`--keys`), else
+/// [`SERVED_KEYS`]. A load and its outlook (what `recommend` reports) both take it from here, so
+/// the outlook plans the keys' VRAM the load will hold.
+pub fn served_keys(asked: Option<KeyFormat>) -> KeyFormat {
+    asked.unwrap_or(SERVED_KEYS)
+}
 
 /// The name of a format of an indexer's pooled keys on the command line and in the log.
 pub fn key_format_name(format: KeyFormat) -> &'static str {

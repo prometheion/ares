@@ -551,7 +551,7 @@ pub const OPTIONS: &[Opt] = &[
         "Storage format of the pooled keys of a sparse attention's indexer (the qwen4 \
          models): f32 or f16. f16 halves their VRAM and the time their scores take at depth \
          and may swap two blocks whose scores are nearly equal; the dense pipeline keeps f32 \
-         [default: f16]",
+         [default: f32]",
     ),
     Opt::server(
         "--vram",

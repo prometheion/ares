@@ -371,7 +371,7 @@ impl Asked {
         promised: bool,
     ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
-        let keys = options.keys.unwrap_or(plan::SERVED_KEYS);
+        let keys = plan::served_keys(options.keys);
         if options.shares.is_some() {
             return Err(refuse(
                 "--shares does nothing for this model: two devices that share every layer split \
@@ -1526,7 +1526,7 @@ pub(super) fn outlook(
     let window_rows = if drafter_bytes > 0 { MAX_ROWS } else { 0 };
     let base = Options {
         kv: options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8)),
-        keys: options.keys.unwrap_or(Options::default().keys),
+        keys: plan::served_keys(options.keys),
         logit_rows: window_rows.max(parallel),
         window_rows,
         max_slots: parallel,
