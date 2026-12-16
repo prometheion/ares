@@ -14,7 +14,7 @@
 //! between two devices on every layer (`swap`, `route_split`, `route_recv`), which needs a route
 //! into the peer's memory.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ares_core::GgmlType;
 
@@ -502,8 +502,10 @@ pub struct Q4Kernels {
     indexer: Function,
     /// The selection and its hand-over, on a device with the shared memory they need.
     select: Option<Function>,
-    /// The two launches of the fused read, on a device with the shared memory they need.
-    reads: Option<(Function, Function)>,
+    /// The two launches of the fused read, made at their first use ([`Q4Kernels::reads`]): no
+    /// step takes them (`fused_read_fits` says why), and the driver took 35.7 to 165 s to
+    /// compile `q4_read_down` at a first start, nearly all of a load's (#345).
+    reads: Arc<OnceLock<Result<(Function, Function)>>>,
     /// The codebooks of the i-quants, for the n-gram rows.
     tables: Arc<DeviceBuffer>,
 }
@@ -534,11 +536,7 @@ impl Q4Kernels {
             } else {
                 None
             },
-            reads: if device.physical().max_shared_memory >= READ_UP_SHARED_BYTES {
-                Some((main(READ_DOWN)?, main(READ_UP)?))
-            } else {
-                None
-            },
+            reads: Arc::new(OnceLock::new()),
             tables: upload_tables(device)?,
         })
     }
@@ -557,7 +555,7 @@ impl Q4Kernels {
     /// takes 24 (`docs/dev/experiments/vulkan-mixture-kernels.md`). So `ares_gpu`'s choice is
     /// the separate kernels.
     pub fn fused_read_fits(&self, hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool {
-        self.reads.is_some()
+        self.reads_fit()
             && (1..=READ_MAX_STREAMS).contains(&hc)
             && n > 0
             && n.is_multiple_of(32)
@@ -599,7 +597,7 @@ impl Q4Kernels {
         rank: u32,
         eps: f32,
     ) -> Result<()> {
-        let Some((down_fn, _)) = &self.reads else {
+        let Some((down_fn, _)) = self.reads()? else {
             return Err(self.no_reads());
         };
         let max_rows = if norm.is_some() { READ_MAX_ROWS } else { u32::MAX };
@@ -700,7 +698,7 @@ impl Q4Kernels {
         n: u32,
         rank: u32,
     ) -> Result<()> {
-        let Some((_, up_fn)) = &self.reads else {
+        let Some((_, up_fn)) = self.reads()? else {
             return Err(self.no_reads());
         };
         let up_ty = up.code(rank)?;
@@ -728,6 +726,22 @@ impl Q4Kernels {
             .u32(unit_rows(up.ty, up.ty.bytes_for(u64::from(rank)).unwrap_or(u64::MAX / 64)));
         // SAFETY: the argument list matches q4_read_up.comp; the ranges are the caller's.
         unsafe { up_fn.launch(stream, self.grid(n / 32), args) }
+    }
+
+    /// Whether the device has the shared memory of the fused read's second launch.
+    fn reads_fit(&self) -> bool {
+        self.device.physical().max_shared_memory >= READ_UP_SHARED_BYTES
+    }
+
+    /// The two launches of the fused read, made the first time they are asked for; `None` on a
+    /// device without the shared memory they need.
+    fn reads(&self) -> Result<Option<&(Function, Function)>> {
+        if !self.reads_fit() {
+            return Ok(None);
+        }
+        let main = |image: &[u8]| Module::load(&self.device, image)?.function("main");
+        let made = self.reads.get_or_init(|| Ok((main(READ_DOWN)?, main(READ_UP)?)));
+        made.as_ref().map(Some).map_err(Clone::clone)
     }
 
     fn no_reads(&self) -> Error {

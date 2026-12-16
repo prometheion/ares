@@ -9,12 +9,15 @@
 //! left open comes from numbers the devices and the model give (`plan`, and
 //! the model's own estimate in `ares-model`).
 //!
+//! - `phases.rs` is the skeleton of every load: its phases in their order
+//!   (the plan, before a device is touched; the devices, the split, the
+//!   context and the model built; the host RAM; the start; a mixture's
+//!   warm-up; the price of a step; what it took), with a line in the log as
+//!   each begins and as it ends.
 //! - `dense.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
 //!   a mixture of experts whose dense parts are on the devices and whose
 //!   experts follow the router through slots in VRAM, a tier in RAM and the
-//!   file. Each is cut into its phases: what can be refused before a device
-//!   is touched, the devices, the split, the context, the plan in the log,
-//!   the model built, the engine started, what it took.
+//!   file. Each fills in the skeleton's phases.
 //! - `files.rs` reads what a load needs besides the model file: the
 //!   drafters, the draft vocabulary, the projector, the chat template.
 //! - `fetch.rs` fetches the files of a model by name that are not there.
@@ -28,8 +31,8 @@
 //! - `placement.rs` says where the memory of a Vulkan device went: its heaps and
 //!   memory types, every large allocation, and after the load what the driver and
 //!   the kernel count, with a warning where it lives in system memory.
-//! - `start.rs` is the tail both share: the runtime's settings, the start,
-//!   what the engine found when it started.
+//! - `start.rs` is the start phase both share: the runtime's settings, the
+//!   start, what the engine found when it started; and the price of a step.
 
 mod acceptance;
 mod dense;
@@ -38,6 +41,8 @@ mod drafters;
 mod fetch;
 pub(crate) mod files;
 mod host;
+mod host_heap;
+mod phases;
 mod placement;
 mod products;
 mod qwen4exp;
@@ -153,6 +158,9 @@ pub struct Loaded {
     gone: Vec<(&'static str, DropWatch)>,
     /// What it drafts with, and what its load left out ([`drafters::load`]).
     drafting: crate::models::Drafting,
+    /// Its engine's page-locked limit, booked on the host heaps of its Vulkan devices until
+    /// the model is gone (`host_heap::Booking`).
+    booking: Option<host_heap::Booking>,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -228,7 +236,16 @@ impl Loaded {
             free_loaded,
             gone: Vec::new(),
             drafting: crate::models::Drafting::default(),
+            booking: None,
         }
+    }
+
+    /// The model with its engine's page-locked limit booked on the host heaps of its Vulkan
+    /// devices (`host_heap::Booking::of`): the next load's cap counts it while this one is
+    /// loaded.
+    pub(crate) fn booking(mut self, booking: Option<host_heap::Booking>) -> Self {
+        self.booking = booking;
+        self
     }
 
     /// The unload waits for these, by name, before it counts what came back: parts of the model
@@ -275,7 +292,7 @@ impl Loaded {
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, gone, .. } = self;
+        let Self { mut runtime, held, name, free_loaded, gone, booking, .. } = self;
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -361,6 +378,9 @@ impl Loaded {
         // These handles go last; a device no other model is on closes with
         // its driver context.
         drop(held);
+        // The engine's page-locked memory is gone with them: the next load's cap no longer
+        // counts it.
+        drop(booking);
         // Allocation granularity aside, all of it comes back: what the process holds is what
         // it held before the load, by NVML's count (the expert slots gave and took VRAM while
         // the model ran), or by what the device has free without it. NVML counts after the
@@ -848,6 +868,11 @@ fn log_context(
         if parallel == 1 { "" } else { "s" },
         if options.parallel.is_some() { "as asked" } else { "the default" },
     );
+}
+
+/// The load's last line of the context, for a model whose sequence state is all in VRAM.
+fn log_all_in_vram(context: u32) {
+    tracing::info!("context: {context} tokens of sequence state, all of it in VRAM");
 }
 
 #[cfg(test)]

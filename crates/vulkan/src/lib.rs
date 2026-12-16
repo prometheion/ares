@@ -127,7 +127,7 @@ pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress, Wait,
     device_count, devices,
 };
-pub use error::{Error, Result};
+pub use error::{Error, HeapState, Result};
 pub use experts::{
     EXPERT_DEFAULT_POLLS, EXPERT_MAX_EXPERTS, EXPERT_MAX_K, EXPERT_MAX_POLLS, ExpertChoice,
     ExpertKernels, ExpertSample, ExpertShape, HostShare, NearEntry, PredictedList, Prune,

@@ -6,6 +6,7 @@ use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_io::{Class, Error, LayoutError, Reader, RowGather, RowReader, RowTable};
 use common::*;
+use std::time::Duration;
 
 const ROWS: u64 = 3000;
 const ROW_BYTES: usize = 90; // 45 f16 values, as the hashed tables of qwen4exp
@@ -36,7 +37,7 @@ fn gather(
     let n_reads = out.keys().count();
     while !out.is_done() {
         let c = reader.wait_any(std::time::Duration::from_secs(20)).expect("a read finishes");
-        assert!(rows.accept(out, c).is_none(), "the completion is the gather's");
+        assert!(rows.accept(reader, out, c).is_none(), "the completion is the gather's");
     }
     out.result().unwrap();
     n_reads
@@ -176,8 +177,8 @@ fn two_gathers_can_be_in_flight_and_completions_find_their_owner() {
     while !(a.is_done() && b.is_done()) {
         let c = reader.wait_any(std::time::Duration::from_secs(20)).unwrap();
         // Offer the completion to one gather; if it is not theirs, to the other.
-        if let Some(c) = rows.accept(&mut a, c) {
-            assert!(rows.accept(&mut b, c).is_none(), "it is one of the two");
+        if let Some(c) = rows.accept(&reader, &mut a, c) {
+            assert!(rows.accept(&reader, &mut b, c).is_none(), "it is one of the two");
         }
     }
     expect(&a, &ids_a);
@@ -217,11 +218,90 @@ fn bad_row_ids_and_failed_reads_are_reported_without_harm() {
     // of them is the failed gather's.
     while reader.stats().outstanding > 0 {
         let c = reader.wait_any(std::time::Duration::from_secs(30)).expect("a read finishes");
-        assert!(rows.accept(&mut out, c).is_some(), "the failed gather owns nothing");
+        assert!(rows.accept(&reader, &mut out, c).is_some(), "the failed gather owns nothing");
     }
     let ids = [10, 2000];
     gather(&reader, &mut rows, &ids, 500, &mut out);
     expect(&out, &ids);
+}
+
+/// A table of `rows` rows of 4096 bytes (2048 `f16` values), each in a block of its own or two.
+fn write_wide_model(dir: &TestDir, rows: u64) -> (std::path::PathBuf, Vec<u8>) {
+    let bytes: Vec<u8> = (0..rows).flat_map(|r| pattern(4096, r + 1)).collect();
+    let b = GgufBuilder::new()
+        .str("general.architecture", "testrows")
+        .tensor_f32("front.weight", &[7], &[1.0; 7])
+        .tensor("table.weight", &[2048, rows], GgmlType::F16, bytes.clone());
+    (dir.file("model.gguf", &b.build()), bytes)
+}
+
+/// #343: a gather submitted every read at once, each with a buffer of its own, which the pool
+/// then kept. A prompt pass's gather of 524 288 rows held 2 GiB of them outside `--ram`. A
+/// gather of many more reads than the window holds keeps no more than the window's buffers at
+/// the reader, every row still comes back right, and the pool holds no more than the window.
+#[test]
+fn a_long_gather_keeps_no_more_than_the_window_of_buffers_at_the_reader() {
+    const ROWS_WIDE: u64 = 3000;
+    let window = 256 << 10;
+    for setup in setups("rows-window") {
+        let (path, bytes) = write_wide_model(&setup.dir, ROWS_WIDE);
+        let gguf = Gguf::open(path).unwrap();
+        let reader = Reader::open_gguf(&gguf, setup.config()).unwrap();
+        let table = RowTable::for_reader(&reader, gguf.tensor("table.weight").unwrap()).unwrap();
+        let mut rows = RowReader::new(&reader, table, 0).with_window(window);
+        // Every third row, from the end: no two share a read, nor touch.
+        let ids: Vec<u64> = (0..ROWS_WIDE / 3).rev().map(|i| 3 * i).collect();
+        let mut out = RowGather::new();
+        rows.start(&reader, &ids, 0, Class::Demand, &mut out).unwrap();
+        let n_reads = out.keys().count();
+        let most = window / 4096 + 1;
+        assert!(n_reads > 10 * most, "{n_reads} reads");
+        let mut peak = reader.stats().outstanding;
+        while !out.is_done() {
+            let c = reader.wait_any(Duration::from_secs(20)).expect("a read finishes");
+            assert!(rows.accept(&reader, &mut out, c).is_none(), "the completion is the gather's");
+            peak = peak.max(reader.stats().outstanding);
+        }
+        out.result().unwrap();
+        report(&format!("rows-window: {}: {n_reads} reads, at most {peak} at once", setup.name()));
+        assert!(peak <= most, "{peak} reads at the reader at once, the window holds {most}");
+        assert!(rows.bytes_held() <= window + (8 << 10), "the pool holds {}", rows.bytes_held());
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(out.row(i), &bytes[*id as usize * 4096..][..4096], "row {id}");
+        }
+    }
+}
+
+/// A gather nobody waits for any more reads nothing more: what it submitted comes back, then it
+/// is done with `Cancelled`, and the next gather reads as before.
+#[test]
+fn an_abandoned_gather_reads_nothing_more() {
+    let setup = &setups("rows-abandon")[0];
+    let (path, bytes) = write_wide_model(&setup.dir, 1000);
+    let gguf = Gguf::open(path).unwrap();
+    let reader = Reader::open_gguf(&gguf, setup.config()).unwrap();
+    let table = RowTable::for_reader(&reader, gguf.tensor("table.weight").unwrap()).unwrap();
+    let mut rows = RowReader::new(&reader, table, 0).with_window(64 << 10);
+    let ids: Vec<u64> = (0..1000).step_by(3).collect();
+    let mut out = RowGather::new();
+    rows.start(&reader, &ids, 0, Class::Demand, &mut out).unwrap();
+    let at_reader = reader.stats().outstanding;
+    assert!(at_reader < out.keys().count());
+    rows.abandon(&mut out);
+    let mut came_back = 0;
+    while !out.is_done() {
+        let c = reader.wait_any(Duration::from_secs(20)).expect("a read finishes");
+        assert!(rows.accept(&reader, &mut out, c).is_none());
+        came_back += 1;
+    }
+    assert_eq!(came_back, at_reader, "only the reads at the reader came back");
+    assert_eq!(reader.stats().outstanding, 0);
+    assert!(matches!(out.result(), Err(Error::Cancelled)));
+    let ids = [999, 3, 500];
+    gather(&reader, &mut rows, &ids, 10_000, &mut out);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(out.row(i), &bytes[*id as usize * 4096..][..4096], "row {id}");
+    }
 }
 
 #[test]

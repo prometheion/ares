@@ -101,5 +101,8 @@ pub use file::{
 };
 pub use reader::{Config, FixedRegion, Hold, Reader};
 pub use request::{Cancel, Class, Completion, Key, Promote, Read, Rejected};
-pub use rows::{CacheStats, PlannedRead, RowCache, RowGather, RowPlan, RowReader, RowTable};
+pub use rows::{
+    CacheStats, GATHER_ROW_OVERHEAD, PlannedRead, READ_WINDOW, RowCache, RowGather, RowPlan,
+    RowReader, RowTable,
+};
 pub use stats::{ClassStats, DriveStats, Latency, Stats};

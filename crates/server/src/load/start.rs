@@ -1,7 +1,7 @@
-//! The tail both loaders share: from a model built for its devices and the
-//! host RAM it may use to a running engine, with the plan's line of the RAM,
-//! the runtime's settings, the start, and what the engine found when it
-//! started.
+//! The start phase both loads share ([`super::phases`]): from a model built
+//! for its devices and the host RAM it may use to a running engine, with the
+//! plan's line of the RAM, the runtime's settings, the start, and what the
+//! engine found when it started; and the line of the price of a step.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -130,7 +130,8 @@ where
         event = "model_loaded",
         load_ms = u64::try_from(loading.elapsed().as_millis()).unwrap_or(u64::MAX),
         since_start_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "loaded in {:.1} s ({:.1} s since the start)",
+        "weights on the devices and the engine started in {:.1} s ({:.1} s since the start); the \
+         model takes requests once its load is done",
         loading.elapsed().as_secs_f64(),
         begun.elapsed().as_secs_f64()
     );
@@ -138,40 +139,32 @@ where
 }
 
 /// What an engine found when it started: whether the prompt cache on SSD
-/// (`ssd`, when one was asked for) is in use and what its store holds, and
-/// the price of a step as the warm-up measured it ([`log_prices`]).
-pub(crate) fn log_started(
-    runtime: &Runtime,
-    ssd: Option<&SsdConfig>,
-    drafters: &[ares_runtime::Drafter],
-) {
-    let Some(snapshot) = runtime.snapshot() else { return };
-    if let Some(ssd) = ssd {
-        let held = snapshot.counters.ssd;
-        match &snapshot.ssd_problem {
-            Some(why) => tracing::warn!(
-                "the prompt cache on SSD in {} is not in use, the cache lives in the devices and \
-                 in RAM alone: {why}",
-                ssd.dir.display()
-            ),
-            None => tracing::info!(
-                "prompt cache on SSD: {}, at most {} for everything in it{}; this model's store \
-                 holds {} pages and {} checkpoints in {}; texts of {} tokens and more are \
-                 written when they leave RAM, and when the model is unloaded",
-                ssd.dir.display(),
-                Bytes(ssd.max_bytes),
-                ssd.write_budget.map_or(String::new(), |day| format!(
-                    ", and it writes at most {} a day",
-                    Bytes(day)
-                )),
-                held.store_pages,
-                held.store_states,
-                Bytes(held.store_bytes),
-                ssd.min_cells
-            ),
-        }
+/// (`ssd`, when one was asked for) is in use and what its store holds.
+pub(crate) fn log_ssd(runtime: &Runtime, ssd: Option<&SsdConfig>) {
+    let (Some(snapshot), Some(ssd)) = (runtime.snapshot(), ssd) else { return };
+    let held = snapshot.counters.ssd;
+    match &snapshot.ssd_problem {
+        Some(why) => tracing::warn!(
+            "the prompt cache on SSD in {} is not in use, the cache lives in the devices and \
+             in RAM alone: {why}",
+            ssd.dir.display()
+        ),
+        None => tracing::info!(
+            "prompt cache on SSD: {}, at most {} for everything in it{}; this model's store \
+             holds {} pages and {} checkpoints in {}; texts of {} tokens and more are \
+             written when they leave RAM, and when the model is unloaded",
+            ssd.dir.display(),
+            Bytes(ssd.max_bytes),
+            ssd.write_budget.map_or(String::new(), |day| format!(
+                ", and it writes at most {} a day",
+                Bytes(day)
+            )),
+            held.store_pages,
+            held.store_states,
+            Bytes(held.store_bytes),
+            ssd.min_cells
+        ),
     }
-    log_prices(runtime, drafters);
 }
 
 /// The price of a step as it was measured, by rows and for each of the

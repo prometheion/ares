@@ -182,7 +182,12 @@ cache took them (`Cache::free_place`). The far K and V locked before the step ou
 may take that room; the tier then gives what its allowance no longer holds as well. The
 conductor checks that what the places lock still fits (`Cache::fit_saves`). If not, what goes
 for nothing goes, then the saves (those inside the step first), and their checkpoints are not
-taken. No step fails for the lock of a place.
+taken. A save that a restore of the same step reads stays: a follow-up turn resumes from the
+state its conversation's last turn saves with that record. When its place has no room, the
+tier gives past its allowance what the place lacks (`Model::make_room_for_places`), and when
+that is not enough the request that restores ends with 507 while the others go on
+(`Conductor::make_places_room`; until 2026-12-16 the lock failed the engine). No step fails for
+the lock of a place.
 
 ## The books
 
@@ -199,6 +204,27 @@ rank sets the allowances in one place (`Books::allowances`):
 
 VRAM is planned ahead instead (ledgers), because moving things there is costly: see "VRAM" in
 [`devices.md`](devices.md).
+
+**On Vulkan the limit is capped by the devices' host heap** (`crates/server/src/load/host_heap.rs`,
+#346). Page-locked memory there is memory of the heap the device reads over the bus
+(`ares_vulkan::Device::host_heap`): the driver's memory mapped for the host where one device uses
+it, an import of host pages where several do. On amdgpu that heap is the GTT, half the RAM by
+default, and every submission must be able to make all of it resident: a tier of 33.4 GiB in a
+heap of 31.35 GiB lost the device at the first submission. So the load cuts what the engine
+page-locks (`Budget::lockable`, and the plan's `ram::lockable`) to the driver's budget for that
+heap (`VK_EXT_memory_budget`, else its size), less what the process holds there already, less a
+quarter of the heap (`HEADROOM_SHARE`: the driver's own use, and amdgpu's TTM limit of pages,
+which equals the GTT's size, so that a full heap swaps under every submission). Several models of
+one process (the router) share the heap, and an engine's tier and prompt cache grow to its limit
+after its load: so every loaded engine books its page-locked limit on the heaps of its Vulkan
+devices (`host_heap::Booking`, held by `Loaded` until the unload), and a load counts what the
+others booked where that is more than what the process holds now. A load the cap leaves too
+little beside other models is no room, so the router can unload them. One plan line says whether
+`--ram` was cut and to what, and the context's line names the heap where it cut the limit
+(`plan::RamFrom::Heap`). A submission that still fails for want of memory while the process holds
+more of a host heap than its budget fails as `ares_vulkan::Error::HeapFull`, which names the heap,
+not as a lost device; a device-local heap past its budget (VRAM another program took) keeps the
+plain code. CUDA has no such heap and no cap.
 
 An engine with a fixed limit (`PinnedRam::new`: tests and tools) holds what the limit allows.
 An engine that follows a `Machine` (`PinnedRam::following`: every engine of the server) has its
@@ -330,6 +356,28 @@ their most (`SsdConfig::transit_ram`) off the limit before it hands the rest to 
 is the store's own transit buffer: 1 MiB for each thread that writes or reads memory the kernel
 cannot pin for direct I/O (Vulkan's page-locked memory on amdgpu; see
 [`prompt-cache.md`](prompt-cache.md)).
+
+**The n-gram table's reads** (the 35B, `mixture/ngram.rs`, ares-io `RowReader`). Ordinary
+memory, counted among the required buffers (`ngram::most_bytes`): the cache of rows (16 MiB),
+the rows of the widest step's gathers (the step's own with the rest of one, and two read ahead,
+each 16 rows of 136 bytes a token), and the buffers of the reads. A gather keeps at most
+`READ_WINDOW` (16 MiB) of reads at the reader and submits the rest as they come back; a gather
+given up (a read ahead nobody asked for) submits nothing more. About 330 MiB for a pass of 32 768
+rows. Before #343 every read of a gather went to the reader at once, each with a buffer of 4 KiB
+for a row of 136 bytes, and the pool kept them: 2 GiB a pass of 32 768 rows, up to three gathers
+at once with the reads ahead (#335), none of it in the books.
+
+**What `top` shows** (#343). The process's resident memory is more than the books: anonymous
+memory beside them (the driver's, the server's: a few hundred MiB) and the pages of the files
+it maps (the model's files, which the loader reads through, and the token table,
+`HostTable::mapped`). The kernel drops file pages when it needs the memory; `--ram` does not
+count them. `GET /metrics` splits the resident memory
+(`ares_process_resident_bytes{kind="anonymous|file|shared"}`, `ares_process_swapped_bytes`),
+and the log says when it passes `--ram` by more than a GiB (or a sixteenth of the limit), and of
+which kind, once until it is back below the limit and half that: anonymous memory past it is a
+warning, memory outside the books (`crates/server/src/resident.rs`). It compares against the
+server's whole `--ram` (`Models::ram`), not the room the models without a part of their own
+share of it: parts that presets name and the SSD transit memory are the same process's.
 
 **How the users meet.** The limit is `GpuConfig::ram_limit`, which the server sets from `--ram`
 less the drive's buffers. The log states it, what the machine has available and the headroom.

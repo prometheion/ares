@@ -15,9 +15,10 @@ use std::sync::{Arc, OnceLock};
 use ares_core::units::Bytes;
 use ares_runtime::{Machine, Meminfo, Model, SsdConfig, SsdLog, required_ram};
 
+use super::host_heap::HeapCap;
 use super::{LoadError, refuse, short};
 use crate::models::Site;
-use crate::plan::{self, CELLS_PER_PAGE, LoadOptions};
+use crate::plan::{self, CELLS_PER_PAGE, LoadOptions, RamFrom};
 
 static MACHINE: OnceLock<Arc<Machine>> = OnceLock::new();
 
@@ -29,15 +30,26 @@ pub fn machine() -> Arc<Machine> {
 }
 
 /// What the engine may lock, for a plan made before the model is built: `limit` (`--ram`), or
-/// what the machine has available less its headroom; and whether `limit` named it.
-pub(crate) fn lockable(limit: Option<u64>) -> (u64, bool) {
-    match limit {
-        Some(ram) => (ram, true),
+/// what the machine has available less its headroom, under the cap of the devices' host heap on
+/// Vulkan (`heap`, [`HeapCap`]); and what decided it.
+pub(crate) fn lockable(limit: Option<u64>, heap: Option<&HeapCap>) -> (u64, RamFrom) {
+    let (ram, from) = match limit {
+        Some(ram) => (ram, RamFrom::Named),
         None => {
             let machine = machine();
             let available = machine.available().or_else(Meminfo::total).unwrap_or(0);
-            (available.saturating_sub(machine.headroom()), false)
+            (available.saturating_sub(machine.headroom()), RamFrom::Machine)
         }
+    };
+    cut_lockable((ram, from), heap)
+}
+
+/// `ram`, decided by `from`, cut to the cap of the devices' host heap (`heap`): then the heap
+/// decided it.
+fn cut_lockable((ram, from): (u64, RamFrom), heap: Option<&HeapCap>) -> (u64, RamFrom) {
+    match HeapCap::cut(heap, ram) {
+        cut if cut < ram => (cut, RamFrom::Heap),
+        _ => (ram, from),
     }
 }
 
@@ -104,8 +116,10 @@ impl Budget {
     /// The budget of `model` for `parallel` sequences at `site`, with the
     /// limit and the prompt cache's directory of `options`. Of the model's
     /// page-locked memory, `table` is its token embedding table and `tower`
-    /// the image tower's weights (0 where they are not there). Refused when
-    /// the limit is below what the engine needs to run.
+    /// the image tower's weights (0 where they are not there). On Vulkan what
+    /// the engine page-locks is cut to the cap of the devices' host heap
+    /// (`heap`, [`HeapCap`]). Refused when the limit is below what the engine
+    /// needs to run.
     pub(crate) fn of(
         model: &dyn Model,
         options: &LoadOptions,
@@ -113,6 +127,7 @@ impl Budget {
         parallel: u32,
         (table, tower): (u64, u64),
         rest: Rest,
+        heap: Option<&HeapCap>,
     ) -> Result<Self, LoadError> {
         let required = required_ram(model, parallel);
         let cache = model.prefix_cache();
@@ -153,7 +168,44 @@ impl Budget {
         };
         let (ram, why) = ram_limit_of(options, site, &budget.needs(), budget.nothing())?;
         (budget.ram, budget.why) = (ram, why);
+        if let Some(cap) = heap {
+            budget.cut_to(cap, site, options.ram.is_some())?;
+        }
         Ok(budget)
+    }
+
+    /// Cuts what the engine page-locks to the cap of the devices' host heap on Vulkan, and says
+    /// so in one line (`named`: whether `--ram` named the limit); refused when the cap is below
+    /// what the engine needs to run, which beside other models at `site` is no room (theirs
+    /// may be what the cap left out).
+    fn cut_to(&mut self, cap: &HeapCap, site: &Site, named: bool) -> Result<(), LoadError> {
+        if self.lockable() <= cap.cap {
+            tracing::info!(
+                "plan: page-locked RAM, at most {}, is within the devices' host heap: {}",
+                Bytes(self.lockable()),
+                cap.why()
+            );
+            return Ok(());
+        }
+        let ram = cap.cap + self.transit;
+        let needs = self.needs();
+        if ram < needs.iter().map(|(_, bytes)| bytes).sum() {
+            let refused = refuse(format!("{}; {}", plan::too_little_ram(ram, &needs), cap.why()));
+            return Err(short(site, refused));
+        }
+        tracing::info!(
+            "plan: page-locked RAM is cut from {} to {} ({}): {}",
+            Bytes(self.lockable()),
+            Bytes(cap.cap),
+            match named {
+                true => "--ram is cut to it",
+                false => "the limit of what the machine has is cut to it",
+            },
+            cap.why()
+        );
+        self.why = format!("{}; cut to the devices' host heap", self.why);
+        self.ram = ram;
+        Ok(())
     }
 
     /// What the rest of the limit is for.
@@ -385,4 +437,105 @@ fn ram_limit_of(
         return Err(if site.ram_is_rest { short(site, error) } else { error });
     }
     Ok((ram, why_ram))
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_vulkan::HeapState;
+
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    /// The tester's RX 9070 XT on a machine of 64 GB (#346): heap 0, the GTT, 31.35 GiB, of which
+    /// the process holds 40 MiB; with what the loaded models booked of it (`others`).
+    fn gtt(others: u64) -> HeapCap {
+        let size = (31.35 * GIB as f64) as u64;
+        let heap = HeapState {
+            index: 0,
+            size,
+            budget: Some(size),
+            usage: Some(40 * MIB),
+            device_local: false,
+        };
+        HeapCap::of(0, heap, others)
+    }
+
+    /// A budget that may page-lock `lockable`, of which the engine needs `required` to run, with
+    /// a floor of checkpoints and buffers in transit to the SSD.
+    fn budget(lockable: u64, required: u64) -> Budget {
+        let transit = 512 * MIB;
+        Budget {
+            ram: lockable + transit,
+            why: "what the machine has".to_owned(),
+            required,
+            table: 0,
+            tower: 0,
+            checkpoint: 64 * MIB,
+            floor: 256 * MIB,
+            transit,
+            ssd: None,
+            durable: true,
+            rest: Rest::Experts,
+        }
+    }
+
+    fn site(beside: bool) -> Site {
+        Site { beside, ram: None, ram_is_rest: false, shared: None }
+    }
+
+    #[test]
+    fn the_testers_plan_of_33_gib_is_cut_to_the_heap() {
+        // No --ram: the plan took what the machine had, and the tier alone came to 33.39 GiB.
+        let cap = gtt(0);
+        let mut plan = budget((33.4 * GIB as f64) as u64, 2 * GIB);
+        plan.cut_to(&cap, &site(false), false).unwrap();
+        // What the engine page-locks (the runtime's limit) is the cap; the buffers in transit
+        // are ordinary memory on top of it.
+        assert_eq!(Bytes(plan.lockable()).to_string(), "23.47 GiB");
+        assert_eq!(plan.lockable(), cap.cap);
+        assert_eq!(plan.ram, cap.cap + plan.transit);
+        assert_eq!(plan.cache_ram(), cap.cap - 2 * GIB);
+        assert!(plan.why.ends_with("; cut to the devices' host heap"), "{}", plan.why);
+        // A plan within the cap stays as it is.
+        let mut within = budget(16 * GIB, 2 * GIB);
+        within.cut_to(&cap, &site(false), true).unwrap();
+        assert_eq!((within.lockable(), within.why.as_str()), (16 * GIB, "what the machine has"));
+    }
+
+    #[test]
+    fn a_cap_below_what_the_engine_needs_to_run_is_refused() {
+        let cap = gtt(0);
+        // What it needs beside the buffers in transit takes the cap exactly: it loads.
+        let mut exact = budget(30 * GIB, cap.cap - 256 * MIB);
+        exact.cut_to(&cap, &site(false), true).unwrap();
+        assert_eq!(exact.cache_ram(), 256 * MIB);
+        // A byte more is refused, naming the heap.
+        let mut over = budget(30 * GIB, cap.cap - 256 * MIB + 1);
+        let refused = over.cut_to(&cap, &site(false), true).unwrap_err();
+        assert!(matches!(refused, LoadError::Options(_)), "{refused:?}");
+        assert!(refused.to_string().contains("heap 0, 31.35 GiB"), "{refused}");
+        // Beside other models, whose bookings left 3.51 GiB, it is no room: unloading them
+        // frees the heap.
+        let crowded = gtt(20 * GIB);
+        let refused = budget(30 * GIB, 4 * GIB).cut_to(&crowded, &site(true), false).unwrap_err();
+        assert!(matches!(refused, LoadError::NoRoom(_)), "{refused:?}");
+        assert!(refused.to_string().contains("may page-lock 20.00 GiB"), "{refused}");
+    }
+
+    #[test]
+    fn a_limit_the_heap_cut_says_so() {
+        let cap = gtt(0);
+        assert_eq!(
+            cut_lockable((60 * GIB, RamFrom::Machine), Some(&cap)),
+            (cap.cap, RamFrom::Heap)
+        );
+        assert_eq!(cut_lockable((26 * GIB, RamFrom::Named), Some(&cap)), (cap.cap, RamFrom::Heap));
+        assert_eq!(
+            cut_lockable((16 * GIB, RamFrom::Named), Some(&cap)),
+            (16 * GIB, RamFrom::Named)
+        );
+        assert_eq!(cut_lockable((60 * GIB, RamFrom::Machine), None), (60 * GIB, RamFrom::Machine));
+    }
 }

@@ -2186,6 +2186,62 @@ tokens/s, against 1994-2017 on the RTX 4070 alone). The store counted 23 000 dri
 cards and waited 0.54-0.56 s for the drive in each run. The prompt indexer's scores on tensor
 cores (item 7 of the Strata report) were not taken up.
 
+## The far stage's room against the context (2026-12-15, #342)
+
+A pass keeps a copy of one layer's far K and V (the stage) first in its loan of VRAM, and the
+copy has to lie in one piece of the loan: the spare slots of the largest expert pool
+(`PassLayout::new`, `ExpertStore::lendable_pieces`). The load reserves it for every far slot of
+the context, `(context / 128 - near pages) x 136 KiB` (K and V in q8, two heads of 256), and the
+pass is as wide as fits beside it (`runtime/parts.rs`, `lend`; the same at c8eaf754 and
+37d7152a). At run time the copy holds the slots the prompt reaches, never more, so within one
+load it does not run out part-way through a prompt. Where it does not fit beside a pass of the
+parts' own rows and one, the load reads prompts without passes for the whole context, and the
+log says so after a plan line that still names passes:
+`WARN the expert slots cannot lend for a prompt read layer by layer: a prompt read alone takes
+steps of 256 rows`. Every prompt step then reads its far picks over the link.
+
+UD-Q4_K_XL on the RTX 4070, `--devices 0 --ram 12G`, load only:
+
+| `--vram` | `--context` | Near pages | Room for expert slots | Stage | Passes |
+| --- | --- | --- | --- | --- | --- |
+| (all) | 1 048 576 | 46 | 6.85 GiB | 1.06 GiB | 32 768 rows |
+| 9G | 1 048 576 | 34 | 4.34 GiB | 1.06 GiB | 32 768 rows |
+| 7G | 524 288 | 26 | 3.10 GiB | 0.53 GiB | 32 768 rows |
+| 7G | 786 432 | 36 | 2.71 GiB | 0.79 GiB | none |
+| 7G | 1 048 576 | 41 | 2.33 GiB | 1.06 GiB | none |
+| 6G | 1 048 576 | 34 | 1.34 GiB | 1.06 GiB | none |
+
+The IQ3_XXS (GSQ-RCO) at `--ram 14G` (every expert in RAM): 286 near pages at 262 144 and 486 at
+1 048 576, copies of 4096 far blocks a layer, passes of 32 768 rows at both.
+
+One point on each side of the limit, the branch's build (1e4349ec), `--vram 7G --ram 12G`, a
+prompt of 28 511 tokens (repository text), `quiet.sh shared`, load 8.6 and 2.3 at the starts:
+
+| `--context` | Passes | Prompt | Experts read |
+| --- | --- | --- | --- |
+| 524 288 | 32 768 rows (32 near pages, room for expert slots 3.09 GiB) | 25.2 s, 1132 tokens a second | 7.0 GB |
+| 786 432 | none, the WARN line (28 near pages, 2.72 GiB) | 257.8 s, 111 tokens a second (128 falling to 95 by 4096 tokens) | 318 GB |
+
+Without passes the prompt runs in steps of 256 rows, and each step brings what it misses of
+every layer's experts again: 45 times the experts' bytes, which is most of the tenfold time here
+(the far picks read over the link come on top; `--vram 7G` leaves the slots little). On a card
+with every expert in RAM and slots to spare the far reads would be the larger part.
+
+A prompt of 221 850 tokens on main at `--context 262144 --ram 12G` (33 near pages, passes of
+32 768 rows) read at 1871 tokens a second; by 16K: 2293 to 2430 up to 49K, 1766 to 1828 at 116K
+to 164K, 1619 to 1660 at 182K to 214K, 1423 in the last 7.6K. A steady fall with depth, no
+cliff, and no far block read in place.
+
+For #342 this rules the stage out. The report's 768K and 1M prompts ran on one load at
+`--context 1M`; a load whose stage does not fit has no passes for any prompt, so it would have
+read the 768K prompt slowly too, and the 1M prompt from its start. The 768K prompt read at about
+2186 tokens a second and the 1M prompt slowed only in its last ~250K: that load had passes. The
+stage is a limit at load time of its own (fix not built: passes without a stage where it does
+not fit). A rate that falls at a depth inside one load was not reproduced here. Left to look
+at: the MTP block's far reads over the link, far blocks read in place
+(`ares_far_block_in_place_total`), and whether the far copies of #318 run short of slots near
+790K cells (`ares_far_block_short_total`).
+
 ## f16 pooled keys: what they change at 128K to 512K (2026-12-16, branch `model/keys-f16`, #333)
 
 The owner's rule on #333: f16 keys become the default if what they change is no larger than the

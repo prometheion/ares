@@ -51,7 +51,15 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
     match stats {
         Some(stats) => {
             let flight = flight.counters_text();
-            text(loaded_gauge(true) + &drafting + &stats_text(&stats) + &flight + &latency.render())
+            let resident = crate::resident::gauges();
+            text(
+                loaded_gauge(true)
+                    + &drafting
+                    + &stats_text(&stats)
+                    + &flight
+                    + &latency.render()
+                    + &resident,
+            )
         }
         None => ApiError::unsupported("the engine keeps no statistics").into_response(),
     }

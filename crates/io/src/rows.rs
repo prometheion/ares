@@ -366,7 +366,14 @@ pub struct RowGather {
     key_base: Key,
     row_bytes: usize,
     n_rows: usize,
+    /// Reads not finished yet: those at the reader and those not submitted yet.
     pending: usize,
+    /// The first read of the plan that is not submitted yet, and the class the gather reads in.
+    next: usize,
+    class: Option<Class>,
+    /// Reads submitted and not finished, and the bytes of their buffers.
+    in_flight: usize,
+    at_reader: usize,
     error: Option<Error>,
     /// Row ids of the rows that were not in the cache, in request order, and
     /// their positions among the requested rows.
@@ -426,6 +433,19 @@ impl RowGather {
     }
 }
 
+/// The bytes of read buffers a [`RowReader`] keeps at the reader at once, over all its
+/// gathers (beside one read for each gather that has none there). The reader hands a drive at
+/// most `Config::queue_depth` (32) chunks at once, and a merged read is at most 256 KiB; this is
+/// twice that, so the drive does not run dry between two polls of the caller. Before (#343) a
+/// gather submitted every read at once: a pass of 32 768 tokens of the 35B asks for 524 288
+/// rows, each its own read of a block, and held a buffer of 4 KiB for every one until it came
+/// back, 2 GiB outside `--ram` that the pool then kept for good.
+pub const READ_WINDOW: usize = 2 * 32 * MAX_READ;
+
+/// The bytes a gather keeps per row asked for, beside the row itself: its place in the plan,
+/// in the order and among the misses.
+pub const GATHER_ROW_OVERHEAD: usize = 8 + 4 + 8 + 4 + std::mem::size_of::<PlannedRead>();
+
 /// Reads rows of one table through a [`Reader`], with an optional cache.
 ///
 /// It is single-threaded state like the rest of the step loop: it owns the
@@ -435,6 +455,12 @@ impl RowGather {
 /// The caller polls the reader and hands completions to
 /// [`RowReader::accept`]; completions that are not for a gather come back
 /// out of it.
+///
+/// **Memory.** A gather does not submit all its reads at once: the reads of all gathers at
+/// the reader hold at most [`RowReader::window`] bytes of buffers (beside one read of each
+/// gather that has none there, so that every gather goes on), and each completion a gather
+/// accepts submits its next reads. So the pool holds at most that, whatever the gathers ask
+/// for ([`RowReader::bytes_held`]).
 #[derive(Debug)]
 pub struct RowReader {
     table: RowTable,
@@ -442,6 +468,11 @@ pub struct RowReader {
     alignment: usize,
     /// Free buffers by capacity (a power of two).
     pool: HashMap<usize, Vec<Buffer>>,
+    /// The bytes of buffers the reads at the reader may hold together, and what they hold.
+    window: usize,
+    in_flight: usize,
+    /// The bytes of every buffer this reader has made, free or at the reader.
+    made: usize,
 }
 
 impl RowReader {
@@ -449,7 +480,42 @@ impl RowReader {
     /// bytes if it is not zero.
     pub fn new(reader: &Reader, table: RowTable, cache_budget: usize) -> Self {
         let cache = (cache_budget > 0).then(|| RowCache::new(table.row_bytes(), cache_budget));
-        Self { table, cache, alignment: reader.buffer_alignment(), pool: HashMap::new() }
+        Self {
+            table,
+            cache,
+            alignment: reader.buffer_alignment(),
+            pool: HashMap::new(),
+            window: READ_WINDOW,
+            in_flight: 0,
+            made: 0,
+        }
+    }
+
+    /// The same reader with reads at the reader holding at most `bytes` of buffers together
+    /// (default [`READ_WINDOW`]).
+    pub fn with_window(mut self, bytes: usize) -> Self {
+        self.window = bytes;
+        self
+    }
+
+    /// The bytes of buffers the reads at the reader may hold together.
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// The bytes of the read buffers this reader holds, free in its pool or at the reader.
+    pub fn bytes_held(&self) -> usize {
+        self.made
+    }
+
+    /// The most bytes a reader of rows of `row_bytes` bytes holds with a cache of
+    /// `cache_budget` bytes and `gathers` gathers of at most `rows` rows each: the cache, the
+    /// read buffers ([`READ_WINDOW`], and a read of the longest for each gather beside it),
+    /// and each gather's rows and its plan of them.
+    pub fn most_bytes(row_bytes: usize, cache_budget: usize, gathers: usize, rows: usize) -> u64 {
+        let buffers = READ_WINDOW + gathers * MAX_READ.next_power_of_two();
+        let each = rows as u64 * (row_bytes + GATHER_ROW_OVERHEAD) as u64;
+        cache_budget as u64 + buffers as u64 + gathers as u64 * each
     }
 
     pub fn table(&self) -> &RowTable {
@@ -483,6 +549,10 @@ impl RowReader {
         gather.row_bytes = row_bytes;
         gather.n_rows = rows.len();
         gather.pending = 0;
+        gather.next = 0;
+        gather.class = Some(class);
+        gather.in_flight = 0;
+        gather.at_reader = 0;
         gather.error = None;
         gather.miss_rows.clear();
         gather.miss_pos.clear();
@@ -501,13 +571,39 @@ impl RowReader {
             }
         }
         self.table.plan(&gather.miss_rows, &mut gather.plan)?;
+        gather.pending = gather.plan.reads.len();
+        if let Err(error) = self.submit_more(reader, gather) {
+            // The reads at the reader are cancelled; their completions come back as no
+            // gather's, with their buffers.
+            for key in key_base..key_base + gather.next as u64 {
+                let _ = reader.cancel(key);
+            }
+            self.in_flight = self.in_flight.saturating_sub(gather.at_reader);
+            self.made = self.made.saturating_sub(gather.at_reader);
+            gather.plan.reads.clear();
+            gather.out.clear();
+            gather.pending = 0;
+            gather.next = 0;
+            gather.in_flight = 0;
+            gather.at_reader = 0;
+            return Err(error);
+        }
+        Ok(())
+    }
 
-        for (r, read) in gather.plan.reads.iter().enumerate() {
+    /// Submits the gather's next reads, as far as the window has room for their buffers, and
+    /// one in any case when none of the gather's is at the reader.
+    fn submit_more(&mut self, reader: &Reader, gather: &mut RowGather) -> Result<(), Error> {
+        let Some(class) = gather.class else { return Ok(()) };
+        while let Some(read) = gather.plan.reads.get(gather.next).copied() {
             let span = reader.span(read.file, read.offset, read.len)?;
-            let key = key_base + r as u64;
+            let bytes = span.len.max(1).next_power_of_two();
+            if gather.in_flight > 0 && self.in_flight + bytes > self.window {
+                break;
+            }
             let buffer = self.take_buffer(span.len);
             let submitted = reader.submit(Read {
-                key,
+                key: gather.key_base + gather.next as u64,
                 file: read.file,
                 offset: read.offset,
                 len: read.len,
@@ -516,16 +612,31 @@ impl RowReader {
             });
             if let Err(rejected) = submitted {
                 self.give_back(rejected.read.buffer);
-                for key in key_base..key {
-                    let _ = reader.cancel(key);
-                }
-                gather.plan.reads.clear();
-                gather.out.clear();
                 return Err(rejected.error);
             }
-            gather.pending += 1;
+            self.in_flight += bytes;
+            gather.next += 1;
+            gather.in_flight += 1;
+            gather.at_reader += bytes;
         }
         Ok(())
+    }
+
+    /// Gives up what the gather has not submitted yet: a gather nobody waits for any more
+    /// reads nothing more. Its reads at the reader still come back to [`RowReader::accept`],
+    /// with their buffers; its rows are no longer kept, and it ends with
+    /// [`Error::Cancelled`].
+    pub fn abandon(&mut self, gather: &mut RowGather) {
+        drop_unsubmitted(gather);
+        if gather.error.is_none() {
+            gather.error = Some(Error::Cancelled);
+        }
+        // What placed the rows goes with them; the reads at the reader only need their keys.
+        gather.out = Vec::new();
+        gather.n_rows = 0;
+        gather.miss_rows = Vec::new();
+        gather.miss_pos = Vec::new();
+        gather.plan = RowPlan::default();
     }
 
     /// Hands a completion to the gather it belongs to. The rows of a
@@ -533,15 +644,26 @@ impl RowReader {
     /// the buffer goes back to the pool; `None` is returned. A completion
     /// that is not one of the gather's is given back unchanged, for whoever
     /// else is waiting for reads.
-    pub fn accept(&mut self, gather: &mut RowGather, completion: Completion) -> Option<Completion> {
-        let keys = gather.keys();
-        if gather.pending == 0 || !keys.contains(&completion.key) {
+    ///
+    /// Each completion of the gather submits its next reads through `reader`, as far as the
+    /// window allows; a read the reader refuses then ends the gather with its error.
+    pub fn accept(
+        &mut self,
+        reader: &Reader,
+        gather: &mut RowGather,
+        completion: Completion,
+    ) -> Option<Completion> {
+        let submitted = gather.key_base..gather.key_base + gather.next as u64;
+        if gather.in_flight == 0 || !submitted.contains(&completion.key) {
             return Some(completion);
         }
         let read = (completion.key - gather.key_base) as usize;
         gather.pending -= 1;
+        gather.in_flight -= 1;
+        gather.at_reader = gather.at_reader.saturating_sub(completion.buffer.len());
+        self.in_flight = self.in_flight.saturating_sub(completion.buffer.len());
         let row_bytes = gather.row_bytes;
-        if completion.result.is_ok() {
+        if completion.result.is_ok() && gather.error.is_none() {
             let data = completion.data();
             for &i in gather.plan.rows_of(read) {
                 let bytes = gather.plan.row_in(i as usize, row_bytes, data);
@@ -555,6 +677,13 @@ impl RowReader {
             gather.error = completion.result.err();
         }
         self.give_back(completion.buffer);
+        if gather.error.is_some() {
+            // A gather that failed reads nothing more.
+            drop_unsubmitted(gather);
+        } else if let Err(error) = self.submit_more(reader, gather) {
+            drop_unsubmitted(gather);
+            gather.error = Some(error);
+        }
         None
     }
 
@@ -562,12 +691,24 @@ impl RowReader {
         let class = len.max(1).next_power_of_two();
         match self.pool.get_mut(&class).and_then(Vec::pop) {
             Some(buffer) => buffer,
-            None => Buffer::aligned(class, self.alignment),
+            None => {
+                self.made += class;
+                Buffer::aligned(class, self.alignment)
+            }
         }
     }
 
     fn give_back(&mut self, buffer: Buffer) {
         self.pool.entry(buffer.len()).or_default().push(buffer);
+    }
+}
+
+/// The gather submits nothing more: what it has not submitted no longer counts as pending.
+fn drop_unsubmitted(gather: &mut RowGather) {
+    let unsubmitted = gather.plan.reads.len().saturating_sub(gather.next);
+    if unsubmitted > 0 {
+        gather.pending -= unsubmitted.min(gather.pending);
+        gather.next = gather.plan.reads.len();
     }
 }
 

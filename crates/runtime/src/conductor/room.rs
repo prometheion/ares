@@ -5,7 +5,8 @@
 //! what it holds, the tier gives past its allowance (#258), and when nothing
 //! more can go one request ends with an error that says so, while the others
 //! go on. The checkpoints of the step keep to
-//! the room that is left for their places.
+//! the room that is left for their places, and a restore whose place has none
+//! gets it the same way: past the tier's allowance, else its request ends.
 
 use ares_core::units::Bytes;
 use ares_state::PageId;
@@ -22,10 +23,41 @@ impl Conductor {
     pub(super) fn make_room(&mut self) -> Result<(), String> {
         self.make_far_room()?;
         // What the K and V took may be the room the step's places lock.
-        if let Some(cache) = &mut self.cache {
+        self.make_places_room()
+    }
+
+    /// The checkpoints of the step keep to the room the limit leaves for their places
+    /// ([`crate::cache::Cache::fit_saves`]). A save that a restore of the step reads stays (a
+    /// follow-up turn resumes from the state its conversation's last turn saves with the same
+    /// record): when its place has no room, the tier of experts gives past its allowance
+    /// ([`Model::make_room_for_places`]), and when that is not enough the request that restores
+    /// ends while the others go on. Until 2026-12-16 the step's lock of the place failed the
+    /// engine instead, and the model was taken down (the 35B at `--ram 10G`, a 64K follow-up:
+    /// "the checkpoint places of the step: ... no room for 63.1 MiB more of checkpoints").
+    fn make_places_room(&mut self) -> Result<(), String> {
+        let mut past = false;
+        loop {
+            let Some(cache) = &mut self.cache else { return Ok(()) };
             self.stats.counters.checkpoints_dropped += u64::from(cache.fit_saves(&mut self.inner));
+            let Some((short, slot)) = cache.places_short() else { return Ok(()) };
+            if !past {
+                past = true;
+                self.model.make_room_for_places(short).map_err(|e| e.to_string())?;
+                continue;
+            }
+            // Nothing a restore reads lacks room: what is left is no request's to give.
+            let Some(slot) = slot else { return Ok(()) };
+            past = false;
+            let message = format!(
+                "the engine's RAM limit (--ram) had no room for {} more of the checkpoint this \
+                 request resumes from, with the prompt cache given up and the tier of experts as \
+                 small as it goes ({}); the request ended and the model serves on: send it again \
+                 later, or start the server with more --ram",
+                Bytes(short),
+                self.exec.ram().map_or_else(String::new, |ram| ram.who_holds())
+            );
+            self.end_for_memory(slot, message);
         }
-        Ok(())
     }
 
     /// The K and V beyond VRAM of [`Conductor::make_room`].
@@ -128,10 +160,15 @@ impl Conductor {
     }
 
     /// Ends the request in `slot` with `message`, for lack of memory: it leaves
-    /// the planned step and keeps nothing in the cache.
+    /// the planned step and keeps nothing in the cache. A restore queued for it
+    /// goes too: the record would write a state into a slot no sequence holds,
+    /// and the save it reads may then be given up.
     fn end_for_memory(&mut self, slot: u32, message: String) {
         if let Some(a) = &self.slots[slot as usize] {
             let _ = a.sink.send(Event::Error(EngineError::NoMemory(message)));
+        }
+        if let Some(cache) = &mut self.cache {
+            cache.cancel_restore(slot);
         }
         self.stats.counters.requests_no_memory += 1;
         self.retire_with(slot, FinishReason::Cancelled, false);
