@@ -599,8 +599,11 @@ fn drafts_of(
 
 /// The drafter drafts for several sequences at once (`--parallel`): their prompts go into
 /// their rings in one step and their windows through one pass, whose rows are every window's
-/// one after the other, and each window drafts what it drafts alone, with the same hidden rows.
-/// Two and four sequences of different lengths, the made-up drafter with heads the kernels take.
+/// one after the other, and each window drafts what it drafts alone. Its hidden rows are those
+/// alone to the bit while the pass has at most `MAX_BATCH` rows, whose products run on the
+/// decode kernels as a window's alone do; a wider pass multiplies on the tile kernels, which
+/// round otherwise (2026-12-16: 7e-7 apart with four windows of three rows). Two and four
+/// sequences of different lengths, the made-up drafter with heads the kernels take.
 #[test]
 fn several_sequences_in_one_pass_draft_what_each_drafts_alone() {
     if !common::gpu::enabled() {
@@ -630,7 +633,11 @@ fn several_sequences_in_one_pass_draft_what_each_drafts_alone() {
                 alone[s], together[s]
             );
             assert_eq!(alone[s], together[s], "{n} sequences: sequence {s} drafts otherwise");
-            assert_eq!(off, 0.0, "{n} sequences: sequence {s}'s hidden rows differ by {off}");
+            if n * c.drafts() <= ares_gpu::MAX_BATCH as usize {
+                assert_eq!(off, 0.0, "{n} sequences: sequence {s}'s hidden rows differ by {off}");
+            } else {
+                assert!(off < 1e-4, "{n} sequences: sequence {s}'s hidden rows differ by {off}");
+            }
         }
     }
 }

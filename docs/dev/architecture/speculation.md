@@ -525,8 +525,11 @@ ledger with what holds the device.
 (each row at its slot), and a step that only drafts takes every window that asks for the drafter's
 drafts in one pass: the block of each window is its rows of the pass, one after the other, and the
 records name each window's slot, position and place in the list. Each row reads only its own
-sequence's cells and its own block, so a window drafts in a pass of four what it drafts alone, to the
-bit (`several_sequences_in_one_pass_draft_what_each_drafts_alone`).
+sequence's cells and its own block, so a window drafts in a pass of four what it drafts alone
+(`several_sequences_in_one_pass_draft_what_each_drafts_alone`): its hidden rows to the bit while the
+pass has at most 8 rows, whose products run on the decode kernels as a window's alone do; a wider
+pass multiplies on the tile kernels, which round otherwise (7e-7 apart with four windows of three
+rows, the same drafts).
 
 **Not built:**
 
