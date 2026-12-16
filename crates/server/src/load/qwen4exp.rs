@@ -371,7 +371,7 @@ impl Asked {
         promised: bool,
     ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
-        let keys = options.keys.unwrap_or(Options::default().keys);
+        let keys = options.keys.unwrap_or(plan::SERVED_KEYS);
         if options.shares.is_some() {
             return Err(refuse(
                 "--shares does nothing for this model: two devices that share every layer split \

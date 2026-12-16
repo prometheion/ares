@@ -380,7 +380,11 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   (`kv::Group::device_entry`). The attention, append and convert kernels take the far pool next to
   the converted pool and read the same bytes from either (`conv_entry` in `attn_layout.cuh`): same
   arithmetic, same output. The indexer's pooled keys of every page stay in VRAM (the block scores
-  read all of them), as do the tile formats' exact entries.
+  read all of them), as do the tile formats' exact entries. The server keeps them in f16
+  (`--keys`, `plan::SERVED_KEYS`): half the VRAM and the scores' time of f32, which the engine's
+  own `mixture::Options` keeps as the reference's definition; f16 swaps only blocks within about
+  2.4e-4 of the edge of a selection ("f16 pooled keys" in
+  [`qwen4-35b.md`](../experiments/qwen4-35b.md), #333).
 - *The MTP block's K and V* (one layer, `q4`) lie where the model's do: its part opens a far pool
   of its own (`MtpBlock::open_far`), which the flow locks with the parts' (`Flow::far`), and the
   load counts them in what `--ram` must hold (`mtp_page_bytes`). In VRAM they took 720 MiB with

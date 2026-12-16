@@ -1045,6 +1045,14 @@ pub fn cache_format(name: &str) -> Option<CacheFormat> {
     CacheFormat::ALL.into_iter().find(|format| format_name(*format) == name)
 }
 
+/// The format of a mixture's indexer's pooled keys where `--keys` names none: f16 holds them in
+/// half the VRAM of f32 and scores them in half the time at depth, and changes the picks only
+/// where two blocks' scores lie within about 2.4e-4 of each other, which moves the logits no
+/// more than q8 against f16 K and V do (#333, "f16 pooled keys" in
+/// `docs/dev/experiments/qwen4-35b.md`). The engine's own default (`mixture::Options`) stays
+/// f32, the reference's definition its tests compare with.
+pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
+
 /// The name of a format of an indexer's pooled keys on the command line and in the log.
 pub fn key_format_name(format: KeyFormat) -> &'static str {
     match format {
