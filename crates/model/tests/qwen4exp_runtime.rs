@@ -4614,18 +4614,20 @@ fn start_flash_one(
 }
 
 /// The runtime over the made-up model on the first card with the made-up DFlash drafter: beside
-/// the head, or with `away` on the second card (`Qwen4Exp::with_draft_device`). Windows of four
-/// rows, the drafter's block.
+/// the head, or with `away` on the second card (`Qwen4Exp::with_draft_device`). Steps of up to
+/// `rows` rows, sequences of up to `cells` cells; windows of four rows, the drafter's block.
 fn start_dflash(
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
     away: bool,
+    (rows, cells): (u32, u32),
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::One);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    let mut inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, rows);
+    opts.part.cells = cells;
+    let mut inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells)
         .unwrap()
         .with_dflash(file)
         .expect("the drafter fits the model");
@@ -4660,9 +4662,13 @@ fn small_dflash() -> Arc<ares_model::dflash::File> {
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its
 /// ring and a copy of the draft head on the second, whose rows of the taps go there after each
 /// step and whose drafts come back. Every window carries three of its drafts, one sequence at a
-/// time and two at once (a pass of two windows). The text is the text without drafts, and the
-/// drafter drafts what it drafts beside the head: the same drafts tested and accepted by
-/// position (the drafter's arithmetic is the same on both cards).
+/// time and two at once (a pass of two windows), and after a prompt of 1100 tokens read in one
+/// step, whose taps go in two pieces (1024 rows a piece). The text is the text without drafts
+/// (after the long prompt, up to a near tie), and one sequence at a time the drafter drafts
+/// what it drafts beside the head: the same drafts tested and accepted by position (the
+/// drafter's arithmetic is the same on both cards). Two sequences at once are not compared by
+/// their drafts: how many windows they have depends on whether both join a step, which is
+/// timing (2026-12-16: 144 or 146 tested at the first position, on either card).
 #[test]
 fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head() {
     if !enabled() {
@@ -4680,14 +4686,16 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
     let path = gguf_path(41);
     let file = small_dflash();
     let prompts = [prompt(40, 3), prompt(29, 8)];
+    let long = prompt(1100, 5);
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
     let mut runs = Vec::new();
     for away in [false, true] {
-        let (runtime, model) = start_dflash(&path, file.clone(), away);
+        let (runtime, model) = start_dflash(&path, file.clone(), away, (MAX_ROWS, CELLS));
         runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
         // One sequence at a time, then both at once.
         let alone: Vec<Vec<u32>> =
             prompts.iter().zip(1..).map(|(p, id)| ask(&runtime, id, p, 40)).collect();
+        let lone = runtime.snapshot().expect("the runtime is running").counters;
         let together: Vec<Vec<u32>> = prompts
             .iter()
             .zip(11..)
@@ -4722,7 +4730,51 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
         if let Some(report) = report {
             assert!(report.taken > 0 && report.taken <= report.room, "{report:?}");
         }
-        runs.push((tested, accepted));
+
+        // A prompt of more than a piece, in one step of up to 2048 rows. After it the made-up
+        // model's logits are flat, and its text differs from run to run at near ties
+        // (2026-12-16: by 0.02 to 0.06 nats, beside the head too), so the drafts it has are not
+        // compared between the two devices: this checks that the pieces go, and the text.
+        let (runtime, _) = start_dflash(&path, file.clone(), away, (2048, 2048));
+        runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+        let drafted = ask(&runtime, 31, &long, 24);
+        let wide = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.measure_drafts(None);
+        let judged = Sampling {
+            logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+            ..greedy.clone()
+        };
+        let (undrafted, probs) = ask_sampled(&runtime, 32, &long, 24, judged, false);
+        runtime.shutdown();
+        eprintln!(
+            "RES DFlash {} after {} tokens of prompt: {} steps, {} passes; tested by position \
+             {:?}, accepted {:?}",
+            if away { "on its own device" } else { "beside the head" },
+            long.len(),
+            wide.steps,
+            wide.model_draft_steps,
+            &wide.drafts_tested_at[2][..4],
+            &wide.drafts_accepted_at[2][..4],
+        );
+        // A window's rows may part from the rows alone at such a near tie, judged as
+        // Flash-Next's are.
+        if let Some(at) = drafted.iter().zip(&undrafted).position(|(a, b)| a != b) {
+            let there = probs.get(at).expect("the reply without drafts reports every token");
+            let alternative = there.alternatives.iter().find(|a| a.token == drafted[at]);
+            let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+            eprintln!(
+                "RES the reply with drafts after the long prompt parts at token {at}, {behind} \
+                 below the token without drafts"
+            );
+            assert!(
+                behind <= NEAR_TIE_NATS,
+                "the drafts changed the text after a long prompt at token {at}: {drafted:?} \
+                 against {undrafted:?}"
+            );
+        }
+        assert!(wide.drafts_tested_at[2][0] >= 10, "the drafter drafted: {wide:?}");
+        assert!(wide.steps <= 24, "the prompt was read in one step: {} steps", wide.steps);
+        runs.push((lone.drafts_tested_at[2], lone.drafts_accepted_at[2]));
     }
     assert_eq!(runs[0], runs[1], "the drafter on its own device drafted otherwise");
 }
