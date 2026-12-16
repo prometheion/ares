@@ -1275,9 +1275,15 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
     let (own, head) = (Some(DraftDevice::Own(1, None)), Some(DraftDevice::Head));
     let dflash = Some(vec![Drafter::Dflash]);
     let both = Some(vec![Drafter::Mtp, Drafter::Dflash]);
+    // No device is opened here; pin CUDA so a host without a CUDA driver does not default to Vulkan,
+    // where an official DFlash drafter is refused.
     for (drafters, device) in [(&dflash, own), (&dflash, head), (&both, head)] {
-        let options =
-            LoadOptions { drafters: drafters.clone(), draft_device: device, ..w.options.clone() };
+        let options = LoadOptions {
+            drafters: drafters.clone(),
+            draft_device: device,
+            backend: Some(Backend::Cuda),
+            ..w.options.clone()
+        };
         check(&gguf, &options).unwrap_or_else(|e| panic!("{drafters:?} {device:?}: {e}"));
     }
     for (drafters, device, says) in [
@@ -1285,8 +1291,12 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
         (&both, own, "the MTP block on a device of its own is not built yet"),
         (&None, head, "--draft-device without a DFlash drafter does nothing"),
     ] {
-        let options =
-            LoadOptions { drafters: drafters.clone(), draft_device: device, ..w.options.clone() };
+        let options = LoadOptions {
+            drafters: drafters.clone(),
+            draft_device: device,
+            backend: Some(Backend::Cuda),
+            ..w.options.clone()
+        };
         let error = check(&gguf, &options).unwrap_err().to_string();
         assert!(error.contains(says), "{drafters:?} {device:?}: {error}");
     }
