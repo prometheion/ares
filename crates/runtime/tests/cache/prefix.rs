@@ -1147,6 +1147,23 @@ fn a_paused_step_runs_again_until_its_rows_are_done() {
     e.consistent();
 }
 
+/// The steps that measure what a step costs, at the start, run to their end where the model
+/// pauses them, and the first request answers as without them (#357: a probe of 16 rows of the
+/// 35B that read K and V beyond VRAM was a pass the model paused after its first piece, and the
+/// first request's prompt found it paused in its slot and ended with 500).
+#[test]
+fn the_steps_that_measure_run_to_their_end_where_the_model_pauses_them() {
+    let mut rng = Rng(15);
+    let prompt = rng.prompt(200);
+    let shape = |c: &mut SyntheticConfig| c.own_rows = 64;
+    let model = model(Some(CHECKPOINT), shape);
+    let config = RuntimeConfig { warm_up: true, warm_up_prices: true, ..paused_config() };
+    let e = engine_with(&model, config, |host| host.with_pauses(16, 4));
+    let first = e.ask(&prompt, 20);
+    assert_eq!(first.run.text, fresh_run(shape, &prompt, 20).text, "as without pauses");
+    e.consistent();
+}
+
 /// The steps an executor ran: per step, the slot and the rows of each of its segments.
 type Steps = Vec<Vec<(u32, u32)>>;
 
