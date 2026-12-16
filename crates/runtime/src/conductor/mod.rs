@@ -890,6 +890,10 @@ pub(crate) struct Conductor {
     /// What the warm-up measured, for the snapshot.
     calibration: Option<Calibration>,
     output: StepOutput,
+    /// The buffer a step record is written into, as long as the executor's: the conductor's
+    /// own, so that the parts of the write borrow the conductor beside the writer; the record
+    /// is copied into the executor's once it is whole ([`Conductor::hand_over`]).
+    record: Vec<u8>,
     scratch_tokens: Vec<u32>,
     /// How the wanted rows of the step are picked, in their order, and the
     /// corrections and masks they name.
@@ -1003,6 +1007,7 @@ impl Conductor {
             measured: None,
             calibration: None,
             scratch_tokens: Vec::with_capacity(64),
+            record: vec![0; exec.record().len()],
             model,
             config,
             max_rows,

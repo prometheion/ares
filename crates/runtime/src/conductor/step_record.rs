@@ -259,20 +259,96 @@ impl Conductor {
     }
 
     /// Writes the step record for the parts in `self.parts`, of the `kind`
-    /// it is (see [`RecordKind`]). Returns its length in bytes. The commit of
-    /// the step before goes with whichever comes first.
+    /// it is (see [`RecordKind`]), and hands it to the executor. Returns its
+    /// length in bytes. The commit of the step before goes with whichever
+    /// comes first.
+    ///
+    /// The record is written into the conductor's own buffer
+    /// ([`Conductor::record`]), so that its parts below borrow the conductor
+    /// beside the writer, and copied into the executor's once it is whole.
     pub(super) fn write_record(&mut self, kind: RecordKind) -> Result<usize, String> {
-        let full = |e: record::RecordFull| format!("{e}");
+        let mut buffer = std::mem::take(&mut self.record);
+        let written = self.write_record_into(&mut buffer, kind);
+        match written {
+            Ok(used) => self.hand_over(buffer, used),
+            Err(_) => self.record = buffer,
+        }
+        let used = written?;
+        self.fill_stage();
+        Ok(used)
+    }
+
+    /// Copies the record written into `buffer` (the conductor's own, taken out of
+    /// [`Conductor::record`] for the write), its first `used` bytes, into the executor's, and
+    /// puts the buffer back.
+    pub(super) fn hand_over(&mut self, buffer: Vec<u8>, used: usize) {
+        self.exec.record()[..used].copy_from_slice(&buffer[..used]);
+        self.record = buffer;
+    }
+
+    /// [`Conductor::write_record`] into `buffer`.
+    fn write_record_into(&mut self, buffer: &mut [u8], kind: RecordKind) -> Result<usize, String> {
         let drafts_only = kind == RecordKind::DraftsOnly;
-        let resuming = matches!(kind, RecordKind::Resume { .. });
         let (mut segments, mut rows) = (0u32, 0u32);
         for part in self.parts.iter().filter(|p| !drafts_only || self.takes_model_drafts(p)) {
             segments += 1;
             rows += part.rows;
         }
-        let buffer = self.exec.record();
         let mut writer =
             RecordWriter::new(buffer, self.step_no + 1, segments, rows).map_err(full)?;
+        self.write_head(&mut writer, kind)?;
+        let mut written = Written::default();
+        for i in 0..self.parts.len() {
+            let part = self.parts[i];
+            let own = if drafts_only {
+                self.slots[part.slot as usize].as_ref().and_then(|a| part.model_drafter(a))
+            } else {
+                None
+            };
+            if drafts_only && own.is_none() {
+                continue;
+            }
+            match part.kind {
+                PartKind::Prefill { completes } => {
+                    let resuming = matches!(kind, RecordKind::Resume { .. });
+                    self.write_prompt(&mut writer, part, completes, resuming, &mut written)?;
+                }
+                PartKind::Window => {
+                    self.write_window(&mut writer, part, own, drafts_only, &mut written)?;
+                }
+            }
+            written.rows += part.rows;
+        }
+        let counters = &mut self.stats.counters;
+        if !drafts_only {
+            counters.rows += u64::from(written.rows);
+        }
+        if written.prompt && written.generation {
+            counters.mixed_steps += 1;
+        }
+        self.write_picks(&mut writer)?;
+        self.write_pages(&mut writer, drafts_only)?;
+        self.write_row_notes(&mut writer, &written)?;
+        if let Some(cache) = &mut self.cache {
+            // The checks of a sequence run in a step with rows of it, not in one that only
+            // drafts (#291).
+            let parts = &self.parts;
+            let has_rows_of = |slot: u32| !drafts_only && parts.iter().any(|p| p.slot == slot);
+            let resuming = matches!(kind, RecordKind::Resume { .. });
+            let checks = if resuming { Checks::Resumed } else { Checks::Step(&has_rows_of) };
+            cache.write_copies(&mut writer, checks).map_err(full)?;
+        }
+        writer.finish().map_err(full)
+    }
+
+    /// The head of the record: what it is for, whether the paused step is given up, what the
+    /// engine has been asked, and the checkpoints inside the step's rows; and the lists of the
+    /// step's rows emptied for the parts.
+    fn write_head(
+        &mut self,
+        writer: &mut RecordWriter<'_>,
+        kind: RecordKind,
+    ) -> Result<(), String> {
         match kind {
             RecordKind::DraftsOnly => writer.drafts_only(),
             RecordKind::Round { pause_ms } | RecordKind::Resume { pause_ms } => {
@@ -283,7 +359,7 @@ impl Conductor {
             writer.give_up_paused();
         }
         writer.asked(self.asked);
-        if !resuming && !drafts_only {
+        if matches!(kind, RecordKind::Round { .. }) {
             writer.inner_saves(&self.inner).map_err(full)?;
         }
         self.runs.clear();
@@ -295,216 +371,194 @@ impl Conductor {
         self.worth.clear();
         self.image_runs.clear();
         self.staged.clear();
-        let mut stage_at = 0u32;
-        let mut row_index = 0u32;
+        Ok(())
+    }
+
+    /// The rows of `part`, a piece of a prompt (`resuming` the paused step), with the rows of
+    /// the images among them and, when the piece `completes` the prompt, the sampler of its
+    /// last row.
+    fn write_prompt(
+        &mut self,
+        writer: &mut RecordWriter<'_>,
+        part: StepPart,
+        completes: bool,
+        resuming: bool,
+        written: &mut Written,
+    ) -> Result<(), String> {
+        written.prompt = true;
         let counters = &mut self.stats.counters;
-        let window = self.spec.window.max(1) as usize;
-        let mut has_prompt = false;
-        let mut has_generation = false;
-        // The drafter whose table of chances the bars are read with: the
-        // first that ends chains by them (a model has one MTP block at most).
-        let mut bars_of: Option<usize> = None;
-        for part in &self.parts {
-            let own = if drafts_only {
-                self.slots[part.slot as usize].as_ref().and_then(|a| part.model_drafter(a))
-            } else {
-                None
+        if resuming {
+            // Counted when the step was first written.
+        } else if part.replay {
+            counters.replay_rows += u64::from(part.rows);
+        } else {
+            counters.prefill_rows += u64::from(part.rows);
+        }
+        let a = self.slots[part.slot as usize].as_mut().expect("running");
+        // The position of the first row.
+        let first_cell = part.from as u32;
+        // The rows of a prompt are certain: recurrent state advances with them.
+        writer.segment(part.slot, first_cell, part.rows, true).map_err(full)?;
+        if part.replay {
+            writer.replay().map_err(full)?;
+        }
+        for k in 0..part.rows {
+            let position = first_cell + k;
+            let row = Row {
+                slot: part.slot,
+                position,
+                token: a.tokens[position as usize],
+                context: self.spec.reduce(a.states[position as usize], position),
             };
-            if drafts_only && own.is_none() {
-                continue;
-            }
-            let a = self.slots[part.slot as usize].as_mut().expect("running");
-            // The position of the first row.
-            let first_cell = part.from as u32;
-            match part.kind {
-                PartKind::Prefill { completes } => {
-                    has_prompt = true;
-                    if resuming {
-                        // Counted when the step was first written.
-                    } else if part.replay {
-                        counters.replay_rows += u64::from(part.rows);
-                    } else {
-                        counters.prefill_rows += u64::from(part.rows);
-                    }
-                    // The rows of a prompt are certain: recurrent state
-                    // advances with them.
-                    writer.segment(part.slot, first_cell, part.rows, true).map_err(full)?;
-                    if part.replay {
-                        writer.replay().map_err(full)?;
-                    }
-                    for k in 0..part.rows {
-                        let position = first_cell + k;
-                        writer
-                            .row_at(
-                                Row {
-                                    slot: part.slot,
-                                    position,
-                                    token: a.tokens[position as usize],
-                                    context: self
-                                        .spec
-                                        .reduce(a.states[position as usize], position),
-                                },
-                                a.spans.rotary(position),
-                            )
-                            .map_err(full)?;
-                    }
-                    // The rows of the images among them come from the store,
-                    // through the stage.
-                    if let Some(first) = a.spans.from(first_cell) {
-                        let end = first_cell + part.rows;
-                        for span in a.spans.spans()[first..].iter() {
-                            if span.first >= end {
-                                break;
-                            }
-                            let (lo, hi) = (span.first.max(first_cell), span.end().min(end));
-                            // A paused step's own rows first: the store may have let
-                            // them go meanwhile.
-                            let held =
-                                self.paused_images.iter().find(|(n, _)| *n == span.image.name);
-                            let rows = match held {
-                                Some((_, rows)) => Some(rows.clone()),
-                                None => self.images.get(&span.image.name),
-                            };
-                            let Some(rows) = rows else {
-                                return Err(format!(
-                                    "the rows of an image of request {} are not in the store",
-                                    a.id
-                                ));
-                            };
-                            self.image_runs.push(ImageRun {
-                                row: row_index + (lo - first_cell),
-                                rows: hi - lo,
-                                stage: stage_at,
-                            });
-                            self.staged.push((rows, lo - span.first, hi - lo));
-                            stage_at += hi - lo;
-                        }
-                    }
-                    if completes {
-                        self.runs.push((row_index + part.rows - 1, 1));
-                        let row = a.sampler.row(
-                            first_cell + part.rows - 1,
-                            &a.tokens,
-                            a.prompt_len as usize,
-                            &[],
-                            0,
-                            &mut self.step_rows,
-                        );
-                        self.samplers.push(row);
-                        // A fork of a decision reads its labels' logits there.
-                        if let Role::Fork { labels, .. } = &a.role {
-                            let wanted = self.samplers.len() as u32 - 1;
-                            self.score_pairs.extend(labels.iter().map(|t| (wanted, *t)));
-                        }
-                    }
-                }
-                PartKind::Window => {
-                    has_generation = !drafts_only;
-                    if !drafts_only {
-                        counters.window_rows += 1;
-                        counters.draft_rows += u64::from(part.rows - 1);
-                    }
-                    let newest = a.tokens.len() - 1;
-                    // A window with drafts leaves recurrent state alone until
-                    // the next step commits the rows that were accepted.
-                    writer
-                        .segment(part.slot, first_cell, part.rows, part.rows == 1)
-                        .map_err(full)?;
-                    if let Some(d) = own {
-                        // The draft rows' tokens below are placeholders: the
-                        // model's drafter makes them.
-                        writer.model_drafts(d as u32 + 1).map_err(full)?;
-                        let links = part.rows as usize - 1;
-                        let by_bars = self.drafters[d].kind.ends_chains_by_bars();
-                        let needs: &[f32] = if by_bars { &a.model_needs } else { &[] };
-                        self.bars.extend(needs.iter().take(links));
-                        self.bars.resize(self.bars.len() + links - links.min(needs.len()), 0.0);
-                        if by_bars {
-                            bars_of.get_or_insert(d);
-                        }
-                    }
-                    // A link of the chain picks with the sampler row of the
-                    // row that verifies it, made as the first of the window:
-                    // without a mask for the drafts before it, which are not
-                    // known yet. The round verifies them with their masks.
-                    let known: &[u32] = if own.is_some() { &[] } else { &a.draft };
-                    for k in 0..part.rows as usize {
-                        let row = a.sampler.row(
-                            first_cell + k as u32,
-                            &a.tokens,
-                            a.prompt_len as usize,
-                            known,
-                            k.min(known.len()),
-                            &mut self.step_rows,
-                        );
-                        self.samplers.push(row);
-                    }
-                    writer
-                        .row_at(
-                            Row {
-                                slot: part.slot,
-                                position: first_cell,
-                                token: a.tokens[newest],
-                                context: self.spec.reduce(a.states[newest], first_cell),
-                            },
-                            a.spans.rotary(first_cell),
-                        )
-                        .map_err(full)?;
-                    // The contexts of the drafts follow from the drafts
-                    // themselves, as they will once they are accepted.
-                    self.scratch_tokens.clear();
-                    self.scratch_tokens
-                        .extend_from_slice(&a.tokens[a.tokens.len().saturating_sub(window)..]);
-                    let mut state = a.states[newest];
-                    for (k, &draft) in a.draft.iter().enumerate() {
-                        self.scratch_tokens.push(draft);
-                        state = self.spec.advance(state, &self.scratch_tokens);
-                        let position = first_cell + 1 + k as u32;
-                        writer
-                            .row_at(
-                                Row {
-                                    slot: part.slot,
-                                    position,
-                                    token: draft,
-                                    context: self.spec.reduce(state, position),
-                                },
-                                a.spans.rotary(position),
-                            )
-                            .map_err(full)?;
-                    }
-                    // Every row of a window is picked, in one run with the
-                    // windows before it.
-                    match self.runs.last_mut() {
-                        Some((first, count)) if *first + *count == row_index => *count += part.rows,
-                        _ => self.runs.push((row_index, part.rows)),
-                    }
-                    // What each draft row is worth: the chance that the
-                    // drafts up to its own are right, times what a token
-                    // costs.
-                    // Before the step has a price nothing is known of it.
-                    if !drafts_only && part.rows > 1 && self.drafting.token_ms > 0.0 {
-                        let chances = if a.model_drafter.is_some() {
-                            &a.model_chances
-                        } else {
-                            &a.ngram_chances
-                        };
-                        self.worth.resize(row_index as usize + 1, 0.0);
-                        let mut reach = 1.0;
-                        for k in 0..part.rows as usize - 1 {
-                            reach *= chances.get(k).copied().unwrap_or(0.0);
-                            self.worth.push((reach * self.drafting.token_ms) as f32);
-                        }
-                    }
-                }
-            }
-            row_index += part.rows;
+            writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
         }
+        // The rows of the images among them come from the store, through the stage.
+        if let Some(first) = a.spans.from(first_cell) {
+            let end = first_cell + part.rows;
+            for span in a.spans.spans()[first..].iter() {
+                if span.first >= end {
+                    break;
+                }
+                let (lo, hi) = (span.first.max(first_cell), span.end().min(end));
+                // A paused step's own rows first: the store may have let them go meanwhile.
+                let held = self.paused_images.iter().find(|(n, _)| *n == span.image.name);
+                let rows = match held {
+                    Some((_, rows)) => Some(rows.clone()),
+                    None => self.images.get(&span.image.name),
+                };
+                let Some(rows) = rows else {
+                    return Err(format!(
+                        "the rows of an image of request {} are not in the store",
+                        a.id
+                    ));
+                };
+                self.image_runs.push(ImageRun {
+                    row: written.rows + (lo - first_cell),
+                    rows: hi - lo,
+                    stage: written.staged,
+                });
+                self.staged.push((rows, lo - span.first, hi - lo));
+                written.staged += hi - lo;
+            }
+        }
+        if completes {
+            self.runs.push((written.rows + part.rows - 1, 1));
+            let row = a.sampler.row(
+                first_cell + part.rows - 1,
+                &a.tokens,
+                a.prompt_len as usize,
+                &[],
+                0,
+                &mut self.step_rows,
+            );
+            self.samplers.push(row);
+            // A fork of a decision reads its labels' logits there.
+            if let Role::Fork { labels, .. } = &a.role {
+                let wanted = self.samplers.len() as u32 - 1;
+                self.score_pairs.extend(labels.iter().map(|t| (wanted, *t)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of `part`, a sequence's window: its newest token and its drafts, which the
+    /// model's drafter `own` makes where there is one (a step that only drafts), each row
+    /// picked, and what each draft row is worth.
+    fn write_window(
+        &mut self,
+        writer: &mut RecordWriter<'_>,
+        part: StepPart,
+        own: Option<usize>,
+        drafts_only: bool,
+        written: &mut Written,
+    ) -> Result<(), String> {
+        written.generation = !drafts_only;
         if !drafts_only {
-            counters.rows += u64::from(row_index);
+            self.stats.counters.window_rows += 1;
+            self.stats.counters.draft_rows += u64::from(part.rows - 1);
         }
-        if has_prompt && has_generation {
-            counters.mixed_steps += 1;
+        let a = self.slots[part.slot as usize].as_mut().expect("running");
+        let first_cell = part.from as u32;
+        let newest = a.tokens.len() - 1;
+        // A window with drafts leaves recurrent state alone until the next step commits the
+        // rows that were accepted.
+        writer.segment(part.slot, first_cell, part.rows, part.rows == 1).map_err(full)?;
+        if let Some(d) = own {
+            // The draft rows' tokens below are placeholders: the model's drafter makes them.
+            writer.model_drafts(d as u32 + 1).map_err(full)?;
+            let links = part.rows as usize - 1;
+            let by_bars = self.drafters[d].kind.ends_chains_by_bars();
+            let needs: &[f32] = if by_bars { &a.model_needs } else { &[] };
+            self.bars.extend(needs.iter().take(links));
+            self.bars.resize(self.bars.len() + links - links.min(needs.len()), 0.0);
+            if by_bars {
+                written.bars_of.get_or_insert(d);
+            }
         }
+        // A link of the chain picks with the sampler row of the row that verifies it, made as
+        // the first of the window: without a mask for the drafts before it, which are not
+        // known yet. The round verifies them with their masks.
+        let known: &[u32] = if own.is_some() { &[] } else { &a.draft };
+        for k in 0..part.rows as usize {
+            let row = a.sampler.row(
+                first_cell + k as u32,
+                &a.tokens,
+                a.prompt_len as usize,
+                known,
+                k.min(known.len()),
+                &mut self.step_rows,
+            );
+            self.samplers.push(row);
+        }
+        let row = Row {
+            slot: part.slot,
+            position: first_cell,
+            token: a.tokens[newest],
+            context: self.spec.reduce(a.states[newest], first_cell),
+        };
+        writer.row_at(row, a.spans.rotary(first_cell)).map_err(full)?;
+        // The contexts of the drafts follow from the drafts themselves, as they will once they
+        // are accepted.
+        let window = self.spec.window.max(1) as usize;
+        self.scratch_tokens.clear();
+        self.scratch_tokens.extend_from_slice(&a.tokens[a.tokens.len().saturating_sub(window)..]);
+        let mut state = a.states[newest];
+        for (k, &draft) in a.draft.iter().enumerate() {
+            self.scratch_tokens.push(draft);
+            state = self.spec.advance(state, &self.scratch_tokens);
+            let position = first_cell + 1 + k as u32;
+            let row = Row {
+                slot: part.slot,
+                position,
+                token: draft,
+                context: self.spec.reduce(state, position),
+            };
+            writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
+        }
+        // Every row of a window is picked, in one run with the windows before it.
+        let row_index = written.rows;
+        match self.runs.last_mut() {
+            Some((first, count)) if *first + *count == row_index => *count += part.rows,
+            _ => self.runs.push((row_index, part.rows)),
+        }
+        // What each draft row is worth: the chance that the drafts up to its own are right,
+        // times what a token costs. Before the step has a price nothing is known of it.
+        if !drafts_only && part.rows > 1 && self.drafting.token_ms > 0.0 {
+            let chances =
+                if a.model_drafter.is_some() { &a.model_chances } else { &a.ngram_chances };
+            self.worth.resize(row_index as usize + 1, 0.0);
+            let mut reach = 1.0;
+            for k in 0..part.rows as usize - 1 {
+                reach *= chances.get(k).copied().unwrap_or(0.0);
+                self.worth.push((reach * self.drafting.token_ms) as f32);
+            }
+        }
+        Ok(())
+    }
+
+    /// How the wanted rows are picked: their runs, the corrections and masks their samplers
+    /// name, the samplers, and the logits a decision reads.
+    fn write_picks(&mut self, writer: &mut RecordWriter<'_>) -> Result<(), String> {
         writer.runs(&self.runs).map_err(full)?;
         writer.corrections(&self.step_rows.entries).map_err(full)?;
         writer.masks(&self.step_rows.masks, self.mask_words).map_err(full)?;
@@ -512,10 +566,20 @@ impl Conductor {
         if !self.score_pairs.is_empty() {
             writer.scores(&self.score_pairs).map_err(full)?;
         }
+        Ok(())
+    }
+
+    /// The commit of the step before's windows, the page-table changes since the devices last
+    /// saw the tables, and the pages the pool freed.
+    fn write_pages(
+        &mut self,
+        writer: &mut RecordWriter<'_>,
+        drafts_only: bool,
+    ) -> Result<(), String> {
         writer.commits(&self.commits).map_err(full)?;
         if drafts_only {
-            // The devices commit these with this record: the round's must not
-            // carry them again.
+            // The devices commit these with this record: the round's must not carry them
+            // again.
             self.commits.clear();
         }
         // Page-table changes since the devices last saw the tables.
@@ -542,27 +606,47 @@ impl Conductor {
             .map_err(full)?;
         self.freed.clear();
         self.pool.take_freed(record::FREED_PER_RECORD, &mut self.freed);
-        writer.freed(&self.freed).map_err(full)?;
-        if let Some(d) = bars_of {
+        writer.freed(&self.freed).map_err(full)
+    }
+
+    /// What the rows carry besides their tokens: the draft bars of the windows whose drafts
+    /// the model's drafter makes, what each row is worth, and where the rows of images lie in
+    /// the stage.
+    fn write_row_notes(
+        &mut self,
+        writer: &mut RecordWriter<'_>,
+        written: &Written,
+    ) -> Result<(), String> {
+        if let Some(d) = written.bars_of {
             writer.draft_bars(&self.drafting.confidences[d].chances(), &self.bars).map_err(full)?;
         }
         if !self.worth.is_empty() {
-            self.worth.resize(row_index as usize, 0.0);
+            self.worth.resize(written.rows as usize, 0.0);
             writer.row_worth(&self.worth).map_err(full)?;
         }
         if !self.image_runs.is_empty() {
             writer.images(&self.image_runs).map_err(full)?;
         }
-        if let Some(cache) = &mut self.cache {
-            // The checks of a sequence run in a step with rows of it, not in one that only
-            // drafts (#291).
-            let parts = &self.parts;
-            let has_rows_of = |slot: u32| !drafts_only && parts.iter().any(|p| p.slot == slot);
-            let checks = if resuming { Checks::Resumed } else { Checks::Step(&has_rows_of) };
-            cache.write_copies(&mut writer, checks).map_err(full)?;
-        }
-        let used = writer.finish().map_err(full)?;
-        self.fill_stage();
-        Ok(used)
+        Ok(())
     }
+}
+
+/// Where the write of a step record has got ([`Conductor::write_record`]).
+#[derive(Default)]
+struct Written {
+    /// The rows written so far: the index of the next.
+    rows: u32,
+    /// The rows of the image stage taken so far.
+    staged: u32,
+    /// Whether the step reads a prompt, and whether it generates.
+    prompt: bool,
+    generation: bool,
+    /// The drafter whose table of chances the bars are read with: the first that ends chains
+    /// by them (a model has one MTP block at most).
+    bars_of: Option<usize>,
+}
+
+/// The error of a record that does not fit its buffer.
+fn full(e: record::RecordFull) -> String {
+    format!("{e}")
 }
