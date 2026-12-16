@@ -179,3 +179,53 @@ pages in VRAM, so the far K/V's rules are not met there. A short request (55 tok
 the cache) after the repeat of 89 814 tokens took 44 s: the experts it missed came from the
 drive at a median of 259 ms a read (47 ms an hour before, load 28 from other builds); after the
 repeats of 32k it took 2 to 8 s, as on main.
+
+## Resident memory past `--ram`: the n-gram table's read buffers (2026-12-15, #343)
+
+The 35B (UD-Q4_K_XL) on the RTX 4070 alone, `--devices 0 --context 131072 --ram 10G`, under
+`quiet.sh shared` with other lanes' builds beside it (load 17 to 60; the machine's swap took what
+the process did not touch). Two rounds of prompts of about 4K, 16K, 32K, 64K and 124K tokens of
+repository text, each followed by a follow-up turn, 48 tokens written. `/proc/<pid>/status`
+and `smaps_rollup` every second (`/var/tmp/ares-regress/tools/sample.py`), `smaps` at the end.
+`--ram 16G` as the brief named it left the machine below 3 GiB available at load beside the other
+lanes, so 10G.
+
+| Build | Peak anonymous + swap | Peak file pages | Shared | Locked (`VmLck`) | Anonymous outside the tier's mappings at the end (resident + swap) |
+| --- | --- | --- | --- | --- | --- |
+| c8eaf754 | 12.1 GiB | 0.77 GiB (at load) | 0.24 GiB | 0 | 2.1 GiB |
+| main fc3b54d5 | 13.9 GiB | 0.72 GiB (at load) | 0.31 GiB | 0 | 3.8 GiB |
+| branch 1e4349ec | 10.4 GiB | 0.53 GiB (at load) | 0.24 GiB | 0 | (the model was down at the end) |
+
+- **What grew.** The page-locked memory the books count lies in a few mappings of a GiB and
+  more (9.8 to 9.9 GiB resident; the driver's `cuMemHostRegister` does not show in `VmLck`).
+  Beside them, mappings of up to 64 MiB and a few of a few hundred MiB: the allocator's.
+  At the end of the runs they held 2.1 GiB on c8eaf754 and 3.8 GiB on main, mostly in swap.
+- **Whose.** A gather of the n-gram table's rows submitted every read at once, each with a
+  buffer of 4 KiB (a row of 136 bytes, read directly), and the reader's pool kept every buffer it
+  had made. A pass of 32 768 tokens asks for 524 288 rows: 2 GiB. c8eaf754 had one such gather a
+  pass; main reads the next pass's rows while a pass computes (#335), with up to two reads ahead
+  and those given up still coming back, so up to three or more at once. The anonymous memory rose
+  by 2 GiB at the start of the 64K prompt on main at `--ram 10G` (the first pass of 32 768 rows).
+- **The fix** (`RowReader`, `READ_WINDOW`): the reads at the reader hold at most 16 MiB of
+  buffers over all gathers, a given-up gather submits nothing more, and the engine's required
+  memory counts the cache, the window and the rows of the widest step's gathers, its own and
+  two read ahead (about 330 MiB for a pass of 32 768 rows; the run above counted four, 0.43
+  GiB).
+- File-backed pages stayed below 0.8 GiB here (this machine has 20 to 25 GiB available beside
+  other work); on a machine with RAM to spare the kernel can keep more of the model's mapped file
+  pages, which `/metrics` now splits out (`ares_process_resident_bytes{kind="file"}`).
+- c8eaf754 failed four requests of its second round with 507 (K and V beyond VRAM found no room
+  with the tier as small as it went), which later commits fixed; its numbers cover fewer prompts.
+
+Prompt rates of the first round (tokens a second, 4K / 16K / 32K / 64K / 124K): c8eaf754 469 /
+1228 / 1418 / 1152 / 947; main 369 / 903 / 1274 / 1316 / 1299; branch 482 / 1228 / 1457 / 1344 / 1902. Not an A/B:
+one run each, under shared load.
+- **On the branch** the anonymous memory and what was in swap stayed within 0.4 GiB of the
+  limit throughout (the driver's and the server's own allocations beside the books). Its second
+  round's 64K follow-up ended with `500 internal engine error: device 0: the checkpoint places
+  of the step: the RAM limit of 10.00 GiB has no room for 63.1 MiB more of checkpoints` (tier
+  8.21 GiB, K/V beyond VRAM 1.29 GiB, of which the prompt cache's 951 MiB), and the engine failed:
+  `Cache::fit_saves` can stop short (it never drops a save whose place a restore of the same
+  step uses, and stops when no other is left), and `hold_places` then fails the engine where a
+  request should end. That path is older than the branch; the 0.43 GiB the books now count for the
+  n-gram feed left the tier that much smaller. Not fixed here.
