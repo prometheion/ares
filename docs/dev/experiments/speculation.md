@@ -422,3 +422,46 @@ The 27B UD-Q4_K_S at the production settings (both cards, tensor split, `--paral
 measured the drafter for its models directory, left out): "loaded in" 16.4 and 16.8 s against 16.6, `/health` after
 18.7 and 19.5 s against 19.4, the prices the same to 0.4 ms (1 row 24.7 and 24.9 against 24.8, 16 rows 43.2 to 43.5), 2.1 s
 of measuring against 2.2 (the branch counts the 52 steps of the measurement, main the warm-up's first three as well).
+
+## DFlash for several sequences at once, measured (2026-12-16)
+
+The drafter has a ring per slot and drafts for every window in one pass (`architecture/speculation.md`,
+"Several sequences at once"). Both models were measured on both cards (`--devices 0,1 --parallel 4
+--ram 8G --context 32768`) with the DFlash2 drafter beside the head:
+
+- the 35B `UD-Q4_K_XL` with RadixArk's drafter in BF16;
+- Flash-Next `IQ2_XS` with its drafter in Q8_0.
+
+Each item sends 1, 2 or 4 requests at once (greedy, thinking off, 256 tokens each, four prompts: two
+German, one English, one code), with drafts or with `"draft": false` on the same server.
+
+- The items run interleaved (1 on, 1 off, 2 on, 2 off, 4 on, 4 off, then back), two rounds each.
+- A warm-up of four requests with and without drafts runs first and is not counted.
+- `quiet.sh exclusive`, 07:28-07:38, load 0.0 and 6.3 at the starts.
+
+The figures below are tokens per second over all requests (first request to last token), mean of four
+runs:
+
+| Requests at once | 35B without | 35B with DFlash | Flash-Next without | Flash-Next with DFlash |
+| --- | --- | --- | --- | --- |
+| 1 | 88.2 | 103.8 (+18 %) | 48.1 | 82.4 (+71 %) |
+| 2 | 135.6 | 153.4 (+13 %) | 59.8 | 75.3 (+26 %) |
+| 4 | 186.8 | 183.9 (-2 %) | 46.4 | 49.2 (+6 %) |
+
+- **The 35B gains with two sequences, and four come out even.** Its aggregate grows with the requests
+  with and without drafts. At four, one run with drafts measured 163.8 (the other three 186.9 to
+  192.9), and the drafts' pass and the wider verify use the step's room that four sequences already
+  fill.
+- **Flash-Next gains at every count, and most at one.** Its runs with drafts at one request rose from
+  38.4 to 128.3 tok/s while the policy learned. Its aggregate hardly grows with the requests: each
+  step reads more distinct experts (the cards hold a fifth of them), so the step is bound by the
+  experts it reads, and the drafts' longer steps cost little beside them.
+- **No texts were compared here.** On this setup two runs without drafts at the same count already
+  differ (the CPU serves misses). The GPU test `several_sequences_in_one_pass_draft_what_each_drafts_alone`
+  compares the drafts.
+- **A first round without the warm-up** (06:50-06:56, one run an item) was dominated by the warm-up:
+  the 35B at one request without drafts measured 69.6 first and 88.3 last. It is not counted.
+
+Nothing here is a speed change. Main already drafted for several sequences in one pass, so nothing
+was switched on or off.
+

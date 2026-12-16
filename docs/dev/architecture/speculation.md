@@ -532,6 +532,9 @@ pass multiplies on the tile kernels, whose sums run in another order; a differen
 last bit can turn an activation's rounding to 8 bits and move the next product by one step of them.
 With four windows of three rows, three windows were 1e-6 apart and the fourth 4.3e-3 at the most,
 all with the same drafts; the test asks for a percent there, as of the device against the reference.
+On both cards the 35B's drafts gained 18 % at one request, 13 % at two and nothing at four, and
+Flash-Next's 71 %, 26 % and 6 %
+([measured](../experiments/speculation.md#dflash-for-several-sequences-at-once-measured-2026-12-16)).
 
 **Not built:**
 
