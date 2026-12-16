@@ -25,7 +25,10 @@ measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier
 RAM slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`). A
 slot's worth comes from its rank in the plan of its layer: the layer's share of the heat times
 the experts the layer picks a step, as the steps measured them. So the reach does not move with
-what the tier gave up. Until the cache's worth is measured, the tier holds all it can use.
+what the tier gave up. Until the cache's worth is measured, the tier holds all it can use. The
+weighing runs at the end of a step after the devices have ended it, and the books' claim of the
+machine is made outside the feed lock: the machine follows the tier on the thread that ended
+the step, and the tier's hook takes the feed lock to give pieces up (#374).
 
 **How the prompt cache gives way.**
 

@@ -256,6 +256,38 @@ impl<B: MixtureGpu> Exit<B> {
     }
 }
 
+thread_local! {
+    /// How many feed locks this thread holds through [`Flow::lock_feed`].
+    static FEED_LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The feed lock held, which remembers on the thread whether it holds the lock: a thread
+/// that took it again would wait for itself forever (`std::sync::Mutex` is not reentrant;
+/// #374). Derefs to the [`Feed`] the guard keeps.
+pub(super) struct FeedGuard<'a, B: MixtureGpu = Cuda> {
+    feed: MutexGuard<'a, Feed<B>>,
+}
+
+impl<B: MixtureGpu> std::ops::Deref for FeedGuard<'_, B> {
+    type Target = Feed<B>;
+
+    fn deref(&self) -> &Feed<B> {
+        &self.feed
+    }
+}
+
+impl<B: MixtureGpu> std::ops::DerefMut for FeedGuard<'_, B> {
+    fn deref_mut(&mut self) -> &mut Feed<B> {
+        &mut self.feed
+    }
+}
+
+impl<B: MixtureGpu> Drop for FeedGuard<'_, B> {
+    fn drop(&mut self) {
+        FEED_LOCKS.with(|locks| locks.set(locks.get().saturating_sub(1)));
+    }
+}
+
 impl<B: MixtureGpu> Flow<B> {
     /// The flow of `parts` parts over `feed` and `ngram`: no step runs on VRAM the
     /// expert slots lend and none is read layer by layer (the runtime says where its
@@ -344,8 +376,15 @@ impl<B: MixtureGpu> Flow<B> {
 
     /// The store, once no other thread holds it: for work that needs it. The threads
     /// that only serve it ([`Flow::pump`]) leave it to this one meanwhile.
-    pub(super) fn lock_feed(&self) -> MutexGuard<'_, Feed<B>> {
-        self.feed.lock()
+    pub(super) fn lock_feed(&self) -> FeedGuard<'_, B> {
+        let held = FEED_LOCKS.with(|locks| locks.get());
+        debug_assert_eq!(
+            held, 0,
+            "the feed lock is taken again on the thread that holds it: it would wait for itself"
+        );
+        let feed = self.feed.lock();
+        FEED_LOCKS.with(|locks| locks.set(held + 1));
+        FeedGuard { feed }
     }
 
     /// The tier of experts in RAM follows `allowance`, the bytes it may hold.
@@ -855,16 +894,20 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Every [`WEIGH_EVERY`] steps, the tier of experts weighs its RAM slots against what a
-    /// byte of the prompt cache spares (#211, `ExpertStore::ram_reach`): the books hold it to
-    /// the slots worth more, and it gives what is above that back at once. The prompt cache
-    /// takes the room; it still gives way first when required memory needs room.
-    fn weigh_ram(&self, feed: &mut Feed<B>) -> Result<(), ModelError> {
+    /// Whether this step is a step on which the tier of experts weighs its RAM slots (#211):
+    /// every [`WEIGH_EVERY`] steps.
+    fn weigh_due(&self) -> bool {
         if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < WEIGH_EVERY {
-            return Ok(());
+            return false;
         }
         self.worth_steps.store(0, Ordering::Release);
-        self.ram.set_experts_worth(feed.store.ram_reach(self.ram.cache_worth()));
+        true
+    }
+
+    /// The tier of experts gives what is above its allowance back at once, after the books
+    /// took what its RAM slots are worth ([`PinnedRam::set_experts_worth`]). Called under the
+    /// feed lock, with no claim of the machine in it.
+    fn shrink_to_allowance(&self, feed: &mut Feed<B>) -> Result<(), ModelError> {
         let allowance = self.ram.experts_allowance();
         if feed.store.ram_bytes().0 > allowance {
             feed.store.set_ram_target(allowance);
@@ -895,7 +938,20 @@ impl<B: MixtureGpu> Flow<B> {
                     feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 }
                 feed.end_step()?;
-                self.weigh_ram(&mut feed)?;
+                // Every [`WEIGH_EVERY`] steps the tier of experts weighs its RAM slots
+                // against what a byte of the prompt cache spares (#211): the books hold it
+                // to the slots worth more, and it gives what is above that back at once. The
+                // prompt cache takes the room; it still gives way first when required memory
+                // needs room. The books' claim of the machine is made outside the feed lock:
+                // it follows the tier on this thread, and the tier's hook takes the feed lock
+                // (#374).
+                if self.weigh_due() {
+                    let reach = feed.store.ram_reach(self.ram.cache_worth());
+                    drop(feed);
+                    self.ram.set_experts_worth(reach);
+                    feed = self.lock_feed();
+                    self.shrink_to_allowance(&mut feed)?;
+                }
                 // What the tier gave up at the end of this step is unlocked
                 // here, where every device has ended the step and none has
                 // begun the next.
