@@ -396,7 +396,10 @@ layer and neither the share nor the shared expert is given (`Spread::Tensor` wit
 or `Spread::Auto`), the placement times both roles on the cards at hand. More than two devices
 are timed the same way, and by default with a third choice beside the two: the split by layers
 (`Spread::Auto` with three or more devices puts them on every layer only when the trial finds
-that faster). The workers then share the recurrent heads the mixer leaves by their reads'
+that faster). Two devices are not timed against it: on the two cards here the split by layers ran
+the 35B 12 to 26 % faster in decode, but the trial's decode step on every layer was 40 % below a
+session's and it kept every layer ([experiments/two-cards.md](../experiments/two-cards.md)).
+The workers then share the recurrent heads the mixer leaves by their reads'
 speeds (`placement.rs` `worker_shares`, in 64ths), and the first worker computes the shared
 expert in the first role:
 
