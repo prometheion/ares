@@ -2255,6 +2255,34 @@ lost in what a wide step's order of sums changes, as is what f16 K and V change,
 moves the text's likelihood measurably. Greedy from 524 416 tokens: A and B part at token 6, A
 and C at token 0.
 
+**The logits without run noise** (after the branch's review: the comparison above cannot tell
+an effect below the run's own noise). The same three settings read in steps of 8 rows, which
+give the same bits from run to run (A twice on prose at 128K: KL 0, the same 64 greedy tokens),
+`--ram-gib 4` for prose and 12 for code and German, 16 probed steps of 8 rows at the depth, 64
+greedy tokens; the shared lock, loads 1.0 to 1.3 (A prose 10, A2 4.5, B German 4.7). Each pass to
+128K held the GPU 7 to 16 minutes; code to 128K at `--ram-gib 4` did not finish in a hold of 30
+minutes (its misses), so code ran to 64K too and then to 128K at 12 GiB. "B against C" is the
+paired difference KL(A,B) - KL(A,C) over the rows, with its standard error, and the ratio of the
+means with a bootstrap 95 % interval (20 000 resamples of the rows):
+
+| Text, depth | A against B (keys): KL mean / median / p90 | top-1 | NLL B - A | A against C (K and V): KL mean / median / p90 | top-1 | NLL C - A | B against C | Ratio (95 %) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| prose, 131 072 | 0.0274 / 0.0154 / 0.075 | 91.4 % | +0.007 +- 0.022 | 0.0267 / 0.0130 / 0.068 | 95.3 % | -0.011 +- 0.027 | +0.0007 +- 0.0023 | 1.03 (0.87-1.22) |
+| code, 65 536 | 0.0059 / 0.0001 / 0.008 | 98.4 % | +0.034 +- 0.026 | 0.0039 / 0.00003 / 0.014 | 97.7 % | -0.004 +- 0.013 | +0.0020 +- 0.0027 | 1.51 (0.63-3.29) |
+| code, 131 072 | 0.0045 / 0.0002 / 0.017 | 96.9 % | -0.014 +- 0.009 | 0.0057 / 0.0001 / 0.016 | 96.9 % | -0.017 +- 0.009 | -0.0013 +- 0.0007 | 0.78 (0.60-1.00) |
+| German, 131 072 | 0.0113 / 0.0049 / 0.027 | 93.0 % | +0.035 +- 0.019 | 0.0152 / 0.0063 / 0.032 | 92.2 % | -0.013 +- 0.045 | -0.0039 +- 0.0023 | 0.74 (0.55-1.01) |
+
+Top-1 against A, the rows where only B or only C differs: prose 7 and 2, code 1 and 2 (64K), 2
+and 2 (128K), German 3 and 4; over the four 486 of 512 rows (B) against 489 (C). Greedy parts
+from A: prose B at token 23, C at 1; code at 64K neither in 64 tokens, at 128K both at 13; German
+B at 22, C at 6. The picks of these runs (A): a whole block swapped in 118, 73, 85 and 135 rows of
+640 (18.4, 11.4, 13.3, 21.1 %), every one within 3 ranks of the edge, gaps up to 3.2e-4
+(relative); coarse index 100 % as below. So at 128K what f16 keys change in the logits equals what
+f16 K and V change, within the measurement: the means are 1.03, 0.78 and 0.74 times it (0.91
+times over the three texts), but no interval excludes either side, and prose's top-1 leans
+against f16 keys (7 rows to 2). At 384K and 512K only the wide runs above exist, whose noise
+hides the difference (there the point estimates lean the other way: 1.2 times).
+
 **Decode at depth and the drafts, through the server** (`ares --devices 0 --ram 14G --context
 532480 --parallel 1 --keys f32|f16`, release build of the branch, every start from the same usage
 profile of the experts; two requests of the prose, 131 072 tokens and then 524 288 (the prompt
@@ -2287,13 +2315,17 @@ The agent replay (`tools/agent-replay.py`, its prompt growing to about 76K) was 
 the keys take 93 MiB as f32 and 46 as f16, which spares their scores about 0.1 ms of a step of
 about 13 ms and gives 23 expert slots, below the replay's spread from run to run.
 
-**The decision**, by the owner's rule: only near ties flip (every swapped block within ranks 508
-to 516, gaps up to 2.4e-4); f16 keys move the logits no more than f16 against q8 K and V do (KL
-0.034, 0.024, 0.021 against 0.035, 0.020, 0.017, both at the level of two runs of one setting),
-and the text's likelihood not measurably; the drafts were accepted alike. The server serves f16
-(`plan::SERVED_KEYS`, `--keys f32` stays); the engine's own `mixture::Options` keep f32, the
-reference's definition its GPU tests compare with, and the dense pipeline keeps f32. The VRAM
-spared: 0.61 MiB per 1000 cells, 325 MiB at 532 480 cells, 160 expert slots on the RTX 4070.
+**The decision**, by the owner's rule: only near ties flip (every swapped block within 3 ranks
+of the edge, gaps up to 3.2e-4) and the drafts were accepted alike; but "no larger than q8
+against f16 K and V" is not shown: at 128K the two are equal within the measurement (ratios 1.03,
+0.78, 0.74; 0.91 over the texts), at 64K on code 1.5 with an interval of 0.6 to 3.3, and deeper
+only the noisy wide runs exist. A first version of this section read the wide runs as meeting the
+rule; the review asked for the comparison without run noise, above. The server therefore keeps
+f32 where `--keys` names none (`plan::SERVED_KEYS`), `--keys f16` serves the faster format (3 to
+5 % at 128K, 10 to 13 % at 512K, 325 MiB of VRAM at 532 480 cells, 160 expert slots on the RTX
+4070), and the default is the owner's call on these numbers; switching it is that one constant.
+The engine's own `mixture::Options` keep f32, and the dense pipeline keeps f32. Flash-Next was
+not measured.
 
 **The coarse index** (#333's plan: a run of 16 blocks keeps the per-dimension minimum and maximum
 of its keys; a run whose bound, the sum over heads of relu(sum over d of max(q_d min_d, q_d
