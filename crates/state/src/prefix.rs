@@ -390,6 +390,10 @@ pub struct PrefixIndex {
     leaves: BTreeSet<(Priority, u64, ChainHash)>,
     /// Pages that are being computed.
     computing: HashMap<ChainHash, Owner>,
+    /// For a hash the index holds no page of, the entries and tails it holds under it: the
+    /// first pages of texts under their roots, and pages that entered before the page they
+    /// follow, which counts them as its children when it enters (#260).
+    unattached: HashMap<ChainHash, u32>,
     /// How many entries and tails carry a checkpoint.
     pub(crate) checkpoints: usize,
     pub(crate) clock: u64,
@@ -730,16 +734,54 @@ impl PrefixIndex {
                 entry.children += 1;
                 entry.depth
             }
-            None => 0,
+            None => {
+                *self.unattached.entry(parent).or_default() += 1;
+                0
+            }
         }
     }
 
     fn detach(&mut self, parent: ChainHash) {
-        if let Some(entry) = self.entries.get_mut(&parent) {
-            entry.children -= 1;
-            if entry.children == 0 {
-                self.leaves.insert((entry.class, entry.last_used, parent));
+        match self.entries.get_mut(&parent) {
+            Some(entry) => {
+                entry.children -= 1;
+                if entry.children == 0 {
+                    self.leaves.insert((entry.class, entry.last_used, parent));
+                }
             }
+            None => {
+                if let Some(count) = self.unattached.get_mut(&parent) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.unattached.remove(&parent);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The entry `hash`, which has just entered, takes the entries and tails that entered
+    /// under it before it as its children, and the depths of the entries below it count from
+    /// its own (#260). A run from the drive or from RAM enters in order and ends at a page
+    /// whose parent has left the index; this keeps the index whole for any caller.
+    fn adopt(&mut self, hash: ChainHash) {
+        let Some(children) = self.unattached.remove(&hash) else { return };
+        let entry = self.entries.get_mut(&hash).expect("the entry has just entered");
+        entry.children = children;
+        self.leaves.remove(&(entry.class, entry.last_used, hash));
+        // Down the tree, a level at a time: rare, so one look at every entry per level.
+        let mut level = vec![(hash, entry.depth)];
+        while !level.is_empty() {
+            let below: Vec<(ChainHash, u32)> = self
+                .entries
+                .iter_mut()
+                .filter_map(|(child, entry)| {
+                    let (_, depth) = level.iter().find(|(parent, _)| *parent == entry.parent)?;
+                    entry.depth = depth + 1;
+                    Some((*child, entry.depth))
+                })
+                .collect();
+            level = below;
         }
     }
 
@@ -807,6 +849,7 @@ impl PrefixIndex {
             },
         );
         self.leaves.insert((class, self.clock, hash));
+        self.adopt(hash);
         // The text went on past the tails that this page begins with.
         if let Some(tails) = self.tails.get_mut(&parent) {
             for tail in tails.iter_mut().filter(|tail| tokens.starts_with(&tail.tokens)) {
@@ -1244,6 +1287,7 @@ impl PrefixIndex {
     pub fn clear(&mut self, pool: &mut PagePool) -> Vec<CheckpointId> {
         self.leaves.clear();
         self.tail_prior.clear();
+        self.unattached.clear();
         self.checkpoints = 0;
         let mut checkpoints = Vec::new();
         for (_, entry) in self.entries.drain() {
@@ -1972,5 +2016,51 @@ mod tests {
         assert_eq!(index.evictable(&pool), 2);
         index.clear(&mut pool);
         assert_eq!(pool.free_pages(), 32);
+    }
+
+    /// #260: a page that enters the index after a page or a tail that follows it (a run from
+    /// the drive or from RAM whose page before had left the index and came back later) counts
+    /// them as its children, and the depths below it count from its own. Until 2026-12-16 it
+    /// counted none: it was a leaf that could go while its followers lived, the follower that
+    /// went first took its count below zero ("attempt to subtract with overflow" in `detach`,
+    /// a wrap in a release build that kept the page for good), and the follower's depth stayed
+    /// that of a first page, above its parent's (the subtraction of `checkpoint_nodes`).
+    #[test]
+    fn a_page_that_enters_after_its_followers_counts_them_and_their_depths() {
+        let mut pool = PagePool::new(8, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"late");
+        let first = root.extend(&[1, 2, 3, 4]);
+        let second = first.extend(&[5, 6, 7, 8]);
+        let third = second.extend(&[9, 10, 11, 12]);
+        let fourth = third.extend(&[13, 14, 15, 16]);
+        // The index holds each page alone, as one from the drive.
+        let put = |index: &mut PrefixIndex, pool: &mut PagePool, parent, hash| {
+            let page = pool.alloc().unwrap();
+            assert!(index.insert(pool, parent, hash, page));
+            pool.release(page);
+        };
+        // The third and fourth pages and a tail after the second come before the second.
+        put(&mut index, &mut pool, second, third);
+        put(&mut index, &mut pool, third, fourth);
+        let tail = pool.alloc().unwrap();
+        assert!(index.insert_tail(&mut pool, second, &[5, 6], tail, Priority::NORMAL).is_none());
+        pool.release(tail);
+        put(&mut index, &mut pool, root, first);
+        put(&mut index, &mut pool, first, second);
+        let depth = |index: &PrefixIndex, hash| index.page(hash).map(|(_, _, depth)| depth);
+        assert_eq!(depth(&index, second), Some(2));
+        assert_eq!(depth(&index, third), Some(3), "the third page counts from the second");
+        assert_eq!(depth(&index, fourth), Some(4));
+        // Only leaves go: the fourth page, the tail, then each page above them.
+        let mut gone = Vec::new();
+        while let Some(evicted) = index.evict(&mut pool) {
+            gone.push(evicted.hash);
+        }
+        assert_eq!(gone.len(), 5, "every page and the tail went");
+        let at = |hash| gone.iter().position(|h| *h == hash).unwrap();
+        assert!(at(fourth) < at(third) && at(third) < at(second) && at(second) < at(first));
+        assert!(at(PrefixIndex::tail_hash(second, &[5, 6])) < at(second));
+        assert_eq!(pool.free_pages(), 8);
     }
 }
