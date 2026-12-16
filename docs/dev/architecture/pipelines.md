@@ -255,16 +255,23 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
   `dense/` until the mixture has its own shape table (step 10).
 - How the tensor split cuts Qwen4's stream mixers and indexer (Q10).
 - The mixture's tensor split over N devices (the owner: every split on as many cards as a
-  machine has). Built: one mixer and N-1 workers. The mixer takes its share of a recurrent
-  layer's key heads and the workers the rest in even shares. Experts are owned by a device index
-  (`Placement::owners`, the mixer's `peer_owners`), dealt by room or by a recorded routing. Who
-  gets which list and region comes from one place (`mixture/part/regions.rs`, host-tested for
-  three devices). Open:
-  - N=3 on a machine with three cards (two here; the kernels take three peers on one card);
-  - the roles trial over N (it times two; more are placed by their reads' speed, the workers'
-    shares even);
-  - a route per pair for the exchange (one route for all pairs today; [Devices](devices.md#several-devices));
-  - the default by measurement (the load puts no more than two devices on every layer unless
-    asked).
+  machine has). Built: one mixer and N-1 workers. The mixer takes its read speed's share of a
+  recurrent layer's key heads and the workers the rest by theirs (`placement::worker_shares`).
+  Experts are owned by a device index (`Placement::owners`, the mixer's `peer_owners`), dealt by
+  room or by a recorded routing. Who gets which list and region comes from one place
+  (`mixture/part/regions.rs`, host-tested for three and four devices). Each worker exchanges
+  with the mixer on the route of their pair (`TensorPlan::routes`). The roles trial times every
+  device's roles, and for three or more devices with nothing asked the split by layers beside
+  them; the load keeps what it finds faster ([Devices](devices.md#several-devices)). Open:
+  - N=3 on every layer on a machine with three cards. Two parts of one card cannot share every
+    layer (each waits for the other's kernels), so three devices on two cards run by layers;
+    every layer over three is tested on the host and in the kernels that take three peers on one
+    card.
+  - The default of two cards. On the two cards here the split by layers decodes 12 to 26 %
+    faster than every layer and reads an agent's next turn twice as fast; only a 121K prompt is
+    6 % slower ([experiments/two-cards.md](../experiments/two-cards.md)). The trial cannot see it:
+    its decode step on every layer is 40 % below a session's (no expert store, no graphs), so
+    timing the split by layers beside two devices kept every layer and stays out. Two cards
+    share every layer by default until the trial measures what a session runs.
 
 The dense pipeline's splits and the mixture's split by layers take N devices already.

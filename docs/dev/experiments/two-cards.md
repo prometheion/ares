@@ -353,3 +353,66 @@ The 27B Q4_K_S at the owner's settings (tensor split 0.625 / 0.375, context 262 
 branch before the 10 ms look 251.4 to 252.2; main 0c4fbb60 250.0 to 251.5, the branch with the room for plans 250.3 to
 251.5 (load 2.1 to 8.1). VRAM after the runs the same (11 457 and 10 095 MiB). The room for the
 attention plans (d90ede03) takes 869 and 808 KiB where it took 352 KiB on each card.
+
+## Qwen4 35B-A3B on the two cards: every layer against a range each (2026-12-16, branch `model/n-split`)
+
+*Measured* through the server on the RTX 4070 and the RTX 3060 with the P2P driver (UD-Q4_K_XL,
+`--devices 0,1 --context 131072 --ram 12G --parallel 1 --drafters none`, thinking off, every
+prompt with a new first line and an empty `--cache`; greedy, `ignore_eos`). One run each in
+three exclusive holds (00:35, 05:23, 06:30), A B A B, the load average at each start in
+brackets. `tensor` is `--split tensor` (its trial kept experts only on the RTX 3060 every time),
+`layers` is `--split layer`; `main` is fc3b54d5, the others the branch (a8c4132d); `auto` is a
+build that timed the split by layers beside the two roles on two cards too, with no `--split`.
+Prompt seconds, and decode tokens/s of 256 tokens written after it:
+
+| run (load) | 4K prompt | decode at 4K | 32K prompt | 121K prompt | decode at 121K |
+|---|---:|---:|---:|---:|---:|
+| tensor 1 (1.38) | 6.23 | 59.05 | 24.28 | 81.61 | 54.78 |
+| layers 1 (0.15) | 2.81 | 72.30 | 21.60 | 86.70 | 61.76 |
+| tensor 2 (1.40) | 6.14 | 57.92 | 24.50 | 81.21 | 51.74 |
+| main, tensor (1.42) | 6.37 | 57.32 | 24.31 | 81.80 | 53.85 |
+| layers 3 (1.45) | 2.80 | 72.31 | 21.57 | 86.74 | 61.39 |
+| auto 3 (0.65): kept tensor | 6.13 | 57.64 | 24.37 | 82.40 | 53.26 |
+
+The agent replay (`tools/agent-replay.py`, 50 turns growing to 76K with side requests every 10)
+got stuck in every run on the two cards, on main as on the branch, after turn 11 to 22: the RAM
+tier was told to give its experts back while a step waited on them (the pool's line "holds RAM
+1.88 GiB of 842.2 MiB (may hold 842.2 MiB)", then the watchdog; the stuck step the drafter lane
+met on one card, an issue of its own). Turns 2 to 11 ran in all: a prompt of 1381 new tokens on
+average on the cache (3K to 16K), then the reply:
+
+| run | prompt, mean of turns 2-11 | decode, turns 2-11 | wall, turns 2-11 | stuck after turn |
+|---|---:|---:|---:|---:|
+| tensor 1 | 2454 ms | 57.00 | 31.9 s | 22 |
+| layers 1 | 1158 ms | 68.54 | 16.9 s | 13 |
+| tensor 2 | 2430 ms | 56.20 | 31.3 s | 12 |
+| main, tensor | 2448 ms | 50.32 | 31.0 s | 12 |
+| layers 3 | 1165 ms | 67.52 | 15.8 s | 13 |
+| auto 3 | 2507 ms | 56.84 | 33.2 s | 11 |
+
+The split by layers decodes 12 to 26 % faster (61.4-61.8 against 51.7-54.8 tok/s at 121K,
+72.3 against 57.3-59.1 at 4K), reads a 4K prompt 2.2 times and an agent's next turn on the cache
+2.1 times as fast (an agent turn's wall time halves), and the 32K prompt 11 % faster; only the
+121K prompt is 6 % slower (86.7 against 81.2-82.4 s). The branch's tensor split is main's
+(within the runs' spread; main's replay decode is the lowest, its 4K and 121K decode within).
+
+*The trial does not see it.* `auto` timed the split by layers beside the two roles (6.0 s
+against 4.3 s for the two): every layer with the share 13.14 ms a decode step and 457 ms a step
+of 512 rows, experts only 10.31 and 264 ms, a range of layers each 12.08 and 229 ms; it kept
+experts only (the product 2722 against 2766). The runs decode a token in 17.2 ms on every layer
+(at 4K) and 13.8 ms by layers: the trial's step on every layer is 40 % below the real one, its
+step by layers 12 % below. The trial runs its steps without the expert store (every expert in a
+slot, no route records handled on the host between layers) and without the decode layers as
+CUDA graphs (which a session records for the split by layers and not on every layer, #354), so
+what costs every layer more in a session is not in it; which of the two it is was not measured.
+With the trial's choice the same as before, timing the split by layers on two cards is no gain
+here and stays out: two cards still share every layer by default, three or more as the trial
+finds faster. Asking `--split layer` is what makes agent runs on these two cards twice as fast.
+
+For #196 (two cards read long prompts slower than one): the workers' shares by read speed change
+nothing on two cards (one worker takes all the mixer leaves). The split by layers narrows the gap
+on short prompts and leaves the long one where it was: the RTX 4070 alone read 4K in 2.14 to 2.29
+s, 32K in 13.9 to 17.6 s and 121K in 50.2 to 51.3 s in the prompts round of 2026-12-15
+([qwen4-35b.md](qwen4-35b.md), `--ram 16G`, not these holds), against 2.80-2.81, 21.6 and 86.7 s
+by layers here and 6.1 to 6.4, 24.3 to 24.5 and 81.2 to 82.4 s on every layer. Not measured
+here: one card in the same holds.
