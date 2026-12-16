@@ -517,7 +517,8 @@ session run on Vulkan devices with the kernels above.
   `PinnedBuffer::device_ptr`). A link leaves out a pick without a slot, as on CUDA, so it needs no
   handoff (`the_mtp_block_drafts_what_the_reference_drafts_on_vulkan`).
 
-**The server's load** (`load/qwen4exp.rs`, `load_on`, generic over the backend):
+**The server's load** (`load/qwen4exp.rs`, `MixtureLoad::place` and `MixturePlaced`, generic
+over the backend and run by `load/phases.rs`'s `run`):
 
 - **Devices**: one Vulkan device, or several split by layers (the default; `--split tensor`
   refused).

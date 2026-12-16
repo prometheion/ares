@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use ash::vk;
 
-use crate::error::{Check, Error, Result};
+use crate::error::{Check, Error, HeapState, Result};
 use crate::instance::{Instance, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance};
 use crate::memory::DevicePtr;
 use crate::placement::KernelMemory;
@@ -259,7 +259,16 @@ pub(crate) struct Inner {
     submit_ns: AtomicU64,
     host_waits: AtomicU64,
     host_wait_ns: AtomicU64,
+    /// Pipelines made for the device and the nanoseconds the driver took to make them.
+    pipelines: AtomicU64,
+    pipeline_ns: AtomicU64,
+    /// The pipelines that took the driver longest to make, the slowest first
+    /// ([`SLOWEST_PIPELINES`] at most).
+    slowest: Mutex<Vec<(Arc<str>, std::time::Duration)>>,
 }
+
+/// How many of the slowest pipelines a device keeps the names of ([`Device::slowest_pipelines`]).
+const SLOWEST_PIPELINES: usize = 3;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -448,6 +457,9 @@ impl Device {
             submit_ns: AtomicU64::new(0),
             host_waits: AtomicU64::new(0),
             host_wait_ns: AtomicU64::new(0),
+            pipelines: AtomicU64::new(0),
+            pipeline_ns: AtomicU64::new(0),
+            slowest: Mutex::new(Vec::new()),
         }));
         let mut open = lock(&OPEN);
         open.retain(|d| d.strong_count() > 0);
@@ -481,6 +493,29 @@ impl Device {
     /// Whether streams made now take a profile ([`Device::profile_streams`]).
     pub(crate) fn profiled(&self) -> bool {
         self.0.profiled.load(Ordering::Relaxed)
+    }
+
+    /// The pipelines of kernels made for the device since it was opened, and the time the
+    /// driver took to make them: on a first start it compiles each, which takes minutes for the
+    /// kernels of a model on some drivers; later starts take them from the driver's cache on
+    /// disk (#345).
+    pub fn pipelines_made(&self) -> (u64, std::time::Duration) {
+        let ns = self.0.pipeline_ns.load(Ordering::Relaxed);
+        (self.0.pipelines.load(Ordering::Relaxed), std::time::Duration::from_nanos(ns))
+    }
+
+    /// The pipelines that took the driver longest to make, with their times, the slowest first.
+    pub fn slowest_pipelines(&self) -> Vec<(Arc<str>, std::time::Duration)> {
+        lock(&self.0.slowest).clone()
+    }
+
+    pub(crate) fn count_pipeline(&self, name: &Arc<str>, took: std::time::Duration) {
+        self.0.pipelines.fetch_add(1, Ordering::Relaxed);
+        self.0.pipeline_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        let mut slowest = lock(&self.0.slowest);
+        slowest.push((name.clone(), took));
+        slowest.sort_by_key(|(_, took)| std::cmp::Reverse(*took));
+        slowest.truncate(SLOWEST_PIPELINES);
     }
 
     /// The device's submissions to its queue and host waits for a timeline, with the host's
@@ -650,7 +685,37 @@ impl Device {
         let submitted = unsafe { self.0.raw.queue_submit(*queue, &[submit], fence) };
         self.0.submit_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.0.submits.fetch_add(1, Ordering::Relaxed);
-        submitted.check("vkQueueSubmit")
+        submitted.map_err(|result| {
+            crate::error::submission_error("vkQueueSubmit", result, &self.heaps())
+        })
+    }
+
+    /// What each memory heap of the device holds and allows now, in the heaps' order.
+    pub fn heaps(&self) -> Vec<HeapState> {
+        let memory = &self.0.physical.memory;
+        let (budget, usage) = self.budget().unzip();
+        memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+            .map(|(index, heap)| HeapState {
+                index: index as u32,
+                size: heap.size,
+                budget: budget.as_ref().and_then(|b| b.get(index).copied()),
+                usage: usage.as_ref().and_then(|u| u.get(index).copied()),
+                device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            })
+            .collect()
+    }
+
+    /// The heap that page-locked host memory for this device lives in: the driver's memory the
+    /// host maps ([`crate::PinnedBuffer::for_device`]) and imports of host pages alike (amdgpu's
+    /// GTT, which every submission must be able to make resident, #346). `None` where the device
+    /// has no memory type for it.
+    pub fn host_heap(&self) -> Option<HeapState> {
+        let memory = &self.0.physical.memory;
+        let ty = crate::memory::pick_memory_type(memory, u32::MAX, crate::memory::HOST_RULES)?;
+        let heap = memory.memory_types[ty as usize].heap_index as usize;
+        self.heaps().into_iter().nth(heap)
     }
 
     /// Waits until the timeline `semaphore` has reached `value`, in the way

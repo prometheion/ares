@@ -606,16 +606,45 @@ pub const KV_RAM_SHARE: u64 = 2;
 /// the budget that follows counts them exactly and says so ([`too_little_ram`]).
 pub const RUN_RAM: u64 = 128 << 20;
 
+/// What decided the RAM the engine may lock, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamFrom {
+    /// `--ram`.
+    Named,
+    /// What the machine has available, less its headroom.
+    Machine,
+    /// The cap of the devices' host heap on Vulkan, below `--ram` or what the machine has
+    /// (`load::host_heap`, #346): a larger `--ram` does not raise it.
+    Heap,
+}
+
+impl RamFrom {
+    /// The note after the figure in the log; `hint`: whether it says what raises it.
+    pub fn note(self, hint: bool) -> &'static str {
+        match (self, hint) {
+            (Self::Named, _) => "",
+            (Self::Machine, false) => " (what the machine has available, less its headroom)",
+            (Self::Machine, true) => {
+                " (what the machine has available, less its headroom; --ram names a limit)"
+            }
+            (Self::Heap, _) => {
+                " (cut to the devices' host heap on Vulkan, which a larger --ram does not raise)"
+            }
+        }
+    }
+}
+
 /// Host RAM for the K and V of a model whose K and V lie in RAM ([`AttentionKind::Indexed`]):
 /// what decides its context with the indexer's keys in VRAM ([`ContextPlan::new`]), the same for
 /// a mixture and a dense model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvRam {
     /// What the engine may page-lock beside what it needs to run (its step buffers and the prompt
-    /// cache's floor): `--ram`, or what the machine has available less its headroom.
+    /// cache's floor): `--ram`, or what the machine has available less its headroom, under the
+    /// cap of the devices' host heap on Vulkan.
     pub free: u64,
-    /// Whether `free` follows `--ram` (else the machine), for the log.
-    pub named: bool,
+    /// What decided `free`, for the log.
+    pub from: RamFrom,
     /// What the tier of experts can use, as the store books its want; 0 for a dense model.
     pub tier: u64,
     /// What the tier of experts keeps however short the RAM is (its staging slots and the
@@ -629,21 +658,20 @@ pub struct KvRam {
 
 impl KvRam {
     /// The RAM for K and V of a model whose K and V lie in RAM, for every pipeline: `ram` is what
-    /// the engine may lock and whether `--ram` named it (else what the machine has available,
-    /// less its headroom), less what the engine needs to run ([`RUN_RAM`] and the prompt cache's
+    /// the engine may lock and what decided it ([`RamFrom`]), less what the engine needs to run ([`RUN_RAM`] and the prompt cache's
     /// floor of `checkpoints`, [`ares_runtime::FLOOR_PLACES`] checkpoints of recurrent state);
     /// `tier` and `tier_floor` what the tier of experts wants and keeps (0 for a dense model);
     /// `per_page` what a page's K and V take in RAM over all devices. Page 0 alone is near
     /// ([`KvRam::with_near`]).
     pub fn new(
-        (ram, named): (u64, bool),
+        (ram, from): (u64, RamFrom),
         checkpoints: u64,
         (tier, tier_floor): (u64, u64),
         per_page: u64,
     ) -> Self {
         Self {
             free: ram.saturating_sub(RUN_RAM + checkpoints),
-            named,
+            from,
             tier,
             tier_floor: tier_floor.min(tier),
             per_page,
@@ -717,7 +745,7 @@ impl KvRam {
              what it needs to run{}, which leaves {} for {}{tier}",
             Bytes(bytes),
             Bytes(self.free),
-            if self.named { "" } else { " (what the machine has available, less its headroom)" },
+            self.from.note(false),
             Bytes(left),
             if self.tier > 0 {
                 "the tier of experts and the prompt cache"
@@ -836,11 +864,7 @@ impl ContextPlan {
                     floor =>
                         format!(", of which the tier of experts keeps {} whatever", Bytes(floor)),
                 },
-                if ram.named {
-                    ""
-                } else {
-                    " (what the machine has available, less its headroom; --ram names a limit)"
-                }
+                ram.from.note(true)
             )
         }))
     }
@@ -881,7 +905,7 @@ impl ContextPlan {
                 _ => "what the tier of experts leaves",
             },
             Bytes(ram.free),
-            if ram.named { "" } else { " (what the machine has available, less its headroom)" },
+            ram.from.note(false),
         );
         match (self.asked, self.held == self.wanted, self.bound) {
             (true, _, _) => format!("as asked; {RAM}"),
@@ -1234,7 +1258,7 @@ mod tests {
         // Flash-Next's pages: 1.67 MB of K and V and 0.19 MB of keys.
         let parts = [(1_671_168, 196_608)];
         // RAM enough for the K and V of any context here.
-        let plenty = Some(KvRam::new((64 * gib + RUN_RAM, true), 0, (0, 0), parts[0].0));
+        let plenty = Some(KvRam::new((64 * gib + RUN_RAM, RamFrom::Named), 0, (0, 0), parts[0].0));
         // A card with 10 GiB for slots and a floor of 1 GiB holds the keys of
         // the model's own context in half of the 9 GiB above the floor, and of
         // twice as many pages for a context that was named.
@@ -1287,14 +1311,37 @@ mod tests {
     /// loads with a warning that says what is left, and is refused only where RAM cannot hold
     /// its K and V at all.
     #[test]
+    fn a_limit_the_devices_host_heap_cut_says_so() {
+        // #346: on the tester's card without --ram, the heap cut what the machine has to
+        // 23.47 GiB; the context's line must not call that what the machine has.
+        let (gib, page) = (1u64 << 30, 128u64 << 20);
+        let line = |from| KvRam::new((23 * gib, from), 0, (0, 0), page).verdict(8).unwrap().said;
+        let heap = line(RamFrom::Heap);
+        assert!(heap.contains("cut to the devices' host heap on Vulkan"), "{heap}");
+        assert!(!heap.contains("what the machine has"), "{heap}");
+        assert!(line(RamFrom::Machine).contains("(what the machine has available"));
+        assert!(!line(RamFrom::Named).contains('('));
+        let refused = ContextPlan::new(
+            Some(262_144),
+            262_144,
+            u32::MAX,
+            1,
+            Some(KvRam::new((gib, RamFrom::Heap), 0, (0, 0), page)),
+        );
+        let refused = refused.ram_verdict(1).unwrap().unwrap_err();
+        assert!(refused.contains("a larger --ram does not raise"), "{refused}");
+    }
+
+    #[test]
     fn the_context_follows_the_ram() {
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
         // The 35B: 1.33 MiB of K and V a page in RAM (the MTP block's with the model's), 2.66 GiB
         // for a context of 262144 tokens (a model whose own is that); its experts without a VRAM
         // slot take 12 GiB.
         let per_page = 1_392_640;
-        let ram =
-            |free, tier| Some(KvRam { free, named: true, tier, tier_floor: 0, per_page, near: 1 });
+        let ram = |free, tier| {
+            Some(KvRam { free, from: RamFrom::Named, tier, tier_floor: 0, per_page, near: 1 })
+        };
         let own = |ram| ContextPlan::new(None, 262_144, u32::MAX, 1, ram);
         // `--ram 8G`: the tier wants more than the 7.8 GiB that are free, so K and V get half,
         // 3.9 GiB, which holds the model's own context.
@@ -1339,8 +1386,12 @@ mod tests {
         let pages = pool_pages(262_144, 1);
         let bytes = ram(gib, 0).unwrap().bytes(pages);
         let floored = |floor| {
-            let ram =
-                KvRam::new((bytes + RUN_RAM + 20 * mib, true), 0, (12 * gib, floor), per_page);
+            let ram = KvRam::new(
+                (bytes + RUN_RAM + 20 * mib, RamFrom::Named),
+                0,
+                (12 * gib, floor),
+                per_page,
+            );
             ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, Some(ram)).ram_verdict(1).unwrap()
         };
         assert!(floored(10 * mib).is_ok());
@@ -1357,18 +1408,18 @@ mod tests {
     fn the_k_and_v_in_ram_count_the_near_pages_and_leave_the_tier_its_floor() {
         let gib = 1u64 << 30;
         let page = 1_392_640;
-        let ram = KvRam::new((8 << 30, true), 0, (0, 0), page).with_near(400);
+        let ram = KvRam::new((8 << 30, RamFrom::Named), 0, (0, 0), page).with_near(400);
         assert_eq!(ram.bytes(410), 10 * page);
         assert_eq!(ram.pages_in(10 * page), 410);
         assert!(ram.free > 7 * gib);
-        let ram = KvRam::new((10 * gib, true), 0, (6 * gib, gib), 128 << 20);
+        let ram = KvRam::new((10 * gib, RamFrom::Named), 0, (6 * gib, gib), 128 << 20);
         assert_eq!(ram.tier_held(1), 1.0);
-        let short = KvRam::new((4 * gib, true), 0, (12 * gib, gib), 128 << 20);
+        let short = KvRam::new((4 * gib, RamFrom::Named), 0, (12 * gib, gib), 128 << 20);
         let held = short.tier_held(9);
         let free = short.free - 8 * (128 << 20);
         assert!((held - free as f64 / (12 * gib) as f64).abs() < 1e-12, "{held}");
         assert_eq!(short.tier_held(1_000_000), 1.0 / 12.0, "the tier's floor stays");
-        assert_eq!(KvRam::new((4 * gib, true), 0, (0, 0), 1).tier_held(9), 1.0);
+        assert_eq!(KvRam::new((4 * gib, RamFrom::Named), 0, (0, 0), 1).tier_held(9), 1.0);
     }
 
     /// The near pages never make the context the indexer's keys fit shorter than page 0 alone

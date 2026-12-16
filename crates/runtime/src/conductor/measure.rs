@@ -172,13 +172,14 @@ impl Conductor {
         pages: &Sequence,
     ) -> Result<(f64, f64), ExecError> {
         let cells = self.config.cells_per_page;
+        let mut buffer = std::mem::take(&mut self.record);
         let used = {
             let count = rows.div_ceil(cells);
             let entries: Vec<u32> = pages.pages()[..count as usize]
                 .iter()
                 .map(|page| self.model.page_entry(page.0))
                 .collect();
-            let mut writer = RecordWriter::new(self.exec.record(), self.step_no + 1, 1, rows)
+            let mut writer = RecordWriter::new(&mut buffer, self.step_no + 1, 1, rows)
                 .expect("room for the rows");
             // A window of one row is certain, as it is in a round.
             let deferred = shape != Probe::Prompt && rows > 1;
@@ -219,6 +220,7 @@ impl Conductor {
                 .expect("room for the page-table entries");
             writer.finish().expect("room for the header")
         };
+        self.hand_over(buffer, used);
         // A window leaves its rows for the next record to commit; a step that
         // only drafts leaves none.
         if shape == Probe::Window && rows > 1 {

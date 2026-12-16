@@ -116,9 +116,9 @@ fn two_mixtures_are_loaded_at_once_share_one_pool_and_answer_without_a_load_betw
         assert_eq!(ask(&server, "second")["choices"][0]["text"], b["choices"][0]["text"]);
     }
     let log = server.logged().to_vec();
-    let loads = log.iter().filter(|l| l.contains("loaded in ")).count();
+    let loads = log.iter().filter(|l| l.contains("the engine started in ")).count();
     for line in log.iter().filter(|l| {
-        ["expert pool", "loaded in ", "gave ", "limit of"].iter().any(|n| l.contains(n))
+        ["expert pool", "the engine started in ", "gave ", "limit of"].iter().any(|n| l.contains(n))
     }) {
         eprintln!("RES {}", line.split("INFO").last().unwrap_or(line).trim());
     }
