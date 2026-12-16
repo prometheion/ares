@@ -210,10 +210,13 @@ NVIDIA driver's shader cache):
 | 35B, both warm | 8.2 s | | fill from the profile 14.6 s, 16.73 GiB | 1.0 s | ~25 s |
 | Flash-Next, both cold | 179.0 s | 75 in 169.5 s | warm-up cut at 120 s: 328 of 564 tokens, 82.86 GiB from the drive at 678 MiB/s | 8.2 s | ~316 s |
 | Flash-Next, both warm | 9.4 s | 75 in 0.3 s | fill from the profile 12.6 s, 12.98 GiB | 7.8 s | ~30 s |
+| Flash-Next, both cold, the fused read made at first use (load 1.5) | 43.0 s | 73 in 11.2 s; slowest `mm_f_q4_K` 1.2 s | warm-up cut at 120 s (120.6 s): 320 of 564 tokens; fill 5.6 s | 7.0 s | 180.7 s |
 
-- The silence before `loaded` on a first start is the driver compiling the kernels' pipelines,
-  one after another on the device's thread: 169.5 s of Flash-Next's 179 s. The driver keeps them
-  on disk, and the next start takes them in 0.3 s.
+- The silence before `loaded` on a first start was the driver compiling the kernels' pipelines,
+  one after another on the device's thread: 169.5 s of Flash-Next's 179 s, and of them
+  `q4_read_down` (the fused mixer read's first launch, which no step takes on Vulkan) 35.7 of
+  38.3 s in a quieter run. Made at its first use since, the 73 others took 11.2 s. The driver
+  keeps them on disk, and the next start takes them in 0.3 s.
 - The 35B's first run took 286 s to `loaded` and was not reproduced (57.8 s the second time with
   both caches cold); the machine was at load 27 to 48 with /home's btrfs busy.
 - The usage profile is written after the first warm-up on Vulkan, and the next start fills from
