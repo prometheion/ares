@@ -1260,3 +1260,195 @@ fn the_block_of_a_model_file_is_named_by_its_own_bytes() {
     assert_ne!(changed("block-changed.gguf", &norm.name), source);
     assert_eq!(changed("trunk-changed.gguf", "token_embd.weight"), source);
 }
+
+/// `--draft-device` with an official DFlash drafter, which is fetched after the check: the
+/// drafter it names is promised, and the option is taken, on a device or `head`. What the
+/// option cannot do with the official MTP block (the default of a mixture by name) is refused
+/// before a byte is fetched, as the load would refuse it once the block is there.
+#[test]
+fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched() {
+    let w = world("device-official");
+    let gguf = super::super::open(&w.options).unwrap();
+    let (own, head) = (Some(DraftDevice::Own(1, None)), Some(DraftDevice::Head));
+    let dflash = Some(vec![Drafter::Dflash]);
+    let both = Some(vec![Drafter::Mtp, Drafter::Dflash]);
+    for (drafters, device) in [(&dflash, own), (&dflash, head), (&both, head)] {
+        let options =
+            LoadOptions { drafters: drafters.clone(), draft_device: device, ..w.options.clone() };
+        check(&gguf, &options).unwrap_or_else(|e| panic!("{drafters:?} {device:?}: {e}"));
+    }
+    for (drafters, device, says) in [
+        (&None, own, "the MTP block on a device of its own is not built yet"),
+        (&both, own, "the MTP block on a device of its own is not built yet"),
+        (&None, head, "--draft-device without a DFlash drafter does nothing"),
+    ] {
+        let options =
+            LoadOptions { drafters: drafters.clone(), draft_device: device, ..w.options.clone() };
+        let error = check(&gguf, &options).unwrap_err().to_string();
+        assert!(error.contains(says), "{drafters:?} {device:?}: {error}");
+    }
+    assert_eq!(w.server.requests(), Vec::<String>::new());
+}
+
+/// A mixture by path with a DFlash drafter of a file of its own (a header alone, which no load
+/// here reads) on `--devices 0`; the drafter as the plan wants it, and its files.
+fn with_a_dflash_file(name: &str) -> (PathBuf, LoadOptions, Wanted, Files) {
+    let root = scratch(name);
+    let drafter = root.join("dflash.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", ares_model::dflash::ARCHITECTURE)
+        .write(&drafter)
+        .unwrap();
+    let mut options = by_path(&root, &trunk(&synthetic()), Some(vec![Drafter::File(drafter)]));
+    options.devices = Some(vec![0]);
+    let gguf = Gguf::open(&options.model).unwrap();
+    let (mut found, _) = wanted(&options, &gguf).unwrap();
+    let wanted = found.pop().expect("the DFlash drafter");
+    assert_eq!(wanted.kind, Kind::Dflash);
+    let files = Files::of(&names::dir(&options).unwrap(), &gguf, &wanted, &options).unwrap();
+    (root, options, wanted, files)
+}
+
+/// Decode speeds of six answers around `decode` tokens a second.
+fn speed(decode: f64) -> acceptance::Speed {
+    acceptance::Speed {
+        decode: (0..6).map(|at| (at, decode * (1.0 + 0.01 * at as f64))).collect(),
+        prompt: vec![1000.0, 1010.0, 990.0],
+        short: Vec::new(),
+    }
+}
+
+/// The first load measures the drafter beside the head, on the free device and beside again,
+/// keeps the verdict for its setup, and returns the model as it was faster; a load there that
+/// fails keeps `beside` and loads the model beside; one that finds no room beside another
+/// model keeps nothing; a device that lost room after the measurement loads it beside.
+#[test]
+fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() {
+    let (_root, options, _, files) = with_a_dflash_file("drafters-away-weigh");
+    let setup = setup(&options);
+    let own = Some(DraftDevice::Own(1, None));
+    let host = |options: &LoadOptions| super::super::host::load(options, Instant::now());
+    // Each load of the measurement: the drafter's device it was asked, and whether it failed.
+    let run = |speeds: &[f64], fails: &dyn Fn(usize, &LoadOptions) -> Option<LoadError>| {
+        let mut asked = Vec::new();
+        let mut one = |o: &LoadOptions| {
+            asked.push(o.draft_device);
+            fails(asked.len(), o).map_or_else(|| host(o), Err)
+        };
+        let mut speeds = speeds.iter();
+        let mut measure =
+            |loaded: Loaded| Ok::<_, LoadError>((loaded, speeds.next().map(|s| speed(*s))));
+        let first = host(&options).unwrap();
+        let loaded = away::weigh_by(first, &options, 1, &files, &setup, &mut measure, &mut one);
+        (loaded.map(|loaded| drop(loaded.unload())), asked)
+    };
+    let never = |_: usize, _: &LoadOptions| None;
+    let verdict = || away::kept(&files, &setup);
+
+    // Faster there than both measurements beside: kept, and the model loaded there.
+    let (loaded, asked) = run(&[27.0, 36.0, 27.0], &never);
+    assert!(loaded.is_ok());
+    assert_eq!(asked, [own, None, own]);
+    assert_eq!(verdict(), Some(Some(1)));
+    // Not faster than the second: beside, kept, and the third load is the model's.
+    let (loaded, asked) = run(&[27.0, 36.0, 36.0], &never);
+    assert!(loaded.is_ok());
+    assert_eq!(asked, [own, None]);
+    assert_eq!(verdict(), Some(None));
+    // The load there fails: beside, kept, the model loaded beside.
+    let broken = |_: usize, o: &LoadOptions| {
+        o.draft_device.map(|_| LoadError::Model("the drafter's device: out of memory".into()))
+    };
+    let (loaded, asked) = run(&[27.0, 36.0, 27.0], &broken);
+    assert!(loaded.is_ok());
+    assert_eq!(asked, [own, None]);
+    let text = fs::read_to_string(files.by_setup(&setup, "device")).unwrap();
+    assert!(text.starts_with("beside\n") && text.contains("out of memory"), "{text}");
+    // No room beside another model: passed on, nothing kept, the server makes room.
+    fs::remove_file(files.by_setup(&setup, "device")).unwrap();
+    let full = |_: usize, o: &LoadOptions| {
+        o.draft_device.map(|_| LoadError::NoRoom("beside the other".into()))
+    };
+    let (loaded, asked) = run(&[27.0, 36.0, 27.0], &full);
+    assert!(matches!(loaded, Err(LoadError::NoRoom(_))), "{loaded:?}");
+    assert_eq!((asked, verdict()), (vec![own], None));
+    // The device lost room after it was measured: the last load has the drafter beside.
+    let later = |at: usize, _: &LoadOptions| {
+        (at == 3).then(|| LoadError::Model("the drafter's device: out of memory".into()))
+    };
+    let (loaded, asked) = run(&[27.0, 36.0, 27.0], &later);
+    assert!(loaded.is_ok());
+    assert_eq!(asked, [own, None, own, None]);
+    assert_eq!(verdict(), Some(Some(1)), "the next load tries the verdict again");
+}
+
+/// A verdict kept for a setup decides the load's drafter device: the device it names, where it
+/// is the free one, goes into the plan's options; `beside` leaves them as they are; a verdict
+/// for another device, or none, is measured at a load that decides, and not at one that takes
+/// what is kept.
+#[test]
+fn a_kept_verdict_is_the_drafters_device_and_another_free_device_is_measured() {
+    let (_root, options, wanted, files) = with_a_dflash_file("drafters-away-kept");
+    let gguf = Gguf::open(&options.model).unwrap();
+    let setup = setup(&options);
+    let decided = |ordinal: u32, mode: Mode| {
+        let mut plan = Plan {
+            options: options.clone(),
+            settled: Vec::new(),
+            open: Vec::new(),
+            weigh: None,
+            weigh_device: None,
+            retried: Vec::new(),
+            left_out: Vec::new(),
+            as_is: false,
+        };
+        device_of_dflash(&options, &gguf, &wanted, ordinal, mode, &mut plan);
+        (plan.options.draft_device, plan.weigh_device.map(|(_, setup, device)| (setup, device)))
+    };
+    assert_eq!(decided(1, Mode::Decide), (None, Some((setup.clone(), 1))), "nothing kept");
+    assert_eq!(decided(1, Mode::UseKept), (None, None));
+    away::keep(&files, &setup, Some(1), "faster there");
+    assert_eq!(decided(1, Mode::Decide), (Some(DraftDevice::Own(1, None)), None));
+    assert_eq!(decided(1, Mode::UseKept), (Some(DraftDevice::Own(1, None)), None));
+    assert_eq!(decided(2, Mode::Decide), (None, Some((setup.clone(), 2))), "another device");
+    away::keep(&files, &setup, None, "not faster there");
+    assert_eq!(decided(1, Mode::Decide), (None, None));
+    // Another setup is measured for itself.
+    let other = LoadOptions { parallel: Some(2), ..options.clone() };
+    assert_ne!(setup, super::setup(&other));
+}
+
+/// A load with the DFlash drafter on a device of its own that fails is loaded with the drafter
+/// beside the head; one that fails there too is loaded without a drafter and without the
+/// option. A drafter left out for its setup takes the option with it: the model is served.
+#[test]
+fn a_drafter_that_fails_on_its_own_device_is_loaded_beside_the_head_then_left_out() {
+    let (_root, mut options, _, files) = with_a_dflash_file("drafters-away-fallback");
+    let own = Some(DraftDevice::Own(1, None));
+    options.draft_device = own;
+    let run = |fails: &dyn Fn(&LoadOptions) -> bool| {
+        let mut asked: Vec<(usize, Option<DraftDevice>)> = Vec::new();
+        let mut one = |o: &LoadOptions| {
+            asked.push((o.drafters.as_ref().map_or(0, Vec::len), o.draft_device));
+            if fails(o) {
+                return Err(LoadError::Model("the drafter's device: out of memory".into()));
+            }
+            super::super::host::load(o, Instant::now())
+        };
+        let loaded = load(&options, Mode::UseKept, &STOP, &|_| None, &mut one).unwrap();
+        loaded.unload();
+        asked
+    };
+    let away = |o: &LoadOptions| matches!(o.draft_device, Some(DraftDevice::Own(..)));
+    let head = Some(DraftDevice::Head);
+    assert_eq!(run(&away), [(1, own), (1, head)]);
+    let drafting = |o: &LoadOptions| o.drafters.as_ref().is_some_and(|l| !l.is_empty());
+    assert_eq!(run(&drafting), [(1, own), (1, head), (0, None)]);
+    // Left out for this setup (no form of it loaded before): the option goes too.
+    fs::create_dir_all(&files.dir).unwrap();
+    files.keep_held(Choice::Without, "no form of it loads: out of memory").unwrap();
+    let plan = plan_of(&options, Mode::UseKept);
+    assert!(plan.settled.is_empty() && plan.open.is_empty(), "{plan:?}");
+    assert_eq!(plan.options.draft_device, None);
+    assert_eq!(run(&|_| false), [(0, None)]);
+}

@@ -366,6 +366,18 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError>
     }
     let there = found.iter().filter_map(Wanted::as_it_is).chain(others).collect();
     let promised = found.iter().any(|wanted| official(&wanted));
+    // The load's check below reads only the drafters that are there, and lets a promised one
+    // stand for the one it fetches: what `--draft-device` asks of an official drafter is said
+    // here, as the load would say it once the drafter is there.
+    if mixture(gguf) && promised && options.draft_device.is_some() {
+        let promised_mtp = found.iter().filter(official).any(|wanted| wanted.kind == Kind::Mtp);
+        if matches!(options.draft_device, Some(DraftDevice::Own(..))) && promised_mtp {
+            return Err(refuse(super::qwen4exp::MTP_AWAY));
+        }
+        if !found.iter().any(|wanted| wanted.kind == Kind::Dflash) {
+            return Err(refuse(super::qwen4exp::NO_DFLASH));
+        }
+    }
     super::outlook::check(gguf, &with(options, there), promised)
 }
 
@@ -1060,6 +1072,7 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
         plan.left_out.push(LeftOut { name: "mtp".to_owned(), why: why.to_owned(), named: false });
     }
     let mut left_out = older.is_some();
+    let mut dflash_left_out = false;
     let mixture = mixture(&gguf);
     for wanted in found {
         // The block of a mixture by default: kept or measured for this setup.
@@ -1121,11 +1134,17 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
                 }
                 plan.left_out.push(LeftOut { name: kind.to_owned(), why, named });
                 left_out = true;
+                dflash_left_out |= wanted.kind == Kind::Dflash;
             }
         }
     }
     if mode == Mode::Decide && stop.load(Ordering::Acquire) {
         return Err(refuse("stopped before the model was loaded"));
+    }
+    // The DFlash drafter's device is no mistake of the operator's where the load leaves the
+    // drafter out (a verdict kept for this setup, a fetch that failed).
+    if dflash_left_out && plan.options.draft_device.take().is_some() {
+        tracing::warn!("--draft-device is left out of this load, which has no DFlash drafter");
     }
     if left_out && plan.settled.is_empty() && plan.open.is_empty() {
         // Options of drafting are no mistake of the operator's when there is nothing to draft with.
@@ -1184,6 +1203,7 @@ pub(super) fn load(
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
     let named = options.drafters.as_ref().is_some_and(|list| !list.is_empty());
+    let asked = options;
     let Some(Plan {
         options,
         mut settled,
@@ -1223,6 +1243,17 @@ pub(super) fn load(
         // Another model of this server makes room, and a stop loads nothing.
         Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
         Err(error) if drafts && !stop.load(Ordering::Acquire) => {
+            // A drafter on a device of its own is loaded beside the head before the model goes
+            // without it: that device may have lost room to another program since its verdict,
+            // and what failed there says nothing of the drafter beside the head.
+            if let Some(DraftDevice::Own(device, _)) = options.draft_device {
+                tracing::warn!(
+                    "drafter dflash: the load with it on CUDA{device}, a device of its own, \
+                     failed, so it is loaded beside the model's head: {error}"
+                );
+                let beside = LoadOptions { draft_device: Some(DraftDevice::Head), ..asked.clone() };
+                return load(&beside, mode, stop, rooms, one);
+            }
             // A drafter is never the reason a model is not served.
             tracing::warn!(
                 "the model is loaded without its drafters, since the load with them failed: {error}"
@@ -1314,6 +1345,7 @@ fn plain(options: &LoadOptions) -> LoadOptions {
         drafters: Some(Vec::new()),
         window: None,
         draft_vocabulary: None,
+        draft_device: None,
         ..options.clone()
     }
 }

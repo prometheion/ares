@@ -382,6 +382,13 @@ struct Asked {
     projector: Option<Projector>,
 }
 
+/// Why `--draft-device <DEVICE>` is refused for the MTP block.
+pub(super) const MTP_AWAY: &str = "--draft-device: the MTP block on a device of its own is not \
+                                   built yet; the DFlash drafter goes there (--drafters dflash)";
+
+/// Why `--draft-device` is refused for a load that drafts with no DFlash drafter.
+pub(super) const NO_DFLASH: &str = "--draft-device without a DFlash drafter does nothing";
+
 impl Asked {
     /// Reads and checks what `options` ask of the model of `gguf`, where a
     /// drafter takes part that is not there yet (`promised`) with that one.
@@ -474,13 +481,12 @@ impl Asked {
         if let Some(DraftDevice::Own(..)) = options.draft_device
             && mtp.is_some()
         {
-            return Err(refuse(
-                "--draft-device: the MTP block on a device of its own is not built yet; the \
-                 DFlash drafter goes there (--drafters dflash)",
-            ));
+            return Err(refuse(MTP_AWAY));
         }
-        if options.draft_device.is_some() && dflash.is_none() {
-            return Err(refuse("--draft-device without a DFlash drafter does nothing"));
+        // An official DFlash drafter that is not fetched yet is promised: `super::drafters::check`
+        // refuses the option where no DFlash drafter is wanted at all.
+        if options.draft_device.is_some() && dflash.is_none() && !promised {
+            return Err(refuse(NO_DFLASH));
         }
         let drafter_bytes = match options.draft_device {
             Some(DraftDevice::Own(..)) => dflash.as_deref().map_or(0, away_bytes),

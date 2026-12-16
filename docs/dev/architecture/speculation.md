@@ -593,6 +593,12 @@ page-locked host memory between them otherwise.
   again (`acceptance::speed`, as for the MTP block's verdict), and keeps the verdict beside the
   drafter's files for the setup. The drafter goes there where it is surely faster than both
   measurements beside the head; the later loads read the verdict. `--draft-device head` keeps it
-  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. With the model
-  on the RTX 4070 and the drafter on the RTX 3060, the 4070 held 1.3 GiB more expert slots for
+  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
+  drafter there that fails (the device lost room to another program since the verdict) is loaded
+  with it beside the head, and only a load that fails there too goes without drafters and without
+  the option; a DFlash drafter the plan leaves out (a fetch that failed, a kept `none`) takes
+  `--draft-device` with it. `drafters::check` takes the option for the official drafter before
+  it is fetched (a promised drafter), and refuses there what the load would refuse once it is
+  there: the official MTP block on a device of its own, the option with no DFlash drafter. With
+  the model on the RTX 4070 and the drafter on the RTX 3060, the 4070 held 1.3 GiB more expert slots for
   the 35B and 1.5 GiB more for Flash-Next, which decoded 25 to 36 % and 28 % faster ([two-cards.md](../experiments/two-cards.md#a-dflash-drafter-on-a-card-of-its-own-measured-2026-12-16)).

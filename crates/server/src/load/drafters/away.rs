@@ -15,7 +15,7 @@ use std::time::Instant;
 use ares_hub::dir::write_whole;
 
 use super::{Files, speed_of};
-use crate::load::{LoadError, Loaded};
+use crate::load::{LoadError, Loaded, acceptance};
 use crate::plan::{Backend, DraftDevice, LoadOptions};
 
 /// What a verdict on the drafter's device holds for, beside the setup of its drafter
@@ -80,9 +80,12 @@ fn text(setup: &str, device: Option<u32>, why: &str) -> String {
 }
 
 /// Keeps the verdict for `setup`; a verdict that cannot be written is measured again.
-fn keep(files: &Files, setup: &str, device: Option<u32>, why: &str) {
+pub(super) fn keep(files: &Files, setup: &str, device: Option<u32>, why: &str) {
     let path = files.by_setup(setup, "device");
-    if let Err(error) = write_whole(&path, text(setup, device, why).as_bytes()) {
+    // A drafter by path that nothing was written of has no directory yet.
+    let written = std::fs::create_dir_all(&files.dir)
+        .and_then(|()| write_whole(&path, text(setup, device, why).as_bytes()));
+    if let Err(error) = written {
         tracing::warn!("{}: {error}: the next load measures again", path.display());
     }
 }
@@ -100,13 +103,30 @@ pub(super) fn weigh(
     stop: &AtomicBool,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
+    weigh_by(loaded, options, ordinal, files, setup, &mut |loaded| speed_of(loaded, stop), one)
+}
+
+/// What measures a loaded model: the model back, and its speed, `None` where a stop ended it.
+pub(super) type Measure<'a> =
+    dyn FnMut(Loaded) -> Result<(Loaded, Option<acceptance::Speed>), LoadError> + 'a;
+
+/// [`weigh`], with the model measured by `measure`.
+pub(super) fn weigh_by(
+    loaded: Loaded,
+    options: &LoadOptions,
+    ordinal: u32,
+    files: &Files,
+    setup: &str,
+    measure: &mut Measure<'_>,
+    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+) -> Result<Loaded, LoadError> {
     tracing::info!(
         "drafter dflash: whether it is faster on CUDA{ordinal}, a device the model does not use, \
          is measured at the first load with these devices and options: beside the model's head, \
          there, and beside it again (three loads)"
     );
     let begun = Instant::now();
-    let (loaded, first) = speed_of(loaded, stop)?;
+    let (loaded, first) = measure(loaded)?;
     let Some(first) = first else { return Ok(loaded) };
     loaded.unload();
     let there =
@@ -122,10 +142,10 @@ pub(super) fn weigh(
             return one(options);
         }
     };
-    let (away, measured) = speed_of(away, stop)?;
+    let (away, measured) = measure(away)?;
     let Some(measured) = measured else { return Ok(away) };
     away.unload();
-    let (again, second) = speed_of(one(options)?, stop)?;
+    let (again, second) = measure(one(options)?)?;
     let Some(second) = second else { return Ok(again) };
     let (before, said_before) = measured.pays_against(&first);
     let (after, said_after) = measured.pays_against(&second);
@@ -143,7 +163,19 @@ pub(super) fn weigh(
     }
     tracing::info!("drafter dflash: it runs on CUDA{ordinal}, a device of its own ({said})");
     again.unload();
-    one(&there)
+    match one(&there) {
+        Err(LoadError::NoRoom(why)) => Err(LoadError::NoRoom(why)),
+        // The device lost room since it was measured: this load has the drafter beside the
+        // head, and the next tries the verdict again.
+        Err(error) => {
+            tracing::warn!(
+                "drafter dflash: the load with it on CUDA{ordinal} failed, so it is loaded \
+                 beside the model's head: {error}"
+            );
+            one(options)
+        }
+        away => away,
+    }
 }
 
 #[cfg(test)]
