@@ -59,3 +59,58 @@ The host route costs about 1.3 ms a decode step (five relays a layer, each a lau
 host memory); the prompt's time is the experts read from the file in both. Wide steps (the
 relay of many rows) are not measured.
 
+
+## T3 on the two cards: the dense Qwen4's tensor split against the split by layers (2026-12-16, Q10)
+
+T3 (`Shape::dense_h`, the guess of Qwen4-27B's shape: 64 layers of 5120, four streams of rank
+320, 4 KV heads, an indexer of 16 heads, 28.9 B parameters) written by `q4synth` with Q3_K
+weights and BF16 stream mixers: 14.94 GiB, of which the layers' matrices 9.96 GiB, the stream
+mixers 3.25 GiB, the indexers 0.71 GiB, embedding and head 1.02 GiB. Through the server
+(branch `model/n-split` at 70c7e3c4) on the RTX 4070 and the RTX 3060 with the P2P driver,
+`--devices 0,1 --context 40000 --parallel 1 --drafters none`, every prompt with a new first line,
+greedy and `ignore_eos`; shares by the copy rate at load (0.584 / 0.416 under the tensor split,
+0.583 / 0.417 of the weights' bytes by layers). One exclusive hold, A B A B, the load average at
+each start in brackets; a 16K prompt first, then the prompt's seconds and the decode of 128
+tokens after it:
+
+| run (load) | 4K prompt | decode at 4K | 32K prompt | decode at 32K |
+|---|---:|---:|---:|---:|
+| tensor A (1.40) | 25.32 s | 23.41 | 217.43 s | 22.94 |
+| layers A (1.45) | 17.84 s | 19.70 | 146.53 s | 19.49 |
+| tensor B (1.42) | 25.20 s | 23.38 | 216.50 s | 22.91 |
+| layers B (1.48) | 17.81 s | 19.69 | 146.22 s | 19.48 |
+
+An hour before (the branch at a8c4132d, the same settings) two more runs by layers gave the same
+times (17.79-17.80 s and 19.68-19.69 tok/s at 4K, 146.06-146.14 s and 19.46-19.48 at 32K); the
+tensor split failed there on its first prompt past the indexer's dense limit (its attention
+blocks held 2 and 3 KV heads by turns, which device-made lists do not take: fixed in 70c7e3c4).
+
+The tensor split decodes 18 % faster (42.7 against 50.8 ms a token) and reads prompts 1.4 to
+1.5 times slower (159 against 225 tok/s at 4K, 148 against 219 at 32K). An agent's turn of 1.4K
+new tokens costs it 2.6 s more prompt, which its decode wins back after about 325 tokens of
+reply. That is no gain to put on the default path: a load that has to split a dense Qwen4 and is
+not told how keeps the split by layers (`TENSOR_SPLIT_BY_DEFAULT` stays false).
+
+What each device reads per token under the tensor split: 9.78 GiB on the RTX 4070 and 8.17 GiB
+on the RTX 3060 (the load's estimate; 3 GiB more than the model, since every device holds every
+stream mixer whole and the indexer of every attention layer it holds heads of). At the copy
+rates measured at load that is about 23 and 27 ms, so of the 42.7 ms a token about 16 ms are
+the split's 128 merges a token (two a layer) and the waits around them, not reads. Estimates for
+the two cuts Q10 leaves (not built):
+
+- **The stream mixers cut by rank.** `down` cut by its 320 ranks and their partial sums
+  gathered (320 floats a row), `up` cut by its output columns and gathered (5120 floats a row):
+  two syncs more a mixer, 256 a token, about 2.5 to 5 ms at 10 to 20 µs each. It saves the
+  device's other share of 3.25 GiB a token (1.35 GiB on the RTX 4070, 1.9 GiB on the RTX 3060:
+  about 3 and 6 ms) and as much VRAM. About even in decode; worth it for the VRAM, and once the
+  syncs cost less.
+- **The indexer once.** One device scores the blocks and hands the picks to the others: 0.71 GiB
+  a token less on the other device (1.5 to 2 ms) and its pooled keys (16 KiB a page and layer),
+  for one sync per attention layer (16 a token). A small gain.
+
+Neither touches the 16 ms of merges and waits, the largest part of what the tensor split leaves
+of its reads' speed. Why its prompts are slower is not profiled: the partials cross as f16, about
+0.67 GB each way per 512 rows (5 MB a merge), which the groups of rows overlap with compute; every
+device computes every stream mixer and the indexers of its attention layers; and the RTX 3060
+takes 42 % of each matrix by the copy rate, a larger share than its share of the two cards'
+compute.

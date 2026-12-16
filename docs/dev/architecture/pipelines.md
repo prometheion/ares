@@ -195,7 +195,7 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
 | Q7 | The dense builder of a dense Qwen4 | Done: `qwen4exp::Architecture` on one device, split by layers and (since Q10) by tensors; selection past the dense limit (`dense/part/index.rs`); the MTP block drafts (`dense/part/block.rs`). Refused by name: DFlash, `ple.*` tensors, a layer with experts or the n-gram block |
 | Q8 | The server sends a `qwen4exp` file without experts to the dense load (`load::dense_qwen4`) | Done: one dense load for every dense architecture, the self-check's roles, `ares setup`'s rule, its whole context, MTP drafts (`real_qwen4_dense.rs`). Images since #321 (`qwen4_dense.rs`, a made-up tower's rows at their rotary positions against the reference; a real dense Qwen4 with its projector is not run yet). K and V in `--ram` since Q9 |
 | Q9 | K and V in RAM for the dense pipeline | Done: the far pools of `blocks/far.rs` on the dense parts and the MTP block (`Part::open_far`, `Options::near_pages`), driven for both pipelines by `FarPools` (`blocks/far/pools.rs`) through `Model::before_step` and `Model::make_room`; the prompt cache ranks the far pages (`Model::far_pages`); the near pages by `worth::near_pages` with the dense pipeline's input; the context from `--ram` (`load/dense.rs`, `context_in_ram`), as the mixture's. Tests: `qwen4_dense.rs` (the same picks bit for bit on every placement and on Vulkan), `qwen4_dense_mtp.rs` (the same answer through the runtime, the prompt cache and the block's drafts). A group with far pages keeps a table of its own, which names them by their far slots. Left: the far copies of #318 (a dense step reads far cells over the link), a far stage for prompts (the mixture's `far_stage`), a run on a real dense Qwen4 (none is out) |
-| Q10 | The tensor split of a dense Qwen4 | Done: the stream mixers whole and the indexer on every device. Left: the mixers cut by rank, the indexer once, the measurement that chooses, and the measurement against the split by layers (`TENSOR_SPLIT_BY_DEFAULT` is false, so the load takes the tensor split only when asked) |
+| Q10 | The tensor split of a dense Qwen4 | Done: the stream mixers whole and the indexer on every device, one KV-head cut for all attention blocks; measured against the split by layers on T3 (decode 18 % faster, prompts 1.4 to 1.5 times slower), so `TENSOR_SPLIT_BY_DEFAULT` stays false and the load takes the tensor split only when asked. Left: the mixers cut by rank, the indexer once, a measurement at load that chooses |
 
 <details>
 <summary>How the dense pipeline runs a dense Qwen4 (Q7, Q10)</summary>
@@ -222,9 +222,13 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
   (`Part::streams_from_merged`). Every device holds every stream mixer whole and reads every
   half, even one it holds no heads or units of (`no_share`), so all streams take the same
   writes. Every device that holds heads of an attention layer holds its whole indexer. A KV
-  group's output columns are whole blocks of 256 (`per_kv * head_dim`). On T2's shape the whole
-  mixers cost 0.67 GiB on every device, the indexer on both 7 MiB of weights and 16 KiB a page
-  and attention layer.
+  group's output columns are whole blocks of 256 (`per_kv * head_dim`). Device-made lists take
+  one number of KV heads a device, so with an indexer the heads are cut once and every attention
+  block takes that cut (`placement.rs` `tensor_cut`). On T2's shape the whole mixers cost 0.67
+  GiB on every device, the indexer on both 7 MiB of weights and 16 KiB a page and attention
+  layer; on T3's 3.25 GiB and 0.71 GiB, and the tensor split decodes in 42.7 ms a token where
+  its reads take about 27 (the rest is its 128 merges and their waits), against 50.8 ms by
+  layers ([experiments/pipelines.md](../experiments/pipelines.md)).
 - **Tests.** T1 at the kernels' sizes against the reference within 1.0e-3 (K/V `f16`) and 4.2e-3
   (`q8`), in steps of 1 to 12 rows and through a window, on CUDA and Vulkan; past the limit
   (`the_dense_pipeline_selects_past_its_dense_limit_as_the_reference`, 515 cells) every pick the
@@ -253,7 +257,13 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
   (step 12 measures it).
 - Where `Shape` and the tensors by role live once they are one table for both pipelines: in
   `dense/` until the mixture has its own shape table (step 10).
-- How the tensor split cuts Qwen4's stream mixers and indexer (Q10).
+- How the tensor split cuts Qwen4's stream mixers and indexer (Q10). Both are whole on every
+  device today. On T3 the rank cut would save each device its other share of 3.25 GiB a token
+  for two syncs more a mixer (256 a token, about even in decode, and VRAM freed), the indexer
+  once 0.71 GiB a token on the other device for one sync an attention layer
+  ([experiments/pipelines.md](../experiments/pipelines.md)). Neither touches the merges, which
+  cost the tensor split more (16 of its 42.7 ms a token). Which split a load takes is a constant
+  today (`TENSOR_SPLIT_BY_DEFAULT`, false by the T3 measurement), not a measurement at load.
 - The mixture's tensor split over N devices (the owner: every split on as many cards as a
   machine has). Built: one mixer and N-1 workers. The mixer takes its read speed's share of a
   recurrent layer's key heads and the workers the rest by theirs (`placement::worker_shares`).

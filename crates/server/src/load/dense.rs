@@ -1535,8 +1535,8 @@ mod tests {
     }
 
     /// Review B of the mixture pipeline's part 2, finding 1, and Q10: where no single device holds
-    /// a dense Qwen4 the load chooses a split by layers (its tensor split's speed is not measured
-    /// against it yet: `DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`); `--split tensor` and shares
+    /// a dense Qwen4 the load chooses a split by layers (its tensor split decodes faster and reads
+    /// prompts slower: `DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`); `--split tensor` and shares
     /// of the attention heads put it under a tensor split.
     #[test]
     fn a_dense_qwen4_no_single_device_holds_is_split_by_layers_unless_asked() {
