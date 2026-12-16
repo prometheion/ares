@@ -1525,7 +1525,8 @@ mod tests {
         let dense =
             Synthetic { shape: Made { ngram: None, ..Made::small_dense() }, ..Synthetic::small(3) };
         let open = |name: &str, bytes: Vec<u8>| {
-            let path = std::env::temp_dir().join(format!("ares-server-dense-{name}.gguf"));
+            let path = std::env::temp_dir()
+                .join(format!("ares-server-dense-{name}-{}.gguf", std::process::id()));
             std::fs::write(&path, bytes).unwrap();
             Gguf::open(&path).unwrap()
         };
@@ -1554,7 +1555,8 @@ mod tests {
     fn a_dense_qwen4_no_single_device_holds_is_split_by_layers_unless_asked() {
         use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
         let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(3) };
-        let path = std::env::temp_dir().join("ares-server-dense-qwen4-split.gguf");
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-qwen4-split-{}.gguf", std::process::id()));
         std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let options = LoadOptions { parallel: Some(64), ..LoadOptions::new("dense.gguf") };
@@ -1596,7 +1598,8 @@ mod tests {
         use ares_model::qwen4exp::Architecture;
         use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
         let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(5) };
-        let path = std::env::temp_dir().join("ares-server-dense-qwen4-ram.gguf");
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-qwen4-ram-{}.gguf", std::process::id()));
         std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         assert!(plan::AttentionKind::of(&gguf).kv_in_ram());
