@@ -151,8 +151,8 @@ Where `--devices` leaves a CUDA card unused and `--draft-device` is not given, t
 measures which is faster, the drafter beside the model or on that card (three loads: beside,
 there, beside again), keeps the verdict for these options in the models directory and loads the
 faster; the later loads read it. `--draft-device head` keeps the drafter beside the model without a
-measurement. With the 35B on an RTX 4070 the drafter on an RTX 3060 decoded about a third faster:
-the 4070 kept 0.8 GiB more for experts.
+measurement. With the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to
+36 % faster and Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
 
 The card must be of the model's backend. Not built yet: the MTP block there, the 27B, and a card
 the model uses too.

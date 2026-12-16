@@ -588,6 +588,6 @@ page-locked host memory between them otherwise.
   again (`acceptance::speed`, as for the MTP block's verdict), and keeps the verdict beside the
   drafter's files for the setup. The drafter goes there where it is surely faster than both
   measurements beside the head; the later loads read the verdict. `--draft-device head` keeps it
-  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. On the RTX
-  4070 the 35B's drafter on the RTX 3060 left 0.8 GiB more for expert slots and decoded 25 to
-  36 % faster ([two-cards.md](../experiments/two-cards.md#a-dflash-drafter-on-a-card-of-its-own-measured-2026-12-16)).
+  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. With the model
+  on the RTX 4070 and the drafter on the RTX 3060, the 4070 held 1.3 GiB more expert slots for
+  the 35B and 1.5 GiB more for Flash-Next, which decoded 25 to 36 % and 28 % faster ([two-cards.md](../experiments/two-cards.md#a-dflash-drafter-on-a-card-of-its-own-measured-2026-12-16)).

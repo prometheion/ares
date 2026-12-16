@@ -353,3 +353,55 @@ The 27B Q4_K_S at the owner's settings (tensor split 0.625 / 0.375, context 262 
 branch before the 10 ms look 251.4 to 252.2; main 0c4fbb60 250.0 to 251.5, the branch with the room for plans 250.3 to
 251.5 (load 2.1 to 8.1). VRAM after the runs the same (11 457 and 10 095 MiB). The room for the
 attention plans (d90ede03) takes 869 and 808 KiB where it took 352 KiB on each card.
+
+## A DFlash drafter on a card of its own, measured (2026-12-16)
+
+*Measured* (2026-12-16, lane drafter, release build of `model/drafter-part` without the load's
+measurement (`798a51aed523`), `quiet.sh exclusive`, A B A B, each a session of its own: load,
+`tools/flash-ab/bench.py` warm-up and decode suites, stop; temperature 0, thinking off, 300
+tokens a reply; the model on the RTX 4070 alone (`--devices 0 --ram 8G --context 32768
+--parallel 1`); A the drafter beside the head, B `--draft-device 1` on the RTX 3060; the loads
+at each start are in brackets):
+
+**Qwen4 35B-A3B** (`UD-Q4_K_XL`, RadixArk's DFlash2 drafter in BF16 as it is, chosen at the
+first load; the n-gram drafter joins):
+
+| Session | Decode, tokens/s (mean of six replies) | Drafts accepted of verified | Expert slots on the 4070 | Taken on the 3060 |
+| --- | --- | --- | --- | --- |
+| A 1 [8.3] | 42.41 | 467 of 2127 | 3440 (6.69 GiB) | 4 MiB |
+| B 1 [8.4] | 57.70 | 358 of 1013 | 4120 (8.02 GiB) | 1969 MiB |
+| A 2 [7.8] | 46.13 | 322 of 962 | 3400 (6.61 GiB) | 4 MiB |
+| B 2 [8.0] | 57.37 | 240 of 682 | 4120 (8.02 GiB) | 1969 MiB |
+
+The drafter there decodes 25 to 36 % faster. It frees the 4070 of its weights (754 MiB), ring and
+scratch: 1.3 GiB more expert slots (680 to 720 more), so fewer misses a step, and the drafter's own
+pass on the 3060 costs the step that only drafts no more than the slots give back. The drafter's policy (`as long as
+they pay`) drafts less there (fewer drafts verified, a higher share accepted). Replies differ from
+session to session in A and in B alike (A 1 against A 2 too): on one card the CPU computes some
+misses and the drafts come as the policy decides, so the 35B is not deterministic from run to run
+here, and the sessions cannot compare tokens; the GPU tests do (below).
+
+**Qwen3.8-Flash-Next** (the `IQ2_XS` file, its DFlash2 drafter in Q8_0 as it is, chosen at the first
+load; the n-gram drafter joins; the same options):
+
+| Session | Decode, tokens/s (mean of six replies) | Drafts accepted of verified | Expert slots on the 4070 | Taken on the 3060 |
+| --- | --- | --- | --- | --- |
+| A 1 [6.1] | 13.04 | 509 of 1092 | 3984 (5.35 GiB) | 4 MiB |
+| B 1 [9.2] | 16.85 | 520 of 1583 | 5088 (6.84 GiB) | 1989 MiB |
+| A 2 [9.2] | 13.16 | 521 of 1412 | 3984 (5.35 GiB) | 4 MiB |
+| B 2 [9.6] | 16.88 | 569 of 1810 | 5088 (6.84 GiB) | 1989 MiB |
+
+The drafter there decodes 28 % faster: the 4070 holds 1104 more expert slots (a fifth of Flash-Next's
+experts in VRAM against a sixth), and Flash-Next on one card is bound by the experts it reads. The
+policy drafts more there (its passes cost the 4070 nothing but the wait), at a lower share accepted
+and about as many accepted.
+
+**The load's measurement** (2026-12-16 02:44, the branch with it, `64fa4c255dbd`, shared lock, load
+11.2): the first load of the 35B with `--devices 0` and its DFlash2 drafter, no `--draft-device`,
+measured beside the head, on the RTX 3060 and beside again in 307 s (three loads): "faster there than
+both: against the first measurement beside the head answers +60.4 % (+35.4 % at the least, 8
+texts), prompts +54.7 %, short answers +103.5 %; against the second answers +22.3 % (+15.3 % at the
+least), prompts +23.2 %, short answers +29.0 %". It kept the verdict (`CUDA1`) beside the drafter's
+files; the next load read it and put the drafter on the 3060 at once (ready in 25 s). The first
+measurement beside the head is the load's first, with the drive's cache cold, which is why both
+are asked of the drafter there.
