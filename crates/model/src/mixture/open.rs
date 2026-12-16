@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ares_core::Ledger;
-use ares_gpu::{DevicePtr, ENTRY_CELLS, MAX_BATCH};
+use ares_gpu::{DevicePtr, ENTRY_CELLS, MAX_BATCH, Route};
 use ares_io::Reader;
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::{ExpertStore, Serve, Slots, StoreConfig};
@@ -27,7 +27,7 @@ use super::invalid;
 use super::load::Role;
 use super::options::ModelOptions;
 use super::part::regions::worker_regions;
-use super::part::{Options, Part, PartSetup, Ports};
+use super::part::{Options, Part, PartSetup, PeerLink, Ports};
 use super::placement::{MARGIN, PartPlan, Placement};
 use super::prune::{self, PruneMask};
 use crate::blocks::rows::HostTable;
@@ -141,23 +141,25 @@ pub(super) fn open_feed<B: MixtureGpu>(
     Ok((feed, mask))
 }
 
-/// What a part of two that share every layer tells the other: where its peer
-/// writes to it, which of its layers it computes the recurrent or attention
-/// half of, and where it takes the input of a half block in a step on VRAM
-/// the expert slots lend.
+/// What a part of those that share every layer tells the others: where a peer writes to it
+/// (its ports, and its mailbox for the peers on the host route), which of its layers it
+/// computes the recurrent or attention half of, and where it takes the input of a half block
+/// in a step on VRAM the expert slots lend.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Peer {
     pub(super) ports: Option<Ports>,
+    pub(super) mailbox: Option<Ports>,
     pub(super) cores: Vec<bool>,
     pub(super) lent: Option<DevicePtr>,
 }
 
 impl Peer {
-    /// What `part` tells its peer, before any loan: where the peer writes to it on the route
-    /// the part took ([`Part::take_route`]).
+    /// What `part` tells its peers, before any loan: where they write to it, after it took its
+    /// route ([`Part::take_route`]).
     pub(super) fn of<B: MixtureGpu>(part: &Part<B>) -> Self {
         Self {
-            ports: part.inbound(),
+            ports: part.ports(),
+            mailbox: part.mailbox_ports(),
             cores: (0..part.n_layers()).map(|i| part.has_core(i)).collect(),
             lent: None,
         }
@@ -166,10 +168,10 @@ impl Peer {
 
 /// Part `index` of `placement` learns its peers, when devices share every layer
 /// (`peers[d]` is what device `d`'s part tells the others): a mixer its workers, where it
-/// writes to each and what each computes, and which experts are whose
-/// ([`Placement::peer_owners`]); a worker its mixer and its regions of the mixer's exchange
-/// buffer, which are the workers' in their order (of those that compute a share of a layer's
-/// first half for that half's output).
+/// writes to each on the route of their pair and what each computes, and which experts are
+/// whose ([`Placement::peer_owners`]); a worker its mixer and its regions of the mixer's
+/// exchange buffer, which are the workers' in their order (of those that compute a share of a
+/// layer's first half for that half's output).
 pub(super) fn connect<B: MixtureGpu>(
     part: &mut Part<B>,
     placement: &Placement,
@@ -179,10 +181,21 @@ pub(super) fn connect<B: MixtureGpu>(
 ) -> Result<(), ModelError> {
     let Some(tensor) = &placement.tensor else { return Ok(()) };
     let workers = placement.workers();
+    // The pair of this part and part `d` takes the route of the worker of the two.
     let link = |d: usize| {
         let peer = peers.get(d).ok_or_else(|| invalid(format!("no part {d} to exchange with")))?;
-        let ports = peer.ports.ok_or_else(|| invalid("a part that shares layers has no ports"))?;
-        Ok::<_, ModelError>((ports, peer.cores.clone(), peer.lent))
+        let route = tensor.route_of(if d == tensor.mixer { index } else { d });
+        let ports = match route {
+            Route::Peer => peer.ports,
+            Route::Host => peer.mailbox,
+        };
+        let ports = ports.ok_or_else(|| invalid("a part that shares layers has no ports"))?;
+        Ok::<_, ModelError>(PeerLink {
+            ports,
+            core: peer.cores.clone(),
+            lent_raw: peer.lent,
+            route,
+        })
     };
     if index == tensor.mixer {
         let links = workers.iter().map(|w| link(*w)).collect::<Result<Vec<_>, _>>()?;
@@ -205,8 +218,8 @@ pub(super) fn connect_all<B: MixtureGpu>(
     c: &Config,
 ) -> Result<(), ModelError> {
     let Some(tensor) = &placement.tensor else { return Ok(()) };
-    for part in parts.iter_mut() {
-        part.take_route(tensor.route)?;
+    for (index, part) in parts.iter_mut().enumerate() {
+        part.take_route(tensor.route_of(index))?;
     }
     let peers: Vec<Peer> = parts.iter().map(Peer::of).collect();
     for (index, part) in parts.iter_mut().enumerate() {

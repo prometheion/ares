@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
 use ares_gguf::Gguf;
-use ares_gpu::{DevicePtr, MAX_BATCH, RouteRecord, Segment, StepRecord};
+use ares_gpu::{DevicePtr, IndexerShape, KeyFormat, MAX_BATCH, RouteRecord, Segment, StepRecord};
 use ares_io::Reader;
 use ares_runtime::PinnedRam;
 use ares_runtime::expert_store::{
@@ -153,6 +153,23 @@ pub struct LayerOut<'a> {
     pub ffn: &'a [f32],
     /// Per row the experts the router picked, in rank order.
     pub picks: Vec<Vec<u32>>,
+    /// An attention layer's indexer, when the probe asks for it ([`Probe::indexer_slot`]); on
+    /// two devices that share every layer, the mixer's.
+    pub indexer: Option<IndexerOut>,
+}
+
+/// What the indexer of an attention layer holds once the layer has run, for a probe that asks
+/// for it ([`Probe::indexer_slot`]).
+#[derive(Debug)]
+pub struct IndexerOut {
+    /// The step's rows' queries as the block scores read them, normed and rotated:
+    /// `rows * n_head * key_dim` values.
+    pub queries: Vec<f32>,
+    /// The pooled keys of the sequence's complete blocks in order, `key_dim` values each,
+    /// widened to f32 from the format the pool keeps (`format`).
+    pub keys: Vec<f32>,
+    pub shape: IndexerShape,
+    pub format: KeyFormat,
 }
 
 /// A hook that sees every layer of a step: the tests compare each layer
@@ -164,6 +181,12 @@ pub trait Probe {
     fn before(&mut self, layer: usize) -> Option<Vec<f32>>;
     /// Called when `layer` has run.
     fn after(&mut self, layer: usize, out: LayerOut<'_>);
+    /// The sequence slot whose indexer an attention layer's [`LayerOut::indexer`] shows: the
+    /// step's queries and the slot's pooled keys, read for every attention layer (the keys of
+    /// a long sequence are tens of MiB a layer). `None`, the default, reads nothing.
+    fn indexer_slot(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// What every part sees of a step.
@@ -192,6 +215,13 @@ macro_rules! step_env {
             replay: &[],
         }
     };
+}
+
+/// The complete blocks of `block` cells of the sequence in `slot` once `step` has run: those
+/// before its segment's last row (none when the step has no rows of it).
+fn step_blocks(step: &Step<'_>, slot: u32, block: u32) -> u32 {
+    let end = step.segments.iter().find(|s| s.slot == slot).map_or(0, |s| s.pos0 as u32 + s.n_rows);
+    end / block.max(1)
 }
 
 /// The experts each of `rows` rows picked, from a route record: that of the decode kernels
@@ -891,11 +921,20 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
                     self.flow.follow(device)?;
                     let part = &self.parts[device];
                     let rows = dims.n_rows as usize;
+                    let indexer = match probe.indexer_slot() {
+                        Some(slot) => {
+                            let blocks = step_blocks(step, slot, part.indexer_block());
+                            let pools = self.pools[device].ptr();
+                            part.read_indexer(pools, i, rows, slot, blocks)?
+                        }
+                        None => None,
+                    };
                     let out = LayerOut {
                         residual: &part.read_residual(rows)?,
                         core: &part.read_core_out(rows)?,
                         ffn: &part.read_ffn_out(rows)?,
                         picks: picks_of(part.route_record(i), self.c.experts().used, dims.n_rows)?,
+                        indexer,
                     };
                     probe.after(first_layer + i, out);
                 }
@@ -1024,11 +1063,19 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
                     ffn = sum(ffn, m.read_peer_partial(rows, region)?);
                 }
                 // Every record keeps every row's picks.
+                let indexer = match probe.indexer_slot() {
+                    Some(slot) => {
+                        let blocks = step_blocks(step, slot, m.indexer_block());
+                        m.read_indexer(self.pools[mixer].ptr(), i, rows, slot, blocks)?
+                    }
+                    None => None,
+                };
                 let out = LayerOut {
                     residual: &m.read_residual(rows)?,
                     core: &core,
                     ffn: &ffn,
                     picks: picks_of(m.route_record(i), self.c.experts().used, dims.n_rows)?,
+                    indexer,
                 };
                 probe.after(i, out);
             }

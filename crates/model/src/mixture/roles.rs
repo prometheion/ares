@@ -1,36 +1,38 @@
-//! What the second of two devices that share every layer does, measured when
-//! the model is placed (the owner's rule of 2026-11-22: no option).
+//! What the devices that share every layer do, measured when the model is placed (the owner's
+//! rule of 2026-11-22: no option).
 //!
-//! The device that holds the streams (the mixer) runs every stream mixer, the
-//! routers, the attention layers and the head. The other one, the worker,
-//! either computes a share of the recurrent heads and the shared expert
-//! besides the experts it owns ([`TensorChoice::core_share`] below 1), or
-//! holds experts only and the mixer computes every dense part. A share takes
-//! work off the mixer in a decode step; it costs an exchange per recurrent
-//! layer, and in a wide step the worker's time for its heads, which a slower
-//! worker spends while the mixer waits. Which way is faster depends on the two
-//! devices, so both are timed and the faster kept.
+//! The device that holds the streams (the mixer) runs every stream mixer, the routers, the
+//! attention layers and the head. The others, its workers, either compute shares of the
+//! recurrent heads (by their read speeds, `placement::worker_shares`) and the first of them
+//! the shared expert besides the experts each owns ([`TensorChoice::core_share`] below 1), or
+//! hold experts only and the mixer computes every dense part. A share takes work off the mixer
+//! in a decode step; it costs an exchange per recurrent layer, and in a wide step the workers'
+//! time for their heads, which a slower worker spends while the mixer waits. Which way is
+//! faster depends on the devices, so both are timed and the faster kept. Asked for
+//! (`Spread::Trial`), the split by layers is timed beside them: whether every device on every
+//! layer pays is the devices' and their links' to say. It is not the default: the trial's step
+//! on every layer runs faster than a session's, more than the step by layers does (on two cards
+//! 40 % below a session's against 12 %), so it favours every layer.
 //!
-//! A trial opens the parts of each choice in turn on the empty devices, as
-//! the choice places them, with every expert in a slot of zeros: a decode
-//! step and a wide step then run as they run when no expert is missed, the
-//! dense parts with their real weights and the experts' kernels reading as
-//! many bytes as real ones (the slots are several times the L2 cache, so the
-//! reads come from memory). What a trial cannot see is the experts a step
-//! misses, which the two choices hold about equally: experts only gives the
-//! worker the bytes of its dense share for slots, and the mixer as many
-//! fewer.
+//! A trial opens the parts of each choice in turn on the empty devices, as the choice places
+//! them, with every expert in a slot of zeros: a decode step and a wide step then run as they
+//! run when no expert is missed, the dense parts with their real weights and the experts'
+//! kernels reading as many bytes as real ones (the slots are several times the L2 cache, so
+//! the reads come from memory), the exchanges and the hand-overs of a split by layers
+//! included. What a trial cannot see is the experts a step misses, which the choices hold
+//! about equally: experts only gives the workers the bytes of their dense shares for slots,
+//! and the mixer as many fewer.
 //!
-//! The choice whose decode step and wide step take the least time together,
-//! each counted by how much faster it is (the product of the two times), is
-//! kept: a decode step is some fifty times a prompt row, so milliseconds alone
-//! would let the decode step decide what the prompts pay for.
+//! The choice whose decode step and wide step take the least time together, each counted by
+//! how much faster it is (the product of the two times), is kept: a decode step is some fifty
+//! times a prompt row, so milliseconds alone would let the decode step decide what the prompts
+//! pay for.
 //!
-//! The trial takes 3 to 4 s of a load. What it kept is remembered in a file per
-//! model, cards, driver and binary (the owner, 2026-11-25), in the directory of
-//! the usage profiles ([`ModelOptions::roles_dir`](super::ModelOptions::roles_dir)),
-//! and measured again when one of them changes, or when what it kept does not
-//! fit the devices now; without a directory it is measured at every load.
+//! The trial takes 3 to 4 s of a load on two devices. What it kept is remembered in a file per
+//! model, cards, driver, routes and binary (the owner, 2026-11-25), in the directory of the
+//! usage profiles ([`ModelOptions::roles_dir`](super::ModelOptions::roles_dir)), and measured
+//! again when one of them changes, or when what it kept does not fit the devices now; without
+//! a directory it is measured at every load.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,7 +46,7 @@ use super::Error;
 use super::feed::Layout;
 use super::open;
 use super::part::{ExpertAt, Options, Part, StepEnv, ngram_shape};
-use super::placement::{DeviceMemory, Placement, TensorChoice};
+use super::placement::{DeviceMemory, PARCELS, Placement, SHARE_ONE_CARD, TensorChoice};
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
 use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
@@ -73,7 +75,8 @@ const SLOTS_OVER_L2: u64 = 4;
 /// What one choice measured.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoleTime {
-    pub choice: TensorChoice,
+    /// Every device on every layer as this says; `None`: the split by layers.
+    pub choice: Option<TensorChoice>,
     /// The median of the timed decode steps of one row.
     pub decode: Duration,
     /// The fastest timed wide step; `None` when the model runs no wide step.
@@ -92,24 +95,24 @@ impl RoleTime {
     }
 }
 
-/// What a trial of the worker's role measured and kept.
+/// What a trial of the workers' roles measured and kept.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoleTrial {
     /// The choices that were timed.
     pub times: Vec<RoleTime>,
     /// The choices that do not fit the devices, and why.
-    pub refused: Vec<(TensorChoice, String)>,
+    pub refused: Vec<(Option<TensorChoice>, String)>,
     /// The rows of the wide step (0 for none).
     pub wide_rows: u32,
-    /// The choice kept.
-    pub kept: TensorChoice,
+    /// The choice kept; `None`: the split by layers.
+    pub kept: Option<TensorChoice>,
     /// How long the trial took, parts opened and closed.
     pub took: Duration,
     /// Whether it was measured now or remembered, and where it is kept.
     pub memory: RoleMemory,
 }
 
-/// Where a trial of the worker's role is kept between loads.
+/// Where a trial of the workers' roles is kept between loads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RoleMemory {
     /// Measured now; no directory to keep it in.
@@ -124,12 +127,16 @@ pub enum RoleMemory {
 }
 
 /// What the format of a file of a remembered trial starts with.
-const MEMORY_FORMAT: &str = "ares roles 1";
+const MEMORY_FORMAT: &str = "ares roles 2";
 
-/// Times the worker's roles as [`trial`] does, or reads what a trial of the
-/// same model, cards, driver, route between the cards and binary kept in `dir`
-/// when the choice it kept fits the devices now; a trial measured now is written
-/// there.
+/// The routes of devices that share every layer: between all of them, and per device the
+/// route of its exchange with the mixer (`TensorPlan::routes`).
+pub(super) type Routes<'a> = (Route, &'a [Route]);
+
+/// Times the workers' roles as [`trial`] does, or reads what a trial of the
+/// same model, cards, driver, routes between the cards and binary kept in `dir`
+/// when the choice it kept is of the kind asked now ([`of_the_choices`]) and fits the
+/// devices now; a trial measured now is written there.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remembered_or_trial<B: MixtureGpu>(
     gguf: &Gguf,
@@ -138,19 +145,22 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
     devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
-    choices: &[TensorChoice],
+    choices: &[Option<TensorChoice>],
+    routes: Routes<'_>,
     dir: Option<&Path>,
 ) -> Result<RoleTrial, Error> {
-    let Some(dir) = dir else { return trial::<B>(gguf, c, w, devices, part, memory, choices) };
-    let route = B::route_between(devices)?;
-    let path = dir.join(memory_name::<B>(gguf, devices, route, wide_rows(part)));
+    let Some(dir) = dir else {
+        return trial::<B>(gguf, c, w, devices, part, memory, choices, routes);
+    };
+    let path = dir.join(memory_name::<B>(gguf, devices, routes, wide_rows(part)));
     if let Some(mut kept) = std::fs::read_to_string(&path).ok().and_then(|text| parse(&text))
-        && Placement::tensor(c, w, part, memory, &kept.kept, route).is_ok()
+        && of_the_choices(&kept, choices)
+        && place(c, w, part, memory, kept.kept.as_ref(), routes).is_ok()
     {
         kept.memory = RoleMemory::Remembered(path);
         return Ok(kept);
     }
-    let mut trial = trial::<B>(gguf, c, w, devices, part, memory, choices)?;
+    let mut trial = trial::<B>(gguf, c, w, devices, part, memory, choices, routes)?;
     if !trial.times.is_empty() {
         let written = std::fs::create_dir_all(dir).and_then(|()| {
             let tmp = path.with_extension("roles.tmp");
@@ -165,6 +175,26 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
     Ok(trial)
 }
 
+/// Whether a remembered trial answers a trial of `choices`: what it kept is one of them (the
+/// split by layers where that is one, devices on every layer with a mixer one of them has),
+/// and where the split by layers is one of them, it timed or refused that too. A trial of the
+/// same devices asked for another mixer, asked to share every layer, or asked to time the split
+/// by layers where the remembered one was asked for a tensor split, times its own (the key of
+/// the file is the devices, not what was asked of them).
+fn of_the_choices(remembered: &RoleTrial, choices: &[Option<TensorChoice>]) -> bool {
+    let kept = remembered.kept.as_ref();
+    let of_kind = choices.iter().any(|c| match (c, kept) {
+        (None, None) => true,
+        (Some(c), Some(kept)) => c.mixer == kept.mixer,
+        _ => false,
+    });
+    let by_layers = || {
+        let timed = remembered.times.iter().any(|t| t.choice.is_none());
+        timed || remembered.refused.iter().any(|(choice, _)| choice.is_none())
+    };
+    of_kind && (!choices.contains(&None) || by_layers())
+}
+
 /// The rows of the trial's wide step for a model with `part`'s options (0 for none).
 fn wide_rows(part: &Options) -> u32 {
     if part.own_rows() > MAX_BATCH { part.own_rows().min(WIDE_ROWS) } else { 0 }
@@ -173,14 +203,14 @@ fn wide_rows(part: &Options) -> u32 {
 /// The name of the file that keeps the trial of `devices` for the model in `gguf`:
 /// a fingerprint of the model's files, of the cards (name and UUID, in order), of the
 /// driver (its version and the CUDA version it implements), of this binary (its size and
-/// when it was written) and of the step: the route between the cards and the rows of the
+/// when it was written) and of the step: the routes between the cards and the rows of the
 /// wide step. The patched driver with peer access and the system's without it can report
-/// the same version, so the route is a part of its own: a trial measured with peer writes
+/// the same version, so the routes are a part of their own: a trial measured with peer writes
 /// is not kept for a load through host memory, nor the other way.
 fn memory_name<B: MixtureGpu>(
     gguf: &Gguf,
     devices: &[B::Device],
-    route: Route,
+    routes: Routes<'_>,
     wide_rows: u32,
 ) -> String {
     let mut key = MEMORY_FORMAT.as_bytes().to_vec();
@@ -201,19 +231,19 @@ fn memory_name<B: MixtureGpu>(
             meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         key.extend_from_slice(&written.unwrap_or_default().as_nanos().to_le_bytes());
     }
-    key.extend_from_slice(&step_key(route, wide_rows));
+    key.extend_from_slice(&step_key(routes, wide_rows));
     memory_file_name(&key)
 }
 
-/// The step's part of a remembered trial's key: the route between the cards and the
-/// rows of the wide step.
-fn step_key(route: Route, wide_rows: u32) -> [u8; 5] {
-    let mut key = [0; 5];
-    key[0] = match route {
+/// The step's part of a remembered trial's key: the routes between the cards (between all,
+/// then each device's with the mixer) and the rows of the wide step.
+fn step_key((route, routes): Routes<'_>, wide_rows: u32) -> Vec<u8> {
+    let letter = |route: &Route| match route {
         Route::Peer => b'p',
         Route::Host => b'h',
     };
-    key[1..].copy_from_slice(&wide_rows.to_le_bytes());
+    let mut key: Vec<u8> = std::iter::once(&route).chain(routes).map(letter).collect();
+    key.extend_from_slice(&wide_rows.to_le_bytes());
     key
 }
 
@@ -229,23 +259,44 @@ fn memory_file_name(key: &[u8]) -> String {
     format!("{:016x}{:016x}.roles", hash(0), hash(1))
 }
 
-/// A choice as one line's words: the mixer, the core share's bits, the shared
-/// expert on the mixer.
-fn choice_words(c: &TensorChoice) -> String {
-    format!("{} {:016x} {}", c.mixer, c.core_share.to_bits(), u8::from(c.shared_on_mixer))
+/// The words of a choice in a line: four (the mixer, the core share's bits, the shared expert
+/// on the mixer, the workers' shares' bits or `-` for even ones), or `layers` and three `-`.
+const CHOICE_WORDS: usize = 4;
+
+/// A choice as one line's words ([`CHOICE_WORDS`]).
+fn choice_words(c: Option<&TensorChoice>) -> String {
+    let Some(c) = c else { return "layers - - -".to_owned() };
+    let workers = match c.worker_shares.is_empty() {
+        true => "-".to_owned(),
+        false => {
+            let bits: Vec<String> =
+                c.worker_shares.iter().map(|s| format!("{:016x}", s.to_bits())).collect();
+            bits.join(",")
+        }
+    };
+    format!("{} {:016x} {} {workers}", c.mixer, c.core_share.to_bits(), u8::from(c.shared_on_mixer))
 }
 
-fn parse_choice(words: &[&str]) -> Option<TensorChoice> {
-    let [mixer, core, shared] = words else { return None };
-    Some(TensorChoice {
+/// The choice of a line's words; `Some(None)` for the split by layers.
+fn parse_choice(words: &[&str]) -> Option<Option<TensorChoice>> {
+    let [mixer, core, shared, workers] = words else { return None };
+    if *mixer == "layers" {
+        return (*core == "-" && *shared == "-" && *workers == "-").then_some(None);
+    }
+    let bits = |word: &str| u64::from_str_radix(word, 16).ok().map(f64::from_bits);
+    Some(Some(TensorChoice {
         mixer: mixer.parse().ok()?,
-        core_share: f64::from_bits(u64::from_str_radix(core, 16).ok()?),
+        core_share: bits(core)?,
         shared_on_mixer: match *shared {
             "1" => true,
             "0" => false,
             _ => return None,
         },
-    })
+        worker_shares: match *workers {
+            "-" => Vec::new(),
+            list => list.split(',').map(bits).collect::<Option<_>>()?,
+        },
+    }))
 }
 
 /// The file of a remembered trial: a line per choice timed or refused, then what
@@ -256,7 +307,7 @@ fn unparse(t: &RoleTrial) -> String {
     for time in &t.times {
         out += &format!(
             "time {} {} {} {} {}\n",
-            choice_words(&time.choice),
+            choice_words(time.choice.as_ref()),
             ns(time.decode),
             time.wide.map_or("-".to_owned(), ns),
             ns(time.opened),
@@ -264,9 +315,9 @@ fn unparse(t: &RoleTrial) -> String {
         );
     }
     for (choice, why) in &t.refused {
-        out += &format!("refused {} {}\n", choice_words(choice), why.replace('\n', " "));
+        out += &format!("refused {} {}\n", choice_words(choice.as_ref()), why.replace('\n', " "));
     }
-    out + &format!("kept {}\n", choice_words(&t.kept))
+    out + &format!("kept {}\n", choice_words(t.kept.as_ref()))
 }
 
 /// A remembered trial; `None` for a file that is not one, whole.
@@ -283,15 +334,19 @@ fn parse(text: &str) -> Option<RoleTrial> {
         match words.as_slice() {
             ["wide_rows", n] => wide_rows = Some(n.parse().ok()?),
             ["took", n] => took = Some(ns(n)?),
-            ["time", rest @ ..] if rest.len() == 7 => times.push(RoleTime {
-                choice: parse_choice(&rest[..3])?,
-                decode: ns(rest[3])?,
-                wide: if rest[4] == "-" { None } else { Some(ns(rest[4])?) },
-                opened: ns(rest[5])?,
-                took: ns(rest[6])?,
-            }),
-            ["refused", rest @ ..] if rest.len() >= 3 => {
-                refused.push((parse_choice(&rest[..3])?, rest[3..].join(" ")));
+            ["time", rest @ ..] if rest.len() == CHOICE_WORDS + 4 => {
+                let at = |i: usize| rest[CHOICE_WORDS + i];
+                times.push(RoleTime {
+                    choice: parse_choice(&rest[..CHOICE_WORDS])?,
+                    decode: ns(at(0))?,
+                    wide: if at(1) == "-" { None } else { Some(ns(at(1))?) },
+                    opened: ns(at(2))?,
+                    took: ns(at(3))?,
+                })
+            }
+            ["refused", rest @ ..] if rest.len() >= CHOICE_WORDS => {
+                let why = rest[CHOICE_WORDS..].join(" ");
+                refused.push((parse_choice(&rest[..CHOICE_WORDS])?, why));
             }
             ["kept", rest @ ..] => kept = Some(parse_choice(rest)?),
             _ => return None,
@@ -307,10 +362,28 @@ fn parse(text: &str) -> Option<RoleTrial> {
     })
 }
 
-/// Times every choice of `choices` on `devices` (two, the first choice's
-/// mixer the same in all) and keeps the fastest. A choice that does not fit
-/// with the model's options `part` is refused; when none fits, the first is
-/// kept, and placing it says why it does not fit.
+/// Where `choice` places the model with the options `part` on devices of `memory`: every
+/// device on every layer as it says, or (`None`) a range of layers each.
+fn place<C: ares_gpu::PlanConfig>(
+    c: &Config,
+    w: &Weights<'_>,
+    part: &Options,
+    memory: &[DeviceMemory<C>],
+    choice: Option<&TensorChoice>,
+    (route, routes): Routes<'_>,
+) -> Result<Placement, ares_runtime::ModelError> {
+    match choice {
+        Some(choice) => Placement::tensor(c, w, part, memory, choice, route, routes),
+        None => Placement::plan(c, w, part, memory),
+    }
+}
+
+/// Times every choice of `choices` on `devices` (every device on every layer as a choice
+/// says, the mixer the same in all, or by layers for `None`) and keeps the fastest. A choice
+/// that does not fit with the model's options `part` is refused, and so is every device on
+/// every layer when `devices` name one card twice ([`SHARE_ONE_CARD`]); when none is left, the
+/// first is kept, and placing it says why it does not fit.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn trial<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
@@ -318,7 +391,8 @@ pub(super) fn trial<B: MixtureGpu>(
     devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
-    choices: &[TensorChoice],
+    choices: &[Option<TensorChoice>],
+    routes: Routes<'_>,
 ) -> Result<RoleTrial, Error> {
     let started = Instant::now();
     let wide_rows = wide_rows(part);
@@ -340,28 +414,33 @@ pub(super) fn trial<B: MixtureGpu>(
         prune: None,
         ..part.clone()
     };
-    let route = B::route_between(devices)?;
     let mapped = gguf.reopen().map_err(|e| Error::Invalid(e.to_string()))?;
     let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
     let mut times = Vec::with_capacity(choices.len());
     let mut refused = Vec::new();
+    let twice = super::placement::card_named_twice::<B>(devices);
     for choice in choices {
+        if let (Some(_), Some(card)) = (choice, twice) {
+            let why = format!("{} {}", super::placement::named_twice(card), SHARE_ONE_CARD);
+            refused.push((choice.clone(), why));
+            continue;
+        }
         // The placement as the load will make it, with the model's options:
         // a choice that does not fit is no choice.
-        let placement = match Placement::tensor(c, w, part, memory, choice, route) {
+        let placement = match place(c, w, part, memory, choice.as_ref(), routes) {
             Ok(placement) => placement,
             Err(e) => {
-                refused.push((*choice, e.to_string()));
+                refused.push((choice.clone(), e.to_string()));
                 continue;
             }
         };
         match time_choice::<B>(gguf, c, w, devices, &opts, memory, &placement, &table, wide_rows) {
-            Ok(time) => times.push(RoleTime { choice: *choice, ..time }),
-            Err(e) if is_out_of_memory(&e) => refused.push((*choice, e.to_string())),
+            Ok(time) => times.push(RoleTime { choice: choice.clone(), ..time }),
+            Err(e) if is_out_of_memory(&e) => refused.push((choice.clone(), e.to_string())),
             Err(e) => return Err(e),
         }
     }
-    let kept = faster(&times).unwrap_or(choices[0]);
+    let kept = faster(&times).unwrap_or_else(|| choices[0].clone());
     Ok(RoleTrial {
         times,
         refused,
@@ -374,8 +453,8 @@ pub(super) fn trial<B: MixtureGpu>(
 
 /// The choice of `times` that costs the least ([`RoleTime::cost`]); the first
 /// of equal ones.
-fn faster(times: &[RoleTime]) -> Option<TensorChoice> {
-    times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).map(|t| t.choice)
+fn faster(times: &[RoleTime]) -> Option<Option<TensorChoice>> {
+    times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).map(|t| t.choice.clone())
 }
 
 fn is_out_of_memory(e: &Error) -> bool {
@@ -397,15 +476,16 @@ fn time_choice<B: MixtureGpu>(
     wide_rows: u32,
 ) -> Result<RoleTime, Error> {
     let started = Instant::now();
-    let tensor =
-        placement.tensor.as_ref().ok_or_else(|| Error::invalid("a trial of no tensor split"))?;
-    let mixer = tensor.mixer;
+    let n = devices.len();
+    if placement.n_devices() != n {
+        return Err(Error::invalid("a trial of a placement on other devices"));
+    }
     let mut ledgers: Vec<Ledger> = devices
         .iter()
         .zip(memory)
         .map(|(d, m)| Ledger::new(format!("{}{} trial", B::NAME, d.ordinal()), m.budget))
         .collect();
-    let mut parts: Vec<Part<B>> = Vec::with_capacity(2);
+    let mut parts: Vec<Part<B>> = Vec::with_capacity(n);
     for (index, device) in devices.iter().enumerate() {
         let ledger = &mut ledgers[index];
         parts.push(open::open_part::<B>(c, w, opts, placement, index, device, ledger, table)?);
@@ -416,15 +496,17 @@ fn time_choice<B: MixtureGpu>(
     // zeros: expert `e` in slot `e` modulo their number.
     let (layout, _) = Layout::new(gguf, c, w, placement, None)?;
     let n_experts = c.experts().count;
-    let mut pools = Vec::with_capacity(2);
-    let mut slots = Vec::with_capacity(2);
-    let mut tables = Vec::with_capacity(2);
-    let mut addresses: Vec<Vec<Vec<u64>>> = vec![Vec::new(); 2];
+    let mut pools = Vec::with_capacity(n);
+    let mut slots = Vec::with_capacity(n);
+    let mut tables = Vec::with_capacity(n);
+    let mut addresses: Vec<Vec<Vec<u64>>> = vec![Vec::new(); n];
     for (index, device) in devices.iter().enumerate() {
         let part = &mut parts[index];
         pools.push(B::DeviceBuffer::new(device, part.pool_bytes().max(64))?);
         part.own_pages()?;
-        let stride = (0..c.n_layer)
+        let layers = part.layer_range();
+        let stride = layers
+            .clone()
             .map(|layer| layout.specs[layout.store_layer(index, layer)].slot_bytes)
             .max()
             .unwrap_or(1)
@@ -440,31 +522,30 @@ fn time_choice<B: MixtureGpu>(
         // SAFETY: the whole buffer, of this device.
         unsafe { stream.fill(pool.ptr(), 0, (count * stride) as usize)? };
         stream.synchronize()?;
-        let entries: Vec<u8> = (0..c.n_layer)
+        let entries: Vec<u8> = layers
+            .clone()
             .flat_map(|_| (0..n_experts).flat_map(|e| ((e as u64 % count) as i32).to_le_bytes()))
             .collect();
-        let table = B::DeviceBuffer::new(device, entries.len() as u64)?;
+        let table = B::DeviceBuffer::new(device, entries.len().max(64) as u64)?;
         table.write(0, &entries)?;
         let row = 4 * n_experts as u64;
         part.set_experts(
-            (0..c.n_layer)
-                .map(|layer| ExpertAt {
-                    table: table.ptr().offset(layer as u64 * row),
+            (0..layers.len())
+                .map(|i| ExpertAt {
+                    table: table.ptr().offset(i as u64 * row),
                     pool: pool.ptr(),
                     far: None,
                     host: None,
                 })
                 .collect(),
         )?;
-        addresses[index] = (0..c.n_layer)
-            .map(|layer| {
+        addresses[index] = layers
+            .enumerate()
+            .map(|(i, layer)| {
                 (0..n_experts as u32)
-                    .map(|e| {
-                        if placement.owner(layer, e) == index {
-                            part.slot_address(layer, e % count as u32)
-                        } else {
-                            0
-                        }
+                    .map(|e| match placement.owner(layer, e) == index {
+                        true => part.slot_address(i, e % count as u32),
+                        false => 0,
                     })
                     .collect()
             })
@@ -474,13 +555,31 @@ fn time_choice<B: MixtureGpu>(
     }
     let streams: Vec<B::Stream> =
         devices.iter().map(|d| B::Stream::new(d)).collect::<Result<_, _>>()?;
+    // Devices that share every layer run the mixer first, then its workers; a split by layers
+    // runs the devices in turn and hands the residual over in lanes, as a session does.
+    let (order, handover) = match &placement.tensor {
+        Some(tensor) => {
+            (std::iter::once(tensor.mixer).chain(placement.workers()).collect::<Vec<_>>(), None)
+        }
+        None if n > 1 => {
+            let values = opts.max_rows * c.wide() as u32;
+            let mesh = B::Mesh::new(devices, values)?;
+            let lanes = (1..n)
+                .map(|to| B::Lane::new(&mesh, to - 1, to, PARCELS as u32, values))
+                .collect::<Result<Vec<_>, _>>()?;
+            ((0..n).collect(), Some((mesh, lanes)))
+        }
+        None => ((0..n).collect(), None),
+    };
     let mut run = Runner {
         c,
         parts: &mut parts,
         streams: &streams,
         pools: &pools,
         addresses: &addresses,
-        mixer,
+        shared: placement.tensor.is_some(),
+        order,
+        lanes: handover.as_ref().map_or(&[], |(_, lanes)| lanes.as_slice()),
         position: 0,
         step: 0,
         ngram: ngram_shape(c).map_or(0, |g| g.fetched_row_bytes()),
@@ -505,7 +604,7 @@ fn time_choice<B: MixtureGpu>(
     }
     decode.sort();
     Ok(RoleTime {
-        choice: tensor.choice,
+        choice: placement.tensor.as_ref().map(|t| t.choice.clone()),
         decode: decode[decode.len() / 2],
         wide,
         opened,
@@ -519,10 +618,16 @@ struct Runner<'a, B: MixtureGpu = Cuda> {
     parts: &'a mut [Part<B>],
     streams: &'a [B::Stream],
     pools: &'a [B::DeviceBuffer],
-    /// Per device and layer, where each expert the device owns is (0 for the
+    /// Per device and layer of its part, where each expert the device owns is (0 for the
     /// others): the tables of a wide step's round.
     addresses: &'a [Vec<Vec<u64>>],
-    mixer: usize,
+    /// Whether the devices share every layer; otherwise each holds a range of layers.
+    shared: bool,
+    /// The devices in the order a step enqueues them: the mixer, then its workers; by layers,
+    /// in the order of the layers.
+    order: Vec<usize>,
+    /// The hand-over from each device of a split by layers to the next.
+    lanes: &'a [B::Lane],
     /// The next cell of the one sequence, and the steps so far.
     position: u32,
     step: u32,
@@ -532,11 +637,10 @@ struct Runner<'a, B: MixtureGpu = Cuda> {
 
 impl<B: MixtureGpu> Runner<'_, B> {
     /// One step of `rows` rows of the sequence, timed from its first launch to
-    /// the end of both devices.
+    /// the end of every device.
     fn step(&mut self, rows: u32) -> Result<Duration, Error> {
         let c = self.c;
         self.step += 1;
-        let (mixer, worker) = (self.mixer, 1 - self.mixer);
         // Tokens spread over the vocabulary; what they are changes no time.
         let tokens: Vec<u32> =
             (0..rows).map(|r| ((self.position + r) * 7919 + 13) % c.n_vocab as u32).collect();
@@ -548,62 +652,98 @@ impl<B: MixtureGpu> Runner<'_, B> {
         let rows_of_table = vec![0u8; (u64::from(rows) * self.ngram) as usize];
         let per_step = 8 * (c.n_layer as u32 + 1);
         let xbase = self.step.wrapping_mul(per_step).wrapping_add(1);
-        let ngram_layer = self.parts[mixer].ngram_layer();
-        let env = |device: usize, layer: usize| StepEnv {
+        let ngram_layers: Vec<Option<usize>> = self.parts.iter().map(|p| p.ngram_layer()).collect();
+        let env = |device: usize, layer: usize, inbound: Option<ares_gpu::DevicePtr>| StepEnv {
             stream: &self.streams[device],
             record: &record,
             segments: &segments,
             token: self.step,
             tokens: &tokens,
-            ngram: ngram_layer.filter(|at| layer >= *at).map(|_| rows_of_table.as_slice()),
-            inbound: None,
+            ngram: ngram_layers[device].filter(|at| layer >= *at).map(|_| rows_of_table.as_slice()),
+            inbound,
             xbase,
             pools: self.pools[device].ptr(),
             replay: &[],
         };
         let started = Instant::now();
-        for device in [mixer, worker] {
-            self.parts[device].begin(&env(device, 0))?;
-        }
-        for i in 0..c.n_layer {
-            for device in [mixer, worker] {
-                self.parts[device].enqueue_layer(&env(device, i), i)?;
+        if self.shared {
+            let (mixer, workers) = (self.order[0], &self.order[1..]);
+            for &device in &self.order {
+                self.parts[device].begin(&env(device, 0, None))?;
             }
-            if rows > MAX_BATCH {
-                // The mixer computes its experts at once; the worker once the
-                // picks have reached the host, as in a step of the session.
-                self.parts[mixer].experts_round(
-                    &env(mixer, i),
-                    i,
-                    &self.addresses[mixer][i],
-                    None,
-                )?;
-                let board = self.parts[mixer].board();
-                let waiting = Instant::now();
-                while !board.arrived(i)? {
-                    if waiting.elapsed() > Duration::from_secs(30) {
-                        return Err(Error::invalid(format!(
-                            "the picks of layer {i} did not arrive"
-                        )));
-                    }
-                    std::hint::spin_loop();
+            for i in 0..c.n_layer {
+                for &device in &self.order {
+                    self.parts[device].enqueue_layer(&env(device, i, None), i)?;
                 }
-                let picks = board.record(i).to_vec();
-                self.parts[worker].experts_round(
-                    &env(worker, i),
-                    i,
-                    &self.addresses[worker][i],
-                    Some(&picks),
-                )?;
+                if rows > MAX_BATCH {
+                    // The mixer computes its experts at once; the workers once the
+                    // picks have reached the host, as in a step of the session.
+                    let addresses = &self.addresses[mixer][i];
+                    self.parts[mixer].experts_round(&env(mixer, i, None), i, addresses, None)?;
+                    let picks = self.picks(mixer, i)?;
+                    for &worker in workers {
+                        let addresses = &self.addresses[worker][i];
+                        let env = env(worker, i, None);
+                        self.parts[worker].experts_round(&env, i, addresses, Some(&picks))?;
+                    }
+                }
+            }
+            let last = c.n_layer - 1;
+            for &device in workers.iter().chain([&mixer]) {
+                self.parts[device].end(&env(device, last, None))?;
+            }
+        } else {
+            let mut parcel: Option<B::Parcel> = None;
+            for (at, &device) in self.order.iter().enumerate() {
+                let stream = &self.streams[device];
+                let inbound = match &parcel {
+                    // SAFETY: the parcel is read on this stream between here and its release
+                    // below, by the copy `Part::begin` enqueues.
+                    Some(parcel) => Some(unsafe { self.lanes[at - 1].receive(stream, parcel)? }),
+                    None => None,
+                };
+                self.parts[device].begin(&env(device, 0, inbound))?;
+                if let Some(parcel) = parcel.take() {
+                    self.lanes[at - 1].release(stream, parcel)?;
+                }
+                // A part's layers by their place in it (its n-gram layer's as well).
+                for i in 0..self.parts[device].n_layers() {
+                    let env = env(device, i, None);
+                    self.parts[device].enqueue_layer(&env, i)?;
+                    if rows > MAX_BATCH {
+                        let addresses = &self.addresses[device][i];
+                        self.parts[device].experts_round(&env, i, addresses, None)?;
+                    }
+                }
+                let last = c.n_layer - 1;
+                self.parts[device].end(&env(device, last, None))?;
+                if at + 1 < self.order.len() {
+                    let values = rows * c.wide() as u32;
+                    // SAFETY: the residual of the part holds the step's rows and is not
+                    // written again before the next step.
+                    parcel = Some(unsafe {
+                        self.lanes[at].send_f32(stream, self.parts[device].residual(), values)?
+                    });
+                }
             }
         }
-        let last = c.n_layer - 1;
-        self.parts[worker].end(&env(worker, last))?;
-        self.parts[mixer].end(&env(mixer, last))?;
         for stream in self.streams {
             stream.synchronize()?;
         }
         Ok(started.elapsed())
+    }
+
+    /// The picks of layer `i` the mixer's router made, once they have reached the host.
+    fn picks(&self, mixer: usize, i: usize) -> Result<Vec<u8>, Error> {
+        let board = self.parts[mixer].board();
+        let waiting = Instant::now();
+        while !board.arrived(i)? {
+            if waiting.elapsed() > Duration::from_secs(30) {
+                return Err(Error::invalid(format!("the picks of layer {i} did not arrive")));
+            }
+            std::hint::spin_loop();
+        }
+        Ok(board.record(i).to_vec())
     }
 }
 
@@ -613,7 +753,12 @@ mod tests {
 
     fn time(core_share: f64, decode_ms: f64, wide_ms: Option<f64>) -> RoleTime {
         RoleTime {
-            choice: TensorChoice { mixer: 0, core_share, shared_on_mixer: core_share >= 1.0 },
+            choice: Some(TensorChoice {
+                mixer: 0,
+                core_share,
+                shared_on_mixer: core_share >= 1.0,
+                worker_shares: Vec::new(),
+            }),
             decode: Duration::from_secs_f64(decode_ms / 1e3),
             wide: wide_ms.map(|ms| Duration::from_secs_f64(ms / 1e3)),
             opened: Duration::ZERO,
@@ -623,31 +768,79 @@ mod tests {
 
     /// Each kind of step counts by how much faster it is: a decode step 3 %
     /// slower is worth a wide step 27 % faster, and not one 2 % faster; a
-    /// model without wide steps is decided by the decode step.
+    /// model without wide steps is decided by the decode step. The split by layers is
+    /// weighed as every other choice.
     #[test]
     fn the_choice_faster_in_both_steps_together_is_kept() {
         let share = |decode, wide| time(0.75, decode, wide);
         let alone = |decode, wide| time(1.0, decode, wide);
-        let kept = |a: RoleTime, b: RoleTime| faster(&[a, b]).unwrap().core_share;
-        assert_eq!(kept(share(17.4, Some(1020.0)), alone(18.0, Some(800.0))), 1.0);
-        assert_eq!(kept(share(17.4, Some(1020.0)), alone(18.0, Some(1000.0))), 0.75);
-        assert_eq!(kept(share(17.4, None), alone(18.0, None)), 0.75);
-        assert_eq!(kept(share(18.4, None), alone(18.0, None)), 1.0);
+        let layers = |decode, wide| RoleTime { choice: None, ..time(0.0, decode, wide) };
+        let kept = |times: &[RoleTime]| faster(times).unwrap().map(|c| c.core_share);
+        assert_eq!(kept(&[share(17.4, Some(1020.0)), alone(18.0, Some(800.0))]), Some(1.0));
+        assert_eq!(kept(&[share(17.4, Some(1020.0)), alone(18.0, Some(1000.0))]), Some(0.75));
+        assert_eq!(kept(&[share(17.4, None), alone(18.0, None)]), Some(0.75));
+        assert_eq!(kept(&[share(18.4, None), alone(18.0, None)]), Some(1.0));
+        let three = |l| [share(17.4, Some(1020.0)), alone(18.0, Some(1000.0)), l];
+        assert_eq!(kept(&three(layers(19.0, Some(900.0)))), None, "17.1 against 17.7");
+        assert_eq!(kept(&three(layers(19.0, Some(950.0)))), Some(0.75), "18.05 against 17.7");
         assert_eq!(faster(&[]), None);
     }
 
-    /// A trial written to its file reads back as it was, bit for bit; a file that is
-    /// not whole is no trial; the name changes with every part of the key, the route
-    /// between the cards among them.
+    /// A remembered trial is keyed by the devices, not by what a load asks of them: one that
+    /// kept mixer 0 was taken for a load that asked for mixer 1 (before 2026-12-15), one that
+    /// kept the split by layers would be for a load asked to share every layer, and one asked
+    /// for a tensor split, which never timed the split by layers, answered a later trial that
+    /// asks to time it (before the review of 2026-12-16).
+    #[test]
+    fn a_remembered_choice_answers_only_a_trial_of_its_kind() {
+        let on = |mixer| Some(TensorChoice { mixer, ..time(0.5, 1.0, None).choice.unwrap() });
+        let shared = [on(0), on(0).map(|c| TensorChoice { core_share: 1.0, ..c })];
+        let with_layers = [shared[0].clone(), shared[1].clone(), None];
+        let remembered = |kept: Option<TensorChoice>, choices: &[Option<TensorChoice>]| RoleTrial {
+            times: choices
+                .iter()
+                .map(|c| RoleTime { choice: c.clone(), ..time(0.5, 1.0, None) })
+                .collect(),
+            refused: Vec::new(),
+            wide_rows: 0,
+            kept,
+            took: Duration::ZERO,
+            memory: RoleMemory::None,
+        };
+        // Another core share or role of the same mixer: the remembered trial chose among them.
+        assert!(of_the_choices(&remembered(on(0), &shared), &shared));
+        assert!(of_the_choices(&remembered(on(0), &with_layers), &with_layers));
+        assert!(of_the_choices(&remembered(on(0), &with_layers), &shared));
+        assert!(of_the_choices(&remembered(None, &with_layers), &with_layers));
+        // A split by layers kept for a load that may take it, not for one asked to share
+        // every layer; a mixer that was not asked.
+        assert!(!of_the_choices(&remembered(None, &with_layers), &shared));
+        assert!(!of_the_choices(&remembered(on(1), &shared), &shared));
+        // A tensor split remembered from a load that asked for one never timed the split by
+        // layers: a trial that times it measures its own, unless the split by layers was
+        // refused then (it would be again).
+        let tensor_only = remembered(on(0), &shared);
+        assert!(!of_the_choices(&tensor_only, &with_layers));
+        let refused = RoleTrial { refused: vec![(None, "twice".to_owned())], ..tensor_only };
+        assert!(of_the_choices(&refused, &with_layers));
+    }
+
+    /// A trial written to its file reads back as it was, bit for bit, the workers' shares and
+    /// the split by layers among its choices; a file that is not whole is no trial; the name
+    /// changes with every part of the key, the routes between the cards among them.
     #[test]
     fn a_remembered_trial_reads_back_as_it_was_kept() {
         let mut share = time(0.6180339887, 17.4, Some(1020.5));
         share.opened = Duration::from_millis(1600);
         share.took = Duration::from_millis(2100);
+        if let Some(choice) = &mut share.choice {
+            choice.worker_shares = vec![0.59375, 0.40625];
+        }
         let alone = time(1.0, 18.0, None);
+        let layers = RoleTime { choice: None, ..time(0.0, 19.5, Some(990.25)) };
         let trial = RoleTrial {
-            kept: share.choice,
-            times: vec![share, alone.clone()],
+            kept: share.choice.clone(),
+            times: vec![share, alone.clone(), layers],
             refused: vec![(alone.choice, "does not fit:\nCUDA1 short".to_owned())],
             wide_rows: 512,
             took: Duration::from_millis(4150),
@@ -658,20 +851,26 @@ mod tests {
         assert_eq!(back.refused[0].1, "does not fit: CUDA1 short");
         back.refused[0].1 = trial.refused[0].1.clone();
         assert_eq!(back, trial);
+        let by_layers = RoleTrial { kept: None, ..trial.clone() };
+        assert_eq!(parse(&unparse(&by_layers)).map(|t| t.kept), Some(None));
         let cut = &text[..text.rfind("kept").unwrap()];
         assert_eq!(parse(cut), None, "without what it kept");
-        assert_eq!(parse(&text.replace(MEMORY_FORMAT, "ares roles 0")), None);
+        assert_eq!(parse(&text.replace(MEMORY_FORMAT, "ares roles 1")), None);
         let name = memory_file_name(b"model cards driver binary 512");
         assert_eq!(name, memory_file_name(b"model cards driver binary 512"));
         assert_ne!(name, memory_file_name(b"model cards driver binary 256"));
         assert!(name.ends_with(".roles") && name.len() == 32 + 6, "{name}");
-        let step = |route, rows| {
+        let step = |routes: Routes<'_>, rows| {
             let mut key = b"model cards driver binary".to_vec();
-            key.extend_from_slice(&step_key(route, rows));
+            key.extend_from_slice(&step_key(routes, rows));
             memory_file_name(&key)
         };
-        assert_ne!(step(Route::Peer, 512), step(Route::Host, 512), "the route is kept apart");
-        assert_ne!(step(Route::Host, 512), step(Route::Host, 0));
-        assert_eq!(step(Route::Host, 512), step(Route::Host, 512));
+        let (peer, host) = (Route::Peer, Route::Host);
+        let two = |r| [r, r];
+        assert_ne!(step((peer, &two(peer)), 512), step((host, &two(host)), 512), "routes apart");
+        assert_ne!(step((host, &two(host)), 512), step((host, &two(host)), 0));
+        assert_eq!(step((host, &two(host)), 512), step((host, &two(host)), 512));
+        let mixed = [host, host, peer];
+        assert_ne!(step((host, &mixed), 512), step((host, &[host; 3]), 512), "per pair");
     }
 }

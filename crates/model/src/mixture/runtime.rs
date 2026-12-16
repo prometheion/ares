@@ -252,8 +252,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             };
             // The entries the store copies through are a ring of 256 KiB.
             pinned += frame.pinned_bytes(&opts.part, layers) + shares + (256 << 10);
-            // Without peer access the peer writes to the part through host memory.
-            if placement.tensor.as_ref().is_some_and(|t| t.route == ares_gpu::Route::Host) {
+            // A peer without peer access to the part writes to it through host memory.
+            if placement.tensor.as_ref().is_some_and(|t| t.route_of(index) == ares_gpu::Route::Host)
+            {
                 pinned += super::part::Part::<B>::mailbox_bytes(&frame);
             }
         }
@@ -261,10 +262,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pinned += PruneMask::<B>::bytes(config.n_layer, config.experts().count);
         }
         // The n-gram table is read from the file row by row as tokens need them, never held
-        // whole; the cache of its rows is the engine's memory to run, counted in `--ram`.
-        if config.ngram.is_some() {
-            pinned += opts.row_cache as u64;
-        }
+        // whole; the cache of its rows, the buffers of its reads and the rows of the widest
+        // step's gathers are the engine's memory to run, counted in `--ram`.
+        let widest = opts.pass_rows.max(opts.part.max_rows);
+        pinned += ngram::most_bytes(config.ngram.as_ref(), opts.row_cache, widest);
         let n = placement.n_devices();
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         let gguf = Arc::new(gguf);
@@ -974,6 +975,13 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         match self.flow.get() {
             Some(flow) => flow.make_room(live, true),
             None => Ok(0),
+        }
+    }
+
+    fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
+        match self.flow.get() {
+            Some(flow) => flow.make_room_for_places(short),
+            None => Ok(()),
         }
     }
 

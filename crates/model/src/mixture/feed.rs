@@ -1321,7 +1321,12 @@ mod tests {
             slots: 0,
             experts: 0,
         };
-        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let choice = TensorChoice {
+            mixer: 0,
+            core_share: 0.5,
+            shared_on_mixer: false,
+            worker_shares: Vec::new(),
+        };
         Placement {
             devices: vec![device(true), device(false)],
             tensor: Some(TensorPlan {
@@ -1330,9 +1335,10 @@ mod tests {
                 expert_share: vec![0.5, 0.5],
                 owners: None,
                 choice,
-                trial: None,
                 route: Route::Peer,
+                routes: vec![Route::Peer; 2],
             }),
+            trial: None,
         }
     }
 
@@ -1436,9 +1442,15 @@ mod tests {
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
-        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let choice = TensorChoice {
+            mixer: 0,
+            core_share: 0.5,
+            shared_on_mixer: false,
+            worker_shares: Vec::new(),
+        };
         let memory = [GIB, GIB].map(|budget| DeviceMemory::cuda(budget, 46));
-        let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+        let placement =
+            Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer, &[]).unwrap();
         let (layout, map) = Layout::new(&gguf, &c, &w, &placement, None).unwrap();
         let vram = layout.slot_vram(&placement, &[GIB, GIB]);
         assert!(layout.vram_held(&placement, &vram) >= layout.expert_bytes, "VRAM holds all");
@@ -1486,9 +1498,15 @@ mod tests {
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
-        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let choice = TensorChoice {
+            mixer: 0,
+            core_share: 0.5,
+            shared_on_mixer: false,
+            worker_shares: Vec::new(),
+        };
         let memory = [GIB, GIB].map(|budget| DeviceMemory::cuda(budget, 46));
-        let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+        let placement =
+            Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer, &[]).unwrap();
         let (layout, map) = Layout::new(&gguf, &c, &w, &placement, None).unwrap();
         let vram = layout.slot_vram(&placement, &[GIB, GIB]);
         let config = |ram| {

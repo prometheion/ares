@@ -59,3 +59,109 @@ The host route costs about 1.3 ms a decode step (five relays a layer, each a lau
 host memory); the prompt's time is the experts read from the file in both. Wide steps (the
 relay of many rows) are not measured.
 
+
+## 2026-12-16: the record in parts and the load's skeleton (steps 13 and 14)
+
+The release server of main (fc3b54d5) against the branch (edd04726: `write_record` in parts, the
+conductor's record copied into the executor's; both loads through `load/phases.rs`), RTX 4070 +
+RTX 3060, `--drafters none`, A B A B under the exclusive quiet lock and the GPU lock, after a
+warm run of each model (loads 1.9 to 8.1 at the starts, MemAvailable never below 18 GiB). A
+server's first load is timed from the process start to `/v1/models` saying `loaded`, then one
+greedy request (a prompt of 3041 tokens, 256 tokens of reply), an unload, a load through the
+API and an unload. Unload: from the request to the "engine has stopped" line.
+
+| Model | Build | First load, s | Load through the API, s | Unloads, s | Prompt tok/s | Decode tok/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 35B UD-Q4_K_XL, `--ram 10G` | main | 17.6, 16.2 | 17.8, 17.9 | 0.76 each | 1234, 1225 | 71.1, 70.7 |
+| | branch | 16.5, 16.4 | 18.1, 17.9 | 0.76 each | 1240, 1214 | (1 token), 72.1 |
+| Flash-Next UD-Q4_K_XL, `--ram 8G` | main | 34.1, 35.5 | 34.1, 34.9 | 0.77 to 1.02 | 71, 72 | (1 token) |
+| | branch | 36.1, 35.4 | 35.3, 35.6 | 0.76 to 1.03 | 72, 72 | (1 token) |
+| 27B UD-Q4_K_S | main | 8.6, 8.6 | 7.7, 7.7 | 0.51 each | 1216, 1213 | 36.7, 36.7 |
+| | branch | 8.6, 8.7 | 7.4, 7.7 | 0.51 each | 1217, 1214 | 36.8, 36.7 |
+
+No load got slower. The Flash-Next loads differ in the start alone (the weights from the drive to
+the devices: 5.6 to 7.6 s on main, 7.0 to 7.9 on the branch; main's first run had them in the
+page cache); its warm-up (18.4 s) and the price of a step (9.8 s) take the same on both. The
+branch's phase lines: the 35B plan 0.0 s, devices 0.5 to 0.7, budget 0.0, start 2.3 to 2.4,
+warm-up 12.1 to 13.9, prices 1.1 to 1.2, log 0.0; Flash-Next start 6.5 to 7.3, warm-up 17.7 to
+18.4, prices 9.8; the 27B devices 0.3 to 0.4 and start 7.1 to 8.3 (its price of a step is
+measured in the start).
+
+The greedy replies: the 27B gave the same first 64 tokens after each of 12 loads (six a build,
+`dcheck.sh`), its first token's log-probabilities within 0.03 of each other on both builds (the
+tensor split's shares are measured at each load). The 35B's reply differs from load to load on
+main as well (its first token's top log-probability -0.9 to -3.1 over six loads of main, the
+tiers and the near pages planned from prices measured at each load). A reply of a single end
+token came on both: 2 of 17 loads of the branch, 1 of 18 of main (`dcheck.sh` with the first
+token's top 8: the end token among them on 4 loads of the branch and 1 of main, at -2.3 to -4.1).
+Flash-Next ended at once on every load of both builds.
+
+`tools/agent-replay.py` on the 35B (`--ram 10G --context 131072 --cache <a fresh directory>`, 50
+turns, the prompt growing to 76K, side requests every 10 turns), A B A B in one hold (loads 2.1
+to 4.6 at the starts):
+
+| Build | Wall of the 50 turns, s | Prompt of turns 2-50, s | Decode over the 55 requests, tok/s | Median request, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| main | 102.9, 105.4 | 65.4, 67.0 | 70.7, 71.1 | 72.1, 72.1 |
+| branch | 109.7, 96.8 | 70.4, 65.8 | 68.2, 69.3 | 71.9, 72.0 |
+
+Request by request the decode rates of the two builds agree within half a percent, except for
+requests that fall into a slow mode past about 60K tokens (39 to 51 tok/s instead of 67 to 72),
+which comes on both builds and on a different number of requests in each run (main 5 and 2, the
+branch 6 and 5): that number is what the sums above differ by. The plans were the same (238 to
+240 near pages, 9522 to 9544 expert slots).
+
+## T3 on the two cards: the dense Qwen4's tensor split against the split by layers (2026-12-16, Q10)
+
+T3 (`Shape::dense_h`, the guess of Qwen4-27B's shape: 64 layers of 5120, four streams of rank
+320, 4 KV heads, an indexer of 16 heads, 28.9 B parameters) written by `q4synth` with Q3_K
+weights and BF16 stream mixers: 14.94 GiB, of which the layers' matrices 9.96 GiB, the stream
+mixers 3.25 GiB, the indexers 0.71 GiB, embedding and head 1.02 GiB. Through the server
+(branch `model/n-split` at 70c7e3c4) on the RTX 4070 and the RTX 3060 with the P2P driver,
+`--devices 0,1 --context 40000 --parallel 1 --drafters none`, every prompt with a new first line,
+greedy and `ignore_eos`; shares by the copy rate at load (0.584 / 0.416 under the tensor split,
+0.583 / 0.417 of the weights' bytes by layers). One exclusive hold, A B A B, the load average at
+each start in brackets; a 16K prompt first, then the prompt's seconds and the decode of 128
+tokens after it:
+
+| run (load) | 4K prompt | decode at 4K | 32K prompt | decode at 32K |
+|---|---:|---:|---:|---:|
+| tensor A (1.40) | 25.32 s | 23.41 | 217.43 s | 22.94 |
+| layers A (1.45) | 17.84 s | 19.70 | 146.53 s | 19.49 |
+| tensor B (1.42) | 25.20 s | 23.38 | 216.50 s | 22.91 |
+| layers B (1.48) | 17.81 s | 19.69 | 146.22 s | 19.48 |
+
+An hour before (the branch at a8c4132d, the same settings) two more runs by layers gave the same
+times (17.79-17.80 s and 19.68-19.69 tok/s at 4K, 146.06-146.14 s and 19.46-19.48 at 32K); the
+tensor split failed there on its first prompt past the indexer's dense limit (its attention
+blocks held 2 and 3 KV heads by turns, which device-made lists do not take: fixed in 70c7e3c4).
+
+The tensor split decodes 18 % faster (42.7 against 50.8 ms a token) and reads prompts 1.4 to
+1.5 times slower (159 against 225 tok/s at 4K, 148 against 219 at 32K). An agent's turn of 1.4K
+new tokens costs it 2.6 s more prompt, which its decode wins back after about 325 tokens of
+reply. That is no gain to put on the default path: a load that has to split a dense Qwen4 and is
+not told how keeps the split by layers (`TENSOR_SPLIT_BY_DEFAULT` stays false).
+
+What each device reads per token under the tensor split: 9.78 GiB on the RTX 4070 and 8.17 GiB
+on the RTX 3060 (the load's estimate; 3 GiB more than the model, since every device holds every
+stream mixer whole and the indexer of every attention layer it holds heads of). At the copy
+rates measured at load that is about 23 and 27 ms, so of the 42.7 ms a token about 16 ms are
+the split's 128 merges a token (two a layer) and the waits around them, not reads. Estimates for
+the two cuts Q10 leaves (not built):
+
+- **The stream mixers cut by rank.** `down` cut by its 320 ranks and their partial sums
+  gathered (320 floats a row), `up` cut by its output columns and gathered (5120 floats a row):
+  two syncs more a mixer, 256 a token, about 2.5 to 5 ms at 10 to 20 µs each. It saves the
+  device's other share of 3.25 GiB a token (1.35 GiB on the RTX 4070, 1.9 GiB on the RTX 3060:
+  about 3 and 6 ms) and as much VRAM. About even in decode; worth it for the VRAM, and once the
+  syncs cost less.
+- **The indexer once.** One device scores the blocks and hands the picks to the others: 0.71 GiB
+  a token less on the other device (1.5 to 2 ms) and its pooled keys (16 KiB a page and layer),
+  for one sync per attention layer (16 a token). A small gain.
+
+Neither touches the 16 ms of merges and waits, the largest part of what the tensor split leaves
+of its reads' speed. Why its prompts are slower is not profiled: the partials cross as f16, about
+0.67 GB each way per 512 rows (5 MB a merge), which the groups of rows overlap with compute; every
+device computes every stream mixer and the indexers of its attention layers; and the RTX 3060
+takes 42 % of each matrix by the copy rate, a larger share than its share of the two cards'
+compute.

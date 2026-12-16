@@ -148,6 +148,7 @@ fn options(
                 mixer: Some(0),
                 core_share: Some(0.5),
                 shared_on_mixer: Some(false),
+                worker_shares: None,
             },
             _ => Spread::Layers,
         },

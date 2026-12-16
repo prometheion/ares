@@ -215,6 +215,25 @@ impl Cache {
         dropped
     }
 
+    /// What the saves of the next record still lack of the room their places lock once
+    /// [`Cache::fit_saves`] has given up all it may, and the slot whose restore reads the place
+    /// of such a save. Those saves stay: a follow-up turn resumes from the state its
+    /// conversation's last turn saves with the same record, into a place whose memory is not
+    /// locked yet. `None`: room enough. The slot is `None` only when nothing a restore reads
+    /// lacks room (`fit_saves` gives up every other save that needs memory).
+    pub(crate) fn places_short(&self) -> Option<(u64, Option<u32>)> {
+        let books = self.books.as_ref()?;
+        let short = self.pending_locks().saturating_sub(books.unbooked());
+        if short == 0 {
+            return None;
+        }
+        let slot = (self.saves.iter().rev())
+            .filter(|copy| books.place_lock(copy.place) > 0)
+            .find_map(|copy| self.restores.iter().find(|r| r.place == copy.place))
+            .map(|restore| restore.slot);
+        Some((short, slot))
+    }
+
     /// A place never used so far, if there is one.
     pub(super) fn unused_place(&mut self) -> Option<u32> {
         (self.next_place < self.capacity).then(|| {

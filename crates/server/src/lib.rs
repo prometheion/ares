@@ -74,6 +74,7 @@ mod props;
 mod reasoning;
 pub mod recommend;
 mod replay;
+pub mod resident;
 mod responses;
 mod routes;
 pub mod selfcheck;

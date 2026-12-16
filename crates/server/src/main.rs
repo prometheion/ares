@@ -456,6 +456,9 @@ async fn run(
         asked.restart_asked().await;
         raise(2);
     });
+    // The log says when the process's resident memory passes --ram, and of which kind (#343):
+    // against the server's whole limit, not the room the models without a part share of it.
+    tokio::spawn(ares_server::resident::watch(models.ram()));
     let at = |stage: u8| {
         let mut staged = staged.clone();
         async move {

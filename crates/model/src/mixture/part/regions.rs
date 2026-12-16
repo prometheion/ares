@@ -2,7 +2,9 @@
 //! a mixer keeps per layer ([`departure_table`], [`receivers`]) and the regions of its
 //! exchange buffer each worker writes into ([`worker_regions`]). The mixer waits for the
 //! first regions of its buffer, as many as a list has entries, so a worker's region has to
-//! be its place in the list (the placement's tests check it for three devices).
+//! be its place in the list (the placement's tests check it for three devices). On the host
+//! route a worker writes its region into the mixer's mailbox, and the mixer relays those
+//! regions alone ([`relayed`]): each pair takes its own route.
 
 use ares_gpu::{Departure, Departures};
 
@@ -41,6 +43,23 @@ pub(in crate::mixture) fn worker_regions(
         receivers(n, list, |j| core(j, i)).take_while(|j| *j < k).count() as u32
     };
     ((0..layers).map(|i| before(i, LIST_CORE)).collect(), before(0, LIST_MOE))
+}
+
+/// The regions of a mixer's exchange buffer that the workers of list `list` (of `n`, `core(k)`
+/// as for [`receivers`]) write on the host route (`host(k)`): bit `at` for the worker at place
+/// `at` of the list, whose region that is. They write into the mixer's mailbox, which the
+/// mixer's relays carry to its exchange buffer; the others write there themselves, and a relay
+/// for them would wait for flags that never come.
+pub(in crate::mixture) fn relayed(
+    n: usize,
+    list: usize,
+    core: impl Fn(usize) -> bool,
+    host: impl Fn(usize) -> bool,
+) -> u64 {
+    receivers(n, list, core)
+        .enumerate()
+        .filter(|(_, k)| host(*k))
+        .fold(0, |bits, (at, _)| bits | (1 << at))
 }
 
 /// Where the entry at place `at` of list `list` of layer `layer` lies in a mixer's table of

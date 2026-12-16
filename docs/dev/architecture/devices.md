@@ -104,11 +104,11 @@ Nothing in the engine is specific to the patched driver, but it is the only peer
 development machine has: NVLink and unpatched peer-to-peer are untested.
 
 - **One rule** (`ares_cuda::Route::between`): the peer route when every pair has peer access
-  both ways, else the host route. The sums and slots of a tensor split and the mixture's
-  exchange take it.
+  both ways, else the host route. The sums and slots of the dense pipeline's tensor split take
+  it.
 - **A route per pair** (`Route::pair`): the lanes of a mesh, which a split by layers hands over
-  on, take their own pair's route. Three cards of which two reach each other directly use that
-  link.
+  on, and each worker of the mixture's exchange with its mixer take their own pair's route.
+  Three cards of which two reach each other directly use that link.
 - **Every route gives every device the bitwise same f32 sum:** each adds the partials in device
   order, `((p0 + p1) + p2) + ...`, its own in its place.
 - **On the peer route** sums of up to 131 072 values use the push kernel of Piggidragon's
@@ -122,8 +122,8 @@ development machine has: NVLink and unpatched peer-to-peer are untested.
   (`ares_sum_peer2_f32`, `ares_merge_push2`). More than two are tested with a mesh that holds
   one card twice (`tests/mesh_merge.rs`); their speed is not measured.
 
-Not built on CUDA: the sums and slots of a tensor split per pair, the mixture's exchange per
-pair, the kind of link in the start-up report, and a probe of whether kernels can read peer
+Not built on CUDA: the sums and slots of the dense pipeline's tensor split per pair, the kind
+of link in the start-up report, and a probe of whether kernels can read peer
 memory (real peer-to-peer would allow pulling).
 
 <details>
@@ -161,6 +161,19 @@ kernels wait for the flags.
   copies the data to the port and sets the port's flags. The same values cross, so the bits are
   the peer route's. A worker sends before its relay waits, since the mixer needs what it sent
   first. A host that lets go of waiting kernels (`Flow`'s exit) writes the mailbox's flags too.
+- **Each pair takes its own route** (`TensorPlan::routes`, from `Route::pair` of the worker and
+  the mixer). A worker on the host route opens a mailbox and is sent to there; one on the peer
+  route is written directly. The mixer opens a mailbox when any worker is on the host route,
+  and its relays carry only the regions those workers write (`part/regions.rs` `relayed`): a
+  peer worker writes its region of the exchange buffer itself. The bits are those of one route
+  for all.
+- **Two parts of one card do not share every layer** (`placement::card_named_twice`): the
+  mixer's read holds the card's multiprocessors while it waits for the flags of the other part,
+  whose kernels wait behind it, so both wait for ever. A load names every device once; the GPU
+  tests that run three devices on two cards (`ARES_TEST_DEVICES=0,1,0`) place them by layers
+  (the trial refuses the choices that share every layer, and asking for one is refused). Three
+  devices on every layer are tested on the host (`part/regions.rs`, `placement.rs`) and in the
+  kernels that take three peers on one card (`ares-cuda` `tests/q4.rs`, `tests/mesh_merge.rs`).
 
 Flash-Next IQ2_XS on both cards on every layer, `--ram 8`: decode at 1000 cells 19.1 and 19.9 ms
 a step with peer access, 20.6 and 21.0 ms through host memory; a prompt of 512 tokens in steps
@@ -380,7 +393,17 @@ first card (an IQ2_XS expert in 0.4 ms against 0.1 ms), so it would be the slowe
 
 **The second card's role is timed at load** (`mixture/roles.rs`; no option). When both cards work on every
 layer and neither the share nor the shared expert is given (`Spread::Tensor` with both `None`,
-or `Spread::Auto`), the placement times both roles on the cards at hand:
+or `Spread::Auto`), the placement times both roles on the cards at hand. More than two devices
+are timed the same way when they share every layer, which they do only when asked
+(`Spread::Tensor`; `Spread::Auto` places three or more by layers). Asked for (`Spread::Trial`),
+the trial also times a third choice beside the two, the split by layers, on any number of devices.
+It is not the default: on the two cards here the split by layers ran the 35B 12 to 26 % faster
+in decode, but the trial's decode step on every layer was 40 % below a session's and it kept
+every layer ([experiments/two-cards.md](../experiments/two-cards.md)), and three cards on every
+layer have not run.
+The workers then share the recurrent heads the mixer leaves by their reads'
+speeds (`placement.rs` `worker_shares`, in 64ths), and the first worker computes the shared
+expert in the first role:
 
 1. Each choice is placed as the load would place it (one that does not fit is refused).
 2. Its parts open with a sequence of a few thousand cells and every expert in a slot of zeros
@@ -397,7 +420,8 @@ in a load's first placement (`place`, `Session::open`); later placements of the 
 
 **What a trial kept is remembered**, in a file per model, cards, driver and binary
 (`<fingerprint>.roles`: the model files' identity, each card's name and UUID, the driver's version
-and its CUDA version, the binary's size and time, the rows of the wide step) in the directory of
+and its CUDA version, the binary's size and time, the route of every pair, the rows of the wide
+step) in the directory of
 the usage profiles (`ModelOptions::roles_dir`: `--cache`, else `$XDG_CACHE_HOME/ares`, else
 `~/.cache/ares`). A load that finds a fitting one measures nothing. A change of any of them is
 another file, so the trial runs again. The log says which ("remembered from ..." or "timed at

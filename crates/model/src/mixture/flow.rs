@@ -80,6 +80,11 @@ const GROW_SLICE: Duration = Duration::from_millis(40);
 /// gives pieces up (`blocks/far/pools.rs`).
 const FAR_SHRINK_WAIT: Duration = Duration::from_millis(200);
 
+/// How long the tier of experts may take, over its tries, to give past its allowance the room
+/// the checkpoint places of a step lack ([`Flow::make_room_for_places`]), as long as the
+/// K and V's wait (`FAR_WAIT` in `blocks/far/pools.rs`).
+const PLACES_WAIT: Duration = Duration::from_secs(10);
+
 /// Where the host's time of the steps went, in nanoseconds summed over the threads that
 /// drive them: enqueuing layers, the store's work (route records handed over, reads and
 /// copies polled; only by the thread that held it), and waiting for the lead
@@ -482,6 +487,25 @@ impl<B: MixtureGpu> Flow<B> {
             }
         }
         Ok(short)
+    }
+
+    /// The checkpoint places of the next step lack `short` bytes of the RAM limit, and what is
+    /// left of the prompt cache's saves is read by a restore of the step: the tier of experts
+    /// gives past its allowance what they lack, down to its floor, trying again what it found
+    /// busy for at most [`PLACES_WAIT`] ([`ares_runtime::Model::make_room_for_places`]).
+    pub(super) fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
+        let ram = &self.ram;
+        let unbooked = || ram.limit().saturating_sub(ram.used());
+        let wanted = unbooked().saturating_add(short);
+        let mut feed = self.lock_feed();
+        let mut tier = TierYield::new(&mut feed, true);
+        let started = Instant::now();
+        loop {
+            let lacks = wanted.saturating_sub(unbooked());
+            if lacks == 0 || tier.give(ram, lacks, false)? || started.elapsed() > PLACES_WAIT {
+                return Ok(());
+            }
+        }
     }
 
     /// Pool page `page` came in by a transfer: it is in use from now on,

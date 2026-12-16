@@ -24,15 +24,16 @@ use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, Precision, Prune, PruneRule,
-    PruneWeights, Route,
+    CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, KeyFormat, Precision, Prune,
+    PruneRule, PruneWeights, Route,
 };
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
-    InRam, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup,
-    RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
+    InRam, IndexerOut, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile,
+    PruneSetup, RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
 };
+use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
 use ares_runtime::expert_store::{ExpertNeighbours, Near, ProfileKey, Serve, StoreStats};
@@ -53,6 +54,7 @@ fn tensor() -> Option<Spread> {
         mixer: Some(var("ARES_TEST_MIXER").and_then(|m| m.parse().ok()).unwrap_or(0)),
         core_share: Some(var("ARES_TEST_CORE_SHARE").and_then(|m| m.parse().ok()).unwrap_or(0.5)),
         shared_on_mixer: Some(var("ARES_TEST_SHARED").as_deref() == Some("mixer")),
+        worker_shares: None,
     })
 }
 
@@ -646,37 +648,40 @@ fn the_second_devices_role_is_timed_at_load() {
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
-    opts.model.spread = Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None };
+    opts.model.spread = Spread::Tensor {
+        mixer: None,
+        core_share: None,
+        shared_on_mixer: None,
+        worker_shares: None,
+    };
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
     let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the model opens");
     let tensor = session.placement().tensor.clone().expect("both devices on every layer");
     assert_eq!(tensor.route, route);
-    let trial = tensor.trial.clone().expect("the roles were timed");
+    let trial = session.placement().trial.clone().expect("the roles were timed");
+    let choice = |t: &ares_model::qwen4exp::device::RoleTime| t.choice.clone().unwrap();
     for time in &trial.times {
         eprintln!(
             "  core share {:.3}, the shared expert on the {}: decode {:.3} ms, a step of {} rows \
              {:.2} ms",
-            time.choice.core_share,
-            if time.choice.shared_on_mixer { "mixer" } else { "worker" },
+            choice(time).core_share,
+            if choice(time).shared_on_mixer { "mixer" } else { "worker" },
             time.decode.as_secs_f64() * 1e3,
             trial.wide_rows,
             time.wide.unwrap_or_default().as_secs_f64() * 1e3
         );
     }
-    eprintln!(
-        "  kept core share {:.3}, trial {:.2} s",
-        trial.kept.core_share,
-        trial.took.as_secs_f64()
-    );
+    let kept = trial.kept.clone().expect("two devices on every layer");
+    eprintln!("  kept core share {:.3}, trial {:.2} s", kept.core_share, trial.took.as_secs_f64());
     assert_eq!(trial.times.len(), 2, "both roles fit the cards: {trial:?}");
     assert_eq!(trial.wide_rows, 64);
     assert!(trial.times.iter().all(|t| t.wide.is_some()), "{trial:?}");
-    assert!(trial.times[0].choice.core_share < 1.0 && !trial.times[0].choice.shared_on_mixer);
-    assert!(trial.times[1].choice.core_share == 1.0 && trial.times[1].choice.shared_on_mixer);
+    assert!(choice(&trial.times[0]).core_share < 1.0 && !choice(&trial.times[0]).shared_on_mixer);
+    assert!(choice(&trial.times[1]).core_share == 1.0 && choice(&trial.times[1]).shared_on_mixer);
     let fastest = trial.times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).unwrap();
     assert_eq!(trial.kept, fastest.choice);
-    assert_eq!(tensor.choice, trial.kept);
+    assert_eq!(tensor.choice, kept);
     // The model as placed: a prompt in slices of the decode kernels and a wide step.
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
@@ -699,6 +704,199 @@ fn the_second_devices_role_is_timed_at_load() {
     assert!(worst < 0.15, "logits {worst:.2e}");
 }
 
+/// A prompt read in slices of eight rows and greedy tokens after it on `session`, against the
+/// reference: the prompt rows whose most likely token is the reference's, the worst relative
+/// RMS of their logits, and the greedy tokens (each side continuing its own text, the
+/// reference's beside).
+fn prompt_and_greedy(
+    session: &mut Session<'_, ares_gpu::Cuda>,
+    reference: &Reference<'_, '_>,
+    c: &Config,
+    prompt: &[u32],
+    n_new: usize,
+) -> (usize, f64, Vec<u32>, Vec<u32>) {
+    let mut state = SequenceState::new(c);
+    let (mut same, mut worst, mut last) = (0, 0.0f64, (0u32, 0u32));
+    for tokens in prompt.chunks(8) {
+        let picks = session
+            .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }])
+            .unwrap()
+            .to_vec();
+        let window = reference.window(&state, tokens, LogitRows::All).unwrap();
+        for (row, pick) in picks.iter().enumerate() {
+            let want = window.logits_of(row).unwrap();
+            worst = worst.max(rel_rms(session.logits(row).unwrap(), want));
+            same += usize::from(*pick == arg_max(want));
+            last = (*pick, arg_max(want));
+        }
+        reference.commit(&mut state, &window, tokens.len()).unwrap();
+    }
+    let (mut ours, mut theirs) = (vec![last.0], vec![last.1]);
+    for _ in 1..n_new {
+        let token = [*ours.last().unwrap()];
+        let picks = session
+            .step(&[Rows { slot: 0, tokens: &token, direct: true, wanted: Wanted::Last }])
+            .unwrap();
+        ours.push(picks[0]);
+        let token = [*theirs.last().unwrap()];
+        let window = reference.window(&state, &token, LogitRows::Last).unwrap();
+        theirs.push(arg_max(window.logits_of(0).unwrap()));
+        reference.commit(&mut state, &window, 1).unwrap();
+    }
+    (same, worst, ours, theirs)
+}
+
+/// Three devices (`ARES_TEST_DEVICES` naming three) are placed by a trial at load when it is
+/// asked for (`Spread::Trial`, `roles.rs`; by default three go by layers): the workers
+/// computing shares of the recurrent heads by their read
+/// speeds and the first of them the shared expert, the workers holding experts only, and the
+/// split by layers, each timed in a decode step and a wide step; the least costly is kept. Each
+/// worker exchanges with the mixer on the route of their pair. Every placement the trial timed
+/// reads a prompt as the reference does, and all give the same greedy tokens as two devices on
+/// every layer and one device alone. On a machine of two cards one of them is named twice
+/// (`0,1,0`): two parts of one card cannot share every layer, so the trial refuses both
+/// choices that do and times the split by layers alone.
+#[test]
+fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
+    let Some(devices) = devices() else { return };
+    if devices.len() != 3 {
+        eprintln!("skipped: three devices (ARES_TEST_DEVICES=0,1,0 on two cards)");
+        return;
+    }
+    let synthetic = model(5);
+    let gguf = open("three", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let mut opts = options(3, c.n_layer, CacheFormat::Q8);
+    opts.model.bounds = None;
+    opts.model.part.max_rows = 64;
+    // Unasked, three devices take the split by layers without a trial.
+    opts.model.spread = Spread::Auto;
+    let unasked = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
+    let (tensor, trial) = (&unasked.placement().tensor, &unasked.placement().trial);
+    assert!(tensor.is_none() && trial.is_none(), "three devices by default: {tensor:?}, {trial:?}");
+    drop(unasked);
+    opts.model.spread = Spread::Trial;
+    let placed = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
+    let placement = placed.placement().clone();
+    drop(placed);
+    let trial = placement.trial.clone().expect("three devices are timed");
+    let label = |choice: &Option<ares_model::qwen4exp::device::TensorChoice>| match choice {
+        None => "by layers".to_owned(),
+        Some(c) => format!(
+            "mixer {}, core share {:.3}, workers {:?}, shared expert on the {}",
+            c.mixer,
+            c.core_share,
+            c.worker_shares,
+            if c.shared_on_mixer { "mixer" } else { "first worker" }
+        ),
+    };
+    for time in &trial.times {
+        eprintln!(
+            "  {}: decode {:.3} ms, a step of {} rows {:.2} ms",
+            label(&time.choice),
+            time.decode.as_secs_f64() * 1e3,
+            trial.wide_rows,
+            time.wide.unwrap_or_default().as_secs_f64() * 1e3
+        );
+    }
+    for (choice, why) in &trial.refused {
+        eprintln!("  {} refused: {why}", label(choice));
+    }
+    eprintln!("  kept {} (trial {:.2} s)", label(&trial.kept), trial.took.as_secs_f64());
+    let ordinals: Vec<u32> = devices.iter().map(|d| d.ordinal()).collect();
+    let twice = (1..ordinals.len()).any(|i| ordinals[..i].contains(&ordinals[i]));
+    if twice {
+        // Two parts of one card on every layer wait for each other (the mixer's read holds
+        // the card while it waits for the other part's flags): the trial refuses both choices
+        // that share every layer and times the split by layers alone, and a load asked to
+        // share every layer is refused.
+        assert_eq!(trial.times.len(), 1, "{trial:?}");
+        assert_eq!(trial.refused.len(), 2, "{trial:?}");
+        for (choice, why) in &trial.refused {
+            assert!(choice.is_some() && why.contains("twice"), "{why}");
+        }
+        let mut asked = opts.clone();
+        asked.model.spread = Spread::Tensor {
+            mixer: Some(0),
+            core_share: Some(0.5),
+            shared_on_mixer: Some(false),
+            worker_shares: None,
+        };
+        let Err(refused) = Session::open(&gguf, &c, &w, devices.clone(), asked) else {
+            panic!("a load asked to share every layer opens with one card named twice");
+        };
+        assert!(refused.to_string().contains("twice"), "{refused}");
+    } else {
+        assert_eq!(trial.times.len(), 3, "the three choices fit: {trial:?}");
+        let shares = trial.times[0].choice.clone().expect("the workers' shares first");
+        assert_eq!(shares.worker_shares.len(), 2, "{shares:?}");
+        assert!((shares.worker_shares.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{shares:?}");
+    }
+    assert!(trial.times.iter().any(|t| t.choice.is_none()), "the split by layers is timed");
+    let fastest = trial.times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).unwrap();
+    assert_eq!(trial.kept, fastest.choice);
+    assert_eq!(placement.tensor.as_ref().map(|t| t.choice.clone()), trial.kept);
+
+    // Every placement the trial timed, pinned, then two devices on every layer and one alone.
+    let mut runs: Vec<(String, Vec<u32>)> = Vec::new();
+    let prompt = synthetic.shape.tokens(40, 9);
+    let n_expert = c.experts().count as u32;
+    let mut placements: Vec<(String, Vec<Device>, Spread)> = trial
+        .times
+        .iter()
+        .map(|t| {
+            let spread = match &t.choice {
+                None => Spread::Layers,
+                Some(choice) => Spread::Tensor {
+                    mixer: Some(choice.mixer),
+                    core_share: Some(choice.core_share),
+                    shared_on_mixer: Some(choice.shared_on_mixer),
+                    worker_shares: Some(choice.worker_shares.clone()),
+                },
+            };
+            (label(&t.choice), devices.clone(), spread)
+        })
+        .collect();
+    let two = Spread::Tensor {
+        mixer: Some(0),
+        core_share: Some(0.5),
+        shared_on_mixer: Some(false),
+        worker_shares: None,
+    };
+    placements.push(("two devices on every layer".into(), devices[..2].to_vec(), two));
+    placements.push(("one device".into(), devices[..1].to_vec(), Spread::Layers));
+    for (what, on, spread) in placements {
+        let mut opts = options(on.len(), c.n_layer, CacheFormat::Q8);
+        (opts.model.spread, opts.model.bounds) = (spread, None);
+        let mut session = Session::open(&gguf, &c, &w, on, opts).expect("it opens");
+        if let Some(tensor) = &session.placement().tensor {
+            for worker in session.placement().workers() {
+                let pair = Route::pair(&devices[tensor.mixer], &devices[worker]).unwrap();
+                assert_eq!(tensor.route_of(worker), pair, "{what}: worker {worker}");
+            }
+            eprintln!("  {what}: routes with the mixer {:?}", tensor.routes);
+        }
+        session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+        let (same, worst, ours, theirs) =
+            prompt_and_greedy(&mut session, &reference, &c, &prompt, 24);
+        let equal = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "  {what}: the most likely token is the reference's in {same} of {} prompt rows, \
+             logits within {worst:.2e}; {equal} of {} greedy tokens the reference's; {ours:?}",
+            prompt.len(),
+            ours.len()
+        );
+        assert!(worst < 0.15, "{what}: logits {worst:.2e}");
+        assert!(same * 10 >= prompt.len() * 9, "{what}: {same} of {} rows", prompt.len());
+        runs.push((what, ours));
+    }
+    for (what, tokens) in &runs[1..] {
+        assert_eq!(tokens, &runs[0].1, "{what} against {}", runs[0].0);
+    }
+}
+
 /// With a directory to keep it in, the first load times the roles and writes what it
 /// kept; the next load of the same model on the same cards takes it from there and
 /// times nothing; a file that is not whole is measured again. (Two devices only.)
@@ -718,15 +916,21 @@ fn the_second_devices_role_is_remembered_between_loads() {
     let w = Weights::load(&gguf, &c).unwrap();
     let dir = common::TempDir::new("roles");
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
-    opts.model.spread = Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None };
+    opts.model.spread = Spread::Tensor {
+        mixer: None,
+        core_share: None,
+        shared_on_mixer: None,
+        worker_shares: None,
+    };
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
     opts.model.roles_dir = Some(dir.path().to_owned());
     let trial_of = |opts: &SessionOptions| {
         let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
-        let tensor = session.placement().tensor.clone().expect("both devices on every layer");
-        assert_eq!(Some(tensor.choice), tensor.trial.as_ref().map(|t| t.kept));
-        tensor.trial.expect("the roles were timed or remembered")
+        let placement = session.placement().clone();
+        let tensor = placement.tensor.expect("both devices on every layer");
+        assert_eq!(Some(Some(tensor.choice)), placement.trial.as_ref().map(|t| t.kept.clone()));
+        placement.trial.expect("the roles were timed or remembered")
     };
     let first = trial_of(&opts);
     let RoleMemory::Written(path) = &first.memory else { panic!("{:?}", first.memory) };
@@ -734,7 +938,7 @@ fn the_second_devices_role_is_remembered_between_loads() {
     let second = trial_of(&opts);
     assert_eq!(second.memory, RoleMemory::Remembered(path.clone()));
     assert_eq!((second.kept, &second.times), (first.kept, &first.times));
-    std::fs::write(path, "ares roles 1\nkept 0\n").unwrap();
+    std::fs::write(path, "ares roles 2\nkept 0\n").unwrap();
     let third = trial_of(&opts);
     assert_eq!(third.memory, RoleMemory::Written(path.clone()), "measured again");
     // Without a directory it is timed at every load.
@@ -758,8 +962,12 @@ fn the_experts_owners_do_not_follow_the_free_vram() {
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
-    opts.model.spread =
-        Spread::Tensor { mixer: Some(0), core_share: Some(0.5), shared_on_mixer: Some(false) };
+    opts.model.spread = Spread::Tensor {
+        mixer: Some(0),
+        core_share: Some(0.5),
+        shared_on_mixer: Some(false),
+        worker_shares: None,
+    };
     opts.model.bounds = None;
     let owners = || {
         let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
@@ -1474,6 +1682,99 @@ fn experts_read_ahead_of_their_router_change_nothing() {
         } else {
             assert!(stats.predicted > 0 && stats.predicted_picked > 0, "{stats:?}");
         }
+    }
+}
+
+/// The indexers a probe that asks for them was shown, by layer; every layer reads the
+/// reference's input (`inputs`), so that what it shows is held to the reference's own.
+struct Shown {
+    inputs: Vec<Vec<f32>>,
+    indexers: Vec<(usize, IndexerOut)>,
+}
+
+impl Probe for Shown {
+    fn before(&mut self, layer: usize) -> Option<Vec<f32>> {
+        Some(self.inputs[layer].clone())
+    }
+
+    fn after(&mut self, layer: usize, out: LayerOut<'_>) {
+        if let Some(indexer) = out.indexer {
+            self.indexers.push((layer, indexer));
+        }
+    }
+
+    fn indexer_slot(&self) -> Option<u32> {
+        Some(0)
+    }
+}
+
+/// What a probe that asks for the indexer is shown (#333 measures f16 pooled keys with it): an
+/// attention layer's queries and the sequence's pooled keys, from which every row past the
+/// dense limit scores its blocks as the reference does, the keys in the pool's format.
+/// Measured 2026-12-16 (RTX 4070): 46 rows past the dense limit, their scores 4.5e-7 from the
+/// reference's with f32 keys, 5.8e-4 with f16 keys (the rounding).
+#[test]
+fn the_probe_shows_the_indexers_queries_and_pooled_keys() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(11);
+    let gguf = open("indexer", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let steps = [8usize, 8, 1, 8, 8, 1];
+    let all = synthetic.shape.tokens(steps.iter().sum(), 5);
+    let (heads, dim, block) = (c.indexer.n_head, c.indexer.key_dim, c.indexer.block);
+    let attention = c.attention_layers.iter().filter(|a| **a).count();
+    for keys in [KeyFormat::F32, KeyFormat::F16] {
+        let mut opts = options(devices.len(), c.n_layer, CacheFormat::F16);
+        opts.model.part.keys = keys;
+        let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+        let n_expert = c.experts().count as u32;
+        session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+        let mut state = SequenceState::new(&c);
+        let (mut at, mut worst, mut scored, mut half_values) = (0, 0.0f64, 0, true);
+        for &count in &steps {
+            let tokens = &all[at..at + count];
+            let layers = expected(&reference, &c, &w, &state, tokens);
+            let inputs = layers.iter().map(|l| l.input.clone()).collect();
+            let mut probe = Shown { inputs, indexers: Vec::new() };
+            let rows = Rows { slot: 0, tokens, direct: true, wanted: Wanted::None };
+            session.step_probed(&[rows], &mut probe).unwrap();
+            assert_eq!(probe.indexers.len(), attention, "every attention layer once");
+            for (layer, shown) in &probe.indexers {
+                assert!(c.attention_layers[*layer]);
+                assert_eq!(shown.format, keys);
+                assert_eq!(shown.queries.len(), count * heads * dim);
+                assert_eq!(shown.keys.len(), (at + count) / block * dim, "the complete blocks");
+                half_values &= shown
+                    .keys
+                    .iter()
+                    .all(|v| ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v)) == *v);
+                for (row, selection) in layers[*layer].selections.iter().enumerate() {
+                    let Some((_, want)) = selection.as_ref().filter(|(_, s)| !s.is_empty()) else {
+                        continue;
+                    };
+                    let u = &shown.queries[row * heads * dim..][..heads * dim];
+                    let got: Vec<f32> = shown.keys[..want.len() * dim]
+                        .chunks_exact(dim)
+                        .map(|key| pieces::block_score(u, key))
+                        .collect();
+                    worst = worst.max(rel_rms(&got, want));
+                    scored += 1;
+                }
+            }
+            let window = reference.window(&state, tokens, LogitRows::None).unwrap();
+            reference.commit(&mut state, &window, count).unwrap();
+            at += count;
+        }
+        eprintln!(
+            "  keys {keys:?}: {scored} rows past the dense limit, their scores from what the \
+             probe shows {worst:.2e} from the reference's"
+        );
+        assert!(scored >= 4 * attention, "{scored} rows scored");
+        assert!(worst < 1e-2, "{worst:.2e}");
+        // The keys are the pool's: f16 values exactly when the pool keeps f16.
+        assert_eq!(half_values, keys == KeyFormat::F16);
     }
 }
 

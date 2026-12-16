@@ -81,7 +81,9 @@ pub use runtime::{
     place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want,
     window_price,
 };
-pub use session::{LayerOut, Probe, Rows, Session, SessionOptions, StepTime, StoreRef, Wanted};
+pub use session::{
+    IndexerOut, LayerOut, Probe, Rows, Session, SessionOptions, StepTime, StoreRef, Wanted,
+};
 pub use usage::{IDLE_AFTER, Log, ProfileFound, ProfileReport, UsageStats, profile_key};
 
 /// Why a model could not be opened on its devices or a step could not run.

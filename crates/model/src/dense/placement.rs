@@ -41,6 +41,7 @@ use ares_runtime::Split;
 
 use crate::blocks::head::HeadView;
 use crate::dense::Shape;
+use crate::dense::shape::LayerKind;
 use crate::dense::tensors::{MixerTensors, Tensors};
 use crate::files::Matrix;
 
@@ -284,7 +285,8 @@ impl Placement {
     /// projections and their K and V, and about `shares[i]` of everything
     /// else. A block's cut is at whole heads; what its rounding leaves is
     /// carried into the next attention block, so that over all of them a
-    /// device's heads are within one of its share. A share of 0 leaves a
+    /// device's heads are within one of its share (with an indexer every
+    /// block takes the nearest cut, the same in all). A share of 0 leaves a
     /// device without attention heads.
     pub fn tensor_with_attention(
         c: &Shape,
@@ -362,6 +364,13 @@ impl Placement {
             .map(|i| DevicePlan { blocks: Vec::new(), embedding: i == 0, head: 0..0 })
             .collect();
         let (mut carry_r, mut carry_a, mut carry_f) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        // Past an indexer's dense limit a device's attention blocks read one plan of
+        // device-made lists, which takes one number of KV heads (`Part::plan_lists`):
+        // where a block has an indexer, the KV heads are cut once, at the nearest head, and
+        // every attention block takes that cut.
+        let sparse =
+            c.layers.iter().any(|l| matches!(l, LayerKind::Attention { indexer: Some(_) }));
+        let mut one_cut: Option<Vec<u32>> = None;
         for layer in 0..c.n_layer() {
             // A half with a share of its own is cut at the nearest unit:
             // nothing is carried, because the next half's share is not this
@@ -376,7 +385,13 @@ impl Placement {
                 None => (cumulative.clone(), cumulative.clone()),
             };
             let heads: Vec<u32> = if c.is_attention(layer) {
-                cuts(a.n_head_kv as u32, of_attention.as_ref().unwrap_or(&of_mixer), &mut carry_a)
+                let of = of_attention.as_ref().unwrap_or(&of_mixer);
+                match sparse {
+                    true => one_cut
+                        .get_or_insert_with(|| cuts(a.n_head_kv as u32, of, &mut vec![0.0; n]))
+                        .clone(),
+                    false => cuts(a.n_head_kv as u32, of, &mut carry_a),
+                }
             } else {
                 cuts(r.n_k_heads as u32 / key_unit, &of_mixer, &mut carry_r)
                     .into_iter()
@@ -628,6 +643,44 @@ mod tests {
                 assert_eq!((a.start, a.end, b.end), (0, b.start, 4), "block {layer}");
             }
         }
+    }
+
+    #[test]
+    fn attention_blocks_with_an_indexer_give_a_device_the_same_heads_in_each() {
+        // Qwen4's shape: the 27B's with an indexer in every attention block, whose device-made
+        // lists take one number of KV heads a device. The shares the load measured on the two
+        // cards here (0.584 of 4 heads: 2.3) and an attention share of 0.625 (2.5).
+        let mut c = config_27b();
+        let indexer =
+            crate::dense::shape::Indexer { n_head: 16, key_dim: 256, block: 4, top_k: 2048 };
+        for kind in c.layers.iter_mut() {
+            if let LayerKind::Attention { indexer: at } = kind {
+                *at = Some(indexer);
+            }
+        }
+        let placements = [
+            Placement::tensor(&c, &[0.584, 0.416]).unwrap(),
+            Placement::tensor(&c, &[0.625, 0.375]).unwrap(),
+            Placement::tensor_with_attention(&c, &[0.584, 0.416], &[0.625, 0.375]).unwrap(),
+            Placement::tensor(&c, &[0.5, 0.3, 0.2]).unwrap(),
+        ];
+        for p in &placements {
+            for device in &p.devices {
+                let heads: Vec<Range<u32>> = (0..c.n_layer())
+                    .filter(|l| c.is_attention(*l))
+                    .map(|l| device.blocks[l].clone().unwrap().heads)
+                    .collect();
+                assert!(heads.windows(2).all(|w| w[0] == w[1]), "{heads:?}");
+            }
+            let last = p.devices.last().unwrap().blocks[3].clone().unwrap().heads;
+            assert_eq!(last.end, 4, "every block's heads are covered");
+        }
+        assert_eq!(held(&c, &placements[0])[0].0, 32, "2 heads of each of 16 blocks");
+        // The recurrent blocks still carry their rounding.
+        assert_eq!(
+            held(&c, &placements[0])[0].1,
+            held(&config_27b(), &Placement::tensor(&config_27b(), &[0.584, 0.416]).unwrap())[0].1
+        );
     }
 
     #[test]

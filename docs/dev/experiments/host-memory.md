@@ -179,3 +179,76 @@ pages in VRAM, so the far K/V's rules are not met there. A short request (55 tok
 the cache) after the repeat of 89 814 tokens took 44 s: the experts it missed came from the
 drive at a median of 259 ms a read (47 ms an hour before, load 28 from other builds); after the
 repeats of 32k it took 2 to 8 s, as on main.
+
+## Resident memory past `--ram`: the n-gram table's read buffers (2026-12-15, #343)
+
+The 35B (UD-Q4_K_XL) on the RTX 4070 alone, `--devices 0 --context 131072 --ram 10G`, under
+`quiet.sh shared` with other lanes' builds beside it (load 17 to 60; the machine's swap took what
+the process did not touch). Two rounds of prompts of about 4K, 16K, 32K, 64K and 124K tokens of
+repository text, each followed by a follow-up turn, 48 tokens written. `/proc/<pid>/status`
+and `smaps_rollup` every second (`/var/tmp/ares-regress/tools/sample.py`), `smaps` at the end.
+`--ram 16G` as the brief named it left the machine below 3 GiB available at load beside the other
+lanes, so 10G.
+
+| Build | Peak anonymous + swap | Peak file pages | Shared | Locked (`VmLck`) | Anonymous outside the tier's mappings at the end (resident + swap) |
+| --- | --- | --- | --- | --- | --- |
+| c8eaf754 | 12.1 GiB | 0.77 GiB (at load) | 0.24 GiB | 0 | 2.1 GiB |
+| main fc3b54d5 | 13.9 GiB | 0.72 GiB (at load) | 0.31 GiB | 0 | 3.8 GiB |
+| branch 1e4349ec | 10.4 GiB | 0.53 GiB (at load) | 0.24 GiB | 0 | (the model was down at the end) |
+
+- **What grew.** The page-locked memory the books count lies in a few mappings of a GiB and
+  more (9.8 to 9.9 GiB resident; the driver's `cuMemHostRegister` does not show in `VmLck`).
+  Beside them, mappings of up to 64 MiB and a few of a few hundred MiB: the allocator's.
+  At the end of the runs they held 2.1 GiB on c8eaf754 and 3.8 GiB on main, mostly in swap.
+- **Whose.** A gather of the n-gram table's rows submitted every read at once, each with a
+  buffer of 4 KiB (a row of 136 bytes, read directly), and the reader's pool kept every buffer it
+  had made. A pass of 32 768 tokens asks for 524 288 rows: 2 GiB. c8eaf754 had one such gather a
+  pass; main reads the next pass's rows while a pass computes (#335), with up to two reads ahead
+  and those given up still coming back, so up to three or more at once. The anonymous memory rose
+  by 2 GiB at the start of the 64K prompt on main at `--ram 10G` (the first pass of 32 768 rows).
+- **The fix** (`RowReader`, `READ_WINDOW`): the reads at the reader hold at most 16 MiB of
+  buffers over all gathers, a given-up gather submits nothing more, and the engine's required
+  memory counts the cache, the window and the rows of the widest step's gathers, its own and
+  two read ahead (about 330 MiB for a pass of 32 768 rows; the run above counted four, 0.43
+  GiB).
+- File-backed pages stayed below 0.8 GiB here (this machine has 20 to 25 GiB available beside
+  other work); on a machine with RAM to spare the kernel can keep more of the model's mapped file
+  pages, which `/metrics` now splits out (`ares_process_resident_bytes{kind="file"}`).
+- c8eaf754 failed four requests of its second round with 507 (K and V beyond VRAM found no room
+  with the tier as small as it went), which later commits fixed; its numbers cover fewer prompts.
+
+- **Rates, both rounds** (prompt tokens a second / generation tokens a second; one run each,
+  under shared load: 28 at c8eaf754's start, 33 at main's, 17 at the branch's, with swap in use
+  on c8eaf754 and main). Round 2's prompts are new texts, so they read from the start too; a
+  follow-up turn reads the prompt again with the conversation cached (124K's found a third of it).
+
+  | Request | c8eaf754 | main fc3b54d5 | branch 1e4349ec |
+  | --- | --- | --- | --- |
+  | 1: 4K / 16K / 32K / 64K / 124K | 469 / 1228 / 1418 / 1152 / 947 | 369 / 903 / 1274 / 1316 / 1299 | 482 / 1228 / 1457 / 1344 / 1902 |
+  | 1: generation | 8.9 / 8.6 / 6.1 / 11.0 / 10.6 | 6.4 / 6.8 / 6.0 / 6.3 / 10.9 | 8.0 / 8.6 / 6.8 / 10.7 / 21.9 |
+  | 1: follow-ups | 1 (21 tokens) / 206 (3593) / 1869 / 1923 / 1495 | 577 / 1237 / 1639 / 1693 / 570 | 646 / 1648 / 2039 / 1557 / 331 |
+  | 1: follow-ups' generation | 19.5 / 21.9 / 24.3 / 16.1 / 11.8 | 11.2 / 12.0 / 14.6 / 14.9 / 17.0 | 19.3 / 22.5 / 24.8 / 4.9 / 22.3 |
+  | 2: 4K / 16K / 32K / 64K / 124K | 287 / then 507 for all four | 563 / 1599 / 1939 / 2045 / 1619 | 605 / 1733 / 2095 / 2131 / 2047 |
+  | 2: generation | 20.8 / - / - / - / - | 21.4 / 21.6 / 20.9 / 22.3 / 8.9 | 20.8 / 23.8 / 24.4 / 25.4 / 23.2 |
+  | 2: follow-ups | 696 / - / - / - / - | 458 / 1304 / 1536 / 1821 / 1931 | 636 / 1723 / 2141 / 500 / 503 (failed, below) |
+  | 2: follow-ups' generation | 20.9 / - / - / - / - | 10.6 / 10.1 / 10.2 / 22.2 / 25.1 | 24.1 / 24.8 / 23.3 / - / - |
+
+  c8eaf754's 507s are the old K/V failure above; the branch's 500 and 503 are the failure
+  below. The branch was faster in most cells and slower in two: round 1's 124K follow-up (146.6 s
+  against 85.7 s, the same 47 685 prompt tokens) and its 64K follow-up's generation (4.9 against
+  14.9 tokens a second). The loads and the swap differ, so this measures no speed either way. **The
+  speed effect of the read window is unmeasured:** it changes how the n-gram rows reach the drive
+  on every step of the 35B (at most 16 MiB of reads at the reader, more submitted as the store's
+  pump or the step's wait polls the feed), and no A/B of a pass-heavy prompt was run.
+- **On the branch** the anonymous memory and what was in swap stayed within 0.4 GiB of the
+  limit throughout (the driver's and the server's own allocations beside the books). Its second
+  round's 64K follow-up ended with `500 internal engine error: device 0: the checkpoint places
+  of the step: the RAM limit of 10.00 GiB has no room for 63.1 MiB more of checkpoints` (tier
+  8.21 GiB, K/V beyond VRAM 1.29 GiB, of which the prompt cache's 951 MiB), and the engine failed:
+  `Cache::fit_saves` can stop short (it never drops a save whose place a restore of the same
+  step uses, and stops when no other is left), and `hold_places` then fails the engine where a
+  request should end. That path is older than the branch; the 0.43 GiB the books now count for the
+  n-gram feed left the tier that much smaller. Main's run had no such failure (all 20
+  requests answered). Fixed afterwards in the conductor (`make_places_room`): the tier gives past
+  its allowance what the places lack, else the request that restores ends with 507 and the model
+  serves on. Not rerun on the GPU.

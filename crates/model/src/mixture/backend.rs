@@ -72,6 +72,12 @@ pub trait MixtureGpu: SlotMemory {
     /// How the devices of `devices` reach each other's memory.
     fn route_between(devices: &[Self::Device]) -> Result<Route, ModelError>;
 
+    /// How `a` and `b` reach each other's memory: the route of their pair, which their
+    /// exchange takes when they share every layer (a device is its own peer).
+    fn route_pair(a: &Self::Device, b: &Self::Device) -> Result<Route, ModelError> {
+        Self::route_between(&[a.clone(), b.clone()])
+    }
+
     /// Lets `device` write into `peer`'s memory.
     fn enable_peer_access(device: &Self::Device, peer: &Self::Device) -> Result<(), ModelError>;
 
@@ -175,6 +181,10 @@ impl MixtureGpu for Cuda {
 
     fn route_between(devices: &[ares_cuda::Device]) -> Result<Route, ModelError> {
         Ok(Route::between(devices)?)
+    }
+
+    fn route_pair(a: &ares_cuda::Device, b: &ares_cuda::Device) -> Result<Route, ModelError> {
+        Ok(Route::pair(a, b)?)
     }
 
     fn enable_peer_access(

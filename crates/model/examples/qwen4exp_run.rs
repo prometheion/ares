@@ -4,7 +4,8 @@
 //! ```text
 //! qwen4exp_run --model FIRST_PART.gguf [--devices 0,1] [--cells 4096]
 //!     [--ram-gib 8] [--headroom-mib 256] [--bounds 0,24,48] [--keys f32|f16]
-//!     [--spread auto|layers|tensor] [--mixer 0] [--core-share 0.6] [--shared mixer|worker]
+//!     [--spread auto|trial|layers|tensor] [--mixer 0] [--core-share 0.6]
+//!     [--shared mixer|worker]
 //!     [--owners rule|routing] [--worker-picks 0.35]
 //!     [--placement] [--read-time] [--profile A.q4route,B.q4route]
 //!     [--check DIR/NAME,...] [--chat] [--generate 64]
@@ -14,6 +15,7 @@
 //!     [--read-ahead on|off] [--predict 2] [--fingerprint FILE] [--kv q8,q8]
 //!     [--near-pages N] [--far-copies N] [--far-ab] [--cpu-workers N] [--windows 1,8]
 //!     [--in-ram on|off|measured]
+//!     [--divergence DIR] [--div-rows 8] [--div-steps 16] [--div-picks 4] [--compare A,B]
 //! ```
 //!
 //! - `--spread`: how two devices share the model: a range of layers each
@@ -21,7 +23,8 @@
 //!   the device that holds the streams, `--core-share` its share of the
 //!   recurrent heads, `--shared` who computes the shared expert; what is not
 //!   given is measured at load). `auto`, the default, takes `tensor` when
-//!   the devices can write each other's memory. `--owners routing` divides
+//!   two devices can write each other's memory; `trial` times every layer
+//!   against the split by layers at load and keeps the faster. `--owners routing` divides
 //!   the experts between the two by the routing `--profile` gives instead of
 //!   the fixed rule; `--worker-picks` is the share of the picks the worker's
 //!   experts are to get then.
@@ -98,6 +101,13 @@
 //! - `--in-ram on|off|measured`: whether the decode kernels read the misses the RAM tier
 //!   holds where they lie (#219); `measured` (the default) lets each device's measurement at
 //!   load decide, as the engine does.
+//! - `--divergence DIR`: each `--text-file` read on its own to each `--decode-at` depth, where
+//!   `--div-steps` probed steps of `--div-rows` rows of the text write their logits and the
+//!   picks of `--div-picks` of their rows with the pooled keys as kept and rounded to f16, with
+//!   the coarse index's counts, into `DIR`; then `--generate` greedy tokens
+//!   (`qwen4exp_divergence/mod.rs`, #333). `--compare A,B` compares two such directories (the
+//!   logits row by row, the greedy tokens) and sums the picks of each, without a device; with
+//!   the runs' `--text-file`s, each run's likelihood of the text's next tokens too.
 //! - `--cpu-workers N`: `N` CPU workers that the scheduler places, instead of one
 //!   on every core but the host thread's: to measure what the workers' cores cost the
 //!   threads that drive the step and read the file.
@@ -114,6 +124,9 @@ use ares_model::qwen4exp::device::{
 use ares_model::qwen4exp::{Config, Weights};
 use ares_runtime::expert_store::{Serve, StoreStats, WAITED_FOR};
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
+
+#[path = "qwen4exp_divergence/mod.rs"]
+mod divergence;
 
 type AnyError = Box<dyn std::error::Error>;
 
@@ -163,6 +176,11 @@ struct Args {
     far_copies: u32,
     cpu_workers: Option<usize>,
     windows: Vec<u32>,
+    divergence: Option<String>,
+    div_rows: usize,
+    div_steps: usize,
+    div_picks: usize,
+    compare: Option<(String, String)>,
 }
 
 fn parse() -> Result<Args, AnyError> {
@@ -211,6 +229,11 @@ fn parse() -> Result<Args, AnyError> {
         graphs_alternate: false,
         cpu_workers: None,
         windows: Vec::new(),
+        divergence: None,
+        div_rows: 8,
+        div_steps: 16,
+        div_picks: 4,
+        compare: None,
     };
     let mut it = std::env::args().skip(1);
     let list = |s: String| -> Vec<String> { s.split(',').map(str::to_owned).collect() };
@@ -298,6 +321,15 @@ fn parse() -> Result<Args, AnyError> {
             }
             "--predict" => args.predict = value()?.parse()?,
             "--cpu-workers" => args.cpu_workers = Some(value()?.parse()?),
+            "--divergence" => args.divergence = Some(value()?),
+            "--div-rows" => args.div_rows = value()?.parse()?,
+            "--div-steps" => args.div_steps = value()?.parse()?,
+            "--div-picks" => args.div_picks = value()?.parse()?,
+            "--compare" => {
+                let text = value()?;
+                let (a, b) = text.split_once(',').ok_or("--compare A,B")?;
+                args.compare = Some((a.to_owned(), b.to_owned()));
+            }
             "--windows" => {
                 args.windows = list(value()?).iter().map(|d| d.parse()).collect::<Result<_, _>>()?
             }
@@ -626,6 +658,115 @@ fn generate(
     Ok((tokens, ms))
 }
 
+/// `--divergence DIR`: every text on its own to every depth, the probed steps there and the
+/// greedy tokens after the last (`qwen4exp_divergence/mod.rs`).
+fn diverge(
+    session: &mut Session<'_>,
+    tokenizer: &Tokenizer,
+    args: &Args,
+    dir: &str,
+    ends: &dyn Fn(u32) -> bool,
+) -> Result<(), AnyError> {
+    use std::io::Write;
+
+    let rule = session.options().model.part.rule;
+    let mut depths = args.decode_at.clone();
+    depths.sort_unstable();
+    if !(1..=ares_gpu::MAX_BATCH as usize).contains(&args.div_rows) {
+        // The output head's product takes a decode step's rows.
+        return Err(format!("--div-rows {}: 1 to {}", args.div_rows, ares_gpu::MAX_BATCH).into());
+    }
+    let ahead = args.div_rows * args.div_steps;
+    if depths.windows(2).any(|d| d[1] <= d[0] + ahead) {
+        return Err(format!(
+            "--decode-at {depths:?}: each depth past the one before and its {ahead} rows"
+        )
+        .into());
+    }
+    for path in &args.text_file {
+        let plain = std::fs::read_to_string(path)?;
+        let text =
+            tokenizer.encode(&plain, EncodeOptions { add_special: false, parse_special: false });
+        println!("{path}: {} tokens", text.len());
+        let last = depths.last().copied().unwrap_or(0);
+        if text.len() < last + ahead {
+            return Err(format!("{path}: {} tokens, {} needed", text.len(), last + ahead).into());
+        }
+        session.restart(0)?;
+        session.take_store_stats();
+        let (mut pos, mut next) = (0usize, None);
+        for &depth in &depths {
+            let started = Instant::now();
+            read(session, &text[pos..depth], false)?;
+            let seconds = started.elapsed().as_secs_f64();
+            println!(
+                "{path}: read to {depth} in {seconds:.1} s ({:.0} tokens/s, load average {})",
+                (depth - pos) as f64 / seconds,
+                load_average()
+            );
+            pos = depth;
+            let logits_path = divergence::out_path(dir, path, Some(depth), "logits");
+            let mut logits = std::io::BufWriter::new(std::fs::File::create(logits_path)?);
+            let picks_path = divergence::out_path(dir, path, Some(depth), "picks");
+            let mut picks = std::io::BufWriter::new(std::fs::File::create(picks_path)?);
+            let (mut rows, mut changed, mut runs, mut reach, mut reach_first) = (0, 0, 0, 0, 0);
+            let started = Instant::now();
+            for _ in 0..args.div_steps {
+                let tokens = &text[pos..pos + args.div_rows];
+                let mut probe = divergence::Picks {
+                    pos0: pos,
+                    stride: args.div_rows / args.div_picks.max(1),
+                    rule,
+                    out: &mut picks,
+                    rows: 0,
+                    changed: 0,
+                    runs: 0,
+                    reach: 0,
+                    reach_first: 0,
+                    error: None,
+                };
+                let row = Rows { slot: 0, tokens, direct: true, wanted: Wanted::All };
+                next = session.step_probed(&[row], &mut probe)?.last().copied();
+                if let Some(e) = probe.error.take() {
+                    return Err(e.into());
+                }
+                (rows, changed) = (rows + probe.rows, changed + probe.changed);
+                (runs, reach, reach_first) =
+                    (runs + probe.runs, reach + probe.reach, reach_first + probe.reach_first);
+                for i in 0..tokens.len() {
+                    for v in session.logits(i).ok_or("no logits")? {
+                        logits.write_all(&v.to_le_bytes())?;
+                    }
+                }
+                pos += tokens.len();
+            }
+            println!(
+                "  {ahead} rows probed in {:.1} s: {rows} rows of layers compared, the cells of \
+                 {changed} changed with f16 keys; runs of {} blocks whose bound reaches T: {:.2} \
+                 % ({:.2} % with T from the best {} runs)",
+                started.elapsed().as_secs_f64(),
+                divergence::RUN,
+                100.0 * reach as f64 / runs.max(1) as f64,
+                100.0 * reach_first as f64 / runs.max(1) as f64,
+                divergence::FIRST_RUNS,
+            );
+        }
+        if args.generate > 0 {
+            let first = next.ok_or("no pick to generate from")?;
+            let (generated, ms) = generate(session, first, args.generate, ends)?;
+            let out = divergence::out_path(dir, path, None, "greedy");
+            let ids: Vec<String> = generated.iter().map(u32::to_string).collect();
+            std::fs::write(out, ids.join("\n") + "\n")?;
+            println!(
+                "  {} tokens generated at {pos}, {:.1} ms a step (median)",
+                generated.len(),
+                median(&mut ms.clone())
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The logits of fixed steps, written to `out` as the pick, the bits of its
 /// logit and a hash of all the row's logits per wanted row, for comparing two
 /// builds bit for bit: `prompt` read and 24 tokens generated from it; the
@@ -703,6 +844,23 @@ fn run() -> Result<(), AnyError> {
     let args = parse()?;
     let gguf = Gguf::open(&args.model)?;
     let c = Config::from_gguf(&gguf)?.mixture_only()?;
+    if let Some((a, b)) = &args.compare {
+        // The texts' tokens, by the files' stems: the rows of a file at depth D predict the
+        // tokens from D + 1 on.
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let mut texts = std::collections::HashMap::new();
+        for path in &args.text_file {
+            let plain = std::fs::read_to_string(path)?;
+            let options = EncodeOptions { add_special: false, parse_special: false };
+            let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy());
+            texts.insert(stem.unwrap_or_default().into_owned(), tokenizer.encode(&plain, options));
+        }
+        let targets = |stem: &str, depth: usize, rows: usize| {
+            texts.get(stem).and_then(|t| t.get(depth + 1..depth + 1 + rows)).map(<[u32]>::to_vec)
+        };
+        print!("{}", divergence::compare(a, b, c.n_vocab, &targets)?);
+        return Ok(());
+    }
     let w = Weights::load(&gguf, &c)?;
     let profile = args.breakdown.then(|| Arc::new(Profile::new()));
     if let Some(profile) = &profile {
@@ -727,7 +885,9 @@ fn run() -> Result<(), AnyError> {
             profile: profile.clone(),
             // The fingerprint verifies windows of four rows of drafts, `--windows`
             // windows of its rows.
-            logit_rows: widest.max(if args.fingerprint.is_some() { 4 } else { 1 }),
+            logit_rows: widest
+                .max(if args.fingerprint.is_some() { 4 } else { 1 })
+                .max(if args.divergence.is_some() { args.div_rows as u32 } else { 1 }),
             window_rows: widest.max(if args.fingerprint.is_some() { 8 } else { 0 }),
             predict: args.predict,
             ..Options::default()
@@ -735,13 +895,15 @@ fn run() -> Result<(), AnyError> {
         headroom: args.headroom_mib << 20,
         spread: match args.spread.as_str() {
             "auto" => Spread::Auto,
+            "trial" => Spread::Trial,
             "layers" => Spread::Layers,
             "tensor" => Spread::Tensor {
                 mixer: args.mixer,
                 core_share: args.core_share,
                 shared_on_mixer: args.shared.as_deref().map(|s| s == "mixer"),
+                worker_shares: None,
             },
-            other => return Err(format!("--spread {other}: auto, layers or tensor").into()),
+            other => return Err(format!("--spread {other}: auto, trial, layers or tensor").into()),
         },
         bounds: args.bounds.clone(),
         serve: args.serve,
@@ -790,18 +952,22 @@ fn run() -> Result<(), AnyError> {
         let placement = match (&opts.model.spread, &opts.model.bounds) {
             // Without a session nothing is measured: what is not given is
             // the first device and an even share.
-            (Spread::Tensor { mixer, core_share, shared_on_mixer }, _) => Placement::tensor(
-                &c,
-                &w,
-                &opts.model.part,
-                &memory,
-                &TensorChoice {
-                    mixer: mixer.unwrap_or(0),
-                    core_share: core_share.unwrap_or(0.5),
-                    shared_on_mixer: shared_on_mixer.unwrap_or(false),
-                },
-                ares_cuda::Route::between(&devices)?,
-            )?,
+            (Spread::Tensor { mixer, core_share, shared_on_mixer, worker_shares }, _) => {
+                Placement::tensor(
+                    &c,
+                    &w,
+                    &opts.model.part,
+                    &memory,
+                    &TensorChoice {
+                        mixer: mixer.unwrap_or(0),
+                        core_share: core_share.unwrap_or(0.5),
+                        shared_on_mixer: shared_on_mixer.unwrap_or(false),
+                        worker_shares: worker_shares.clone().unwrap_or_default(),
+                    },
+                    ares_cuda::Route::between(&devices)?,
+                    &[],
+                )?
+            }
             (_, Some(bounds)) => Placement::at(&c, &w, &opts.model.part, &memory, bounds)?,
             _ => Placement::plan(&c, &w, &opts.model.part, &memory)?,
         };
@@ -842,51 +1008,57 @@ fn run() -> Result<(), AnyError> {
             tensor.shares[device].iter().map(|share| share.heads.len() as u32).sum()
         };
         let shared = tensor.shares[tensor.mixer].first().is_some_and(|share| share.shared);
+        let devices: Vec<usize> = (0..tensor.shares.len()).collect();
         println!(
-            "  both devices on every layer: device {} holds the streams and the mixers; heads \
-             over all layers {} | {}, shares of the slots {:.3} | {:.3}, the shared expert on \
-             the {}, experts divided by {}",
+            "  every device on every layer: device {} holds the streams and the mixers; heads \
+             over all layers {}, shares of the slots {}, the shared expert on the {}, experts \
+             divided by {}, routes with the mixer {:?}",
             tensor.mixer,
-            heads(0),
-            heads(1),
-            tensor.expert_share[0],
-            tensor.expert_share[1],
-            if shared { "mixer" } else { "worker" },
+            devices.iter().map(|d| heads(*d).to_string()).collect::<Vec<_>>().join(" | "),
+            tensor.expert_share.iter().map(|s| format!("{s:.3}")).collect::<Vec<_>>().join(" | "),
+            if shared { "mixer" } else { "first worker" },
             if tensor.owners.is_some() { "the recorded routing" } else { "the rule" },
+            tensor.routes,
         );
-        if let Some(trial) = &tensor.trial {
-            let times: Vec<String> = trial
-                .times
+    }
+    if let Some(trial) = &session.placement().trial {
+        let role = |c: Option<&TensorChoice>| match c {
+            None => "by layers".to_owned(),
+            Some(c) => format!(
+                "core share {:.3} (workers {:?}) with the shared expert on the {}",
+                c.core_share,
+                c.worker_shares,
+                if c.shared_on_mixer { "mixer" } else { "first worker" }
+            ),
+        };
+        let times: Vec<String> = trial
+            .times
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}: decode {:.2} ms, wide step of {} rows {} (parts opened in {:.2} s, \
+                     all {:.2} s)",
+                    role(t.choice.as_ref()),
+                    t.decode.as_secs_f64() * 1e3,
+                    trial.wide_rows,
+                    t.wide
+                        .map_or("none".to_owned(), |w| format!("{:.1} ms", w.as_secs_f64() * 1e3)),
+                    t.opened.as_secs_f64(),
+                    t.took.as_secs_f64(),
+                )
+            })
+            .collect();
+        println!(
+            "  role trial in {:.2} s: {}; kept {}{}",
+            trial.took.as_secs_f64(),
+            times.join("; "),
+            role(trial.kept.as_ref()),
+            trial
+                .refused
                 .iter()
-                .map(|t| {
-                    format!(
-                        "core share {:.3} with the shared expert on the {}: decode {:.2} ms, \
-                         wide step of {} rows {} (parts opened in {:.2} s, all {:.2} s)",
-                        t.choice.core_share,
-                        if t.choice.shared_on_mixer { "mixer" } else { "worker" },
-                        t.decode.as_secs_f64() * 1e3,
-                        trial.wide_rows,
-                        t.wide.map_or("none".to_owned(), |w| format!(
-                            "{:.1} ms",
-                            w.as_secs_f64() * 1e3
-                        )),
-                        t.opened.as_secs_f64(),
-                        t.took.as_secs_f64(),
-                    )
-                })
-                .collect();
-            println!(
-                "  role trial in {:.2} s: {}; kept core share {:.3}{}",
-                trial.took.as_secs_f64(),
-                times.join("; "),
-                trial.kept.core_share,
-                trial
-                    .refused
-                    .iter()
-                    .map(|(c, why)| format!("; refused core share {:.3}: {why}", c.core_share))
-                    .collect::<String>(),
-            );
-        }
+                .map(|(c, why)| format!("; refused {}: {why}", role(c.as_ref())))
+                .collect::<String>(),
+        );
     }
     for part in session.report() {
         println!(
@@ -1088,6 +1260,11 @@ fn run() -> Result<(), AnyError> {
             ms.clear();
             println!("  store: {}", store_line(&stats, tokens.len().div_ceil(8) + generated.len()));
         }
+    }
+
+    if let Some(dir) = &args.divergence {
+        std::fs::create_dir_all(dir)?;
+        return diverge(&mut session, &tokenizer, &args, dir, &ends);
     }
 
     let mut text = match &args.text {

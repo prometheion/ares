@@ -70,8 +70,10 @@ impl DenseArchitecture for Architecture {
     const NAME: &'static str = "qwen4exp";
     const MTP_LABEL: &'static str = "qwen4exp MTP block";
     // A tensor split reads the streams on every device, each with every stream mixer whole and
-    // the indexer of every attention layer (`dense/part/tensor.rs`); its speed against the split
-    // by layers is not measured yet, so a load takes it only when asked.
+    // the indexer of every attention layer (`dense/part/tensor.rs`). Measured on T3 on an RTX
+    // 4070 with an RTX 3060 (docs/dev/experiments/pipelines.md, 2026-12-16), it decodes 18 %
+    // faster than the split by layers and reads prompts 1.4 to 1.5 times slower, so a load
+    // takes it only when asked.
     const TENSOR_SPLIT_BY_DEFAULT: bool = false;
     type Config = Config;
     type Error = Error;

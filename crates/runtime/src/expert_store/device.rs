@@ -350,6 +350,18 @@ struct Shares<B: Gpu> {
     bytes: u64,
 }
 
+/// The name `base` (what a device's slots book in the page-locked RAM all devices share, named
+/// by the device's number) in `pinned`, or with ` #2`, ` #3`, ... behind it where another part
+/// of the same device booked it first: the tests run several parts on one card (three devices
+/// on two cards), and the pinned ledger refused the second part's tables by name.
+fn pinned_name(pinned: &Ledger, base: String) -> String {
+    let taken = |name: &str| pinned.entries().any(|(n, _)| n == name);
+    if !taken(&base) {
+        return base;
+    }
+    (2..).map(|k| format!("{base} #{k}")).find(|name| !taken(name)).unwrap_or(base)
+}
+
 impl<B: SlotMemory> Slots<B> {
     /// Allocates the pools (`(slot bytes, slots)` each, in the order of the
     /// store's plan for this device) and the tables of `n_layers` layers of
@@ -376,7 +388,7 @@ impl<B: SlotMemory> Slots<B> {
         let table_bytes = 4 * n_layers as u64 * u64::from(n_experts);
         vram.reserve("expert slot tables", table_bytes)?;
         pinned.reserve(
-            format!("expert table entries {}{}", B::NAME, device.ordinal()),
+            pinned_name(pinned, format!("expert table entries {}{}", B::NAME, device.ordinal())),
             4 * ENTRY_RING as u64,
         )?;
         let tables = B::DeviceBuffer::new(device, table_bytes)?;
@@ -450,7 +462,7 @@ impl<B: SlotMemory> Slots<B> {
         let bytes = n_layers * u64::from(self.n_experts) * FarExpert::BYTES;
         vram.reserve("expert tables in RAM", bytes)?;
         pinned.reserve(
-            format!("expert tables in RAM {}{}", B::NAME, device.ordinal()),
+            pinned_name(pinned, format!("expert tables in RAM {}{}", B::NAME, device.ordinal())),
             bytes + FarExpert::BYTES * FAR_RING as u64,
         )?;
         let table = B::DeviceBuffer::new(&device, bytes.max(16))?;
@@ -512,7 +524,9 @@ impl<B: SlotMemory> Slots<B> {
         let bytes = share_bytes.next_multiple_of(16);
         let total = n_layers * bytes;
         vram.reserve("expert host shares", total)?;
-        pinned.reserve(format!("expert host shares {}{}", B::NAME, device.ordinal()), total)?;
+        let name =
+            pinned_name(pinned, format!("expert host shares {}{}", B::NAME, device.ordinal()));
+        pinned.reserve(name, total)?;
         let buffer = B::DeviceBuffer::new(device, total.max(16))?;
         // SAFETY: the whole buffer, on this stream's device.
         unsafe { self.stream.fill(buffer.ptr(), 0, total as usize)? };
@@ -857,5 +871,28 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
             shares.reply.copy_from_host(share.offset(HostShare::DONE_OFFSET), done, 4)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two parts of the expert store on one device (the tests' three devices on two cards) book
+    /// their page-locked tables under names of their own; the first keeps the plain name.
+    #[test]
+    fn two_parts_on_one_device_book_their_pinned_tables_apart() {
+        let mut pinned = Ledger::new("pinned RAM", 1 << 20);
+        for want in ["expert table entries CUDA0", "expert table entries CUDA0 #2"] {
+            let name = pinned_name(&pinned, "expert table entries CUDA0".to_owned());
+            assert_eq!(name, want);
+            pinned.reserve(name, 64).unwrap();
+        }
+        let third = pinned_name(&pinned, "expert table entries CUDA0".to_owned());
+        assert_eq!(third, "expert table entries CUDA0 #3");
+        assert_eq!(
+            pinned_name(&pinned, "expert table entries CUDA1".to_owned()),
+            "expert table entries CUDA1"
+        );
     }
 }

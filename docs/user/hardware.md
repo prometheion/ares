@@ -95,9 +95,13 @@ or 40) have not run, splits and placements over them included.
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
 | `--shares 0.625,0.375` | each device's share of the weights under a split (27B only); default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured) |
 
-The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next, `--split tensor`
-takes exactly two devices, and how the two share a layer is measured at load. The start log says
-what each device holds.
+The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4
+35B-A3B, `--split tensor` takes two or more devices, and how they share a layer is measured at
+load; three or more devices share every layer only when asked. Only two cards have run here: three devices on every layer were tested on
+the host and in the kernels, and by layers as two parts on one card. On an RTX 4070 with an RTX
+3060, `--split layer` ran the 35B-A3B faster than the default: 12 to 26 % in decode and twice as
+fast on an agent's next turn, 6 % slower only on a 121K prompt
+([two-cards.md](../dev/experiments/two-cards.md)). The start log says what each device holds.
 
 ## The roles of the cards
 
