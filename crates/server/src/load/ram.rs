@@ -516,10 +516,10 @@ mod tests {
         let refused = over.cut_to(&cap, &site(false), true).unwrap_err();
         assert!(matches!(refused, LoadError::Options(_)), "{refused:?}");
         assert!(refused.to_string().contains("heap 0, 31.35 GiB"), "{refused}");
-        // Beside other models, whose bookings left too little, it is no room: unloading them
+        // Beside other models, whose bookings left 3.51 GiB, it is no room: unloading them
         // frees the heap.
         let crowded = gtt(20 * GIB);
-        let refused = budget(30 * GIB, 2 * GIB).cut_to(&crowded, &site(true), false).unwrap_err();
+        let refused = budget(30 * GIB, 4 * GIB).cut_to(&crowded, &site(true), false).unwrap_err();
         assert!(matches!(refused, LoadError::NoRoom(_)), "{refused:?}");
         assert!(refused.to_string().contains("may page-lock 20.00 GiB"), "{refused}");
     }

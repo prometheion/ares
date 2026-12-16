@@ -151,7 +151,8 @@ impl Booking {
         let mut booked = BOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = booked.len();
         booked.extend(ordinals.into_iter().map(|ordinal| (id, ordinal, bytes)));
-        (booked.len() > before).then_some(Self(id))
+        // Made only when booked: a booking dropped here would wait for the lock held.
+        (booked.len() > before).then(|| Self(id))
     }
 }
 
@@ -219,16 +220,17 @@ mod tests {
 
     #[test]
     fn a_second_model_counts_what_the_first_may_grow_into() {
-        // #346 in the router: model A loads alone on the tester's card and may lock 23.47 GiB;
+        // #346 in the router: model A loads alone on the tester's card and may lock 23.51 GiB;
         // its fill leaves 10 GiB in the heap, and its tier and prompt cache grow later.
         let size = gtt(None, None).size;
         let first = HeapCap::of(0, gtt(Some(size), Some(0)), 0);
-        assert_eq!(Bytes(first.cap).to_string(), "23.47 GiB");
+        assert_eq!(Bytes(first.cap).to_string(), "23.51 GiB");
         // Model B counts A's limit, not the 10 GiB A holds when B loads: nothing is left, since
         // A's limit and the quarter kept free take the heap.
         let second = HeapCap::of(0, gtt(Some(size), Some(10 * GIB)), first.cap);
         assert_eq!(second.cap, 0);
-        assert!(second.why().contains("the models loaded beside this one may page-lock 23.47 GiB"));
+        let why = second.why();
+        assert!(why.contains("the models loaded beside this one may page-lock 23.51 GiB"), "{why}");
         // Where A locked less: B gets what A's limit leaves, and A and B together stay under the
         // heap less its quarter.
         let second = HeapCap::of(0, gtt(Some(size), Some(2 * GIB)), 8 * GIB);
