@@ -370,13 +370,15 @@ pub fn compare_logits(
     Ok(stats)
 }
 
-/// The lines of a `.picks` file, summed: rows, rows with changed cells, swapped blocks, the
+/// The lines of a `.picks` file, summed: rows, rows with a block swapped, swapped blocks, the
 /// farthest a swapped block's f32 rank lies from the edge of the selection, the largest
 /// relative gap of a swap, and the coarse index's shares of runs per row.
 #[derive(Clone, Debug, Default)]
 pub struct PickStats {
     pub rows: usize,
-    pub changed_rows: usize,
+    /// Rows with a whole block swapped (a line does not say which rows only had the cells of
+    /// the last, partly taken block change: the run's log counts those too).
+    pub swapped_rows: usize,
     pub swapped: usize,
     pub farthest: usize,
     pub gap: f64,
@@ -400,7 +402,7 @@ pub fn summarize_picks(path: &Path) -> std::io::Result<PickStats> {
         let selected = num(3)? as usize;
         let (dropped, taken) = (ranks(5), ranks(6));
         s.rows += 1;
-        s.changed_rows += usize::from(!dropped.is_empty());
+        s.swapped_rows += usize::from(!dropped.is_empty());
         s.swapped += dropped.len();
         for r in dropped.iter().chain(&taken) {
             // The edge lies between ranks selected - 1 (the last taken) and selected.
@@ -513,14 +515,14 @@ pub fn compare(a: &str, b: &str, n_vocab: usize, targets: &Targets<'_>) -> std::
             }
             let _ = writeln!(
                 out,
-                "{}: {} rows of layers, cells changed in {} ({:.2} %), {} blocks swapped, the \
+                "{}: {} rows of layers, a whole block swapped in {} ({:.2} %), {} blocks swapped, the \
                  farthest {} ranks from the edge, the largest gap {:.2e}; runs reaching T median \
                  {:.2} % p90 {:.2} % max {:.2} %, reaching T' median {:.2} % p90 {:.2} % max \
                  {:.2} %",
                 path.display(),
                 s.rows,
-                s.changed_rows,
-                100.0 * s.changed_rows as f64 / s.rows as f64,
+                s.swapped_rows,
+                100.0 * s.swapped_rows as f64 / s.rows as f64,
                 s.swapped,
                 s.farthest,
                 s.gap,
@@ -580,7 +582,7 @@ mod tests {
         )
         .unwrap();
         let s = summarize_picks(&path).unwrap();
-        assert_eq!((s.rows, s.changed_rows, s.swapped, s.farthest), (2, 1, 1, 0));
+        assert_eq!((s.rows, s.swapped_rows, s.swapped, s.farthest), (2, 1, 1, 0));
         assert_eq!(s.reach, vec![0.5, 1.0]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
