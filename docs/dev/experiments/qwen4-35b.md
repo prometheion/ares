@@ -2224,9 +2224,13 @@ gives the same on its own prose context: cells differ in 152, 160 and 182 of 640
 | code, 131 072 | 65 (10.2 %) | 99 (15.5 %) | 43 of 64 | 99.980 % | 510-515 | 1.8e-4 |
 | code, 393 216 | 136 (21.2 %) | 176 (27.5 %) | 57 of 64 | 99.958 % | 508-515 | 1.8e-4 |
 | code, 524 288 | 119 (18.6 %) | 168 (26.3 %) | 60 of 64 | 99.963 % | 509-516 | 1.8e-4 |
-@GERMANPICKS
+| German, 131 072 | 118 (18.4 %) | 153 (23.9 %) | 56 of 64 | 99.964 % | 509-515 | 2.3e-4 |
+
+The German text (Buddenbrooks, Der Zauberberg, Die Elixiere des Teufels, Dr. Mabuse) went to
+131 072 tokens only, in holds of the GPU of about 12 minutes.
+
 A row's cell budget takes 512 whole blocks and the first cells of a 513th (ranks 0 to 512 of the
-f32 order); every swapped block held a rank from 508 to 516, one block a row (two in 13 of 3 840
+f32 order); every swapped block held a rank from 508 to 516, one block a row (two in 14 of 4 480
 rows), with scores within 2.4e-4 of the block it changed places with (relative). "Cells differ"
 adds the rows where only which block gives its partial cells changed. Every layer flips alike
 (4 to 26 of 64 rows each). Only near ties flip, but most tokens see one in some layer.
@@ -2242,6 +2246,9 @@ token, the difference with its standard error over the rows):
 Code (128 rows a depth; no C run): A against B KL mean 0.0042, 0.0090 and 0.0055 (medians 2e-4,
 1e-3, 5e-5), top-1 96.9, 98.4 and 98.4 %, the NLL differences -0.006 +- 0.011, +0.003 +- 0.011 and
 +0.007 +- 0.008 (A: 0.603, 0.721, 0.293 nats); greedy from 524 416 the same for 151 tokens.
+German, 131 072 (B read under loads up to 36): KL mean 0.011 (median 0.0065, p90 0.028), top-1
+93.8 %, NLL 2.408 and 2.370 (-0.039 +- 0.028); greedy parts at token 4.
+
 B against C: KL 0.036 / 0.022 / 0.021 (means), top-1 89 % at every depth. The three pairs differ
 alike, at the level two runs of one setting differ by: what f16 keys change in the logits is
 lost in what a wide step's order of sums changes, as is what f16 K and V change, and neither
@@ -2261,14 +2268,32 @@ start; with f16 keys the VRAM of 320 MiB more goes to expert slots (160 more in 
 | 1 (01:10, 3.2) | f16 | MTP | 3 800, none | 75.3 | 45.5 | 111 of 165, 124 of 233 (59.0 %) |
 | 2 (03:39, 8.4) | f16 | none | 4 040, none | 69.5 | 51.3 | |
 | 2 (03:45, 1.5) | f32 | none | 3 880, none | 67.3 | 46.5 | |
-@ROUND3
+| 3 (08:19, 2.1) | f32 | none | 3 880, none | 66.3 | 45.7 | |
+| 3 (08:25, 2.3) | f16 | none | 4 040, none | 69.4 | 51.6 | |
+
+Without drafts, the same plan on both sides in rounds 2 and 3 (no copies; the f32 side keeps 53
+near pages, f16 40): f16 decodes 3 to 5 % faster at 131 072 tokens and 10 to 13 % faster at
+524 288 (19.4 against 21.9 ms a token), more than the block scores' 0.7 ms a step measured alone;
+the experts' hits over a run 61.4 % against 61.0 %. Prompts read alike (2 334 to 2 351 tokens/s
+at 128K; 1 478 to 1 561 at the rest). With the MTP block (round 1) the drafts were accepted alike,
+57.6 % with f32 and 59.0 % with f16 (401 and 398 drafts), and decode was the same within its
+spread; that round's f32 load took copies of far blocks and the f16 load did not.
+
 The tool's decode at 524 416 tokens in the passes above (pinned: page 0 near, 1 024 copies,
 `--ram-gib 4`, every miss uploaded; shared lock, loads 1.2 to 2.0), the median of 256 greedy
 steps: prose A 19.2 ms, B 17.0 ms, C 20.7 ms; code A 42.1 ms, B 39.0 ms.
 
 The agent replay (`tools/agent-replay.py`, its prompt growing to about 76K) was not run: at 76K
-the keys take 93 MiB as f32 and 46 as f16, which spares their scores about 0.1 ms of a step of about 13 ms
-and 23 expert slots, below the replay's spread from run to run.
+the keys take 93 MiB as f32 and 46 as f16, which spares their scores about 0.1 ms of a step of
+about 13 ms and gives 23 expert slots, below the replay's spread from run to run.
+
+**The decision**, by the owner's rule: only near ties flip (every swapped block within ranks 508
+to 516, gaps up to 2.4e-4); f16 keys move the logits no more than f16 against q8 K and V do (KL
+0.034, 0.024, 0.021 against 0.035, 0.020, 0.017, both at the level of two runs of one setting),
+and the text's likelihood not measurably; the drafts were accepted alike. The server serves f16
+(`plan::SERVED_KEYS`, `--keys f32` stays); the engine's own `mixture::Options` keep f32, the
+reference's definition its GPU tests compare with, and the dense pipeline keeps f32. The VRAM
+spared: 0.61 MiB per 1000 cells, 325 MiB at 532 480 cells, 160 expert slots on the RTX 4070.
 
 **The coarse index** (#333's plan: a run of 16 blocks keeps the per-dimension minimum and maximum
 of its keys; a run whose bound, the sum over heads of relu(sum over d of max(q_d min_d, q_d
