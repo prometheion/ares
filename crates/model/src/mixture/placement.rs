@@ -895,6 +895,9 @@ pub(super) fn choose<B: MixtureGpu>(
             };
             let kept = trial.as_ref().map_or(Some(share), |t| t.kept.clone());
             let mut placement = match kept {
+                Some(_) if let Some(card) = card_named_twice::<B>(devices) => {
+                    return Err(Error::Invalid(format!("{} {SHARE_ONE_CARD}", named_twice(card))));
+                }
                 Some(choice) => {
                     Placement::tensor(c, w, part, &memory, &choice, shared.route, &routes)?
                 }
@@ -910,6 +913,28 @@ pub(super) fn choose<B: MixtureGpu>(
         (None, None) => Placement::plan(c, w, part, &memory)?,
     };
     Ok(Chosen { placement, speeds, memory })
+}
+
+/// Why devices that name one card twice do not share every layer: the mixer's read holds the
+/// card while it waits for the flags of the other part on it, whose kernels wait behind it.
+pub(super) const SHARE_ONE_CARD: &str = "twice: two parts of one card cannot share every layer, \
+     each would wait for the other's kernels (split by layers)";
+
+/// The first card that `devices` name twice (a load names each once; the tests run three
+/// devices on two cards so).
+pub(super) fn card_named_twice<B: MixtureGpu>(devices: &[B::Device]) -> Option<u32> {
+    let ordinals: Vec<u32> = devices.iter().map(|d| d.ordinal()).collect();
+    first_named_twice(&ordinals)
+}
+
+/// The first of `ordinals` that an earlier one repeats.
+fn first_named_twice(ordinals: &[u32]) -> Option<u32> {
+    ordinals.iter().enumerate().find(|(i, o)| ordinals[..*i].contains(o)).map(|(_, o)| *o)
+}
+
+/// The words that name card `card` for [`SHARE_ONE_CARD`].
+pub(super) fn named_twice(card: u32) -> String {
+    format!("the devices name card {card}")
 }
 
 /// The mixer's share of the recurrent heads by default: its read speed's share of all devices'
@@ -1559,6 +1584,19 @@ mod tests {
         let asked = sharing(&tensor, true, false, 3, || false, host).unwrap().unwrap();
         assert_eq!((asked.route, asked.by_layers), (Route::Host, false));
         assert!(sharing(&tensor, true, false, 1, || true, unasked).is_err());
+    }
+
+    /// Devices that name a card twice (three devices on two cards in the GPU tests) do not share
+    /// every layer: two parts of one card on every layer waited for each other, and the load or
+    /// the trial of the roles hung. The first card an earlier device repeats is named.
+    #[test]
+    fn the_card_devices_name_twice_is_found() {
+        assert_eq!(first_named_twice(&[0, 1, 0]), Some(0));
+        assert_eq!(first_named_twice(&[1, 0, 2, 0, 1]), Some(0));
+        assert_eq!(first_named_twice(&[0, 1, 2, 3]), None);
+        assert_eq!(first_named_twice(&[]), None);
+        let why = format!("{} {SHARE_ONE_CARD}", named_twice(0));
+        assert!(why.starts_with("the devices name card 0 twice: "), "{why}");
     }
 
     /// The placement sizes a part's frame by its device's planner (`DeviceMemory::plan`), as

@@ -98,8 +98,9 @@ or 40) have not run, splits and placements over them included.
 The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4
 35B-A3B, `--split tensor` takes two or more devices, and how they share a layer is measured at
 load; three or more devices share every layer by default only when that measures faster than a
-range of layers each. Only two cards have run here: three devices were tested as two parts on one
-card. The start log says what each device holds.
+range of layers each. Only two cards have run here: three devices on every layer were tested on
+the host and in the kernels, and by layers as two parts on one card. The start log says what each
+device holds.
 
 ## The roles of the cards
 

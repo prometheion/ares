@@ -745,15 +745,15 @@ fn prompt_and_greedy(
     (same, worst, ours, theirs)
 }
 
-/// Three devices (`ARES_TEST_DEVICES` naming three; on a machine of two cards one of them twice,
-/// `0,1,0`, whose parts' kernels then wait for each other on one card) are placed by a trial at
-/// load when nothing is asked (`roles.rs`): the workers computing shares of the recurrent heads
-/// by their read speeds and the first of them the shared expert, the workers holding experts
-/// only, and the split by layers, each timed in a decode step and a wide step; the least costly
-/// is kept. Each worker exchanges with the mixer on the route of their pair: with peer access
-/// everywhere all directly, without it the parts of one card directly and the others through
-/// host memory. Every placement the trial timed reads a prompt as the reference does, and all
-/// give the same greedy tokens as two devices on every layer and one device alone.
+/// Three devices (`ARES_TEST_DEVICES` naming three) are placed by a trial at load when nothing
+/// is asked (`roles.rs`): the workers computing shares of the recurrent heads by their read
+/// speeds and the first of them the shared expert, the workers holding experts only, and the
+/// split by layers, each timed in a decode step and a wide step; the least costly is kept. Each
+/// worker exchanges with the mixer on the route of their pair. Every placement the trial timed
+/// reads a prompt as the reference does, and all give the same greedy tokens as two devices on
+/// every layer and one device alone. On a machine of two cards one of them is named twice
+/// (`0,1,0`): two parts of one card cannot share every layer, so the trial refuses both
+/// choices that do and times the split by layers alone.
 #[test]
 fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     let Some(devices) = devices() else { return };
@@ -797,14 +797,39 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
         eprintln!("  {} refused: {why}", label(choice));
     }
     eprintln!("  kept {} (trial {:.2} s)", label(&trial.kept), trial.took.as_secs_f64());
-    assert_eq!(trial.times.len(), 3, "the three choices fit: {trial:?}");
+    let ordinals: Vec<u32> = devices.iter().map(|d| d.ordinal()).collect();
+    let twice = (1..ordinals.len()).any(|i| ordinals[..i].contains(&ordinals[i]));
+    if twice {
+        // Two parts of one card on every layer wait for each other (the mixer's read holds
+        // the card while it waits for the other part's flags): the trial refuses both choices
+        // that share every layer and times the split by layers alone, and a load asked to
+        // share every layer is refused.
+        assert_eq!(trial.times.len(), 1, "{trial:?}");
+        assert_eq!(trial.refused.len(), 2, "{trial:?}");
+        for (choice, why) in &trial.refused {
+            assert!(choice.is_some() && why.contains("twice"), "{why}");
+        }
+        let mut asked = opts.clone();
+        asked.model.spread = Spread::Tensor {
+            mixer: Some(0),
+            core_share: Some(0.5),
+            shared_on_mixer: Some(false),
+            worker_shares: None,
+        };
+        let Err(refused) = Session::open(&gguf, &c, &w, devices.clone(), asked) else {
+            panic!("a load asked to share every layer opens with one card named twice");
+        };
+        assert!(refused.to_string().contains("twice"), "{refused}");
+    } else {
+        assert_eq!(trial.times.len(), 3, "the three choices fit: {trial:?}");
+        let shares = trial.times[0].choice.clone().expect("the workers' shares first");
+        assert_eq!(shares.worker_shares.len(), 2, "{shares:?}");
+        assert!((shares.worker_shares.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{shares:?}");
+    }
     assert!(trial.times.iter().any(|t| t.choice.is_none()), "the split by layers is timed");
     let fastest = trial.times.iter().min_by(|a, b| a.cost().total_cmp(&b.cost())).unwrap();
     assert_eq!(trial.kept, fastest.choice);
     assert_eq!(placement.tensor.as_ref().map(|t| t.choice.clone()), trial.kept);
-    let shares = trial.times[0].choice.clone().expect("the workers' shares first");
-    assert_eq!(shares.worker_shares.len(), 2, "{shares:?}");
-    assert!((shares.worker_shares.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{shares:?}");
 
     // Every placement the trial timed, pinned, then two devices on every layer and one alone.
     let mut runs: Vec<(String, Vec<u32>)> = Vec::new();

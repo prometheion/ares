@@ -44,7 +44,7 @@ use super::Error;
 use super::feed::Layout;
 use super::open;
 use super::part::{ExpertAt, Options, Part, StepEnv, ngram_shape};
-use super::placement::{DeviceMemory, PARCELS, Placement, TensorChoice};
+use super::placement::{DeviceMemory, PARCELS, Placement, SHARE_ONE_CARD, TensorChoice};
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
 use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
@@ -370,8 +370,9 @@ fn place<C: ares_gpu::PlanConfig>(
 
 /// Times every choice of `choices` on `devices` (every device on every layer as a choice
 /// says, the mixer the same in all, or by layers for `None`) and keeps the fastest. A choice
-/// that does not fit with the model's options `part` is refused; when none fits, the first is
-/// kept, and placing it says why it does not fit.
+/// that does not fit with the model's options `part` is refused, and so is every device on
+/// every layer when `devices` name one card twice ([`SHARE_ONE_CARD`]); when none is left, the
+/// first is kept, and placing it says why it does not fit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn trial<B: MixtureGpu>(
     gguf: &Gguf,
@@ -407,7 +408,13 @@ pub(super) fn trial<B: MixtureGpu>(
     let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
     let mut times = Vec::with_capacity(choices.len());
     let mut refused = Vec::new();
+    let twice = super::placement::card_named_twice::<B>(devices);
     for choice in choices {
+        if let (Some(_), Some(card)) = (choice, twice) {
+            let why = format!("{} {}", super::placement::named_twice(card), SHARE_ONE_CARD);
+            refused.push((choice.clone(), why));
+            continue;
+        }
         // The placement as the load will make it, with the model's options:
         // a choice that does not fit is no choice.
         let placement = match place(c, w, part, memory, choice.as_ref(), routes) {

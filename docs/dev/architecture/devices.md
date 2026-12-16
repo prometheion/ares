@@ -167,6 +167,13 @@ kernels wait for the flags.
   and its relays carry only the regions those workers write (`part/regions.rs` `relayed`): a
   peer worker writes its region of the exchange buffer itself. The bits are those of one route
   for all.
+- **Two parts of one card do not share every layer** (`placement::card_named_twice`): the
+  mixer's read holds the card's multiprocessors while it waits for the flags of the other part,
+  whose kernels wait behind it, so both wait for ever. A load names every device once; the GPU
+  tests that run three devices on two cards (`ARES_TEST_DEVICES=0,1,0`) place them by layers
+  (the trial refuses the choices that share every layer, and asking for one is refused). Three
+  devices on every layer are tested on the host (`part/regions.rs`, `placement.rs`) and in the
+  kernels that take three peers on one card (`ares-cuda` `tests/q4.rs`, `tests/mesh_merge.rs`).
 
 Flash-Next IQ2_XS on both cards on every layer, `--ram 8`: decode at 1000 cells 19.1 and 19.9 ms
 a step with peer access, 20.6 and 21.0 ms through host memory; a prompt of 512 tokens in steps
