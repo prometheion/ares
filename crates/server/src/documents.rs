@@ -43,8 +43,13 @@ const NAME_LONGEST: usize = 200;
 
 /// The document a part of a request carries: `name` (the file's name, if the
 /// request gives one) and `data`, a `data:` URL or base64 alone. `at` names the
-/// part in an error.
-pub(crate) fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document, ApiError> {
+/// part in an error. `budget` is the request's shared budget for PDFs.
+pub(crate) fn read(
+    at: &str,
+    name: Option<&str>,
+    data: &str,
+    budget: &mut DocumentBudget,
+) -> Result<Document, ApiError> {
     let refuse = |message: String| ApiError::invalid_param(at, format!("{at}: {message}"));
     if data.starts_with("http://") || data.starts_with("https://") {
         return Err(refuse(
@@ -95,7 +100,7 @@ pub(crate) fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document,
     let bytes = crate::base64::decode_lenient(encoded)
         .ok_or_else(|| refuse("the base64 of the document does not decode".into()))?;
     if media == PDF_MEDIA_TYPE || bytes.starts_with(PDF_MAGIC) {
-        let text = pdf_text(&bytes).map_err(refuse)?;
+        let text = pdf_text(&bytes, budget).map_err(refuse)?;
         return Ok(Document { name: name.map(clean_name).filter(|name| !name.is_empty()), text });
     }
     if bytes.contains(&0) {
@@ -118,9 +123,71 @@ const PDF_MAGIC: &[u8] = b"%PDF-";
 const MAX_PDF_PAGES: usize = 4096;
 /// The most text bytes one PDF may give.
 const MAX_PDF_TEXT: usize = 4 << 20;
-/// The most bytes one PDF may decompress from its streams while loading and
-/// from its pages together.
+/// The most bytes one PDF may decompress from its page content and font
+/// streams together, both when measuring a page and when extracting its text.
 const MAX_PDF_DECOMPRESSED: usize = 4 * MAX_PDF_TEXT;
+/// The most text bytes the PDFs of one request may give together.
+const MAX_REQUEST_PDF_TEXT: usize = 4 * MAX_PDF_TEXT;
+/// The most bytes the PDFs of one request may decompress from their page
+/// content and font streams together.
+const MAX_REQUEST_PDF_DECOMPRESSED: usize = 4 * MAX_PDF_DECOMPRESSED;
+
+/// The PDF work one request has done so far, shared across its file parts.
+#[derive(Debug, Default)]
+pub(crate) struct DocumentBudget {
+    text: usize,
+    decompressed: usize,
+}
+
+impl DocumentBudget {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn remaining_decompressed(&self) -> usize {
+        MAX_REQUEST_PDF_DECOMPRESSED.saturating_sub(self.decompressed)
+    }
+
+    fn charge_decompressed(&mut self, bytes: usize) -> Result<(), String> {
+        let total =
+            self.decompressed.checked_add(bytes).ok_or_else(too_much_decompressed_in_request)?;
+        if total > MAX_REQUEST_PDF_DECOMPRESSED {
+            return Err(too_much_decompressed_in_request());
+        }
+        self.decompressed = total;
+        Ok(())
+    }
+
+    fn charge_text(&mut self, bytes: usize) -> Result<(), String> {
+        let total = self.text.checked_add(bytes).ok_or_else(too_much_text_in_request)?;
+        if total > MAX_REQUEST_PDF_TEXT {
+            return Err(too_much_text_in_request());
+        }
+        self.text = total;
+        Ok(())
+    }
+}
+
+fn too_decompressed() -> String {
+    format!(
+        "the content of the PDF is longer than {MAX_PDF_DECOMPRESSED} bytes when \
+         decompressed; send less of it instead"
+    )
+}
+
+fn too_much_decompressed_in_request() -> String {
+    format!(
+        "the PDFs of one request may decompress at most {MAX_REQUEST_PDF_DECOMPRESSED} bytes \
+         together; send less of them instead"
+    )
+}
+
+fn too_much_text_in_request() -> String {
+    format!(
+        "the PDFs of one request may give at most {MAX_REQUEST_PDF_TEXT} bytes of text \
+         together; send less of them instead"
+    )
+}
 
 /// The text of the pages of a PDF, in the order of the pages, the text of a
 /// page apart from the one of the next by a blank line. Why not, as a message
@@ -130,21 +197,17 @@ const MAX_PDF_DECOMPRESSED: usize = 4 * MAX_PDF_TEXT;
 /// The text is what the pages show with their fonts' own encodings: lines come
 /// out as the file's text operators place them, and tables and columns are not
 /// laid out again. A PDF is refused when it has more than [`MAX_PDF_PAGES`]
-/// pages, its text is longer than [`MAX_PDF_TEXT`] bytes, or its streams
-/// inflate past [`MAX_PDF_DECOMPRESSED`] bytes. A parser meets untrusted
-/// bytes here, so a panic inside it is a refusal of the document, not a lost
-/// request.
-fn pdf_text(bytes: &[u8]) -> Result<String, String> {
+/// pages, its text is longer than [`MAX_PDF_TEXT`] bytes, or its page content
+/// and font streams decompress past [`MAX_PDF_DECOMPRESSED`] bytes. A parser
+/// meets untrusted bytes here, so a panic inside it is a refusal of the
+/// document, not a lost request.
+fn pdf_text(bytes: &[u8], budget: &mut DocumentBudget) -> Result<String, String> {
     let unreadable = |why: &dyn std::fmt::Display| {
         format!("the PDF cannot be read ({why}); send the text of the document instead")
     };
-    let too_decompressed = || {
-        format!(
-            "the content of the PDF is longer than {MAX_PDF_DECOMPRESSED} bytes when \
-             decompressed; send less of it instead"
-        )
-    };
-    let read = std::panic::catch_unwind(|| {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // While loading, lopdf bounds each object and cross-reference stream
+        // separately; the page content and font streams share the budget below.
         let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_PDF_DECOMPRESSED);
         let document =
             lopdf::Document::load_mem_with_options(bytes, options).map_err(|e| match e {
@@ -172,31 +235,120 @@ fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         let mut total = 0usize;
         let mut decompressed = 0usize;
         for (number, page_id) in &page_numbers {
-            let left = MAX_PDF_DECOMPRESSED.saturating_sub(decompressed);
+            let document_left = MAX_PDF_DECOMPRESSED.saturating_sub(decompressed);
+            let request_left = budget.remaining_decompressed();
+            let left = document_left.min(request_left);
             if left == 0 {
-                return Err(too_decompressed());
+                return Err(if request_left <= document_left {
+                    too_much_decompressed_in_request()
+                } else {
+                    too_decompressed()
+                });
             }
-            // Measure the page's decompressed content first, reserving the
-            // rest of the budget for extracting it below. The measurement is
+            let fonts = match document.get_page_fonts(*page_id) {
+                Ok(fonts) => fonts,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            // Measure the page's content and its font streams first, reserving
+            // room for extracting the page below. The content measurement is
             // capped at half the remaining budget so a single bomb page cannot
             // spend it all before it is refused.
             let size = match document.get_page_content_with_limit(*page_id, left / 2) {
                 Ok(content) => content.len(),
                 Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
                     ..
-                })) => return Err(too_decompressed()),
+                })) => {
+                    return Err(if request_left <= document_left {
+                        too_much_decompressed_in_request()
+                    } else {
+                        too_decompressed()
+                    });
+                }
                 Err(_) => {
                     failed += 1;
                     continue;
                 }
             };
-            let charge = size.saturating_mul(2);
-            if charge > left {
-                return Err(too_decompressed());
+            let content_charge = size.saturating_mul(2);
+            if content_charge > left {
+                return Err(if request_left <= document_left {
+                    too_much_decompressed_in_request()
+                } else {
+                    too_decompressed()
+                });
             }
+            // A page decodes its content once to be measured and once to be
+            // extracted. Each font's ToUnicode stream is decoded once to be
+            // measured and up to twice while extracting it, because a simple
+            // font may look it up through both its CMap and its encoding.
+            let mut font_bytes = 0usize;
+            let mut malformed = 0usize;
+            let mut largest = size;
+            for font in fonts.values() {
+                let Ok(object) = font.get_deref(b"ToUnicode", &document) else { continue };
+                let Ok(stream) = object.as_stream() else { continue };
+                let used = content_charge
+                    .saturating_add(font_bytes.saturating_mul(3))
+                    .saturating_add(malformed.saturating_mul(largest.saturating_mul(3)));
+                let available = left.saturating_sub(used);
+                let limit = available / 3;
+                match stream.get_plain_content_with_limit(limit) {
+                    Ok(content) => {
+                        font_bytes = font_bytes.saturating_add(content.len());
+                        largest = largest.max(content.len());
+                    }
+                    Err(lopdf::Error::Decompress(
+                        lopdf::DecompressError::MemoryLimitExceeded { .. },
+                    )) => {
+                        return Err(if request_left <= document_left {
+                            too_much_decompressed_in_request()
+                        } else {
+                            too_decompressed()
+                        });
+                    }
+                    Err(_) => {
+                        if limit == 0 {
+                            return Err(if request_left <= document_left {
+                                too_much_decompressed_in_request()
+                            } else {
+                                too_decompressed()
+                            });
+                        }
+                        // The stream is malformed. Reserve room for its probe
+                        // and for extraction reading it again.
+                        malformed += 1;
+                        largest = largest.max(limit);
+                    }
+                }
+                let charge = content_charge
+                    .saturating_add(font_bytes.saturating_mul(3))
+                    .saturating_add(malformed.saturating_mul(largest.saturating_mul(3)));
+                if charge > left {
+                    return Err(if request_left <= document_left {
+                        too_much_decompressed_in_request()
+                    } else {
+                        too_decompressed()
+                    });
+                }
+            }
+            let charge = content_charge
+                .saturating_add(font_bytes.saturating_mul(3))
+                .saturating_add(malformed.saturating_mul(largest.saturating_mul(3)));
+            if charge > left {
+                return Err(if request_left <= document_left {
+                    too_much_decompressed_in_request()
+                } else {
+                    too_decompressed()
+                });
+            }
+            budget.charge_decompressed(charge)?;
             decompressed += charge;
+            let limit = largest.max(1);
             let mut page = String::new();
-            for chunk in document.extract_text_chunks_with_limit(&[*number], left - size) {
+            for chunk in document.extract_text_chunks_with_limit(&[*number], limit) {
                 match chunk {
                     Ok(text) => {
                         total = total.saturating_add(text.len());
@@ -206,6 +358,7 @@ fn pdf_text(bytes: &[u8]) -> Result<String, String> {
                                  less of it instead"
                             ));
                         }
+                        budget.charge_text(text.len())?;
                         page.push_str(&text);
                     }
                     Err(lopdf::Error::Decompress(
@@ -220,7 +373,7 @@ fn pdf_text(bytes: &[u8]) -> Result<String, String> {
             }
         }
         Ok((pages, failed))
-    });
+    }));
     let (pages, failed) = match read {
         Ok(result) => result?,
         Err(_) => return Err(unreadable(&"the reader failed on it")),
@@ -304,6 +457,10 @@ pub(crate) fn push_block(text: &mut String, block: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document, ApiError> {
+        super::read(at, name, data, &mut DocumentBudget::new())
+    }
 
     fn data(media: &str, text: &[u8]) -> String {
         let mut url = format!("data:{media};base64,");
@@ -449,6 +606,48 @@ mod tests {
         stream
     }
 
+    /// A PDF whose pages share one font with `cmap` as its `/ToUnicode`
+    /// stream, listed under `aliases` font names in the page resources.
+    fn pdf_with_shared_font(cmap: lopdf::Stream, pages: usize, aliases: usize) -> Vec<u8> {
+        use lopdf::{Dictionary, Document, Object, dictionary};
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let to_unicode = document.add_object(cmap);
+        let font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier",
+            "ToUnicode" => to_unicode,
+        });
+        let mut fonts = Dictionary::new();
+        for i in 0..aliases {
+            fonts.set(format!("F{}", i + 1).into_bytes(), Object::Reference(font));
+        }
+        let resources = document.add_object(dictionary! { "Font" => fonts });
+        let content = document.add_object(text_stream("x"));
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            kids.push(
+                document
+                    .add_object(dictionary! {
+                        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+                        "Resources" => resources,
+                    })
+                    .into(),
+            );
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     fn text_stream(text: &str) -> lopdf::Stream {
         use lopdf::content::{Content, Operation};
         use lopdf::{Object, Stream, dictionary};
@@ -557,6 +756,42 @@ mod tests {
         let bytes = pdf_with_streams(vec![first, second]);
         let said = refused(None, &data("application/pdf", &bytes));
         assert!(said.contains("when decompressed"), "{said}");
+    }
+
+    #[test]
+    fn font_stream_decompression_is_charged_across_pages() {
+        let cmap = compressed_stream(vec![b' '; MAX_PDF_DECOMPRESSED / 8]);
+        let bytes = pdf_with_shared_font(cmap, 3, 1);
+        let said = refused(None, &data("application/pdf", &bytes));
+        assert!(said.contains("when decompressed"), "{said}");
+    }
+
+    #[test]
+    fn font_stream_decompression_is_charged_for_aliases_on_one_page() {
+        let cmap = compressed_stream(vec![b' '; MAX_PDF_DECOMPRESSED / 8]);
+        let bytes = pdf_with_shared_font(cmap, 1, 4);
+        let said = refused(None, &data("application/pdf", &bytes));
+        assert!(said.contains("when decompressed"), "{said}");
+    }
+
+    #[test]
+    fn the_pdfs_of_one_request_share_their_budget() {
+        let long = "x".repeat(MAX_PDF_TEXT - 1024);
+        let bytes = pdf(&[Some(&[long.as_str()])]);
+        let url = data("application/pdf", &bytes);
+        let mut budget = DocumentBudget::new();
+        for _ in 0..4 {
+            assert!(super::read("at", None, &url, &mut budget).is_ok());
+        }
+        let said = super::read("at", None, &url, &mut budget).unwrap_err().message;
+        assert!(said.contains("one request") && said.contains("together"), "{said}");
+
+        let bytes = pdf(&[Some(&["x"])]);
+        let url = data("application/pdf", &bytes);
+        let mut budget = DocumentBudget::new();
+        budget.charge_decompressed(MAX_REQUEST_PDF_DECOMPRESSED - 1).unwrap();
+        let said = super::read("at", None, &url, &mut budget).unwrap_err().message;
+        assert!(said.contains("one request") && said.contains("together"), "{said}");
     }
 
     #[test]

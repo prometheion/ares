@@ -959,10 +959,11 @@ fn chat_prompt(fields: &Fields<'_>) -> Result<Prompt, ApiError> {
         return Err(ApiError::invalid_param("messages", "messages must not be empty"));
     }
     let mut images = crate::images::ImageBudget::new();
+    let mut documents = crate::documents::DocumentBudget::new();
     let messages = raw
         .iter()
         .enumerate()
-        .map(|(i, m)| message(i, m, &mut images))
+        .map(|(i, m)| message(i, m, &mut images, &mut documents))
         .collect::<Result<Vec<_>, _>>()?;
     let continue_final = continues(fields, &messages)?;
     // The tools are read with `tool_choice` (`tools::asked`).
@@ -1121,6 +1122,7 @@ fn message(
     index: usize,
     value: &Json,
     images_budget: &mut crate::images::ImageBudget,
+    documents: &mut crate::documents::DocumentBudget,
 ) -> Result<Message, ApiError> {
     let at = |field: &str| format!("messages[{index}].{field}");
     let Json::Object(members) = value else {
@@ -1204,7 +1206,7 @@ fn message(
         }
     }
 
-    let (content, images) = content(index, fields.0, images_budget)?;
+    let (content, images) = content(index, fields.0, images_budget, documents)?;
     Ok(Message {
         role,
         content,
@@ -1284,6 +1286,7 @@ fn content(
     index: usize,
     members: &[(String, Json)],
     images_budget: &mut crate::images::ImageBudget,
+    documents: &mut crate::documents::DocumentBudget,
 ) -> Result<(String, Vec<Image>), ApiError> {
     let at = format!("messages[{index}].content");
     match Fields(members).get("content") {
@@ -1322,7 +1325,7 @@ fn content(
                     }
                     (Some("file"), _) => {
                         let place = format!("{at}[{j}].file");
-                        let document = file_part(&place, part.get("file"))?;
+                        let document = file_part(&place, part.get("file"), documents)?;
                         crate::documents::push_block(
                             &mut text,
                             &crate::documents::block(&document),
@@ -1378,7 +1381,11 @@ fn content(
 /// The document of a `file` part: OpenAI's `{"filename", "file_data"}`, the
 /// data a data URL or base64. A file kept by the server (`file_id`) is not
 /// there to read.
-fn file_part(at: &str, file: Option<&Json>) -> Result<crate::documents::Document, ApiError> {
+fn file_part(
+    at: &str,
+    file: Option<&Json>,
+    documents: &mut crate::documents::DocumentBudget,
+) -> Result<crate::documents::Document, ApiError> {
     let Some(Json::Object(members)) = file else {
         return Err(ApiError::invalid_param(
             at,
@@ -1398,7 +1405,7 @@ fn file_part(at: &str, file: Option<&Json>) -> Result<crate::documents::Document
     let data = fields.string("file_data")?.ok_or_else(|| {
         ApiError::invalid_param(format!("{at}.file_data"), format!("{at}.file_data is required"))
     })?;
-    crate::documents::read(at, fields.string("filename")?, data)
+    crate::documents::read(at, fields.string("filename")?, data, documents)
 }
 
 /// Refuses a member of a part (of the type `kind`) that the server does not

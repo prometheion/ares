@@ -411,7 +411,9 @@ What is read:
 - **A PDF.** The text of its pages, in the order of the pages with a blank line between pages, as the
   file's text operators place it: lines and words are as the file has them, and tables and columns are
   not laid out again. A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its
-  content may inflate to at most 16 MiB together. A PDF is known by its media type
+  page content and font streams may inflate to at most 16 MiB together; one request's PDFs give
+  at most 16 MiB of text and inflate at most 64 MiB together, and each stream loaded from the
+  object and cross-reference data may inflate up to 16 MiB. A PDF is known by its media type
   (`application/pdf`) or its first bytes (`%PDF-`), never by its name (text that carries a `.pdf`
   name is read as text). Pictures in a PDF are not read.
 
