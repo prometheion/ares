@@ -60,7 +60,7 @@ why: the context wanted and how much of it is in VRAM, and where the VRAM went.
 | | Dense (the 27B) | Mixture (`qwen4exp`: Flash-Next, Qwen4-35B-A3B) |
 | --- | --- | --- |
 | Split | one device if it holds the weights and the context (8192 tokens without `--context`), else a tensor split over all devices | tensor on two devices that can write each other's memory (one of them the mixer), else a layer split |
-| Shares | from the copy rate each device measures at load, as far as memory allows; `--shares` to set them | none; `--shares` is an error |
+| Shares | from the copy rate each device measures at load, as far as memory allows; `--shares` to set them | by layers: the fastest of a few splits timed at load on two or more devices (`roles.rs`), remembered per model, cards and binary; `--split layer --shares` to set them; `--shares` without `--split layer` is an error |
 | Context | the model's own, as far as the VRAM left holds it; a tensor split moves attention heads with their K and V to the devices with room ([Devices](devices.md)) | the model's own, as far as the indexer's keys fit in VRAM and the K and V in page-locked RAM beside the tier of experts; a named `--context` is refused when its keys do not fit ([Flash-Next](flash-next.md)) |
 | RAM | step buffers, then checkpoints | step buffers, then the tier of experts, then the prompt cache ([Host memory](host-memory.md)) |
 | Drafters | the MTP block if the file has one; window 8 | `--drafters` by name or file; window 4, at most 8 ([Speculation](speculation.md)) |

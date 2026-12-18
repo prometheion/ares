@@ -93,7 +93,7 @@ or 40) have not run, splits and placements over them included.
 | --- | --- |
 | `--devices CUDA0,CUDA1` | the devices to use and their order, by name (`ares --list-devices`) or by the driver's number (`0,1`); default all, the fastest first |
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
-| `--shares 0.625,0.375` | each device's share of the weights under a split (27B only); default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured) |
+| `--shares 0.625,0.375` | each device's share of the weights under a split; for Flash-Next and Qwen4 35B-A3B only with `--split layer`, each device's share of the layers. Default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured); a mixture's split by layers times a few splits at load and keeps the fastest ([options.md](options.md#where-the-model-goes)) |
 
 The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4
 35B-A3B, `--split tensor` takes two or more devices, and how they share a layer is measured at

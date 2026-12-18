@@ -302,7 +302,8 @@ with it the default context at 8G and 4G stays half of the free RAM, as the tier
 
 </details>
 
-**Options that mean nothing for the model are errors that name them**: `--shares`; shares of the
+**Options that mean nothing for the model are errors that name them**: `--shares` without
+`--split layer` (with it, each device's share of the layers); shares of the
 attention heads; `--parallel` above the eight rows of a generating step; `--window` and
 `--draft-vocab` without a model drafter; `--window` outside 2 to 8.
 
