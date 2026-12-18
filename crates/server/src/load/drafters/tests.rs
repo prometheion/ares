@@ -1300,6 +1300,26 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
         let error = check(&gguf, &options).unwrap_err().to_string();
         assert!(error.contains(says), "{drafters:?} {device:?}: {error}");
     }
+    // With no backend named, the default backend takes CUDA where the driver reports a device
+    // this build runs and accepts the official DFlash drafter; where the default is Vulkan
+    // (a host without a CUDA driver) the check refuses it. A driver that fails is the load's
+    // to report.
+    let default = LoadOptions {
+        drafters: dflash.clone(),
+        draft_device: head,
+        backend: None,
+        ..w.options.clone()
+    };
+    match super::super::devices::backend_of(&default) {
+        Ok((Backend::Cuda, _)) => {
+            check(&gguf, &default).unwrap_or_else(|e| panic!("default backend: {e}"));
+        }
+        Ok((Backend::Vulkan, _)) => {
+            let error = check(&gguf, &default).unwrap_err().to_string();
+            assert!(error.contains("not built on Vulkan"), "default backend: {error}");
+        }
+        Err(_) => {}
+    }
     assert_eq!(w.server.requests(), Vec::<String>::new());
 }
 
