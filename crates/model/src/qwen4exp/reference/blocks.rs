@@ -74,7 +74,8 @@ pub fn mixer_write(r: &mut [f32], block_out: &[f32], inj: &[f32]) {
 /// missing or is the cut token replaces itself and everything older by the
 /// cut token. Products and the exclusive or are unsigned 64-bit, wrapping.
 pub fn ngram_rows(ngram: &Ngram, token: u32, before: &[u32]) -> Vec<u64> {
-    let mut rows = Vec::with_capacity(ngram.n_heads());
+    let heads = ngram.n_heads().min(ngram.head_vocab.len()).min(ngram.head_offset.len());
+    let mut rows = Vec::with_capacity(heads);
     let mut mixed = u64::from(token).wrapping_mul(ngram.multipliers[0]);
     let mut cut = false;
     for slot in 1..ngram.ngram_size {
@@ -82,7 +83,9 @@ pub fn ngram_rows(ngram: &Ngram, token: u32, before: &[u32]) -> Vec<u64> {
         cut = cut || found.is_none_or(|t| t == ngram.eos_token);
         let ctx = if cut { ngram.eos_token } else { found.unwrap_or(ngram.eos_token) };
         mixed ^= u64::from(ctx).wrapping_mul(ngram.multipliers[slot]);
-        for h in (slot - 1) * ngram.heads_per_ngram..slot * ngram.heads_per_ngram {
+        let first = (slot - 1) * ngram.heads_per_ngram;
+        let past = (slot * ngram.heads_per_ngram).min(heads);
+        for h in first.min(past)..past {
             rows.push(mixed % ngram.head_vocab[h] + ngram.head_offset[h]);
         }
     }

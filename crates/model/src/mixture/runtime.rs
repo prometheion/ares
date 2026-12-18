@@ -211,7 +211,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             return choice("the pools of K/V and keys need a number of pages");
         }
         let config = Config::from_gguf(&gguf)?.mixture_only()?;
-        let context = context.clamp(1, config.n_ctx as u32);
+        let longest = u32::try_from(config.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
+            OpenError::Choice(format!(
+                "the model's context length {} cannot be served",
+                config.n_ctx
+            ))
+        })?;
+        let context = context.clamp(1, longest);
         if opts.part.cells != context {
             return choice("the cells of a sequence are the context of the model");
         }

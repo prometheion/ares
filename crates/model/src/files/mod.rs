@@ -21,6 +21,11 @@ pub(crate) use keys::Keys;
 pub use table::Matrix;
 pub(crate) use table::{Table, vocabulary};
 
+/// The most blocks a model file may declare. Every architecture supported
+/// here has far fewer; the bound keeps a crafted `block_count` from forcing
+/// huge allocations or loops before the file is checked.
+pub(crate) const MAX_BLOCKS: usize = 4096;
+
 /// The token ids of a draft vocabulary file: one per line, blank lines and
 /// lines that start with `#` left out. Why not, with the line, when a line is
 /// no token id. The header's `tokenizer:` line is not looked at: the server

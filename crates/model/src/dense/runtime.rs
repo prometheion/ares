@@ -198,7 +198,13 @@ impl<A: DenseArchitecture> Dense<A> {
                 .fits(shape.n_embd, shape.n_layer(), shape.n_vocab)
                 .map_err(|e| PlacementError(e.to_string()))?;
         }
-        let context = context.clamp(1, shape.n_ctx as u32);
+        let longest = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
+            OpenError::Placement(PlacementError(format!(
+                "the model's context length {} cannot be served",
+                shape.n_ctx
+            )))
+        })?;
+        let context = context.clamp(1, longest);
         let balance = (placement.split == Split::Tensor && placement.n_devices() > 1)
             .then(|| Balance::new(placement.n_devices()));
         let text = ModelText::new(name.into(), context, tokenizer, shape.n_embd as u32);

@@ -13,7 +13,7 @@ use ares_gguf::Gguf;
 pub use crate::files::Matrix;
 use crate::files::Table;
 use crate::qwen3vl::config::Config;
-use crate::qwen3vl::error::Result;
+use crate::qwen3vl::error::{Error, Result};
 
 /// The weight and bias of a layer norm.
 #[derive(Clone, Debug)]
@@ -77,15 +77,18 @@ impl<'g> Weights<'g> {
     pub fn load(gguf: &'g Gguf, c: &Config) -> Result<Self> {
         let mut table = Table::new(gguf);
         let t = &mut table;
-        let (side, e, group) = (c.table_side, c.n_embd, 4 * c.n_embd);
+        let (e, group) = (c.n_embd, 4 * c.n_embd);
         let kernel = [c.patch as u64, c.patch as u64, 3, e as u64];
+        let table_rows = c.table_rows().ok_or_else(|| Error::Inconsistent {
+            what: format!("the position table side {} overflows", c.table_side),
+        })?;
         let weights = Self {
             patch: [
                 t.floats("v.patch_embd.weight", &kernel)?,
                 t.floats("v.patch_embd.weight.1", &kernel)?,
             ],
             patch_bias: t.floats("v.patch_embd.bias", &[e as u64])?,
-            position: t.floats("v.position_embd.weight", &[e as u64, (side * side) as u64])?,
+            position: t.floats("v.position_embd.weight", &[e as u64, table_rows as u64])?,
             blocks: (0..c.n_layer)
                 .map(|i| {
                     let name = |part: &str| format!("v.blk.{i}.{part}");

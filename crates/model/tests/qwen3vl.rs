@@ -271,6 +271,39 @@ fn the_configuration_is_read_and_strict() {
 }
 
 #[test]
+fn a_position_table_that_overflows_is_refused() {
+    let metadata = |image_size: u64, patch: u64| {
+        GgufBuilder::new()
+            .str("general.architecture", "clip")
+            .str("clip.projector_type", "qwen3vl_merger")
+            .bool("clip.use_gelu", true)
+            .bool("clip.has_vision_encoder", true)
+            .u64("clip.vision.projection_dim", 6)
+            .u64("clip.vision.image_size", image_size)
+            .u64("clip.vision.patch_size", patch)
+            .u64("clip.vision.embedding_length", 8)
+            .u64("clip.vision.feed_forward_length", 12)
+            .u64("clip.vision.block_count", 2)
+            .u64("clip.vision.attention.head_count", 2)
+            .f32("clip.vision.attention.layer_norm_epsilon", 1e-6)
+            .f32_array("clip.vision.image_mean", &[0.5, 0.4, 0.3])
+            .f32_array("clip.vision.image_std", &[0.5, 0.25, 0.2])
+            .u64("clip.vision.spatial_merge_size", 2)
+    };
+    for (image_size, patch) in [(8, 0), (u64::MAX - 31, 8)] {
+        let dir = TempDir::new("qwen3vl-size");
+        let gguf =
+            Gguf::open(dir.file("mmproj.gguf", &metadata(image_size, patch).build())).unwrap();
+        let e = Config::from_gguf(&gguf).unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains("patch_size") || text.contains("position table"),
+            "{image_size} {patch}: {e}"
+        );
+    }
+}
+
+#[test]
 fn an_image_that_is_not_made_of_merged_patches_is_refused() {
     with_small(&small(), |c, w| {
         let reference = Reference::new(c, w);

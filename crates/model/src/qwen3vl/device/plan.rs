@@ -244,10 +244,24 @@ impl Plan {
                 problem: format!("{} inputs are not a multiple of 32", config.patch_len()),
             });
         }
+        let table_values = config.table_values().ok_or_else(|| Error::Device {
+            what: "the position table".to_owned(),
+            problem: format!(
+                "{} x {} rows of {e} values overflow",
+                config.table_side, config.table_side
+            ),
+        })?;
+        let table_bytes = table_values
+            .checked_mul(4)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(|| Error::Device {
+            what: "the position table".to_owned(),
+            problem: format!("{table_values} values overflow their byte size"),
+        })?;
         let stem = StemAt {
             patch: c.matrix(GgmlType::F32, patch_in, dim(e, "the patch matrix")?),
             bias: c.vector(e),
-            table: c.vector(config.table_side * config.table_side * e),
+            table: c.take(table_bytes),
         };
         units.push((UnitKind::Stem(stem), c.end()));
 

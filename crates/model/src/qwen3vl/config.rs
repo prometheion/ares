@@ -73,6 +73,18 @@ impl Config {
         self.n_embd / self.n_head
     }
 
+    /// The rows of the learned position table, or `None` when the side
+    /// squared overflows.
+    pub(crate) fn table_rows(&self) -> Option<usize> {
+        self.table_side.checked_mul(self.table_side)
+    }
+
+    /// The values of the learned position table, or `None` when their count
+    /// overflows.
+    pub(crate) fn table_values(&self) -> Option<usize> {
+        self.table_rows()?.checked_mul(self.n_embd)
+    }
+
     /// What both sides of an image are multiples of, in pixels.
     pub fn align(&self) -> usize {
         self.patch * self.merge
@@ -133,6 +145,9 @@ impl Config {
                 config.merge
             ));
         }
+        if config.patch == 0 {
+            return inconsistent("vision.patch_size is 0".to_owned());
+        }
         if !config.n_embd.is_multiple_of(config.n_head) || !config.head_dim().is_multiple_of(4) {
             return inconsistent(format!(
                 "a head of {} / {} values cannot be rotated in two halves of pairs",
@@ -148,7 +163,29 @@ impl Config {
         if config.std.contains(&0.0) {
             return inconsistent("vision.image_std has a zero".to_owned());
         }
-        Ok(Self { table_side: image_size / config.patch, ..config })
+        let table_side = image_size / config.patch;
+        if table_side == 0 || table_side > u32::MAX as usize {
+            return inconsistent(format!(
+                "vision.image_size {image_size} and vision.patch_size {} give a position \
+                 table side of {table_side}, not a positive 32-bit count",
+                config.patch
+            ));
+        }
+        let config = Self { table_side, ..config };
+        let table_values = config.table_values().ok_or_else(|| Error::Inconsistent {
+            what: format!(
+                "the position table of {table_side} x {table_side} rows of {} values overflows",
+                config.n_embd
+            ),
+        })?;
+        if table_values.checked_mul(4).is_none() {
+            return inconsistent(format!(
+                "the position table of {table_side} x {table_side} rows of {} values overflows \
+                 its byte size",
+                config.n_embd
+            ));
+        }
+        Ok(config)
     }
 }
 
