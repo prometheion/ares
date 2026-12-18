@@ -8,10 +8,11 @@
 //! image from a remote URL is not built: such a part is refused with a 400 that
 //! says to send the image itself.
 //!
-//! Limits: the request body's own (64 MiB), and an image of at most
-//! [`MAX_SIDE`] pixels a side and [`MAX_PIXELS`] pixels, read from its header
-//! before anything is decoded. How many rows an image becomes is the model's
-//! business (its projector resizes it, `--image-max-tokens`).
+//! Limits: the request body's own (64 MiB), an image of at most [`MAX_SIDE`]
+//! pixels a side and [`MAX_PIXELS`] pixels read from its header before
+//! anything is decoded, and per request at most [`MAX_IMAGES`] images taking
+//! [`MAX_DECODED_BYTES`] of RGB pixels together. How many rows an image becomes
+//! is the model's business (its projector resizes it, `--image-max-tokens`).
 
 use std::sync::Arc;
 
@@ -23,8 +24,46 @@ use crate::error::ApiError;
 pub const MAX_SIDE: u32 = 16384;
 /// The most pixels of an image a request may send: a 64-megapixel photo.
 pub const MAX_PIXELS: u64 = 64 << 20;
+/// The most images one request may carry.
+pub const MAX_IMAGES: usize = 64;
+/// The most decoded RGB bytes all images of one request may take together.
+pub const MAX_DECODED_BYTES: u64 = 256 << 20;
+
+/// The image budget of one request, charged as each image is decoded.
+#[derive(Debug, Default)]
+pub(crate) struct ImageBudget {
+    images: usize,
+    bytes: u64,
+}
+
+impl ImageBudget {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decodes the image of a URL of a content part, refusing it before
+    /// decoding when the request's count or decoded-byte budget is exhausted.
+    pub(crate) fn read_url(&mut self, at: &str, url: &str) -> Result<Decoded, ApiError> {
+        if self.images >= MAX_IMAGES {
+            return Err(ApiError::invalid_param(
+                at,
+                format!("{at}: a request reads at most {MAX_IMAGES} images"),
+            ));
+        }
+        let data = url_data(at, url)?;
+        let refuse = |message: String| ApiError::invalid_param(at, format!("{at}: {message}"));
+        let bytes = crate::base64::decode_lenient(data)
+            .ok_or_else(|| refuse("the image's base64 does not decode".into()))?;
+        let left = MAX_DECODED_BYTES.saturating_sub(self.bytes);
+        let decoded = decode_within(&bytes, left).map_err(refuse)?;
+        self.images += 1;
+        self.bytes += decoded.pixels.len() as u64;
+        Ok(decoded)
+    }
+}
 
 /// The pixels of an image a part of a request names, decoded.
+#[derive(Debug)]
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
@@ -38,10 +77,10 @@ impl Decoded {
     }
 }
 
-/// The image of a URL of a content part (`image_url.url`, `input_image`'s
+/// The data of an image URL of a content part (`image_url.url`, `input_image`'s
 /// `image_url`): a `data:image/...;base64,` URL, or base64 alone. `at` names
 /// the part in an error.
-pub fn from_url(at: &str, url: &str) -> Result<Decoded, ApiError> {
+fn url_data<'a>(at: &str, url: &'a str) -> Result<&'a str, ApiError> {
     let refuse = |message: String| ApiError::invalid_param(at, format!("{at}: {message}"));
     if url.starts_with("http://") || url.starts_with("https://") {
         return Err(refuse(
@@ -50,7 +89,7 @@ pub fn from_url(at: &str, url: &str) -> Result<Decoded, ApiError> {
                 .into(),
         ));
     }
-    let data = match url.strip_prefix("data:") {
+    match url.strip_prefix("data:") {
         Some(rest) => {
             let Some((head, data)) = rest.split_once(',') else {
                 return Err(refuse("a data URL without a ',' before its data".into()));
@@ -64,30 +103,20 @@ pub fn from_url(at: &str, url: &str) -> Result<Decoded, ApiError> {
             if !head.ends_with(";base64") {
                 return Err(refuse("a data URL of an image must be base64 (;base64,)".into()));
             }
-            data
+            Ok(data)
         }
-        None if url.contains("://") => {
-            return Err(refuse(format!(
-                "'{}' URLs are not read: send the image as a data URL",
-                url.split("://").next().unwrap_or(url)
-            )));
-        }
-        None => url,
-    };
-    from_base64(at, data)
+        None if url.contains("://") => Err(refuse(format!(
+            "'{}' URLs are not read: send the image as a data URL",
+            url.split("://").next().unwrap_or(url)
+        ))),
+        None => Ok(url),
+    }
 }
 
-/// The image of base64 data (Anthropic's `source.data`).
-pub fn from_base64(at: &str, data: &str) -> Result<Decoded, ApiError> {
-    let refuse = |message: String| ApiError::invalid_param(at, format!("{at}: {message}"));
-    let bytes = crate::base64::decode_lenient(data)
-        .ok_or_else(|| refuse("the image's base64 does not decode".into()))?;
-    decode(&bytes).map_err(refuse)
-}
-
-/// Decodes the bytes of an image file to RGB pixels, three bytes a pixel.
-pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
-    use image::ImageReader;
+/// Decodes the bytes of an image file to RGB pixels, three bytes a pixel,
+/// refusing an image whose decoded RGB pixels would exceed `max_bytes`.
+fn decode_within(bytes: &[u8], max_bytes: u64) -> Result<Decoded, String> {
+    use image::{ImageDecoder, ImageReader};
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("the image cannot be read: {e}"))?;
@@ -106,15 +135,55 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
             MAX_PIXELS >> 20
         ));
     }
+    let needed = u64::from(width) * u64::from(height) * 3;
+    if needed > max_bytes {
+        return Err(format!(
+            "the image is {width} x {height} pixels ({:.1} MiB of RGB); the request has {:.1} \
+             MiB of decoded image budget left",
+            needed as f64 / (1 << 20) as f64,
+            max_bytes as f64 / (1 << 20) as f64
+        ));
+    }
+    let limits_with = |max_alloc: u64| {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(max_alloc);
+        limits
+    };
+    let mut probe = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("the image cannot be read: {e}"))?;
+    probe.limits(limits_with(max_bytes));
+    let probe_decoder =
+        probe.into_decoder().map_err(|e| format!("the image does not decode: {e}"))?;
+    let color = probe_decoder.color_type();
+    let decoded_bytes = probe_decoder.total_bytes();
+    drop(probe_decoder);
+    // Converting to RGB8 copies the image unless the decoder already gives
+    // RGB8, so the decoder's pixels and the RGB copy both have to fit in the
+    // remaining budget.
+    let extra = if color == image::ColorType::Rgb8 { 0 } else { needed };
+    if decoded_bytes.saturating_add(extra) > max_bytes {
+        return Err(format!(
+            "the image is {width} x {height} pixels ({:.1} MiB as {color:?} pixels plus {:.1} \
+             MiB of RGB); the request has {:.1} MiB of decoded image budget left",
+            decoded_bytes as f64 / (1 << 20) as f64,
+            needed as f64 / (1 << 20) as f64,
+            max_bytes as f64 / (1 << 20) as f64
+        ));
+    }
+    let mut limits = limits_with(max_bytes - extra);
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("the image cannot be read: {e}"))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_PIXELS * 16);
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(|e| format!("the image does not decode: {e}"))?;
+    reader.limits(limits.clone());
+    let mut decoder =
+        reader.into_decoder().map_err(|e| format!("the image does not decode: {e}"))?;
+    limits.reserve(decoded_bytes).map_err(|e| format!("the image does not decode: {e}"))?;
+    decoder.set_limits(limits).map_err(|e| format!("the image does not decode: {e}"))?;
+    let decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("the image does not decode: {e}"))?;
     let rgb = decoded.into_rgb8();
     Ok(Decoded { width: rgb.width(), height: rgb.height(), pixels: rgb.into_raw() })
 }
@@ -152,17 +221,20 @@ mod tests {
     #[test]
     fn a_data_url_of_a_png_becomes_its_rgb_pixels() {
         let url = format!("data:image/png;base64,{}", encode64(&png()));
-        let image = from_url("messages[0].content[1].image_url", &url).ok().unwrap();
+        let image =
+            ImageBudget::new().read_url("messages[0].content[1].image_url", &url).ok().unwrap();
         assert_eq!((image.width, image.height), (3, 2));
         assert_eq!(&image.pixels[..9], &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
         assert_eq!(&image.pixels[9..], &[255, 255, 255, 0, 0, 0, 128, 128, 128]);
         // Base64 alone, as llama-server takes it.
-        assert!(from_url("x", &encode64(&png())).is_ok());
+        assert!(ImageBudget::new().read_url("x", &encode64(&png())).is_ok());
     }
 
     #[test]
     fn remote_urls_other_types_and_damaged_images_are_refused_by_name() {
-        let said = |url: &str| match from_url("messages[0].content[1].image_url", url) {
+        let said = |url: &str| match ImageBudget::new()
+            .read_url("messages[0].content[1].image_url", url)
+        {
             Ok(_) => panic!("{url} was taken"),
             Err(error) => error.message,
         };
@@ -174,5 +246,49 @@ mod tests {
         let mut cut = png();
         cut.truncate(cut.len() - 20);
         assert!(said(&format!("data:image/png;base64,{}", encode64(&cut))).contains("decode"));
+    }
+
+    #[test]
+    fn the_image_budget_refuses_by_count_and_decoded_bytes() {
+        let url = format!("data:image/png;base64,{}", encode64(&png()));
+        let mut budget = ImageBudget::new();
+        for _ in 0..MAX_IMAGES {
+            assert!(budget.read_url("image_url", &url).is_ok());
+        }
+        let error = budget.read_url("image_url", &url).unwrap_err();
+        assert!(error.message.contains("at most 64 images"), "{}", error.message);
+
+        let mut nearly_full = ImageBudget { images: 0, bytes: MAX_DECODED_BYTES - 2 };
+        let error = nearly_full.read_url("image_url", &url).unwrap_err();
+        assert!(error.message.contains("image budget"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_image_budget_is_shared_after_an_image_is_read() {
+        let url = format!("data:image/png;base64,{}", encode64(&png()));
+        // The PNG is 3 x 2 RGBA pixels: 24 decoder bytes plus an 18-byte RGB
+        // copy, while only its 18 RGB bytes stay charged.
+        let mut budget = ImageBudget { images: 0, bytes: MAX_DECODED_BYTES - 42 };
+        assert!(budget.read_url("first", &url).is_ok());
+        let error = budget.read_url("second", &url).unwrap_err();
+        assert!(error.message.contains("image budget"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_decoders_pixels_and_rgb_copy_share_the_budget() {
+        let image = image::DynamicImage::ImageRgba16(
+            image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(
+                10,
+                10,
+                vec![0; 10 * 10 * 4],
+            )
+            .unwrap(),
+        );
+        let mut bytes = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        // 10 x 10 RGBA16 is 800 decoder bytes plus 300 bytes of RGB.
+        let error = decode_within(&bytes, 1099).unwrap_err();
+        assert!(error.contains("image budget"), "{error}");
+        assert!(decode_within(&bytes, 1100).is_ok(), "1100 bytes fit exactly");
     }
 }

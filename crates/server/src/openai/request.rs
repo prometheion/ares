@@ -958,8 +958,12 @@ fn chat_prompt(fields: &Fields<'_>) -> Result<Prompt, ApiError> {
     if raw.is_empty() {
         return Err(ApiError::invalid_param("messages", "messages must not be empty"));
     }
-    let messages =
-        raw.iter().enumerate().map(|(i, m)| message(i, m)).collect::<Result<Vec<_>, _>>()?;
+    let mut images = crate::images::ImageBudget::new();
+    let messages = raw
+        .iter()
+        .enumerate()
+        .map(|(i, m)| message(i, m, &mut images))
+        .collect::<Result<Vec<_>, _>>()?;
     let continue_final = continues(fields, &messages)?;
     // The tools are read with `tool_choice` (`tools::asked`).
     Ok(Prompt::Chat { messages, tools: Vec::new(), variables: Vec::new(), continue_final })
@@ -1113,7 +1117,11 @@ fn markers(at: &str, fields: &Fields<'_>) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn message(index: usize, value: &Json) -> Result<Message, ApiError> {
+fn message(
+    index: usize,
+    value: &Json,
+    images_budget: &mut crate::images::ImageBudget,
+) -> Result<Message, ApiError> {
     let at = |field: &str| format!("messages[{index}].{field}");
     let Json::Object(members) = value else {
         return Err(ApiError::invalid_param(
@@ -1196,7 +1204,7 @@ fn message(index: usize, value: &Json) -> Result<Message, ApiError> {
         }
     }
 
-    let (content, images) = content(index, fields.0)?;
+    let (content, images) = content(index, fields.0, images_budget)?;
     Ok(Message {
         role,
         content,
@@ -1272,7 +1280,11 @@ fn tool_call(at: &str, call: &Json) -> Result<ToolCall, ApiError> {
 /// at its place in the text. A file is a block of text at its place, with a
 /// blank line between it and the text before and after it
 /// ([`crate::documents`]).
-fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Image>), ApiError> {
+fn content(
+    index: usize,
+    members: &[(String, Json)],
+    images_budget: &mut crate::images::ImageBudget,
+) -> Result<(String, Vec<Image>), ApiError> {
     let at = format!("messages[{index}].content");
     match Fields(members).get("content") {
         None => Ok((String::new(), Vec::new())),
@@ -1338,7 +1350,7 @@ fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Imag
                                 ));
                             }
                         };
-                        images.push(crate::images::from_url(&place, url)?.at(text.len()));
+                        images.push(images_budget.read_url(&place, url)?.at(text.len()));
                         after_image = true;
                         after_file = false;
                     }
@@ -1507,6 +1519,24 @@ mod tests {
         let error = from_json(Endpoint::Chat, &parts(vec![remote]), RequestId(1)).unwrap_err();
         assert_eq!(error.param.as_deref(), Some("messages[0].content[0].image_url"));
         assert!(error.message.contains("data URL"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_image_budget_is_shared_across_messages() {
+        let s = |t: &str| Json::String(t.into());
+        let image =
+            object(&[("type", s("image_url")), ("image_url", object(&[("url", s(PIXEL))]))]);
+        let message =
+            |parts: Vec<Json>| object(&[("role", s("user")), ("content", Json::Array(parts))]);
+        let mut messages = Vec::new();
+        for _ in 0..crate::images::MAX_IMAGES {
+            messages.push(message(vec![image.clone()]));
+        }
+        messages.push(message(vec![image]));
+        let json = object(&[("model", s("m")), ("messages", Json::Array(messages))]);
+        let error = from_json(Endpoint::Chat, &json, RequestId(1)).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("messages[64].content[0].image_url"));
+        assert!(error.message.contains("at most 64 images"), "{}", error.message);
     }
 
     fn text(body: serde_json::Value) -> Result<Parsed, ApiError> {

@@ -375,7 +375,8 @@ Images need `--mmproj`; without it they are refused.
 JPEG, PNG, GIF (its first frame), WebP and BMP are read; an alpha channel is
 dropped, and no EXIF orientation or color profile is applied, as in llama.cpp.
 An image has at most 16384 pixels a side and 64 megapixels, within the 64 MiB of
-a body. Remote URLs are not fetched. One image becomes at most
+a body; one request carries at most 64 images and 256 MiB of decoded RGB pixels
+together. Remote URLs are not fetched. One image becomes at most
 `--image-max-tokens` tokens; a larger one is shrunk.
 
 ## Documents
