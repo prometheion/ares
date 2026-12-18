@@ -110,7 +110,8 @@ image is read at the size the model's vision tower takes), and `index` of a
 call (its place in a stream). Refused by name: other members of a message
 (`audio`, `refusal`, `function_call`, `reasoning_details`, ...), of a part, a
 call (`extra_content`, calls that are not of a function) or a tool
-(`defer_loading`).
+(`defer_loading`), names of tools given twice, and more than 128 tools or 1 MiB
+of tool JSON in one request.
 
 Also refused: `best_of` other than 1, `echo: true`, `suffix`, the legacy
 `functions` and `function_call`, a cut of the prompt to its last tokens

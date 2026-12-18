@@ -392,6 +392,8 @@ reader of the wire.
 
 A chat request may bring `tools`. The template writes them into the prompt, and the model calls
 one by writing the call into its reply in the form the template uses for earlier turns' calls.
+A request holds at most 128 tools and 1 MiB of tool JSON, and tool names are checked for
+duplicates in linear time; a request past either limit or with a repeated name is refused.
 
 **The format is read off the template** (`ToolFormat::detect` in `ares-tokenizer`): it renders an
 assistant message calling made-up tools with made-up arguments, takes the texts between names,
