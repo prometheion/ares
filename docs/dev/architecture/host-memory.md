@@ -29,8 +29,9 @@ what the tier gave up. Until the cache's worth is measured, the tier holds all i
 weighing runs at the end of a step after the devices have ended it, and the books' claim of the
 machine is made outside the feed lock: the machine follows the tier on the thread that ended
 the step, and the tier's hook takes the feed lock to give pieces up (#374). A thread that takes
-the feed lock of a flow it already holds fails the step with a clear message instead of waiting
-for itself, in release builds too.
+the feed lock of a flow it already holds panics with a clear message instead of waiting for itself.
+In test and development builds the device worker catches the panic and fails the step; the release
+profile uses `panic = "abort"`, so a release build ends the process with that message instead.
 
 **How the prompt cache gives way.**
 

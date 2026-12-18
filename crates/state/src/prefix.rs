@@ -760,6 +760,24 @@ impl PrefixIndex {
         }
     }
 
+    /// Panics before a page is taken into the index when the caller's `parent` chain already
+    /// reaches `hash`: linking the new page to that parent would make a cycle. Chain hashes
+    /// cannot collide, so only a caller that names the links itself can do this.
+    fn refuse_cycle(&self, parent: ChainHash, hash: ChainHash) {
+        let mut at = parent;
+        let mut seen = std::collections::HashSet::new();
+        while at != hash {
+            if !seen.insert(at) {
+                return;
+            }
+            match self.entries.get(&at) {
+                Some(entry) => at = entry.parent,
+                None => return,
+            }
+        }
+        panic!("a page cannot follow itself: {hash:?} lies under itself in the parent links");
+    }
+
     /// The entry `hash`, which has just entered, takes the entries and tails that entered
     /// under it before it as its children, and the depths of the entries below it count from
     /// its own (#260). A run from the drive or from RAM enters in order and ends at a page
@@ -840,6 +858,7 @@ impl PrefixIndex {
             self.touch(hash);
             return Some(known);
         }
+        self.refuse_cycle(parent, hash);
         pool.retain(page);
         pool.set_cached(page, true);
         self.computing.remove(&hash);

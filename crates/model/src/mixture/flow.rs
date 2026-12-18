@@ -387,8 +387,10 @@ impl<B: MixtureGpu> Flow<B> {
     /// that only serve it ([`Flow::pump`]) leave it to this one meanwhile.
     ///
     /// A thread that already holds this flow's feed lock fails with a clear message instead
-    /// of waiting for itself (#374), in release builds too: `std::sync::Mutex` is not
-    /// reentrant, and a try-lock on the held mutex returns an error rather than hanging.
+    /// of waiting for itself (#374): `std::sync::Mutex` is not reentrant, and a try-lock on
+    /// the held mutex returns an error rather than hanging. The panic unwinds in test builds
+    /// (the device worker catches it and fails the step); the release profile sets
+    /// `panic = "abort"`, so there it prints the message and ends the process.
     pub(super) fn lock_feed(&self) -> FeedGuard<'_, B> {
         let flow = std::ptr::from_ref(self) as usize;
         let held = FEED_LOCKS.with(|locks| locks.borrow().contains(&flow));

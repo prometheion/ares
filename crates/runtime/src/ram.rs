@@ -1880,6 +1880,28 @@ mod tests {
     }
 
     #[test]
+    fn the_pool_line_names_who_holds_the_limit_when_the_machine_has_the_tier_at_its_floor() {
+        use crate::expert_store::ExpertPool;
+        let (sim, machine) = Sim::new(32 * GIB, 10 * GIB);
+        let pool = ExpertPool::new();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        pool.on_log(Arc::new(move |line| sink.lock().unwrap().push(line)));
+        let seat = pool.join("a", Vec::new());
+        let ram = sim.engine(&machine, 64 * GIB, GIB);
+        ram.join_pool(seat.clone());
+        seat.set_floors(vec![(Place::Ram, 8 * GIB)]);
+        ram.want_experts(8 * GIB, 0);
+        let lines = lines.lock().unwrap();
+        let line = lines.iter().find(|line| line.contains("a holds RAM")).expect("the pool line");
+        assert!(
+            line.contains("its hot set 8.00 GiB; the limit is 64.00 GiB"),
+            "the line names who holds the RAM limit: {line}"
+        );
+        assert!(line.contains("the tier of experts"), "{line}");
+    }
+
+    #[test]
     fn far_k_and_v_of_finished_requests_counts_as_prompt_cache_and_not_against_the_tier() {
         let ram = PinnedRam::new(100 * MIB);
         ram.require(10 * MIB).unwrap();

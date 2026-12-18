@@ -43,7 +43,9 @@ impl<T> Yielding<T> {
     }
 
     /// The lock for a thread that only helps: `None` while another thread holds it or waits
-    /// for it. Never waits.
+    /// for it. Never waits. A helper guard is not in the flow's thread-local list of feed
+    /// locks, so a caller must not take the same lock with [`Yielding::lock`] while it holds
+    /// one.
     pub(super) fn try_help(&self) -> Result<Option<MutexGuard<'_, T>>, Poisoned> {
         if self.waiting.load(Ordering::SeqCst) > 0 {
             return Ok(None);

@@ -528,7 +528,7 @@ impl Machine {
     fn look_as(&self, claim: bool) -> Option<Look> {
         let available = self.source.available()?;
         let now = (self.clock)();
-        let (look, members) = {
+        let (look, members, noted) = {
             let mut state = self.state();
             state.available = Some(available);
             let members: Vec<Arc<Shared>> =
@@ -570,6 +570,7 @@ impl Machine {
             // every engine times its own, from the look that asked for it to
             // the look that finds it holding that much less.
             let mut owed = 0;
+            let mut noted = Vec::new();
             for (i, member) in members.iter().enumerate() {
                 let over = wants[i].experts_held.saturating_sub(experts[i])
                     + wants[i].cache_held.saturating_sub(caches[i]);
@@ -581,23 +582,31 @@ impl Machine {
                 if let Some(seat) = &wants[i].seat {
                     let at_floor = experts[i] <= wants[i].claim.floor;
                     let over = wants[i].experts_held > experts[i];
-                    let who = (at_floor || over).then(|| member.who_holds());
-                    seat.saw(
-                        crate::expert_store::Place::Ram,
+                    noted.push((
+                        i,
+                        seat.clone(),
                         crate::expert_store::Held {
                             held: wants[i].experts_held,
                             most: wants[i].experts_want,
                             allowed: experts[i],
                             floor: wants[i].claim.floor,
-                            who,
+                            who: None,
                         },
-                    );
+                        at_floor || over,
+                    ));
                 }
             }
             let look = Look { available, headroom, verdict, held, target: state.target, owed };
-            (look, members)
+            (look, members, noted)
         };
-        // The users act outside the machine's lock: a release takes time.
+        // The pool's watches and the users act outside the machine's lock: naming who holds the
+        // books formats them, a pool line calls its sink, and a release takes time.
+        for (i, seat, mut held, named) in noted {
+            if named {
+                held.who = Some(members[i].who_holds());
+            }
+            seat.saw(crate::expert_store::Place::Ram, held);
+        }
         for member in members {
             member.follow();
         }
