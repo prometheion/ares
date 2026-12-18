@@ -253,6 +253,20 @@ impl Pipeline for MixtureLoad<'_> {
             )
             .map_err(model_error)?,
         };
+        // `--split layer --shares`: each device's share of the layers (#413).
+        let bounds = match &options.shares {
+            Some(shares) => {
+                Some(layer_bounds(config.n_layer, devices.len(), shares).ok_or_else(|| {
+                    refuse(format!(
+                        "--shares: name one positive share per device ({} devices), each with a \
+                         layer of the {}",
+                        devices.len(),
+                        config.n_layer
+                    ))
+                })?)
+            }
+            None => None,
+        };
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
         let planning = Planning::<D::Gpu> {
@@ -261,6 +275,7 @@ impl Pipeline for MixtureLoad<'_> {
             asked: &asked,
             held: &held,
             devices: &devices,
+            bounds,
             own_rows,
             model_context: config.n_ctx as u32,
             heap,
@@ -500,6 +515,32 @@ struct Asked {
     projector: Option<Projector>,
 }
 
+/// The bounds of a split by layers that gives each device its `shares` of the `layers` layers
+/// (`--split layer --shares`): the first layer of every device and the number of layers, every
+/// device with at least one layer. `None` when the shares are not one positive number per
+/// device, or leave a device no layer.
+fn layer_bounds(layers: usize, devices: usize, shares: &[f64]) -> Option<Vec<usize>> {
+    if shares.len() != devices || devices == 0 || layers < devices {
+        return None;
+    }
+    if shares.iter().any(|share| !share.is_finite() || *share <= 0.0) {
+        return None;
+    }
+    let total: f64 = shares.iter().sum();
+    let mut bounds = Vec::with_capacity(devices + 1);
+    bounds.push(0);
+    let mut at = 0.0;
+    for (d, share) in shares.iter().enumerate() {
+        at += share;
+        let last = d + 1 == devices;
+        // The devices after this one keep a layer each.
+        let most = layers - (devices - 1 - d);
+        let end = if last { layers } else { (at / total * layers as f64).round() as usize };
+        bounds.push(end.clamp(d + 1, most).max(bounds[d] + 1));
+    }
+    Some(bounds)
+}
+
 /// Why `--draft-device <DEVICE>` is refused for the MTP block.
 pub(super) const MTP_AWAY: &str = "--draft-device: the MTP block on a device of its own is not \
                                    built yet; the DFlash drafter goes there (--drafters dflash)";
@@ -518,11 +559,12 @@ impl Asked {
     ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
         let keys = plan::served_keys(options.keys);
-        if options.shares.is_some() {
+        if options.shares.is_some() && options.split != Some(SplitKind::Layer) {
             return Err(refuse(
-                "--shares does nothing for this model: two devices that share every layer split \
-                 its recurrent heads by what each computes faster, measured at load, and a range \
-                 of layers per device follows what fits; --split names which of the two",
+                "--shares does nothing for this model unless --split layer: two devices that \
+                 share every layer split its recurrent heads by what each computes faster, \
+                 measured at load; with --split layer --shares names each device's share of \
+                 the layers",
             ));
         }
         if options.attention != plan::AttentionShares::ByContext {
@@ -902,6 +944,9 @@ struct Planning<'a, B: MixtureGpu> {
     asked: &'a Asked,
     held: &'a [Held],
     devices: &'a [B::Device],
+    /// The first layer of every device and the number of layers (`--split layer --shares`),
+    /// or `None` for the split the placement chooses.
+    bounds: Option<Vec<usize>>,
     own_rows: u32,
     model_context: u32,
     /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
@@ -942,6 +987,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             headroom: VRAM_HEADROOM,
             spread,
             roles_dir: profile_dir(self.options),
+            bounds: self.bounds.clone(),
             ..ModelOptions::default()
         }
     }
@@ -2349,6 +2395,37 @@ impl SavedSpread {
                 shared_on_mixer: Some(choice.shared_on_mixer),
                 worker_shares: Some(choice.worker_shares.clone()),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layer_bounds;
+
+    #[test]
+    fn shares_give_every_device_its_layers() {
+        assert_eq!(layer_bounds(40, 2, &[0.5, 0.5]), Some(vec![0, 20, 40]));
+        assert_eq!(layer_bounds(40, 2, &[0.8, 0.2]), Some(vec![0, 32, 40]));
+        assert_eq!(layer_bounds(40, 2, &[0.2, 0.8]), Some(vec![0, 8, 40]));
+        // Not one a layer: the shares are rounded, then every device keeps one.
+        assert_eq!(layer_bounds(4, 3, &[0.9, 0.05, 0.05]), Some(vec![0, 2, 3, 4]));
+        assert_eq!(layer_bounds(4, 3, &[0.5, 0.49, 0.01]), Some(vec![0, 2, 3, 4]));
+        assert_eq!(layer_bounds(40, 3, &[1.0, 1.0, 1.0]), Some(vec![0, 13, 27, 40]));
+        // Not one share per device, a share that is not positive, fewer layers than devices.
+        assert_eq!(layer_bounds(40, 2, &[0.5]), None);
+        assert_eq!(layer_bounds(40, 2, &[0.5, 0.5, 0.5]), None);
+        assert_eq!(layer_bounds(40, 2, &[0.5, 0.0]), None);
+        assert_eq!(layer_bounds(40, 2, &[0.5, -0.5]), None);
+        assert_eq!(layer_bounds(1, 2, &[0.5, 0.5]), None);
+        // Whatever the shares, the bounds are a split of the layers.
+        for layers in 2..40 {
+            for a in 1..20 {
+                let bounds = layer_bounds(layers, 2, &[a as f64, 1.0]).unwrap();
+                assert_eq!(bounds.first(), Some(&0));
+                assert_eq!(bounds.last(), Some(&layers));
+                assert!(bounds.windows(2).all(|p| p[0] < p[1]), "{bounds:?}");
+            }
         }
     }
 }

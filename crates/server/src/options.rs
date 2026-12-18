@@ -516,8 +516,11 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--shares",
         "<LIST>",
-        "Each device's share of the weights under a split: 0.625,0.375 [default: by the copy \
-         rate measured at load, as far as their memory allows]",
+        "Each device's share of the weights under a split: 0.625,0.375. For a mixture of \
+         experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B) only with --split layer, where it names \
+         each device's share of the layers [default: by the copy rate measured at load, as far \
+         as their memory allows; for a mixture's layers the split that gives every device the \
+         largest share of its layers' expert slots]",
     ),
     Opt::model(
         "--context",
