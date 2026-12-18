@@ -130,15 +130,27 @@ pub struct Arrival {
     pub prompt_cells: u32,
     /// How many of them the prefix index has (full pages and a tail).
     pub cached_cells: u32,
-    /// How many of the cached pages it would take no sequence holds now.
-    /// Taking them makes them unavailable for eviction.
+    /// How many of the cached full pages it would take no sequence holds
+    /// now. Taking them makes them unavailable for eviction.
     pub idle_cached_pages: u32,
+    /// Whether the cached tail page it would take is held by no sequence
+    /// now. It counts as unavailable for eviction, but not as a whole
+    /// cached page of the prompt.
+    pub idle_cached_tail: bool,
     /// The most tokens it may generate: its own limit, or the room the
     /// context leaves after the prompt.
     pub max_new_tokens: u32,
     /// Who goes first: a lower number before a higher one. 0 is the
     /// priority of a request that names none.
     pub priority: i32,
+}
+
+impl Arrival {
+    /// All cached pages the request would take without a sequence holding
+    /// them now, whole pages and the tail page together.
+    fn idle_cached_total(&self) -> u32 {
+        self.idle_cached_pages.saturating_add(u32::from(self.idle_cached_tail))
+    }
 }
 
 /// The prompt alone takes more pages than the pool has. This is the one
@@ -368,10 +380,17 @@ impl Admission {
     /// Replaces what the prefix index has for a waiting request, after the
     /// index changed (a page it waited for was published, pages were
     /// evicted), and ends a hold. Unknown and running requests are ignored.
-    pub fn refresh(&mut self, seq: SeqId, cached_cells: u32, idle_cached_pages: u32) {
+    pub fn refresh(
+        &mut self,
+        seq: SeqId,
+        cached_cells: u32,
+        idle_cached_pages: u32,
+        idle_cached_tail: bool,
+    ) {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.arrival.seq == seq) {
             w.arrival.cached_cells = cached_cells;
             w.arrival.idle_cached_pages = idle_cached_pages;
+            w.arrival.idle_cached_tail = idle_cached_tail;
             w.held = false;
         }
     }
@@ -389,15 +408,22 @@ impl Admission {
     /// and whenever the prefix cache changed since: the `rows` it computes
     /// again (what the cache does not hold of its text), which are held back
     /// for it like the rows of a prompt that are not computed yet and which
-    /// its claims name as prompt rows, and the `idle_cached_pages` it takes
-    /// again that no sequence holds now. Unknown, running and waiting
-    /// requests that were not spilled are ignored.
-    pub fn set_recompute(&mut self, seq: SeqId, rows: u32, idle_cached_pages: u32) {
+    /// its claims name as prompt rows, and the `idle_cached_pages` and
+    /// `idle_cached_tail` it takes again that no sequence holds now. Unknown,
+    /// running and waiting requests that were not spilled are ignored.
+    pub fn set_recompute(
+        &mut self,
+        seq: SeqId,
+        rows: u32,
+        idle_cached_pages: u32,
+        idle_cached_tail: bool,
+    ) {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.arrival.seq == seq)
             && let Some(was) = &mut w.spilled
         {
             was.prompt_rows_left = rows;
             w.arrival.idle_cached_pages = idle_cached_pages;
+            w.arrival.idle_cached_tail = idle_cached_tail;
         }
     }
 
@@ -449,6 +475,7 @@ impl Admission {
                 // rows than its prompt has (`set_recompute`).
                 cached_cells: was.prompt_cells.saturating_sub(was.prompt_rows_left),
                 idle_cached_pages: 0,
+                idle_cached_tail: false,
                 max_new_tokens: was.max_new_tokens,
                 priority: was.priority,
             },
@@ -500,7 +527,8 @@ impl Admission {
         let mut room = u64::from(tally.free) + released.saturating_sub(held);
         if need > room {
             let n = *tally.evictable.get_or_insert_with(|| view.evictable());
-            let usable = n.saturating_sub(tally.taken).saturating_sub(w.arrival.idle_cached_pages);
+            let usable =
+                n.saturating_sub(tally.taken).saturating_sub(w.arrival.idle_cached_total());
             room += u64::from(usable);
         }
         room
@@ -537,7 +565,7 @@ impl Admission {
     /// Admits the waiting request at index `i`, whose charge is `charge`.
     fn seat(&mut self, i: usize, charge: u32, tally: &mut Tally, out: &mut Outcome) {
         let w = self.waiting[i];
-        tally.taken = tally.taken.saturating_add(w.arrival.idle_cached_pages);
+        tally.taken = tally.taken.saturating_add(w.arrival.idle_cached_total());
         tally.held = tally.held.saturating_add(self.held_cached(&w));
         match w.spilled {
             Some(was) => {
@@ -956,6 +984,7 @@ mod tests {
             prompt_cells: prompt,
             cached_cells: cached,
             idle_cached_pages: 0,
+            idle_cached_tail: false,
             max_new_tokens: max_new,
             priority: 0,
         }
@@ -1041,7 +1070,7 @@ mod tests {
         b.enqueue(arrival(2, 43 * PER_PAGE, 2 * PER_PAGE + 100, 256)).unwrap();
         assert!(pass(&mut b, 64, 0).admit.is_empty());
         // With the third page whole in the cache it is 64 of 64.
-        b.refresh(SeqId(2), 3 * PER_PAGE, 0);
+        b.refresh(SeqId(2), 3 * PER_PAGE, 0, false);
         assert_eq!(pass(&mut b, 64, 0).admit, [SeqId(2)]);
     }
 
@@ -1066,6 +1095,32 @@ mod tests {
         let mut view = View::new(40);
         assert_eq!(a.begin(60).settle(&mut view).admit, [SeqId(3)]);
         assert_eq!(view.asked, 0);
+    }
+
+    #[test]
+    fn an_idle_cached_tail_is_not_a_whole_cached_page_but_is_unavailable_to_eviction() {
+        let mut a = Admission::new(config(64));
+        // Three whole cached pages of the prompt, of which one is idle, and
+        // an idle tail: the prompt holds two whole pages it will resume from,
+        // while eviction cannot take the idle tail page either.
+        let mut hit = arrival(1, 3 * PER_PAGE, 2 * PER_PAGE + 10, 256);
+        hit.idle_cached_pages = 1;
+        hit.idle_cached_tail = true;
+        a.enqueue(hit).unwrap();
+        assert_eq!(a.held_cached(&a.waiting[0]), 1, "only the idle whole page is free");
+        let mut tally = Tally {
+            free: 0,
+            granted: 0,
+            held_back: 0,
+            taken: 0,
+            held: 0,
+            evictable: None,
+            released: 0,
+            kept: None,
+        };
+        let mut view = View::new(34);
+        let room = a.room(&a.waiting[0], 1, 0, &mut tally, &mut view);
+        assert_eq!(room, 32, "evictable less the idle whole page and tail");
     }
 
     #[test]
@@ -1337,7 +1392,7 @@ mod tests {
         a.hold(SeqId(1));
         assert_eq!(pass(&mut a, 64, 0).admit, [SeqId(2)]);
         // The page it waited for is published: it comes back as a hit.
-        a.refresh(SeqId(1), PER_PAGE - 1, 0);
+        a.refresh(SeqId(1), PER_PAGE - 1, 0, false);
         assert_eq!(pass(&mut a, 64, 0).admit, [SeqId(1)]);
     }
 
@@ -1528,7 +1583,7 @@ mod tests {
         assert_eq!(p.settle(&mut view).spill, [SeqId(2)]);
         // Its runtime kept nothing of it: no page is brought back, and five
         // pages of rows are computed again.
-        a.set_recompute(SeqId(2), 5 * PER_PAGE, 0);
+        a.set_recompute(SeqId(2), 5 * PER_PAGE, 0, false);
         // The other is held back two pages (its prompt was never claimed and
         // a page of output); the one that comes back needs five and one.
         assert!(pass(&mut a, 7, 0).resume.is_empty());
@@ -1580,7 +1635,7 @@ mod tests {
 
         // It comes back owing 40 rows of a prompt of 4 cells: what it wrote
         // while it ran, which the runtime computes again.
-        a.set_recompute(SeqId(1), 40, 0);
+        a.set_recompute(SeqId(1), 40, 0, false);
         assert_eq!(pass(&mut a, 10, 0).resume, [SeqId(1)]);
 
         // And gives way again before it has computed them.

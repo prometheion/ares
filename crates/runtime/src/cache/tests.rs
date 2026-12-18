@@ -879,6 +879,34 @@ fn a_checkpoint_that_leaves_as_the_hold_ends_is_written_after_those_held_back() 
 }
 
 #[test]
+fn a_checkpoint_that_found_no_writer_buffer_is_not_marked_stored() {
+    let mut f = Following::new("not-written");
+    let mut devices = Devices::default();
+    let hash = f.hashes[2];
+    assert!(f.cache.save(0, hash, Owner(1), false).taken);
+    written(&mut f.cache);
+    // The pages leave the devices into RAM, the checkpoint hanging on its page.
+    f.cache.evict(&mut f.pool, 3);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    devices.asked.clear();
+
+    f.cache.clean(Item::Checkpoint, hash);
+    let out = f.cache.states_out.pop().expect("a checkpoint on its way out");
+    let stored = |f: &Following| {
+        f.cache.in_ram.as_ref().unwrap().get(hash).unwrap().checkpoint.unwrap().stored
+    };
+    assert!(stored(&f), "clean marks it queued");
+    // No writer buffer was free: the write did not happen, so the checkpoint
+    // must become dirty again and be retried later.
+    f.cache.state_not_written(out);
+    assert!(!stored(&f), "the failed write clears stored");
+    f.cache.clean(Item::Checkpoint, hash);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    assert_eq!(of(&devices.asked, TransferKind::StateOut), [out.place]);
+    assert_eq!(f.written().states_written, 1);
+}
+
+#[test]
 fn a_checkpoint_given_up_before_its_save_ran_is_neither_saved_nor_written() {
     let mut f = Following::new("unsaved");
     let mut devices = Devices::default();
@@ -1656,7 +1684,7 @@ fn a_run_that_came_back_whole_is_left_to_the_look_after_the_trim() {
     f.trimmed(&mut devices);
     let again = f.cache.probe(&mut f.pool, None, &chain, &tokens);
     assert!(again.found.computing.is_none(), "the drive was asked again");
-    assert_eq!((again.found.pages.len(), again.idle), (3, 3));
+    assert_eq!((again.found.pages.len(), again.idle_full, again.idle_tail), (3, 3, false));
     assert_eq!(f.cache.ssd_counters().imports, 1);
     // After that look it is the prompt cache's like any page nobody holds, once another
     // conversation has been used since: the one used last is kept (#246).

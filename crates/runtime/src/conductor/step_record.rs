@@ -288,6 +288,7 @@ impl Conductor {
 
     /// [`Conductor::write_record`] into `buffer`.
     fn write_record_into(&mut self, buffer: &mut [u8], kind: RecordKind) -> Result<usize, String> {
+        self.prune_retired_parts();
         let drafts_only = kind == RecordKind::DraftsOnly;
         let (mut segments, mut rows) = (0u32, 0u32);
         for part in self.parts.iter().filter(|p| !drafts_only || self.takes_model_drafts(p)) {

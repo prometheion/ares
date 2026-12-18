@@ -78,11 +78,23 @@ impl Cache {
     }
 
     /// A checkpoint that was due on the drive found no buffer: it is not
-    /// written.
+    /// written, and it is no longer marked as stored so that a later turn
+    /// tries it again.
     pub(in crate::cache) fn state_not_written(&mut self, out: StateOut) {
         if let Some(ssd) = &mut self.ssd {
             ssd.unqueue(Kind::State, out.hash);
             ssd.counters.states_skipped += 1;
+        }
+        if !out.park
+            && let Some(ram) = &mut self.in_ram
+        {
+            ram.update(out.hash, |entry| {
+                if let Some(held) = &mut entry.checkpoint
+                    && held.place == out.place
+                {
+                    held.stored = false;
+                }
+            });
         }
     }
 

@@ -127,6 +127,33 @@ impl Conductor {
         }
     }
 
+    /// Drops planned step parts whose slot no longer holds the same sequence
+    /// (a request ended, or a decision cascade ended its siblings), and
+    /// releases their inner saves and due positions.
+    pub(super) fn prune_retired_parts(&mut self) {
+        let keep: Vec<bool> = self
+            .parts
+            .iter()
+            .map(|part| self.slots[part.slot as usize].as_ref().is_some_and(|a| a.seq == part.seq))
+            .collect();
+        if keep.iter().all(|&keep| keep) {
+            return;
+        }
+        let mut at = 0;
+        self.parts.retain(|_| {
+            let kept = keep[at];
+            at += 1;
+            kept
+        });
+        let slots: Vec<u32> = self.parts.iter().map(|part| part.slot).collect();
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.inner)
+            .into_iter()
+            .partition(|save| !slots.contains(&save.slot));
+        self.inner = kept;
+        self.release_inner(gone);
+        self.inner_due.retain(|(slot, _)| slots.contains(slot));
+    }
+
     /// Whether the planned step is one the model takes: a step wider than its
     /// own rows borrows memory for its time, which only a prompt read alone
     /// gets, and none while another step is paused (the planner keeps to that;
@@ -134,6 +161,7 @@ impl Conductor {
     /// refusal on the devices would fail the engine). A step that is not ends
     /// its requests with an error, and the engine goes on.
     pub(super) fn step_is_taken(&mut self) -> bool {
+        self.prune_retired_parts();
         let rows: u32 = self.parts.iter().map(|p| p.rows).sum();
         let own = self.model.own_rows().min(self.max_rows);
         let paused = self.paused.is_some_and(|p| self.parts.iter().any(|q| q.slot != p.slot));
@@ -172,11 +200,6 @@ impl Conductor {
         }
         self.stats.counters.requests_no_memory += 1;
         self.retire_with(slot, FinishReason::Cancelled, false);
-        self.parts.retain(|p| p.slot != slot);
-        let (gone, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.inner).into_iter().partition(|s| s.slot == slot);
-        self.inner = kept;
-        self.release_inner(gone);
-        self.inner_due.retain(|d| d.0 != slot);
+        self.prune_retired_parts();
     }
 }

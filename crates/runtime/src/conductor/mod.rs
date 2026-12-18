@@ -1339,10 +1339,15 @@ impl Conductor {
             if a.ran {
                 // It gave way and comes back: the rows the cache does not hold.
                 let rows = probe.resume.compute.end.saturating_sub(probe.resume.compute.start);
-                self.admission.set_recompute(a.seq, rows as u32, probe.idle);
+                self.admission.set_recompute(a.seq, rows as u32, probe.idle_full, probe.idle_tail);
                 continue;
             }
-            self.admission.refresh(a.seq, probe.resume.cached_cells as u32, probe.idle);
+            self.admission.refresh(
+                a.seq,
+                probe.resume.cached_cells as u32,
+                probe.idle_full,
+                probe.idle_tail,
+            );
             a.waits_for = probe.found.computing.map(|(hash, _)| hash);
             if a.waits_for.is_some() {
                 self.admission.hold(a.seq);
