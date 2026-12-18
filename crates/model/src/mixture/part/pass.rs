@@ -64,10 +64,15 @@ pub const PASS_RING: usize = 4;
 /// micro-batch runs on the many-row kernels.
 const MIN_MICRO: u32 = 2 * ares_gpu::MAX_BATCH;
 
-/// The micro-batches of a pass over `rows` rows on parts whose own scratch holds `own` rows:
-/// the first row and the rows of each, `own` rows each but for the last two, which share
-/// what is left when the last would be narrower than [`MIN_MICRO`].
-pub fn micro_batches(rows: u32, own: u32) -> Vec<(u32, u32)> {
+/// The micro-batches of a pass over `rows` rows in micro-batches of up to `own` rows (the
+/// scratch they run on holds that many: the parts' own, or VRAM the expert slots lend for
+/// the pass): the first row and the rows of each, `own` rows each but for the last two, which
+/// share what is left when the last would be narrower than [`MIN_MICRO`]. The last
+/// micro-batch holds at most `keep` rows: the residual of the pass's last rows is copied to
+/// the parts' own scratch for the step that follows the pass ([`Part::keep_residual`]), which
+/// holds `keep` rows. `keep` is the parts' own rows; below twice [`MIN_MICRO`] nothing is
+/// split.
+pub fn micro_batches(rows: u32, own: u32, keep: u32) -> Vec<(u32, u32)> {
     let own = own.max(MIN_MICRO);
     let mut sizes = vec![own; (rows / own) as usize];
     let left = rows % own;
@@ -79,6 +84,12 @@ pub fn micro_batches(rows: u32, own: u32) -> Vec<(u32, u32)> {
         let both = sizes[n - 2] + sizes[n - 1];
         sizes[n - 2] = both - both / 2;
         sizes[n - 1] = both / 2;
+    }
+    if n > 0 && keep >= 2 * MIN_MICRO && sizes[n - 1] > keep {
+        let both = sizes[n - 1];
+        let last = keep.min(both / 2);
+        sizes[n - 1] = both - last;
+        sizes.push(last);
     }
     sizes
         .iter()
@@ -92,15 +103,18 @@ pub fn micro_batches(rows: u32, own: u32) -> Vec<(u32, u32)> {
 
 /// [`micro_batches`] of a pass whose rows are cut at `cuts` (rows from its first, ascending,
 /// each at least [`MIN_MICRO`] rows from the next and from the ends): no micro-batch crosses a
-/// cut, so the pass is at a cut in every layer between two of its micro-batches.
-pub fn micro_batches_at(rows: u32, own: u32, cuts: &[u32]) -> Vec<(u32, u32)> {
+/// cut, so the pass is at a cut in every layer between two of its micro-batches. The pass's
+/// last micro-batch holds at most `keep` rows, as in [`micro_batches`].
+pub fn micro_batches_at(rows: u32, own: u32, keep: u32, cuts: &[u32]) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut start = 0;
     for &cut in cuts.iter().chain(std::iter::once(&rows)) {
         if cut <= start || cut > rows {
             continue;
         }
-        out.extend(micro_batches(cut - start, own).into_iter().map(|(f, n)| (f + start, n)));
+        let last = cut == rows;
+        let micro = micro_batches(cut - start, own, if last { keep } else { own });
+        out.extend(micro.into_iter().map(|(f, n)| (f + start, n)));
         start = cut;
     }
     out
@@ -339,6 +353,8 @@ impl<B: MixtureGpu> std::fmt::Debug for MicroPlan<B> {
 /// A pass on a part, between its first micro-batch and its end.
 pub(super) struct State<B: MixtureGpu = Cuda> {
     at: PassAt,
+    /// The most rows of a micro-batch of the pass: what its scratch is laid out for.
+    rows: u32,
     /// Per micro-batch: its chunk, its first row in the chunk and its rows.
     micro: Vec<(usize, u32, u32)>,
     /// The output of each micro-batch's last half block, which its next read writes.
@@ -399,7 +415,8 @@ impl<B: MixtureGpu> Part<B> {
     /// Starts a pass of the prompt rows `segments` (one segment; `replay` its rows that are a
     /// replay, `pools` the pools of K/V and keys) whose rows lie at `at`, in the micro-batches
     /// `micro` (first row in the span and rows each), which fill the chunks in order: the
-    /// scratch is the own one, the K/V group's entries of every cell the pass reaches are in
+    /// scratch is the one of the widest micro-batch (the own one, or VRAM the expert slots
+    /// lend for the pass), the K/V group's entries of every cell the pass reaches are in
     /// place (as a step's are), a sequence that starts in its slot starts from zero state,
     /// and what the step before predicted from the scratch is done with it.
     pub fn pass_open(
@@ -414,7 +431,8 @@ impl<B: MixtureGpu> Part<B> {
         if !self.takes_passes() {
             return Err(invalid("the part reads no prompt layer by layer"));
         }
-        self.lay_out(stream, self.opts.own_rows())?;
+        let widest = micro.iter().map(|(_, rows)| *rows).max().unwrap_or(0);
+        self.lay_out(stream, widest)?;
         let status = self.at(self.f.s.status);
         if let Some(kv) = &mut self.kv {
             let reaches = crate::blocks::kv::reaches(segments, replay);
@@ -434,7 +452,7 @@ impl<B: MixtureGpu> Part<B> {
                 .iter()
                 .position(|c| c.first <= first && first + rows <= c.first + c.rows)
                 .ok_or_else(|| invalid(format!("no chunk holds rows {first}..+{rows}")))?;
-            if rows > self.opts.own_rows() || rows <= ares_gpu::MAX_BATCH {
+            if rows > self.lent_rows || rows <= ares_gpu::MAX_BATCH {
                 return Err(invalid(format!("a micro-batch of {rows} rows")));
             }
             placed.push((chunk, first - at.chunks[chunk].first, rows));
@@ -447,6 +465,7 @@ impl<B: MixtureGpu> Part<B> {
         let tiles = vec![0; at.chunks.len()];
         self.pass = Some(State {
             at,
+            rows: widest,
             pending: vec![None; placed.len()],
             micro: placed,
             redirects: Vec::new(),
@@ -478,12 +497,16 @@ impl<B: MixtureGpu> Part<B> {
             state.staged = None;
         }
         self.pending = None;
+        self.on_loan = false;
+        self.base = self.scratch.ptr();
+        self.f.s = self.f.own;
     }
 
     /// Copies the residual streams of `rows` rows at `from` (the kept rows of a pass's last
     /// micro-batch) into the own scratch, where [`Part::residual`] finds them: what the next
     /// step's start reads of this one (the MTP block follows its rows) does not lie in the
-    /// pass's loan, which may go back before.
+    /// pass's loan, which may go back before. The pass's last micro-batch holds at most the
+    /// own rows, whatever the width of its micro-batches.
     pub fn keep_residual(
         &mut self,
         stream: &B::Stream,
@@ -494,7 +517,7 @@ impl<B: MixtureGpu> Part<B> {
             pass.redirects.clear();
         }
         self.flipped = false;
-        let to = self.r();
+        let to = self.scratch.ptr().offset(self.f.own.r);
         // SAFETY: the own scratch holds the residual of the most rows of a micro-batch, and
         // `from` the caller's rows.
         unsafe { stream.copy(to, from, (u64::from(rows) * u64::from(self.wide) * 4) as usize)? };
@@ -534,13 +557,14 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The paused pass goes on: after [`Part::pass_pause`] and the steps between, the scratch
-    /// is the own one again (what a pass's micro-batches run in), and what the steps between
-    /// predicted from it is done with it.
+    /// is the pass's again (what its micro-batches run in: the own one, or VRAM the expert
+    /// slots lend for the pass, which they keep while it has rows to read), and what the
+    /// steps between predicted from it is done with it.
     pub fn pass_resume(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
-        if !self.pass.as_ref().is_some_and(|p| !p.micro.is_empty()) {
+        let Some(rows) = self.pass.as_ref().filter(|p| !p.micro.is_empty()).map(|p| p.rows) else {
             return Err(invalid("no pass is open to go on with"));
-        }
-        self.lay_out(stream, self.opts.own_rows())?;
+        };
+        self.lay_out(stream, rows)?;
         if let Some(marks) = &mut self.marks {
             marks.begin();
         }
@@ -1051,7 +1075,7 @@ mod tests {
     #[test]
     fn micro_batches_cover_the_rows_and_none_is_too_narrow() {
         for (rows, own) in [(1000, 256), (1024, 256), (1030, 256), (513, 512), (40000, 512)] {
-            let micro = micro_batches(rows, own);
+            let micro = micro_batches(rows, own, own);
             let mut at = 0;
             for &(first, n) in &micro {
                 assert_eq!(first, at);
@@ -1060,16 +1084,46 @@ mod tests {
             }
             assert_eq!(at, rows);
         }
-        assert_eq!(micro_batches(1030, 256).last(), Some(&(899, 131)));
+        assert_eq!(micro_batches(1030, 256, 256).last(), Some(&(899, 131)));
+    }
+
+    /// Micro-batches wider than the parts' own scratch end in one of at most the own rows:
+    /// its residual is copied to the own scratch for the step after the pass.
+    #[test]
+    fn the_last_micro_batch_holds_at_most_the_own_rows() {
+        for (rows, wide, own) in
+            [(40000, 8192, 512), (30000, 4096, 512), (600, 8192, 512), (20000, 1024, 512)]
+        {
+            let micro = micro_batches(rows, wide, own);
+            let mut at = 0;
+            for &(first, n) in &micro {
+                assert_eq!(first, at);
+                assert!(n > ares_gpu::MAX_BATCH && n <= wide, "{rows}/{wide}/{own}: {micro:?}");
+                at += n;
+            }
+            assert_eq!(at, rows);
+            let (first, last) = *micro.last().unwrap();
+            assert!(last <= own, "{rows}/{wide}/{own}: the last micro-batch has {last} rows");
+            if rows > own {
+                assert!(micro.len() >= 2 && first > 0, "{rows}/{wide}/{own}: {micro:?}");
+            }
+        }
+        assert_eq!(micro_batches(30000, 4096, 512).last(), Some(&(29488, 512)));
+        assert_eq!(micro_batches(600, 8192, 512), vec![(0, 300), (300, 300)]);
+        // A cut inside the rows leaves the micro-batches before the last stretch alone.
+        let cut = micro_batches_at(30000, 4096, 512, &[10000]);
+        assert_eq!(cut.last(), Some(&(29488, 512)));
+        assert!(cut.iter().any(|&(first, n)| first + n == 10000));
+        assert!(cut.iter().all(|&(first, n)| !(first < 10000 && first + n > 10000)));
     }
 
     #[test]
     fn chunks_hold_whole_micro_batches_up_to_their_cap() {
-        let micro = micro_batches(20000, 512);
+        let micro = micro_batches(20000, 512, 512);
         let chunks = chunks_of(&micro, 8192);
         assert_eq!(chunks.first(), Some(&(0..16)));
         assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), micro.len());
-        let one = chunks_of(&micro_batches(100, 512), 64);
+        let one = chunks_of(&micro_batches(100, 512, 512), 64);
         assert_eq!(one, vec![0..1]);
     }
 

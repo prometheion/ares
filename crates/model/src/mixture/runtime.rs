@@ -778,6 +778,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             && reads_layer_by_layer(&self.opts.part, self.dflash.is_some())
     }
 
+    /// The most rows of a micro-batch of a prompt read layer by layer, once the parts are
+    /// open: the parts' own rows, or more where the expert slots lend the scratch of wider
+    /// micro-batches for the pass (#409). `None` before the parts are open.
+    pub fn pass_micro(&self) -> Option<u32> {
+        Some(self.flow.get()?.pass_micro)
+    }
+
     /// Everything besides the tokens that changes the bytes of a page or of a
     /// checkpoint as the device parts hand them out
     /// ([`ares_runtime::Durable::fingerprint`]):
@@ -926,7 +933,6 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
     fn own_rows(&self) -> u32 {
         self.opts.part.own_rows()
     }
-
     fn logit_rows(&self) -> u32 {
         self.opts.part.logit_rows
     }

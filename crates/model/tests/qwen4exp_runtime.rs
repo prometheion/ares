@@ -1508,6 +1508,55 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// A prompt read alone in a pass whose micro-batches are wider than the parts' own scratch
+/// (#409): their scratch is VRAM the expert slots lend for the pass, beside the rows it keeps
+/// there, and goes back when the pass has read its rows. The answer starts as the CPU
+/// reference's, as the same prompt in micro-batches of the own rows does; asked again, the
+/// prompt comes from the cache and its last rows run as a step of the own scratch.
+#[test]
+fn a_prompt_read_layer_by_layer_in_lent_micro_batches_gives_the_reference_answer() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let reference = reference_answer_at(&path, &prompt, 16);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    for placement in placements() {
+        let (own, wide) = (16, 64);
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(runtime_rows(&model), (512, own), "{placement:?}");
+        assert_eq!(
+            model.pass_micro(),
+            Some(wide),
+            "{placement:?}: the micro-batches run on the own scratch"
+        );
+        let passed = ask(&runtime, 1, &prompt, 16);
+        // Asked again, the prompt comes from the cache: its last rows run as a step.
+        let again = ask(&runtime, 2, &prompt, 16);
+        let stats = model.take_store_stats().expect("the parts are open");
+        let wide_stats = model.wide_stats().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!(
+            "LENT MICRO {placement:?}: {} tokens as the reference's before the first difference, \
+             {} loans; {} experts missed, {} of them on the CPU",
+            leading(&passed, &reference),
+            stats.scratch_loans,
+            wide_stats.missing,
+            wide_stats.cpu_experts,
+        );
+        assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
+        let what = format!("{placement:?}, lent micro-batches");
+        assert_near_the_reference_after_drift(&format!("{what}, passed"), &path, &prompt, &passed);
+        assert_near_the_reference_after_drift(
+            &format!("{what}, after the pass"),
+            &path,
+            &prompt,
+            &again,
+        );
+    }
+}
+
 /// A prompt read layer by layer (a pass) with the K and V of the pages beyond the first in
 /// page-locked host memory (`blocks/far.rs`): every micro-batch's attention reads a copy of
 /// the layer's far slots in the pass's loan, which it brings up to date behind its own append
@@ -2725,6 +2774,35 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
         assert_eq!(replayed, 0, "{placement:?}: nothing is replayed");
         assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &next, &again);
     }
+}
+
+/// [`start_passing`] with the parts opened for steps of up to `wide` rows, of which those
+/// wider than `own` run on VRAM the expert slots lend: a pass may run its micro-batches
+/// there (#409).
+fn start_passing_wide(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, wide);
+    opts.part.own_rows = own;
+    opts.pass_rows = pass_rows;
+    opts.serve = Serve::Measured;
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..Default::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
 /// [`start_passing`] whose misses are served as `serve` says, with `slot_bytes` bytes of

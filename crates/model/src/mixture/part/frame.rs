@@ -755,8 +755,15 @@ impl Frame {
         } else {
             opts.predict.min(2).min(shape.shares.len().saturating_sub(1) as u32)
         };
-        // Wide steps predict the next layer's picks as well.
+        // Wide steps predict the next layer's picks as well. A prompt read layer by layer
+        // does not run the wide step's next-layer router (`part/wide.rs`), so where the
+        // parts are opened for one, the predictions of wide steps stay sized for the own
+        // rows, whose scratch they would run on.
         let wide_ahead = u64::from(ahead_layers > 0 && opts.max_rows > MAX_BATCH);
+        let wide_rows = match opts.pass_rows > 0 {
+            true => opts.own_rows(),
+            false => opts.max_rows,
+        };
         s.logits = take!(expert_shape.logits_bytes(whole as u32));
         s.hidden = take!(expert_shape.hidden_bytes(decode_rows));
         s.sg = take!(whole * shared_ff * 4);
@@ -796,8 +803,11 @@ impl Frame {
         }
         // A wide step on lent VRAM: every row of a prompt reads the cells of its
         // own pick, so a layer's K and V beyond VRAM are copied to VRAM once for
-        // all rows, behind the step's append, and read there.
-        if opts.max_rows > opts.own_rows() && any_attention && near < pages {
+        // all rows, behind the step's append, and read there. A prompt read layer
+        // by layer keeps that copy in the loan of its pass (`part/pass.rs`), which
+        // the micro-batches read whether they run on the own scratch or on lent
+        // VRAM: the scratch of such a pass carries none.
+        if opts.max_rows > opts.own_rows() && opts.pass_rows == 0 && any_attention && near < pages {
             s.far_stage_len = (pages - near) * geo.converted_entry_bytes();
             s.far_stage = take!(s.far_stage_len);
         }
@@ -872,13 +882,12 @@ impl Frame {
                 * Kernels::prefill_activation_bytes(
                     ares_gpu::PrefillPath::F16,
                     n as u32,
-                    opts.max_rows,
+                    wide_rows,
                 ),
-            wide_logits_bytes: wide_ahead * expert_shape.logits_bytes(opts.max_rows),
-            wide_record_bytes: wide_ahead * wide::record_bytes(&expert_shape, opts.max_rows),
+            wide_logits_bytes: wide_ahead * expert_shape.logits_bytes(wide_rows),
+            wide_record_bytes: wide_ahead * wide::record_bytes(&expert_shape, wide_rows),
             wide_ids_bytes: wide_ahead
-                * (4 * u64::from(expert_shape.top_k) * u64::from(opts.max_rows))
-                    .next_multiple_of(64),
+                * (4 * u64::from(expert_shape.top_k) * u64::from(wide_rows)).next_multiple_of(64),
             wide_cpu_host: if opts.max_rows > MAX_BATCH {
                 wide::cpu_host_bytes(n, opts.wide_cpu_rows())
             } else {
