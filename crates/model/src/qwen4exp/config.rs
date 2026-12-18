@@ -334,15 +334,14 @@ impl Config {
                 }
             },
         };
-        if n_nextn >= block_count {
-            return inconsistent(format!(
-                "{block_count} blocks cannot hold {n_nextn} MTP block(s) and a model"
-            ));
-        }
         // The arrays of the metadata have an entry for every block, the MTP
         // block's last.
-        let n_layer = block_count.checked_sub(n_nextn).ok_or_else(|| Error::Inconsistent {
-            what: format!("{block_count} blocks cannot hold {n_nextn} MTP block(s) and a model"),
+        let n_layer = block_count.checked_sub(n_nextn).filter(|&n| n > 0).ok_or_else(|| {
+            Error::Inconsistent {
+                what: format!(
+                    "{block_count} blocks cannot hold {n_nextn} MTP block(s) and a model"
+                ),
+            }
         })?;
         let n_embd = keys.uint("embedding_length")?;
         let n_stream = keys.uint("hyper_connection.count")?;

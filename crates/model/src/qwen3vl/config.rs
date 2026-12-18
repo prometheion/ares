@@ -9,7 +9,7 @@
 
 use ares_gguf::{Gguf, Value};
 
-use crate::files::Keys;
+use crate::files::{Keys, MAX_BLOCKS};
 use crate::qwen3vl::error::{Error, Result};
 
 /// `general.architecture` of a projector file.
@@ -117,6 +117,11 @@ impl Config {
             return Err(keys.bad("has_vision_encoder", "must be true").into());
         }
         let n_layer = keys.uint("vision.block_count")?;
+        if n_layer > MAX_BLOCKS {
+            return Err(keys
+                .bad("vision.block_count", format!("is {n_layer}, more than {MAX_BLOCKS}"))
+                .into());
+        }
         if let Some(Value::Array(layers)) = keys.get("vision.is_deepstack_layers") {
             let flags: Vec<Option<bool>> = layers.iter().map(|v| v.as_bool()).collect();
             if flags.len() != n_layer || flags.iter().any(|f| *f != Some(false)) {
@@ -145,9 +150,6 @@ impl Config {
                 config.merge
             ));
         }
-        if config.patch == 0 {
-            return inconsistent("vision.patch_size is 0".to_owned());
-        }
         if !config.n_embd.is_multiple_of(config.n_head) || !config.head_dim().is_multiple_of(4) {
             return inconsistent(format!(
                 "a head of {} / {} values cannot be rotated in two halves of pairs",
@@ -164,10 +166,10 @@ impl Config {
             return inconsistent("vision.image_std has a zero".to_owned());
         }
         let table_side = image_size / config.patch;
-        if table_side == 0 || table_side > u32::MAX as usize {
+        if table_side > u32::MAX as usize {
             return inconsistent(format!(
                 "vision.image_size {image_size} and vision.patch_size {} give a position \
-                 table side of {table_side}, not a positive 32-bit count",
+                 table side of {table_side}, more than a 32-bit count",
                 config.patch
             ));
         }

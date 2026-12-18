@@ -95,13 +95,22 @@ fn malformed_sizes_are_refused_before_allocating() {
         let bytes = metadata_with(block_count, context_length, heads_per_ngram);
         Config::from_gguf(&open(name, &bytes)).unwrap_err()
     };
-    let e = refused("blocks", u64::from(u32::MAX) + 1, 4096, 2);
-    assert!(matches!(e, Error::File(FileError::BadKey { .. })), "{e}");
+    // 4097 is one past the architectural bound of 4096.
+    let e = refused("blocks", 4097, 4096, 2);
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "qwen4exp.block_count"),
+        "{e}"
+    );
     let e = refused("context", 8, 1u64 << 32, 2);
-    assert!(matches!(e, Error::File(FileError::BadKey { .. })), "{e}");
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "qwen4exp.context_length"),
+        "{e}"
+    );
     let e = refused("heads", 8, 4096, (1u64 << 63) + 4);
-    assert!(matches!(e, Error::Inconsistent { .. }), "{e}");
-    assert!(e.to_string().contains("overflow"), "{e}");
+    assert!(
+        matches!(&e, Error::Inconsistent { what } if what.contains("overflow the head count")),
+        "{e}"
+    );
 }
 
 #[test]

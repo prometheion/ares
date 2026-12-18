@@ -54,7 +54,8 @@ impl Normal {
 #[test]
 fn a_block_count_past_the_architectural_bound_is_refused() {
     let dir = common::TempDir::new("dflash-blocks");
-    let bytes = common::dflash::with_block_count(u64::from(u32::MAX) + 1).build();
+    // One past the architectural bound of 4096.
+    let bytes = common::dflash::with_block_count(4097).build();
     let gguf = Gguf::open(dir.file("blocks.gguf", &bytes)).unwrap();
     let e = Config::from_gguf(&gguf).unwrap_err();
     assert!(

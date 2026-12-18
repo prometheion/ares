@@ -280,7 +280,8 @@ fn a_block_count_or_context_length_that_cannot_be_served_is_refused() {
         let gguf = Gguf::open(dir.file("m.gguf", &b.build())).unwrap();
         Config::from_gguf(&gguf).unwrap_err()
     };
-    for (key, value) in [("block_count", u64::from(u32::MAX) + 1), ("context_length", 1u64 << 32)] {
+    // 4097 is one past the architectural bound of 4096.
+    for (key, value) in [("block_count", 4097u64), ("context_length", 1u64 << 32)] {
         let e = refused(key, value);
         assert!(
             matches!(&e, Error::File(FileError::BadKey { key: k, .. }) if *k == format!("qwen35.{key}")),

@@ -162,13 +162,6 @@ impl Config {
                 }
             },
         };
-        if n_nextn >= block_count {
-            return Err(Error::Inconsistent {
-                what: format!(
-                    "{block_count} blocks cannot hold {n_nextn} next-token block(s) and a model"
-                ),
-            });
-        }
         let n_embd = keys.uint("embedding_length")?;
 
         let sections = keys
@@ -188,10 +181,12 @@ impl Config {
         let n_v_heads = keys.uint("ssm.time_step_rank")?;
         let n_head = keys.uint("attention.head_count")?;
         let n_head_kv = keys.uint("attention.head_count_kv")?;
-        let n_layer = block_count.checked_sub(n_nextn).ok_or_else(|| Error::Inconsistent {
-            what: format!(
-                "{block_count} blocks cannot hold {n_nextn} next-token block(s) and a model"
-            ),
+        let n_layer = block_count.checked_sub(n_nextn).filter(|&n| n > 0).ok_or_else(|| {
+            Error::Inconsistent {
+                what: format!(
+                    "{block_count} blocks cannot hold {n_nextn} next-token block(s) and a model"
+                ),
+            }
         })?;
         let attention_layers = attention_layers(&keys, block_count, n_layer)?;
         let conv_kernel = keys.uint("ssm.conv_kernel")?;
