@@ -771,11 +771,26 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     let mut opts = options(3, c.n_layer, CacheFormat::Q8);
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
-    // Unasked, three devices take the split by layers without a trial.
+    // Unasked, three devices take the split by layers without a trial of the roles; the
+    // bounds of the split are timed, and the fastest of the splits timed is kept.
     opts.model.spread = Spread::Auto;
     let unasked = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
     let (tensor, trial) = (&unasked.placement().tensor, &unasked.placement().trial);
     assert!(tensor.is_none() && trial.is_none(), "three devices by default: {tensor:?}, {trial:?}");
+    let layers = unasked.placement().layers.clone().expect("the bounds of three devices are timed");
+    for (bounds, time) in &layers.times {
+        eprintln!(
+            "  layers {bounds:?}: a step {:.2} ms",
+            time.wide.unwrap_or(time.decode).as_secs_f64() * 1e3
+        );
+    }
+    for (bounds, why) in &layers.refused {
+        eprintln!("  layers {bounds:?} refused: {why}");
+    }
+    eprintln!("  kept the layers {:?} (trial {:.2} s)", layers.bounds, layers.took.as_secs_f64());
+    assert!(layers.times.iter().any(|(bounds, _)| *bounds == layers.bounds), "{layers:?}");
+    let kept: Vec<usize> = unasked.placement().devices.iter().map(|d| d.layers.start).collect();
+    assert_eq!(kept, layers.bounds[..3], "the placement is at the bounds kept");
     drop(unasked);
     opts.model.spread = Spread::Trial;
     let placed = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");

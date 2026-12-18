@@ -33,6 +33,11 @@
 //! usage profiles ([`ModelOptions::roles_dir`](super::ModelOptions::roles_dir)), and measured
 //! again when one of them changes, or when what it kept does not fit the devices now; without
 //! a directory it is measured at every load.
+//!
+//! A split by layers whose bounds are not given is timed the same way
+//! ([`remembered_layer_bounds`]): on two or more devices, a few splits from an even one to
+//! ones that give the devices first in the order ever more of the layers, the fastest wide
+//! step kept and remembered beside the roles.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -147,16 +152,25 @@ pub struct LayerTrial {
 /// The format of a file that keeps the bounds of a split by layers.
 const LAYERS_FORMAT: &str = "ares layers 1";
 
-/// The splits by layers a trial times: with two devices, the first with an even, a 65, an 80
-/// and a 90 % share of the layers. None for other counts of devices, which keep the split
-/// that follows the devices' memory.
+/// What the first of two devices takes of the layers in the splits a trial times: an even
+/// split and three uneven ones.
+const LEAD_SHARES: [f64; 4] = [0.5, 0.65, 0.8, 0.9];
+
+/// The splits by layers a trial times on `devices` devices, one for each of [`LEAD_SHARES`]:
+/// each device's share of the layers is a fixed part of the share of the device before it (1,
+/// 0.54, 0.25 and 0.11 times), so that two devices take those shares and more devices take
+/// less the later they come in the order (the fastest first by the copy rate measured at load,
+/// or the order `--devices` names). Every device keeps a layer; splits that round to the same
+/// bounds are timed once. None for one device.
 fn layer_candidates(layers: usize, devices: usize) -> Vec<Vec<usize>> {
-    if devices != 2 {
+    if devices < 2 {
         return Vec::new();
     }
     let mut out: Vec<Vec<usize>> = Vec::new();
-    for share in [0.5, 0.65, 0.8, 0.9] {
-        if let Some(bounds) = super::placement::layer_bounds(layers, 2, &[share, 1.0 - share])
+    for lead in LEAD_SHARES {
+        let next = (1.0 - lead) / lead;
+        let shares: Vec<f64> = (0..devices).map(|d| next.powi(d as i32)).collect();
+        if let Some(bounds) = super::placement::layer_bounds(layers, devices, &shares)
             && !out.contains(&bounds)
         {
             out.push(bounds);
@@ -237,15 +251,17 @@ pub(super) fn remembered_layer_bounds<B: MixtureGpu>(
     if candidates.is_empty() {
         return Ok(None);
     }
+    let fits = |bounds: &[usize]| Placement::at(c, w, part, memory, bounds).is_ok();
     // A split by layers hands its rows over in host memory: its trial is the same whatever
-    // the cards' routes.
-    let name = memory_name::<B>(gguf, devices, (Route::Host, &[]), wide_rows(part));
-    let path = dir.map(|dir| dir.join(format!("{name}.layers")));
+    // the cards' routes. The name is the roles' with another extension.
+    let path = dir.map(|dir| {
+        dir.join(memory_name::<B>(gguf, devices, (Route::Host, &[]), wide_rows(part)))
+            .with_extension("layers")
+    });
     if let Some(path) = &path
-        && let Some(bounds) =
-            std::fs::read_to_string(path).ok().and_then(|text| parse_layers(&text))
-        && candidates.contains(&bounds)
-        && Placement::at(c, w, part, memory, &bounds).is_ok()
+        && let Some(bounds) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| remembered_bounds(&text, &candidates, fits))
     {
         return Ok(Some(LayerTrial {
             bounds,
@@ -260,8 +276,12 @@ pub(super) fn remembered_layer_bounds<B: MixtureGpu>(
         return Ok(None);
     }
     if let Some(path) = &path {
+        // Written beside and renamed, as the roles are: a load that reads it meanwhile finds
+        // the old file or the new one, never a part.
         let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-            std::fs::write(path, format!("{LAYERS_FORMAT}\n{}\n", unparse_layers(&trial.bounds)))
+            let tmp = path.with_extension("layers.tmp");
+            std::fs::write(&tmp, unparse_layers(&trial.bounds))?;
+            std::fs::rename(&tmp, path)
         });
         trial.memory = match written {
             Ok(()) => RoleMemory::Written(path.clone()),
@@ -271,18 +291,31 @@ pub(super) fn remembered_layer_bounds<B: MixtureGpu>(
     Ok(Some(trial))
 }
 
-/// The bounds of a file that keeps a trial's, when it is one.
+/// The bounds a file of a remembered trial of the split by layers keeps, when it is whole, they
+/// are one of the `candidates` a trial now times and they still `fit` the devices.
+fn remembered_bounds(
+    text: &str,
+    candidates: &[Vec<usize>],
+    fits: impl Fn(&[usize]) -> bool,
+) -> Option<Vec<usize>> {
+    parse_layers(text).filter(|bounds| candidates.contains(bounds) && fits(bounds))
+}
+
+/// The bounds of a file that keeps a trial's, when it is one: the format's line, then the
+/// bounds, and nothing after them.
 fn parse_layers(text: &str) -> Option<Vec<usize>> {
     let mut lines = text.lines();
     if lines.next()? != LAYERS_FORMAT {
         return None;
     }
-    lines.next()?.split(' ').map(|word| word.parse().ok()).collect()
+    let bounds = lines.next()?.split(' ').map(|word| word.parse().ok()).collect::<Option<_>>()?;
+    lines.next().is_none().then_some(bounds)
 }
 
-/// The words of `bounds` in a file that keeps a trial's.
+/// The text of a file that keeps the `bounds` a trial kept.
 fn unparse_layers(bounds: &[usize]) -> String {
-    bounds.iter().map(|layer| layer.to_string()).collect::<Vec<_>>().join(" ")
+    let words: Vec<String> = bounds.iter().map(|layer| layer.to_string()).collect();
+    format!("{LAYERS_FORMAT}\n{}\n", words.join(" "))
 }
 
 /// The routes of devices that share every layer: between all of them, and per device the
@@ -905,17 +938,122 @@ impl<B: MixtureGpu> Runner<'_, B> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::layer_candidates;
+    use super::*;
 
+    /// Two devices time an even split and the first with 65, 80 and 90 % of the layers; more
+    /// devices time an even split and splits that give each device less than the one before
+    /// it; every split is a split of the layers with a layer on every device.
     #[test]
-    fn two_devices_time_an_even_and_three_uneven_splits() {
+    fn any_count_of_devices_times_an_even_and_three_uneven_splits() {
         assert_eq!(
             layer_candidates(40, 2),
             vec![vec![0, 20, 40], vec![0, 26, 40], vec![0, 32, 40], vec![0, 36, 40]]
         );
         // Few layers: the splits that are the same are timed once.
         assert_eq!(layer_candidates(4, 2), vec![vec![0, 2, 4], vec![0, 3, 4]]);
-        assert!(layer_candidates(40, 3).is_empty());
+        assert_eq!(
+            layer_candidates(40, 3),
+            vec![
+                vec![0, 13, 27, 40],
+                vec![0, 22, 34, 40],
+                vec![0, 30, 38, 40],
+                vec![0, 36, 39, 40]
+            ]
+        );
+        assert_eq!(layer_candidates(40, 4)[0], vec![0, 10, 20, 30, 40]);
+        assert_eq!(layer_candidates(40, 4)[3], vec![0, 36, 38, 39, 40]);
+        assert!(layer_candidates(40, 1).is_empty());
+        assert!(layer_candidates(40, 0).is_empty());
+        // Fewer layers than devices: no split gives every device a layer.
+        assert!(layer_candidates(2, 3).is_empty());
+        for devices in 2..=8 {
+            for layers in devices..64 {
+                let candidates = layer_candidates(layers, devices);
+                assert!(!candidates.is_empty() && candidates.len() <= LEAD_SHARES.len());
+                for (i, bounds) in candidates.iter().enumerate() {
+                    assert_eq!(bounds.len(), devices + 1, "{bounds:?}");
+                    assert_eq!((bounds[0], bounds[devices]), (0, layers), "{bounds:?}");
+                    assert!(bounds.windows(2).all(|p| p[0] < p[1]), "{bounds:?}");
+                    assert!(!candidates[..i].contains(bounds), "{candidates:?}");
+                }
+            }
+        }
+    }
+
+    /// The bounds a trial kept read back as they were written; a file of another format, cut
+    /// short, with words that are not layers or with more after the bounds is no trial; bounds
+    /// that are not a split a trial times now, or that no longer fit the devices, are measured
+    /// again.
+    #[test]
+    fn remembered_bounds_read_back_as_they_were_kept() {
+        let candidates = layer_candidates(40, 3);
+        let kept = candidates[2].clone();
+        let text = unparse_layers(&kept);
+        assert_eq!(text, "ares layers 1\n0 30 38 40\n");
+        assert_eq!(parse_layers(&text), Some(kept.clone()));
+        assert_eq!(remembered_bounds(&text, &candidates, |_| true), Some(kept.clone()));
+        for broken in [
+            "",
+            "ares layers 1\n",
+            "ares layers 0\n0 30 38 40\n",
+            "ares roles 2\n0 30 38 40\n",
+            "ares layers 1\n0 30 38\n",
+            "ares layers 1\n0 30 x 40\n",
+            "ares layers 1\n0 30 38 40 \n",
+            "ares layers 1\n0 -30 38 40\n",
+            "ares layers 1\n0 30 38 40\nkept\n",
+        ] {
+            let parsed = parse_layers(broken);
+            assert!(
+                parsed.as_ref().is_none_or(|b| !candidates.contains(b)),
+                "{broken:?}: {parsed:?}"
+            );
+            assert_eq!(remembered_bounds(broken, &candidates, |_| true), None, "{broken:?}");
+        }
+        // Another count of devices or of layers times other splits.
+        assert_eq!(remembered_bounds(&text, &layer_candidates(40, 2), |_| true), None);
+        assert_eq!(remembered_bounds(&text, &layer_candidates(48, 3), |_| true), None);
+        // Bounds that no longer fit are measured again.
+        assert_eq!(remembered_bounds(&text, &candidates, |b| b != kept.as_slice()), None);
+    }
+
+    /// What decides whether remembered bounds still fit is the placement at them: on devices
+    /// whose memory holds the even split but not the first device's larger share, a trial that
+    /// kept the larger share is measured again.
+    #[test]
+    fn remembered_bounds_that_no_longer_fit_are_measured_again() {
+        let path = std::env::temp_dir().join(format!("layers-fit-{}.gguf", std::process::id()));
+        let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
+        (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (64, 64);
+        std::fs::write(&path, synthetic.bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let candidates = layer_candidates(c.n_layer, 2);
+        let (even, most) = (candidates[0].clone(), candidates.last().unwrap().clone());
+        assert_ne!(even, most, "{candidates:?}");
+        let fits = |first: u64, bounds: &[usize]| {
+            let memory = [first, 1 << 30].map(|budget| DeviceMemory::cuda(budget, 46));
+            Placement::at(&c, &w, &opts, &memory, bounds).is_ok()
+        };
+        // The least memory of the first device that holds its layers of `bounds`.
+        let least = |bounds: &[usize]| {
+            let (mut low, mut high) = (0u64, 1 << 30);
+            assert!(fits(high, bounds), "{bounds:?} fits in a GiB");
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                if fits(mid, bounds) { high = mid } else { low = mid }
+            }
+            high
+        };
+        assert!(least(&even) < least(&most), "{even:?} against {most:?}");
+        let first = least(&most) - 1;
+        assert!(fits(first, &even), "the even split fits where the larger share does not");
+        let text = unparse_layers(&most);
+        assert_eq!(remembered_bounds(&text, &candidates, |b| fits(1 << 30, b)), Some(most));
+        assert_eq!(remembered_bounds(&text, &candidates, |b| fits(first, b)), None);
     }
 }
 
