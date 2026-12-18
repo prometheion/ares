@@ -505,6 +505,8 @@ struct Devices {
     asked: Vec<(TransferKind, u32)>,
     /// Which page of the pool each page that came in had left from.
     came: Vec<(u32, u32)>,
+    /// Makes the next transfer fail, as a device whose transfer does not run.
+    fail_next: bool,
 }
 
 impl Executor for Devices {
@@ -533,6 +535,9 @@ impl Executor for Devices {
     }
 
     fn transfer(&mut self, batch: &mut [Transfer]) -> Result<(), ExecError> {
+        if std::mem::take(&mut self.fail_next) {
+            return Err(ExecError::Device { device: 0, message: "injected failure".into() });
+        }
         for transfer in batch {
             self.asked.push((transfer.kind, transfer.object));
             let part = &mut transfer.parts[0];
@@ -903,6 +908,35 @@ fn a_checkpoint_that_found_no_writer_buffer_is_not_marked_stored() {
     f.cache.clean(Item::Checkpoint, hash);
     f.cache.settle_leaving(&mut f.pool, &mut devices);
     assert_eq!(of(&devices.asked, TransferKind::StateOut), [out.place]);
+    assert_eq!(f.written().states_written, 1);
+}
+
+#[test]
+fn a_checkpoint_whose_transfer_fails_is_not_marked_stored() {
+    let mut f = Following::new("transfer-failed");
+    let mut devices = Devices::default();
+    let hash = f.hashes[2];
+    assert!(f.cache.save(0, hash, Owner(1), false).taken);
+    written(&mut f.cache);
+    // The pages leave the devices into RAM, the checkpoint hanging on its page.
+    f.cache.evict(&mut f.pool, 3);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    devices.asked.clear();
+
+    f.cache.clean(Item::Checkpoint, hash);
+    let stored = |f: &Following| {
+        f.cache.in_ram.as_ref().unwrap().get(hash).unwrap().checkpoint.unwrap().stored
+    };
+    assert!(stored(&f), "clean marks it queued");
+    // The device fails the transfer that would take the checkpoint out of its
+    // place: the checkpoint becomes dirty again and is retried later.
+    devices.fail_next = true;
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    assert!(!stored(&f), "the failed transfer clears stored");
+    assert_eq!(f.cache.ssd_counters().states_skipped, 1);
+    f.cache.clean(Item::Checkpoint, hash);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    assert_eq!(of(&devices.asked, TransferKind::StateOut).len(), 1);
     assert_eq!(f.written().states_written, 1);
 }
 
