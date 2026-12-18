@@ -2607,6 +2607,39 @@ fn nothing_is_given_up_while_a_step_runs_and_the_end_of_the_step_gives_it() {
     rig.step(&[&[0, 1][..], &[2, 3][..], &[4, 5][..]]);
 }
 
+/// #361: the tier's allowance can fall under what a running step needs: the books take room
+/// for the K/V of running sequences, checkpoints and the buffers the engine runs on, while a
+/// step waits for an expert the tier holds in RAM. The tier must not give back the piece of
+/// a slot the step reads (or that a queued read waits for): the step finds its bytes and ends
+/// the same, and only the end of the step gives the tier back to its allowance.
+#[test]
+fn a_running_step_keeps_what_it_reads_when_the_allowance_falls_under_its_need() {
+    let mut rig = rig_in_pieces(3, 8, Some((3, 8)), recent_first);
+    for pair in [[0, 1], [2, 3], [4, 5]] {
+        rig.step(&[&pair[..], &pair[..], &pair[..]]);
+    }
+    let layer = 0;
+    let expert = (0..EXPERTS)
+        .find(|e| rig.store.in_ram(layer, *e) && !rig.store.in_vram(layer, *e))
+        .expect("an expert in the RAM tier but not in VRAM");
+    let whole = rig.store.ram_bytes().0;
+    rig.store.begin_step().unwrap();
+    rig.store.routed(layer, &[expert]).unwrap();
+    assert!(rig.store.waiting() > 0, "the step waits for the expert it picks");
+    assert!(rig.store.in_ram(layer, expert));
+    // The machine lowers the tier's allowance to nothing while the step runs.
+    rig.store.set_ram_target(0);
+    assert_eq!(rig.store.shrink_ram(Duration::ZERO).unwrap(), 0, "a step runs");
+    assert_eq!(rig.store.ram_bytes().0, whole, "not a piece of what the step reads left");
+    assert!(rig.store.in_ram(layer, expert), "the queued read keeps its slot");
+    rig.settle();
+    rig.assert_usable(layer, expert);
+    rig.store.end_step().unwrap();
+    assert!(rig.store.ram_bytes().0 < whole, "the end of the step gives the tier back");
+    assert!(rig.store.ram_at_floor(), "down to its floor with the target at nothing");
+    rig.settle();
+}
+
 #[test]
 fn a_tier_keeps_two_slots_for_every_layer_whatever_it_is_told() {
     let mut rig = rig_in_pieces(3, 8, Some((3, 8)), recent_first);
