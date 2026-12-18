@@ -21,6 +21,9 @@ use crate::{Error, Vocabulary};
 /// limit, and a minimum above it is an error.
 const REPEAT_LIMIT: u32 = 2000;
 
+/// How deeply groups may nest, in the parser and in the emitter.
+const MAX_NESTING: usize = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     /// Characters, in order.
@@ -52,6 +55,8 @@ struct Parser<'a> {
     /// The first place each rule was used, for the error of a rule never defined.
     first_use: Vec<usize>,
     rules: Vec<Option<Node>>,
+    /// The current depth of nested groups.
+    depth: usize,
 }
 
 /// The Lark text for the GBNF grammar in `text`.
@@ -65,6 +70,7 @@ pub(crate) fn to_lark(text: &str, vocab: &Vocabulary) -> Result<String, Error> {
         names: Vec::new(),
         first_use: Vec::new(),
         rules: Vec::new(),
+        depth: 0,
     };
     parser.grammar()?;
     parser.emit()
@@ -278,6 +284,13 @@ impl Parser<'_> {
                     items.push(Node::Rule(id));
                 }
                 '(' => {
+                    if self.depth >= MAX_NESTING {
+                        return Err(self.error(
+                            item_start,
+                            format_args!("groups are nested more than {MAX_NESTING} deep"),
+                        ));
+                    }
+                    self.depth += 1;
                     self.at += 1;
                     self.space(true);
                     let inner = self.alternatives(true)?;
@@ -286,6 +299,7 @@ impl Parser<'_> {
                     }
                     self.at += 1;
                     self.space(nested);
+                    self.depth -= 1;
                     items.push(inner);
                 }
                 '.' => {
@@ -455,7 +469,7 @@ impl Parser<'_> {
         let _ = writeln!(out, "start: {}", self.rule_name(root));
         for (id, body) in self.rules.iter().enumerate() {
             let body = body.as_ref().expect("checked: every rule is defined");
-            let text = self.emit_alternatives(body)?;
+            let text = self.emit_alternatives(body, 0)?;
             let _ = writeln!(out, "{}: {}", self.rule_name(id), text);
         }
         Ok(out)
@@ -470,32 +484,45 @@ impl Parser<'_> {
     }
 
     /// `node` as the alternatives of a rule or a group.
-    fn emit_alternatives(&self, node: &Node) -> Result<String, Error> {
+    fn emit_alternatives(&self, node: &Node, depth: usize) -> Result<String, Error> {
+        let depth = self.nesting(depth)?;
         match node {
             Node::Alt(alts) => {
                 let parts: Result<Vec<_>, _> =
-                    alts.iter().map(|alt| self.emit_sequence(alt)).collect();
+                    alts.iter().map(|alt| self.emit_sequence(alt, depth + 1)).collect();
                 Ok(parts?.join(" | "))
             }
-            other => self.emit_sequence(other),
+            other => self.emit_sequence(other, depth),
         }
     }
 
     /// `node` as a sequence of items.
-    fn emit_sequence(&self, node: &Node) -> Result<String, Error> {
+    fn emit_sequence(&self, node: &Node, depth: usize) -> Result<String, Error> {
+        let depth = self.nesting(depth)?;
         match node {
             Node::Seq(items) => {
                 let parts: Result<Vec<_>, _> =
-                    items.iter().map(|item| self.emit_item(item)).collect();
+                    items.iter().map(|item| self.emit_item(item, depth + 1)).collect();
                 Ok(parts?.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "))
             }
-            other => self.emit_item(other),
+            other => self.emit_item(other, depth),
         }
+    }
+
+    /// `depth`, refused when it is deeper than [`MAX_NESTING`].
+    fn nesting(&self, depth: usize) -> Result<usize, Error> {
+        if depth > MAX_NESTING {
+            return Err(Error::Gbnf(format!(
+                "grammar: items are nested more than {MAX_NESTING} deep"
+            )));
+        }
+        Ok(depth)
     }
 
     /// `node` as one item: something a repetition can follow. Empty when it
     /// matches nothing but the empty text.
-    fn emit_item(&self, node: &Node) -> Result<String, Error> {
+    fn emit_item(&self, node: &Node, depth: usize) -> Result<String, Error> {
+        let depth = self.nesting(depth)?;
         Ok(match node {
             Node::Literal(text) => literal(text),
             Node::Class { negated, ranges } => class(*negated, ranges),
@@ -520,11 +547,11 @@ impl Parser<'_> {
                 format!("({})", parts.join(" | "))
             }
             Node::Seq(_) | Node::Alt(_) => {
-                let inner = self.emit_alternatives(node)?;
+                let inner = self.emit_alternatives(node, depth + 1)?;
                 if inner.is_empty() { String::new() } else { format!("({inner})") }
             }
             Node::Repeat { item, min, max } => {
-                let inner = self.emit_item(item)?;
+                let inner = self.emit_item(item, depth + 1)?;
                 if inner.is_empty() || (*min == 0 && *max == Some(0)) {
                     return Ok(String::new());
                 }

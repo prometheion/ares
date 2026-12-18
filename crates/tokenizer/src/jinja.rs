@@ -170,7 +170,8 @@ fn without_generation_blocks(source: &str) -> String {
     while let Some(at) = rest.find("{%") {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest.find("%}") else { break };
+        // A closing tag cannot overlap the opening one: `{%}` has none.
+        let Some(end) = rest[2..].find("%}").map(|at| at + 2) else { break };
         let inner = &rest[2..end];
         let (left, body) = match inner.strip_prefix(['-', '+']) {
             Some(body) => (&inner[..1], body),

@@ -170,6 +170,21 @@ fn a_grammar_that_is_wrong_is_refused_with_the_place() {
 }
 
 #[test]
+fn deeply_nested_grammars_are_refused_without_overflowing_the_stack() {
+    let toy = toy();
+    for depth in [1000, 20000] {
+        let nested = format!("root ::= {}\"a\"{}", "(".repeat(depth), ")".repeat(depth));
+        let message = compile_error(&toy, &nested);
+        assert!(message.contains("nested"), "{message}");
+    }
+    // Repetition chains nest the tree without parentheses; the emitter
+    // refuses them as well.
+    let repeated = format!("root ::= \"a\"{}", "*".repeat(1000));
+    let message = compile_error(&toy, &repeated);
+    assert!(message.contains("nested"), "{message}");
+}
+
+#[test]
 fn a_string_rule_written_character_by_character_reads_quotes_and_escapes() {
     let toy = toy();
     let mut g = toy.grammar(Source::Gbnf(
