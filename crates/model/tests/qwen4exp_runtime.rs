@@ -4818,6 +4818,7 @@ fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
     const PIECE: usize = 1 << 20;
     let available = Arc::new(AtomicU64::new(64 << 30));
     let ms = Arc::new(AtomicU64::new(0));
+    let follows = Arc::new(AtomicU64::new(0));
     let rule = Rule {
         reserve: 64 << 20,
         speed: 0,
@@ -4828,16 +4829,20 @@ fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
         ..Rule::default()
     };
     let machine = {
-        let (available, ms) = (available.clone(), ms.clone());
+        let (available, ms, follows) = (available.clone(), ms.clone(), follows.clone());
         Machine::new(
             rule,
-            move || Some(available.load(Ordering::SeqCst)),
+            move || {
+                follows.fetch_add(1, Ordering::SeqCst);
+                Some(available.load(Ordering::SeqCst))
+            },
             move || Duration::from_millis(ms.load(Ordering::SeqCst)),
         )
     };
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::BF16);
     let (runtime, model) = start_following(&path, Placement::One, 16, &machine, PIECE, 64 << 20);
     warm(&model);
+    let followed = follows.load(Ordering::SeqCst);
     let prompts: Vec<Vec<u32>> = (0..8).map(|i| prompt(300, 30 + i)).collect();
     let mut first = None;
     let mut id = 0;
@@ -4860,6 +4865,14 @@ fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
             assert_eq!(Some(said), first, "the prompt from RAM answers as before");
         }
     }
+    // A weighing with a changed worth told the books what the tier may hold, and they made
+    // the machine follow; without that the deadlock path was not reached at all.
+    let followed_now = follows.load(Ordering::SeqCst);
+    assert!(
+        followed_now > followed,
+        "the weighing told the books a changed worth and the machine followed: {followed} -> \
+         {followed_now}"
+    );
     let (_, _, ram) = model.expert_slots().expect("the parts are open");
     assert!(ram >= PIECE as u64, "the tier still holds its pieces: {ram}");
     runtime.shutdown();
