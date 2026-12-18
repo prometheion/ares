@@ -776,9 +776,14 @@ impl PrefixIndex {
             below.entry(entry.parent).or_default().push(child);
         }
         let mut level = vec![(hash, depth)];
+        let mut seen = std::collections::HashSet::from([hash]);
         while let Some((parent, depth)) = level.pop() {
             let Some(kids) = below.get(&parent) else { continue };
             for &child in kids {
+                assert!(
+                    seen.insert(child),
+                    "a page cannot follow itself: {child:?} lies under itself in the parent links"
+                );
                 let entry = self.entries.get_mut(&child).expect("a child is in the entries");
                 entry.depth = depth + 1;
                 level.push((child, entry.depth));
@@ -796,6 +801,12 @@ impl PrefixIndex {
     /// This is the plain form for a caller that names pages itself. A
     /// sequence that runs publishes through [`PrefixIndex::publish`], which
     /// also drops the sequence's own copy of a page that is cached already.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the caller names a page its own ancestor (the new page's `parent`
+    /// reaches `hash` through the pages that follow it): chain hashes cannot collide, so
+    /// only a caller that makes the links itself can do that.
     pub fn insert(
         &mut self,
         pool: &mut PagePool,
@@ -2063,5 +2074,26 @@ mod tests {
         assert!(at(fourth) < at(third) && at(third) < at(second) && at(second) < at(first));
         assert!(at(PrefixIndex::tail_hash(second, &[5, 6])) < at(second));
         assert_eq!(pool.free_pages(), 8);
+    }
+
+    /// #260: a caller that names a page its own ancestor would make the walk of `adopt` go
+    /// round for ever and overflow the depths; the visited set stops at the second visit.
+    #[test]
+    #[should_panic(expected = "a page cannot follow itself")]
+    fn a_page_that_enters_under_one_of_its_followers_is_refused() {
+        let mut pool = PagePool::new(4, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"cycle");
+        let first = root.extend(&[1, 2, 3, 4]);
+        let second = first.extend(&[5, 6, 7, 8]);
+        let put = |index: &mut PrefixIndex, pool: &mut PagePool, parent, hash| {
+            let page = pool.alloc().unwrap();
+            assert!(index.insert(pool, parent, hash, page));
+            pool.release(page);
+        };
+        // The first page enters before the second it follows; then the second names the
+        // first as its parent, and the two make a loop through `adopt`.
+        put(&mut index, &mut pool, second, first);
+        put(&mut index, &mut pool, first, second);
     }
 }
