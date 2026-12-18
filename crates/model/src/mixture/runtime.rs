@@ -217,8 +217,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         // The sampler reads the logits on the device.
         opts.part.host_logits = false;
-        // The parts read prompts layer by layer up to this many rows.
-        opts.part.pass_rows = opts.pass_rows;
+        // The parts read prompts layer by layer up to this many rows. A model that cannot
+        // read them layer by layer (own rows below a micro-batch, exact K/V tiles) takes
+        // steps on lent VRAM, whose frame carries the wide step's far copy and predictions;
+        // it gets no pass rows to size its frames for passes.
+        let pass_rows = plan::pass_rows_in_effect(opts.pass_rows, &opts.part, false);
+        opts.pass_rows = pass_rows;
+        opts.part.pass_rows = pass_rows;
         let weights = Weights::load(&gguf, &config)?;
         let (placement, page_bytes) = place_in::<B>(&gguf, &config, &weights, devices, &opts)?;
         let (layout, _map) = Layout::new(&gguf, &config, &weights, &placement, None)?;
@@ -471,6 +476,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             );
         }
         self.dflash = Some(file);
+        // A DFlash drafter reads the residual of a step's rows, so the model cannot read a
+        // prompt layer by layer: clear the pass rows its frames were sized for, making them
+        // again the wide step's layout at the parts open.
+        if self.opts.part.pass_rows > 0 {
+            self.opts.pass_rows = 0;
+            self.opts.part.pass_rows = 0;
+        }
         Ok(self)
     }
 
@@ -774,7 +786,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// DFlash drafter (which reads the residual of a step's rows at some layers), and a
     /// placement the pass is built for.
     fn reads_layer_by_layer(&self) -> bool {
-        self.opts.pass_rows > self.opts.part.own_rows()
+        self.opts.part.pass_rows > self.opts.part.own_rows()
             && reads_layer_by_layer(&self.opts.part, self.dflash.is_some())
     }
 

@@ -737,14 +737,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             Ok::<_, ModelError>(frame.lent_pieces().map(|pieces| (pieces, frame.lent_raw())))
         };
         let asked = if build.lent.iter().any(|b| *b > 0) { o.max_rows } else { own };
-        let rows = widest_rows(own, asked, |rows| {
+        let mut rows = widest_rows(own, asked, |rows| {
             let mut fits = true;
             for d in 0..n {
                 fits &= lent_of(build, d, rows)?.is_some();
             }
             Ok::<bool, ModelError>(fits)
         })?;
-        build.lone_rows = rows;
         // Where K and V lie partly in host memory, beside a copy of every far
         // slot of a layer: what the loan of a pass at the longest context
         // holds of them.
@@ -790,13 +789,20 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         };
         // Micro-batches wider than the own rows run on the scratch the slots lend, which
         // takes room from the loan of the pass's rows: it is lent only where the pass keeps
-        // the rows it would have had with micro-batches of the own rows.
+        // the rows it would have had with micro-batches of the own rows. Only a pass wider
+        // than the lent scratch takes that width, and a pass of at most the own rows takes
+        // the own width and borrows no top scratch; spans whose width is the own rows are
+        // fitted in the full pieces the slots lend.
         let mut micro = own;
-        if rows > own && pass_rows > own {
-            let wide = pass::pass_span(own, self.opts.pass_rows, |span| {
-                let width = pass::micro_width(own, rows, span);
-                pass::pass_fits(&build.pass_sizes, &free, width, own, span, far_slots)
-            });
+        if rows > own && pass_rows > rows {
+            let wide = {
+                let fits_span = |span: u32| {
+                    let width = pass::micro_width(own, rows, span);
+                    let pieces = if width > own { &free } else { &build.lendable };
+                    pass::pass_fits(&build.pass_sizes, pieces, width, own, span, far_slots)
+                };
+                pass::pass_span(own, self.opts.pass_rows, fits_span)
+            };
             if wide >= pass_rows {
                 pass_rows = wide;
                 micro = rows;
@@ -806,6 +812,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         build.pass_rows = if pass_rows > own { pass_rows } else { 0 };
         build.pass_micro = micro;
+        // A part opened for prompts read layer by layer has a frame without the wide step's
+        // far copy or max-row predictions on lent VRAM. Where no pass fits the loan, no
+        // step wider than the own rows runs on lent VRAM either.
+        if o.pass_rows > 0 && build.pass_rows == 0 {
+            rows = own;
+            build.pass_micro = own;
+            free = build.lendable.clone();
+        }
+        build.lone_rows = rows;
         // What a pass of the most rows takes of each piece, laid out without cuts; a cut adds
         // a chunk, so a piece more of each pool is kept beside it. With wider micro-batches
         // the loan keeps their scratch as well, at the end of each piece.

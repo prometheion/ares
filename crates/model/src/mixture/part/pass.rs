@@ -64,32 +64,98 @@ pub const PASS_RING: usize = 4;
 /// micro-batch runs on the many-row kernels.
 const MIN_MICRO: u32 = 2 * ares_gpu::MAX_BATCH;
 
+/// `total` rows in `parts` near-equal pieces, the larger first.
+fn split_evenly(total: u32, parts: usize) -> Vec<u32> {
+    let base = total / parts as u32;
+    let extra = total % parts as u32;
+    (0..parts).map(|i| base + u32::from((i as u32) < extra)).collect()
+}
+
+/// A split of `total` rows into micro-batches of at most `width` rows, all wider than the
+/// decode kernels, whose last holds at most `keep` rows: the last as wide as `keep` allows,
+/// the rows before it near-equal. `None` when no such split exists (17 rows with a keep of
+/// 16 cannot be split into two micro-batches both wider than the decode kernels).
+fn split_within(total: u32, width: u32, keep: u32) -> Option<Vec<u32>> {
+    let width = width.max(MIN_MICRO);
+    let most = keep.min(total / 2);
+    for tail in (ares_gpu::MAX_BATCH + 1..=most).rev() {
+        let rest = total - tail;
+        if rest == 0 {
+            continue;
+        }
+        let parts = rest.div_ceil(width) as usize;
+        if rest < parts as u32 * (ares_gpu::MAX_BATCH + 1) {
+            continue;
+        }
+        let pieces = split_evenly(rest, parts);
+        if pieces.iter().all(|n| *n > ares_gpu::MAX_BATCH && *n <= width) {
+            let mut sizes = pieces;
+            sizes.push(tail);
+            return Some(sizes);
+        }
+    }
+    None
+}
+
 /// The micro-batches of a pass over `rows` rows in micro-batches of up to `own` rows (the
 /// scratch they run on holds that many: the parts' own, or VRAM the expert slots lend for
 /// the pass): the first row and the rows of each, `own` rows each but for the last two, which
 /// share what is left when the last would be narrower than [`MIN_MICRO`]. The last
 /// micro-batch holds at most `keep` rows: the residual of the pass's last rows is copied to
 /// the parts' own scratch for the step that follows the pass ([`Part::keep_residual`]), which
-/// holds `keep` rows. `keep` is the parts' own rows; below twice [`MIN_MICRO`] nothing is
-/// split.
+/// holds `keep` rows. `keep` is the parts' own rows, whatever its width; a last micro-batch
+/// wider than it is split before the pass runs.
 pub fn micro_batches(rows: u32, own: u32, keep: u32) -> Vec<(u32, u32)> {
     let own = own.max(MIN_MICRO);
-    let mut sizes = vec![own; (rows / own) as usize];
+    let mut sizes: Vec<u32> = vec![own; (rows / own) as usize];
     let left = rows % own;
     if left > 0 {
         sizes.push(left);
     }
-    let n = sizes.len();
-    if n >= 2 && sizes[n - 1] < MIN_MICRO {
-        let both = sizes[n - 2] + sizes[n - 1];
-        sizes[n - 2] = both - both / 2;
-        sizes[n - 1] = both / 2;
+    // A narrow last micro-batch shares the previous one's rows; where that pair would be
+    // too narrow for the many-row kernels (only a width of 16 and one row left over), it
+    // shares the previous pieces as well.
+    if sizes.len() >= 2 && *sizes.last().unwrap() < MIN_MICRO {
+        let last = sizes.pop().unwrap();
+        let mut total = sizes.pop().unwrap() + last;
+        let mut parts = 2usize;
+        while total / parts as u32 <= ares_gpu::MAX_BATCH {
+            match sizes.pop() {
+                Some(prev) => {
+                    total += prev;
+                    parts += 1;
+                }
+                None => break,
+            }
+        }
+        sizes.extend(split_evenly(total, parts));
     }
-    if n > 0 && keep >= 2 * MIN_MICRO && sizes[n - 1] > keep {
-        let both = sizes[n - 1];
-        let last = keep.min(both / 2);
-        sizes[n - 1] = both - last;
-        sizes.push(last);
+    // The residual of the last micro-batch is copied into the own scratch by
+    // `Part::keep_residual`, which holds `keep` rows: split the last micro-batch whenever it
+    // is wider than that, for every own width the parts accept.
+    if let Some(both) = sizes.last().copied()
+        && both > keep
+    {
+        let tail = keep.min(both / 2);
+        let head = both - tail;
+        if tail > ares_gpu::MAX_BATCH && head > ares_gpu::MAX_BATCH {
+            sizes.pop();
+            sizes.push(head);
+            sizes.push(tail);
+        } else if sizes.len() >= 2 {
+            // The last piece is 17 rows with a keep of 16: no two pieces wider than the
+            // decode kernels sum to 17, so share the piece before it too.
+            sizes.pop();
+            let prev = sizes.pop().unwrap();
+            match split_within(both + prev, own, keep) {
+                Some(pieces) => sizes.extend(pieces),
+                None => sizes.extend([prev, head, tail]),
+            }
+        } else {
+            sizes.pop();
+            sizes.push(head);
+            sizes.push(tail);
+        }
     }
     sizes
         .iter()
@@ -1074,7 +1140,19 @@ mod tests {
 
     #[test]
     fn micro_batches_cover_the_rows_and_none_is_too_narrow() {
-        for (rows, own) in [(1000, 256), (1024, 256), (1030, 256), (513, 512), (40000, 512)] {
+        for (rows, own) in [
+            (1000, 256),
+            (1024, 256),
+            (1030, 256),
+            (513, 512),
+            (40000, 512),
+            (500, 16),
+            (512, 16),
+            (513, 16),
+            (33, 16),
+            (49, 16),
+            (1030, 16),
+        ] {
             let micro = micro_batches(rows, own, own);
             let mut at = 0;
             for &(first, n) in &micro {
@@ -1091,9 +1169,19 @@ mod tests {
     /// its residual is copied to the own scratch for the step after the pass.
     #[test]
     fn the_last_micro_batch_holds_at_most_the_own_rows() {
-        for (rows, wide, own) in
-            [(40000, 8192, 512), (30000, 4096, 512), (600, 8192, 512), (20000, 1024, 512)]
-        {
+        for (rows, wide, own) in [
+            (40000, 8192, 512),
+            (30000, 4096, 512),
+            (600, 8192, 512),
+            (20000, 1024, 512),
+            (500, 64, 16),
+            (512, 64, 16),
+            (500, 512, 16),
+            (512, 512, 16),
+            (500, 16, 16),
+            (512, 16, 16),
+            (81, 64, 16),
+        ] {
             let micro = micro_batches(rows, wide, own);
             let mut at = 0;
             for &(first, n) in &micro {
@@ -1104,17 +1192,39 @@ mod tests {
             assert_eq!(at, rows);
             let (first, last) = *micro.last().unwrap();
             assert!(last <= own, "{rows}/{wide}/{own}: the last micro-batch has {last} rows");
+            assert!(last > ares_gpu::MAX_BATCH, "{rows}/{wide}/{own}: {micro:?}");
             if rows > own {
                 assert!(micro.len() >= 2 && first > 0, "{rows}/{wide}/{own}: {micro:?}");
             }
         }
         assert_eq!(micro_batches(30000, 4096, 512).last(), Some(&(29488, 512)));
         assert_eq!(micro_batches(600, 8192, 512), vec![(0, 300), (300, 300)]);
+        assert_eq!(micro_batches(500, 64, 16).last(), Some(&(484, 16)));
+        assert_eq!(micro_batches(512, 64, 16).last(), Some(&(496, 16)));
         // A cut inside the rows leaves the micro-batches before the last stretch alone.
         let cut = micro_batches_at(30000, 4096, 512, &[10000]);
         assert_eq!(cut.last(), Some(&(29488, 512)));
         assert!(cut.iter().any(|&(first, n)| first + n == 10000));
         assert!(cut.iter().all(|&(first, n)| !(first < 10000 && first + n > 10000)));
+        for (rows, wide, own, cut) in [(512, 64, 16, 256), (500, 64, 16, 256), (500, 16, 16, 256)] {
+            let micro = micro_batches_at(rows, wide, own, &[cut]);
+            assert_eq!(micro.iter().map(|(_, n)| n).sum::<u32>(), rows);
+            assert!(micro.iter().all(|&(first, n)| {
+                n > ares_gpu::MAX_BATCH && n <= wide && !(first < cut && first + n > cut)
+            }));
+            assert!(micro.iter().any(|&(first, n)| first + n == cut));
+            assert!(micro.last().unwrap().1 <= own, "{rows}/{wide}/{own}: {micro:?}");
+        }
+    }
+
+    /// A last stretch too narrow for two micro-batches wider than the decode kernels shares
+    /// rows with the pieces before it, and a last micro-batch wider than the own rows splits
+    /// without needing a wide own scratch.
+    #[test]
+    fn narrow_last_micro_batches_and_last_splits_keep_every_piece_wide() {
+        assert_eq!(micro_batches(33, 16, 16), vec![(0, 11), (11, 11), (22, 11)]);
+        assert_eq!(micro_batches(513, 16, 16).last(), Some(&(502, 11)));
+        assert_eq!(micro_batches(81, 64, 16), vec![(0, 33), (33, 32), (65, 16)]);
     }
 
     #[test]

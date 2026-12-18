@@ -757,10 +757,14 @@ impl Frame {
         };
         // Wide steps predict the next layer's picks as well. A prompt read layer by layer
         // does not run the wide step's next-layer router (`part/wide.rs`), so where the
-        // parts are opened for one, the predictions of wide steps stay sized for the own
-        // rows, whose scratch they would run on.
+        // parts are opened for one (a pass wider than the own rows, and the model can read
+        // them layer by layer), the predictions of wide steps stay sized for the own rows,
+        // whose scratch they would run on.
+        let pass_mode = opts.pass_rows > opts.own_rows()
+            && opts.own_rows() >= 2 * MAX_BATCH
+            && kv::Group::window_limit(opts.kv.0, opts.kv.1).is_none();
         let wide_ahead = u64::from(ahead_layers > 0 && opts.max_rows > MAX_BATCH);
-        let wide_rows = match opts.pass_rows > 0 {
+        let wide_rows = match pass_mode {
             true => opts.own_rows(),
             false => opts.max_rows,
         };
@@ -807,7 +811,7 @@ impl Frame {
         // by layer keeps that copy in the loan of its pass (`part/pass.rs`), which
         // the micro-batches read whether they run on the own scratch or on lent
         // VRAM: the scratch of such a pass carries none.
-        if opts.max_rows > opts.own_rows() && opts.pass_rows == 0 && any_attention && near < pages {
+        if opts.max_rows > opts.own_rows() && !pass_mode && any_attention && near < pages {
             s.far_stage_len = (pages - near) * geo.converted_entry_bytes();
             s.far_stage = take!(s.far_stage_len);
         }
@@ -1116,6 +1120,40 @@ mod tests {
         assert_eq!(lean.attn_state_bytes, eight.attn_state_bytes);
         // A plan of 64 rows that only write keys fits the step's inputs.
         assert!(lean.inbox.plan_cap >= 96 * 64 && lean.inbox.plan_cap < whole.inbox.plan_cap);
+    }
+
+    /// A model that takes lent wide steps keeps the wide step's far copy and prediction
+    /// buffers for its lent scratch; one opened for passes drops both, since a pass keeps its
+    /// far copy in its own loan and runs no wide step's predictions (#409 review).
+    #[test]
+    fn pass_frames_drop_the_wide_far_copy_and_prediction_buffers() {
+        let path = std::env::temp_dir().join(format!("frame-pass-{}.gguf", std::process::id()));
+        let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
+        // A head width with converted entries in the K/V pools (a converted entry of a 12-wide
+        // head would be empty).
+        synthetic.shape.head_dim = 128;
+        synthetic.shape.indexer_dim = 128;
+        std::fs::write(&path, synthetic.bytes()).unwrap();
+        let config = Config::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let shape = PartShape::whole(&config, 0..config.n_layer, true);
+        let opts = Options {
+            max_rows: 64,
+            own_rows: 16,
+            max_slots: 2,
+            cells: 4096,
+            pool_pages: 16,
+            near_pages: Some(1),
+            ..Options::default()
+        };
+        let lent = Frame::new(&config, &opts, &shape, 28).unwrap();
+        assert!(lent.lends);
+        assert!(lent.s.far_stage_len > 0, "a lent wide step copies a layer's far slots");
+        let passed =
+            Frame::new(&config, &Options { pass_rows: 512, ..opts.clone() }, &shape, 28).unwrap();
+        assert_eq!(passed.s.far_stage_len, 0);
+        assert!(lent.wide_logits_bytes > passed.wide_logits_bytes);
+        assert!(lent.wide_input_bytes > passed.wide_input_bytes);
     }
 
     #[test]
