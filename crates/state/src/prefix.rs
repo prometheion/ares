@@ -763,7 +763,15 @@ impl PrefixIndex {
     /// Panics before a page is taken into the index when the caller's `parent` chain already
     /// reaches `hash`: linking the new page to that parent would make a cycle. Chain hashes
     /// cannot collide, so only a caller that names the links itself can do this.
+    ///
+    /// A cycle needs a page that names `hash` its parent, or `parent` to be `hash` itself.
+    /// While `hash` is not in the index such a page is counted in `unattached`, so only then
+    /// does it walk the parent links: a walk on every insert would cost the depth of the
+    /// chain each time, the square of it for a long prompt.
     fn refuse_cycle(&self, parent: ChainHash, hash: ChainHash) {
+        if parent != hash && !self.unattached.contains_key(&hash) {
+            return;
+        }
         let mut at = parent;
         let mut seen = std::collections::HashSet::new();
         while at != hash {
@@ -2114,5 +2122,25 @@ mod tests {
         // first as its parent, and the two make a loop through `adopt`.
         put(&mut index, &mut pool, second, first);
         put(&mut index, &mut pool, first, second);
+    }
+
+    /// A page named its own parent is refused too, though nothing waits under it yet, and
+    /// before the index or the pool take it: the check runs on every insert only for that,
+    /// and walks the parent links only when a page waits under the one that enters.
+    #[test]
+    fn a_page_named_its_own_parent_is_refused_before_it_enters() {
+        let mut pool = PagePool::new(4, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"own parent");
+        let first = root.extend(&[1, 2, 3, 4]);
+        let page = pool.alloc().unwrap();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index.insert(&mut pool, first, first, page)
+        }));
+        assert!(refused.is_err(), "a page that follows itself entered");
+        assert_eq!(index.len(), 0);
+        assert!(index.page(first).is_none());
+        pool.release(page);
+        assert_eq!(pool.free_pages(), 4, "the pool kept no reference for the refused page");
     }
 }
