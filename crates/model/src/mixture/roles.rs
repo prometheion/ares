@@ -913,7 +913,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
                     None => None,
                 };
                 let stage_start = if staged {
-                    let event = B::Event::new(self.parts[device].device())?;
+                    let event = B::Event::timed(self.parts[device].device())?;
                     event.record(stream)?;
                     Some(event)
                 } else {
@@ -935,7 +935,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
                 let last = c.n_layer - 1;
                 self.parts[device].end(&env(device, last, None))?;
                 if let Some(start) = stage_start {
-                    let end = B::Event::new(self.parts[device].device())?;
+                    let end = B::Event::timed(self.parts[device].device())?;
                     end.record(stream)?;
                     stage_events.push((start, end));
                 }

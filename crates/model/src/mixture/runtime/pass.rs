@@ -152,18 +152,13 @@ fn groups_of(at: &PassAt, micro: &[(u32, u32)], by_layers: bool, devices: usize)
 }
 
 /// The rows of a pass of `rows` rows on parts whose own scratch holds `own` rows: its
-/// micro-batches and the rows of each of its chunks. A split by layers whose pass has one
-/// chunk cuts it in two at a micro-batch boundary, so the two devices have a piece each to
-/// overlap.
-fn shape_of(rows: u32, own: u32, cuts: &[u32], layers_split: bool) -> (Vec<(u32, u32)>, Vec<u32>) {
+/// micro-batches and the rows of each of its chunks.
+fn shape_of(rows: u32, own: u32, cuts: &[u32]) -> (Vec<(u32, u32)>, Vec<u32>) {
     let micro = micro_batches_at(rows, own, cuts);
-    let mut ranges = chunks_of(&micro, chunk_rows(own));
-    if layers_split && ranges.len() == 1 && micro.len() > 1 {
-        let mid = micro.len() / 2;
-        ranges = vec![0..mid, mid..micro.len()];
-    }
-    let chunks =
-        ranges.into_iter().map(|range| micro[range].iter().map(|(_, n)| n).sum()).collect();
+    let chunks = chunks_of(&micro, chunk_rows(own))
+        .into_iter()
+        .map(|range| micro[range].iter().map(|(_, n)| n).sum())
+        .collect();
     (micro, chunks)
 }
 
@@ -176,9 +171,8 @@ pub(super) fn pass_fits(
     own: u32,
     rows: u32,
     far_slots: u32,
-    layers_split: bool,
 ) -> bool {
-    let (_, chunks) = shape_of(rows, own, &[], layers_split);
+    let (_, chunks) = shape_of(rows, own, &[]);
     sizes.iter().zip(lendable).all(|(s, l)| PassLayout::new(s, &chunks, l, far_slots).is_some())
 }
 
@@ -191,9 +185,8 @@ pub(super) fn pass_held(
     own: u32,
     rows: u32,
     far_slots: u32,
-    layers_split: bool,
 ) -> Option<Vec<u64>> {
-    let (_, chunks) = shape_of(rows, own, &[], layers_split);
+    let (_, chunks) = shape_of(rows, own, &[]);
     PassLayout::new(sizes, &chunks, lendable, far_slots).map(|layout| layout.held)
 }
 
@@ -293,7 +286,7 @@ impl<B: MixtureGpu> Flow<B> {
         })?;
         let held = (0..self.pass_sizes.len())
             .map(|d| {
-                let (_, chunks) = shape_of(key.rows, self.own_rows, &key.cuts, self.layers_split);
+                let (_, chunks) = shape_of(key.rows, self.own_rows, &key.cuts);
                 PassLayout::new(&self.pass_sizes[d], &chunks, &lendable[d], far_slots)
                     .map(|layout| layout.held)
                     .unwrap_or_default()
@@ -316,7 +309,7 @@ impl<B: MixtureGpu> Flow<B> {
         lend: bool,
         far_slots: u32,
     ) -> Result<Option<Vec<PassAt>>, ModelError> {
-        let (_, chunks) = shape_of(key.rows, self.own_rows, &key.cuts, self.layers_split);
+        let (_, chunks) = shape_of(key.rows, self.own_rows, &key.cuts);
         let mut layouts = Vec::with_capacity(self.pass_sizes.len());
         for (sizes, pieces) in self.pass_sizes.iter().zip(pieces) {
             match PassLayout::new(sizes, &chunks, pieces, far_slots) {
@@ -1305,20 +1298,6 @@ mod tests {
         // The new pass, once it has read its rows, lets its loan go.
         loan.end(2);
         assert!(!loan.live(&new, 2));
-    }
-
-    #[test]
-    fn a_single_chunk_of_a_layer_split_is_cut_at_a_micro_batch_boundary() {
-        let (micro, chunks) = shape_of(400, 32, &[], false);
-        assert_eq!(micro.len(), 13);
-        assert_eq!(chunks, vec![400]);
-        let (_, split) = shape_of(400, 32, &[], true);
-        assert_eq!(split, vec![192, 208]);
-        // Several chunks already: they are kept as they are.
-        let (_, two) = shape_of(400, 16, &[], false);
-        let (_, two_split) = shape_of(400, 16, &[], true);
-        assert_eq!(two, vec![256, 144]);
-        assert_eq!(two_split, two);
     }
 
     #[test]

@@ -424,13 +424,17 @@ them. Four splits are candidates (`layer_candidates`): an even one and three in 
 device takes a fixed part of the layers of the device before it (0.54, 0.25 and 0.11 times), so
 two devices give the first 65, 80 or 90 % and more devices give each less the later it comes in
 the order (the fastest first, or as `--devices` names them). Each is placed (one that does not fit
-is refused), opened with every expert in a slot, and timed in a wide step of the model's rows;
-the fastest is kept, else the split that follows the devices' memory (`Placement::plan`). What it
-kept is remembered beside the roles (`<key>.layers`, written beside and renamed) and read again
-when it is still a candidate and fits. The load pins the bounds after its first placement
-(`ModelOptions::bounds`), so its context, steps and model take the same ones. Like the roles'
-trial it does not see what a card's link costs in expert uploads: on the 4070 and the 3060 here
-it keeps 36/4, the most uneven it times.
+is refused), opened with every expert in a slot, and timed in a wide step of the model's rows,
+the time of each device's stage alone (from the arrival of its inbound residual to its last
+layer); the split whose longest stage is shortest is kept (a pass split by layers hands groups
+over, so its time is the slower stage's, not the sum), else the split that follows the devices'
+memory (`Placement::plan`). What it kept is remembered beside the roles (`<key>.layers`, written
+beside and renamed) and read again when it is still a candidate and fits. The load pins the
+bounds after its first placement (`ModelOptions::bounds`), so its context, steps and model take
+the same ones. Like the roles' trial it does not see what a card's link costs in expert uploads
+or the extra expert reads of a hand-over: on the 4070 and the 3060 here it keeps 26/14 (its
+longest stage 118.6 ms against 144.1 ms for 36/4), which is faster at 32K but slower at 8K, a
+pass of one chunk that does not overlap (`docs/dev/experiments/two-cards.md`).
 
 **What a trial kept is remembered**, in a file per model, cards, driver and binary
 (`<fingerprint>.roles`: the model files' identity, each card's name and UUID, the driver's version

@@ -240,6 +240,14 @@ every other request waiting for seconds.
   are written before the next micro-batch's of that layer and after its own of the layer before, so
   every row sees what a step of all rows would. Only the `red.add` order of the experts' outputs and
   the attention plan's pieces differ, as between any two step widths.
+- *Overlap by layers.* On a split by layers the pass's chunks are **groups** of one chunk each
+  (`PassGroup`): a device runs its layers for a group, writes the group's last layer into its
+  residuals, sends them to the next device and goes on with the next group while the next device
+  receives and computes the group before. Every group keeps its chunk's buffers in the loan, so a
+  group handed over is not overwritten; a layer's experts are brought once for each group's rows.
+  A pass of one chunk (8K rows at most) is one group and does not overlap. A pause stops all
+  devices: the waiting loops (`await_parcel`, `await_room`) and the layer loop stop when another
+  part paused (`Flow::pass_paused`), and each device goes on where it stopped.
 - *What a row keeps* between layers lies in VRAM the slots lend for the pass, in **chunks** of up to
   sixteen micro-batches or 8192 rows (`chunk_rows`), each buffer of a chunk in one range and one
   piece of the loan: the residual streams (40 KiB a row on Flash-Next), the layer's MoE output (the
