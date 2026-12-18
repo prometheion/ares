@@ -801,6 +801,19 @@ mod tests {
         assert_eq!(thousands(512), "512");
     }
 
+    /// A `--ubatch-size` above what the devices would give asks for the width of the
+    /// micro-batches of a prompt read layer by layer, whose scratch the expert slots lend for
+    /// the pass (#409): the outlook keeps the own scratch at the device default, as a load
+    /// does, and reports the same slots, context and shares as without the flag.
+    #[test]
+    fn a_large_ubatch_size_is_lent_not_kept_in_the_outlook() {
+        let machine = machine(vec![rtx_4070(0, 11.3)], false, 31);
+        let default = of(QWEN4, &machine);
+        let large = of_with(QWEN4, &machine, &LoadOptions { ubatch: Some(8192), ..options() });
+        assert_eq!(large.quant, default.quant);
+        assert_eq!(large.quants, default.quants);
+    }
+
     /// The outlook plans the pooled keys a load serves: with no `--keys`, those of
     /// `plan::served_keys`, and f16 keys spare VRAM for experts against f32 (#333).
     #[test]

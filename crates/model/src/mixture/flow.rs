@@ -159,6 +159,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// each part keeps of a row, the picks of a row, and the loan of the pass that runs or
     /// ran last.
     pub(super) pass_rows: u32,
+    /// The most rows of a micro-batch of a pass: the parts' own rows, or more where the
+    /// expert slots lend the scratch of wider micro-batches for the pass (#409).
+    pub(super) pass_micro: u32,
     pub(super) pass_sizes: Vec<PassSizes>,
     pub(super) top_k: u32,
     pub(super) pass: Mutex<Option<PassLoan>>,
@@ -335,6 +338,7 @@ impl<B: MixtureGpu> Flow<B> {
             on_loan: AtomicBool::new(false),
             drafter_lent: AtomicBool::new(false),
             pass_rows: 0,
+            pass_micro: own_rows,
             pass_sizes: Vec::new(),
             top_k,
             pass: Mutex::new(None),
