@@ -1582,6 +1582,45 @@ fn a_cancelled_request_gives_its_paused_step_up() {
     e.consistent();
 }
 
+/// The owner measures after a request whose step was paused ended: the first step that
+/// measures gives the paused step up, and the record that said so stays the only one. The
+/// steps of the next request give nothing up.
+#[test]
+fn the_steps_that_measure_give_up_a_paused_step_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rng = Rng(16);
+    let long = rng.prompt(240);
+    let shape = |c: &mut SyntheticConfig| c.own_rows = 16;
+    let model = model(Some(CHECKPOINT), shape);
+    let measured = Arc::new(AtomicBool::new(false));
+    let gave_up_after = Arc::new(AtomicBool::new(false));
+    let (after, gave) = (measured.clone(), gave_up_after.clone());
+    let e = engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 1000).with_delay(Duration::from_millis(1)).with_observer(move |view| {
+            if after.load(Ordering::SeqCst) && view.gives_up_paused() {
+                gave.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    let handle = start(&e.rt, request(&long, Some(20))).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while e.snapshot().counters.steps_paused < 3 {
+        assert!(Instant::now() < deadline, "the step never paused");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    e.rt.cancel(handle.id);
+    assert_eq!(handle.finish().finish, ares_api::FinishReason::Cancelled);
+    e.rt.measure_prices().expect("the steps that measure run");
+    measured.store(true, Ordering::SeqCst);
+    let again = e.ask(&long, 20);
+    assert_eq!(again.run.text, fresh_run(shape, &long, 20).text);
+    assert!(
+        !gave_up_after.load(Ordering::SeqCst),
+        "a step after the measurement gave up a paused step that the measurement gave up"
+    );
+    e.consistent();
+}
+
 /// Two turns of a conversation: a prompt of 220 rows, then the prompt with the start of the
 /// reply and more, which parts from the reply before its end (as a stop string cuts a reply
 /// that the client then sends without it), so the end state lies behind the shared cells.

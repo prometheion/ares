@@ -227,6 +227,8 @@ impl Conductor {
                 .expect("room for the rows");
             writer.asked(self.asked);
             if first {
+                // This record says it for a request that ended paused: the next does not.
+                self.give_up = false;
                 writer.give_up_paused();
             }
             // A window of one row is certain, as it is in a round.
