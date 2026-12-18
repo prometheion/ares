@@ -409,9 +409,10 @@ What is read:
   byte order mark is dropped.
 - **A PDF.** The text of its pages, in the order of the pages with a blank line between pages, as the
   file's text operators place it: lines and words are as the file has them, and tables and columns are
-  not laid out again. A PDF is known by its media type (`application/pdf`) or its first bytes
-  (`%PDF-`), never by its name (text that carries a `.pdf` name is read as text). Pictures in a PDF are
-  not read.
+  not laid out again. A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its
+  content may inflate to at most 16 MiB together. A PDF is known by its media type
+  (`application/pdf`) or its first bytes (`%PDF-`), never by its name (text that carries a `.pdf`
+  name is read as text). Pictures in a PDF are not read.
 
 Refused with a 400 that names the part:
 

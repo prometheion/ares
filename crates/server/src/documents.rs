@@ -114,6 +114,14 @@ const PDF_MEDIA_TYPE: &str = "application/pdf";
 /// What a PDF begins with.
 const PDF_MAGIC: &[u8] = b"%PDF-";
 
+/// The most pages a PDF may have.
+const MAX_PDF_PAGES: usize = 4096;
+/// The most text bytes one PDF may give.
+const MAX_PDF_TEXT: usize = 4 << 20;
+/// The most bytes one PDF may decompress from its streams while loading and
+/// from its pages together.
+const MAX_PDF_DECOMPRESSED: usize = 4 * MAX_PDF_TEXT;
+
 /// The text of the pages of a PDF, in the order of the pages, the text of a
 /// page apart from the one of the next by a blank line. Why not, as a message
 /// for the client, when the file cannot be read, is encrypted, or has no text
@@ -121,30 +129,88 @@ const PDF_MAGIC: &[u8] = b"%PDF-";
 ///
 /// The text is what the pages show with their fonts' own encodings: lines come
 /// out as the file's text operators place them, and tables and columns are not
-/// laid out again. The crate's reader stops a stream that inflates beyond
-/// 256 MiB. A parser meets untrusted bytes here, so a panic inside it is a
-/// refusal of the document, not a lost request.
+/// laid out again. A PDF is refused when it has more than [`MAX_PDF_PAGES`]
+/// pages, its text is longer than [`MAX_PDF_TEXT`] bytes, or its streams
+/// inflate past [`MAX_PDF_DECOMPRESSED`] bytes. A parser meets untrusted
+/// bytes here, so a panic inside it is a refusal of the document, not a lost
+/// request.
 fn pdf_text(bytes: &[u8]) -> Result<String, String> {
     let unreadable = |why: &dyn std::fmt::Display| {
         format!("the PDF cannot be read ({why}); send the text of the document instead")
     };
+    let too_decompressed = || {
+        format!(
+            "the content of the PDF is longer than {MAX_PDF_DECOMPRESSED} bytes when \
+             decompressed; send less of it instead"
+        )
+    };
     let read = std::panic::catch_unwind(|| {
-        let document = lopdf::Document::load_mem(bytes).map_err(|e| match e {
-            lopdf::Error::Decryption(_) | lopdf::Error::InvalidPassword => {
-                "a PDF with a password is not read".to_owned()
-            }
-            other => unreadable(&other),
-        })?;
+        let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_PDF_DECOMPRESSED);
+        let document =
+            lopdf::Document::load_mem_with_options(bytes, options).map_err(|e| match e {
+                lopdf::Error::Decryption(_) | lopdf::Error::InvalidPassword => {
+                    "a PDF with a password is not read".to_owned()
+                }
+                lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                    ..
+                }) => too_decompressed(),
+                other => unreadable(&other),
+            })?;
         if document.is_encrypted() {
             return Err("a PDF with a password is not read".to_owned());
         }
+        let page_numbers = document.get_pages();
+        if page_numbers.len() > MAX_PDF_PAGES {
+            return Err(format!(
+                "the PDF has {} pages, more than the {MAX_PDF_PAGES} this server reads; send \
+                 the text of the document instead",
+                page_numbers.len()
+            ));
+        }
         let mut pages = Vec::new();
         let mut failed = 0usize;
-        for number in document.get_pages().keys() {
+        let mut total = 0usize;
+        let mut decompressed = 0usize;
+        for (number, page_id) in &page_numbers {
+            let left = MAX_PDF_DECOMPRESSED.saturating_sub(decompressed);
+            if left == 0 {
+                return Err(too_decompressed());
+            }
+            // Measure the page's decompressed content first, reserving the
+            // rest of the budget for extracting it below. The measurement is
+            // capped at half the remaining budget so a single bomb page cannot
+            // spend it all before it is refused.
+            let size = match document.get_page_content_with_limit(*page_id, left / 2) {
+                Ok(content) => content.len(),
+                Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                    ..
+                })) => return Err(too_decompressed()),
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            let charge = size.saturating_mul(2);
+            if charge > left {
+                return Err(too_decompressed());
+            }
+            decompressed += charge;
             let mut page = String::new();
-            for chunk in document.extract_text_chunks(&[*number]) {
+            for chunk in document.extract_text_chunks_with_limit(&[*number], left - size) {
                 match chunk {
-                    Ok(text) => page.push_str(&text),
+                    Ok(text) => {
+                        total = total.saturating_add(text.len());
+                        if total > MAX_PDF_TEXT {
+                            return Err(format!(
+                                "the text of the PDF is longer than {MAX_PDF_TEXT} bytes; send \
+                                 less of it instead"
+                            ));
+                        }
+                        page.push_str(&text);
+                    }
+                    Err(lopdf::Error::Decompress(
+                        lopdf::DecompressError::MemoryLimitExceeded { .. },
+                    )) => return Err(too_decompressed()),
                     Err(_) => failed += 1,
                 }
             }
@@ -339,6 +405,62 @@ mod tests {
         bytes
     }
 
+    /// A PDF with one page for each of `contents`, each page's content stream
+    /// being the one given.
+    fn pdf_with_streams(contents: Vec<lopdf::Stream>) -> Vec<u8> {
+        use lopdf::{Document, Object, dictionary};
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier",
+        });
+        let resources = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font },
+        });
+        let mut kids = Vec::new();
+        for stream in contents {
+            let content = document.add_object(stream);
+            kids.push(
+                document
+                    .add_object(dictionary! {
+                        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+                    })
+                    .into(),
+            );
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+                "Resources" => resources,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn compressed_stream(content: Vec<u8>) -> lopdf::Stream {
+        let mut stream = lopdf::Stream::new(lopdf::dictionary! {}, content);
+        stream.compress().unwrap();
+        stream
+    }
+
+    fn text_stream(text: &str) -> lopdf::Stream {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Object, Stream, dictionary};
+        let operations = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tj", vec![Object::string_literal(text)]),
+            Operation::new("ET", vec![]),
+        ];
+        Stream::new(dictionary! {}, Content { operations }.encode().unwrap())
+    }
+
     #[test]
     fn the_text_of_a_pdf_is_read_page_by_page() {
         let bytes = pdf(&[Some(&["First page", "second line"]), None, Some(&["Third page"])]);
@@ -401,6 +523,40 @@ mod tests {
         assert!(locked.contains("password"), "{locked}");
         let sniffed = refused(None, &data("application/octet-stream", b"%PDF-1.4 ..."));
         assert!(sniffed.contains("the PDF cannot be read"), "{sniffed}");
+    }
+
+    #[test]
+    fn a_pdf_with_too_much_text_is_refused() {
+        let long = "x".repeat(MAX_PDF_TEXT + 1);
+        let bytes = pdf(&[Some(&[long.as_str()])]);
+        let said = refused(None, &data("application/pdf", &bytes));
+        assert!(said.contains("longer than"), "{said}");
+        assert!(said.starts_with("messages[0].content[1].file: "), "{said}");
+    }
+
+    #[test]
+    fn a_pdf_with_too_many_pages_is_refused() {
+        let pages: Vec<Option<&[&str]>> = vec![None; MAX_PDF_PAGES + 1];
+        let bytes = pdf(&pages);
+        let said = refused(None, &data("application/pdf", &bytes));
+        assert!(said.contains("4097 pages") && said.contains("4096"), "{said}");
+    }
+
+    #[test]
+    fn a_pdf_that_inflates_too_much_is_refused_before_the_next_page() {
+        let bomb = compressed_stream(vec![b' '; MAX_PDF_DECOMPRESSED + 1]);
+        let bytes = pdf_with_streams(vec![bomb, text_stream("after the bomb")]);
+        let said = refused(None, &data("application/pdf", &bytes));
+        assert!(said.contains("when decompressed"), "{said}");
+    }
+
+    #[test]
+    fn decompressed_content_is_bounded_across_pages() {
+        let first = compressed_stream(vec![b' '; MAX_PDF_DECOMPRESSED / 2 - 64]);
+        let second = text_stream(&"x".repeat(500));
+        let bytes = pdf_with_streams(vec![first, second]);
+        let said = refused(None, &data("application/pdf", &bytes));
+        assert!(said.contains("when decompressed"), "{said}");
     }
 
     #[test]

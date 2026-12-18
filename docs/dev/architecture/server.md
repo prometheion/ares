@@ -436,9 +436,11 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the 0.8B.
   header naming the file, a closing line, and a blank line on either side.
 - A PDF is recognised by its media type or first bytes, never by name, and read by `lopdf` (MIT)
   in the request's thread: the text of each page as its text operators give it, pages separated
-  by a blank line.
+  by a blank line. A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its
+  streams inflate to at most 16 MiB while loading and on its pages together.
 - Refused by name: a PDF with a password, one that does not parse, one without a text layer (no
-  character recognition), a parser panic (caught), a document at a URL or by file id.
+  character recognition), one past the page or text bound, a parser panic (caught), a document
+  at a URL or by file id.
 
 ## Several models
 
