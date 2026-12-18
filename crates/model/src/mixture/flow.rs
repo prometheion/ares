@@ -257,15 +257,19 @@ impl<B: MixtureGpu> Exit<B> {
 }
 
 thread_local! {
-    /// How many feed locks this thread holds through [`Flow::lock_feed`].
-    static FEED_LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The flows whose feed locks this thread holds through [`Flow::lock_feed`], by the
+    /// address of each flow: a thread may hold two flows' locks at once (a test or tool with
+    /// two sessions), but taking the same flow's lock again would wait for itself (#374).
+    static FEED_LOCKS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The feed lock held, which remembers on the thread whether it holds the lock: a thread
-/// that took it again would wait for itself forever (`std::sync::Mutex` is not reentrant;
+/// The feed lock held, which remembers on the thread which flow it is: a thread that took the
+/// same flow's lock again would wait for itself forever (`std::sync::Mutex` is not reentrant;
 /// #374). Derefs to the [`Feed`] the guard keeps.
 pub(super) struct FeedGuard<'a, B: MixtureGpu = Cuda> {
     feed: MutexGuard<'a, Feed<B>>,
+    flow: usize,
 }
 
 impl<B: MixtureGpu> std::ops::Deref for FeedGuard<'_, B> {
@@ -284,7 +288,12 @@ impl<B: MixtureGpu> std::ops::DerefMut for FeedGuard<'_, B> {
 
 impl<B: MixtureGpu> Drop for FeedGuard<'_, B> {
     fn drop(&mut self) {
-        FEED_LOCKS.with(|locks| locks.set(locks.get().saturating_sub(1)));
+        FEED_LOCKS.with(|locks| {
+            let mut locks = locks.borrow_mut();
+            if let Some(at) = locks.iter().rposition(|&flow| flow == self.flow) {
+                locks.swap_remove(at);
+            }
+        });
     }
 }
 
@@ -376,15 +385,25 @@ impl<B: MixtureGpu> Flow<B> {
 
     /// The store, once no other thread holds it: for work that needs it. The threads
     /// that only serve it ([`Flow::pump`]) leave it to this one meanwhile.
+    ///
+    /// A thread that already holds this flow's feed lock fails with a clear message instead
+    /// of waiting for itself (#374), in release builds too: `std::sync::Mutex` is not
+    /// reentrant, and a try-lock on the held mutex returns an error rather than hanging.
     pub(super) fn lock_feed(&self) -> FeedGuard<'_, B> {
-        let held = FEED_LOCKS.with(|locks| locks.get());
-        debug_assert_eq!(
-            held, 0,
-            "the feed lock is taken again on the thread that holds it: it would wait for itself"
-        );
+        let flow = std::ptr::from_ref(self) as usize;
+        let held = FEED_LOCKS.with(|locks| locks.borrow().contains(&flow));
+        if held {
+            match self.feed.try_lock_for_reentry() {
+                Err(error) => panic!(
+                    "the feed lock of this flow is taken again on the thread that holds it: \
+                     {error}"
+                ),
+                Ok(_) => unreachable!("this thread holds the feed lock of this flow"),
+            }
+        }
         let feed = self.feed.lock();
-        FEED_LOCKS.with(|locks| locks.set(held + 1));
-        FeedGuard { feed }
+        FEED_LOCKS.with(|locks| locks.borrow_mut().push(flow));
+        FeedGuard { feed, flow }
     }
 
     /// The tier of experts in RAM follows `allowance`, the bytes it may hold.
