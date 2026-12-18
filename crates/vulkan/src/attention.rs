@@ -587,7 +587,8 @@ impl AttentionKernels {
                 .ptr(st_acc)
                 .ptr(st_lse)
                 .u64(geo.config())
-                .f32(scale * std::f32::consts::LOG2_E);
+                .f32(scale * std::f32::consts::LOG2_E)
+                .u32(*count as u32);
             // SAFETY: the caller's contract.
             unsafe { function.launch(stream, grid_1d(*count as u32, limit[0]), args)? };
         }

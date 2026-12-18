@@ -22,6 +22,9 @@ shared float peak[8];
 
 void main() {
     const uint row = uint(ares_group());
+    if (row >= pc.n_rows) {
+        return;
+    }
     const uint chunks = pc.n_in >> 2;
     const uint64_t first = uint64_t(row) * pc.n_in;
     float m = 0.0;
