@@ -267,12 +267,15 @@ again). The same replay passes, all 50 turns, exit 0:
 
 | Run | Settings | Ready | Turns wall | Prompt | Cached tokens | Last prompt | Load start / end |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| fix-r2 | 2 cards tensor, `--ram 12G --context 131072 --parallel 1`, GDB | 44.1 s | 251.97 s | 202.2 s | 1,796,732 | 75,976 | 12.42 / 15.64 |
+| fix-r2 | 2 cards tensor, `--ram 12G --context 131072 --parallel 1`, GDB=1 | 44.1 s | 251.97 s | 202.2 s | 1,796,732 | 75,976 | 12.42 / 15.64 |
 | fix-r2p4 | 2 cards tensor, same, `--parallel 4` | 52.9 s | 199.15 s | 150.3 s | 1,796,021 | 76,101 | 5.19 / 5.06 |
 | fix-r1b | 1 card, DFlash2, `--ram 8G --context 98304 --parallel 1 --draft-device head` | 49.3 s | 1189.2 s | 959.3 s | 1,791,756 | 75,838 | 13.85 / 7.57 |
 
-`fix-r1b` ran beside the lane's host checks in its first half (load up to 16) and read 154 MB of
-prompt-cache pages back from the SSD; the two-card runs read none. `--draft-device head` is where
+`GDB=1` in `fix-r2` marks the server run under `gdb`; when the replay stood still its harness
+interrupted the server and gdb printed every thread's stack. The other two runs ran the server
+directly (`GDB=0`). `fix-r1b` ran beside the lane's host checks in its first half (load up to 16)
+and read 154 MB of prompt-cache pages back from the SSD; the two-card runs read none.
+`--draft-device head` is where
 the first load's own measurement leaves the drafter on this setup and skips its 409 s trial. The
 new GPU test `qwen4exp_runtime::the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram`
 hangs on main after the weighing line and passed in 1.14 s on the branch; the existing RAM-tier
