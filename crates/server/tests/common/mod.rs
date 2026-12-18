@@ -166,6 +166,10 @@ struct Book {
     devices_lost: bool,
     /// Whether `mock` reads images.
     images: bool,
+    /// How many tokens `tokenize` answers, when set.
+    token_count: Option<usize>,
+    /// How many bytes `pieces` answers together, when set.
+    piece_bytes: Option<usize>,
 }
 
 /// The part of the engine its threads share with the test.
@@ -333,6 +337,17 @@ impl MockEngine {
         self.shared.book.lock().unwrap().images = true;
     }
 
+    /// Makes `tokenize` answer `count` tokens.
+    pub fn set_tokenize(&self, count: usize) {
+        self.shared.record(|book| book.token_count = Some(count));
+    }
+
+    /// Makes `pieces` answer pieces that together have `bytes` bytes, split
+    /// over the tokens asked for.
+    pub fn set_pieces(&self, bytes: usize) {
+        self.shared.record(|book| book.piece_bytes = Some(bytes));
+    }
+
     /// Breaks the engine: it reports `why` as its failure.
     pub fn set_failure(&self, why: &str) {
         self.shared.book.lock().unwrap().failure = Some(why.to_owned());
@@ -373,6 +388,33 @@ impl Engine for MockEngine {
             return Err(EngineError::ModelNotFound(model.to_owned()));
         }
         Ok(tokens(prompt))
+    }
+
+    fn tokenize(&self, model: &str, _prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
+        let count = self.shared.book.lock().unwrap().token_count;
+        let Some(count) = count else {
+            return Err(EngineError::Unsupported("the scripted engine does not tokenize".into()));
+        };
+        if model != "mock" {
+            return Err(EngineError::ModelNotFound(model.to_owned()));
+        }
+        Ok(vec![0; count])
+    }
+
+    fn pieces(&self, model: &str, tokens: &[u32]) -> Result<Vec<Vec<u8>>, EngineError> {
+        let bytes = self.shared.book.lock().unwrap().piece_bytes;
+        let Some(bytes) = bytes else {
+            return Err(EngineError::Unsupported("the scripted engine does not detokenize".into()));
+        };
+        if model != "mock" {
+            return Err(EngineError::ModelNotFound(model.to_owned()));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let each = bytes / tokens.len();
+        let rest = bytes % tokens.len();
+        Ok((0..tokens.len()).map(|i| vec![b'a'; each + usize::from(i < rest)]).collect())
     }
 
     fn submit(&self, request: GenerateRequest, events: EventSink) -> Result<(), EngineError> {

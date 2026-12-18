@@ -240,6 +240,29 @@ async fn unloaded(app: &App, name: &str, router: bool) -> Result<Json, ApiError>
     Ok(body)
 }
 
+/// The most tokens `/tokenize` may return and `/detokenize` may take.
+const MAX_TOKENS: usize = 1_000_000;
+/// The most bytes of pieces `/tokenize` may return and `/detokenize` may write.
+const MAX_TEXT_BYTES: usize = 16 << 20;
+
+fn check_token_count(count: usize) -> Result<(), ApiError> {
+    if count > MAX_TOKENS {
+        return Err(ApiError::invalid(format!(
+            "{count} tokens are more than the {MAX_TOKENS} this route serves"
+        )));
+    }
+    Ok(())
+}
+
+fn check_text_bytes(bytes: usize) -> Result<(), ApiError> {
+    if bytes > MAX_TEXT_BYTES {
+        return Err(ApiError::invalid(format!(
+            "{bytes} bytes are more than the {MAX_TEXT_BYTES} this route serves"
+        )));
+    }
+    Ok(())
+}
+
 /// `POST /tokenize`.
 pub(crate) async fn tokenize(State(app): State<App>, request: Request) -> Response {
     match try_tokenize(app, request).await {
@@ -272,12 +295,26 @@ async fn try_tokenize(app: App, request: Request) -> Result<Response, ApiError> 
         text_prompt(&app, members).await?
     };
     let engine = lease.engine().clone();
-    let tokens = blocking(move || {
-        let tokens = engine.tokenize(&model, &prompt)?;
-        let pieces = if with_pieces { Some(engine.pieces(&model, &tokens)?) } else { None };
-        Ok((tokens, pieces))
-    });
-    let (tokens, pieces) = tokens.await.map_err(|e| ApiError::from_engine(&**lease.engine(), e))?;
+    let token_model = model.clone();
+    let tokens = blocking(move || engine.tokenize(&token_model, &prompt))
+        .await
+        .map_err(|e| ApiError::from_engine(&**lease.engine(), e))?;
+    check_token_count(tokens.len())?;
+    let pieces = if with_pieces {
+        let engine = lease.engine().clone();
+        let piece_model = model.clone();
+        let ids = tokens.clone();
+        let pieces = blocking(move || engine.pieces(&piece_model, &ids))
+            .await
+            .map_err(|e| ApiError::from_engine(&**lease.engine(), e))?;
+        let bytes = pieces.iter().map(Vec::len).try_fold(0usize, |sum, n| {
+            sum.checked_add(n).ok_or_else(|| ApiError::invalid("the pieces are too large"))
+        })?;
+        check_text_bytes(bytes)?;
+        Some(pieces)
+    } else {
+        None
+    };
     let tokens: Vec<Json> = match pieces {
         None => tokens.into_iter().map(Json::from).collect(),
         Some(pieces) => tokens
@@ -355,14 +392,17 @@ async fn try_detokenize(app: App, request: Request) -> Result<Response, ApiError
     let fields = Fields(members);
     let wrong = || ApiError::invalid_param("tokens", "tokens must be an array of token ids");
     let tokens: Vec<u32> = match fields.get("tokens") {
-        Some(Json::Array(items)) => items
-            .iter()
-            .map(|item| match item {
-                Json::Int(id) => u32::try_from(*id).map_err(|_| wrong()),
-                Json::Uint(id) => u32::try_from(*id).map_err(|_| wrong()),
-                _ => Err(wrong()),
-            })
-            .collect::<Result<_, _>>()?,
+        Some(Json::Array(items)) => {
+            check_token_count(items.len())?;
+            items
+                .iter()
+                .map(|item| match item {
+                    Json::Int(id) => u32::try_from(*id).map_err(|_| wrong()),
+                    Json::Uint(id) => u32::try_from(*id).map_err(|_| wrong()),
+                    _ => Err(wrong()),
+                })
+                .collect::<Result<_, _>>()?
+        }
         Some(_) => return Err(wrong()),
         None => return Err(ApiError::invalid_param("tokens", "tokens is required")),
     };
@@ -371,6 +411,10 @@ async fn try_detokenize(app: App, request: Request) -> Result<Response, ApiError
     let pieces = blocking(move || engine.pieces(&model, &tokens))
         .await
         .map_err(|e| ApiError::from_engine(&**lease.engine(), e))?;
+    let bytes = pieces.iter().map(Vec::len).try_fold(0usize, |sum, n| {
+        sum.checked_add(n).ok_or_else(|| ApiError::invalid("the pieces are too large"))
+    })?;
+    check_text_bytes(bytes)?;
     let content = String::from_utf8_lossy(&pieces.concat()).into_owned();
     Ok(json_body(&Json::object([("content", content.into())])))
 }
@@ -419,5 +463,20 @@ fn refuse_others(members: &[(String, Json)], known: &[&str]) -> Result<(), ApiEr
             format!("'{key}' is not a member of this request: it has {}", known.join(", ")),
         )),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_and_text_limits_are_enforced_at_the_bound() {
+        assert!(check_token_count(MAX_TOKENS).is_ok());
+        let error = check_token_count(MAX_TOKENS + 1).unwrap_err();
+        assert!(error.message.contains("1000000"), "{}", error.message);
+        assert!(check_text_bytes(MAX_TEXT_BYTES).is_ok());
+        let error = check_text_bytes(MAX_TEXT_BYTES + 1).unwrap_err();
+        assert!(error.message.contains("16777216"), "{}", error.message);
     }
 }

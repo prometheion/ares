@@ -334,7 +334,9 @@ prompt through the template, with the model's settings and the request's thinkin
 `/v1/chat/completions/input_tokens` counts them). `with_pieces` adds each token's text: a string
 where its bytes are whole characters, else the bytes (llama.cpp's shape).
 
-**`POST /detokenize`** takes `tokens` and gives the text they write in a reply.
+**`POST /detokenize`** takes `tokens` and gives the text they write in a reply. Both routes
+serve at most 1,000,000 tokens and 16 MiB of text or pieces in one request, and refuse more
+with a 400.
 
 - A control token (`<|im_end|>`) writes nothing in either, as in a reply; llama-server writes its
   text.
