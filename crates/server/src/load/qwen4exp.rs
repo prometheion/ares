@@ -254,23 +254,10 @@ impl Pipeline for MixtureLoad<'_> {
             )
             .map_err(model_error)?,
         };
-        // `--split layer --shares`: each device's share of the layers (#413).
-        let bounds = match &options.shares {
-            Some(shares) => {
-                Some(layer_bounds(config.n_layer, devices.len(), shares).ok_or_else(|| {
-                    refuse(format!(
-                        "--shares: name one positive share per device ({} devices), each with a \
-                         layer of the {}",
-                        devices.len(),
-                        config.n_layer
-                    ))
-                })?)
-            }
-            None => None,
-        };
+        let bounds = shares_bounds(options, config.n_layer, devices.len())?;
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
-        let planning = Planning::<D::Gpu> {
+        let mut planning = Planning::<D::Gpu> {
             options,
             site,
             asked: &asked,
@@ -285,6 +272,11 @@ impl Pipeline for MixtureLoad<'_> {
         // Context: tokens of state for all sequences together, then the rows of
         // the steps, then the placement for both.
         let context = planning.context(&config, spread)?;
+        // The bounds of a split by layers the first placement measured hold for the rest of
+        // the load, as its split does: every later placement and the model take them.
+        if let Some(bounds) = context.bounds.clone() {
+            planning.bounds = Some(bounds);
+        }
         let (pages, near) = (context.pages, (context.near, context.far_copies, context.mtp_window));
         let longest = context.tokens.min(config.n_ctx as u32);
         let (spread, max_rows, pass_rows) =
@@ -884,6 +876,9 @@ struct Context {
     why: String,
     /// The spread with the split a trial placement measured pinned.
     spread: Spread,
+    /// The bounds of a split by layers the trial placement measured (`Placement::layers`),
+    /// to pin for the later placements; `None` where none were measured.
+    bounds: Option<Vec<usize>>,
 }
 
 /// The near pages of K and V and the copies of far blocks a load keeps in VRAM
@@ -919,8 +914,9 @@ struct Planning<'a, B: MixtureGpu> {
     asked: &'a Asked,
     held: &'a [Held],
     devices: &'a [B::Device],
-    /// The first layer of every device and the number of layers (`--split layer --shares`),
-    /// or `None` for the split the placement chooses.
+    /// The first layer of every device and the number of layers: `--split layer --shares`'s,
+    /// or after the first placement the ones it measured ([`Context::bounds`]); `None` for the
+    /// split the placement chooses.
     bounds: Option<Vec<usize>>,
     own_rows: u32,
     model_context: u32,
@@ -1024,6 +1020,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let (placement, page_bytes) =
             place::<B>(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
         log_trial(&placement, self.held);
+        log_layer_bounds(&placement);
         let spread = pinned(spread, &placement);
         // The pools of the trial are slots again.
         let pages_of_trial = u64::from(plan::pool_pages(trial, parallel));
@@ -1224,6 +1221,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             far_page,
             why: plan.why(),
             spread,
+            bounds: placement.layers.as_ref().map(|trial| trial.bounds.clone()),
         })
     }
 
@@ -1743,8 +1741,9 @@ pub(crate) struct Outlook {
 
 /// What a load with `options` would do with the model of `gguf` on `devices` (CUDA devices, of
 /// which two can write each other's memory or not: `peers`), by the same placement and the same
-/// rule for the context, with `drafter_bytes` for the drafters. Nothing is measured: where a load
-/// measures how two devices share the layers, a nominal choice stands in.
+/// rule for the context, with `drafter_bytes` for the drafters, and the layers where `--split
+/// layer --shares` puts them. Nothing is measured: where a load measures how two devices share
+/// the layers or where a split by layers puts its bounds, a nominal choice stands in.
 pub(super) fn outlook(
     gguf: &Gguf,
     options: &LoadOptions,
@@ -1801,6 +1800,8 @@ pub(super) fn outlook(
         None => step_rows_for(&config, &total, &base).map_err(failed)?,
     };
     let base = Options { max_rows: rows, own_rows: rows, ..base };
+    // `--split layer --shares` places the layers as a load does.
+    let bounds = shares_bounds(options, config.n_layer, devices.len())?;
     let place = |opts: &Options| {
         // Two devices share every layer by default where they reach each other's memory, and
         // through host memory, or more devices, where `--split tensor` asks for it.
@@ -1810,7 +1811,7 @@ pub(super) fn outlook(
             Some(SplitKind::Tensor) => Some(route),
             _ => peers.then_some(route).filter(|_| devices.len() == 2),
         };
-        place_for(gguf, &config, opts, &memory, shared, faster).map_err(failed)
+        place_for(gguf, &config, opts, &memory, shared, bounds.as_deref(), faster).map_err(failed)
     };
 
     let trial_tokens = TRIAL_CONTEXT.min(model_context);
@@ -1897,10 +1898,9 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Resul
     Asked::read(gguf, &config, &options, promised).map(drop)
 }
 
-/// The plan's line of the split: where the layers go.
 /// What the load measured of the bounds of a split by layers, when it measured them
-/// (`roles.rs`): the splits it timed with the time of a step of the model's rows, the one it
-/// kept, and where the measurement is kept for the next load.
+/// (`roles.rs`): the splits it timed with the time of a step of the model's rows, those that
+/// do not fit, the one it kept, and where the measurement is kept for the next load.
 fn log_layer_bounds(placement: &Placement) {
     let Some(trial) = &placement.layers else { return };
     let words =
@@ -1922,9 +1922,14 @@ fn log_layer_bounds(placement: &Placement) {
                     format!("{}: {ms:.1} ms", words(bounds))
                 })
                 .collect();
+            let refused: String = trial
+                .refused
+                .iter()
+                .map(|(bounds, why)| format!("; {} does not fit: {why}", words(bounds)))
+                .collect();
             tracing::info!(
                 "plan: the bounds of the split by layers {kept}, measured now in {:.1} s ({}): \
-                 a step of the model's rows takes {}",
+                 a step of the model's rows takes {}{refused}",
                 trial.took.as_secs_f64(),
                 match memory {
                     RoleMemory::Written(path) => format!("kept in {}", path.display()),
@@ -1937,8 +1942,27 @@ fn log_layer_bounds(placement: &Placement) {
     }
 }
 
+/// The bounds of the split by layers `--split layer --shares` names (#413): each of the
+/// `devices` devices its share of the `layers` layers. `None` without both.
+fn shares_bounds(
+    options: &LoadOptions,
+    layers: usize,
+    devices: usize,
+) -> Result<Option<Vec<usize>>, LoadError> {
+    let Some(shares) = options.shares.as_ref().filter(|_| options.split == Some(SplitKind::Layer))
+    else {
+        return Ok(None);
+    };
+    layer_bounds(layers, devices, shares).map(Some).ok_or_else(|| {
+        refuse(format!(
+            "--shares: name one positive share per device ({devices} devices), each with a layer \
+             of the {layers}"
+        ))
+    })
+}
+
+/// The plan's line of the split: where the layers go.
 fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
-    log_layer_bounds(placement);
     tracing::info!(
         event = "load_plan",
         split = if placement.tensor.is_some() { "tensor" } else { "layer" },

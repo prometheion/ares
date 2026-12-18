@@ -815,4 +815,28 @@ mod tests {
         let (f16, f32) = (keys(Some(KeyFormat::F16)), keys(Some(KeyFormat::F32)));
         assert!(share(&f16) > share(&f32), "{} against {}", share(&f16), share(&f32));
     }
+
+    /// The outlook of a mixture under `--split layer --shares` places the layers at the bounds
+    /// the shares name, as the load does (#413): other shares give another plan, and shares
+    /// that are not one a device are refused as the load refuses them.
+    #[test]
+    fn the_outlook_of_a_layer_split_takes_the_shares() {
+        use crate::plan::SplitKind;
+        let machine = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], false, 31);
+        let shares = |shares: &[f64]| {
+            let asked = LoadOptions {
+                split: Some(SplitKind::Layer),
+                shares: Some(shares.to_vec()),
+                ..options()
+            };
+            of_with(QWEN4, &machine, &asked)
+        };
+        let (even, uneven) = (shares(&[0.5, 0.5]), shares(&[0.9, 0.1]));
+        assert_ne!(even.quants, uneven.quants);
+        let three = shares(&[0.5, 0.3, 0.2]);
+        let refused: Vec<&View> =
+            three.quants.iter().filter(|view| view.refused.is_some()).collect();
+        assert_eq!(refused.len(), three.quants.len(), "{three:?}");
+        assert!(refused[0].text.contains("--shares: name one positive share per device"));
+    }
 }

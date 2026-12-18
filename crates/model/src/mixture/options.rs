@@ -82,10 +82,13 @@ pub struct ModelOptions {
     pub headroom: u64,
     /// How the devices share the model.
     pub spread: Spread,
-    /// The first layer of every device and the number of layers, to place
-    /// the layers by hand; `None` lets [`Placement::plan`] decide.
+    /// The first layer of every device and the number of layers, to place the layers by hand
+    /// or as an earlier placement of the load measured them ([`Placement::layers`]); `None`
+    /// times a few splits on two or more devices (`roles.rs`) and keeps the fastest that
+    /// fits, or [`Placement::plan`]'s.
     ///
     /// [`Placement::plan`]: super::Placement::plan
+    /// [`Placement::layers`]: super::Placement::layers
     pub bounds: Option<Vec<usize>>,
     /// Free slots the store keeps per layer in VRAM; `None` for its default.
     pub reserve: Option<usize>,
@@ -130,8 +133,9 @@ pub struct ModelOptions {
     /// [`Options::max_rows`] rows.
     pub pass_rows: u32,
     /// Where the trial of the workers' roles (and under [`Spread::Trial`] of every layer
-    /// against by layers) is kept between loads, per model, cards, driver and binary
-    /// (`roles.rs`); `None` measures it at every placement.
+    /// against by layers) and the trial of the bounds of a split by layers are kept between
+    /// loads, per model, cards, driver and binary (`roles.rs`); `None` measures them at every
+    /// placement that does not pin them.
     pub roles_dir: Option<std::path::PathBuf>,
     /// For tests: the worker's thread comes late to the layers of a pass.
     pub worker_lag: Option<WorkerLag>,

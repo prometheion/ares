@@ -942,9 +942,10 @@ pub(super) fn choose<B: MixtureGpu>(
         }
         (None, Some(bounds)) => Placement::at(c, w, part, &memory, bounds)?,
         (None, None) => {
-            // The split by layers: where two cards differ, the bounds that read a prompt
+            // The split by layers: on two or more devices the bounds that read a prompt
             // fastest are measured at load (`roles::remembered_layer_bounds`), as the roles
-            // of devices that share every layer are.
+            // of devices that share every layer are. A load pins what this placement kept
+            // (`ModelOptions::bounds`) for its later placements.
             let mut placement = Placement::plan(c, w, part, &memory)?;
             if let Some(trial) = roles::remembered_layer_bounds::<B>(
                 gguf,

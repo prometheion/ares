@@ -391,18 +391,24 @@ pub fn page_parts_for(
 /// Where the model of `gguf` would go on devices that are not open, by what
 /// is known of them: their `memory`, whether two of them share every layer and
 /// how they reach each other (`shared`: the load's choice, by default where each
-/// can write the other's memory), and which is the faster. A plan by numbers: devices
-/// that share every layer are given a nominal choice, the faster one the mixer with its
-/// even share of the recurrent heads, where a load measures it.
+/// can write the other's memory), and which is the faster. Layer `bounds` given (the first
+/// layer of every device and the number of layers) place the layers there, as a load does
+/// ([`ModelOptions::bounds`]). A plan by numbers: devices that share every layer are given a
+/// nominal choice, the faster one the mixer with its even share of the recurrent heads, and a
+/// split by layers without bounds follows the devices' memory, where a load measures them.
 pub fn place_for<C: ares_gpu::PlanConfig>(
     gguf: &Gguf,
     config: &Config,
     opts: &Options,
     memory: &[DeviceMemory<C>],
     shared: Option<ares_gpu::Route>,
+    bounds: Option<&[usize]>,
     faster: usize,
 ) -> Result<Placement, OpenError> {
     let weights = Weights::load(gguf, config)?;
+    if let Some(bounds) = bounds {
+        return Ok(Placement::at(config, &weights, opts, memory, bounds)?);
+    }
     Ok(if let Some(route) = shared.filter(|_| memory.len() >= 2 && reads_fused(config, &weights)) {
         let choice = TensorChoice {
             mixer: faster.min(memory.len() - 1),
