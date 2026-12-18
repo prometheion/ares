@@ -393,47 +393,63 @@ impl<B: Backend> GpuExecutor<B> {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let mut handles = Vec::new();
-        let started: Result<(), RuntimeError> = (|| {
-            for (index, (device, stream)) in devices.into_iter().zip(streams).enumerate() {
-                let mailbox = Arc::new(Mailbox {
-                    bell: Bell::new(),
-                    job: Mutex::new(None),
-                    result: Mutex::new(DeviceResult {
-                        picks: Vec::with_capacity(max_rows as usize),
-                        ..DeviceResult::default()
-                    }),
-                    spun: AtomicU64::new(0),
-                    parked: AtomicU64::new(0),
-                });
-                let kernels = B::Kernels::load(&device)?;
-                let init = Init {
-                    index,
-                    model: model.clone(),
-                    device,
-                    stream,
-                    kernels,
-                    links: links.clone(),
-                    record: record.clone(),
-                    stage: stage.clone(),
-                    mailbox: mailbox.clone(),
-                    shared: shared.clone(),
-                    ram: ram.clone(),
-                    config: config.clone(),
-                    max_rows,
-                };
-                let ready = ready_tx.clone();
-                let thread = thread::Builder::new()
-                    .name(format!("ares-device-{index}"))
-                    .spawn(move || worker_main::<B>(init, ready))
-                    .map_err(|e| {
-                        RuntimeError::Thread(format!("cannot start a device thread: {e}"))
-                    })?;
-                handles.push(Handle { mailbox, thread: Some(thread) });
-            }
-            Ok(())
-        })();
+        let mut start_failure = None;
+        for (index, (device, stream)) in devices.into_iter().zip(streams).enumerate() {
+            let mailbox = Arc::new(Mailbox {
+                bell: Bell::new(),
+                job: Mutex::new(None),
+                result: Mutex::new(DeviceResult {
+                    picks: Vec::with_capacity(max_rows as usize),
+                    ..DeviceResult::default()
+                }),
+                spun: AtomicU64::new(0),
+                parked: AtomicU64::new(0),
+            });
+            let kernels = match B::Kernels::load(&device) {
+                Ok(kernels) => kernels,
+                Err(error) => {
+                    start_failure = Some((index, error.into()));
+                    break;
+                }
+            };
+            let init = Init {
+                index,
+                model: model.clone(),
+                device,
+                stream,
+                kernels,
+                links: links.clone(),
+                record: record.clone(),
+                stage: stage.clone(),
+                mailbox: mailbox.clone(),
+                shared: shared.clone(),
+                ram: ram.clone(),
+                config: config.clone(),
+                max_rows,
+            };
+            let ready = ready_tx.clone();
+            let thread = match thread::Builder::new()
+                .name(format!("ares-device-{index}"))
+                .spawn(move || worker_main::<B>(init, ready))
+            {
+                Ok(thread) => thread,
+                Err(error) => {
+                    start_failure = Some((
+                        index,
+                        RuntimeError::Thread(format!("cannot start a device thread: {error}")),
+                    ));
+                    break;
+                }
+            };
+            handles.push(Handle { mailbox, thread: Some(thread) });
+        }
         drop(ready_tx);
-        if let Err(error) = started {
+        if let Some((failed, error)) = start_failure {
+            // The failed device and every device whose thread was never
+            // started will not arrive at the model's opening rendezvous.
+            for part in failed..model.devices() {
+                model.abandon(part);
+            }
             shutdown_handles(&links, &mut handles);
             return Err(error);
         }
@@ -754,6 +770,12 @@ fn shutdown_handles<B: Backend>(links: &Links<B>, handles: &mut [Handle]) {
     // (If the kernels cannot be released, the bounded wait below ends
     // the shutdown all the same.)
     let _ = links.abort();
+    stop_handles(handles);
+}
+
+/// Tells every started device thread to quit and joins those that stop within
+/// [`STOP_PATIENCE`].
+fn stop_handles(handles: &mut [Handle]) {
     for handle in handles.iter() {
         *handle.mailbox.job.lock().expect("job slot") = Some(Job::Quit);
         handle.mailbox.bell.ring();
@@ -1522,5 +1544,36 @@ mod tests {
         let none = RuntimeConfig { cache_ram: 0, ..config };
         let gpu = GpuConfig::new(&none, &cached);
         assert_eq!((gpu.checkpoints, gpu.ram_limit), (0, needed));
+    }
+
+    #[test]
+    fn stopping_handles_joins_already_started_device_threads() {
+        let mailbox = Arc::new(Mailbox {
+            bell: Bell::new(),
+            job: Mutex::new(None),
+            result: Mutex::new(DeviceResult::default()),
+            spun: AtomicU64::new(0),
+            parked: AtomicU64::new(0),
+        });
+        let worker_mailbox = mailbox.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            worker_mailbox.bell.bind();
+            let mut seen = 0;
+            loop {
+                let (count, _) = worker_mailbox.bell.wait_past(seen, Duration::from_millis(1));
+                seen = count;
+                let job = worker_mailbox.job.lock().expect("job slot").take();
+                if matches!(job, Some(Job::Quit)) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+            done_tx.send(()).unwrap();
+        });
+        let mut handles = vec![Handle { mailbox, thread: Some(thread) }];
+        stop_handles(&mut handles);
+        assert!(handles[0].thread.is_none());
+        assert!(done_rx.try_recv().is_ok(), "the stopped thread finished and was joined");
     }
 }

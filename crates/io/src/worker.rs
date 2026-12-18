@@ -43,6 +43,9 @@ impl Default for Faults {
 struct Worker {
     shared: Arc<Shared>,
     ring: IoUring,
+    /// Why the ring failed for good, recorded until the worker and its ring
+    /// have been dropped and the scheduler can complete the live reads.
+    failure: Option<String>,
     /// The chunks at the device, indexed by their `user_data`.
     chunks: Vec<Option<Picked>>,
     retries: Vec<u8>,
@@ -65,6 +68,8 @@ struct PanicGuard(Arc<Shared>);
 impl Drop for PanicGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            // `worker` is declared after this guard, so unwinding drops it
+            // (and its ring) before the scheduler completes live reads.
             self.0.lock().fail("the I/O thread panicked".into(), Instant::now());
         }
     }
@@ -88,7 +93,14 @@ pub(crate) fn run(
             return;
         }
     };
-    worker.run();
+    let failure = worker.run();
+    // Drop the worker (and with it the ring) before completing reads: the
+    // kernel must be done with every submitted buffer before a completion can
+    // hand a lent buffer's memory back to its owner.
+    drop(worker);
+    if let Some(why) = failure {
+        _guard.0.lock().fail(why, Instant::now());
+    }
 }
 
 impl Worker {
@@ -125,6 +137,7 @@ impl Worker {
         Ok(Self {
             shared,
             ring,
+            failure: None,
             chunks: vec![None; depth],
             retries: vec![0; depth],
             free_slots: (0..depth as u32).rev().collect(),
@@ -138,7 +151,7 @@ impl Worker {
         })
     }
 
-    fn run(&mut self) {
+    fn run(&mut self) -> Option<String> {
         loop {
             // Announce the sleep before looking at the queues for the last
             // time (see `Shared::wake_if_sleeping`).
@@ -147,17 +160,31 @@ impl Worker {
             if self.start_chunks() {
                 break;
             }
+            if self.failure.is_some() {
+                break;
+            }
             let entered = self.ring.submit_and_wait(1);
             self.shared.sleeping.store(false, Ordering::SeqCst);
             if let Err(error) = entered {
                 match error.raw_os_error() {
                     Some(libc::EINTR | libc::EAGAIN | libc::EBUSY) => {}
-                    _ => return self.fatal(format!("io_uring_enter failed: {error}")),
+                    _ => {
+                        self.fatal(format!("io_uring_enter failed: {error}"));
+                        break;
+                    }
                 }
             }
             self.reap();
+            if self.failure.is_some() {
+                break;
+            }
         }
-        self.disarm_wake();
+        // A broken ring cannot be disarmed safely; dropping the worker cancels
+        // its requests, and the caller leaks `wake_buf` rather than touching it.
+        if self.failure.is_none() {
+            self.disarm_wake();
+        }
+        self.failure.take()
     }
 
     /// Moves what the queues allow into the submission queue. Returns true
@@ -252,7 +279,8 @@ impl Worker {
                             .is_err()
                         {
                             drop(sq);
-                            return self.fatal("the submission queue is full".into());
+                            self.fatal("the submission queue is full".into());
+                            return;
                         }
                         continue;
                     }
@@ -328,10 +356,10 @@ impl Worker {
         self.wake_buf = std::ptr::null_mut();
     }
 
-    /// The ring cannot be used any more. Queued reads fail with the reason;
-    /// chunks at the device are abandoned with their buffers leaked.
+    /// The ring cannot be used any more. The reason is handed to the
+    /// scheduler after the worker (and its ring) has been torn down.
     fn fatal(&mut self, why: String) {
-        self.shared.lock().fail(why, Instant::now());
+        self.failure.get_or_insert(why);
     }
 }
 

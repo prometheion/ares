@@ -708,6 +708,59 @@ mod tests {
         assert_eq!(out[0].data(), &[7u8; 100][..]);
     }
 
+    #[test]
+    fn waiters_wake_when_the_ring_fails_while_a_read_is_at_the_device() {
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("ares-io-fail-wake-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("data.bin");
+        std::fs::write(&path, [7u8; 4096]).unwrap();
+        for any in [false, true] {
+            let reader = Reader::open(&[&path], Config::default()).unwrap();
+            let span = reader.span(FileId(0), 0, 100).unwrap();
+            let read = Read {
+                key: 1,
+                file: FileId(0),
+                offset: 0,
+                len: 100,
+                class: Class::Demand,
+                buffer: Buffer::aligned(span.len, reader.buffer_alignment()),
+            };
+            // Put a request into the in-flight state without handing its chunk
+            // to the real ring, so the failure path can be tested alone.
+            {
+                let mut sched = reader.shared.lock();
+                sched.submit(read, Instant::now()).unwrap();
+                let _chunk = sched.take_chunk(Instant::now()).expect("one chunk started");
+            }
+            let (tx, rx) = mpsc::channel();
+            let waiter_reader = &reader;
+            std::thread::scope(|scope| {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let completion = if any {
+                        waiter_reader.wait_any(Duration::from_secs(10))
+                    } else {
+                        waiter_reader.wait(1, Duration::from_secs(10)).expect("known key")
+                    };
+                    tx.send(completion).unwrap();
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reader.shared.lock().waiters == 0 {
+                    assert!(Instant::now() < deadline, "the waiter did not park");
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                reader.shared.lock().fail("the ring failed in the test".into(), Instant::now());
+                let completion =
+                    rx.recv_timeout(Duration::from_secs(5)).expect("woken by fail").expect("done");
+                assert_eq!(completion.key, 1);
+                assert!(matches!(completion.result, Err(Error::Stopped(_))));
+                assert_eq!(completion.buffer.len(), 0, "the in-flight buffer was not returned");
+                assert!(completion.data().is_empty());
+            });
+        }
+    }
+
     /// Bytes that differ at every offset of a block.
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 7 + i / 4093) as u8).collect()

@@ -702,10 +702,12 @@ impl Sched {
         }
     }
 
-    /// The ring failed for good. Every live read completes with the reason,
-    /// and from now on nothing is accepted. A read with chunks at the device
-    /// cannot release its buffer (the kernel may still write into it), so
-    /// that buffer is leaked and a placeholder is returned in the completion.
+    /// The ring failed for good and its worker has been torn down, so the
+    /// kernel is done with every submitted buffer. Every live read completes
+    /// with the reason, and from now on nothing is accepted. A read with
+    /// chunks at the device gets a zero-length placeholder in its completion
+    /// instead of its original incompletely filled buffer (an owned allocation
+    /// is leaked; a lent handle is dropped now that its memory is safe).
     pub(crate) fn fail(&mut self, why: String, now: Instant) {
         for idx in 0..self.slab.len() as u32 {
             if self.slab[idx as usize].is_none() {
@@ -714,7 +716,13 @@ impl Sched {
             self.stop_issuing(idx);
             let req = self.req(idx);
             if req.in_flight > 0 {
-                if let Some(buffer) = req.buffer.take() {
+                if let Some(buffer) = req.buffer.take()
+                    && buffer.is_owned()
+                {
+                    // Leak an owned allocation rather than freeing it, in case
+                    // a later path left the kernel with the old pointer. A
+                    // lent buffer owns nothing: dropping its handle ends the
+                    // loan safely now that the ring has been torn down.
                     std::mem::forget(buffer);
                 }
                 req.buffer = Some(Buffer::aligned(0, 1));

@@ -1032,6 +1032,12 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
         B::open_vulkan(self, cx)
     }
+
+    fn abandon(&self, part: usize) {
+        // The parts rendezvous while they open: one that cannot be built must
+        // not leave the others waiting for it at the meeting.
+        self.meeting.fail(format!("device part {part} could not be built"));
+    }
 }
 
 impl<B: MixtureGpu> Qwen4Exp<B> {
