@@ -1109,6 +1109,16 @@ impl Cache {
         self.recurrent
     }
 
+    #[cfg(test)]
+    pub(crate) fn restore_count(&self) -> usize {
+        self.restores.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_count(&self) -> usize {
+        self.reserved.len()
+    }
+
     pub(crate) fn chain(&self, tokens: &[u64]) -> Chain {
         let mut chain = Chain::new(self.root, self.cells_per_page);
         chain.name(tokens);
