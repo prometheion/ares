@@ -347,7 +347,7 @@ impl Shared {
     }
 
     /// The limit and who holds it now, for a message ([`PinnedRam::who_holds`]).
-    pub(crate) fn who_holds(&self) -> String {
+    fn who_holds(&self) -> String {
         let books = self.books();
         format!("the limit is {}; {}", Bytes(books.limit), books.holders())
     }
@@ -716,8 +716,12 @@ impl PinnedRam {
     /// The tier of experts is a model's in the pool of the process's expert tiers: the
     /// machine divides what the tiers of all engines may hold by the pool's rule
     /// ([`crate::expert_store::divide`]), with the hot set `seat` names as the tier's floor
-    /// and its heat.
+    /// and its heat. The pool's line says who holds the limit when the tier's allowance falls
+    /// to its floor ([`PinnedRam::who_holds`], #361).
     pub fn join_pool(&self, seat: Arc<PoolSeat>) {
+        // The books keep the seat: the seat keeps them only weakly.
+        let books = Arc::downgrade(&self.shared);
+        seat.name_ram_holders(move || books.upgrade().map(|books| books.who_holds()));
         *self.shared.seat.lock().unwrap_or_else(|e| e.into_inner()) = Some(seat);
     }
 

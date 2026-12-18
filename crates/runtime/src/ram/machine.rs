@@ -580,31 +580,23 @@ impl Machine {
                     state.follow.released(took);
                 }
                 if let Some(seat) = &wants[i].seat {
-                    let at_floor = experts[i] <= wants[i].claim.floor;
-                    let over = wants[i].experts_held > experts[i];
                     noted.push((
-                        i,
                         seat.clone(),
                         crate::expert_store::Held {
                             held: wants[i].experts_held,
                             most: wants[i].experts_want,
                             allowed: experts[i],
                             floor: wants[i].claim.floor,
-                            who: None,
                         },
-                        at_floor || over,
                     ));
                 }
             }
             let look = Look { available, headroom, verdict, held, target: state.target, owed };
             (look, members, noted)
         };
-        // The pool's watches and the users act outside the machine's lock: naming who holds the
-        // books formats them, a pool line calls its sink, and a release takes time.
-        for (i, seat, mut held, named) in noted {
-            if named {
-                held.who = Some(members[i].who_holds());
-            }
+        // The pool's watches and the users act outside the machine's lock: a pool line calls its
+        // sink and may ask who holds the books, and a release takes time.
+        for (seat, held) in noted {
             seat.saw(crate::expert_store::Place::Ram, held);
         }
         for member in members {

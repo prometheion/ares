@@ -459,13 +459,7 @@ impl VramWatch {
                     if let Some(seat) = &seats[*m] {
                         seat.saw(
                             place,
-                            Held {
-                                held: h.held,
-                                most: h.most,
-                                allowed: bytes,
-                                floor: claim.floor,
-                                who: None,
-                            },
+                            Held { held: h.held, most: h.most, allowed: bytes, floor: claim.floor },
                         );
                     }
                     allowed.push((members[*m].clone(), device.ordinal, bytes));
