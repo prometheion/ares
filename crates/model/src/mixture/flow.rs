@@ -160,6 +160,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// ran last.
     pub(super) pass_rows: u32,
     pub(super) pass_sizes: Vec<PassSizes>,
+    /// Whether the parts split the layers (two or more devices on a range of layers each):
+    /// a pass is cut into chunks of at most the devices' groups and handed over chunk by chunk.
+    pub(super) layers_split: bool,
     pub(super) top_k: u32,
     pub(super) pass: Mutex<Option<PassLoan>>,
     /// The number of the pass that read its last rows in the running step (0: none).
@@ -302,6 +305,7 @@ impl<B: MixtureGpu> Flow<B> {
     /// expert slots lend and none is read layer by layer (the runtime says where its
     /// loans lie), and no K or V lies beyond VRAM. A step that stands still for `stall`
     /// is given up.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         feed: Feed<B>,
         ngram: NgramFeed,
@@ -310,6 +314,7 @@ impl<B: MixtureGpu> Flow<B> {
         own_rows: u32,
         top_k: u32,
         ram: PinnedRam,
+        layers_split: bool,
     ) -> Self {
         let ram_bytes = feed.store.ram_bytes().0;
         Self {
@@ -336,6 +341,7 @@ impl<B: MixtureGpu> Flow<B> {
             drafter_lent: AtomicBool::new(false),
             pass_rows: 0,
             pass_sizes: Vec::new(),
+            layers_split,
             top_k,
             pass: Mutex::new(None),
             pass_completed: AtomicU64::new(0),

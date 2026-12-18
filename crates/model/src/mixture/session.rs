@@ -500,7 +500,8 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let ngram = NgramFeed::open(gguf, c, model.row_cache, model.part.max_slots, &io_cpus)?;
         let used = c.experts().used as u32;
         let own = model.part.own_rows();
-        let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram);
+        let layers_split = devices.len() > 1 && placement.tensor.is_none();
+        let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram, layers_split);
 
         let wide = c.wide() as u32;
         let (mesh, lanes) = if devices.len() > 1 && placement.tensor.is_none() {

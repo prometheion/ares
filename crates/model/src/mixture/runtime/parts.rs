@@ -661,7 +661,16 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             log: self.log.clone(),
             seat: Some(seat),
             worker_lag: self.opts.worker_lag,
-            ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
+            ..Flow::new(
+                feed,
+                ngram,
+                n,
+                self.opts.stall,
+                o.own_rows(),
+                used,
+                ram.clone(),
+                self.placement.tensor.is_none() && n > 1,
+            )
         });
         // The tier of experts gives VRAM back when other programs need the
         // devices' memory.
@@ -731,9 +740,17 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         build.pass_sizes = (0..n)
             .map(|d| PassSizes::of(c, self.placement.part(c, d).role).with_far(far_entry(d)))
             .collect();
+        let layers_split = self.placement.tensor.is_none() && n > 1;
         build.pass_rows = if self.reads_layer_by_layer() {
             pass::pass_span(own, self.opts.pass_rows, |rows| {
-                pass::pass_fits(&build.pass_sizes, &build.lendable, own, rows, far_slots)
+                pass::pass_fits(
+                    &build.pass_sizes,
+                    &build.lendable,
+                    own,
+                    rows,
+                    far_slots,
+                    layers_split,
+                )
             })
         } else {
             0
@@ -746,10 +763,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         for d in 0..n {
             let pass = match build.pass_rows {
                 0 => Vec::new(),
-                rows => {
-                    pass::pass_held(&build.pass_sizes[d], &build.lendable[d], own, rows, far_slots)
-                        .unwrap_or_default()
-                }
+                rows => pass::pass_held(
+                    &build.pass_sizes[d],
+                    &build.lendable[d],
+                    own,
+                    rows,
+                    far_slots,
+                    layers_split,
+                )
+                .unwrap_or_default(),
             };
             build.kept[d] =
                 pass.iter().map(|bytes| if *bytes > 0 { bytes + VRAM_PIECE } else { 0 }).collect();
