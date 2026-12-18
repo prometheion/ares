@@ -346,6 +346,12 @@ impl Shared {
         self.books.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The limit and who holds it now, for a message ([`PinnedRam::who_holds`]).
+    pub(crate) fn who_holds(&self) -> String {
+        let books = self.books();
+        format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+    }
+
     pub(crate) fn shares(&self) -> bool {
         self.shares.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -991,8 +997,7 @@ impl PinnedRam {
 
     /// The limit and who holds it now, for a message.
     pub fn who_holds(&self) -> String {
-        let books = self.books();
-        format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+        self.shared.who_holds()
     }
 
     /// The bytes the limit leaves unbooked now.

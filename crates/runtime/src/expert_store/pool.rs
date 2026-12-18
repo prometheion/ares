@@ -205,7 +205,7 @@ const DECAY_EVERY: u64 = super::StoreConfig::DECAY_EVERY;
 const LOG_EVERY: Duration = Duration::from_secs(10);
 
 /// What a model has of one place, as the watches last saw it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     /// Bytes it holds there that can go, and the most it can hold.
     pub held: u64,
@@ -213,6 +213,11 @@ pub struct Held {
     /// What it may hold now, and its floor.
     pub allowed: u64,
     pub floor: u64,
+    /// Who holds the limit when the allowance has fallen to the floor, or the tier holds
+    /// more than it may, so that the pool's line says why ([`PinnedRam::who_holds`]).
+    ///
+    /// [`PinnedRam::who_holds`]: crate::PinnedRam::who_holds
+    pub who: Option<String>,
 }
 
 #[derive(Debug)]
@@ -495,8 +500,16 @@ impl PoolSeat {
                 held.sort_by_key(|(p, _)| *p);
                 held.iter()
                     .map(|(p, h)| {
+                        let who = match (p, &h.who) {
+                            (Place::Ram, Some(who))
+                                if h.allowed <= h.floor || h.held > h.allowed =>
+                            {
+                                format!("; {who}")
+                            }
+                            _ => String::new(),
+                        };
                         format!(
-                            "{p} {} of {} (may hold {}, its hot set {})",
+                            "{p} {} of {} (may hold {}, its hot set {}{who})",
                             Bytes(h.held),
                             Bytes(h.most),
                             Bytes(h.allowed),
@@ -767,9 +780,9 @@ mod tests {
         a.set_floors(vec![(Place::Ram, 12), (Place::Device(1), 8)]);
         assert_eq!(a.floor(Place::Device(1)), 8);
         assert_eq!(b.floor(Place::Ram), 0);
-        a.saw(Place::Ram, Held { held: 40, most: 40, allowed: 40, floor: 12 });
-        b.saw(Place::Ram, Held { held: 10, most: 80, allowed: 10, floor: 0 });
-        a.saw(Place::Device(1), Held { held: 30, most: 30, allowed: 30, floor: 8 });
+        a.saw(Place::Ram, Held { held: 40, most: 40, allowed: 40, floor: 12, who: None });
+        b.saw(Place::Ram, Held { held: 10, most: 80, allowed: 10, floor: 0, who: None });
+        a.saw(Place::Device(1), Held { held: 30, most: 30, allowed: 30, floor: 8, who: None });
         assert_eq!(pool.above_floors(Place::Ram), 28 + 10);
         assert_eq!(pool.above_floors(Place::Device(1)), 22);
         assert_eq!(pool.above_floors(Place::Device(0)), 0);
@@ -780,5 +793,28 @@ mod tests {
         drop(b);
         let lines = lines.lock().unwrap();
         assert!(lines.iter().any(|l| l.contains("b leaves; 1 model holds the pool")), "{lines:?}");
+    }
+
+    /// #361: when the tier's allowance falls to its floor (or the tier holds more than it
+    /// may), the pool's line names who holds the RAM limit, as [`PinnedRam::who_holds`]
+    /// says, so the log says why the tier is told to give memory back.
+    #[test]
+    fn a_model_at_its_floor_logs_who_holds_the_ram_limit() {
+        let pool = ExpertPool::new();
+        let a = pool.join("a", vec![SlotClass { place: Place::Ram, slot_bytes: 4, slots: 10 }]);
+        a.set_floors(vec![(Place::Ram, 12)]);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        pool.on_log(Arc::new(move |line| sink.lock().unwrap().push(line)));
+        let who = "the limit is 100 B; the buffers hold 40 B, the tier of experts 48 B";
+        a.saw(
+            Place::Ram,
+            Held { held: 48, most: 88, allowed: 12, floor: 12, who: Some(who.to_owned()) },
+        );
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("may hold 12 B, its hot set 12 B") && l.contains(who)),
+            "the pool line names who holds the limit at the floor: {lines:?}"
+        );
     }
 }

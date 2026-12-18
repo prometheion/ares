@@ -579,6 +579,9 @@ impl Machine {
                     state.follow.released(took);
                 }
                 if let Some(seat) = &wants[i].seat {
+                    let at_floor = experts[i] <= wants[i].claim.floor;
+                    let over = wants[i].experts_held > experts[i];
+                    let who = (at_floor || over).then(|| member.who_holds());
                     seat.saw(
                         crate::expert_store::Place::Ram,
                         crate::expert_store::Held {
@@ -586,6 +589,7 @@ impl Machine {
                             most: wants[i].experts_want,
                             allowed: experts[i],
                             floor: wants[i].claim.floor,
+                            who,
                         },
                     );
                 }
