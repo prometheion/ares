@@ -393,41 +393,50 @@ impl<B: Backend> GpuExecutor<B> {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let mut handles = Vec::new();
-        for (index, (device, stream)) in devices.into_iter().zip(streams).enumerate() {
-            let mailbox = Arc::new(Mailbox {
-                bell: Bell::new(),
-                job: Mutex::new(None),
-                result: Mutex::new(DeviceResult {
-                    picks: Vec::with_capacity(max_rows as usize),
-                    ..DeviceResult::default()
-                }),
-                spun: AtomicU64::new(0),
-                parked: AtomicU64::new(0),
-            });
-            let kernels = B::Kernels::load(&device)?;
-            let init = Init {
-                index,
-                model: model.clone(),
-                device,
-                stream,
-                kernels,
-                links: links.clone(),
-                record: record.clone(),
-                stage: stage.clone(),
-                mailbox: mailbox.clone(),
-                shared: shared.clone(),
-                ram: ram.clone(),
-                config: config.clone(),
-                max_rows,
-            };
-            let ready = ready_tx.clone();
-            let thread = thread::Builder::new()
-                .name(format!("ares-device-{index}"))
-                .spawn(move || worker_main::<B>(init, ready))
-                .map_err(|e| RuntimeError::Thread(format!("cannot start a device thread: {e}")))?;
-            handles.push(Handle { mailbox, thread: Some(thread) });
-        }
+        let started: Result<(), RuntimeError> = (|| {
+            for (index, (device, stream)) in devices.into_iter().zip(streams).enumerate() {
+                let mailbox = Arc::new(Mailbox {
+                    bell: Bell::new(),
+                    job: Mutex::new(None),
+                    result: Mutex::new(DeviceResult {
+                        picks: Vec::with_capacity(max_rows as usize),
+                        ..DeviceResult::default()
+                    }),
+                    spun: AtomicU64::new(0),
+                    parked: AtomicU64::new(0),
+                });
+                let kernels = B::Kernels::load(&device)?;
+                let init = Init {
+                    index,
+                    model: model.clone(),
+                    device,
+                    stream,
+                    kernels,
+                    links: links.clone(),
+                    record: record.clone(),
+                    stage: stage.clone(),
+                    mailbox: mailbox.clone(),
+                    shared: shared.clone(),
+                    ram: ram.clone(),
+                    config: config.clone(),
+                    max_rows,
+                };
+                let ready = ready_tx.clone();
+                let thread = thread::Builder::new()
+                    .name(format!("ares-device-{index}"))
+                    .spawn(move || worker_main::<B>(init, ready))
+                    .map_err(|e| {
+                        RuntimeError::Thread(format!("cannot start a device thread: {e}"))
+                    })?;
+                handles.push(Handle { mailbox, thread: Some(thread) });
+            }
+            Ok(())
+        })();
         drop(ready_tx);
+        if let Err(error) = started {
+            shutdown_handles(&links, &mut handles);
+            return Err(error);
+        }
 
         let mut executor = Self {
             handles,
@@ -726,35 +735,42 @@ impl<B: Backend> Executor for GpuExecutor<B> {
     }
 
     fn shutdown(&mut self) {
-        // Let any thread that waits on another give up first, so that a step
-        // that failed on one device does not keep the others from quitting.
-        // (If the kernels cannot be released, the bounded wait below ends
-        // the shutdown all the same.)
-        let _ = self.links.abort();
-        for handle in &self.handles {
-            *handle.mailbox.job.lock().expect("job slot") = Some(Job::Quit);
-            handle.mailbox.bell.ring();
-        }
-        let until = Instant::now() + STOP_PATIENCE;
-        for handle in &mut self.handles {
-            if let Some(thread) = handle.thread.take() {
-                while !thread.is_finished() && Instant::now() < until {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                // A thread that is still stuck in the driver is left behind:
-                // waiting for it would hang the caller for good, and the
-                // failure that led here has been reported already.
-                if thread.is_finished() {
-                    let _ = thread.join();
-                }
-            }
-        }
+        shutdown_handles(&self.links, &mut self.handles);
     }
 }
 
 impl<B: Backend> Drop for GpuExecutor<B> {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Tells every spawned device thread to quit and joins those that stop within
+/// [`STOP_PATIENCE`]. Used both by `shutdown` and when starting a later device
+/// fails before the executor exists.
+fn shutdown_handles<B: Backend>(links: &Links<B>, handles: &mut [Handle]) {
+    // Let any thread that waits on another give up first, so that a step
+    // that failed on one device does not keep the others from quitting.
+    // (If the kernels cannot be released, the bounded wait below ends
+    // the shutdown all the same.)
+    let _ = links.abort();
+    for handle in handles.iter() {
+        *handle.mailbox.job.lock().expect("job slot") = Some(Job::Quit);
+        handle.mailbox.bell.ring();
+    }
+    let until = Instant::now() + STOP_PATIENCE;
+    for handle in handles.iter_mut() {
+        if let Some(thread) = handle.thread.take() {
+            while !thread.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // A thread that is still stuck in the driver is left behind:
+            // waiting for it would hang the caller for good, and the
+            // failure that led here has been reported already.
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
     }
 }
 

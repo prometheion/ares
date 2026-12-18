@@ -702,10 +702,10 @@ impl Sched {
         }
     }
 
-    /// The ring failed for good. Reads that never started complete with the
-    /// reason, and from now on nothing is accepted. Reads with chunks at the
-    /// device cannot be finished (the kernel may still write into their
-    /// buffers), so their buffers are leaked rather than freed.
+    /// The ring failed for good. Every live read completes with the reason,
+    /// and from now on nothing is accepted. A read with chunks at the device
+    /// cannot release its buffer (the kernel may still write into it), so
+    /// that buffer is leaked and a placeholder is returned in the completion.
     pub(crate) fn fail(&mut self, why: String, now: Instant) {
         for idx in 0..self.slab.len() as u32 {
             if self.slab[idx as usize].is_none() {
@@ -713,12 +713,14 @@ impl Sched {
             }
             self.stop_issuing(idx);
             let req = self.req(idx);
-            if req.in_flight == 0 {
-                req.error = Some(Error::Stopped(why.clone()));
-                self.finish(idx, now);
-            } else {
-                std::mem::forget(req.buffer.take());
+            if req.in_flight > 0 {
+                if let Some(buffer) = req.buffer.take() {
+                    std::mem::forget(buffer);
+                }
+                req.buffer = Some(Buffer::aligned(0, 1));
             }
+            req.error = Some(Error::Stopped(why.clone()));
+            self.finish(idx, now);
         }
         self.in_flight = 0;
         for drive in &mut self.drives {
@@ -726,6 +728,7 @@ impl Sched {
             drive.in_flight_prefetch = 0;
         }
         self.failed = Some(why);
+        self.news = true;
     }
 
     pub(crate) fn in_flight(&self) -> usize {
@@ -1144,7 +1147,12 @@ mod tests {
         let running = s.take_chunk(Instant::now()).unwrap();
         s.fail("test".into(), Instant::now());
         assert!(matches!(s.take_done(2).unwrap().result, Err(Error::Stopped(_))));
-        assert!(s.take_done(1).is_none(), "its buffer may still be written by the kernel");
+        let one = s.take_done(1).expect("an in-flight read completes on failure");
+        assert!(matches!(one.result, Err(Error::Stopped(_))));
+        assert_eq!(one.buffer.len(), 0, "the original buffer stays leaked, not returned");
+        assert!(one.data().is_empty());
+        assert!(s.take_done(1).is_none(), "the key is freed after its synthetic completion");
+        assert!(s.news, "waiters are told that the failed reads completed");
         assert!(matches!(
             s.submit(read(3, Class::Demand, 0, 100), Instant::now()).unwrap_err().error,
             Error::Stopped(_)
