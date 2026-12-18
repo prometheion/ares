@@ -225,7 +225,12 @@ impl Pipeline for MixtureLoad<'_> {
             (spread, _) => spread,
         };
         // The rows of a step in the memory the parts keep: the devices decide, by
-        // the memory a step's scratch may take, unless --ubatch-size says.
+        // the memory a step's scratch may take, unless --ubatch-size says. Above what
+        // the devices would give a mixture of experts, --ubatch-size asks for the
+        // width of the micro-batches a prompt read layer by layer runs in: their
+        // scratch is VRAM the expert slots lend for the pass and give back after it,
+        // where a scratch kept for good takes slots from every step that decodes
+        // (#409).
         let wide = <D::Gpu as MixtureGpu>::EXPERT_ROWS;
         for (rows, option) in [(options.ubatch, "--ubatch-size"), (options.batch, "--batch-size")] {
             if let Some(rows) = rows.filter(|rows| !wide && *rows > MAX_ROWS) {
@@ -236,10 +241,9 @@ impl Pipeline for MixtureLoad<'_> {
                 )));
             }
         }
-        let own_rows = match options.ubatch {
-            Some(rows) => rows,
-            None if !wide => MAX_ROWS,
-            None => step_rows::<D::Gpu>(
+        let default_rows = match wide {
+            false => MAX_ROWS,
+            true => step_rows::<D::Gpu>(
                 &options.open_model()?,
                 &devices,
                 &Options {
@@ -253,6 +257,11 @@ impl Pipeline for MixtureLoad<'_> {
             )
             .map_err(model_error)?,
         };
+        let (own_rows, prompt_rows) = match options.ubatch {
+            Some(rows) if wide && rows > default_rows => (default_rows, rows),
+            Some(rows) => (rows, rows),
+            None => (default_rows, default_rows),
+        };
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
         let planning = Planning::<D::Gpu> {
@@ -262,6 +271,7 @@ impl Pipeline for MixtureLoad<'_> {
             held: &held,
             devices: &devices,
             own_rows,
+            prompt_rows,
             model_context: config.n_ctx as u32,
             heap,
         };
@@ -903,6 +913,10 @@ struct Planning<'a, B: MixtureGpu> {
     held: &'a [Held],
     devices: &'a [B::Device],
     own_rows: u32,
+    /// The rows a prompt read alone takes in micro-batches where the model reads layer by
+    /// layer, or in a step on lent VRAM where it does not: the own rows, or what
+    /// `--ubatch-size` asks above them (#409).
+    prompt_rows: u32,
     model_context: u32,
     /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
     heap: Option<HeapCap>,
@@ -1570,11 +1584,12 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// read alone runs layer by layer where the model can
     /// (`device/runtime/pass.rs`): its steps are passes of up to as many rows
     /// as asked or the default, as far as the expert slots lend for the rows
-    /// they keep, and the parts' steps never take more than their own
-    /// scratch. Elsewhere it takes steps as many rows wide as asked or the
-    /// default, as far as the expert slots can lend the scratch for them.
-    /// Returns the spread with the split pinned, the most rows of a step and
-    /// the most rows of a pass (0 for none).
+    /// they keep, in micro-batches of the parts' own rows or, where that costs
+    /// the pass no rows, of as many rows as `--ubatch-size` asks above them,
+    /// whose scratch the slots lend for the pass. Elsewhere it takes steps as
+    /// many rows wide as asked or the default, as far as the expert slots can
+    /// lend the scratch for them. Returns the spread with the split pinned, the
+    /// most rows of a step and the most rows of a pass (0 for none).
     fn steps(
         &self,
         longest: u32,
@@ -1598,9 +1613,37 @@ impl<B: MixtureGpu> Planning<'_, B> {
         }
         let passes = reads_layer_by_layer(&own.part, self.asked.dflash.is_some());
         let (max_rows, pass_rows) = if passes {
-            (own_rows, batch.unwrap_or(DEFAULT_PASS).max(own_rows))
+            // The parts are opened for micro-batches of up to `prompt_rows` rows: the own
+            // rows, or what --ubatch-size asks above them (never more than a pass's rows),
+            // whose scratch the expert slots lend for a pass. The plan sizes it by what the
+            // slots would lend for such a step (`batch_rows`); the model narrows it to what
+            // they lend beside the rows of the pass.
+            let pass_rows = batch.unwrap_or(DEFAULT_PASS).max(own_rows);
+            let asked = self.prompt_rows.max(own_rows).min(pass_rows);
+            let max_rows = match asked > own_rows {
+                true => batch_rows::<B>(
+                    &self.options.open_model()?,
+                    self.devices,
+                    &own,
+                    &placement,
+                    pages,
+                    &page_bytes,
+                    asked,
+                )
+                .map_err(model_error)?,
+                false => own_rows,
+            };
+            if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
+                tracing::info!(
+                    "--ubatch-size {}: the expert slots can lend the scratch of micro-batches \
+                     of {max_rows} rows at most, beside steps of {own_rows} rows in the parts' \
+                     own memory",
+                    self.prompt_rows
+                );
+            }
+            (max_rows, pass_rows)
         } else {
-            let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
+            let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows).max(self.prompt_rows);
             let max_rows = batch_rows::<B>(
                 &self.options.open_model()?,
                 self.devices,
@@ -1618,6 +1661,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
                      memory"
                 )));
             }
+            if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
+                return Err(refuse(format!(
+                    "--ubatch-size {}: the expert slots can lend the scratch of a step of \
+                     {max_rows} rows at most, beside steps of {own_rows} rows in the parts' own \
+                     memory",
+                    self.prompt_rows
+                )));
+            }
             (max_rows, 0)
         };
         tracing::info!(
@@ -1625,7 +1676,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
             if pass_rows > own_rows {
                 format!(
                     ", and a prompt read alone layer by layer in steps of up to {pass_rows} rows, \
-                     its rows kept on VRAM the expert slots lend for the step"
+                     its rows kept on VRAM the expert slots lend for the step{}",
+                    match max_rows > own_rows {
+                        true => format!(
+                            ", in micro-batches of up to {max_rows} rows whose scratch the slots \
+                             lend for the step as well"
+                        ),
+                        false => String::new(),
+                    }
                 )
             } else if max_rows > own_rows {
                 format!(

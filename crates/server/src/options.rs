@@ -645,8 +645,11 @@ pub const OPTIONS: &[Opt] = &[
         "--ubatch-size",
         "<ROWS>",
         "Most rows of a step in the memory the model keeps for good, and of a piece of \
-         prompt while another request waits [default: what a thirty-second of the smaller \
-         device's memory holds for a mixture of experts, 512 for the 27B]",
+         prompt while another request waits. For a mixture of experts, more than the devices \
+         would give asks for the width of the micro-batches a prompt read alone runs in: \
+         their scratch is VRAM the expert slots lend for the prompt and give back after it, \
+         not memory the model keeps [default: what a thirty-second of the smaller device's \
+         memory holds for a mixture of experts, 512 for the 27B]",
     )
     .short("-ub"),
     Opt::model(
