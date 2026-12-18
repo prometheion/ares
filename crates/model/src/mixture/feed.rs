@@ -1339,6 +1339,7 @@ mod tests {
                 routes: vec![Route::Peer; 2],
             }),
             trial: None,
+            layers: None,
         }
     }
 

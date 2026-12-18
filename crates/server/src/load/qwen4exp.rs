@@ -30,6 +30,7 @@ use ares_core::units::Bytes;
 use ares_cuda::{CacheFormat, KeyFormat};
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
+use ares_model::mixture::placement::layer_bounds;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
@@ -513,32 +514,6 @@ struct Asked {
     vocabulary: Option<Arc<[u32]>>,
     prune: Option<PruneSetup>,
     projector: Option<Projector>,
-}
-
-/// The bounds of a split by layers that gives each device its `shares` of the `layers` layers
-/// (`--split layer --shares`): the first layer of every device and the number of layers, every
-/// device with at least one layer. `None` when the shares are not one positive number per
-/// device, or leave a device no layer.
-fn layer_bounds(layers: usize, devices: usize, shares: &[f64]) -> Option<Vec<usize>> {
-    if shares.len() != devices || devices == 0 || layers < devices {
-        return None;
-    }
-    if shares.iter().any(|share| !share.is_finite() || *share <= 0.0) {
-        return None;
-    }
-    let total: f64 = shares.iter().sum();
-    let mut bounds = Vec::with_capacity(devices + 1);
-    bounds.push(0);
-    let mut at = 0.0;
-    for (d, share) in shares.iter().enumerate() {
-        at += share;
-        let last = d + 1 == devices;
-        // The devices after this one keep a layer each.
-        let most = layers - (devices - 1 - d);
-        let end = if last { layers } else { (at / total * layers as f64).round() as usize };
-        bounds.push(end.clamp(d + 1, most).max(bounds[d] + 1));
-    }
-    Some(bounds)
 }
 
 /// Why `--draft-device <DEVICE>` is refused for the MTP block.
@@ -1923,7 +1898,47 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Resul
 }
 
 /// The plan's line of the split: where the layers go.
+/// What the load measured of the bounds of a split by layers, when it measured them
+/// (`roles.rs`): the splits it timed with the time of a step of the model's rows, the one it
+/// kept, and where the measurement is kept for the next load.
+fn log_layer_bounds(placement: &Placement) {
+    let Some(trial) = &placement.layers else { return };
+    let words =
+        |bounds: &[usize]| bounds.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("/");
+    let kept = words(&trial.bounds);
+    match &trial.memory {
+        RoleMemory::Remembered(path) => {
+            tracing::info!(
+                "plan: the bounds of the split by layers {kept}, measured before ({})",
+                path.display()
+            );
+        }
+        memory => {
+            let timed: Vec<String> = trial
+                .times
+                .iter()
+                .map(|(bounds, time)| {
+                    let ms = time.wide.unwrap_or(time.decode).as_secs_f64() * 1e3;
+                    format!("{}: {ms:.1} ms", words(bounds))
+                })
+                .collect();
+            tracing::info!(
+                "plan: the bounds of the split by layers {kept}, measured now in {:.1} s ({}): \
+                 a step of the model's rows takes {}",
+                trial.took.as_secs_f64(),
+                match memory {
+                    RoleMemory::Written(path) => format!("kept in {}", path.display()),
+                    RoleMemory::NotWritten(why) => format!("not kept: {why}"),
+                    _ => "not kept".to_owned(),
+                },
+                timed.join(", ")
+            );
+        }
+    }
+}
+
 fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
+    log_layer_bounds(placement);
     tracing::info!(
         event = "load_plan",
         split = if placement.tensor.is_some() { "tensor" } else { "layer" },
@@ -2395,37 +2410,6 @@ impl SavedSpread {
                 shared_on_mixer: Some(choice.shared_on_mixer),
                 worker_shares: Some(choice.worker_shares.clone()),
             },
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::layer_bounds;
-
-    #[test]
-    fn shares_give_every_device_its_layers() {
-        assert_eq!(layer_bounds(40, 2, &[0.5, 0.5]), Some(vec![0, 20, 40]));
-        assert_eq!(layer_bounds(40, 2, &[0.8, 0.2]), Some(vec![0, 32, 40]));
-        assert_eq!(layer_bounds(40, 2, &[0.2, 0.8]), Some(vec![0, 8, 40]));
-        // Not one a layer: the shares are rounded, then every device keeps one.
-        assert_eq!(layer_bounds(4, 3, &[0.9, 0.05, 0.05]), Some(vec![0, 2, 3, 4]));
-        assert_eq!(layer_bounds(4, 3, &[0.5, 0.49, 0.01]), Some(vec![0, 2, 3, 4]));
-        assert_eq!(layer_bounds(40, 3, &[1.0, 1.0, 1.0]), Some(vec![0, 13, 27, 40]));
-        // Not one share per device, a share that is not positive, fewer layers than devices.
-        assert_eq!(layer_bounds(40, 2, &[0.5]), None);
-        assert_eq!(layer_bounds(40, 2, &[0.5, 0.5, 0.5]), None);
-        assert_eq!(layer_bounds(40, 2, &[0.5, 0.0]), None);
-        assert_eq!(layer_bounds(40, 2, &[0.5, -0.5]), None);
-        assert_eq!(layer_bounds(1, 2, &[0.5, 0.5]), None);
-        // Whatever the shares, the bounds are a split of the layers.
-        for layers in 2..40 {
-            for a in 1..20 {
-                let bounds = layer_bounds(layers, 2, &[a as f64, 1.0]).unwrap();
-                assert_eq!(bounds.first(), Some(&0));
-                assert_eq!(bounds.last(), Some(&layers));
-                assert!(bounds.windows(2).all(|p| p[0] < p[1]), "{bounds:?}");
-            }
         }
     }
 }

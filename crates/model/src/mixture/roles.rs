@@ -129,6 +129,162 @@ pub enum RoleMemory {
 /// What the format of a file of a remembered trial starts with.
 const MEMORY_FORMAT: &str = "ares roles 2";
 
+/// What a trial of the bounds of a split by layers measured and kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerTrial {
+    /// The bounds kept: the first layer of every device and the number of layers.
+    pub bounds: Vec<usize>,
+    /// The splits that were timed, with what each measured.
+    pub times: Vec<(Vec<usize>, RoleTime)>,
+    /// The splits that do not fit the devices, and why.
+    pub refused: Vec<(Vec<usize>, String)>,
+    /// How long the trial took, parts opened and closed.
+    pub took: Duration,
+    /// Whether it was measured now or remembered, and where it is kept.
+    pub memory: RoleMemory,
+}
+
+/// The format of a file that keeps the bounds of a split by layers.
+const LAYERS_FORMAT: &str = "ares layers 1";
+
+/// The splits by layers a trial times: with two devices, the first with an even, a 65, an 80
+/// and a 90 % share of the layers. None for other counts of devices, which keep the split
+/// that follows the devices' memory.
+fn layer_candidates(layers: usize, devices: usize) -> Vec<Vec<usize>> {
+    if devices != 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for share in [0.5, 0.65, 0.8, 0.9] {
+        if let Some(bounds) = super::placement::layer_bounds(layers, 2, &[share, 1.0 - share])
+            && !out.contains(&bounds)
+        {
+            out.push(bounds);
+        }
+    }
+    out
+}
+
+/// Times the `candidates` splits by layers as [`trial`] times the roles: the parts of each,
+/// every expert in a slot of zeros, a wide step of the model's rows and decode steps. Keeps
+/// the split whose wide step is fastest (its decode step where the model runs no wide step).
+pub(super) fn layer_trial<B: MixtureGpu>(
+    gguf: &Gguf,
+    c: &Config,
+    w: &Weights<'_>,
+    devices: &[B::Device],
+    part: &Options,
+    memory: &[DeviceMemory<B::PlanConfig>],
+    candidates: &[Vec<usize>],
+) -> Result<LayerTrial, Error> {
+    let started = Instant::now();
+    let wide_rows = wide_rows(part);
+    let cells = (WIDE_WARM_ROWS + wide_rows * WIDE_TIMED + DECODE_WARM + DECODE_TIMED + 1).max(256);
+    let opts = Options {
+        max_rows: wide_rows.max(1),
+        own_rows: 0,
+        logit_rows: 1,
+        window_rows: 0,
+        max_slots: 1,
+        cells,
+        pool_pages: 0,
+        near_pages: None,
+        host_logits: false,
+        profile: None,
+        prune: None,
+        ..part.clone()
+    };
+    let mapped = gguf.reopen().map_err(|e| Error::Invalid(e.to_string()))?;
+    let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
+    let mut times = Vec::with_capacity(candidates.len());
+    let mut refused = Vec::new();
+    for bounds in candidates {
+        let placement = match Placement::at(c, w, part, memory, bounds) {
+            Ok(placement) => placement,
+            Err(e) => {
+                refused.push((bounds.clone(), e.to_string()));
+                continue;
+            }
+        };
+        match time_choice::<B>(gguf, c, w, devices, &opts, memory, &placement, &table, wide_rows) {
+            Ok(time) => times.push((bounds.clone(), time)),
+            Err(e) if is_out_of_memory(&e) => refused.push((bounds.clone(), e.to_string())),
+            Err(e) => return Err(e),
+        }
+    }
+    let cost = |time: &RoleTime| time.wide.unwrap_or(time.decode);
+    let bounds = times
+        .iter()
+        .min_by(|a, b| cost(&a.1).cmp(&cost(&b.1)).then(a.1.decode.cmp(&b.1.decode)))
+        .map(|(bounds, _)| bounds.clone())
+        .unwrap_or_default();
+    Ok(LayerTrial { bounds, times, refused, took: started.elapsed(), memory: RoleMemory::None })
+}
+
+/// [`layer_trial`] of the candidates of `devices`, or the bounds a trial of the same model,
+/// cards, driver and binary kept in `dir` when they still fit the devices; a trial measured
+/// now is written there. `None` when no split was timed.
+pub(super) fn remembered_layer_bounds<B: MixtureGpu>(
+    gguf: &Gguf,
+    c: &Config,
+    w: &Weights<'_>,
+    devices: &[B::Device],
+    part: &Options,
+    memory: &[DeviceMemory<B::PlanConfig>],
+    dir: Option<&Path>,
+) -> Result<Option<LayerTrial>, Error> {
+    let candidates = layer_candidates(c.n_layer, devices.len());
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    // A split by layers hands its rows over in host memory: its trial is the same whatever
+    // the cards' routes.
+    let name = memory_name::<B>(gguf, devices, (Route::Host, &[]), wide_rows(part));
+    let path = dir.map(|dir| dir.join(format!("{name}.layers")));
+    if let Some(path) = &path
+        && let Some(bounds) =
+            std::fs::read_to_string(path).ok().and_then(|text| parse_layers(&text))
+        && candidates.contains(&bounds)
+        && Placement::at(c, w, part, memory, &bounds).is_ok()
+    {
+        return Ok(Some(LayerTrial {
+            bounds,
+            times: Vec::new(),
+            refused: Vec::new(),
+            took: Duration::ZERO,
+            memory: RoleMemory::Remembered(path.clone()),
+        }));
+    }
+    let mut trial = layer_trial::<B>(gguf, c, w, devices, part, memory, &candidates)?;
+    if trial.times.is_empty() {
+        return Ok(None);
+    }
+    if let Some(path) = &path {
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+            std::fs::write(path, format!("{LAYERS_FORMAT}\n{}\n", unparse_layers(&trial.bounds)))
+        });
+        trial.memory = match written {
+            Ok(()) => RoleMemory::Written(path.clone()),
+            Err(e) => RoleMemory::NotWritten(format!("{}: {e}", path.display())),
+        };
+    }
+    Ok(Some(trial))
+}
+
+/// The bounds of a file that keeps a trial's, when it is one.
+fn parse_layers(text: &str) -> Option<Vec<usize>> {
+    let mut lines = text.lines();
+    if lines.next()? != LAYERS_FORMAT {
+        return None;
+    }
+    lines.next()?.split(' ').map(|word| word.parse().ok()).collect()
+}
+
+/// The words of `bounds` in a file that keeps a trial's.
+fn unparse_layers(bounds: &[usize]) -> String {
+    bounds.iter().map(|layer| layer.to_string()).collect::<Vec<_>>().join(" ")
+}
+
 /// The routes of devices that share every layer: between all of them, and per device the
 /// route of its exchange with the mixer (`TensorPlan::routes`).
 pub(super) type Routes<'a> = (Route, &'a [Route]);
@@ -744,6 +900,22 @@ impl<B: MixtureGpu> Runner<'_, B> {
             std::hint::spin_loop();
         }
         Ok(board.record(i).to_vec())
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::layer_candidates;
+
+    #[test]
+    fn two_devices_time_an_even_and_three_uneven_splits() {
+        assert_eq!(
+            layer_candidates(40, 2),
+            vec![vec![0, 20, 40], vec![0, 26, 40], vec![0, 32, 40], vec![0, 36, 40]]
+        );
+        // Few layers: the splits that are the same are timed once.
+        assert_eq!(layer_candidates(4, 2), vec![vec![0, 2, 4], vec![0, 3, 4]]);
+        assert!(layer_candidates(40, 3).is_empty());
     }
 }
 
