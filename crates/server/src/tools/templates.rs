@@ -7,10 +7,11 @@
 //! here plays that through with the template and the vocabulary of a model
 //! file: what the template declares, what the server makes of the tokens,
 //! what the next prompt looks like, and how much of the generated sequence it
-//! repeats. The engine is not run. The model files are named by
-//! `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and
-//! `ARES_TEST_FLASH_NEXT` (Qwen3.8-Flash-Next, first part); the test says so
-//! and passes when a file is not named.
+//! repeats. The engine is not run. The templates are those of the synthetic
+//! byte-level `qwen35` file and of the model files named by
+//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B), `ARES_TEST_FLASH_NEXT`
+//! (Qwen3.8-Flash-Next, first part) and `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B,
+//! first part); the test says so and passes when a file is not named.
 
 use ares_api::ChatFormat;
 use ares_gguf::Gguf;
@@ -21,8 +22,9 @@ use crate::reasoning::Splitter;
 use crate::reasoning::templates::streamed;
 use crate::sorter::{Piece, Sorter};
 
+const SYNTHETIC: &str = "synthetic qwen35";
 const FILES: [(&str, &str); 4] = [
-    ("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B"),
+    (SYNTHETIC, "synthetic qwen35"),
     ("ARES_TEST_QWEN38_27B", "Qwen3.8-27B"),
     ("ARES_TEST_FLASH_NEXT", "Qwen3.8-Flash-Next"),
     ("ARES_TEST_QWEN4_35B", "Qwen4-35B-A3B"),
@@ -98,12 +100,15 @@ impl Rig {
 fn rigs() -> Vec<Rig> {
     let mut rigs = Vec::new();
     for (variable, name) in FILES {
-        let path = match std::env::var_os(variable) {
-            Some(path) => std::path::PathBuf::from(path),
-            None if variable == "ARES_TEST_QWEN35_0_8B" => synthetic_qwen35_path(),
-            None => {
-                eprintln!("skipped: set {variable} to the model file of {name}");
-                continue;
+        let path = if variable == SYNTHETIC {
+            synthetic_qwen35_path()
+        } else {
+            match std::env::var_os(variable) {
+                Some(path) => std::path::PathBuf::from(path),
+                None => {
+                    eprintln!("skipped: set {variable} to the model file of {name}");
+                    continue;
+                }
             }
         };
         let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();

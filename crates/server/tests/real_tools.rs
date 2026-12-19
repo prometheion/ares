@@ -1,6 +1,5 @@
 //! Tool calls through the server, with the synthetic served `qwen35` model on
-//! a GPU by default (the real Qwen3.5-0.8B when `ARES_TEST_QWEN35_0_8B` names
-//! it) and with the 27B on two: the template's tools reach the model, a
+//! a GPU and with the 27B on two: the template's tools reach the model, a
 //! required call and a named function come back as valid calls, `auto` calls
 //! when the question needs the tool and the reply is the same streamed, a
 //! history with calls and results is answered, a call the model opens inside
@@ -10,17 +9,14 @@
 //!
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
-//! names the device (default 0). The synthetic model needs no file; real
-//! model-quality assertions are kept for a real file (`ARES_TEST_QWEN35_0_8B`
-//! or `ARES_TEST_API_MODEL`). With `ARES_TEST_API_MODEL` the tests that are not
-//! about one model run on that file instead, loaded as `ares --model` loads it
-//! (Flash-Next, the 27B: see `gpu/mod.rs`). The tests on the 27B with its
-//! drafts need `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two
-//! GPUs.
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
+//! `gpu/mod.rs`). The tests on the 27B with its drafts need
+//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two GPUs.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     ARES_TEST_QWEN38_27B=Qwen3.8-27B-UD-Q4_K_S.gguf \
+//! ARES_TEST_CUDA=1 ARES_TEST_QWEN38_27B=Qwen3.8-27B-UD-Q4_K_S.gguf \
 //!     cargo test --release -p ares-server --test real_tools -- --test-threads=1 --nocapture
 //! ```
 
@@ -45,8 +41,8 @@ impl std::ops::Deref for Served {
 }
 
 impl Served {
-    /// The model of `ARES_TEST_API_MODEL` if one is named, else the 0.8B;
-    /// `None` (and a note) when neither is.
+    /// The model of `ARES_TEST_API_MODEL` if one is named, else the synthetic
+    /// small model; `None` (and a note) when neither is.
     async fn any() -> Option<Self> {
         gpu::Served::any(None).await.map(Self)
     }
@@ -452,8 +448,9 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
     // call it makes it has to open inside the thinking. The tag and the
     // marker are the template's.
     //
-    // Whether a model does that is the model's business: the 0.8B under the
-    // ban alone thinks on to any limit and never writes the marker. So the
+    // Whether a model does that is the model's business: the synthetic model
+    // under the ban alone writes one letter on to any limit and never writes
+    // the marker. So the
     // marker's token gets a bias, the least of a ladder with which the reply
     // has a call. With the first steps the model thinks before it calls; the
     // last is more than any logit is apart from another, and the marker is

@@ -8,8 +8,7 @@
 //! `Qwen3.8-27B-UD-IQ2_XXS-with-draft-block.gguf`, and for the tests on both
 //! cards `ARES_TEST_QWEN38_27B`, the Q4_K_S file; `ARES_TEST_DFLASH_27B` is the
 //! 27B's DFlash2 file. The test of a model without an MTP block uses the
-//! synthetic `qwen35` model, unless `ARES_TEST_QWEN35_0_8B` names the real
-//! Qwen3.5-0.8B file. `ARES_TEST_PORT` is the port the
+//! synthetic `qwen35` model. `ARES_TEST_PORT` is the port the
 //! servers listen on, one after the other (default 18960).
 //!
 //! ```sh
@@ -22,13 +21,12 @@ use std::path::PathBuf;
 
 use common::process::{Client, ENGLISH, GERMAN, serve};
 use common::socket::streamed_text;
-use common::{model_file, real_small_model, small_model_file};
+use common::{model_file, small_model_file};
 use serde_json::{Value, json};
 
 mod common;
 
-/// The small qwen35 model without an MTP block: the real 0.8B when
-/// `ARES_TEST_QWEN35_0_8B` names it, else the synthetic one.
+/// The synthetic small qwen35 model without an MTP block.
 fn model() -> Option<PathBuf> {
     small_model_file()
 }
@@ -246,9 +244,6 @@ fn a_model_with_no_mtp_block_is_served_with_no_speculation_at_all() {
     );
     let (_, text, drafted) = reply_tokens(&server, repeat, true);
     assert!(!text.is_empty(), "{text}");
-    if real_small_model() {
-        assert!(text.contains("quick brown fox"), "{text}");
-    }
     assert_eq!(drafted, Some(0));
     assert_eq!(server.metric("drafts_proposed_total"), 0);
     server.stop();

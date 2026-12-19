@@ -726,27 +726,16 @@ pub fn parse_sse(body: &str) -> Stream {
 }
 
 /// The small `qwen35` model for a suite that tests the engine or the server
-/// on a GPU: the file `ARES_TEST_QWEN35_0_8B` names when it is set, else a
-/// synthetic byte-level `qwen35` file with a Qwen3.5 chat template
+/// on a GPU: a synthetic byte-level `qwen35` file with a Qwen3.5 chat template
 /// (`ares_model::qwen35::synthetic::Shape::served`), written once into the
 /// build's test directory. `None`, and a note, unless `ARES_TEST_CUDA` enables
-/// those tests. `ARES_TEST_QWEN35_0_8B` stays the override for a real model.
+/// those tests. A real model is `ARES_TEST_API_MODEL` where a suite takes it.
 pub fn small_model_file() -> Option<PathBuf> {
     if std::env::var_os("ARES_TEST_CUDA").is_none() {
         eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
         return None;
     }
-    if let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        return Some(PathBuf::from(path));
-    }
     Some(synthetic_qwen35_path())
-}
-
-/// Whether `ARES_TEST_QWEN35_0_8B` names the real model rather than the
-/// synthetic default: the tests that check what a trained model says keep
-/// those assertions only for it.
-pub fn real_small_model() -> bool {
-    std::env::var_os("ARES_TEST_QWEN35_0_8B").is_some()
 }
 
 /// The synthetic byte-level `qwen35` file, written once into the build's test

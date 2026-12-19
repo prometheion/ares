@@ -1,12 +1,11 @@
 //! What the suites that run the engine in this process on GPUs share: the
-//! models they run on, built here once (the small qwen35 model on the test
-//! device, the synthetic served file by default and the real 0.8B when
-//! `ARES_TEST_QWEN35_0_8B` names it, and the 27B over both cards), the routes
-//! of the server over an engine, and the model the suites of the routes
+//! models they run on, built here once (the synthetic served small qwen35
+//! model on the test device and the 27B over both cards), the routes of the
+//! server over an engine, and the real model the suites of the routes
 //! (`real_tools`, `real_structured`, `real_messages`, `real_responses`,
-//! `real_systemone`, `real_webui`, `real_sampling`) run on in place of the
-//! 0.8B when `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next or
-//! Qwen4-35B-A3B (the first part of the split file), or the 27B.
+//! `real_systemone`, `real_webui`, `real_sampling`) run on when
+//! `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next, Qwen4-35B-A3B (the
+//! first part of the split file), or the 27B.
 //!
 //! That model is loaded the way `ares --model <file>` loads it
 //! (`ares_server::load`), on the devices the server would take, under the id
@@ -31,12 +30,12 @@
 //! compares two replies to the same request, it compares them when they are
 //! the same tokens and checks each on its own otherwise.
 //!
-//! The 0.8B and the 27B that the suites build here (`small_model`,
-//! `large_model`) run the exact products instead, which the server never
-//! does: a test's tool, so that a reply from the cache is the reply computed
-//! afresh up to a rounding far below a near tie, and the suites compare
-//! replies token for token and probabilities number for number. They are
-//! built through `ares_model`, not through the server's options.
+//! The synthetic small model and the 27B that the suites build here
+//! (`small_model`, `large_model`) run the exact products instead, which the
+//! server never does: a test's tool, so that a reply from the cache is the
+//! reply computed afresh up to a rounding far below a near tie, and the suites
+//! compare replies token for token and probabilities number for number. They
+//! are built through `ares_model`, not through the server's options.
 //!
 //! A suite that includes this module includes `common` as well.
 #![allow(dead_code)]
@@ -59,16 +58,15 @@ use axum::Router;
 
 use crate::common::{body_text, model_file, post, router_of, small_model_file, test_device};
 
-/// The small `qwen35` model: `ARES_TEST_QWEN35_0_8B` when it names the real
-/// file, else the synthetic served model (`common::small_model_file`).
+/// The synthetic served small `qwen35` model (`common::small_model_file`).
 pub fn small() -> Option<PathBuf> {
     small_model_file()
 }
 
-/// Whether the route suites run on the synthetic small model (neither the real
-/// 0.8B nor `ARES_TEST_API_MODEL` is named).
+/// Whether the route suites run on the synthetic small model
+/// (`ARES_TEST_API_MODEL` is not named).
 pub fn synthetic() -> bool {
-    std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none() && api_path().is_none()
+    api_path().is_none()
 }
 
 /// The 27B in Q4_K_S with its MTP block (`ARES_TEST_QWEN38_27B`), which needs
@@ -82,9 +80,10 @@ pub fn large() -> Option<PathBuf> {
     Some(path)
 }
 
-/// The 0.8B on the test device as the suites run it: exact products (see the
-/// module), 4096 tokens for 4 sequences, under the id `q`. `thinking` sets the template's
-/// `enable_thinking`; `None` leaves it to the template.
+/// The synthetic small model on the test device as the suites run it: exact
+/// products (see the module), 4096 tokens for 4 sequences, under the id `q`.
+/// `thinking` sets the template's `enable_thinking`; `None` leaves it to the
+/// template.
 pub fn small_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qwen35>) {
     let options = Options {
         precision: Precision::Exact,
@@ -178,10 +177,9 @@ pub struct Served {
 }
 
 impl Served {
-    /// The model of `ARES_TEST_API_MODEL` if one is named, else the small
-    /// qwen35 model (synthetic unless `ARES_TEST_QWEN35_0_8B` names the real
-    /// file); `None` (and a note) when neither is. `thinking` as for
-    /// [`small_model`].
+    /// The model of `ARES_TEST_API_MODEL` if one is named, else the synthetic
+    /// small qwen35 model; `None` (and a note) when neither is. `thinking` as
+    /// for [`small_model`].
     pub async fn any(thinking: Option<bool>) -> Option<Self> {
         if let Some(path) = api_path() {
             let model = ApiModel::load(&path, thinking);
@@ -213,8 +211,8 @@ impl Served {
     }
 }
 
-/// The model file the suites run on in place of the 0.8B, if one is named
-/// (and the tests that open GPUs are enabled).
+/// The real model file the suites run on in place of the synthetic small
+/// model, if one is named (and the tests that open GPUs are enabled).
 pub fn api_path() -> Option<PathBuf> {
     std::env::var_os("ARES_TEST_CUDA")?;
     std::env::var_os("ARES_TEST_API_MODEL").map(PathBuf::from)

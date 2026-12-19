@@ -42,7 +42,7 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("self-check: Qwen3.5 0.8B: not found"), "{stderr}");
+    assert!(stderr.contains("self-check: Qwen3.8 27B: not found"), "{stderr}");
     // A models directory that is not there is not searched, and without a device nothing is fetched.
     assert!(stderr.contains(&format!("self-check: looking in {} and below", models.display())));
     assert!(!stderr.contains("fetched into the models directory"), "{stderr}");
@@ -60,10 +60,10 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert!(report["machine"]["cuda"]["error"].is_string(), "{}", report["machine"]["cuda"]);
     assert!(report["machine"]["cpu"]["threads"].as_u64().unwrap() >= 1);
     assert!(report["machine"]["ram"]["total_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(report["models"].as_array().unwrap().len(), 5);
-    assert_eq!(report["models"][4]["role"], "qwen4");
-    assert_eq!(report["models"][0]["role"], "small");
-    assert_eq!(report["models"][0]["download"], "Qwen3.5-0.8B-Q4_K_M.gguf");
+    assert_eq!(report["models"].as_array().unwrap().len(), 4);
+    assert_eq!(report["models"][3]["role"], "qwen4");
+    assert_eq!(report["models"][0]["role"], "dense");
+    assert!(report["models"][0]["download"].is_null(), "{}", report["models"][0]);
     // A model by name has no file to take where no quant is recommended.
     assert!(report["models"][1]["download"].is_null(), "{}", report["models"][1]);
     // Without a GPU no quant runs here, and it says so; nothing is fetched to find out.
@@ -78,12 +78,8 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     for run in report["benchmarks"].as_array().unwrap() {
         let skipped = run["skipped"].as_str().unwrap();
         assert!(skipped.starts_with("not found: "), "{run}");
-        // The 0.8B names its file; the others, no quant that is recommended on a machine like this.
-        assert!(
-            skipped.contains("download Qwen3.5-0.8B-Q4_K_M.gguf")
-                || skipped.contains("no quant of qwen"),
-            "{run}"
-        );
+        // No quant is recommended on a machine like this.
+        assert!(skipped.contains("no quant of qwen"), "{run}");
     }
 
     // The summary is printed and written beside the report, the log too.

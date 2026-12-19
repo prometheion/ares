@@ -15,8 +15,8 @@
 //!    ([`found`]);
 //! 3. the decode kernels on every device of both backends, against the CPU
 //!    ([`kernels`]);
-//! 4. the synthetic `qwen35` model (or the small real model when one is found)
-//!    on every device and placement, against the CPU reference ([`correct`]);
+//! 4. the synthetic `qwen35` model on every device and placement, against the
+//!    CPU reference ([`correct`]);
 //! 5. the scenarios of the mode on each model that is there ([`bench`](mod@bench)).
 
 pub mod bench;
@@ -343,9 +343,9 @@ pub async fn run(options: &Options) -> Result<Report, String> {
 
     kernel_checks(options, &mut progress).await;
 
-    correctness(options, &found, &mut progress).await;
+    correctness(options, &mut progress).await;
 
-    for role in [Role::Small, Role::Dense, Role::FlashNext, Role::Qwen4] {
+    for role in [Role::Dense, Role::FlashNext, Role::Qwen4] {
         let run = benchmark(options, &plan, &found, role, &mut progress).await;
         progress.report.benchmarks.push(run);
     }
@@ -699,7 +699,7 @@ fn synthetic_correctness_model() -> Result<PathBuf, String> {
 }
 
 /// The correctness run, each placement written into the report as it ends.
-async fn correctness(options: &Options, found: &Found, progress: &mut Progress<'_>) {
+async fn correctness(options: &Options, progress: &mut Progress<'_>) {
     let machine = &progress.report.machine;
     let mut checks = Vec::new();
     let skipped = |backend, devices: Vec<u32>, reason: String| Check {
@@ -728,26 +728,21 @@ async fn correctness(options: &Options, found: &Found, progress: &mut Progress<'
             None => vulkan.push(ordinal),
         }
     }
-    let (small, synthetic) = match found.of(Role::Small).first() {
-        Some(candidate) => (candidate.path.clone(), false),
-        None => match synthetic_correctness_model() {
-            Ok(path) => (path, true),
-            Err(why) => {
-                if !runnable.is_empty() || vulkan.is_empty() {
-                    checks.push(skipped("cuda", runnable, why.clone()));
-                }
-                if !vulkan.is_empty() {
-                    checks.push(skipped("vulkan", vulkan, why));
-                }
-                progress.report.correctness = checks;
-                return;
+    let small = match synthetic_correctness_model() {
+        Ok(path) => path,
+        Err(why) => {
+            if !runnable.is_empty() || vulkan.is_empty() {
+                checks.push(skipped("cuda", runnable, why.clone()));
             }
-        },
+            if !vulkan.is_empty() {
+                checks.push(skipped("vulkan", vulkan, why));
+            }
+            progress.report.correctness = checks;
+            return;
+        }
     };
     progress.report.correctness = checks;
-    if synthetic {
-        say(&format!("the synthetic qwen35 correctness model is {}", small.display()));
-    }
+    say(&format!("the synthetic qwen35 correctness model is {}", small.display()));
 
     // Every placement answers first; the reference reads the answers after,
     // when no model holds the devices.
@@ -821,7 +816,7 @@ async fn correctness(options: &Options, found: &Found, progress: &mut Progress<'
             }
         }
     }
-    if synthetic && let Some(dir) = small.parent() {
+    if let Some(dir) = small.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -1069,16 +1064,22 @@ mod tests {
         // Not asked (the recommendations are not there yet): still by name.
         let asked = found::how_to_get(Role::FlashNext, &recommendations);
         assert!(asked.contains("--model qwen3.8-flash-next"), "{asked}");
-        // The 0.8B and the MTP block are no models by name: their files, as before.
-        let small = found::how_to_get(Role::Small, &recommendations);
-        assert!(small.starts_with("download Qwen3.5-0.8B-Q4_K_M.gguf from "), "{small}");
+        // The MTP block is no model by name: its file, as before.
+        let drafter = found::how_to_get(Role::FlashNextDrafter, &recommendations);
+        assert!(
+            drafter.starts_with("download mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf from "),
+            "{drafter}"
+        );
 
         // The report's file to take is the recommended quant's first file.
         let file = found::download(Role::Dense, &recommendations).unwrap();
         let named = ares_hub::table::named("qwen3.8-27b").unwrap();
         assert_eq!(file, named.quant("UD-IQ3_XXS").unwrap().files[0].path);
         assert_eq!(found::download(Role::Qwen4, &recommendations), None);
-        assert_eq!(found::download(Role::Small, &[]), Some("Qwen3.5-0.8B-Q4_K_M.gguf"));
+        assert_eq!(
+            found::download(Role::FlashNextDrafter, &[]),
+            Some("mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf")
+        );
 
         // The line of the terminal and the reason of the benchmark say it.
         let models = models_found(&Found::default(), &recommendations);
@@ -1269,7 +1270,7 @@ mod tests {
     #[test]
     fn the_drive_of_a_place_is_its_directory_made_absolute() {
         let candidate = |path: &str, bytes| Candidate {
-            role: Role::Small,
+            role: Role::Dense,
             path: PathBuf::from(path),
             bytes,
             file_type: None,

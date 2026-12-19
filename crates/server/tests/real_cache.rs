@@ -5,8 +5,8 @@
 //! from the drive after a restart of the server, and after the model was
 //! unloaded and loaded again in router mode, with the reply of the first run.
 //!
-//! Needs `ARES_TEST_CUDA=1`; the small model is the synthetic `qwen35` file,
-//! unless `ARES_TEST_QWEN35_0_8B` names the real Qwen3.5-0.8B file. `ARES_TEST_DEVICE` names the device of the small model
+//! Needs `ARES_TEST_CUDA=1`; the small model is the synthetic `qwen35` file.
+//! `ARES_TEST_DEVICE` names the device of the small model
 //! (default 0), `ARES_TEST_PORT` the first of the ports on 127.0.0.1 the tests
 //! listen on (default 18970) and `ARES_TEST_CACHE_DIR` the directory the
 //! stores are made in (default: the tests' directory under the build's). The
@@ -19,8 +19,7 @@
 //! the devices of `ARES_TEST_DEVICES` (default both).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_cache -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_cache -- --test-threads=1 --nocapture
 //! ```
 //!
 //! The prompts are lists of facts and the replies copy from them, so that the
@@ -34,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use common::fresh;
 use common::process::{Client, Server, ares};
-use common::{model_file, real_small_model, small_model_file, test_device};
+use common::{model_file, small_model_file, test_device};
 use serde_json::json;
 
 mod common;
@@ -136,22 +135,16 @@ fn args(model: &Path, rest: &[&str]) -> Vec<String> {
 fn turns(server: &Client, model: &str, seed: u64, lines: u32) -> (String, Said, String, Said) {
     let first = format!("{}{}", facts(seed, lines), question(7));
     let one = complete(server, model, &first, 12);
-    if real_small_model() {
-        assert!(one.text.contains(&code_of(seed, 7).to_string()), "{one:?}");
-    }
     let second = format!("{first}{}\n{}", one.text, question(lines - 3));
     let two = complete(server, model, &second, 12);
-    if real_small_model() {
-        assert!(two.text.contains(&code_of(seed, lines - 3).to_string()), "{two:?}");
-    }
     (first, one, second, two)
 }
 
-/// The lines of facts in a conversation: the real 0.8B's tokenizer makes about
-/// 10 tokens of each, the synthetic byte-level model about 30, so each fills
-/// about half the context of the small model's tests.
+/// The lines of facts in a conversation: the synthetic byte-level model makes
+/// about 30 tokens of each, so 140 fill about half the context of the small
+/// model's tests.
 fn lines() -> u32 {
-    if real_small_model() { 330 } else { 140 }
+    140
 }
 
 fn name_of(model: &Path) -> String {
@@ -258,9 +251,6 @@ fn the_next_turn_after_a_restart_resumes_after_the_last_reply() {
     let third = format!("{second}{}\n{}", two.text, question(100));
     let three = complete(&server, &name, &third, 12);
     eprintln!("the third turn: {three:?}, the second prompt had {} tokens", two.prompt_tokens);
-    if real_small_model() {
-        assert!(three.text.contains(&code_of(9, 100).to_string()), "{three:?}");
-    }
     assert!(three.cached_tokens > two.prompt_tokens, "{three:?} after {two:?}");
     server.stop();
 }

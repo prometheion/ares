@@ -1,24 +1,21 @@
 //! The OpenAI Responses API through the server, with the synthetic served
-//! `qwen35` model on a GPU by default (the real Qwen3.5-0.8B when
-//! `ARES_TEST_QWEN35_0_8B` names it): a response comes back as items, a
-//! stream put together is the response that is returned whole, a required
-//! call of a function has arguments of its schema and its output is answered,
-//! a conversation whose items are sent back (the reasoning item included) is
+//! `qwen35` model on a GPU: a response comes back as items, a stream put
+//! together is the response that is returned whole, a required call of a
+//! function has arguments of its schema and its output is answered, a
+//! conversation whose items are sent back (the reasoning item included) is
 //! counted and run, and the counts of the two OpenAI routes are the prompts
 //! their requests report when they run. Lines that start with `RES` say what
 //! the model did.
 //!
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
-//! names the device (default 0). The synthetic model needs no file; real
-//! model-quality assertions are kept for a real file (`ARES_TEST_QWEN35_0_8B`
-//! or `ARES_TEST_API_MODEL`). With `ARES_TEST_API_MODEL` the tests run on that
-//! file instead, loaded as `ares --model` loads it (Flash-Next, the 27B: see
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
 //! `gpu/mod.rs`).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_responses -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_responses -- --test-threads=1 --nocapture
 //! ```
 
 use axum::Router;

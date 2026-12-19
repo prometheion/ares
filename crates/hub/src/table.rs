@@ -112,7 +112,7 @@ pub struct File {
     pub older: &'static [&'static str],
 }
 
-/// A file of its own: a drafter, or the model of the self-check.
+/// A file of its own: a drafter.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Single {
     pub source: Source,
@@ -124,12 +124,6 @@ pub struct Single {
 pub struct Norm {
     pub tensor: &'static str,
     pub sha256: &'static str,
-}
-
-/// The small model (Qwen3.5 0.8B) the self-check holds the devices' answers to the CPU reference
-/// with. It is no model by name.
-pub fn reference() -> &'static Single {
-    &sources::REFERENCE
 }
 
 /// Every model the table names.

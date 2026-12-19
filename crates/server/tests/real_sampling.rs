@@ -1,6 +1,5 @@
 //! What a request can ask of the sampler, through the server, with the
-//! synthetic served `qwen35` model on a GPU by default (the real Qwen3.5-0.8B
-//! when `ARES_TEST_QWEN35_0_8B` names it), and with the 27B and its MTP block
+//! synthetic served `qwen35` model on a GPU, and with the 27B and its MTP block
 //! for what drafts do to it.
 //!
 //! The server runs in this process over the real engine (requests go through
@@ -10,16 +9,14 @@
 //! will use. `real.rs` runs the binary over sockets.
 //!
 //! Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE` names the device (default 0).
-//! The synthetic model needs no file; real model-quality assertions are kept
-//! for a real file (`ARES_TEST_QWEN35_0_8B` or `ARES_TEST_API_MODEL`). The
-//! synthetic model has no draft block, so nothing is drafted for it: the tests
-//! of drafts need `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two
-//! GPUs, and compare the reply to a request with the reply to the same request
-//! that says `"draft": false`. Lines that start with `RES` are measurements.
+//! The synthetic model needs no file; the synthetic model has no draft block,
+//! so nothing is drafted for it. The tests of drafts need
+//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two GPUs, and
+//! compare the reply to a request with the reply to the same request that says
+//! `"draft": false`. Lines that start with `RES` are measurements.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     ARES_TEST_QWEN38_27B=Qwen3.8-27B-UD-Q4_K_S.gguf \
+//! ARES_TEST_CUDA=1 ARES_TEST_QWEN38_27B=Qwen3.8-27B-UD-Q4_K_S.gguf \
 //!     cargo test --release -p ares-server --test real_sampling -- --test-threads=1
 //! ```
 
@@ -111,8 +108,8 @@ struct Served {
 }
 
 impl Served {
-    /// Starts the engine on the 0.8B, which drafts nothing, with `rule` about
-    /// the tokens of every reply if there is one.
+    /// Starts the engine on the synthetic small model, which drafts nothing,
+    /// with `rule` about the tokens of every reply if there is one.
     async fn start(path: &Path, rule: Option<Rule>) -> Self {
         Self::serve(gpu::small_model(path, Some(false)), rule).await
     }

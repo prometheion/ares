@@ -1,24 +1,21 @@
 //! The Anthropic Messages API through the server, with the synthetic served
-//! `qwen35` model on a GPU by default (the real Qwen3.5-0.8B when
-//! `ARES_TEST_QWEN35_0_8B` names it): a message comes back as blocks, a
-//! stream put together is the message that is returned whole, a required call
-//! of a tool has an input of its schema and its result is answered, a
-//! conversation that is sent back (thinking blocks included) is counted and
-//! run, and the count of a request is the input it reports when it runs.
-//! Lines that start with `RES` say what the model did.
+//! `qwen35` model on a GPU: a message comes back as blocks, a stream put
+//! together is the message that is returned whole, a required call of a tool
+//! has an input of its schema and its result is answered, a conversation that
+//! is sent back (thinking blocks included) is counted and run, and the count
+//! of a request is the input it reports when it runs. Lines that start with
+//! `RES` say what the model did.
 //!
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
-//! names the device (default 0). The synthetic model needs no file; real
-//! model-quality assertions are kept for a real file (`ARES_TEST_QWEN35_0_8B`
-//! or `ARES_TEST_API_MODEL`). With `ARES_TEST_API_MODEL` the tests run on that
-//! file instead, loaded as `ares --model` loads it (Flash-Next, the 27B: see
-//! `gpu/mod.rs`); a message of a model whose replies are not repeatable is
-//! compared with its stream only when the two are the same.
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B, Qwen4-35B-A3B
+//! or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see `gpu/mod.rs`);
+//! a message of a model whose replies are not repeatable is compared with its
+//! stream only when the two are the same.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_messages -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_messages -- --test-threads=1 --nocapture
 //! ```
 
 use axum::Router;

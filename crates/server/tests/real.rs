@@ -6,15 +6,13 @@
 //! Qwen3.8-Flash-Next.
 //!
 //! Needs `ARES_TEST_CUDA=1`; the model is the synthetic `qwen35` file
-//! (`ares_model::qwen35::synthetic::Shape::served`), unless
-//! `ARES_TEST_QWEN35_0_8B` names the real Qwen3.5-0.8B file.
-//! `ARES_TEST_DEVICE` names the device (default 0) and `ARES_TEST_PORT` the
-//! first of the eleven ports on 127.0.0.1 the tests listen on (default 18951).
-//! Every test starts its own server.
+//! (`ares_model::qwen35::synthetic::Shape::served`). `ARES_TEST_DEVICE` names
+//! the device (default 0) and `ARES_TEST_PORT` the first of the eleven ports
+//! on 127.0.0.1 the tests listen on (default 18951). Every test starts its own
+//! server.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test -p ares-server --test real -- --test-threads=1
+//! ARES_TEST_CUDA=1 cargo test -p ares-server --test real -- --test-threads=1
 //! ```
 //!
 //! The servers run as every server does, with the fast products: a row's
@@ -38,9 +36,8 @@ use serde_json::{Value, json};
 
 mod common;
 
-/// The model to serve: `ARES_TEST_QWEN35_0_8B` when it names a real file,
-/// else the synthetic byte-level qwen35 model of the tests; or `None` (and a
-/// note) when the tests do not run on GPUs.
+/// The synthetic byte-level qwen35 model of the tests; or `None` (and a note)
+/// when the tests do not run on GPUs.
 fn model() -> Option<PathBuf> {
     small_model_file()
 }
@@ -134,12 +131,8 @@ fn the_basics_of_a_server_work_with_a_real_model() {
     assert!(["max_tokens", "end_turn"].contains(&rest["stop_reason"].as_str().unwrap()), "{rest}");
     let rest = rest["content"][0]["text"].as_str().unwrap_or_default().to_owned();
     // The template lays the turn out as its own, so the reply need not be the
-    // free one's; it goes on. A model that copies its text may begin the
-    // answer again; a real model does not.
+    // free one's; it goes on.
     assert!(!rest.trim().is_empty(), "{start:?} then {rest:?}");
-    if std::env::var_os("ARES_TEST_QWEN35_0_8B").is_some() {
-        assert!(!rest.starts_with(&start), "{start:?} then {rest:?}");
-    }
     server.stop();
 }
 
@@ -737,7 +730,7 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
     assert!(!status.success() && said.contains("is less than"), "{said}");
 
     // Exactly that much is a server with no RAM to spare: the limit leaves
-    // the prompt cache its two checkpoint places (the 0.8B's is 19.3 MiB each)
+    // the prompt cache its two checkpoint places
     // and nothing more.
     let required = required.to_string();
     let mut few = Vec::from(flags);
@@ -804,7 +797,7 @@ fn first_choice(reply: &Reply) -> (String, Vec<Value>) {
 #[test]
 fn the_sampler_serves_what_a_request_sets_and_reports_the_probabilities() {
     let Some(model) = model() else { return };
-    // The 0.8B thinks first unless told not to: the answers are the reply.
+    // The model thinks first unless told not to: the answers are the reply.
     let server = serve(&model, port(9), &["--chat-var", "enable_thinking=false"]);
     let chat_path = "/v1/chat/completions";
     let question = "Name three colours.";

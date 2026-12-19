@@ -4,18 +4,17 @@
 //! Flide's `next_token` format writes it, greedy, one token): where the chat
 //! reply starts with a label of the question, the decision chose that option.
 //! Several requests in one body give the answers they give one at a time. The
-//! model is the synthetic served `qwen35` by default, the real Qwen3.5-0.8B
-//! when `ARES_TEST_QWEN35_0_8B` names it.
+//! model is the synthetic served `qwen35`.
 //!
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket). Needs `ARES_TEST_CUDA=1`; the synthetic model
-//! needs no file. With `ARES_TEST_API_MODEL` the tests run on that file
-//! instead, loaded as `ares --model` loads it (the 27B, Flash-Next: see
-//! `gpu/mod.rs`). Lines that start with `RES` are the measurements.
+//! needs no file. With `ARES_TEST_API_MODEL` the tests run on that real model
+//! instead (Qwen3.8-27B, Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as
+//! `ares --model` loads it: see `gpu/mod.rs`). Lines that start with `RES` are
+//! the measurements.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_systemone -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_systemone -- --test-threads=1 --nocapture
 //! ```
 
 use std::time::Instant;

@@ -1,21 +1,18 @@
 //! Structured output through the server, with the synthetic served `qwen35`
-//! model on a GPU by default (the real Qwen3.5-0.8B when `ARES_TEST_QWEN35_0_8B`
-//! names it): a JSON schema is obeyed and the reply parses, `json_object`
+//! model on a GPU: a JSON schema is obeyed and the reply parses, `json_object`
 //! parses, a GBNF grammar is obeyed, and with thinking on the thinking is free
 //! and the answer obeys. The cost of the grammar in generation speed is
 //! measured at the end (lines that start with `RES`).
 //!
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
-//! names the device (default 0). The synthetic model needs no file; real
-//! model-quality assertions are kept for a real file (`ARES_TEST_QWEN35_0_8B`
-//! or `ARES_TEST_API_MODEL`). With `ARES_TEST_API_MODEL` the tests run on that
-//! file instead, loaded as `ares --model` loads it (Flash-Next, the 27B: see
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
 //! `gpu/mod.rs`).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_structured -- --test-threads=1
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_structured -- --test-threads=1
 //! ```
 
 use ares_gguf::Gguf;
@@ -40,9 +37,9 @@ impl std::ops::Deref for Served {
 }
 
 impl Served {
-    /// The 0.8B, or the model of `ARES_TEST_API_MODEL`. With `thinking` the
-    /// model thinks when a request does not say otherwise; without, it does
-    /// not.
+    /// The synthetic small model, or the model of `ARES_TEST_API_MODEL`. With
+    /// `thinking` the model thinks when a request does not say otherwise;
+    /// without, it does not.
     async fn start(thinking: bool) -> Option<Self> {
         gpu::Served::any(Some(thinking)).await.map(Self)
     }
@@ -303,9 +300,9 @@ async fn with_thinking_on_the_thinking_is_free_and_the_answer_obeys() {
     assert!(serde_json::from_str::<Value>(thinking.trim()).is_err(), "{thinking:?}");
 
     // The answer obeys once the thinking is over. When that is, is the
-    // model's business: the 0.8B, taking the most probable token, thinks about
-    // this question in a loop of six lines to any limit, with the rule and
-    // without. So the token of the closing tag gets a bias, the least of a
+    // model's business: the synthetic model, taking the most probable token,
+    // writes one letter again and again, with the rule and without. So the
+    // token of the closing tag gets a bias, the least of a
     // ladder with which the reply leaves its thinking and ends by itself;
     // none where the model leaves by itself. A bias brings the tag forward
     // and changes nothing else: the tag is no part of the answer's JSON.
