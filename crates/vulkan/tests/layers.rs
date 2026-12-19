@@ -967,8 +967,14 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                 let (pa, pb) = (rows(&mut rng, 2.0), rows(&mut rng, 3.0));
                 let x0 = rows(&mut rng, 5.0);
                 let weight: Vec<f32> = (0..d).map(|_| 0.5 + rng.unit().abs()).collect();
+                let post_weight: Vec<f32> = (0..d).map(|_| 0.5 + rng.unit().abs()).collect();
                 let wire_bytes = partial_wire_bytes(form, n_rows as u32, d as u32);
-                let (pab, pbb, wb) = (gpu.floats(&pa), gpu.floats(&pb), gpu.floats(&weight));
+                let (pab, pbb, wb, pwb) = (
+                    gpu.floats(&pa),
+                    gpu.floats(&pb),
+                    gpu.floats(&weight),
+                    gpu.floats(&post_weight),
+                );
                 let (wa, wbuf) = (gpu.empty(wire_bytes), gpu.empty(wire_bytes));
                 unsafe {
                     for (p, wire) in [(&pab, &wa), (&pbb, &wbuf)] {
@@ -1024,16 +1030,36 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                 let sum: Vec<f32> = x0.iter().zip(&want).map(|(x, s)| x + s).collect();
                 let sum64: Vec<f64> = sum.iter().map(|v| f64::from(*v)).collect();
                 let normed = norm_reference(&sum, Some(&weight), d, 1e-6, NormKind::Rms);
+                let post_eps = 1e-5f32;
+                // The post-norm is of the partials before they join the residual.
+                let post: Vec<f64> =
+                    norm_reference(&want, Some(&post_weight), d, post_eps, NormKind::Rms);
+                let post_x: Vec<f32> = x0.iter().zip(&post).map(|(v, p)| *v + *p as f32).collect();
+                let post_x64: Vec<f64> = post_x.iter().map(|v| f64::from(*v)).collect();
+                let post_normed = norm_reference(&post_x, Some(&weight), d, 1e-6, NormKind::Rms);
                 for own_rank in [0u32, 1] {
                     let (own, peer) = if own_rank == 0 { (&wa, &wbuf) } else { (&wbuf, &wa) };
-                    for mode in 0..3 {
+                    for mode in 0..6 {
                         let xb = gpu.floats(&x0);
                         let xn = gpu.empty((n_rows * d * 4) as u64);
                         let act = gpu.empty(act::Layout::of((n_rows * d) as u64).bytes);
                         let norm = match mode {
                             0 => MergeNorm::None,
                             1 => MergeNorm::Rows { weight: wb.ptr(), out: xn.ptr() },
-                            _ => MergeNorm::Quantized { weight: wb.ptr(), act: act.ptr() },
+                            2 => MergeNorm::Quantized { weight: wb.ptr(), act: act.ptr() },
+                            3 => MergeNorm::PostNone { post_weight: pwb.ptr(), post_eps },
+                            4 => MergeNorm::PostRows {
+                                post_weight: pwb.ptr(),
+                                post_eps,
+                                weight: wb.ptr(),
+                                out: xn.ptr(),
+                            },
+                            _ => MergeNorm::PostQuantized {
+                                post_weight: pwb.ptr(),
+                                post_eps,
+                                weight: wb.ptr(),
+                                act: act.ptr(),
+                            },
                         };
                         unsafe {
                             gpu.layers
@@ -1055,28 +1081,44 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                         }
                         let what = format!("{form:?} {n_rows}x{d} rank {own_rank} mode {mode}");
                         let got = gpu.read(&xb, n_rows * d);
-                        for (i, (g, w)) in got.iter().zip(&sum).enumerate() {
-                            assert_eq!(g.to_bits(), w.to_bits(), "{what}: value {i} of the sum");
+                        let post = mode >= 3;
+                        let want_x = if post { &post_x } else { &sum };
+                        let want64 = if post { &post_x64 } else { &sum64 };
+                        if !post {
+                            for (i, (g, w)) in got.iter().zip(want_x).enumerate() {
+                                assert_eq!(
+                                    g.to_bits(),
+                                    w.to_bits(),
+                                    "{what}: value {i} of the sum"
+                                );
+                            }
                         }
-                        assert_eq!(rel_max(&got, &sum64), 0.0);
+                        let xerr = rel_max(&got, want64);
+                        if post {
+                            seen = seen.max(xerr);
+                            assert!(xerr < 3e-7, "{what}: post-normed residual: {xerr}");
+                        } else {
+                            assert_eq!(xerr, 0.0, "{what}: the sum");
+                        }
+                        let want_norm = if post { &post_normed } else { &normed };
                         match mode {
-                            1 => {
+                            1 | 4 => {
                                 // Row by row: the rows differ by eleven orders of magnitude.
                                 for r in 0..n_rows {
                                     let err = rel_max(
                                         &gpu.read(&xn, n_rows * d)[r * d..(r + 1) * d],
-                                        &normed[r * d..(r + 1) * d],
+                                        &want_norm[r * d..(r + 1) * d],
                                     );
                                     seen = seen.max(err);
                                     assert!(err < 3e-7, "{what}: norm of row {r}: {err}");
                                 }
                             }
-                            2 => {
+                            2 | 5 => {
                                 let copy = check_fused_layout(&gpu, &act, n_rows * d, &what);
                                 for r in 0..n_rows {
                                     let err = rel_max(
                                         &copy[r * d..(r + 1) * d],
-                                        &normed[r * d..(r + 1) * d],
+                                        &want_norm[r * d..(r + 1) * d],
                                     );
                                     seen = seen.max(err);
                                     assert!(err < 3e-7, "{what}: quantized norm of row {r}: {err}");
