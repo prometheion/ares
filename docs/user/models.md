@@ -178,7 +178,9 @@ name is always the one that drafts. A request can turn drafting off for itself w
 `"draft": false`.
 
 `--draft-vocab` limits the tokens a model drafter proposes ([draft-vocab.md](draft-vocab.md) has
-the ready lists and how to make one). `--window` sets the rows of a sequence's window. Both need a
+the ready lists and how to make one). The ready lists exist for the Qwen tokenizer (`qwen35-*`)
+and Muse Glimmer's (`inkling2-*`); on a tensor split a list is also what lets a drafter see tokens
+whose head rows are on the other card. `--window` sets the rows of a sequence's window. Both need a
 model drafter.
 
 A drafter written in Q4 or Q2 has its transformer matrices in Q4_K or Q2_K. A DFlash drafter's
