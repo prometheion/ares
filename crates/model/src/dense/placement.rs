@@ -202,6 +202,7 @@ pub(super) fn layer_parts(l: &crate::dense::LayerTensors<'_>) -> (u64, u64) {
             }
             MixerTensors::Attention(a) => {
                 matrix_bytes(&a.q)
+                    + a.gate.as_ref().map_or(0, matrix_bytes)
                     + matrix_bytes(&a.k)
                     + matrix_bytes(&a.v)
                     + matrix_bytes(&a.out)
@@ -344,8 +345,11 @@ impl Placement {
             )));
         }
         // Key heads per unit: the heads whose value columns fill a block of 256.
-        let key_unit = (256 / r.head_v_dim).max(1) as u32;
-        if !r.n_k_heads.is_multiple_of(key_unit as usize) || !256usize.is_multiple_of(r.head_v_dim)
+        let recurrent = (0..c.n_layer()).any(|layer| !c.is_attention(layer));
+        let key_unit = (256 / r.head_v_dim.max(1)).max(1) as u32;
+        if recurrent
+            && (!r.n_k_heads.is_multiple_of(key_unit as usize)
+                || !256usize.is_multiple_of(r.head_v_dim))
         {
             return Err(PlacementError(format!(
                 "{} key heads of {} values cannot be cut into whole blocks of 256",
@@ -565,7 +569,7 @@ mod tests {
                 n_head: 24,
                 n_head_kv: 4,
                 head_dim: 256,
-                rope: Rope { dim: 64, sections: [11, 11, 10, 0], freq_base: 1e7 },
+                rope: Rope { dim: 64, normal: false, sections: [11, 11, 10, 0], freq_base: 1e7 },
             },
             recurrent: Recurrent {
                 conv_kernel: 4,
@@ -575,6 +579,12 @@ mod tests {
                 head_v_dim: 128,
                 gate: ares_gpu::OutputGate::Silu,
             },
+            windows: Vec::new(),
+            rotary: Vec::new(),
+            post_norm_eps: 0.0,
+            embedding_norm: false,
+            logit_scale: None,
+            logit_softcap: None,
         }
     }
 

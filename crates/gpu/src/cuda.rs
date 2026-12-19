@@ -238,6 +238,18 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_f32(self, stream, y, x, n) }?)
     }
 
+    unsafe fn scale_softcap_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::scale_softcap_f32(self, stream, x, n, scale, cap) }?)
+    }
+
     unsafe fn copy_bytes(
         &self,
         stream: &Stream,
@@ -1163,6 +1175,30 @@ impl crate::Planner<Cuda> for ares_cuda::Planner {
         ranges: &[std::ops::Range<u32>],
     ) {
         ares_cuda::Planner::sparse(self, table, entries, row, pos, ranges)
+    }
+
+    fn sparse_alone(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_cuda::Planner::sparse_alone(self, table, entries, row, pos, ranges, swap)
+    }
+
+    fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        ares_cuda::Planner::sliding(self, table, entries, first_row, n_rows, pos0, window)
     }
 
     fn finish(self) -> ares_cuda::Plan {

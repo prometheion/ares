@@ -37,7 +37,7 @@
 //! of JSON, the name after the arguments, several calls in one array) are
 //! among those.
 
-use ares_api::{Json, Tool, ToolCall, ToolFormat};
+use ares_api::{ChannelFormat, Json, Tool, ToolCall, ToolFormat};
 
 use crate::chat::{ChatOptions, ChatTemplate, Message};
 
@@ -55,6 +55,9 @@ const LAST_VALUE: &str = "VALUE_PROBE_b59e";
 /// Reads the format off `template`, or `None` if the template writes calls in
 /// another form, or not at all ([`ChatTemplate::tool_format`]).
 pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
+    if let Some(channels) = crate::channels::detect(template) {
+        return channel_format(template, &channels);
+    }
     let text = rendered(template, true)?;
     // The names stand in the list of tools too, which comes first.
     if let Some(at) = text.find(ANSWER) {
@@ -213,6 +216,80 @@ fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
         text.extend([&format.call_open, *name, &format.name_close, *object, &format.call_close]);
     }
     calls[skip..].starts_with(&text).then_some(format)
+}
+
+/// The call body of a template whose replies are channels: each tool call
+/// channel holds the body of one call, with its own channel header outside it.
+fn channel_format(template: &ChatTemplate, channels: &ChannelFormat) -> Option<ToolFormat> {
+    let text = rendered(template, false)?;
+    let rendered_channels = crate::channels::channels_of(&text, channels);
+    let body_of = |name: &str| {
+        rendered_channels
+            .iter()
+            .find(|(recipient, _)| recipient == name)
+            .map(|(_, body)| body.as_str())
+    };
+    let (first, second, third) = (body_of(FIRST)?, body_of(SECOND)?, body_of(THIRD)?);
+    let at = first.find(FIRST)?;
+    let call_open = &first[..at];
+    let rest = &first[at + FIRST.len()..];
+    let key_at = rest.find(TEXT_KEY)?;
+    let name_to_key = &rest[..key_at];
+    let param_open = &name_to_key[name_to_key.rfind('<')?..];
+    let name_close = name_to_key.strip_suffix(param_open)?;
+    let after_key = &rest[key_at + TEXT_KEY.len()..];
+    let value_at = after_key.find(TEXT_VALUE)?;
+    let key_close = &after_key[..value_at];
+    let after_value = &after_key[value_at + TEXT_VALUE.len()..];
+    let number_key_at = after_value.find(NUMBER_KEY)?;
+    let param_close = after_value[..number_key_at].strip_suffix(param_open)?;
+    let after_number_key = &after_value[number_key_at + NUMBER_KEY.len()..];
+    let number_value_at = after_number_key.find(NUMBER_VALUE)?;
+    if &after_number_key[..number_value_at] != key_close {
+        return None;
+    }
+    let after_number_value = &after_number_key[number_value_at + NUMBER_VALUE.len()..];
+    let call_close = after_number_value.strip_prefix(param_close)?;
+    let format = ToolFormat {
+        call_open: call_open.to_owned(),
+        name_close: name_close.to_owned(),
+        param_open: param_open.to_owned(),
+        key_close: key_close.to_owned(),
+        param_close: param_close.to_owned(),
+        call_close: call_close.to_owned(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    };
+    let pieces = [
+        &format.call_open,
+        &format.name_close,
+        &format.param_open,
+        &format.key_close,
+        &format.param_close,
+        &format.call_close,
+    ];
+    if pieces.iter().any(|piece| piece.is_empty()) || format.trigger().is_empty() {
+        return None;
+    }
+    let one = |name: &str, args: &[(&str, &str)]| -> String {
+        let mut text = String::new();
+        text.push_str(&format.call_open);
+        text.push_str(name);
+        text.push_str(&format.name_close);
+        for (key, value) in args {
+            text.push_str(&format.param_open);
+            text.push_str(key);
+            text.push_str(&format.key_close);
+            text.push_str(value);
+            text.push_str(&format.param_close);
+        }
+        text.push_str(&format.call_close);
+        text
+    };
+    let first_written = one(FIRST, &[(TEXT_KEY, TEXT_VALUE), (NUMBER_KEY, NUMBER_VALUE)]);
+    let second_written = one(SECOND, &[(LAST_KEY, LAST_VALUE)]);
+    let third_written = one(THIRD, &[]);
+    (first == first_written && second == second_written && third == third_written).then_some(format)
 }
 
 /// The calls of the probe message as the pieces of `format` write them.
@@ -401,6 +478,83 @@ mod tests {
         assert_eq!(format.after_trigger(), "\n{\"name\": \"");
         // The tagged form is not.
         assert!(!detect(&template(TAGGED)).expect("a format").json_arguments());
+    }
+
+    /// A template that frames replies in named channels and writes each tool
+    /// call as an ATEM body in the channel named after the tool (Muse
+    /// Glimmer's form).
+    const CHANNELS: &str = r#"{%- macro render_atem(tc) -%}
+{{- '<atem:function_calls>\n<atem:invoke name="' -}}{{- tc.function.name -}}{{- '">\n' -}}
+{%- for key, value in tc.function.arguments|items -%}
+{{- '<atem:parameter name="' -}}{{- key -}}{{- '">' -}}{{- value -}}{{- '</atem:parameter>\n' -}}
+{%- endfor -%}
+{{- '</atem:invoke>\n</atem:function_calls>' -}}
+{%- endmacro -%}
+{%- for message in messages -%}
+{%- if message.role == 'user' -%}<|start|>user<|message|>{{ message.content }}<|eot|>
+{%- elif message.role == 'assistant' -%}
+{%- if message.reasoning_content -%}<|start|>assistant to=self<|message|>{{ message.reasoning_content }}<|eom|>{%- endif -%}
+{%- if message.tool_calls -%}
+{%- if message.content -%}<|start|>assistant to=commentary<|message|>{{ message.content }}<|eom|>{%- endif -%}
+{%- for tool_call in message.tool_calls -%}
+<|start|>assistant to={{ tool_call.function.name }}<|message|>{{ render_atem(tool_call) }}{{ '<|eot|>' if loop.last else '<|eom|>' }}
+{%- endfor -%}
+{%- elif message.content -%}<|start|>assistant to=user<|message|>{{ message.content }}<|eot|>{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}"#;
+
+    #[test]
+    fn the_calls_of_a_channel_template_are_read_off_its_tool_channels() {
+        let template = template(CHANNELS);
+        let format = detect(&template).expect("a channel format");
+        assert_eq!(
+            format,
+            ToolFormat {
+                call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+                name_close: "\">\n".into(),
+                param_open: "<atem:parameter name=\"".into(),
+                key_close: "\">".into(),
+                param_close: "</atem:parameter>\n".into(),
+                call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+                before_calls: String::new(),
+                between_calls: String::new(),
+            }
+        );
+        assert_eq!(format.trigger(), "<atem:function_calls>");
+        let thinking = template.thinking_format().expect("channel thinking");
+        let channels = thinking.channels.expect("the channel framing");
+        assert_eq!(
+            (channels.prompt.as_str(), channels.reasoning.as_str()),
+            ("<|start|>assistant", "self")
+        );
+        assert_eq!(
+            (thinking.prompt_on.as_str(), thinking.end.as_str()),
+            ("<|start|>assistant", "<|eom|>")
+        );
+        // The rendered assistant turn has the commentary channel and one
+        // channel per call, each call body framed by the format's pieces.
+        let text = rendered(&template, false).expect("a rendering");
+        let own = crate::channels::channels_of(&text, &channels);
+        assert_eq!(own.len(), 4);
+        assert_eq!(own[0], ("commentary".to_owned(), ANSWER.to_owned()));
+        let body = |name: &str, args: &[(&str, &str)]| {
+            let mut body = format!("{}{name}{}", format.call_open, format.name_close);
+            for (key, value) in args {
+                body.push_str(&format!(
+                    "{}{key}{}{value}{}",
+                    format.param_open, format.key_close, format.param_close
+                ));
+            }
+            body.push_str(&format.call_close);
+            body
+        };
+        assert_eq!(
+            own[1],
+            (FIRST.to_owned(), body(FIRST, &[(TEXT_KEY, TEXT_VALUE), (NUMBER_KEY, NUMBER_VALUE)]))
+        );
+        assert_eq!(own[2], (SECOND.to_owned(), body(SECOND, &[(LAST_KEY, LAST_VALUE)])));
+        assert_eq!(own[3], (THIRD.to_owned(), body(THIRD, &[])));
     }
 
     #[test]

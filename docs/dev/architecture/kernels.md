@@ -662,7 +662,9 @@ bits, and each is fixed by the row alone:
    multiprocessor over the device's KV heads, at most 64 pieces) cut over the entries the row
    reads. Rows of a window that read the same entries share pieces and items, so cells are read
    once for all; a window that begins a new entry is two tiles of rows. Other sequences change
-   nothing, and these rows read no prefix together with other sequences.
+   nothing, and these rows read no prefix together with other sequences. A sliding-window layer
+   plans its generated rows as sparse ranges of their newest cells (`Planner::sparse_alone`),
+   with the pieces of the row alone whatever else the step holds.
 2. **The kernel** is the tensor-core kernel in a decode shape (8, 16, 48), for one row as for
    eight: a vector's arithmetic is the same whatever shares the item; cells past a row's own are
    masked to exact zeros. The direct kernel (faster for one row over quantized K and V) is not
@@ -670,7 +672,8 @@ bits, and each is fixed by the row alone:
    serves rows over a list of ranges (`qwen4exp`) and the MTP chain's links, whose results are
    proposals.
 3. **Entries** are the caller's: with `q7` to `q4`, rows past the position where a tile leaves the
-   newest cells read it converted.
+   newest cells read it converted, through the item's swapped entry for sparse rows as for
+   dense windows.
 
 **Wide windows.** A window of more than 48 vectors (9 rows of the 27B's 6 query heads per KV head,
 5 of Flash-Next's 12) is two items over the same pieces and decodes every cell twice; a server's

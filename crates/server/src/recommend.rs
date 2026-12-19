@@ -242,9 +242,11 @@ fn view_of(
     };
     let said = |e: LoadError| e.to_string();
     let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
-    // A dense model goes to the dense pipeline's plan: a `qwen35` model, and a `qwen4exp` one
-    // whose layers have no experts (decided by its header, as the load decides by the file).
+    // A dense model goes to the dense pipeline's plan: a `qwen35` or `muse-glimmer` model, and a
+    // `qwen4exp` one whose layers have no experts (decided by its header, as the load decides by
+    // the file).
     let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
+        || named.architecture == ares_model::muse_glimmer::config::ARCHITECTURE
         || crate::load::dense_qwen4(&hollow(false)?).map_err(said)?;
     if dense {
         // With the block of a fetched drafter where the file has none.
@@ -296,7 +298,7 @@ fn block_on_device(named: &Named, quant: &Quant) -> u64 {
         let counted = first.iter().filter(|tensor| !only_fixed || fixed(tensor.name));
         counted.map(|tensor| tensor.dims.iter().product::<u64>()).sum()
     };
-    let block = named.mtp.file.bytes / 17 * 9;
+    let block = named.mtp.as_ref().map_or(0, |mtp| mtp.file.bytes / 17 * 9);
     (block as f64 * elements(true) as f64 / elements(false).max(1) as f64) as u64
 }
 
@@ -447,11 +449,10 @@ pub(crate) fn recommend(
             }
         }
     }
-    let (chosen, why) = if named.architecture == ares_model::qwen35::config::ARCHITECTURE {
-        choose_dense(&quants, options)
-    } else {
-        choose_experts(&quants, machine)
-    };
+    let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
+        || named.architecture == ares_model::muse_glimmer::config::ARCHITECTURE;
+    let (chosen, why) =
+        if dense { choose_dense(&quants, options) } else { choose_experts(&quants, machine) };
     let quant = chosen.map(|at| quants[at].quant);
     Recommendation { model: named.name, title: named.title, quant, why, quants }
 }
@@ -615,6 +616,13 @@ mod tests {
         assert_eq!(qwen4.quant, Some("UD-Q6_K_XL"), "{}", qwen4.why);
         assert_eq!(qwen4.quants.len(), 23);
         assert!(view(&qwen4, "UD-IQ2_XXS").text.contains("experts: VRAM 100 %, RAM 0 %"));
+
+        // Muse Glimmer 1.5 30B is dense too: its quant is recommended by the dense rule
+        // (room for the context and the bits), not by the share of experts VRAM and RAM hold.
+        let muse = of("muse-glimmer", &machine);
+        assert!(muse.quant.is_some(), "{}", muse.why);
+        assert_eq!(muse.quants.len(), 15);
+        assert!(muse.why.contains("bits a weight"), "{}", muse.why);
     }
 
     #[test]
@@ -670,7 +678,9 @@ mod tests {
                     let of_block = tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix));
                     of_block.map(|tensor| tensor.bytes()).sum()
                 }
-                None => named.mtp.file.bytes / 17 * 9,
+                None => {
+                    named.mtp.as_ref().expect("the model carries an MTP block").file.bytes / 17 * 9
+                }
             };
             let kept = block_on_device(named, quant);
             assert!(kept > 0 && kept * 4 < whole, "{name}: {kept} of {whole}");

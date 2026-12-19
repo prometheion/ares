@@ -89,7 +89,11 @@ pub fn run(
     });
     match steps.load(&model) {
         Ok(_) if !named.mtp_by_default => {
-            terminal.write("  no drafter (--drafters mtp drafts with the model's MTP block)\n");
+            terminal.write(if named.mtp.is_some() {
+                "  no drafter (--drafters mtp drafts with the model's MTP block)\n"
+            } else {
+                "  no drafter (this model has no MTP block)\n"
+            });
         }
         Ok(chosen) if chosen.is_empty() => {
             terminal.write("  the drafter: the one kept before\n");
@@ -296,18 +300,26 @@ fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
         }
     }
     let carried = named.tensors(quant, false).iter().any(|tensor| tensor.name.contains(".nextn."));
-    text += &match carried {
-        true => {
+    text += &match (carried, &named.mtp, &named.dflash) {
+        (true, _, _) => {
             "  the drafter: the MTP block of that file, written in Q4 and in Q2 (one is kept)\n"
                 .to_owned()
         }
-        false => format!(
+        (false, Some(mtp), _) => format!(
             "  the drafter: {} of {} ({}), where it is not there, written in Q4 and in Q2; the \
              download is deleted and one of the two is kept\n",
-            named.mtp.file.path,
-            named.mtp.source.repository,
-            Bytes(named.mtp.file.bytes)
+            mtp.file.path,
+            mtp.source.repository,
+            Bytes(mtp.file.bytes)
         ),
+        (false, None, Some(dflash)) => format!(
+            "  no drafter by default; --drafters dflash fetches {} of {} ({}), where it is not \
+             there, written in Q4 and in Q2\n",
+            dflash.file.path,
+            dflash.source.repository,
+            Bytes(dflash.file.bytes)
+        ),
+        (false, None, None) => "  no drafter: this model has no MTP block\n".to_owned(),
     };
     let free = survey.free.map(|free| format!(" ({} free)", Bytes(free)));
     text += &format!(

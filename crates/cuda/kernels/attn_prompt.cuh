@@ -338,6 +338,19 @@ static __device__ void attn_prompt_body(
     uint32_t lim_min = min(limA, limB);
 #pragma unroll
     for (int h = 4; h < 32; h <<= 1) lim_min = min(lim_min, __shfl_xor_sync(0xffffffffu, lim_min, h));
+    // A sliding window's per-row lower limit: the newest `pad` cells up to the row's position.
+    // Chunks that start at or after the largest limit of the warp need no lower mask.
+    const bool sliding = (it.flags & ITEM_SLIDING) != 0;
+    const uint32_t swindow = it.pad;
+    auto low_of = [&](int v) -> uint32_t {
+        if (v >= nvec || !sliding) return 0u;
+        const uint32_t pos = rows[row_ids[it.row0 + v / G]].pos;
+        return pos + 1 > swindow ? pos + 1 - swindow : 0u;
+    };
+    const uint32_t lowA = low_of(vA), lowB = low_of(vB);
+    uint32_t low_max = max(lowA, lowB);
+#pragma unroll
+    for (int h = 4; h < 32; h <<= 1) low_max = max(low_max, __shfl_xor_sync(0xffffffffu, low_max, h));
     float qsA = 1.0f, qsB = 1.0f;  // the scales of the integer queries (I8)
     for (int v = warp * 16; v < warp * 16 + 16; ++v) {
         float x[GROUPS];
@@ -618,7 +631,7 @@ static __device__ void attn_prompt_body(
     // the mean term, the mask, the online softmax over the 32 cells of chunk c0 (rows A and B
     // of this thread), then O += P V with P V of the chunk summed in f16
     auto weights_and_pv = [&](float (&s)[4][4], uint32_t c0) {
-        const bool mask = c0 + C - 1 > lim_min || c0 + C > end;
+        const bool mask = c0 + C - 1 > lim_min || c0 + C > end || c0 < low_max;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
@@ -627,8 +640,8 @@ static __device__ void attn_prompt_body(
                 float a = fmaf(s[nt][j], qsA, mdA), b = fmaf(s[nt][2 + j], qsB, mdB);
                 if (mask) {
                     const uint32_t cell = c0 + nt * 8 + 2 * tq + j;
-                    a = (cell < end && cell <= limA) ? a : -INFINITY;
-                    b = (cell < end && cell <= limB) ? b : -INFINITY;
+                    a = (cell < end && cell <= limA && cell >= lowA) ? a : -INFINITY;
+                    b = (cell < end && cell <= limB && cell >= lowB) ? b : -INFINITY;
                 }
                 s[nt][j] = a;
                 s[nt][2 + j] = b;

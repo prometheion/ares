@@ -782,8 +782,7 @@ fn rope_pair(pos: [i32; 4], p: usize, rope: &RopeParams) -> (f64, f64) {
 fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
     let Some(gpus) = gpus() else { return };
     let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] };
-    let shape = AttentionShape { n_head: 6, n_kv_head: 2, head_dim: 256 };
-    let (nh, nkv, hd) = (shape.n_head as usize, shape.n_kv_head as usize, shape.head_dim as usize);
+    let (nh, nkv, hd) = (6usize, 2usize, 256usize);
     for device in gpus {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x5EED_0006);
@@ -840,72 +839,82 @@ fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
         let k_norm: Vec<f32> = (0..hd).map(|_| 0.5 + rng.unit().abs()).collect();
         let (qgb, kb, qnb, knb) =
             (gpu.floats(&qg), gpu.floats(&k), gpu.floats(&q_norm), gpu.floats(&k_norm));
-        for with_gate in [true, false] {
-            let q_out = gpu.empty((n * nh * hd * 4) as u64);
-            let gate_out = gpu.empty((n * nh * hd * 4) as u64);
-            let k_out = gpu.empty((n * nkv * hd * 4) as u64);
-            unsafe {
-                gpu.layers
-                    .attn_prep(
-                        &gpu.stream,
-                        step.ptr(),
-                        record.dims(),
-                        shape,
-                        rope.dim,
-                        1e-6,
-                        qgb.ptr(),
-                        kb.ptr(),
-                        qnb.ptr(),
-                        knb.ptr(),
-                        table.ptr(),
-                        q_out.ptr(),
-                        with_gate.then(|| gate_out.ptr()),
-                        k_out.ptr(),
-                    )
-                    .unwrap();
-            }
-            let mut want_q = vec![0.0f64; n * nh * hd];
-            let mut want_g = vec![0.0f64; n * nh * hd];
-            let mut want_k = vec![0.0f64; n * nkv * hd];
-            let rotate = |row: usize, head: &mut [f64]| {
-                let src = head.to_vec();
-                for p in 0..half {
-                    let (c, s) = rope_pair(positions[row], p, &rope);
-                    head[p] = src[p] * c - src[p + half] * s;
-                    head[p + half] = src[p] * s + src[p + half] * c;
-                }
+        for normal_rope in [false, true] {
+            let shape = AttentionShape {
+                n_head: nh as u32,
+                n_kv_head: nkv as u32,
+                head_dim: hd as u32,
+                separate_gate: false,
+                normal_rope,
             };
-            for r in 0..n {
-                for h in 0..nh {
-                    let src = &qg[(r * nh + h) * 2 * hd..][..2 * hd];
-                    let mut head =
-                        norm_reference(&src[..hd], Some(&q_norm), hd, 1e-6, NormKind::Rms);
-                    rotate(r, &mut head);
-                    want_q[(r * nh + h) * hd..][..hd].copy_from_slice(&head);
-                    for j in 0..hd {
-                        want_g[(r * nh + h) * hd + j] = f64::from(src[hd + j]);
+            for with_gate in [true, false] {
+                let q_out = gpu.empty((n * nh * hd * 4) as u64);
+                let gate_out = gpu.empty((n * nh * hd * 4) as u64);
+                let k_out = gpu.empty((n * nkv * hd * 4) as u64);
+                unsafe {
+                    gpu.layers
+                        .attn_prep(
+                            &gpu.stream,
+                            step.ptr(),
+                            record.dims(),
+                            shape,
+                            rope.dim,
+                            1e-6,
+                            qgb.ptr(),
+                            kb.ptr(),
+                            qnb.ptr(),
+                            knb.ptr(),
+                            table.ptr(),
+                            q_out.ptr(),
+                            with_gate.then(|| gate_out.ptr()),
+                            k_out.ptr(),
+                        )
+                        .unwrap();
+                }
+                let mut want_q = vec![0.0f64; n * nh * hd];
+                let mut want_g = vec![0.0f64; n * nh * hd];
+                let mut want_k = vec![0.0f64; n * nkv * hd];
+                let rotate = |row: usize, head: &mut [f64]| {
+                    let src = head.to_vec();
+                    for p in 0..half {
+                        let (c, s) = rope_pair(positions[row], p, &rope);
+                        let (a, b) = if normal_rope { (2 * p, 2 * p + 1) } else { (p, p + half) };
+                        head[a] = src[a] * c - src[b] * s;
+                        head[b] = src[a] * s + src[b] * c;
+                    }
+                };
+                for r in 0..n {
+                    for h in 0..nh {
+                        let src = &qg[(r * nh + h) * 2 * hd..][..2 * hd];
+                        let mut head =
+                            norm_reference(&src[..hd], Some(&q_norm), hd, 1e-6, NormKind::Rms);
+                        rotate(r, &mut head);
+                        want_q[(r * nh + h) * hd..][..hd].copy_from_slice(&head);
+                        for j in 0..hd {
+                            want_g[(r * nh + h) * hd + j] = f64::from(src[hd + j]);
+                        }
+                    }
+                    for h in 0..nkv {
+                        let src = &k[(r * nkv + h) * hd..][..hd];
+                        let mut head = norm_reference(src, Some(&k_norm), hd, 1e-6, NormKind::Rms);
+                        rotate(r, &mut head);
+                        want_k[(r * nkv + h) * hd..][..hd].copy_from_slice(&head);
                     }
                 }
-                for h in 0..nkv {
-                    let src = &k[(r * nkv + h) * hd..][..hd];
-                    let mut head = norm_reference(src, Some(&k_norm), hd, 1e-6, NormKind::Rms);
-                    rotate(r, &mut head);
-                    want_k[(r * nkv + h) * hd..][..hd].copy_from_slice(&head);
-                }
-            }
-            let (eq, ek) = (
-                rel_max(&gpu.read(&q_out, n * nh * hd), &want_q),
-                rel_max(&gpu.read(&k_out, n * nkv * hd), &want_k),
-            );
-            report(&gpu, "attn_prep", eq.max(ek));
-            assert!(eq < 5e-7 && ek < 5e-7, "q {eq}, k {ek}");
-            if with_gate {
-                assert_eq!(rel_max(&gpu.read(&gate_out, n * nh * hd), &want_g), 0.0);
-            } else {
-                assert!(
-                    gpu.read(&gate_out, 4).iter().all(|v| v.is_nan()),
-                    "the gate must be left alone"
+                let (eq, ek) = (
+                    rel_max(&gpu.read(&q_out, n * nh * hd), &want_q),
+                    rel_max(&gpu.read(&k_out, n * nkv * hd), &want_k),
                 );
+                report(&gpu, "attn_prep", eq.max(ek));
+                assert!(eq < 5e-7 && ek < 5e-7, "q {eq}, k {ek}");
+                if with_gate {
+                    assert_eq!(rel_max(&gpu.read(&gate_out, n * nh * hd), &want_g), 0.0);
+                } else {
+                    assert!(
+                        gpu.read(&gate_out, 4).iter().all(|v| v.is_nan()),
+                        "the gate must be left alone"
+                    );
+                }
             }
         }
     }
@@ -958,8 +967,14 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                 let (pa, pb) = (rows(&mut rng, 2.0), rows(&mut rng, 3.0));
                 let x0 = rows(&mut rng, 5.0);
                 let weight: Vec<f32> = (0..d).map(|_| 0.5 + rng.unit().abs()).collect();
+                let post_weight: Vec<f32> = (0..d).map(|_| 0.5 + rng.unit().abs()).collect();
                 let wire_bytes = partial_wire_bytes(form, n_rows as u32, d as u32);
-                let (pab, pbb, wb) = (gpu.floats(&pa), gpu.floats(&pb), gpu.floats(&weight));
+                let (pab, pbb, wb, pwb) = (
+                    gpu.floats(&pa),
+                    gpu.floats(&pb),
+                    gpu.floats(&weight),
+                    gpu.floats(&post_weight),
+                );
                 let (wa, wbuf) = (gpu.empty(wire_bytes), gpu.empty(wire_bytes));
                 unsafe {
                     for (p, wire) in [(&pab, &wa), (&pbb, &wbuf)] {
@@ -1015,16 +1030,36 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                 let sum: Vec<f32> = x0.iter().zip(&want).map(|(x, s)| x + s).collect();
                 let sum64: Vec<f64> = sum.iter().map(|v| f64::from(*v)).collect();
                 let normed = norm_reference(&sum, Some(&weight), d, 1e-6, NormKind::Rms);
+                let post_eps = 1e-5f32;
+                // The post-norm is of the partials before they join the residual.
+                let post: Vec<f64> =
+                    norm_reference(&want, Some(&post_weight), d, post_eps, NormKind::Rms);
+                let post_x: Vec<f32> = x0.iter().zip(&post).map(|(v, p)| *v + *p as f32).collect();
+                let post_x64: Vec<f64> = post_x.iter().map(|v| f64::from(*v)).collect();
+                let post_normed = norm_reference(&post_x, Some(&weight), d, 1e-6, NormKind::Rms);
                 for own_rank in [0u32, 1] {
                     let (own, peer) = if own_rank == 0 { (&wa, &wbuf) } else { (&wbuf, &wa) };
-                    for mode in 0..3 {
+                    for mode in 0..6 {
                         let xb = gpu.floats(&x0);
                         let xn = gpu.empty((n_rows * d * 4) as u64);
                         let act = gpu.empty(act::Layout::of((n_rows * d) as u64).bytes);
                         let norm = match mode {
                             0 => MergeNorm::None,
                             1 => MergeNorm::Rows { weight: wb.ptr(), out: xn.ptr() },
-                            _ => MergeNorm::Quantized { weight: wb.ptr(), act: act.ptr() },
+                            2 => MergeNorm::Quantized { weight: wb.ptr(), act: act.ptr() },
+                            3 => MergeNorm::PostNone { post_weight: pwb.ptr(), post_eps },
+                            4 => MergeNorm::PostRows {
+                                post_weight: pwb.ptr(),
+                                post_eps,
+                                weight: wb.ptr(),
+                                out: xn.ptr(),
+                            },
+                            _ => MergeNorm::PostQuantized {
+                                post_weight: pwb.ptr(),
+                                post_eps,
+                                weight: wb.ptr(),
+                                act: act.ptr(),
+                            },
                         };
                         unsafe {
                             gpu.layers
@@ -1046,28 +1081,44 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                         }
                         let what = format!("{form:?} {n_rows}x{d} rank {own_rank} mode {mode}");
                         let got = gpu.read(&xb, n_rows * d);
-                        for (i, (g, w)) in got.iter().zip(&sum).enumerate() {
-                            assert_eq!(g.to_bits(), w.to_bits(), "{what}: value {i} of the sum");
+                        let post = mode >= 3;
+                        let want_x = if post { &post_x } else { &sum };
+                        let want64 = if post { &post_x64 } else { &sum64 };
+                        if !post {
+                            for (i, (g, w)) in got.iter().zip(want_x).enumerate() {
+                                assert_eq!(
+                                    g.to_bits(),
+                                    w.to_bits(),
+                                    "{what}: value {i} of the sum"
+                                );
+                            }
                         }
-                        assert_eq!(rel_max(&got, &sum64), 0.0);
+                        let xerr = rel_max(&got, want64);
+                        if post {
+                            seen = seen.max(xerr);
+                            assert!(xerr < 3e-7, "{what}: post-normed residual: {xerr}");
+                        } else {
+                            assert_eq!(xerr, 0.0, "{what}: the sum");
+                        }
+                        let want_norm = if post { &post_normed } else { &normed };
                         match mode {
-                            1 => {
+                            1 | 4 => {
                                 // Row by row: the rows differ by eleven orders of magnitude.
                                 for r in 0..n_rows {
                                     let err = rel_max(
                                         &gpu.read(&xn, n_rows * d)[r * d..(r + 1) * d],
-                                        &normed[r * d..(r + 1) * d],
+                                        &want_norm[r * d..(r + 1) * d],
                                     );
                                     seen = seen.max(err);
                                     assert!(err < 3e-7, "{what}: norm of row {r}: {err}");
                                 }
                             }
-                            2 => {
+                            2 | 5 => {
                                 let copy = check_fused_layout(&gpu, &act, n_rows * d, &what);
                                 for r in 0..n_rows {
                                     let err = rel_max(
                                         &copy[r * d..(r + 1) * d],
-                                        &normed[r * d..(r + 1) * d],
+                                        &want_norm[r * d..(r + 1) * d],
                                     );
                                     seen = seen.max(err);
                                     assert!(err < 3e-7, "{what}: quantized norm of row {r}: {err}");

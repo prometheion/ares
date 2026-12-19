@@ -77,6 +77,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | --- | --- | --- |
 | [`qwen35-architecture.md`](studies/qwen35-architecture.md) | kept with the code | The specification of `qwen35` (Qwen3.5 and Qwen3.8 dense) that the CPU reference implements, with its proof against llama.cpp |
 | [`qwen4exp-architecture.md`](studies/qwen4exp-architecture.md) | 2026-11-10 | The specification of `qwen4exp` (Qwen3.8 Flash-Next) |
+| [`muse-glimmer-architecture.md`](studies/muse-glimmer-architecture.md) | with the code | The specification of `muse-glimmer` (Muse Glimmer 1.5 30B's text transformer) that the CPU reference implements |
 | [`qwen4-dense.md`](studies/qwen4-dense.md) | 2026-12-07 | The dense Qwen4 before its release: what transformers and llama.cpp say, the shape Ares plans with, the file Ares reads |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |

@@ -274,7 +274,10 @@ fn tokens_with_images(
         WithImages { tokens: Vec::new(), spans: Vec::new(), single: Vec::new(), pads: Vec::new() };
     for (i, piece) in pieces.iter().enumerate() {
         let options = EncodeOptions { add_special: i == 0, parse_special: true };
-        let piece = tokenizer.encode(piece, options);
+        let mut piece = tokenizer.encode(piece, options);
+        if i == 0 {
+            without_added_bos(tokenizer, &mut piece);
+        }
         out.tokens.extend_from_slice(&piece);
         out.single.extend_from_slice(&piece);
         let Some((rows, image)) = images.get(i) else { continue };
@@ -289,6 +292,15 @@ fn tokens_with_images(
         out.single.extend([pad, end]);
     }
     Ok(out)
+}
+
+/// Drops a beginning-of-text token the tokenizer added when the rendered chat text already
+/// starts with it (Muse Glimmer's template writes `bos_token` itself).
+fn without_added_bos(tokenizer: &Tokenizer, tokens: &mut Vec<u32>) {
+    let Some(bos) = tokenizer.special_tokens().bos else { return };
+    if tokenizer.adds_bos() && tokens.len() >= 2 && tokens[0] == bos && tokens[1] == bos {
+        tokens.remove(0);
+    }
 }
 
 fn encode_prompt(
@@ -419,11 +431,13 @@ fn encode_prompt(
                 });
             }
             if !with_boundaries {
-                let tokens = tokenizer.encode(render(messages)?, special);
+                let mut tokens = tokenizer.encode(render(messages)?, special);
+                without_added_bos(tokenizer, &mut tokens);
                 return Ok(EncodedPrompt { tokens, ..EncodedPrompt::default() });
             }
             let text = render(messages.clone())?;
-            let tokens = tokenizer.encode(&text, special);
+            let mut tokens = tokenizer.encode(&text, special);
+            without_added_bos(tokenizer, &mut tokens);
             let boundaries =
                 boundaries(tokenizer, &messages, *continue_final, &text, &tokens, render);
             Ok(EncodedPrompt { tokens, boundaries, images: Vec::new() })
@@ -502,8 +516,16 @@ fn boundaries(
     if plain != text {
         return Vec::new();
     }
-    // The byte where each token ends.
-    let skip = usize::from(tokenizer.adds_bos() && !tokens.is_empty());
+    // The byte where each token ends. A template that writes the beginning-of-text token
+    // itself has it as the first token of the text; one that does not got it added by the
+    // tokenizer, and its piece is not in the text.
+    let skip = usize::from(
+        tokenizer.adds_bos()
+            && !tokens.is_empty()
+            && tokenizer
+                .piece(tokens[0], true)
+                .is_ok_and(|piece| !text.as_bytes().starts_with(piece)),
+    );
     let mut ends = Vec::with_capacity(tokens.len() + 1);
     ends.push(0usize);
     for &id in &tokens[skip..] {
@@ -596,6 +618,13 @@ pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
     let mut texts: Vec<&str> = Vec::new();
     if let Some(thinking) = &format.thinking {
         texts.extend([thinking.start.as_str(), thinking.end.as_str()]);
+        if let Some(channels) = &thinking.channels {
+            texts.extend([
+                channels.prompt.as_str(),
+                channels.channel_end.as_str(),
+                channels.turn_end.as_str(),
+            ]);
+        }
     }
     if let Some(tools) = &format.tools {
         texts.extend([
@@ -607,12 +636,33 @@ pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
             tools.call_close.as_str(),
         ]);
     }
-    let mut ids: Vec<u32> = texts
-        .iter()
-        .flat_map(|text| text.split_ascii_whitespace())
-        .filter_map(|tag| tokenizer.special_token_id(tag))
-        .filter(|&id| tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control))
-        .collect();
+    let mut ids: Vec<u32> = Vec::new();
+    for text in texts {
+        for word in text.split_ascii_whitespace() {
+            if let Some(id) = tokenizer.special_token_id(word)
+                && tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control)
+            {
+                ids.push(id);
+            }
+            let mut rest = word;
+            loop {
+                let tag = if let Some(at) = rest.find("<|") {
+                    let from = &rest[at..];
+                    let end = from.find("|>").map(|i| i + 2);
+                    let tag = end.map(|end| &from[..end]);
+                    rest = end.map_or("", |end| &from[end..]);
+                    tag
+                } else {
+                    None
+                };
+                let Some(tag) = tag else { break };
+                let Some(id) = tokenizer.special_token_id(tag) else { continue };
+                if tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -656,6 +706,7 @@ mod tests {
             on_by_default: true,
             effort: true,
             refused_efforts: Vec::new(),
+            channels: None,
         };
         text.format.thinking = Some(thinking);
         text.preserved = preserved_tags(&text.tokenizer, &text.format);

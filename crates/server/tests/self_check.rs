@@ -68,8 +68,9 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert!(report["models"][1]["download"].is_null(), "{}", report["models"][1]);
     // Without a GPU no quant runs here, and it says so; nothing is fetched to find out.
     let recommended = report["recommendations"].as_array().unwrap();
-    assert_eq!(recommended.len(), 3);
+    assert_eq!(recommended.len(), 4);
     assert_eq!(recommended[0]["model"], "qwen3.8-27b");
+    assert!(recommended.iter().any(|found| found["model"] == "muse-glimmer"), "{recommended:?}");
     assert!(recommended.iter().all(|found| found["quant"].is_null()), "{recommended:?}");
     assert!(recommended.iter().all(|found| found["why"].is_string()), "{recommended:?}");
     assert!(report["passed_over"][0].as_str().unwrap().contains("notes.gguf"));
@@ -81,7 +82,7 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
         // The 0.8B names its file; the others, no quant that is recommended on a machine like this.
         assert!(
             skipped.contains("download Qwen3.5-0.8B-Q4_K_M.gguf")
-                || skipped.contains("no quant of qwen"),
+                || skipped.contains("no quant of "),
             "{run}"
         );
     }

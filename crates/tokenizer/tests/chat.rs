@@ -278,11 +278,10 @@ fn turns_raise_exception_into_an_error_with_its_message() {
 fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
     let cases = [
         ("{{ x | upper }}", "the filter 'upper'"),
-        ("{{ x | join(',') }}", "the filter 'join'"),
+        ("{{ x | title }}", "the filter 'title'"),
         ("{{ x is divisibleby 2 }}", "the test 'divisibleby'"),
         ("a\n{{ x.upper() }}", "the method '.upper()'"),
         ("{{ range(3) }}", "the function 'range'"),
-        ("{{ strftime_now('%Y') }}", "'strftime_now'"),
         ("{{ date_string }}", "'date_string'"),
         ("{{ a // b }}", "an arithmetic operator"),
         ("{{ a / b }}", "an arithmetic operator"),

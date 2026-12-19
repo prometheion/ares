@@ -1030,6 +1030,7 @@ fn dense_layer(l: Layer<'_>) -> Result<crate::dense::LayerTensors<'_>> {
         }
         Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
             q: a.q,
+            gate: None,
             k: a.k,
             v: a.v,
             out: a.out,
@@ -1046,6 +1047,8 @@ fn dense_layer(l: Layer<'_>) -> Result<crate::dense::LayerTensors<'_>> {
     Ok(LayerTensors {
         mixer_norm: Vec::new(),
         ffn_norm: Vec::new(),
+        post_mixer_norm: None,
+        post_ffn_norm: None,
         mixer,
         ffn,
         streams: Some(LayerStreams { mixer: l.attn_mixer.into(), ffn: l.ffn_mixer.into() }),

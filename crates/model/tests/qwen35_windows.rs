@@ -85,13 +85,15 @@ struct Covered {
 /// windows of up to `longest` rows after a prompt of `prompt` rows, and
 /// asserts that every accepted row of a window has the logits of the row
 /// alone, and that the two sequences end with the same recurrent state and the
-/// same stored keys and values.
+/// same stored keys and values. `window` gives every layer a sliding window of
+/// that many cells.
 #[allow(clippy::too_many_arguments)]
 fn windows_equal_single_rows(
     device: &Device,
     file: &[u8],
     what: &str,
     opts: &Options,
+    window: Option<usize>,
     prompt: usize,
     tokens: &[u32],
     longest: usize,
@@ -102,7 +104,12 @@ fn windows_equal_single_rows(
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let cells = (tokens.len() + longest).next_multiple_of(128) as u32;
-    let mut h = Harness::open(device, &c.shape(), &w.tensors(), opts, 2, cells).unwrap();
+    let mut shape = c.shape();
+    if let Some(window) = window {
+        shape.windows = vec![Some(window); shape.n_layer()];
+    }
+    shape.n_ctx = shape.n_ctx.max(cells as usize);
+    let mut h = Harness::open(device, &shape, &w.tensors(), opts, 2, cells).unwrap();
     let vocab = c.n_vocab;
     for slot in 0..2 {
         for (i, chunk) in tokens[..prompt].chunks(64).enumerate() {
@@ -154,11 +161,14 @@ fn windows_equal_single_rows(
     assert_eq!(bits(&a), bits(&b), "{what}: the row after the windows");
     for i in 0..h.part().n_blocks() {
         if h.part().kv_place(i, 0, 0).is_some() {
-            let cells = tokens.len() as u32 + 1;
-            assert!(
-                h.read_kv(i, 0, cells).unwrap() == h.read_kv(i, 1, cells).unwrap(),
-                "{what}: the stored K/V of block {i}"
-            );
+            // A ring of a sliding layer holds only its newest window, not the full context.
+            if window.is_none() {
+                let cells = tokens.len() as u32 + 1;
+                assert!(
+                    h.read_kv(i, 0, cells).unwrap() == h.read_kv(i, 1, cells).unwrap(),
+                    "{what}: the stored K/V of block {i}"
+                );
+            }
         } else {
             let (conv_a, delta_a) = h.read_recurrent_state(i, 0).unwrap();
             let (conv_b, delta_b) = h.read_recurrent_state(i, 1).unwrap();
@@ -216,6 +226,7 @@ fn a_row_of_a_window_has_the_logits_of_the_row_alone_for_every_block_and_format(
                 &file,
                 &what,
                 &options((format, format)),
+                None,
                 100,
                 &ids,
                 8,
@@ -227,6 +238,37 @@ fn a_row_of_a_window_has_the_logits_of_the_row_alone_for_every_block_and_format(
             );
             assert!(covered.windows >= 60 && covered.rejected >= 15, "{what}: {covered:?}");
         }
+    }
+}
+
+/// Sliding layers: the rows of a draft window, some with a rejected draft, give the logits
+/// and the stored state of the row alone. Q8 keeps sliding layers in the ring; Q5 and Q4
+/// keep them in the shared pages, where a tile that leaves the newest cells inside a window
+/// is read exact before its leaving point and converted from it on.
+#[test]
+fn sliding_rows_of_windows_equal_the_rows_alone() {
+    let Some(device) = gpu() else { return };
+    let ids = tokens(4500, 0x0051_1DE5);
+    let mut rng = Rng(0xD4AF_7001);
+    let file = model(Blocks::Attention, GgmlType::F32);
+    for format in [CacheFormat::Q8, CacheFormat::Q5, CacheFormat::Q4] {
+        let what = format!("sliding window, K and V as {format:?}");
+        let covered = windows_equal_single_rows(
+            device,
+            &file,
+            &what,
+            &options((format, format)),
+            Some(4096),
+            300,
+            &ids,
+            16,
+            &mut rng,
+        );
+        eprintln!(
+            "RES {what}: {} rows in {} windows ({} with a rejected draft) equal the rows alone",
+            covered.rows, covered.windows, covered.rejected
+        );
+        assert!(covered.windows >= 60 && covered.rejected >= 15, "{what}: {covered:?}");
     }
 }
 
@@ -248,20 +290,40 @@ fn rows_of_windows_equal_the_rows_alone_with_mixed_formats_and_other_kernels() {
     ];
     for kv in pairs {
         let what = format!("K as {:?}, V as {:?}", kv.0, kv.1);
-        windows_equal_single_rows(device, &float, &what, &options(kv), 70, &ids, 8, &mut rng);
+        windows_equal_single_rows(device, &float, &what, &options(kv), None, 70, &ids, 8, &mut rng);
     }
     for kv in [(CacheFormat::Q8, CacheFormat::Q8), (CacheFormat::Q5, CacheFormat::Q5)] {
         let what = format!("Q8_0 matrices, K and V as {:?}", kv.0);
-        windows_equal_single_rows(device, &quantized, &what, &options(kv), 70, &ids, 8, &mut rng);
+        windows_equal_single_rows(
+            device,
+            &quantized,
+            &what,
+            &options(kv),
+            None,
+            70,
+            &ids,
+            8,
+            &mut rng,
+        );
     }
     let state = Options { state: StateFormat::F16, ..options((CacheFormat::Q8, CacheFormat::Q8)) };
-    windows_equal_single_rows(device, &float, "f16 state", &state, 70, &ids, 8, &mut rng);
-    windows_equal_single_rows(device, &quantized, "f16 state, Q8_0", &state, 70, &ids, 8, &mut rng);
+    windows_equal_single_rows(device, &float, "f16 state", &state, None, 70, &ids, 8, &mut rng);
+    windows_equal_single_rows(
+        device,
+        &quantized,
+        "f16 state, Q8_0",
+        &state,
+        None,
+        70,
+        &ids,
+        8,
+        &mut rng,
+    );
     // Windows of up to 16 rows: more than one launch of the decode kernels.
     for (file, name) in [(&float, "float"), (&quantized, "Q8_0")] {
         let what = format!("windows of up to 16 rows, {name} matrices");
         let opts = options((CacheFormat::Q8, CacheFormat::Q8));
-        windows_equal_single_rows(device, file, &what, &opts, 70, &ids, 16, &mut rng);
+        windows_equal_single_rows(device, file, &what, &opts, None, 70, &ids, 16, &mut rng);
     }
 }
 
@@ -323,5 +385,65 @@ fn every_block_gives_a_row_of_a_window_what_it_gives_the_row_alone() {
                 );
             }
         }
+    }
+}
+
+/// A sliding layer kept in a per-sequence ring gives the logits and the
+/// stored state of the same layer kept in full-context pages: two made-up
+/// attention-only models with the same sliding windows, one whose context is
+/// larger than the ring (so the ring layers wrap twice while the sequences run
+/// prompts and rows one at a time, on two slots) and one whose context is
+/// exactly the ring's pages (so every layer stays in the full-context pages).
+#[test]
+fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
+    let Some(device) = gpu() else { return };
+    let file = model(Blocks::Attention, GgmlType::F32);
+    let dir = TempDir::new("ring");
+    let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = Options {
+        precision: Precision::Fast,
+        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        max_rows: 128,
+        logit_rows: 16,
+        window_rows: 16,
+        ..Options::default()
+    };
+    // A window of 512 cells and a step of up to 128 rows: four window pages, one
+    // step page and one guard page, 768 cells (six pages).
+    let windows = vec![Some(512); c.shape().n_layer()];
+    let run = |n_ctx: usize| -> (Vec<Vec<u32>>, u64) {
+        let mut shape = c.shape();
+        shape.windows = windows.clone();
+        shape.n_ctx = n_ctx;
+        let mut h = Harness::open(device, &shape, &w.tensors(), &opts, 2, 1000).unwrap();
+        let ids = tokens(960, 0x000A_11AA);
+        let mut out = Vec::new();
+        for at in (0..900).step_by(100) {
+            for slot in 0..2u32 {
+                let chunk = &ids[at + slot as usize * 17..at + slot as usize * 17 + 100];
+                let seg = [Segment { row0: 0, n_rows: 100, slot, pos0: at as i32, direct: true }];
+                let logits = h.step(&seg, chunk, &[99]).unwrap();
+                out.push(bits(&logits));
+            }
+        }
+        for i in 0..80u32 {
+            for slot in 0..2u32 {
+                let seg =
+                    [Segment { row0: 0, n_rows: 1, slot, pos0: (900 + i) as i32, direct: true }];
+                let logits = h.step(&seg, &[ids[i as usize % ids.len()]], &[0]).unwrap();
+                out.push(bits(&logits));
+            }
+        }
+        (out, h.part().state_bytes_per_slot())
+    };
+    let (pages, pages_state) = run(768);
+    let (ring, ring_state) = run(4096);
+    assert_eq!(pages_state, 0, "a model without recurrent state keeps no per-slot state");
+    assert!(ring_state > 0, "the ring pages are per-slot state");
+    assert_eq!(pages.len(), ring.len());
+    for (i, (p, r)) in pages.iter().zip(&ring).enumerate() {
+        assert_eq!(p, r, "step {i}: a ringed sliding layer differs from the full pages");
     }
 }

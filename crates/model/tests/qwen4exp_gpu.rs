@@ -884,6 +884,8 @@ fn run_attention(
                     n_head: a.n_head as u32,
                     n_kv_head: a.n_head_kv as u32,
                     head_dim: a.head_dim as u32,
+                    separate_gate: false,
+                    normal_rope: false,
                 },
                 a.rope.dim as u32,
                 c.rms_eps,

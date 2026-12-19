@@ -121,6 +121,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 stream.fill(p, 0, bytes)?;
             }
         }
+        A::embedding_input(self, env, p)?;
         self.mark(stream, Phase::Layers)?;
         self.enqueue_rope(env)?;
 
@@ -137,9 +138,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let block: BlockW = part.w.blocks[i].clone();
             for half in [Half::Mixer, Half::Ffn] {
                 let readers = if streams { None } else { part.readers(&block, half) };
+                // The post-norm of the half before this one, which is applied to the
+                // summed partials before they join the residual stream.
+                let post = match half {
+                    Half::Mixer if i > 0 => part.w.blocks[i - 1].ffn_post_norm,
+                    Half::Mixer => None,
+                    Half::Ffn => block.attn_post_norm,
+                }
+                .map(|weight| (part.weight_at(weight), part.post_norm_eps));
                 for g in 0..count {
                     let group = part.enter(env, groups, g);
-                    part.collect(&group, g as u32, readers)?;
+                    part.collect(&group, g as u32, readers, post)?;
                     if streams {
                         // The half before this one: the feed-forward part of the block before,
                         // or this block's mixer; none before the first (the embedding).
@@ -170,9 +179,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.progress.mark(env.stream)
             })?;
         }
+        let post = self
+            .w
+            .blocks
+            .last()
+            .and_then(|block| block.ffn_post_norm)
+            .map(|weight| (self.weight_at(weight), self.post_norm_eps));
         for g in 0..count {
             let group = self.enter(env, groups, g);
-            self.collect(&group, g as u32, None)?;
+            self.collect(&group, g as u32, None, post)?;
             if streams {
                 self.streams_from_merged(&group, Some(Half::Ffn))?;
             }
@@ -225,6 +240,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         env: &StepEnv<'_, B>,
         slot: u32,
         readers: Option<Readers<'_>>,
+        post: Option<(DevicePtr, f32)>,
     ) -> Result<(), ModelError> {
         let (stream, n) = (env.stream, env.dims.n_rows);
         let exchange = paths(env)?;
@@ -240,28 +256,61 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 merged
             }
         };
-        let (norm, normed) = match readers {
-            None => (MergeNorm::None, Normed::No),
-            Some(readers) => {
+        let (norm, normed) = match (readers, post) {
+            (None, None) => (MergeNorm::None, Normed::No),
+            (None, Some((post_weight, post_eps))) => {
+                (MergeNorm::PostNone { post_weight, post_eps }, Normed::No)
+            }
+            (Some(readers), post) => {
                 let weight = readers.weight;
                 let forms = self.forms(readers.mats(), n)?;
                 let (act_q, act_h) = (self.at(self.s.act_q), self.at(self.s.act_h));
                 let prepared = Prepared { int8: forms.int8, f16: forms.f16 };
-                match (forms.batched, forms.int8, forms.f16) {
+                match (forms.batched, forms.int8, forms.f16, post) {
                     // The decode kernels in several launches quantize the rows
                     // launch by launch (`Part::prepare`), from the rows.
-                    (true, ..) | (false, false, false) => {
+                    (true, .., None) => {
                         let out = self.rows(self.s.xn, self.d);
                         (MergeNorm::Rows { weight, out }, Normed::Rows)
                     }
-                    (false, true, false) => {
+                    (true, .., Some((post_weight, post_eps))) => {
+                        let out = self.rows(self.s.xn, self.d);
+                        (MergeNorm::PostRows { post_weight, post_eps, weight, out }, Normed::Rows)
+                    }
+                    (false, false, false, None) => {
+                        let out = self.rows(self.s.xn, self.d);
+                        (MergeNorm::Rows { weight, out }, Normed::Rows)
+                    }
+                    (false, false, false, Some((post_weight, post_eps))) => {
+                        let out = self.rows(self.s.xn, self.d);
+                        (MergeNorm::PostRows { post_weight, post_eps, weight, out }, Normed::Rows)
+                    }
+                    (false, true, false, None) => {
                         (MergeNorm::Quantized { weight, act: act_q }, Normed::Prepared(prepared))
                     }
-                    (false, false, true) => {
+                    (false, true, false, Some((post_weight, post_eps))) => (
+                        MergeNorm::PostQuantized { post_weight, post_eps, weight, act: act_q },
+                        Normed::Prepared(prepared),
+                    ),
+                    (false, false, true, None) => {
                         (MergeNorm::F16 { weight, act: act_h }, Normed::Prepared(prepared))
                     }
-                    (false, true, true) => (
+                    (false, false, true, Some((post_weight, post_eps))) => (
+                        MergeNorm::PostF16 { post_weight, post_eps, weight, act: act_h },
+                        Normed::Prepared(prepared),
+                    ),
+                    (false, true, true, None) => (
                         MergeNorm::Both { weight, quantized: act_q, f16: act_h },
+                        Normed::Prepared(prepared),
+                    ),
+                    (false, true, true, Some((post_weight, post_eps))) => (
+                        MergeNorm::PostBoth {
+                            post_weight,
+                            post_eps,
+                            weight,
+                            quantized: act_q,
+                            f16: act_h,
+                        },
                         Normed::Prepared(prepared),
                     ),
                 }

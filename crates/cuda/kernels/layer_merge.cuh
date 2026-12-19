@@ -61,7 +61,8 @@
 #define ARES_MERGE_QUANT 2u  // the RMS norm, quantized for the weight kernels
 #define ARES_MERGE_F16 3u    // the RMS norm, as f16 activations (layer_act_f16.cuh)
 #define ARES_MERGE_BOTH 4u   // the RMS norm, quantized and as f16 activations
-#define ARES_MERGE_MODE 7u   // the bits of `mode` that hold one of the above
+#define ARES_MERGE_POST 8u   // the sum is RMS normed by `post_weight` and added to the residual first
+#define ARES_MERGE_MODE 15u  // the bits of `mode` that hold the above
 #define ARES_MERGE_WIDE 256u // the bit of `mode` for the wide wire form
 
 // As ARES_SUM_PEER_MAX_POLLS (sum_peer.cuh): a peer that never arrives gives
@@ -268,13 +269,15 @@ ARES_KERNEL ares_partial_to_wire(const float* p, uint8_t* wire, uint32_t n_rows,
 //                ares_quantize_act over n_rows * d values (modes QUANT, BOTH)
 ARES_KERNEL ares_merge_wire(float* x, const uint8_t* own, const uint8_t* peers, uint64_t peer_stride,
                             uint32_t n_peers, uint32_t own_rank, uint32_t n_rows, uint32_t d, const float* weight,
-                            float* xn, int8_t* act, float eps, uint32_t mode) {
+                            float* xn, int8_t* act, float eps, uint32_t mode, const float* post_weight,
+                            float post_eps) {
     __shared__ float partial[32];
     const uint32_t row = blockIdx.x;
     const uint32_t chunks = d >> 2;
     const size_t chunk0 = static_cast<size_t>(row) * chunks;
     const bool wide = (mode & ARES_MERGE_WIDE) != 0;
-    mode &= ARES_MERGE_MODE;
+    const bool post = (mode & ARES_MERGE_POST) != 0;
+    mode &= ARES_MERGE_MODE & ~ARES_MERGE_POST;
     const size_t factors = ares_wire_factors(n_rows, d, wide);
 
     const uint8_t* src[ARES_MERGE_MAX_DEVICES];
@@ -288,25 +291,64 @@ ARES_KERNEL ares_merge_wire(float* x, const uint8_t* own, const uint8_t* peers, 
     float4* xr = reinterpret_cast<float4*>(x) + chunk0;
     float4 v[ARES_MERGE_RESIDENT];
     float ssq = 0.0f;
+    if (post) {
+        float post_ssq = 0.0f;
 #pragma unroll
-    for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
-        const uint32_t c = threadIdx.x + k * blockDim.x;
-        v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (c < chunks) {
-            float4 s = ares_wire_load(src[0], chunk0 + c, up[0], wide);
-            for (uint32_t r = 1; r < n; r++) {
-                const float4 t = ares_wire_load(src[r], chunk0 + c, up[r], wide);
-                s = make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (c < chunks) {
+                float4 s = ares_wire_load(src[0], chunk0 + c, up[0], wide);
+                for (uint32_t r = 1; r < n; r++) {
+                    const float4 t = ares_wire_load(src[r], chunk0 + c, up[r], wide);
+                    s = make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
+                }
+                v[k] = s;
+                post_ssq += ares_sumsq4(s);
             }
-            const float4 y0 = xr[c];
-            const float4 y = make_float4(y0.x + s.x, y0.y + s.y, y0.z + s.z, y0.w + s.w);
-            xr[c] = y;
-            v[k] = y;
-            ssq += ares_sumsq4(y);
+        }
+        post_ssq = ares_block_sum(post_ssq, partial);
+        const float post_scale = rsqrtf(post_ssq / static_cast<float>(d) + post_eps);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            if (c < chunks) {
+                const float4 wt = reinterpret_cast<const float4*>(post_weight)[c];
+                const float4 s = v[k];
+                const float4 nv = make_float4(s.x * post_scale * wt.x, s.y * post_scale * wt.y,
+                                              s.z * post_scale * wt.z, s.w * post_scale * wt.w);
+                const float4 y0 = xr[c];
+                const float4 y = make_float4(y0.x + nv.x, y0.y + nv.y, y0.z + nv.z, y0.w + nv.w);
+                xr[c] = y;
+                v[k] = y;
+                ssq += ares_sumsq4(y);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (c < chunks) {
+                float4 s = ares_wire_load(src[0], chunk0 + c, up[0], wide);
+                for (uint32_t r = 1; r < n; r++) {
+                    const float4 t = ares_wire_load(src[r], chunk0 + c, up[r], wide);
+                    s = make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
+                }
+                const float4 y0 = xr[c];
+                const float4 y = make_float4(y0.x + s.x, y0.y + s.y, y0.z + s.z, y0.w + s.w);
+                xr[c] = y;
+                v[k] = y;
+                ssq += ares_sumsq4(y);
+            }
         }
     }
     if (mode == ARES_MERGE_SUM) {
         return;
+    }
+    if (post) {
+        __syncthreads();
     }
     ares_merge_norm(v, ssq, partial, chunks, chunk0, d, static_cast<size_t>(n_rows) * d, weight, xn, act, eps, mode);
 }
@@ -338,14 +380,16 @@ static __device__ __forceinline__ void ares_merge_push_of(const float* p, float*
                                                           uint64_t stride, uint32_t n_flags, uint32_t n_peers,
                                                           uint32_t own_rank, uint32_t token, uint32_t n_rows,
                                                           uint32_t d, const float* weight, float* xn, int8_t* act,
-                                                          float eps, uint32_t mode) {
+                                                          float eps, uint32_t mode, const float* post_weight,
+                                                          float post_eps) {
     __shared__ float partial[32];
     __shared__ uint32_t arrived;
     const uint32_t row = blockIdx.x;
     const uint32_t chunks = d >> 2;
     const size_t chunk0 = static_cast<size_t>(row) * chunks;
     const bool wide = (mode & ARES_MERGE_WIDE) != 0;
-    mode &= ARES_MERGE_MODE;
+    const bool post = (mode & ARES_MERGE_POST) != 0;
+    mode &= ARES_MERGE_MODE & ~ARES_MERGE_POST;
     const size_t factors = ares_wire_factors(n_rows, d, wide);
     const float4* pr = reinterpret_cast<const float4*>(p) + chunk0;
     const uint32_t n_devices = n_peers + 1 < MAX_DEVICES ? n_peers + 1 : MAX_DEVICES;
@@ -415,35 +459,84 @@ static __device__ __forceinline__ void ares_merge_push_of(const float* p, float*
     }
     float4* xr = reinterpret_cast<float4*>(x) + chunk0;
     float ssq = 0.0f;
+    if (post) {
+        float post_ssq = 0.0f;
 #pragma unroll
-    for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
-        const uint32_t c = threadIdx.x + k * blockDim.x;
-        if (c < chunks) {
-            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            if (c < chunks) {
+                float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-            for (uint32_t r = 0; r < MAX_DEVICES; r++) {
-                if (r >= n_devices) {
-                    break;
+                for (uint32_t r = 0; r < MAX_DEVICES; r++) {
+                    if (r >= n_devices) {
+                        break;
+                    }
+                    const float4 t =
+                        r == own_rank
+                            ? a[k]
+                            : ares_wire_load(own_recv + ares_push_region(r, own_rank) * stride, chunk0 + c, peer_up[r], wide);
+                    s = r == 0 ? t : make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
                 }
-                const float4 t =
-                    r == own_rank
-                        ? a[k]
-                        : ares_wire_load(own_recv + ares_push_region(r, own_rank) * stride, chunk0 + c, peer_up[r], wide);
-                s = r == 0 ? t : make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
+                if (!ok) {
+                    const float nan = __int_as_float(0x7fc00000);
+                    s = make_float4(nan, nan, nan, nan);
+                }
+                a[k] = s;
+                post_ssq += ares_sumsq4(s);
             }
-            const float4 y0 = xr[c];
-            float4 y = make_float4(y0.x + s.x, y0.y + s.y, y0.z + s.z, y0.w + s.w);
-            if (!ok) {
-                const float nan = __int_as_float(0x7fc00000);
-                y = make_float4(nan, nan, nan, nan);
+        }
+        post_ssq = ares_block_sum(post_ssq, partial);
+        const float post_scale = rsqrtf(post_ssq / static_cast<float>(d) + post_eps);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            if (c < chunks) {
+                const float4 wt = reinterpret_cast<const float4*>(post_weight)[c];
+                const float4 s = a[k];
+                const float4 nv = make_float4(s.x * post_scale * wt.x, s.y * post_scale * wt.y,
+                                              s.z * post_scale * wt.z, s.w * post_scale * wt.w);
+                const float4 y0 = xr[c];
+                const float4 y = make_float4(y0.x + nv.x, y0.y + nv.y, y0.z + nv.z, y0.w + nv.w);
+                xr[c] = y;
+                a[k] = y;
+                ssq += ares_sumsq4(y);
             }
-            xr[c] = y;
-            a[k] = y;
-            ssq += ares_sumsq4(y);
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            if (c < chunks) {
+                float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+                for (uint32_t r = 0; r < MAX_DEVICES; r++) {
+                    if (r >= n_devices) {
+                        break;
+                    }
+                    const float4 t =
+                        r == own_rank
+                            ? a[k]
+                            : ares_wire_load(own_recv + ares_push_region(r, own_rank) * stride, chunk0 + c, peer_up[r], wide);
+                    s = r == 0 ? t : make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
+                }
+                const float4 y0 = xr[c];
+                float4 y = make_float4(y0.x + s.x, y0.y + s.y, y0.z + s.z, y0.w + s.w);
+                if (!ok) {
+                    const float nan = __int_as_float(0x7fc00000);
+                    y = make_float4(nan, nan, nan, nan);
+                }
+                xr[c] = y;
+                a[k] = y;
+                ssq += ares_sumsq4(y);
+            }
         }
     }
     if (mode == ARES_MERGE_SUM) {
         return;
+    }
+    if (post) {
+        __syncthreads();
     }
     ares_merge_norm(a, ssq, partial, chunks, chunk0, d, static_cast<size_t>(n_rows) * d, weight, xn, act, eps, mode);
 }
@@ -451,15 +544,17 @@ static __device__ __forceinline__ void ares_merge_push_of(const float* p, float*
 ARES_KERNEL ares_merge_push(const float* p, float* x, const AresPushPeer* peers, const uint8_t* own_recv,
                             const uint32_t* own_flags, uint64_t stride, uint32_t n_flags, uint32_t n_peers,
                             uint32_t own_rank, uint32_t token, uint32_t n_rows, uint32_t d, const float* weight,
-                            float* xn, int8_t* act, float eps, uint32_t mode) {
+                            float* xn, int8_t* act, float eps, uint32_t mode, const float* post_weight,
+                            float post_eps) {
     ares_merge_push_of<ARES_PUSH_MAX_DEVICES>(p, x, peers, own_recv, own_flags, stride, n_flags, n_peers, own_rank,
-                                              token, n_rows, d, weight, xn, act, eps, mode);
+                                              token, n_rows, d, weight, xn, act, eps, mode, post_weight, post_eps);
 }
 
 ARES_KERNEL ares_merge_push2(const float* p, float* x, const AresPushPeer* peers, const uint8_t* own_recv,
                              const uint32_t* own_flags, uint64_t stride, uint32_t n_flags, uint32_t n_peers,
                              uint32_t own_rank, uint32_t token, uint32_t n_rows, uint32_t d, const float* weight,
-                             float* xn, int8_t* act, float eps, uint32_t mode) {
+                             float* xn, int8_t* act, float eps, uint32_t mode, const float* post_weight,
+                             float post_eps) {
     ares_merge_push_of<2>(p, x, peers, own_recv, own_flags, stride, n_flags, n_peers, own_rank, token, n_rows, d,
-                          weight, xn, act, eps, mode);
+                          weight, xn, act, eps, mode, post_weight, post_eps);
 }

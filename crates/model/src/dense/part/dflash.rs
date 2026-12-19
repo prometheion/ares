@@ -148,6 +148,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
                 self.product(stream, &head, rows, hooks.logits())?;
             }
+            self.transform_logits(stream, hooks.logits(), rows, head.n_out)?;
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
         self.dflash = hooks;

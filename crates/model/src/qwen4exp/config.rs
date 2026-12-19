@@ -811,6 +811,7 @@ impl Config {
                 head_dim: a.head_dim,
                 rope: shape::Rope {
                     dim: a.rope.dim,
+                    normal: false,
                     sections: a.rope.sections,
                     freq_base: a.rope.freq_base,
                 },
@@ -823,6 +824,12 @@ impl Config {
                 head_v_dim: r.head_dim,
                 gate: ares_gpu::OutputGate::Sigmoid,
             },
+            windows: Vec::new(),
+            rotary: Vec::new(),
+            post_norm_eps: 0.0,
+            embedding_norm: false,
+            logit_scale: None,
+            logit_softcap: None,
         }
     }
 }

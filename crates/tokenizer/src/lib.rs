@@ -35,8 +35,10 @@
 //!
 //! - `tokenizer.ggml.model = gpt2`, byte-level BPE, with the pre-tokenizer
 //!   `tokenizer.ggml.pre = qwen35` (Qwen3.5, Qwen3.8 and the models built on
-//!   them) or `qwen4` (Qwen4: the same words, and a word that is a token is
-//!   that token, llama.cpp's `ignore_merges`). A model file that names another vocabulary type or pre-tokenizer
+//!   them), `qwen4` (Qwen4: the same words, and a word that is a token is
+//!   that token, llama.cpp's `ignore_merges`) or `inkling2` (Muse Glimmer:
+//!   GPT-4o's words with only ASCII letters split on case, numbers in runs of
+//!   three and `ignore_merges`). A model file that names another vocabulary type or pre-tokenizer
 //!   gets an [`Error`] that names it; nothing falls back to another one.
 //! - Chat templates in the dialect of Jinja that the templates of those models
 //!   are written in. A template that uses a filter, test, function, method or
@@ -72,6 +74,7 @@
 
 mod bpe;
 mod cache;
+mod channels;
 mod chat;
 mod error;
 mod fingerprint;

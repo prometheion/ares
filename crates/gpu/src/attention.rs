@@ -161,6 +161,31 @@ pub trait Planner<B: Gpu>: Sized {
         swap: Option<(u32, u32)>,
     );
     fn sparse(&mut self, table: u32, entries: &[u32], row: u32, pos: u32, ranges: &[Range<u32>]);
+    /// As [`Planner::sparse`], for a row whose results must not depend on what else the step
+    /// holds (a decode row, a row of a draft window, a generated link): it gets the pieces and
+    /// the kernel it has as the only row of a step. `swap` names one tile and the entry the row
+    /// reads it from instead of the table's, as in [`Planner::window`].
+    fn sparse_alone(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    );
+    /// Consecutive rows of a sliding-window layer: each sees its newest `window` cells up to its
+    /// own position. A backend that can batch rows in the prompt kernel does; one that cannot
+    /// plans them as sparse rows.
+    fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    );
     fn finish(self) -> B::Plan;
 }
 

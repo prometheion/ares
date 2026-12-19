@@ -84,8 +84,11 @@ use crate::plan::LoadOptions;
 pub(crate) const VRAM_HEADROOM: u64 = 256 * MIB;
 
 /// The architectures that have an implementation on the devices.
-pub const IMPLEMENTED: &[&str] =
-    &[ares_model::qwen35::config::ARCHITECTURE, ares_model::qwen4exp::config::ARCHITECTURE];
+pub const IMPLEMENTED: &[&str] = &[
+    ares_model::qwen35::config::ARCHITECTURE,
+    ares_model::qwen4exp::config::ARCHITECTURE,
+    ares_model::muse_glimmer::config::ARCHITECTURE,
+];
 
 /// Why a model could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -552,6 +555,14 @@ pub(crate) mod outlook {
         options: &LoadOptions,
         devices: &[DeviceFacts],
     ) -> Result<Dense, LoadError> {
+        if gguf.architecture() == Some(ares_model::muse_glimmer::config::ARCHITECTURE) {
+            return dense::outlook::<ares_model::muse_glimmer::Architecture>(
+                gguf,
+                options,
+                devices,
+                &dense::MUSEGLIMMER,
+            );
+        }
         match super::dense_qwen4(gguf)? {
             true => dense::outlook::<ares_model::qwen4exp::Architecture>(
                 gguf,
@@ -599,6 +610,14 @@ pub(crate) mod outlook {
                     options,
                     promised,
                     &dense::QWEN35,
+                )
+            }
+            Some(ares_model::muse_glimmer::config::ARCHITECTURE) => {
+                dense::check::<ares_model::muse_glimmer::Architecture>(
+                    gguf,
+                    options,
+                    promised,
+                    &dense::MUSEGLIMMER,
                 )
             }
             Some(ares_model::qwen4exp::config::ARCHITECTURE) if super::dense_qwen4(gguf)? => {
@@ -670,9 +689,7 @@ pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
     if architecture == host::ARCHITECTURE {
         return Ok(());
     }
-    if ![ares_model::qwen35::config::ARCHITECTURE, ares_model::qwen4exp::config::ARCHITECTURE]
-        .contains(&architecture.as_str())
-    {
+    if !IMPLEMENTED.contains(&architecture.as_str()) {
         return Err(LoadError::Architecture(architecture));
     }
     check_ngram_table(&gguf, options, &architecture)?;
@@ -723,6 +740,15 @@ fn load_until(
                 site,
                 begun,
                 &dense::QWEN35,
+            )
+        }
+        ares_model::muse_glimmer::config::ARCHITECTURE => {
+            dense::load::<ares_model::muse_glimmer::Architecture>(
+                gguf,
+                options,
+                site,
+                begun,
+                &dense::MUSEGLIMMER,
             )
         }
         // A file whose layers have no experts goes to the dense pipeline, by the file.
