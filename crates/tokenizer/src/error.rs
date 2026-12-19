@@ -29,7 +29,7 @@ pub enum Error {
     },
     /// `tokenizer.ggml.pre` names a pre-tokenizer this engine does not implement.
     #[error(
-        "pre-tokenizer '{pre}' is not supported (only 'qwen35' is); \
+        "pre-tokenizer '{pre}' is not supported (only 'qwen35', 'qwen4' and 'inkling2' are); \
          the engine implements the pre-tokenizers of the models it runs and nothing older"
     )]
     UnsupportedPre {

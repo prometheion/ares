@@ -144,6 +144,217 @@ fn word_end(text: &[u8], p: usize, classes: &Classes) -> usize {
     q.max(p1)
 }
 
+/// Cuts `text` into words as the `inkling2` pre-tokenizer of llama.cpp's GPT-4o family does:
+///
+/// ```text
+/// ([^\r\n\p{L}\p{N}]? (upper* lower+ | upper+ lower*) (contraction)?)
+/// | \p{N}{1,3}
+/// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+/// | \s*[\r\n]+ | \s+(?!\S) | \s+
+/// ```
+///
+/// with only the ASCII letters having a case (`upper` is letters and marks without `a-z`,
+/// `lower` without `A-Z`), and the contractions `'s 't 're 've 'm 'll 'd` case-insensitive at
+/// the end of a word.
+pub(crate) fn split_inkling2<'a>(
+    text: &'a [u8],
+    classes: &Classes,
+    mut emit: impl FnMut(&'a [u8]),
+) {
+    let mut start = 0;
+    while start < text.len() {
+        let end = word_end_inkling2(text, start, classes);
+        emit(&text[start..end]);
+        start = end;
+    }
+}
+
+fn is_alpha_class(k: u8) -> bool {
+    k == LETTER || k == MARK
+}
+
+fn is_upper_ascii(c: u32, k: u8) -> bool {
+    is_alpha_class(k) && !(u32::from(b'a')..=u32::from(b'z')).contains(&c)
+}
+
+fn is_lower_ascii(c: u32, k: u8) -> bool {
+    is_alpha_class(k) && !(u32::from(b'A')..=u32::from(b'Z')).contains(&c)
+}
+
+/// The length of a case-insensitive contraction at `p` (which starts with `'`), or 0.
+fn contraction_len(text: &[u8], p: usize) -> usize {
+    if text.get(p) != Some(&b'\'') {
+        return 0;
+    }
+    let lower = |b: u8| b.to_ascii_lowercase();
+    let at = |i: usize| text.get(p + i).copied().map(lower);
+    match at(1) {
+        Some(b's' | b't' | b'm' | b'd') => 2,
+        Some(b'r' | b'v') if at(2) == Some(b'e') => 3,
+        Some(b'l') if at(2) == Some(b'l') => 3,
+        _ => 0,
+    }
+}
+
+/// The end of a GPT-4o word body at `s` (after an optional prefix), following the two
+/// ordered alternatives and their greedy quantifiers.
+fn body_end_inkling2(text: &[u8], s: usize, classes: &Classes) -> Option<usize> {
+    let n = text.len();
+    if s >= n {
+        return None;
+    }
+    let (c0, _) = cpt_at(text, s);
+    let k0 = classes.class(c0);
+    if !is_alpha_class(k0) {
+        return None;
+    }
+    // Positions of the code points of the alpha run starting at s.
+    let mut cps: Vec<(usize, u32, u8)> = Vec::new();
+    let mut q = s;
+    while q < n {
+        let (c, l) = cpt_at(text, q);
+        let k = classes.class(c);
+        if !is_alpha_class(k) {
+            break;
+        }
+        cps.push((q, c, k));
+        q += l;
+    }
+    // Alternative A: upper* lower+, with backtracking of upper*.
+    let mut upper_end = 0usize;
+    while upper_end < cps.len() && is_upper_ascii(cps[upper_end].1, cps[upper_end].2) {
+        upper_end += 1;
+    }
+    let lower_from = |start: usize| -> Option<usize> {
+        if start >= cps.len() || !is_lower_ascii(cps[start].1, cps[start].2) {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < cps.len() && is_lower_ascii(cps[j].1, cps[j].2) {
+            j += 1;
+        }
+        // The cell after the last code point of the match.
+        Some(if j < cps.len() { cps[j].0 } else { q })
+    };
+    if let Some(end) = lower_from(upper_end) {
+        return Some(end);
+    }
+    // Backtrack upper* one code point at a time (a non-ASCII letter is in both sets).
+    for j in (0..upper_end).rev() {
+        if let Some(end) = lower_from(j) {
+            return Some(end);
+        }
+    }
+    // Alternative B: upper+ lower*.
+    if upper_end > 0 {
+        let mut j = upper_end;
+        while j < cps.len() && is_lower_ascii(cps[j].1, cps[j].2) {
+            j += 1;
+        }
+        let end = if j < cps.len() { cps[j].0 } else { q };
+        return Some(end);
+    }
+    None
+}
+
+fn word_end_inkling2(text: &[u8], p: usize, classes: &Classes) -> usize {
+    let n = text.len();
+    let (c0, l0) = cpt_at(text, p);
+    let k0 = classes.class(c0);
+
+    // Word: an optional prefix (one character that is not a line break, letter or number),
+    // then an alpha body, then an optional contraction.
+    let body = if is_alpha_class(k0) {
+        body_end_inkling2(text, p, classes)
+    } else if c0 != u32::from(b'\r')
+        && c0 != u32::from(b'\n')
+        && k0 != LETTER
+        && k0 != NUMBER
+        && p + l0 < n
+    {
+        body_end_inkling2(text, p + l0, classes)
+    } else {
+        None
+    };
+    if let Some(mut end) = body {
+        let c = contraction_len(text, end);
+        if c > 0 {
+            end += c;
+        }
+        return end;
+    }
+
+    // A run of one to three number characters.
+    if k0 == NUMBER {
+        let mut q = p;
+        let mut count = 0;
+        while q < n && count < 3 {
+            let (c, l) = cpt_at(text, q);
+            if classes.class(c) != NUMBER {
+                break;
+            }
+            q += l;
+            count += 1;
+        }
+        return q;
+    }
+
+    // An optional space, then punctuation, then trailing line breaks or slashes.
+    let punct = |k: u8| k != SPACE && k != LETTER && k != NUMBER;
+    let after_space = if c0 == u32::from(b' ') && p + l0 < n {
+        let (c, _) = cpt_at(text, p + l0);
+        Some((p + l0, c, classes.class(c)))
+    } else {
+        None
+    };
+    let starts_punct = match after_space {
+        Some((_, _, k)) => punct(k),
+        None => punct(k0),
+    };
+    if starts_punct {
+        let mut q = match after_space {
+            Some((at, _, _)) => at,
+            None => p,
+        };
+        while q < n {
+            let (c, l) = cpt_at(text, q);
+            if !punct(classes.class(c)) {
+                break;
+            }
+            q += l;
+        }
+        while q < n && matches!(text[q], b'\r' | b'\n' | b'/') {
+            q += 1;
+        }
+        return q;
+    }
+
+    // White space.
+    let mut q = p;
+    let mut last_start = p;
+    let mut count = 0usize;
+    let mut after_last_break = 0;
+    while q < n {
+        let (c, l) = cpt_at(text, q);
+        if classes.class(c) != SPACE {
+            break;
+        }
+        last_start = q;
+        q += l;
+        count += 1;
+        if c == u32::from(b'\r') || c == u32::from(b'\n') {
+            after_last_break = q;
+        }
+    }
+    if after_last_break > 0 {
+        return after_last_break;
+    }
+    if count > 1 && q < n {
+        return last_start;
+    }
+    q.max(p + l0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +453,30 @@ mod tests {
         assert_eq!(words("😀😀 😀"), ["😀😀", " 😀"]);
         assert_eq!(words("a\u{00A0}b"), ["a", "\u{00A0}b"]);
         assert_eq!(words("a\u{3000}\u{3000}b"), ["a", "\u{3000}", "\u{3000}b"]);
+    }
+
+    fn inkling_words(text: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        split_inkling2(text.as_bytes(), classes(), |w| out.push(std::str::from_utf8(w).unwrap()));
+        out
+    }
+
+    #[test]
+    fn splits_inkling2_words_like_gpt4o() {
+        assert_eq!(inkling_words("Hello world"), ["Hello", " world"]);
+        assert_eq!(inkling_words("don't I'LL"), ["don't", " I'LL"]);
+        assert_eq!(inkling_words("camelCaseWord"), ["camel", "Case", "Word"]);
+        assert_eq!(inkling_words("2024 12345"), ["202", "4", " ", "123", "45"]);
+        assert_eq!(inkling_words("x = (y);\n"), ["x", " =", " (", "y", ");\n"]);
+        assert_eq!(inkling_words("a  b"), ["a", " ", " b"]);
+        assert_eq!(inkling_words("a\n\nb"), ["a", "\n\n", "b"]);
+        assert_eq!(inkling_words("a   "), ["a", "   "]);
+        let joined: String = inkling_words(
+            "it's 12:30!  
+fooBar",
+        )
+        .concat();
+        assert_eq!(joined, "it's 12:30!  \nfooBar");
     }
 
     #[test]

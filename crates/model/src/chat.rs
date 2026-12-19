@@ -274,7 +274,10 @@ fn tokens_with_images(
         WithImages { tokens: Vec::new(), spans: Vec::new(), single: Vec::new(), pads: Vec::new() };
     for (i, piece) in pieces.iter().enumerate() {
         let options = EncodeOptions { add_special: i == 0, parse_special: true };
-        let piece = tokenizer.encode(piece, options);
+        let mut piece = tokenizer.encode(piece, options);
+        if i == 0 {
+            without_added_bos(tokenizer, &mut piece);
+        }
         out.tokens.extend_from_slice(&piece);
         out.single.extend_from_slice(&piece);
         let Some((rows, image)) = images.get(i) else { continue };
@@ -289,6 +292,15 @@ fn tokens_with_images(
         out.single.extend([pad, end]);
     }
     Ok(out)
+}
+
+/// Drops a beginning-of-text token the tokenizer added when the rendered chat text already
+/// starts with it (Muse Glimmer's template writes `bos_token` itself).
+fn without_added_bos(tokenizer: &Tokenizer, tokens: &mut Vec<u32>) {
+    let Some(bos) = tokenizer.special_tokens().bos else { return };
+    if tokenizer.adds_bos() && tokens.len() >= 2 && tokens[0] == bos && tokens[1] == bos {
+        tokens.remove(0);
+    }
 }
 
 fn encode_prompt(
@@ -419,11 +431,13 @@ fn encode_prompt(
                 });
             }
             if !with_boundaries {
-                let tokens = tokenizer.encode(render(messages)?, special);
+                let mut tokens = tokenizer.encode(render(messages)?, special);
+                without_added_bos(tokenizer, &mut tokens);
                 return Ok(EncodedPrompt { tokens, ..EncodedPrompt::default() });
             }
             let text = render(messages.clone())?;
-            let tokens = tokenizer.encode(&text, special);
+            let mut tokens = tokenizer.encode(&text, special);
+            without_added_bos(tokenizer, &mut tokens);
             let boundaries =
                 boundaries(tokenizer, &messages, *continue_final, &text, &tokens, render);
             Ok(EncodedPrompt { tokens, boundaries, images: Vec::new() })
@@ -502,8 +516,16 @@ fn boundaries(
     if plain != text {
         return Vec::new();
     }
-    // The byte where each token ends.
-    let skip = usize::from(tokenizer.adds_bos() && !tokens.is_empty());
+    // The byte where each token ends. A template that writes the beginning-of-text token
+    // itself has it as the first token of the text; one that does not got it added by the
+    // tokenizer, and its piece is not in the text.
+    let skip = usize::from(
+        tokenizer.adds_bos()
+            && !tokens.is_empty()
+            && tokenizer
+                .piece(tokens[0], true)
+                .is_ok_and(|piece| !text.as_bytes().starts_with(piece)),
+    );
     let mut ends = Vec::with_capacity(tokens.len() + 1);
     ends.push(0usize);
     for &id in &tokens[skip..] {

@@ -28,8 +28,10 @@ use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 use crate::json::{float_json, float_repr, write_string};
 
 /// The filters a template may use.
-const FILTERS: &[&str] =
-    &["default", "items", "length", "safe", "sort", "string", "tojson", "trim"];
+const FILTERS: &[&str] = &[
+    "default", "items", "join", "length", "lower", "replace", "safe", "sort", "string", "tojson",
+    "trim", "unique",
+];
 /// The tests a template may use.
 const TESTS: &[&str] = &[
     "boolean",
@@ -38,6 +40,7 @@ const TESTS: &[&str] = &[
     "iterable",
     "mapping",
     "none",
+    "sameas",
     "sequence",
     "string",
     "true",
@@ -54,11 +57,12 @@ const METHODS: &[&str] = &[
     "rstrip",
     "split",
     "startswith",
+    "strftime",
     "strip",
     "values",
 ];
 /// The functions a template may call besides its own macros.
-const FUNCTIONS: &[&str] = &["namespace", "raise_exception"];
+const FUNCTIONS: &[&str] = &["namespace", "raise_exception", "strftime_now"];
 /// Names that llama.cpp resolves to a method of the value, so that
 /// `schema.items` is the method and not the key `items`. A template that reads
 /// one of them as a plain attribute would mean something else here.
@@ -92,6 +96,7 @@ const METHOD_NAMES_AS_ATTRIBUTES: &[&str] = &[
     "reverse",
     "rsplit",
     "rstrip",
+    "sameas",
     "safe",
     "select",
     "selectattr",
@@ -109,7 +114,7 @@ const METHOD_NAMES_AS_ATTRIBUTES: &[&str] = &[
     "abs",
 ];
 /// Variables that llama.cpp sets from the clock, which a template of ours does not get.
-const CLOCK_VARIABLES: &[&str] = &["datetime", "date_string", "strftime_now"];
+const CLOCK_VARIABLES: &[&str] = &["datetime", "date_string"];
 
 /// Something in a template that this dialect does not support.
 #[derive(Debug)]
@@ -351,8 +356,11 @@ impl Check<'_> {
                         text: "(",
                     });
                     self.edits.push(Edit { start: inner_end, end: outer_end, text: "|reverse)" });
+                } else if s.step.is_none() && s.start.is_some() != s.stop.is_some() {
+                    // A prefix or suffix (`list[1:]`, `text[:-1]`), which MiniJinja slices as
+                    // Python does.
                 } else {
-                    self.flag("a slice other than list[::-1]", span);
+                    self.flag("a slice other than list[1:], list[:-1] or list[::-1]", span);
                 }
             }
             Expr::UnaryOp(u) => self.expr(&u.expr),
@@ -478,6 +486,10 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("string", string);
     env.add_filter("tojson", tojson);
     env.add_filter("trim", |value: Value| trim(&value));
+    env.add_filter("replace", replace);
+    env.add_filter("unique", unique);
+    env.add_filter("join", join);
+    env.add_filter("lower", lower);
 
     env.add_test("defined", |v: Value| !v.is_undefined());
     env.add_test("undefined", |v: Value| v.is_undefined());
@@ -490,6 +502,7 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_test("boolean", |v: Value| v.kind() == ValueKind::Bool);
     env.add_test("true", |v: Value| v.kind() == ValueKind::Bool && v.is_true());
     env.add_test("false", |v: Value| v.kind() == ValueKind::Bool && !v.is_true());
+    env.add_test("sameas", |a: Value, b: Value| a.kind() == b.kind() && a == b);
     env
 }
 
@@ -599,6 +612,115 @@ fn trim(value: &Value) -> Result<Value, Error> {
         kind => return Err(unsupported(format!("the filter trim on a {kind}"))),
     };
     strip_bytes(&text, true, true, None).map(Value::from)
+}
+
+/// `|replace(old, new, count)`: Python's `str.replace`.
+fn replace(value: Value, args: Rest<Value>) -> Result<Value, Error> {
+    if args.len() < 2 || args.len() > 3 {
+        return Err(unsupported("replace takes an old and a new string".into()));
+    }
+    let text = match value.kind() {
+        ValueKind::String
+        | ValueKind::Undefined
+        | ValueKind::Bool
+        | ValueKind::None
+        | ValueKind::Number => {
+            if value.kind() == ValueKind::Number {
+                number_text(&value)?
+            } else {
+                python_string(&value)?
+            }
+        }
+        kind => return Err(unsupported(format!("the filter replace on a {kind}"))),
+    };
+    let old =
+        args[0].as_str().ok_or_else(|| unsupported("replace takes string arguments".into()))?;
+    let new =
+        args[1].as_str().ok_or_else(|| unsupported("replace takes string arguments".into()))?;
+    let count = match args.get(2) {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| unsupported("replace takes a count of zero or more".into()))?
+                as usize,
+        ),
+    };
+    if old.is_empty() {
+        return Err(unsupported("replace with an empty old string".into()));
+    }
+    let out = match count {
+        None => text.replace(old, new),
+        Some(n) => text.replacen(old, new, n),
+    };
+    Ok(Value::from(out))
+}
+
+/// `|unique(case_sensitive=false)`: the items of a list without repeats, keeping the first of
+/// each, comparing strings by case when `case_sensitive` is false.
+fn unique(value: Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+    let case_sensitive =
+        kwargs.get::<Option<Value>>("case_sensitive")?.is_some_and(|v| v.is_true());
+    kwargs.assert_all_used()?;
+    let items: Vec<Value> = match value.kind() {
+        ValueKind::Seq | ValueKind::Iterable => value.try_iter()?.collect(),
+        ValueKind::Undefined => Vec::new(),
+        kind => return Err(unsupported(format!("the filter unique on a {kind}"))),
+    };
+    let key = |item: &Value| -> Result<String, Error> {
+        match item.kind() {
+            ValueKind::String => {
+                let s = item.as_str().unwrap_or_default();
+                Ok(if case_sensitive { s.to_owned() } else { s.to_lowercase() })
+            }
+            ValueKind::Number | ValueKind::Bool | ValueKind::None => Ok(item.to_string()),
+            kind => Err(unsupported(format!("the filter unique on items of {kind}"))),
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if seen.insert(key(&item)?) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+/// Text of a filter value as a Python string; lists and mappings are refused.
+fn value_text(value: &Value) -> Result<String, Error> {
+    match value.kind() {
+        ValueKind::String => Ok(value.as_str().unwrap_or_default().to_owned()),
+        ValueKind::Undefined => Ok(String::new()),
+        ValueKind::None => Ok("None".into()),
+        ValueKind::Bool => Ok(if value.is_true() { "True" } else { "False" }.into()),
+        ValueKind::Number => number_text(value),
+        kind => Err(unsupported(format!("turning a {kind} into a string"))),
+    }
+}
+
+/// `|join(separator)`.
+fn join(value: Value, separator: Value) -> Result<String, Error> {
+    let separator =
+        separator.as_str().ok_or_else(|| unsupported("join takes a string separator".into()))?;
+    let items: Vec<Value> = match value.kind() {
+        ValueKind::Seq | ValueKind::Iterable => value.try_iter()?.collect(),
+        ValueKind::Undefined => Vec::new(),
+        kind => return Err(unsupported(format!("the filter join on a {kind}"))),
+    };
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(&value_text(item)?);
+    }
+    Ok(out)
+}
+
+/// `|lower`.
+fn lower(value: Value) -> Result<String, Error> {
+    Ok(value_text(&value)?.to_lowercase())
 }
 
 /// `str(value)` for the values llama.cpp writes the way Python does.
@@ -815,6 +937,7 @@ fn call_method(_state: &State, value: &Value, name: &str, args: &[Value]) -> Res
         }
     };
     match (value.kind(), name) {
+        (ValueKind::String, "strftime") => Err(unsupported("the method .strftime()".into())),
         (ValueKind::String, "startswith" | "endswith") => {
             let (Some(text), Some(affix), 1) = (value.as_str(), text_arg(0)?, args.len()) else {
                 return Err(unsupported(format!(".{name}() takes one string")));
