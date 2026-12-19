@@ -86,6 +86,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: other engines' code, a design under the drive's budget, predictors measured offline, a ranked plan |
 | [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels, with ranked levers |
 | [`hyperflare-maya-mflashkv.md`](studies/hyperflare-maya-mflashkv.md) | 2026-12-15 | What Ares can take from Hyperflare, Project Maya and MFlashKV: 34 levers ranked, each checked against Ares and the licences |
+| [`llama-cpp-vulkan.md`](studies/llama-cpp-vulkan.md) | 2026-12-19 | What Ares can take from llama.cpp's Vulkan backend: driver workarounds, vendor paths, memory and host imports, submissions, subgroups and cooperative matrices, the per-driver issues filed |
 | [`llama-webui-routes.md`](studies/llama-webui-routes.md) | 2026-11-29 | The routes llama.cpp's web UI calls, and what Ares does with each |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |
 | [`codacus-notes.md`](studies/codacus-notes.md) | 2026-11-09 | Notes from reading TheCodacus' llama.cpp fork |
