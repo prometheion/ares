@@ -17,12 +17,13 @@ use std::time::Duration;
 
 use ares_api::{
     BiasKey, ChatFormat, Engine, EngineError, Event, EventSink, GenerateRequest, Json, LogitBias,
-    LogprobRequest, Prompt, RequestId, Sampling, TokenProbs,
+    LogprobRequest, LoraSelection, Prompt, RequestId, Sampling, TokenProbs,
 };
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
+use ares_model::lora::LoraSet;
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -5575,4 +5576,165 @@ fn a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request() {
         }
         assert_eq!(next, alone, "{placement:?}: the next request");
     }
+}
+
+/// [`submit_text`] with a request's `lora` selection.
+fn submit_text_lora(
+    runtime: &Runtime,
+    id: u64,
+    prompt: String,
+    max_tokens: u32,
+    lora: Option<Vec<LoraSelection>>,
+) -> mpsc::Receiver<Result<Vec<u32>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = {
+        let text = text.clone();
+        EventSink::new(move |event| {
+            match event {
+                Event::Text(piece) => text.lock().unwrap().push_str(&piece),
+                Event::Done { .. } => {
+                    let _ = tx.send(Ok(tokens_of(&text.lock().unwrap())));
+                }
+                Event::Error(error) => {
+                    let _ = tx.send(Err(error.to_string()));
+                }
+                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+            }
+            true
+        })
+    };
+    runtime
+        .submit(
+            GenerateRequest {
+                lora,
+                model: "made".into(),
+                prompt: Prompt::Text(prompt),
+                sampling: Sampling::default(),
+                max_tokens: Some(max_tokens),
+                stop: Vec::new(),
+                draft: true,
+                cache: true,
+                structure: None,
+                priority: 0,
+                id: RequestId(id),
+            },
+            sink,
+        )
+        .unwrap();
+    rx
+}
+
+/// The tokens of a request that carries `lora`.
+fn ask_lora(
+    runtime: &Runtime,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+    lora: Option<Vec<LoraSelection>>,
+) -> Vec<u32> {
+    let words: Vec<String> = prompt.iter().map(|t| format!("t{t}")).collect();
+    let rx = submit_text_lora(runtime, id, words.join(" "), max_tokens, lora);
+    rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+}
+
+/// A LoRA adapter file for the made-up mixture model at `base_path`: a rank 2 pair for a few
+/// dense matrices of the model (attention, shared experts, stream mixers, the output head and
+/// the token embedding).
+fn write_mixture_lora(base_path: &std::path::Path) -> PathBuf {
+    let base = Gguf::open(base_path).unwrap();
+    let r = 2usize;
+    let fill = |seed: usize, n: usize| -> Vec<f32> {
+        (0..n).map(|i| 0.05 * ((((seed + i) * 7) % 11) as f32 - 5.0) / 5.0).collect()
+    };
+    let mut adapter = GgufBuilder::new()
+        .str("general.type", "adapter")
+        .str("general.architecture", "qwen4exp")
+        .str("adapter.type", "lora");
+    let targets = [
+        "blk.3.attn_output.weight",
+        "blk.0.ffn_gate_shexp.weight",
+        "blk.0.ffn_up_shexp.weight",
+        "blk.0.ffn_down_shexp.weight",
+        "blk.0.hc_attn_down.weight",
+        "blk.0.hc_attn_up.weight",
+        "blk.0.hc_ffn_down.weight",
+        "blk.0.hc_ffn_up.weight",
+        "output.weight",
+    ];
+    for (i, name) in targets.iter().enumerate() {
+        if let Some(tensor) = base.tensor(name) {
+            let dims = tensor.dims.as_slice();
+            assert_eq!(dims.len(), 2);
+            let n_in = dims[0] as usize;
+            let n_out = dims[1] as usize;
+            let a = fill(i + 1, r * n_in);
+            let b = fill(i + 3, n_out * r);
+            adapter = adapter
+                .tensor_f32(&format!("{name}.lora_a"), &[dims[0], r as u64], &a)
+                .tensor_f32(&format!("{name}.lora_b"), &[r as u64, dims[1]], &b);
+        }
+    }
+    let tensor = base.tensor("token_embd.weight").expect("the embedding table");
+    let dims = tensor.dims.as_slice();
+    let (n_embd, vocab) = (dims[0] as usize, dims[1] as usize);
+    adapter = adapter
+        .tensor_f32("token_embd.weight.lora_a", &[r as u64, dims[1]], &fill(101, r * vocab))
+        .tensor_f32("token_embd.weight.lora_b", &[r as u64, dims[0]], &fill(103, r * n_embd));
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-lora-adapter.gguf");
+    std::fs::write(&path, adapter.build()).expect("the test directory is writable");
+    path
+}
+
+/// [`start`] with LoRA adapters loaded.
+fn start_lora(
+    seed: u64,
+    placement: Placement,
+    pages: u32,
+    lora: Arc<LoraSet>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
+    opts.part.lora = Some(lora);
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// A mixture model with a LoRA adapter: scale 0 gives the model without it, a per-request
+/// scale changes the reply, the global scale of `/lora-adapters` gives the same reply for the
+/// same effective configuration, and setting it back to 0 gives the plain reply again.
+#[test]
+fn a_lora_adapter_scales_a_mixture_and_its_cache_follows_the_scales() {
+    if !enabled() {
+        return;
+    }
+    let seed = 11;
+    let base_path = gguf_path(seed);
+    let adapter_path = write_mixture_lora(&base_path);
+    let base = Gguf::open(&base_path).unwrap();
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 0.0)]).unwrap());
+    let prompt = prompt(12, 5);
+    let plain = {
+        let (runtime, _) = start(seed, Placement::One, 16, RuntimeConfig::default());
+        ask(&runtime, 1, &prompt, 16)
+    };
+    let (runtime, _) = start_lora(seed, Placement::One, 16, set);
+    assert_eq!(ask(&runtime, 2, &prompt, 16), plain, "scale 0 is the plain model");
+    let scale = 32.0f32;
+    let high = ask_lora(&runtime, 3, &prompt, 16, Some(vec![LoraSelection { id: 0, scale }]));
+    assert_ne!(high, plain, "a request's lora scale changes the reply");
+    let adapters = runtime.set_lora_adapters(&[(0, scale)]).unwrap();
+    assert_eq!(adapters[0].scale, scale);
+    assert_eq!(ask(&runtime, 4, &prompt, 16), high, "the global and request scales agree");
+    runtime.set_lora_adapters(&[(0, 0.0)]).unwrap();
+    assert_eq!(ask(&runtime, 5, &prompt, 16), plain, "scale 0 again is the plain reply");
 }
