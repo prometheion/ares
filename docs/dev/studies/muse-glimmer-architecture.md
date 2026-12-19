@@ -67,13 +67,23 @@ a head (the GGUF has Q and K un-permuted for that layout); global layers (every 
 `tokenizer.ggml.pre = "inkling2"` uses the GPT-4o pre-tokenization with only ASCII letters
 split on case (`tekken_words_c` in llama.cpp), numbers in runs of up to three, punctuation with
 one leading space and trailing `\r\n/`, and llama.cpp's `ignore_merges`: a pre-tokenized word
-that is a token is that token. The chat template writes ATEM turns (`<|start|>role to=...<|message|>`).
+that is a token is that token. The chat template writes ATEM turns: assistant replies are named
+channels (`<|start|>assistant to=self<|message|>...<|eom|>`, then commentary/user content or one
+channel per tool call) and tool calls are `<atem:function_calls>` bodies. The channel framing is
+read off the template: `self` goes to reasoning, other recipients to content (where the tool
+format reads each call), and the channel control tokens are preserved in generated text so
+streaming and non-streaming replies split alike.
 
-## State
+## State and placement
 
-Sliding layers need only their newest 2048 cells. The current dense pipeline stores all K/V in
-the shared pages and masks sliding layers in the plan (sparse ranges of the newest cells), so
-the prefix cache is unchanged; a per-sequence ring for the sliding layers and the vision tower
-whose projector type is `muse-glimmer-1.5` are not built yet. DFlash drafter files use the
-existing `dflash` architecture with target taps `[2, 14, 26, 38, 50]`; the dense pipeline
-applies the model's logit scale and soft cap to the drafter's logits for its selector.
+The three sliding layers of each group use only their newest 2048 cells. They keep K and V in a
+per-sequence ring outside the shared pages: the ring has the window's tiles, the tiles a step of
+`max_rows` rows can span and one guard tile, and each slot's static page table maps logical tile
+`t` to `slot * ring_pages + t % ring_pages`. Global layers keep their K and V in the shared
+pages as before. Ring bytes count as per-sequence state, are kept in checkpoints, and replay
+rows write the ring so a resumed prefix rebuilds it; the prompt cache stores only the global
+layers' pages. The post-attention and post-FFN norms are applied after a tensor split's merge
+(`MergeNorm::Post*`), so tensor split works for Muse Glimmer too (DFlash drafts on one device).
+The vision tower whose projector type is `muse-glimmer-1.5` is not built yet. DFlash drafter
+files use the existing `dflash` architecture with target taps `[2, 14, 26, 38, 50]`; the dense
+pipeline applies the model's logit scale and soft cap to the drafter's logits for its selector.

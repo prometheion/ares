@@ -32,6 +32,8 @@ moved; `--check` compares.
 
 - Unsloth's 27B `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-IQ2_XS` and `UD-IQ2_S` carry no MTP
   block (851 tensors instead of 866), and their `block_count` says 64 instead of 65.
+- Muse Glimmer 1.5 30B has 15 quants (its NVFP4 file has extra `.scale` tensors that the loader
+  does not take), no MTP block and a DFlash drafter of its own (`Named::dflash`).
 - Some of Flash-Next's quants share a file: the n-gram table is the last part of nine quants in
   two versions (28.8 GB each), and of the three largest in a third (54.4 GB).
 - Every quant of Qwen4-35B-A3B is two parts, the second the n-gram table alone: the same file for
@@ -161,10 +163,11 @@ drafter is the model file's block, a file the operator named, or the model's **o
   compares the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the
   norms, gets it, and a model with other norms never does (`--drafters mtp` refuses it by name).
 - **Default.** For a model the table knows, by name or by a file whose family it matches, the
-  default is `mtp` where the table says so (`Named::mtp_by_default`, true for every model of the
-  table), else none. A file of a model the table does not know that carries an MTP block drafts
-  with it by default too. A mixture's block by default is weighed at its first load with a
-  setup ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
+  default is `mtp` where the table says so (`Named::mtp_by_default`, true for the Qwen models and
+  false for Muse Glimmer, which has no MTP block and whose official drafter is `Named::dflash`),
+  else none. A file of a model the table does not know that carries an MTP block drafts with it by
+  default too. A mixture's block by default is weighed at its first load with a setup
+  ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
   `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
   another block than `Named::mtp`.
 - **Setup's preset.** `ares setup` writes `drafters = none` where the field is false and no

@@ -84,7 +84,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | --- | --- |
 | Access | API keys (`--api-key`, `--api-key-file`), CORS (`--cors-origins`), Host and Origin checks ([api.md](api.md#keys-and-access)) |
 | Configuration | every option also as `ARES_<NAME>` and in `--config <FILE>` ([options.md](options.md)) |
-| Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next` or `qwen4-35b-a3b`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
+| Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next`, `qwen4-35b-a3b` or `muse-glimmer`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
 | Setup | `ares setup`: two questions, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes ([options.md](options.md#the-preset-file)) |
 | The line | `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |
