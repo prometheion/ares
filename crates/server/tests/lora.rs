@@ -127,6 +127,11 @@ async fn a_bad_update_changes_no_scale_and_names_what_is_wrong() {
             "entry 0.id 4294967296 does not fit in 32 bits",
             Some("lora-adapters"),
         ),
+        (
+            r#"[{"id":18446744073709551615,"scale":1}]"#,
+            "entry 0.id 18446744073709551615 does not fit in 32 bits",
+            Some("lora-adapters"),
+        ),
         (r#"[{"id":0,"scale":"big"}]"#, "entry 0.scale must be a number", Some("lora-adapters")),
         (
             r#"[{"id":0,"scale":1,"other":2}]"#,
