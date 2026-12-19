@@ -208,6 +208,10 @@ pub(crate) fn ffn<B: Gpu, A: DenseArchitecture>(
     let inner = f.gate.n_out;
     let (gate, up) = (part.rows(s.gate, inner), part.rows(s.up, inner));
     let x = part.half_input();
+    // The f32 activation for an adapted down projection is needed only when one of its adapters
+    // is active on this step; a loaded but unused adapter keeps the model's own SwiGLU path.
+    let down_lora =
+        f.down.lora != crate::pipeline::weights::NO_LORA && part.lora_group_active(f.down.lora);
     // SAFETY: scratch and weights as in `recurrent`.
     unsafe {
         part.product(stream, &f.gate, x, n, gate)?;
@@ -215,7 +219,7 @@ pub(crate) fn ffn<B: Gpu, A: DenseArchitecture>(
         part.product(stream, &f.up, x, n, up)?;
         part.mark(stream, Phase::Weights)?;
         part.swiglu(stream, gate, up, inner, n, &f.down)?;
-        if f.down.lora != crate::pipeline::weights::NO_LORA {
+        if down_lora {
             part.silu_mul_f32(stream, gate, up, n * inner)?;
         }
         part.mark(stream, Phase::Layers)?;

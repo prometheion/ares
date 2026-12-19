@@ -129,7 +129,8 @@ impl<B: MixtureGpu> Part<B> {
         let s = self.f.s;
         let (gate, out, ysh) = (self.at(s.s), self.at(s.out), self.at(s.ysh));
         let src = self.act_f32(m, self.n, rows);
-        let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA;
+        let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA
+            && self.lora_group_active(shared.down.lora);
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
             if Self::is_wide(rows) || !self.kernels.has_matvec_two() || down_lora {

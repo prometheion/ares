@@ -3434,7 +3434,9 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
             self.shared_up(stream, shared, m, rows, None)?;
-            let down_act = if shared.down.lora != crate::pipeline::weights::NO_LORA {
+            let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA
+                && self.lora_group_active(shared.down.lora);
+            let down_act = if down_lora {
                 self.kernels.silu_mul_f32(
                     stream,
                     self.at(s.sg),

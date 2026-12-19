@@ -251,10 +251,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 let forms = self.forms(readers.mats(), n)?;
                 let (act_q, act_h) = (self.at(self.s.act_q), self.at(self.s.act_h));
                 let prepared = Prepared { int8: forms.int8, f16: forms.f16 };
-                // A LoRA delta on a product of this half reads the plain f32 normalised rows.
-                // Modes other than `Rows` write other activation forms; the fallback below
-                // writes the rows into `xn` for them.
-                let lora_rows = readers.mats().iter().any(|m| m.lora != NO_LORA);
+                // A LoRA delta on a product of this half reads the plain f32 normalised rows,
+                // when one of its adapters is active on this step. Modes other than `Rows` write
+                // other activation forms; the fallback below writes the rows into `xn` for them.
+                let lora_rows = readers
+                    .mats()
+                    .iter()
+                    .any(|m| m.lora != NO_LORA && self.lora_group_active(m.lora));
                 match (forms.batched, forms.int8, forms.f16) {
                     // The decode kernels in several launches quantize the rows
                     // launch by launch (`Part::prepare`), from the rows.
