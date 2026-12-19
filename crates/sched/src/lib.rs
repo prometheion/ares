@@ -25,7 +25,8 @@
 //! - [`Acceptance`] is how often a drafter's drafts are accepted, per
 //!   position, for a sequence, starting from what the engine has seen.
 //!   [`choose`] picks, for the whole step, whose drafts go into each
-//!   sequence's window and how many, by the expected tokens per millisecond.
+//!   sequence's window and how many, by the expected tokens per millisecond,
+//!   over chains or trees of drafts ranked by their path chance ([`Offer`]).
 //!   [`Confidence`] is how often a draft is accepted by the probability its
 //!   drafter gave it, and [`need`] the bar a chain is cut by as it is made:
 //!   the same rule, with the chances of the drafts it has.

@@ -2669,4 +2669,18 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
     ) -> Result<()> {
         match *self {}
     }
+
+    unsafe fn tree(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
 }

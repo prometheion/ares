@@ -148,7 +148,7 @@ mod tests {
         let mut rates = Vec::new();
         let drafts = |own: &Acceptance, engine: &Acceptance, rates: &mut Vec<f64>| {
             own.rates(engine, 0.6, 7, rates);
-            let offers = [Offer { drafter: 1, chances: rates }];
+            let offers = [Offer { drafter: 1, chances: rates, parents: None }];
             let prices = Prices { step: &price, chain: &chain, spare_rows: 7 };
             choose(&[Wish { reads: 100, offers: &offers }], &prices)[0].drafts
         };
@@ -181,7 +181,7 @@ mod tests {
         let (mut rates, mut tries, mut early) = (Vec::new(), 0, 0);
         for round in 0..400 {
             own.rates(&engine, 0.6, 7, &mut rates);
-            let offers = [Offer { drafter: 1, chances: &rates }];
+            let offers = [Offer { drafter: 1, chances: &rates, parents: None }];
             let prices = Prices { step: &price, chain: &chain, spare_rows: 7 };
             let drafts =
                 choose(&[Wish { reads: 100, offers: &offers }], &prices)[0].drafts as usize;

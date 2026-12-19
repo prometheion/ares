@@ -158,13 +158,12 @@ impl Conductor {
                 continue;
             }
             offers.push(
-                std::iter::once(Offer { drafter: NGRAM, chances: &a.ngram_chances })
-                    .chain(
-                        a.offered
-                            .iter()
-                            .enumerate()
-                            .map(|(d, chances)| Offer { drafter: d + 1, chances }),
-                    )
+                std::iter::once(Offer { drafter: NGRAM, chances: &a.ngram_chances, parents: None })
+                    .chain(a.offered.iter().enumerate().map(|(d, chances)| Offer {
+                        drafter: d + 1,
+                        chances,
+                        parents: None,
+                    }))
                     .collect(),
             );
             asking.push(slot);
@@ -337,7 +336,7 @@ impl Conductor {
         let offers: Vec<[Offer<'_>; 1]> = chances
             .iter()
             .zip(&drafters)
-            .map(|(own, drafter)| [Offer { drafter: *drafter, chances: own }])
+            .map(|(own, drafter)| [Offer { drafter: *drafter, chances: own, parents: None }])
             .collect();
         let wishes: Vec<Wish<'_>> = asking
             .iter()
