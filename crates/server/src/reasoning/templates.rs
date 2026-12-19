@@ -16,6 +16,8 @@
 //! (Qwen3.8-Flash-Next, first part) and `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B, first
 //! part); a test says so and passes when the file it needs is not named.
 
+use std::path::PathBuf;
+
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
@@ -49,12 +51,36 @@ pub(crate) fn streamed(tokenizer: &Tokenizer, ids: &[u32]) -> Vec<String> {
 }
 
 fn rig(variable: &str, name: &'static str) -> Option<Rig> {
-    let Some(path) = std::env::var_os(variable) else {
-        eprintln!("skipped: set {variable} to the model file of {name}");
-        return None;
+    let path = match std::env::var_os(variable) {
+        Some(path) => PathBuf::from(path),
+        None if variable == "ARES_TEST_QWEN35_0_8B" => synthetic_qwen35_path(),
+        None => {
+            eprintln!("skipped: set {variable} to the model file of {name}");
+            return None;
+        }
     };
     let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     Some(Rig { name, tokenizer })
+}
+
+/// The synthetic byte-level `qwen35` file with Qwen3.5's own chat template,
+/// written once into the build's test directory.
+fn synthetic_qwen35_path() -> PathBuf {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("ares-reasoning-templates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synthetic-qwen35.gguf");
+        ares_model::qwen35::synthetic::Synthetic::new(
+            ares_model::qwen35::synthetic::Shape::byte_vocab(),
+        )
+        .write(&path)
+        .unwrap();
+        path
+    })
+    .clone()
 }
 
 /// What a model says after the prompt, and how it ends.
@@ -422,6 +448,7 @@ fn a_client_that_sends_only_the_content_back_parts_where_the_reasoning_began() {
 #[test]
 fn the_template_of_qwen35_0_8b_never_repeats_the_thinking_of_an_earlier_turn() {
     let Some(rig) = rig("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B") else { return };
+    let thinking_tokens = rig.tokens("<\u{74}hink>\n").len();
     for say in [
         stops("The user asks for a sum.\n2 and 2 are 4.\n</think>\n\nThe answer is 4."),
         stops("\n</think>\n\nThe answer is 4."),
@@ -432,17 +459,18 @@ fn the_template_of_qwen35_0_8b_never_repeats_the_thinking_of_an_earlier_turn() {
         // The prompt ended with "assistant\n<think>\n"; the next one has "assistant\n"
         // and the answer: it parts after the newline that follows "assistant", and
         // the whole reply is computed again.
-        assert_eq!(trip.kept(), trip.prompt - 2, "{}", rig.parting(&trip));
+        assert_eq!(trip.kept(), trip.prompt - thinking_tokens, "{}", rig.parting(&trip));
     }
     // With thinking off the prompt has the empty block, which the next one does not.
     let trip = rig.trip(&rig.question(), &stops("The answer is 4."), false);
-    assert_eq!(trip.kept(), trip.prompt - 4, "{}", rig.parting(&trip));
+    let empty = rig.tokens("<think>\n\n</think>\n\n");
+    assert_eq!(trip.kept(), trip.prompt - empty.len(), "{}", rig.parting(&trip));
 
     // The same in every turn of a conversation.
     let mut history = rig.question();
     for _ in 0..3 {
         let trip = rig.trip(&history, &stops("Add.\n</think>\n\n4."), true);
-        assert_eq!(trip.kept(), trip.prompt - 2, "{}", rig.parting(&trip));
+        assert_eq!(trip.kept(), trip.prompt - thinking_tokens, "{}", rig.parting(&trip));
         history.push(trip.reply);
         history.push(Message::new("user", "And 3 + 3?"));
     }

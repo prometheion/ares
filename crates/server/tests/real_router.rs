@@ -3,8 +3,8 @@
 //! for another that needs its room and one that was idle for its time, and
 //! gives the memory back, by what the devices report.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (a small `qwen35`
-//! file, Qwen3.5-0.8B). `ARES_TEST_DEVICE` names the device of the small
+//! Needs `ARES_TEST_CUDA=1`; the small model is the synthetic `qwen35` file,
+//! unless `ARES_TEST_QWEN35_0_8B` names the real Qwen3.5-0.8B file. `ARES_TEST_DEVICE` names the device of the small
 //! models (default 0) and `ARES_TEST_PORT` the first of the ports on
 //! 127.0.0.1 the tests listen on (default 18980). The test that replaces a
 //! model needs two devices, `ARES_TEST_QWEN38_27B` (a file both devices
@@ -29,7 +29,7 @@ use ares_cuda::{Device, Wait};
 use common::process::{Server, ares};
 use common::scratch;
 use common::socket::Reply;
-use common::{model_file, test_device};
+use common::{model_file, small_model_file, test_device};
 use serde_json::json;
 
 mod common;
@@ -76,9 +76,7 @@ fn print_times(what: &str, log: &[String]) {
 
 #[test]
 fn two_small_models_share_a_card_and_an_idle_one_gives_its_memory_back() {
-    let Some(small) = model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file") else {
-        return;
-    };
+    let Some(small) = small_model_file() else { return };
     let ordinal = test_device();
     let dir = scratch("router-small");
     let garbage = dir.join("garbage.gguf");

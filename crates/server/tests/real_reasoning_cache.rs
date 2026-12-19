@@ -14,8 +14,9 @@
 //! read from the file, not copied), a short one written for this test if not.
 //! A test with the 0.8B's own template shows what that costs.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (the 0.8B);
-//! `ARES_TEST_DEVICE` names the device (default 0). Lines that start with
+//! Needs `ARES_TEST_CUDA=1`; the model is the synthetic `qwen35` file with a
+//! byte-level vocabulary, unless `ARES_TEST_QWEN35_0_8B` names the real
+//! Qwen3.5-0.8B file. `ARES_TEST_DEVICE` names the device (default 0). Lines that start with
 //! `RES` are measurements.
 //!
 //! ```sh
@@ -528,7 +529,7 @@ async fn conversation(server: &mut Server, kind: Kind, with_reasoning: bool) -> 
 
 #[tokio::test]
 async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_new_message() {
-    let Some(path) = gpu::small() else { return };
+    let Some(path) = common::small_model_file() else { return };
     let (template, which) = preserving_template();
     eprintln!("RES served with {which}");
     let mut server = Server::start(&path, Some(&template)).await;
@@ -570,11 +571,15 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
                 "turn {at}: only the rows that are not cached are computed"
             );
             // And those are few: the last token of the reply, the line break after it,
-            // the new message and the start of the next reply.
-            assert!(now.report.computed_rows < 40, "turn {at}: {:?}", now.report);
+            // the new message and the start of the next reply. A byte-level
+            // tokenizer spends a token on every byte of the new message.
+            let most = if common::real_small_model() { 40 } else { 160 };
+            assert!(now.report.computed_rows < most, "turn {at}: {:?}", now.report);
         }
     }
-    assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
+    if common::real_small_model() {
+        assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
+    }
     // The counters say the same: the cache was used four times, and nothing was
     // replayed in the whole run.
     assert_eq!(server.metric("replayed_rows_total").await, 0);
@@ -584,7 +589,7 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
 
 #[tokio::test]
 async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
-    let Some(path) = gpu::small() else { return };
+    let Some(path) = common::small_model_file() else { return };
     let (template, which) = preserving_template();
     eprintln!("RES served with {which}");
     let mut server = Server::start(&path, Some(&template)).await;
@@ -609,7 +614,7 @@ async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
 
 #[tokio::test]
 async fn with_its_own_template_the_0_8b_cannot_continue_from_its_replies_whatever_is_sent_back() {
-    let Some(path) = gpu::small() else { return };
+    let Some(path) = common::small_model_file() else { return };
     let mut server = Server::start(&path, None).await;
     // The template writes the thinking of a turn into the prompt only after the
     // last user message: in the next request the reply is an earlier turn.
