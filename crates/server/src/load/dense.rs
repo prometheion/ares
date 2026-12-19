@@ -80,6 +80,17 @@ pub(super) const QWEN35: Kind = Kind {
     images: true,
 };
 
+/// Muse Glimmer 1.5 30B (`muse-glimmer`), a dense model of attention layers.
+pub(super) const MUSEGLIMMER: Kind = Kind {
+    name: "a muse-glimmer model",
+    mtp: Ok(MtpFiles {
+        is_block: |_| false,
+        described: "a file of architecture 'muse-glimmer' has no MTP block",
+    }),
+    no_dflash: None,
+    images: false,
+};
+
 /// A `qwen4exp` file without experts (Q7 of `docs/dev/architecture/pipelines.md`).
 pub(super) const QWEN4_DENSE: Kind = Kind {
     name: "a dense qwen4exp model",
