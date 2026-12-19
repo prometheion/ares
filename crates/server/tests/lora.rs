@@ -56,17 +56,36 @@ async fn the_adapters_are_listed_and_their_global_scales_can_be_set() {
         ])
     );
 
-    // An empty update changes nothing and succeeds, as llama.cpp's route does.
+    // Adapters the update leaves out are set to zero, as llama.cpp's route does:
+    // naming adapter 1 alone turns adapter 0 off.
+    let (status, body) =
+        json(post(&app, "/lora-adapters", r#"[{"id":1,"scale":0.75}]"#).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json(get(&app, "/lora-adapters").await).await;
+    assert_eq!(body[0]["scale"], 0.0, "adapter 0 is off");
+    assert_eq!(body[1]["scale"], 0.75, "adapter 1 keeps its posted scale");
+
+    // An empty update turns every adapter off and succeeds, as llama.cpp's route does.
     let (status, body) = json(post(&app, "/lora-adapters", "[]").await).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // A repeated id takes its last scale.
+    let (_, body) = json(get(&app, "/lora-adapters").await).await;
+    assert_eq!((body[0]["scale"].clone(), body[1]["scale"].clone()), (json!(0.0), json!(0.0)));
+
+    // A repeated id takes its last scale; an adapter left out is off.
     let (status, _) =
-        json(post(&app, "/lora-adapters", r#"[{"id":0,"scale":1},{"id":0,"scale":0}]"#).await)
+        json(post(&app, "/lora-adapters", r#"[{"id":1,"scale":1},{"id":1,"scale":0.5}]"#).await)
             .await;
     assert_eq!(status, StatusCode::OK);
     let (_, body) = json(get(&app, "/lora-adapters").await).await;
     assert_eq!(body[0]["scale"], 0.0);
-    assert_eq!(body[1]["scale"], 2.0, "an adapter the update leaves out keeps its scale");
+    assert_eq!(body[1]["scale"], 0.5);
+
+    // A posted 0.1 is answered as 0.1, not as the f64 expansion of its f32 value.
+    let (status, body) =
+        json(post(&app, "/lora-adapters", r#"[{"id":0,"scale":0.1}]"#).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = json(get(&app, "/lora-adapters").await).await;
+    assert_eq!(body[0]["scale"], json!(0.1), "{body}");
 }
 
 #[tokio::test]
@@ -103,6 +122,11 @@ async fn a_bad_update_changes_no_scale_and_names_what_is_wrong() {
         (r#"[1]"#, "entry 0 must be an object", Some("lora-adapters")),
         (r#"[{"scale":1}]"#, "entry 0.id is required", Some("lora-adapters")),
         (r#"[{"id":-1,"scale":1}]"#, "entry 0.id must be a whole number", Some("lora-adapters")),
+        (
+            r#"[{"id":4294967296,"scale":1}]"#,
+            "entry 0.id 4294967296 does not fit in 32 bits",
+            Some("lora-adapters"),
+        ),
         (r#"[{"id":0,"scale":"big"}]"#, "entry 0.scale must be a number", Some("lora-adapters")),
         (
             r#"[{"id":0,"scale":1,"other":2}]"#,
@@ -121,10 +145,12 @@ async fn a_bad_update_changes_no_scale_and_names_what_is_wrong() {
         assert_eq!(after, before, "{text}: a refused update changed the scales");
     }
 
-    // An entry without a scale sets it to zero, as llama.cpp does.
-    let (status, body) = json(post(&app, "/lora-adapters", r#"[{"id":1}]"#).await).await;
+    // An entry without a scale sets it to zero, as llama.cpp does; every other adapter is off.
+    let (status, body) =
+        json(post(&app, "/lora-adapters", r#"[{"id":0,"scale":1},{"id":1}]"#).await).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, after) = json(get(&app, "/lora-adapters").await).await;
+    assert_eq!(after[0]["scale"], 1.0);
     assert_eq!(after[1]["scale"], 0.0);
 }
 

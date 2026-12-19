@@ -796,7 +796,9 @@ impl Engine for Runtime {
             ));
         };
         let mut scales = self.lora_scales.lock().unwrap_or_else(|e| e.into_inner());
-        let mut changed = scales.clone();
+        // As llama.cpp's `construct_lora_list`, the update names every adapter that is to be
+        // applied: all of them start at zero and the named ones take their scales.
+        let mut changed = vec![0.0f32; scales.len()];
         for &(id, scale) in updates {
             let Some(slot) = changed.get_mut(id as usize) else {
                 return Err(EngineError::InvalidRequest(format!(

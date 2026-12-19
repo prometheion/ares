@@ -481,6 +481,9 @@ impl Engine for MockEngine {
             ));
         }
         let mut changed = book.loras.clone();
+        for adapter in &mut changed {
+            adapter.scale = 0.0;
+        }
         for &(id, scale) in updates {
             let Some(slot) = changed.iter_mut().find(|a| a.id == id) else {
                 return Err(EngineError::InvalidRequest(format!(
