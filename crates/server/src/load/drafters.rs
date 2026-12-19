@@ -1025,7 +1025,7 @@ fn setup(options: &LoadOptions) -> String {
         options.context,
         options.parallel,
         options.kv,
-        crate::plan::served_keys(options.keys),
+        crate::plan::SERVED_KEYS,
         options.window,
         options.draft_vocabulary,
         if options.mtp_window { " mtp-window on" } else { "" },

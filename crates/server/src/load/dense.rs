@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, KeyFormat};
+use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
@@ -496,18 +496,6 @@ impl Asked {
             return Err(refuse(format!("--mmproj: {} takes no image tower", kind.name)));
         }
         let kv = options.kv.unwrap_or(Options::default().kv);
-        // The dense pipeline keeps an indexer's pooled keys in f32 (#333).
-        match options.keys {
-            Some(_) if dense_limit(config).is_none() => {
-                return Err(refuse("--keys does nothing for this model: it has no indexer"));
-            }
-            Some(KeyFormat::F16) => {
-                return Err(refuse(
-                    "--keys f16: the dense pipeline keeps the indexer's pooled keys in f32",
-                ));
-            }
-            _ => {}
-        }
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel == 0 {
             return Err(refuse("--parallel must be at least 1"));
