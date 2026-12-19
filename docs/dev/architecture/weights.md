@@ -54,6 +54,12 @@ are kept in `LoraSet` beside the model.
   SwiGLU multiplication. `lora_rank` writes a `rows * rank` scratch buffer sized for the largest
   rank the model loaded; `lora_add` and `silu_mul_f32` read and write the product's output in
   place.
+- **Memory.** Every device part places the sliced `A` and `B` matrices of its own weights as
+  `f32` rows in its arena (the embedding table's pair is placed whole on each part that lays out
+  weights), and keeps a low-rank scratch of `max_rows * max_rank` `f32` values: 16 KiB at rank 4
+  and 1024 rows a part, and 512 KiB at 32768 rows. The step record grows by 4 bytes per adapter
+  per row of the step. Keeping the matrices as `f32` trades VRAM for kernels that need no type
+  decoding and a scale that changes without re-uploading them.
 - **What is refused by name.** Routed experts (`*_exps.weight`) and their router
   (`ffn_gate_inp.weight`), non-2D tensors, the convolution taps (`*.ssm_conv1d.weight`), the
   n-gram table (`per_layer_token_embd.weight`), and the MTP block (both pipelines draft through
