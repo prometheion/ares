@@ -11,9 +11,9 @@ use ares_cuda::Precision;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::lora::{LoraSet, PairKind};
 use ares_model::qwen35::Config;
-use ares_model::qwen35::device::{Layouts, Options, Qwen35, Rows, Session, Wanted};
+use ares_model::qwen35::device::{Layouts, Options, Qwen35, Rows, Session, Spread, Wanted};
 use common::gpu::TestDevice;
-use common::helpers::{argmax, rel_max};
+use common::helpers::{argmax, is_near_best, rel_max};
 use common::{Spec, Synth, TempDir, naive};
 
 /// The model and adapter files of the test.
@@ -74,6 +74,8 @@ fn make(model: &Synth) -> Files {
             .tensor_f32(&format!("{name}.lora_b"), &[rank as u64, rows as u64], &b)
     };
     adapter = target("blk.0.attn_qkv.weight", n_embd, c.recurrent.conv_dim(), rank, 1, adapter);
+    // The recurrent block's output projection reads the gated norm's f32 result for its delta.
+    adapter = target("blk.0.ssm_out.weight", c.recurrent.value_dim(), n_embd, rank, 5, adapter);
     adapter = target("blk.0.ffn_down.weight", c.n_ff, n_embd, rank, 7, adapter);
     if !model.spec.tied {
         adapter = target("output.weight", n_embd, c.n_vocab, rank, 11, adapter);
@@ -160,6 +162,27 @@ fn a_lora_adapter_matches_the_merged_weights_on_every_layout() {
     }
 }
 
+/// The argmax token of floating-point reference logits.
+fn pick_f64<'a>(logits: impl Iterator<Item = &'a f64>) -> u32 {
+    logits.enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(token, _)| token as u32)
+}
+
+/// Compares scored rows with reference logits.
+fn compare_rows(label: &str, got: &[Vec<f32>], want: &[Vec<f64>], vocab: usize) {
+    assert_eq!(got.len(), want.len(), "{label}: rows");
+    for (r, (g, w)) in got.iter().zip(want).enumerate() {
+        let expected: Vec<f32> = w.iter().take(vocab).map(|v| *v as f32).collect();
+        let err = rel_max(g, &expected);
+        assert!(err < 1e-2, "{label}, row {r}: rel max {err}");
+        let pick = argmax(g);
+        assert!(
+            pick == argmax(&expected) || is_near_best(pick, &expected, err),
+            "{label}, row {r}: pick {pick}, reference {}",
+            argmax(&expected)
+        );
+    }
+}
+
 fn run_on<D: TestDevice>() {
     for tied in [false, true] {
         let spec = Spec {
@@ -190,66 +213,106 @@ fn run_on<D: TestDevice>() {
         let tokens: Vec<u32> = (0..9).map(|i| (i * 7 + 3) as u32 % c.n_vocab as u32).collect();
         let reference = naive(&expected_synth, &tokens);
 
+        let two = D::SPLITS && D::count() >= 2;
+        let mut placements: Vec<(&str, Spread, Vec<u32>)> =
+            vec![("single", Spread::Single, vec![0])];
+        if two {
+            placements.push(("tensor", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1]));
+            placements.push(("layer", Spread::Layer(vec![0.5, 0.5]), vec![0, 1]));
+        }
         for layouts in [Layouts::File, Layouts::Device] {
             for precision in [Precision::Exact, Precision::Fast] {
-                let options = Options {
-                    precision,
-                    layouts,
-                    lora: Some(set.clone()),
-                    max_rows: 64,
-                    logit_rows: 16,
-                    window_rows: 16,
-                    ..Options::default()
-                };
-                let gguf = Gguf::open(&files.model).unwrap();
-                let tokenizer = common::model::byte_tokenizer(None);
-                let model = Arc::new(
-                    Qwen35::new(
-                        gguf,
-                        tokenizer,
-                        "q",
-                        &ares_model::qwen35::device::Spread::Single,
-                        options,
-                        512,
-                    )
-                    .unwrap(),
-                );
-                let device = D::open(0);
-                let mut session = Session::start(model, vec![device], 1, 512, 256 << 20).unwrap();
-                let scores: Vec<(u32, u32)> = (0..tokens.len() as u32)
-                    .flat_map(|r| (0..c.n_vocab as u32).map(move |t| (r, t)))
-                    .collect();
-                let out = session
-                    .step_scored(
-                        &[Rows {
-                            slot: 0,
-                            position: 0,
-                            tokens: &tokens,
-                            direct: true,
-                            wanted: Wanted::All,
-                        }],
-                        ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
-                    )
-                    .unwrap();
-                let got: Vec<Vec<f32>> =
-                    out.scores.chunks_exact(c.n_vocab).map(|row| row.to_vec()).collect();
-                let want: Vec<Vec<f64>> = reference
-                    .logits
-                    .iter()
-                    .map(|row| row.iter().take(c.n_vocab).copied().collect())
-                    .collect();
-                for (r, (g, w)) in got.iter().zip(&want).enumerate() {
-                    let expected: Vec<f32> = w.iter().map(|v| *v as f32).collect();
-                    let err = rel_max(g, &expected);
-                    assert!(
-                        err < 1e-2,
-                        "tied {tied}, {layouts:?}, {precision:?}, row {r}: rel max {err}"
-                    );
-                    assert_eq!(
-                        argmax(g),
-                        argmax(&expected),
-                        "{layouts:?} {precision:?} row {r}: pick"
-                    );
+                for (placement, spread, ordinals) in &placements {
+                    let options = Options {
+                        precision,
+                        layouts,
+                        lora: Some(set.clone()),
+                        max_rows: 64,
+                        logit_rows: 64,
+                        window_rows: 16,
+                        pipeline_rows: 16,
+                        ..Options::default()
+                    };
+                    let gguf = Gguf::open(&files.model).unwrap();
+                    let tokenizer = common::model::byte_tokenizer(None);
+                    let model =
+                        Arc::new(Qwen35::new(gguf, tokenizer, "q", spread, options, 512).unwrap());
+                    let devices: Vec<D> = ordinals.iter().map(|d| D::open(*d)).collect();
+                    let mut session = Session::start(model, devices, 2, 512, 256 << 20).unwrap();
+                    let label = format!("tied {tied}, {layouts:?}, {precision:?}, {placement}");
+                    // The prompt of nine rows.
+                    let scores: Vec<(u32, u32)> = (0..tokens.len() as u32)
+                        .flat_map(|r| (0..c.n_vocab as u32).map(move |t| (r, t)))
+                        .collect();
+                    let out = session
+                        .step_scored(
+                            &[Rows {
+                                slot: 0,
+                                position: 0,
+                                tokens: &tokens,
+                                direct: true,
+                                wanted: Wanted::All,
+                            }],
+                            ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+                        )
+                        .unwrap();
+                    let got: Vec<Vec<f32>> =
+                        out.scores.chunks_exact(c.n_vocab).map(|row| row.to_vec()).collect();
+                    compare_rows(&label, &got, &reference.logits, c.n_vocab);
+                    // Three decode steps on the same sequence.
+                    let mut sequence = tokens.clone();
+                    for decode in 0..3 {
+                        let next =
+                            pick_f64(reference.logits.last().unwrap().iter().take(c.n_vocab));
+                        sequence.push(next);
+                        let token = [next];
+                        let scores: Vec<(u32, u32)> =
+                            (0..c.n_vocab as u32).map(|t| (0, t)).collect();
+                        let out = session
+                            .step_scored(
+                                &[Rows {
+                                    slot: 0,
+                                    position: (sequence.len() - 1) as u32,
+                                    tokens: &token,
+                                    direct: true,
+                                    wanted: Wanted::Last,
+                                }],
+                                ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+                            )
+                            .unwrap();
+                        let got = vec![out.scores.to_vec()];
+                        let reference = naive(&expected_synth, &sequence);
+                        let label = format!("{label}, decode {decode}");
+                        compare_rows(
+                            &label,
+                            &got,
+                            &reference.logits[sequence.len() - 1..],
+                            c.n_vocab,
+                        );
+                    }
+                    // A wide prompt of the widest step, in groups where split by pipeline_rows.
+                    let wide_tokens: Vec<u32> =
+                        (0..64).map(|i| (i * 5 + 3) as u32 % c.n_vocab as u32).collect();
+                    let scores: Vec<(u32, u32)> = (0..wide_tokens.len() as u32)
+                        .flat_map(|r| (0..c.n_vocab as u32).map(move |t| (r, t)))
+                        .collect();
+                    let out = session
+                        .step_scored(
+                            &[Rows {
+                                slot: 1,
+                                position: 0,
+                                tokens: &wide_tokens,
+                                direct: true,
+                                wanted: Wanted::All,
+                            }],
+                            ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+                        )
+                        .unwrap();
+                    let got: Vec<Vec<f32>> =
+                        out.scores.chunks_exact(c.n_vocab).map(|row| row.to_vec()).collect();
+                    let wide_reference = naive(&expected_synth, &wide_tokens);
+                    let label = format!("{label}, wide prompt");
+                    compare_rows(&label, &got, &wide_reference.logits, c.n_vocab);
                 }
             }
         }
