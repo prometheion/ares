@@ -296,7 +296,7 @@ fn block_on_device(named: &Named, quant: &Quant) -> u64 {
         let counted = first.iter().filter(|tensor| !only_fixed || fixed(tensor.name));
         counted.map(|tensor| tensor.dims.iter().product::<u64>()).sum()
     };
-    let block = named.mtp.file.bytes / 17 * 9;
+    let block = named.mtp.as_ref().map_or(0, |mtp| mtp.file.bytes / 17 * 9);
     (block as f64 * elements(true) as f64 / elements(false).max(1) as f64) as u64
 }
 
@@ -670,7 +670,9 @@ mod tests {
                     let of_block = tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix));
                     of_block.map(|tensor| tensor.bytes()).sum()
                 }
-                None => named.mtp.file.bytes / 17 * 9,
+                None => {
+                    named.mtp.as_ref().expect("the model carries an MTP block").file.bytes / 17 * 9
+                }
             };
             let kept = block_on_device(named, quant);
             assert!(kept > 0 && kept * 4 < whole, "{name}: {kept} of {whole}");

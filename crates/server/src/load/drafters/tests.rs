@@ -60,7 +60,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: Box::leak(Box::new([Quant { name: "Q", files, table: false }])),
-        mtp: single("MTP/mtp.gguf", &block),
+        mtp: Some(single("MTP/mtp.gguf", &block)),
         mtp_by_default,
         older_mtp: &[],
         dflash: Some(single("dflash.gguf", b"no drafter at all")),
@@ -70,7 +70,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
         types: "",
     }));
     server.add(&SOURCE, &files[0], &trunk);
-    server.add(&SOURCE, &named.mtp.file, &block);
+    server.add(&SOURCE, &named.mtp.as_ref().unwrap().file, &block);
     let dflash = named.dflash.as_ref().expect("the tiny model has one");
     server.add(&SOURCE, &dflash.file, b"no drafter at all");
     let root = scratch(&format!("drafters-{name}"));
@@ -81,7 +81,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
     ares_hub::fetch(&hub, &dir, &SOURCE, files, &STOP, &mut |_| {}).unwrap();
     let options = names::resolve(&options).unwrap();
     server.requests();
-    World { server, hub, root, options, block: &named.mtp }
+    World { server, hub, root, options, block: named.mtp.as_ref().unwrap() }
 }
 
 impl World {
@@ -1130,7 +1130,7 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: &[],
-        mtp: Single { source: SOURCE, file },
+        mtp: Some(Single { source: SOURCE, file }),
         mtp_by_default: true,
         older_mtp: older_mtp.leak(),
         dflash: None,
@@ -1183,7 +1183,10 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
     assert!(older_block(&options, &gguf, &named).is_some());
     let official =
-        Wanted { kind: Kind::Mtp, origin: Origin::Official(&options.named.unwrap().mtp) };
+        Wanted {
+            kind: Kind::Mtp,
+            origin: Origin::Official(options.named.unwrap().mtp.as_ref().unwrap()),
+        };
     assert_eq!(older_block(&options, &gguf, &official), None);
     // The model drafts with the block in its file, as without the line.
     let plan = plan_of(&options, Mode::Decide);

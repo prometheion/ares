@@ -229,7 +229,9 @@ fn older_by_default(options: &LoadOptions, gguf: &Gguf) -> Option<&'static Named
 /// `by_default`: the block would have drafted by default and the model drafts with none
 /// ([`older_by_default`]).
 fn older_said(named: &Named, title: &str, by_name: bool, by_default: bool) -> String {
-    let new = &named.mtp;
+    let Some(new) = &named.mtp else {
+        return format!("drafter mtp: {title} is an older MTP block of {}.", named.title);
+    };
     let repository = new.source.repository;
     let revision = new.source.revision.get(..8).unwrap_or(new.source.revision);
     let drafts = if by_default {
@@ -287,7 +289,12 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
             }));
         };
         Ok(Origin::Official(match kind {
-            Kind::Mtp => &named.mtp,
+            Kind::Mtp => named.mtp.as_ref().ok_or_else(|| {
+                refuse(format!(
+                    "--drafters mtp: {} has no MTP block; a file of one is named by its path",
+                    named.title
+                ))
+            })?,
             Kind::Dflash => named.dflash.as_ref().ok_or_else(|| {
                 refuse(format!(
                     "--drafters dflash: there is no DFlash drafter of {} yet; a file of one is \
