@@ -782,7 +782,7 @@ fn rope_pair(pos: [i32; 4], p: usize, rope: &RopeParams) -> (f64, f64) {
 fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
     let Some(gpus) = gpus() else { return };
     let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] };
-    let shape = AttentionShape { n_head: 6, n_kv_head: 2, head_dim: 256 };
+    let shape = AttentionShape { n_head: 6, n_kv_head: 2, head_dim: 256, separate_gate: false };
     let (nh, nkv, hd) = (shape.n_head as usize, shape.n_kv_head as usize, shape.head_dim as usize);
     for device in gpus {
         let gpu = Gpu::new(device);

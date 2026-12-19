@@ -434,6 +434,8 @@ pub struct AttentionShape {
     pub n_kv_head: u32,
     /// The width of a head.
     pub head_dim: u32,
+    /// The query projection holds the queries alone and the gate is separate.
+    pub separate_gate: bool,
 }
 
 /// Which segments a convolution commit handles.
@@ -901,6 +903,7 @@ impl LayerKernels {
             .u32(shape.n_kv_head)
             .u32(hd)
             .u32(rope_dim)
+            .u32(u32::from(shape.separate_gate))
             .f32(eps);
         let groups = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("attention prep", "too many heads".into()))?;

@@ -33,7 +33,8 @@ const D: u32 = 5120;
 const FF: u32 = 17408;
 const SHAPE: RecurrentShape =
     RecurrentShape { n_k_heads: 16, n_v_heads: 48, head_dim: 128, conv_kernel: 4 };
-const ATTN: AttentionShape = AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 };
+const ATTN: AttentionShape =
+    AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256, separate_gate: false };
 const LAYERS: usize = 48;
 
 struct Rig {

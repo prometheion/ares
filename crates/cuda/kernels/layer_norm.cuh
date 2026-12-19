@@ -197,7 +197,7 @@ ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, f
 ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k_in, const float* q_norm,
                            const float* k_norm, const float2* table, float* q_out, float* gate_out,
                            float* k_out, uint32_t n_head, uint32_t n_kv_head, uint32_t hd, uint32_t rot,
-                           float eps) {
+                           uint32_t separate_gate, float eps) {
     __shared__ float stage[8][ARES_PREP_MAX_HD];
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t item = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + warp;
@@ -208,7 +208,8 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
         return;
     }
     const bool is_q = slot < n_head;
-    const float* src = is_q ? qg + row * n_head * 2 * hd + static_cast<size_t>(slot) * 2 * hd
+    const uint32_t q_factor = separate_gate ? 1u : 2u;
+    const float* src = is_q ? qg + row * n_head * q_factor * hd + static_cast<size_t>(slot) * q_factor * hd
                             : k_in + row * n_kv_head * hd + static_cast<size_t>(slot - n_head) * hd;
     const float* weight = is_q ? q_norm : k_norm;
     float* dst = is_q ? q_out + row * n_head * hd + static_cast<size_t>(slot) * hd
@@ -238,7 +239,7 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
         }
         dst[i] = o;
     }
-    if (is_q && gate_out != nullptr) {
+    if (is_q && gate_out != nullptr && !separate_gate) {
         float* g = gate_out + row * n_head * hd + static_cast<size_t>(slot) * hd;
         for (uint32_t i = lane; i < hd; i += 32) {
             g[i] = src[hd + i];

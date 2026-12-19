@@ -238,6 +238,18 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_f32(self, stream, y, x, n) }?)
     }
 
+    unsafe fn scale_softcap_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::scale_softcap_f32(self, stream, x, n, scale, cap) }?)
+    }
+
     unsafe fn copy_bytes(
         &self,
         stream: &Stream,

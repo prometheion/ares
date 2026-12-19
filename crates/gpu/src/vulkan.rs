@@ -330,6 +330,18 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(unsafe { ares_vulkan::Kernels::add_f32(self, stream, vk(y), vk(x), n) }?)
     }
 
+    unsafe fn scale_softcap_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Kernels::scale_softcap_f32(self, stream, vk(x), n, scale, cap) }?)
+    }
+
     /// No kernel of its own: mapped host memory is a buffer of the device at its own address
     /// (`copy_any`), and the plain copy takes it.
     unsafe fn copy_bytes(
@@ -774,7 +786,12 @@ fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
 }
 
 fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
-    ares_vulkan::AttentionShape { n_head: s.n_head, n_kv_head: s.n_kv_head, head_dim: s.head_dim }
+    ares_vulkan::AttentionShape {
+        n_head: s.n_head,
+        n_kv_head: s.n_kv_head,
+        head_dim: s.head_dim,
+        separate_gate: s.separate_gate,
+    }
 }
 
 fn vk_recurrent_shape(s: RecurrentShape) -> ares_vulkan::RecurrentShape {
@@ -1963,8 +1980,18 @@ mod tests {
             ares_vulkan::RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }
         );
         assert_eq!(
-            vk_attention_shape(AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 }),
-            ares_vulkan::AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 }
+            vk_attention_shape(AttentionShape {
+                n_head: 24,
+                n_kv_head: 4,
+                head_dim: 256,
+                separate_gate: false
+            }),
+            ares_vulkan::AttentionShape {
+                n_head: 24,
+                n_kv_head: 4,
+                head_dim: 256,
+                separate_gate: false
+            }
         );
         assert_eq!(
             vk_recurrent_shape(RecurrentShape {

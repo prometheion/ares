@@ -410,6 +410,10 @@ pub struct AttentionShape {
     pub n_head: u32,
     pub n_kv_head: u32,
     pub head_dim: u32,
+    /// The query projection holds the queries alone, and the gate comes from a separate
+    /// projection already in `gate_out` (`muse-glimmer`), instead of the query then its
+    /// gate per head.
+    pub separate_gate: bool,
 }
 
 /// The delta-rule kernels (`ARES_DELTA_KERNELS(d128, ...)` in `kernels/layers.cu`): two lanes
@@ -865,6 +869,7 @@ impl LayerKernels {
             .u32(shape.n_kv_head)
             .u32(hd)
             .u32(rope_dim)
+            .u32(u32::from(shape.separate_gate))
             .f32(eps);
         let blocks = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("attention prep", "too many heads".into()))?;

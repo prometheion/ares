@@ -22,6 +22,18 @@ ARES_KERNEL ares_add_to_f32(float* out, const float* a, const float* b, uint32_t
     }
 }
 
+// x[i] = scale * x[i], then by the tanh soft cap `cap * tanh(v / cap)` when `cap > 0`.
+ARES_KERNEL ares_scale_softcap_f32(float* x, uint32_t n, float scale, float cap) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i] * scale;
+        if (cap > 0.0f) {
+            v = cap * tanhf(v / cap);
+        }
+        x[i] = v;
+    }
+}
+
 // The longest row, in values per thread, that ares_rms_norm_f32 keeps in
 // registers (a row of 256 * 24 = 6144 values with the launch of 256 threads).
 #define ARES_NORM_RESIDENT 24
