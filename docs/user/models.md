@@ -181,6 +181,11 @@ name is always the one that drafts. A request can turn drafting off for itself w
 the ready lists and how to make one). `--window` sets the rows of a sequence's window. Both need a
 model drafter.
 
+A drafter written in Q4 or Q2 has its transformer matrices in Q4_K or Q2_K. A DFlash drafter's
+selector tables and gate and its convolution projections stay higher — at most Q8_0 at both levels
+— because there they decide which drafts are picked; the first load measures the forms and keeps
+the one that pays.
+
 <details><summary>Flash-Next's own MTP files</summary>
 
 - A self-contained file's embedding and head are left; the model's are used.

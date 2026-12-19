@@ -197,7 +197,7 @@ fn a_mixtures_block_is_written_with_its_experts_alone_smaller() {
 }
 
 #[test]
-fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
+fn a_dflash_drafter_is_written_with_its_tables_and_convolutions_kept_high() {
     let dir = TempDir::new("drafters-dflash");
     let source =
         Gguf::open(dir.file("dflash.gguf", &common::dflash::small(false).build())).unwrap();
@@ -205,6 +205,7 @@ fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
     let full = Full::of(&source).unwrap();
     assert_eq!(full.kind(), Kind::Dflash);
     assert!(Full::mtp(&source).is_none());
+    let special = |name: &str| name.starts_with("selector") || name.contains("_conv_proj.");
     for (level, k) in [(Level::Q4, GgmlType::Q4_K), (Level::Q2, GgmlType::Q2_K)] {
         let path = dir.path().join(format!("{}.gguf", level.name()));
         let written = write(&source, level, &path);
@@ -212,7 +213,33 @@ fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
         let file = dflash::File::open(&path).unwrap();
         assert_eq!(file.config, shape);
         let weights = file.weights().unwrap();
-        assert!(weights.matrices().iter().all(|m| m.ty() == k));
+        assert!(weights.matrices().len() > 3);
+        for name in [
+            "fc.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ] {
+            assert_eq!(ty(&written, name), k, "{name}");
+        }
+        // The synthetic source holds every matrix in Q8_0: the selector and convolutions keep it.
+        for name in [
+            "selector_hidden.weight",
+            "selector_predecessor.weight",
+            "selector_successor.weight",
+            "blk.0.attn_conv_proj.weight",
+            "blk.0.ffn_conv_proj.weight",
+        ] {
+            assert!(special(name));
+            assert_eq!(ty(&written, name), GgmlType::Q8_0, "{name}");
+        }
+        assert!(written.tensors().iter().all(|t| (special(&t.name) && t.ty == GgmlType::Q8_0)
+            || t.ty == k
+            || t.ty == GgmlType::F32));
         assert_eq!(file.bytes(), full.bytes_at(level));
         assert_eq!(written.str("general.license"), Some("apache-2.0"));
         assert!(written.get("tokenizer.chat_template").is_none());

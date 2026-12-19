@@ -202,12 +202,16 @@ like any other.
 
 | Weights | Q4 | Q2 |
 | --- | --- | --- |
-| the 27B's MTP layer, a DFlash drafter: every matrix | Q4_K | Q2_K |
+| the 27B's MTP layer: every matrix | Q4_K | Q2_K |
+| a DFlash drafter: transformer matrices | Q4_K | Q2_K |
+| a DFlash drafter: selector tables and gate, and dynamic convolution projections | Q8_0 at most | Q8_0 at most |
 | Flash-Next's MTP block: the experts' gate and up | Q4_K | Q2_0 |
 | the experts' down, whose rows of 640 are no whole blocks of 256 | Q4_0 | Q2_0 |
 
 - Norms, vectors and Flash-Next's dense matrices (97 of 2647 MiB) stay, as does a matrix already
-  at as few bits.
+  at as few bits. The selector's tables and gate and the convolution projections of a DFlash
+  drafter steer discrete draft picks; cutting them to Q4_K and Q2_K gave 0.86 and 0.17 right drafts
+  of three against 1.82 for the source, and Q8_0 gave 1.81 at Q4 and 1.69 at Q2 (`ENCODER` 2).
 - The encoders are in `ares-quant` (`encode.rs`): `Q4_K` and `Q2_K` are ggml's byte for byte;
   `Q2_0` is Strata's search of 17 scales for the least squared error (ggml's own takes the largest
   magnitude as the scale and never uses the level +2). The work is cut by rows among the
