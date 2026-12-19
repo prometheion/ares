@@ -256,7 +256,7 @@ fn values_that_do_not_describe_a_model_are_refused() {
     ];
     for (spec, what) in cases {
         let mut synth = Synth::new(Spec::default());
-        synth.spec = spec;
+        synth.shape = spec;
         let mut b = synth.metadata(None);
         for t in &synth.tensors {
             b = b.tensor_f32(&t.name, &t.dims, &t.values);

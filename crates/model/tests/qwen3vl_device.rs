@@ -431,3 +431,63 @@ fn a_pass_in_ranges_of_units_gives_the_rows_of_a_whole_pass() {
         assert!(same, "{home:?}: the rows of a pass in ranges differ from a whole pass");
     }
 }
+
+/// The tower on a device against the CPU reference on the synthetic projector
+/// (`ares_model::qwen3vl::synthetic`), with no real file: both homes, exact and
+/// f16 operands, at widths the device kernels take.
+#[test]
+fn the_synthetic_tower_matches_the_reference_in_both_homes() {
+    use ares_model::synthetic::qwen3vl::{
+        Shape as SyntheticShape, Synthetic as SyntheticProjector,
+    };
+
+    let Some(devices) = gpus() else { return };
+    let dir = common::TempDir::new("qwen3vl-synthetic");
+    let shape = SyntheticShape {
+        n_embd: 288,
+        n_ff: 576,
+        n_out: 256,
+        n_layer: 2,
+        n_head: 4,
+        patch: 8,
+        table_side: 8,
+        ..SyntheticShape::small()
+    };
+    let path = dir.file("mmproj.gguf", &SyntheticProjector::new(shape).bytes());
+    let gguf = Gguf::open(path).unwrap();
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    // 64 x 64 pixels: 8 x 8 patches, 4 x 4 = 16 rows of 256 values.
+    let (width, height) = (64usize, 64usize);
+    let pixels: Vec<f32> = (0..width * height * 3)
+        .map(|i| ((i as f32 * 0.37).sin() * 0.5 + 0.1).clamp(-1.0, 1.0))
+        .collect();
+    let exact = Reference::new(&config, &weights)
+        .with_arithmetic(Arithmetic::Exact)
+        .encode(&pixels, width, height)
+        .unwrap();
+    let half = Reference::new(&config, &weights)
+        .with_arithmetic(Arithmetic::HalfOperands)
+        .encode(&pixels, width, height)
+        .unwrap();
+    let between = distance(&half.data, &exact.data).0;
+    let allowed = ROUNDING_NOISE * between + FLOOR;
+    for device in picked(devices) {
+        let kernels = Kernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        for home in [Home::Vram, Home::Ram] {
+            let mut tower = DeviceTower::load(device, &kernels, &config, &weights, home).unwrap();
+            let scratch = tower.scratch(16).unwrap();
+            let rows = tower.encode(&stream, &scratch, &pixels, width, height).unwrap();
+            assert_eq!((rows.nx, rows.ny, rows.width), (4, 4, 256));
+            assert!(rows.data.iter().all(|v| v.is_finite()));
+            let (rel, max) = distance(&rows.data, &exact.data);
+            eprintln!(
+                "synthetic tower on {} ({home:?}): rel {rel:.2e} max {max:.2e} (f16 carries it \
+                 {between:.2e}, allowed {allowed:.2e})",
+                device.info().name
+            );
+            assert!(rel < allowed, "{home:?}: rel {rel:.2e} of {allowed:.2e}");
+        }
+    }
+}
