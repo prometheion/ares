@@ -79,6 +79,7 @@ pub mod vram;
 mod watch;
 pub mod worth;
 
+pub use ares_sched::pause_ngram_trees;
 pub use ares_state::Boundary;
 pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, SsdLog, TransferCounters};
 pub use conductor::{HOLD_STEPS_WHILE, SequenceInfo, token_hash};

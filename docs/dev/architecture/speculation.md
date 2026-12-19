@@ -10,7 +10,7 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the CPU (`dflash::grow_tree`) and on the device (`ares_dflash_tree`) for every window, and verified by the shared blocks. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
-| Draft trees | several branches verified in one window | built for DFlash trees (#21): the choice ranks tree offers by path chance (`Offer::parents` in `crates/sched/src/window.rs`), the lattice grows a best-first tree (`dflash::grow_tree`, `ares_dflash_tree`), and the shared blocks verify every leaf path as a branch-as-segment record (attention over the canonical prefix and the path's cells, recurrent and n-gram branch state, accepted-path KV/recurrent commit and DFlash ring commit), with the tree's drafted nodes' first MoE layers' experts read ahead from the store's token route memory. MTP and n-gram drafters still offer chains; the static token-table profile is not used by a running model |
+| Draft trees | several branches verified in one window | built for every drafter (#21): the choice ranks tree offers by path chance and charges each prefix its verification rows (`Offer::parents`, `Offer::costs` in `crates/sched/src/window.rs`); DFlash grows a best-first lattice tree on CPU and device (`dflash::grow_tree`, `ares_dflash_tree`), the MTP block builds a tree from its links' candidate picks (`dflash::mtp_tree`, `blocks/mtp.rs`), and the n-gram drafter branches over suffix-automaton transitions best first by its acceptance table (`sched/src/ngram.rs`). The shared blocks verify every leaf path as a branch-as-segment record (attention over the canonical prefix and the path's cells, recurrent and n-gram branch state, accepted-path KV/recurrent commit and DFlash ring commit). The tree's drafted nodes' first MoE layers' experts are read ahead from a static `TokenTable` (`--token-table FILE`, `ModelOptions::token_table` -> `Feed`), falling back to the store's online token route memory |
 | Verification | windows of any length for any number of sequences in one step, then commit | built |
 
 Every drafter produces the same thing: a list of proposed tokens, each with a chance of being
@@ -538,23 +538,37 @@ On both cards the 35B's drafts gained 18 % at one request, 13 % at two and nothi
 Flash-Next's 71 %, 26 % and 6 %
 ([measured](../experiments/speculation.md#dflash-for-several-sequences-at-once-measured-2026-12-16)).
 
-**Trees.** The lattice tree fill grows a best-first tree per window on the CPU (`dflash::grow_tree`)
-and on the device (`ares_dflash_tree`); the conductor ranks tree offers by path chance and fits the
-tree's leaf-path rows into the step budget. The shared blocks verify each leaf path as a chain
-segment over temporary cells: attention reads the canonical prefix and the path's own rows, the
-recurrent, n-gram and indexer blocks keep branch state, and the commit writes the accepted path's K,
-V, recurrent inputs, n-gram history and indexer carry at the canonical cells; the DFlash ring
-follows the accepted path from the step's taps. Sketched trees outside the sparse attention's dense
-limit stay chains. On mixtures the store keeps, per token, the experts of the first two MoE layers
-its route records saw, and the conductor tells it the tree's drafted nodes before the verifying
-step begins, so their likely experts are queued as guesses and read behind demand reads.
+**Trees.** Every drafter can offer a best-first tree per window. DFlash grows its lattice tree on
+the CPU (`dflash::grow_tree`) and on the device (`ares_dflash_tree`); the MTP block builds
+`dflash::mtp_tree` from the candidate picks and logits of its links on the host; the n-gram drafter
+walks its suffix automaton's outgoing transitions from the longest matched context, at most four
+children a node, by the corpus's acceptance table (`NgramDrafter::draft_tree`). The conductor offers
+those trees to the scheduler with per-prefix row costs (`Offer::costs`), so a branch is taken only
+when the extra leaf-path rows pay; after the model's draft pass it lends unused draft-row room to
+the tree-capable windows, and cuts the verified nodes to the rows the round grants. The shared
+blocks verify each leaf path as a chain segment over temporary cells: attention reads the canonical
+prefix and the path's own rows, the recurrent, n-gram and indexer blocks keep branch state, and the
+commit writes the accepted path's K, V, recurrent inputs, n-gram history and indexer carry at the
+canonical cells; the DFlash ring follows the accepted path from the step's taps. Sketched trees
+outside the sparse attention's dense limit stay chains. On mixtures the store keeps, per token, the
+experts of the first two MoE layers its route records saw, and the conductor tells it the tree's
+drafted nodes before the verifying step begins; a running model given a static `TokenTable`
+(`--token-table FILE`, `ModelOptions::token_table`) uses the table's usual experts for its layers
+first and the online route memory for the first two layers where the table has no entry.
+
+Alternating tree/chain runs on Qwen3.8-27B Q4_K_S (tensor split over two cards, 48 greedy tokens
+per prompt, `--engine 8`) show where each wins: with DFlash2 Q4_K_M, tree mode (DFlash and n-gram trees) cut the German
+prompt from 31 to 21 steps (62 -> 74 tok/s) while chains stayed ahead on copy-heavy
+code/rewrite prompts (13 -> 15 steps) because a deeper chain beats a shallower branch set when
+the first token is almost always right; with the MTP block, trees took 119 steps over seven
+prompts against 122 for chains, winning the English, rewrite and `german2` prompts by one or two
+steps. The n-gram tree
+kept parity with the chain on the same texts (measured with the n-gram drafter enabled alone
+for the comparison). #21 stays open for further tree-shape tuning and
+measurements on more models.
 
 **Not built:**
 
-- Trees for the other drafters: the shared-block tree verification is generic, but the MTP block
-  and the n-gram drafter still offer chains (the CPU MTP-tree policy is not wired to the device).
-  The static `TokenTable` profile of `ares-weights` is still not read by a running model; the
-  drafted-token read ahead uses the store's online token route memory.
 - On a device of its own: the MTP block, the dense pipeline's drafter, a drafter on a device of
   another backend than the model's (CUDA with a Vulkan integrated GPU), and a device the model uses
   too.

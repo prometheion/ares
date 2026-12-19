@@ -101,17 +101,32 @@ impl Conductor {
                 continue;
             }
             let Some(a) = self.slots[part.slot as usize].as_ref() else { continue };
-            if a.tree_layout.is_none() || a.tree_nodes.is_empty() {
+            if a.tree_layout.is_none() && a.draft.is_empty() {
                 continue;
             }
             let Some(&newest) = a.tokens.last() else { continue };
-            for node in &a.tree_nodes {
-                let before = if node.parent >= 0 {
-                    a.tree_nodes.get(node.parent as usize).map_or(newest, |p| p.token)
-                } else {
-                    newest
-                };
-                nodes.push((before, node.token, node.chance));
+            if a.tree_layout.is_some() {
+                for node in &a.tree_nodes {
+                    let before = if node.parent >= 0 {
+                        a.tree_nodes.get(node.parent as usize).map_or(newest, |p| p.token)
+                    } else {
+                        newest
+                    };
+                    nodes.push((before, node.token, node.chance));
+                }
+            } else {
+                // A chain of a model drafter or the n-gram drafter: its path's
+                // tokens and cumulative chances.
+                let cond: &[f64] =
+                    if a.model_drafter.is_some() { &a.model_chances } else { &a.ngram_chances };
+                let mut before = newest;
+                let mut reach = 1.0f32;
+                for (i, &token) in a.draft.iter().enumerate() {
+                    let chance = cond.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+                    reach *= chance;
+                    nodes.push((before, token, reach));
+                    before = token;
+                }
             }
         }
         if !nodes.is_empty() {
@@ -329,7 +344,14 @@ impl Conductor {
                 1
             };
             segments += n;
-            rows += part.rows;
+            rows += if drafts_only {
+                self.slots[part.slot as usize]
+                    .as_ref()
+                    .and_then(|a| a.draft_links)
+                    .map_or(part.rows, |links| links + 1)
+            } else {
+                part.rows
+            };
         }
         let mut writer =
             RecordWriter::new(buffer, self.step_no + 1, segments, rows).map_err(full)?;
@@ -354,7 +376,14 @@ impl Conductor {
                     self.write_window(&mut writer, part, own, drafts_only, &mut written)?;
                 }
             }
-            written.rows += part.rows;
+            written.rows += if drafts_only {
+                self.slots[part.slot as usize]
+                    .as_ref()
+                    .and_then(|a| a.draft_links)
+                    .map_or(part.rows, |links| links + 1)
+            } else {
+                part.rows
+            };
         }
         let counters = &mut self.stats.counters;
         if !drafts_only {
@@ -509,10 +538,18 @@ impl Conductor {
         drafts_only: bool,
         written: &mut Written,
     ) -> Result<(), String> {
+        let rows = if drafts_only {
+            self.slots[part.slot as usize]
+                .as_ref()
+                .and_then(|a| a.draft_links)
+                .map_or(part.rows, |links| links + 1)
+        } else {
+            part.rows
+        };
         written.generation = !drafts_only;
         if !drafts_only {
             self.stats.counters.window_rows += 1;
-            self.stats.counters.draft_rows += u64::from(part.rows - 1);
+            self.stats.counters.draft_rows += u64::from(rows - 1);
         }
         let tree = if drafts_only {
             None
@@ -579,10 +616,10 @@ impl Conductor {
             }
             let row_index = written.rows;
             match self.runs.last_mut() {
-                Some((first, count)) if *first + *count == row_index => *count += part.rows,
-                _ => self.runs.push((row_index, part.rows)),
+                Some((first, count)) if *first + *count == row_index => *count += rows,
+                _ => self.runs.push((row_index, rows)),
             }
-            if part.rows > 1 && self.drafting.token_ms > 0.0 {
+            if rows > 1 && self.drafting.token_ms > 0.0 {
                 self.worth.resize(row_index as usize + 1, 0.0);
                 for node in &layout.row_node {
                     let worth = match node {
@@ -602,11 +639,11 @@ impl Conductor {
         let newest = a.tokens.len() - 1;
         // A window with drafts leaves recurrent state alone until the next step commits the
         // rows that were accepted.
-        writer.segment(part.slot, first_cell, part.rows, part.rows == 1).map_err(full)?;
+        writer.segment(part.slot, first_cell, rows, rows == 1).map_err(full)?;
         if let Some(d) = own {
             // The draft rows' tokens below are placeholders: the model's drafter makes them.
             writer.model_drafts(d as u32 + 1).map_err(full)?;
-            let links = part.rows as usize - 1;
+            let links = rows as usize - 1;
             let by_bars = self.drafters[d].kind.ends_chains_by_bars();
             let needs: &[f32] = if by_bars { &a.model_needs } else { &[] };
             self.bars.extend(needs.iter().take(links));
@@ -619,7 +656,7 @@ impl Conductor {
         // the first of the window: without a mask for the drafts before it, which are not
         // known yet. The round verifies them with their masks.
         let known: &[u32] = if own.is_some() { &[] } else { &a.draft };
-        for k in 0..part.rows as usize {
+        for k in 0..rows as usize {
             let row = a.sampler.row(
                 first_cell + k as u32,
                 &a.tokens,
@@ -658,17 +695,17 @@ impl Conductor {
         // Every row of a window is picked, in one run with the windows before it.
         let row_index = written.rows;
         match self.runs.last_mut() {
-            Some((first, count)) if *first + *count == row_index => *count += part.rows,
-            _ => self.runs.push((row_index, part.rows)),
+            Some((first, count)) if *first + *count == row_index => *count += rows,
+            _ => self.runs.push((row_index, rows)),
         }
         // What each draft row is worth: the chance that the drafts up to its own are right,
         // times what a token costs. Before the step has a price nothing is known of it.
-        if !drafts_only && part.rows > 1 && self.drafting.token_ms > 0.0 {
+        if !drafts_only && rows > 1 && self.drafting.token_ms > 0.0 {
             let chances =
                 if a.model_drafter.is_some() { &a.model_chances } else { &a.ngram_chances };
             self.worth.resize(row_index as usize + 1, 0.0);
             let mut reach = 1.0;
-            for k in 0..part.rows as usize - 1 {
+            for k in 0..rows as usize - 1 {
                 reach *= chances.get(k).copied().unwrap_or(0.0);
                 self.worth.push((reach * self.drafting.token_ms) as f32);
             }

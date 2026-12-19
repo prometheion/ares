@@ -889,6 +889,11 @@ mod tests {
         let load = run(&["--model=m", "--kv", "q8,f16", "--draft-vocab", "v.txt"]).model.load;
         assert_eq!(load.kv, Some((CacheFormat::Q8, CacheFormat::F16)));
         assert_eq!(load.draft_vocabulary, Some(PathBuf::from("v.txt")));
+        assert_eq!(run(&["--model=m"]).model.load.token_table, None);
+        assert_eq!(
+            run(&["--model=m", "--token-table", "/t/table.bin"]).model.load.token_table,
+            Some(PathBuf::from("/t/table.bin"))
+        );
         assert_eq!(run(&["--model=m", "--split=layer"]).model.load.split, Some(SplitKind::Layer));
         // The n-gram table of another file or, by a type, of the model by name's list.
         assert_eq!(run(&["--model=m"]).model.load.ngram_table, None);

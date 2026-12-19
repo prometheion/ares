@@ -676,6 +676,16 @@ impl Asked {
         }
         // The tier of experts in RAM giving memory back to the machine.
         model = model.with_log(Arc::new(|line| tracing::info!("{line}")));
+        if let Some(path) = &options.token_table {
+            let bytes = std::fs::read(path)
+                .map_err(|e| LoadError::Model(format!("--token-table {}: {e}", path.display())))?;
+            let table = ares_model::mixture::TokenTable::from_bytes(&bytes)
+                .map_err(|e| LoadError::Model(format!("--token-table {}: {e}", path.display())))?;
+            model = model.with_token_table(table).map_err(|e| match e {
+                OpenError::Choice(_) => LoadError::Model(e.to_string()),
+                other => LoadError::Model(format!("--token-table {}: {other}", path.display())),
+            })?;
+        }
         if let Some(tokens) = &self.vocabulary {
             model = model
                 .with_draft_vocabulary(tokens)

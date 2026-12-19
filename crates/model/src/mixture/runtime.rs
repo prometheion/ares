@@ -347,6 +347,23 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         self.text.projector()
     }
 
+    /// Gives the model a static token table for the read ahead of drafts: its
+    /// first MoE layers' usual experts per token. Refused when the table is
+    /// for another shape of experts. Before the runtime opens the parts.
+    pub fn with_token_table(mut self, table: ares_weights::TokenTable) -> Result<Self, OpenError> {
+        let layers = self.config.n_layer;
+        let experts = self.config.experts().count;
+        if table.experts() != experts || table.layers() > layers {
+            return Err(OpenError::Choice(format!(
+                "--token-table: the table is for {} experts in {} layers, the model has {experts}                  experts in {layers} layers",
+                table.experts(),
+                table.layers()
+            )));
+        }
+        self.opts.token_table = Some(Arc::new(table));
+        Ok(self)
+    }
+
     /// Gives every drafter of the model a draft vocabulary (`blocks/head.rs`):
     /// the output head's rows of its tokens come first, the drafters read only
     /// them, and the device of the head keeps the rows of the embedding table

@@ -17,6 +17,21 @@ pub use reference::{
     Cells, DraftTree, Lattice, MtpLink, Reference, TreeNode, TreePolicy, grow_tree, mtp_tree,
 };
 
+/// For measurements only: while set, the model's drafters offer their chains
+/// instead of their trees, to alternate the two on the same text.
+static TREES_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For measurements only: pauses or resumes the device drafters' tree offers
+/// (the MTP block's and DFlash's).
+pub fn pause_trees(paused: bool) {
+    TREES_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`pause_trees`] paused the device drafters' trees.
+pub(crate) fn trees_paused() -> bool {
+    TREES_PAUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A drafter file, opened and its shape read: what a model is given to draft
 /// with. The weights are read from the mapped file when a device part opens.
 pub struct File {

@@ -413,6 +413,12 @@ struct Active {
     /// it gave each (`model_probs`; empty from a drafter that does not say).
     draft: Vec<u32>,
     model_drafter: Option<usize>,
+    /// The links the step that only drafts asked of the model drafter,
+    /// before the window was granted room to verify a tree beyond them.
+    draft_links: Option<u32>,
+    /// The most drafts the coming step's window may ask for, from the
+    /// request, context and checkpoint bounds.
+    draft_cap: u32,
     model_probs: Vec<f32>,
     /// What the n-gram drafter proposes for the coming step, with the chance of each
     /// token (the n-gram drafter still learns from what turns out to be right when
@@ -421,6 +427,12 @@ struct Active {
     /// taken (`model_chances`).
     ngram: Vec<u32>,
     ngram_chances: Vec<f64>,
+    /// The n-gram drafter's best-first tree offer for the coming step, its
+    /// path chances and parents, and the tree selected for verification.
+    ngram_tree: Vec<crate::DraftTreeNode>,
+    ngram_tree_chances: Vec<f64>,
+    ngram_tree_parents: Vec<i32>,
+    ngram_tree_costs: Vec<u32>,
     offered: Vec<Vec<f64>>,
     model_chances: Vec<f64>,
     /// For a window that takes the model's own drafts: the reach its chain
@@ -1465,12 +1477,42 @@ impl Conductor {
     /// rows, the checkpoints there are taken and the step goes on).
     fn parts_of(&mut self, planned: &Plan) {
         let mut stage_room = self.stage_rows;
+        // A tree window the plan granted fewer rows than its layout needs is
+        // cut to the largest tree that fits those rows.
+        for part in &planned.parts {
+            if !matches!(part.kind, PartKind::Window) {
+                continue;
+            }
+            let Some(a) = self.slots[part.seq.0 as usize].as_mut() else { continue };
+            if a.tree_layout.as_ref().is_some_and(|layout| layout.total_rows > part.rows) {
+                let mut taken = a.tree_nodes.len();
+                while taken > 0 {
+                    if let Some(layout) = TreeLayout::build(&a.tree_nodes[..taken])
+                        && layout.total_rows <= part.rows
+                    {
+                        a.tree_nodes.truncate(taken);
+                        a.tree_layout = Some(layout);
+                        break;
+                    }
+                    taken -= 1;
+                }
+                if taken == 0 {
+                    a.tree_nodes.clear();
+                    a.tree_layout = None;
+                }
+            }
+        }
         for part in &planned.parts {
             let Some(a) = &self.slots[part.seq.0 as usize] else { continue };
+            let rows = if matches!(part.kind, PartKind::Window) {
+                a.tree_layout.as_ref().map_or(part.rows, |layout| layout.total_rows)
+            } else {
+                part.rows
+            };
             let mut step = StepPart {
                 slot: part.seq.0,
                 seq: a.seq,
-                rows: part.rows,
+                rows,
                 kind: part.kind,
                 from: a.state_pos(),
                 replay: false,
@@ -1560,6 +1602,11 @@ impl Conductor {
             if outcome.cut.contains(&part.seq) {
                 self.stats.counters.draft_rows_cut += u64::from(part.rows - 1);
                 part.rows = 1;
+                a.tree_nodes.clear();
+                a.tree_layout = None;
+                a.draft.clear();
+                a.model_drafter = None;
+                a.draft_links = None;
             }
             let writes = if part.replay { 0 } else { u64::from(part.rows) };
             let mut grown = a.cells.append(&mut self.pool, writes);

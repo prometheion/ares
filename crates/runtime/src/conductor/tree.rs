@@ -83,6 +83,36 @@ impl TreeLayout {
             .iter()
             .position(|s| s.nodes.len() >= accepted.len() && s.nodes[..accepted.len()] == *accepted)
     }
+
+    /// The rows of the layout, newest token rows included. The scheduler
+    /// counts the rows beyond one per window.
+    pub(super) fn extra_rows(&self) -> u32 {
+        self.total_rows.saturating_sub(1)
+    }
+}
+
+/// Per node of `nodes`, the extra rows (`TreeLayout::total_rows - 1`) needed
+/// to verify the best-first prefix that ends with it. `u32::MAX` for a node
+/// that does not make a tree.
+pub(super) fn row_costs(nodes: &[DraftTreeNode]) -> Vec<u32> {
+    (1..=nodes.len())
+        .map(|k| TreeLayout::build(&nodes[..k]).map_or(u32::MAX, |l| l.extra_rows()))
+        .collect()
+}
+
+/// The longest prefix of `nodes` whose layout fits in `rows` rows (the base
+/// newest token row included).
+pub(super) fn fit_nodes(nodes: &[DraftTreeNode], rows: u32) -> usize {
+    let mut taken = nodes.len();
+    while taken > 0 {
+        if let Some(layout) = TreeLayout::build(&nodes[..taken])
+            && layout.total_rows <= rows
+        {
+            return taken;
+        }
+        taken -= 1;
+    }
+    0
 }
 
 #[cfg(test)]
@@ -124,5 +154,17 @@ mod tests {
         assert!(TreeLayout::build(&[]).is_none());
         assert!(TreeLayout::build(&[node(1, -1, 1), node(2, 5, 2)]).is_none());
         assert!(TreeLayout::build(&[node(1, -2, 1)]).is_none());
+    }
+
+    #[test]
+    fn a_branch_costs_the_rows_of_its_leaf_paths() {
+        let nodes = [node(10, -1, 1), node(20, 0, 2), node(30, -1, 1)];
+        // A chain of two nodes costs two extra rows; the third node, a second
+        // root child, makes the layout five rows in all (four extra).
+        assert_eq!(row_costs(&nodes), vec![1, 2, 4]);
+        assert_eq!(fit_nodes(&nodes, 2), 1);
+        assert_eq!(fit_nodes(&nodes, 3), 2);
+        assert_eq!(fit_nodes(&nodes, 4), 2);
+        assert_eq!(fit_nodes(&nodes, 5), 3);
     }
 }

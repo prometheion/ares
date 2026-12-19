@@ -284,6 +284,9 @@ pub struct LoadOptions {
     /// The n-gram table of the model (`--ngram-table`), in place of the table its own files
     /// hold. `None`: the model's own.
     pub ngram_table: Option<NgramTable>,
+    /// A static token table (`--token-table`) for reading ahead the first MoE
+    /// layers' experts of drafted tokens. `None`: only online route memory.
+    pub token_table: Option<PathBuf>,
 }
 
 /// Where the n-gram table of a model comes from when it is not the model's own
@@ -356,6 +359,7 @@ impl LoadOptions {
             mmproj_weights: ProjectorWeights::Ram,
             image_max_tokens: IMAGE_MAX_TOKENS,
             ngram_table: None,
+            token_table: None,
         }
     }
 

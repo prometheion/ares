@@ -70,7 +70,9 @@
 //!   drafts and the time of a step by kind.
 //!   `--dflash FILE` drafts with a DFlash2 drafter as well, `--no-mtp`
 //!   without the model's MTP block, `--mtp-file FILE` with the MTP block of a
-//!   file of its own (architecture `qwen35-mtp`).
+//!   file of its own (architecture `qwen35-mtp`). `--no-trees` is a measurement
+//!   switch: it makes every drafter offer its chain, to alternate trees and
+//!   chains on the same texts.
 //! - `--conversation TOKENS`: the prefix cache on the devices. A conversation
 //!   whose history is about `TOKENS` tokens (a slice of `--text`) has a second
 //!   turn, and a conversation of the same size that the engine has never seen
@@ -210,6 +212,7 @@ struct Args {
     dflash: Option<PathBuf>,
     mtp: bool,
     mtp_file: Option<PathBuf>,
+    no_trees: bool,
     out: Option<PathBuf>,
     chat_vars: Vec<(String, String)>,
     layouts: Layouts,
@@ -267,6 +270,7 @@ fn parse() -> Args {
         dflash: None,
         mtp: true,
         mtp_file: None,
+        no_trees: false,
         out: None,
         chat_vars: Vec::new(),
         layouts: Layouts::default(),
@@ -337,6 +341,7 @@ fn parse() -> Args {
             "--dflash" => args.dflash = Some(value().into()),
             "--no-mtp" => args.mtp = false,
             "--mtp-file" => args.mtp_file = Some(value().into()),
+            "--no-trees" => args.no_trees = true,
             "--out" => args.out = Some(value().into()),
             "--layouts" => {
                 args.layouts = match value().as_str() {
@@ -1194,6 +1199,9 @@ fn pool_pages(
 /// the devices and, when the model has an MTP block, its own drafts.
 fn engine(args: &Args, spread: &Spread, window: u32) {
     use ares_runtime::{DevicePhase, GpuConfig, Model, Phase, Runtime, RuntimeConfig};
+    ares_model::dflash::pause_trees(args.no_trees);
+    ares_runtime::pause_ngram_trees(args.no_trees);
+    println!("RES engine trees: {}", if args.no_trees { "chains" } else { "trees" });
     let vocabulary: Option<Arc<[u32]>> = args.draft_vocab.as_ref().map(|path| {
         let path = std::path::Path::new(path);
         ares_model::files::read_draft_vocabulary(path).expect("the draft vocabulary").into()

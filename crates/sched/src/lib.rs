@@ -56,7 +56,7 @@ pub use admission::{Admission, AdmissionConfig, Arrival, Claims, ExceedsPool, Ou
 pub use confidence::{BINS as CONFIDENCE_BINS, Confidence, links_made, need};
 pub use draft::{Acceptance, BELIEF};
 pub use drafting::{Drafting, NGRAM, UNASKED_SEQUENCE};
-pub use ngram::{NgramConfig, NgramCorpus, NgramDrafter, NgramMatch};
+pub use ngram::{NgramConfig, NgramCorpus, NgramDrafter, NgramMatch, NgramNode, pause_ngram_trees};
 pub use plan::{Limits, Part, PartKind, Plan, Request, SeqId, Want, plan};
 pub use price::{Curve, Estimate, OLD as PRICE_OLD, PriceTable};
 pub use share::{BEHIND_OWED, Pending, Share, Standing, Turn};

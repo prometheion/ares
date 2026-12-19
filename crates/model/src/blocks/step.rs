@@ -271,13 +271,19 @@ impl<B: Gpu> Drafters<'_, B> {
         (tokens > 0).then(|| ModelDrafts { ptr: self.list(), tokens })
     }
 
-    /// The best-first tree of the part's DFlash drafter for the step that ran
+    /// The best-first trees of the model drafters for the step that ran
     /// last, one node per place of the step's list: the default node (parent
-    /// -2) outside the DFlash drafter's windows. The step has ended.
+    /// -2) outside the drafters' windows. The step has ended.
     pub(crate) fn tree(&self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
         out.clear();
         let Some(drafted) = self.drafted() else { return };
         out.resize(drafted.tokens as usize, ares_runtime::DraftTreeNode::default());
+        if crate::dflash::trees_paused() {
+            return;
+        }
+        if let Some(mtp) = self.mtp.filter(|m| m.drafted() > 0) {
+            mtp.tree(out);
+        }
         if let Some(dflash) = self.dflash.filter(|d| d.drafted() > 0) {
             for s in dflash.last_pass() {
                 for j in 0..s.wanted {

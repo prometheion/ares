@@ -1,9 +1,11 @@
 //! The choices a model is opened with: what the server sets for the model it
 //! serves, and what the tests and tools set for the models they open.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ares_runtime::expert_store::Serve;
+use ares_weights::TokenTable;
 
 use super::part::Options;
 
@@ -125,6 +127,10 @@ pub struct ModelOptions {
     /// locks or gives back at a time. `None` for the store's own size; tests
     /// of a small model name a smaller one.
     pub ram_piece: Option<usize>,
+    /// A static [`TokenTable`] of the first MoE layers of the model: a
+    /// drafted token's usual experts per layer, for reading them ahead of the
+    /// verifying step. `None`: only the store's online route memory.
+    pub token_table: Option<Arc<TokenTable>>,
     /// The most rows of a prompt read layer by layer through the runtime: a step of one
     /// prompt wider than the parts' own scratch ([`Options::own_rows`]) runs as a pass, every
     /// row through a layer before the next layer, each expert brought once for the step, its
@@ -158,6 +164,7 @@ impl Default for ModelOptions {
             transit: None,
             read_ahead: false,
             ram_piece: None,
+            token_table: None,
             pass_rows: 0,
             roles_dir: None,
             worker_lag: None,

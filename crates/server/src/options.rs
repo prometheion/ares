@@ -680,6 +680,15 @@ pub const OPTIONS: &[Opt] = &[
          device unused, else beside the head]",
     ),
     Opt::model(
+        "--token-table",
+        "<FILE>",
+        "For a mixture of experts: a saved token table (the format of \
+         `ares_weights::TokenTable`) naming the usual experts of the first MoE layers per \
+         token, read ahead when a draft is about to be verified. The file is checked against \
+         the model's experts and layers [default: none; the store's online route memory is \
+         used for the first two layers]",
+    ),
+    Opt::model(
         "--ngram-table",
         "<FILE or TYPE>",
         "For a model with an n-gram table (Qwen4 35B-A3B): the table to read in place of the one \
@@ -1540,6 +1549,12 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 return Err(invalid("--ngram-table", value, "a table file or a type"));
             }
             load.ngram_table = Some(ngram_table(value));
+        }
+        "--token-table" => {
+            if value.trim().is_empty() {
+                return Err(invalid("--token-table", value, "a token table file"));
+            }
+            load.token_table = Some(PathBuf::from(value));
         }
         "--mmproj-weights" => {
             load.mmproj_weights = match value {
