@@ -315,6 +315,7 @@ impl<'g> Layout<'g> {
                     q_norm,
                     k_norm,
                     rope: true,
+                    normal_rope: false,
                     indexer: Some(indexer),
                 })
             }

@@ -57,9 +57,10 @@ f  = rms(ffn_down f, post_ffw_norm, 1e-8)
 x  = r + f
 ```
 
-The rotation is the standard one in pairs `(p, p + 64)` over the 128 values of a head; global
-layers (every fourth, indices 3, 7, ..., 51) have no RoPE. After the last layer the output norm
-(1e-5), the untied head, `logit_scale` and the tanh soft cap produce the logits.
+The rotation is llama.cpp's normal RoPE in adjacent pairs `(2p, 2p + 1)` over the 128 values of
+a head (the GGUF has Q and K un-permuted for that layout); global layers (every fourth, indices
+3, 7, ..., 51) have no RoPE. After the last layer the output norm (1e-5), the untied head,
+`logit_scale` and the tanh soft cap produce the logits.
 
 ## Tokenizer and template
 

@@ -777,6 +777,7 @@ fn mtp<'g, B: Gpu>(
         q_norm: layout.floats(&a.q_norm),
         k_norm: layout.floats(&a.k_norm),
         rope: true,
+        normal_rope: false,
         indexer: None,
     };
     let (gate, up) = (&n.ffn.gate, &n.ffn.up);
@@ -946,6 +947,7 @@ fn block<'g, B: Gpu>(
                 q_norm: layout.floats(&a.q_norm),
                 k_norm: layout.floats(&a.k_norm),
                 rope: c.rotates(layer),
+                normal_rope: ac.rope.normal,
                 indexer,
             })
         }

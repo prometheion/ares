@@ -281,8 +281,13 @@ pub(crate) fn attend<P: Ops>(
     // Rows that only write keys prepare the keys alone: their buffers of queries may hold
     // fewer rows (the mixture's `Options::whole_rows`).
     let n_head = if keys_only { 0 } else { a.n_head };
-    let shape =
-        AttentionShape { n_head, n_kv_head: a.n_kv, head_dim: hd, separate_gate: a.gate.is_some() };
+    let shape = AttentionShape {
+        n_head,
+        n_kv_head: a.n_kv,
+        head_dim: hd,
+        separate_gate: a.gate.is_some(),
+        normal_rope: a.normal_rope,
+    };
     // SAFETY: scratch and weights as in `recurrent`; the tables hold the entries the plan names
     // (the plan was built from their host copy) and the pools the pages those entries name.
     unsafe {

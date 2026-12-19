@@ -140,9 +140,10 @@ impl Config {
         if !logit_softcap.is_finite() || logit_softcap <= 0.0 {
             return inconsistent(format!("the logit soft cap {logit_softcap} is not positive"));
         }
-        // The standard RoPE of every head: all pairs rotate with the token position. The
-        // sections are those of `Shape`'s interleaved layout; this choice gives every pair
-        // one of the three position kinds and all three carry the token position for text.
+        // Every pair rotates with the token position. The GGUF stores Q and K in
+        // llama.cpp's normal (adjacent pairs) layout, and the sections are those of
+        // `Shape`'s interleaved layout: this choice gives every pair one of the three
+        // position kinds and all three carry the token position for text.
         let rope_dim = head_dim;
         let pairs = rope_dim / 2;
         let sections = [pairs.div_ceil(3), (pairs + 1) / 3, pairs / 3, 0];
@@ -159,7 +160,7 @@ impl Config {
                 n_head,
                 n_head_kv,
                 head_dim,
-                rope: Rope { dim: rope_dim, sections, freq_base },
+                rope: Rope { dim: rope_dim, normal: true, sections, freq_base },
             },
             sliding_window,
             sliding,

@@ -502,6 +502,7 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
             n_kv_head: a.n_kv,
             head_dim: geo.head_dim,
             separate_gate: false,
+            normal_rope: false,
         };
         // SAFETY: at the start of a step the step's scratch is free but for
         // the hidden states the driver gathered into `x` and the embeddings
@@ -580,6 +581,7 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
             n_kv_head: a.n_kv,
             head_dim: geo.head_dim,
             separate_gate: false,
+            normal_rope: false,
         };
         let inner = ffn.gate.n_out;
         // SAFETY: the link's scratch holds `max_slots` rows of every buffer

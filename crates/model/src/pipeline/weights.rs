@@ -78,6 +78,9 @@ pub(crate) struct AttentionW {
     /// Whether the layer rotates its queries and keys (some layers of `muse-glimmer` do
     /// not).
     pub rope: bool,
+    /// Whether the rotation pairs adjacent values (`(2p, 2p + 1)`) instead of
+    /// `(p, p + dim / 2)`.
+    pub normal_rope: bool,
     /// The indexer of sparse attention, where the layer has one and the device reads it.
     pub indexer: Option<IndexerW>,
 }

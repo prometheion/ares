@@ -16,10 +16,12 @@ use ares_gpu::OutputGate;
 /// Rotary position embedding of the attention layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
-    /// The number of leading values of a head that are rotated, in pairs
-    /// `(i, i + dim / 2)` (qwen35: `rope.dimension_count`). The rest of the
-    /// head is not touched.
+    /// The number of leading values of a head that are rotated (qwen35:
+    /// `rope.dimension_count`). The rest of the head is not touched.
     pub dim: usize,
+    /// Whether the rotated pairs are adjacent (`(2p, 2p + 1)`, llama.cpp's normal
+    /// RoPE) rather than `(p, p + dim / 2)` (the NeoX layout of Qwen).
+    pub normal: bool,
     /// How many of the `dim / 2` rotated pairs belong to each kind of position
     /// (qwen35: `rope.dimension_sections`: time, height, width, extra). Text
     /// uses the token position for the first three kinds and zero for the

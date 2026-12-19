@@ -119,6 +119,7 @@ fn the_configuration_and_shape_carry_the_sliding_pattern_and_rope() {
     with_model(builder(4, &sliding, 4), |c, w| {
         assert_eq!((c.n_layer, c.n_embd, c.n_ff, c.n_vocab, c.n_ctx), (4, 128, 128, 32, 64));
         assert_eq!(c.attention.rope.dim, 128);
+        assert!(c.attention.rope.normal);
         assert_eq!(c.attention.rope.sections.iter().sum::<usize>(), 64);
         assert_eq!(c.sliding, sliding);
         assert_eq!(w.layers.len(), 4);

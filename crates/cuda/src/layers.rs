@@ -414,6 +414,9 @@ pub struct AttentionShape {
     /// projection already in `gate_out` (`muse-glimmer`), instead of the query then its
     /// gate per head.
     pub separate_gate: bool,
+    /// Rotate adjacent pairs `(2p, 2p + 1)` (llama.cpp's normal RoPE) rather than
+    /// `(p, p + head_dim / 2)`.
+    pub normal_rope: bool,
 }
 
 /// The delta-rule kernels (`ARES_DELTA_KERNELS(d128, ...)` in `kernels/layers.cu`): two lanes
@@ -870,6 +873,7 @@ impl LayerKernels {
             .u32(hd)
             .u32(rope_dim)
             .u32(u32::from(shape.separate_gate))
+            .u32(u32::from(shape.normal_rope))
             .f32(eps);
         let blocks = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("attention prep", "too many heads".into()))?;

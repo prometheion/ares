@@ -204,7 +204,12 @@ impl Config {
                 n_head,
                 n_head_kv,
                 head_dim,
-                rope: Rope { dim: rope_dim, sections, freq_base: keys.float("rope.freq_base")? },
+                rope: Rope {
+                    dim: rope_dim,
+                    normal: false,
+                    sections,
+                    freq_base: keys.float("rope.freq_base")?,
+                },
             },
             recurrent: Recurrent {
                 conv_kernel,
@@ -321,7 +326,7 @@ mod tests {
                 n_head: 24,
                 n_head_kv: 4,
                 head_dim: 256,
-                rope: Rope { dim: 64, sections: [11, 11, 10, 0], freq_base: 1e7 },
+                rope: Rope { dim: 64, normal: false, sections: [11, 11, 10, 0], freq_base: 1e7 },
             },
             recurrent: Recurrent {
                 conv_kernel: 4,

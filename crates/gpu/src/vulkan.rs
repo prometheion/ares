@@ -791,6 +791,7 @@ fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
         n_kv_head: s.n_kv_head,
         head_dim: s.head_dim,
         separate_gate: s.separate_gate,
+        normal_rope: s.normal_rope,
     }
 }
 
@@ -1984,13 +1985,15 @@ mod tests {
                 n_head: 24,
                 n_kv_head: 4,
                 head_dim: 256,
-                separate_gate: false
+                separate_gate: false,
+                normal_rope: false
             }),
             ares_vulkan::AttentionShape {
                 n_head: 24,
                 n_kv_head: 4,
                 head_dim: 256,
-                separate_gate: false
+                separate_gate: false,
+                normal_rope: false
             }
         );
         assert_eq!(

@@ -191,13 +191,14 @@ ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, f
 //   v is not touched here.
 // The gate is copied to `gate_out` unless that is null (attention may then read
 // it from `qg` with a stride). hd is a multiple of 32 and at most 256; the first
-// `rot` values of a head are rotated, in pairs (p, p + rot / 2).
+// `rot` values of a head are rotated, in pairs (p, p + rot / 2), or adjacent
+// pairs (2p, 2p + 1) when `normal_rope` is set.
 #define ARES_PREP_MAX_HD 256
 
 ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k_in, const float* q_norm,
                            const float* k_norm, const float2* table, float* q_out, float* gate_out,
                            float* k_out, uint32_t n_head, uint32_t n_kv_head, uint32_t hd, uint32_t rot,
-                           uint32_t separate_gate, float eps) {
+                           uint32_t separate_gate, uint32_t normal_rope, float eps) {
     __shared__ float stage[8][ARES_PREP_MAX_HD];
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t item = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + warp;
@@ -232,10 +233,17 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
     for (uint32_t i = lane; i < hd; i += 32) {
         float o = stage[warp][i];
         if (i < rot) {
-            const uint32_t p = i < half ? i : i - half;
-            const float2 cs = table[row * half + p];
-            const float a = stage[warp][p], b = stage[warp][p + half];
-            o = i < half ? a * cs.x - b * cs.y : a * cs.y + b * cs.x;
+            if (normal_rope) {
+                const uint32_t p = i >> 1;
+                const float2 cs = table[row * half + p];
+                const float a = stage[warp][2 * p], b = stage[warp][2 * p + 1];
+                o = (i & 1) ? a * cs.y + b * cs.x : a * cs.x - b * cs.y;
+            } else {
+                const uint32_t p = i < half ? i : i - half;
+                const float2 cs = table[row * half + p];
+                const float a = stage[warp][p], b = stage[warp][p + half];
+                o = i < half ? a * cs.x - b * cs.y : a * cs.y + b * cs.x;
+            }
         }
         dst[i] = o;
     }

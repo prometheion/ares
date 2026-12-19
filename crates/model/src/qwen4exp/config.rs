@@ -811,6 +811,7 @@ impl Config {
                 head_dim: a.head_dim,
                 rope: shape::Rope {
                     dim: a.rope.dim,
+                    normal: false,
                     sections: a.rope.sections,
                     freq_base: a.rope.freq_base,
                 },

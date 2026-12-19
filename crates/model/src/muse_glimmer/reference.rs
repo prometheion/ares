@@ -379,17 +379,35 @@ impl<'a, 'g> Reference<'a, 'g> {
     }
 }
 
-/// Turns every head of `x` (one head of `head_dim` values) by `position`, in the pairs
-/// `(i, i + head_dim / 2)`.
+/// Turns a head by `position`, in llama.cpp's normal layout: the adjacent pairs
+/// `(2p, 2p + 1)` (the GGUF stores Q and K un-permuted for this layout).
 fn rope(head: &mut [f32], position: usize, freq_base: f32) {
     let dim = head.len();
-    let half = dim / 2;
-    for p in 0..half {
+    for p in 0..dim / 2 {
         let freq = f64::from(freq_base).powf(-2.0 * p as f64 / dim as f64);
         let angle = position as f64 * freq;
         let (sin, cos) = angle.sin_cos();
-        let (a, b) = (f64::from(head[p]), f64::from(head[p + half]));
-        head[p] = (a * cos - b * sin) as f32;
-        head[p + half] = (a * sin + b * cos) as f32;
+        let (a, b) = (f64::from(head[2 * p]), f64::from(head[2 * p + 1]));
+        head[2 * p] = (a * cos - b * sin) as f32;
+        head[2 * p + 1] = (a * sin + b * cos) as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rope;
+
+    #[test]
+    fn rope_turns_adjacent_pairs() {
+        // All frequencies are one with base 1, so at position 1 every pair turns by 1 radian.
+        let mut head = [1.0f32, 0.0, 0.0, 1.0];
+        rope(&mut head, 1, 1.0);
+        let (sin, cos) = 1.0f64.sin_cos();
+        let want = [cos as f32, sin as f32, -sin as f32, cos as f32];
+        for (got, want) in head.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "{head:?} != {want:?}");
+        }
+        // The NeoX pairing would keep the first and third values paired and differ.
+        assert!((head[0] - cos as f32).abs() < 1e-6);
     }
 }
