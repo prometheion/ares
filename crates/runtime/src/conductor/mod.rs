@@ -122,7 +122,7 @@ use crate::cache::{Cache, Checks};
 use crate::config::RuntimeConfig;
 use crate::exec::{Clock, ExecError, Executor, SequenceFault, StepMeta, StepOutput};
 use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};
-use crate::model::{ContextSpec, Drafter, DrafterKind, Model, TowerJob, Vision};
+use crate::model::{ContextSpec, Drafter, DrafterKind, LoraModel, Model, TowerJob, Vision};
 use crate::record::{self, Commit, ImageRun, RecordWriter, Row, TableUpdate};
 use crate::sampling::{Context, RequestSampler, StepRows, TokenFilter};
 use crate::timing::{Calibration, DRAFT_POSITIONS, Phase, RequestReport, Snapshot, Stats};
@@ -286,6 +286,10 @@ pub(crate) struct Submission {
     /// is refused as overloaded, or is refused itself.
     pub displace: bool,
     pub sink: EventSink,
+    /// The LoRA scales each row of the request applies, in the adapters' order.
+    pub lora: Vec<f32>,
+    /// The chain-key words of that LoRA configuration.
+    pub lora_key: Vec<u64>,
     /// What the request is for: a client's, or a part of a decision.
     pub role: Role,
 }
@@ -404,6 +408,10 @@ struct Active {
     priority: i32,
     /// Whether the request was counted as one that had to wait.
     counted_waiting: bool,
+    /// The LoRA scales of the request, and the words that name its configuration in the
+    /// prefix cache's chain.
+    lora: Vec<f32>,
+    lora_key: Vec<u64>,
     /// Drafts for the coming step; cut to the rows the plan grants. When one
     /// of the model's drafters makes them (`own`, its place in the model's
     /// list), placeholders until it has run (the step that only drafts), and
@@ -801,6 +809,10 @@ pub(crate) struct Conductor {
     stage_rows: u32,
     image_runs: Vec<ImageRun>,
     staged: Vec<(Arc<ImageRows>, u32, u32)>,
+    /// The LoRA adapters the model has.
+    lora: Option<LoraModel>,
+    /// The per-row LoRA scales written into the step record being built.
+    lora_rows: Vec<f32>,
     /// Who runs, who waits and who gives way.
     admission: Admission,
     /// The running requests, by their slot on the devices.
@@ -916,11 +928,17 @@ pub(crate) struct Conductor {
 }
 
 impl Conductor {
+    /// The number of LoRA adapters the model has.
+    pub(crate) fn lora_count(&self) -> u32 {
+        self.lora.as_ref().map_or(0, |l| l.files.len() as u32)
+    }
+
     pub(crate) fn new(
         model: Arc<dyn Model>,
         config: RuntimeConfig,
         mut exec: Box<dyn Executor>,
         rx: Receiver<Command>,
+        lora: Option<LoraModel>,
     ) -> Self {
         let asks = exec.asks();
         let max_rows = match config.max_rows {
@@ -947,6 +965,8 @@ impl Conductor {
             vision.map_or(0, |v| (exec.image_stage().len() / v.width.max(1) as usize) as u32);
         Self {
             vision,
+            lora,
+            lora_rows: Vec::new(),
             images: ImageStore::new(config.image_rows),
             pass: None,
             unit_ms_per_row: None,

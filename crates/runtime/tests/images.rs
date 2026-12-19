@@ -362,6 +362,7 @@ fn runtime_with(
 
 fn ask(runtime: &Runtime, prompt: &str, tokens: u32) -> Run {
     let request = GenerateRequest {
+        lora: None,
         model: "pictures".into(),
         prompt: Prompt::Text(prompt.into()),
         sampling: Sampling::default(),
@@ -401,6 +402,7 @@ fn prompts_with_images_next_to_each_other_each_get_their_own_rows() {
         .map(|i| {
             let prompt = format!("w [{},{},{}] w w", 10 + i, 2 + i, 3);
             let request = GenerateRequest {
+                lora: None,
                 model: "pictures".into(),
                 prompt: Prompt::Text(prompt),
                 sampling: Sampling::default(),
@@ -442,6 +444,7 @@ fn a_paused_step_stages_its_image_rows_again_after_the_store_let_them_go() {
     let words = |n: usize| vec!["w"; n].join(" ");
     let long = format!("{} [1,4,3] {}", words(10), words(30));
     let request = |prompt: String, tokens: u32| GenerateRequest {
+        lora: None,
         model: "pictures".into(),
         prompt: Prompt::Text(prompt),
         sampling: Sampling::default(),

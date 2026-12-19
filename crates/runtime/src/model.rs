@@ -230,6 +230,21 @@ impl From<ares_vulkan::Error> for ModelError {
     }
 }
 
+/// What a model's adapters are, for the runtime's scales and the prefix cache's names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraFile {
+    pub path: String,
+    /// What of the file identifies it in the state fingerprint.
+    pub fingerprint: Vec<u8>,
+    pub initial_scale: f32,
+}
+
+/// The LoRA adapters a model was loaded with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraModel {
+    pub files: Vec<LoraFile>,
+}
+
 /// What a model offers the prefix cache: its device side carries out the
 /// copies and the replay segments of the step record (see [`RecordView`](crate::RecordView)),
 /// so that a prompt can start from pages and checkpoints that earlier requests
@@ -791,6 +806,16 @@ pub trait Model: Send + Sync + 'static {
     /// [`Model::prompt_rows`]; [`Model::max_rows`] by default.
     fn own_rows(&self) -> u32 {
         self.max_rows()
+    }
+
+    /// The LoRA adapters the model was loaded with, `None` when it has none.
+    fn lora(&self) -> Option<LoraModel> {
+        None
+    }
+
+    /// The number of LoRA adapters the model was loaded with.
+    fn lora_count(&self) -> u32 {
+        self.lora().map_or(0, |l| l.files.len() as u32)
     }
 
     /// The rows of a piece of prompt: where the model's prompt kernels reach

@@ -330,6 +330,7 @@ impl Conductor {
         self.write_picks(&mut writer)?;
         self.write_pages(&mut writer, drafts_only)?;
         self.write_row_notes(&mut writer, &written)?;
+        writer.lora_scales(self.lora_count(), &self.lora_rows).map_err(full)?;
         if let Some(cache) = &mut self.cache {
             // The checks of a sequence run in a step with rows of it, not in one that only
             // drafts (#291).
@@ -364,6 +365,7 @@ impl Conductor {
             writer.inner_saves(&self.inner).map_err(full)?;
         }
         self.runs.clear();
+        self.lora_rows.clear();
         self.samplers.clear();
         self.score_pairs.clear();
         self.step_rows.clear();
@@ -412,6 +414,7 @@ impl Conductor {
                 context: self.spec.reduce(a.states[position as usize], position),
             };
             writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
+            self.lora_rows.extend_from_slice(&a.lora);
         }
         // The rows of the images among them come from the store, through the stage.
         if let Some(first) = a.spans.from(first_cell) {
@@ -518,6 +521,7 @@ impl Conductor {
             context: self.spec.reduce(a.states[newest], first_cell),
         };
         writer.row_at(row, a.spans.rotary(first_cell)).map_err(full)?;
+        self.lora_rows.extend_from_slice(&a.lora);
         // The contexts of the drafts follow from the drafts themselves, as they will once they
         // are accepted.
         let window = self.spec.window.max(1) as usize;
@@ -535,6 +539,7 @@ impl Conductor {
                 context: self.spec.reduce(state, position),
             };
             writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
+            self.lora_rows.extend_from_slice(&a.lora);
         }
         // Every row of a window is picked, in one run with the windows before it.
         let row_index = written.rows;

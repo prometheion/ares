@@ -982,7 +982,8 @@ fn generating_at(steps: &Steps, floor: f64, priority: i32) -> (Runtime, Handle) 
         e.with_row_cost(Duration::from_micros(3000), Duration::from_micros(30))
             .with_observer(observer)
     });
-    let sequence = GenerateRequest { priority, ..request("a sequence that goes on", None) };
+    let sequence =
+        GenerateRequest { lora: None, priority, ..request("a sequence that goes on", None) };
     let generating = start(&rt, sequence).unwrap();
     generating.wait_for_text(60);
     (rt, generating)
@@ -1058,7 +1059,11 @@ fn a_prompt_of_a_worse_priority_takes_less_beside_generation_of_a_better_one() {
         let steps: Steps = Arc::default();
         let (rt, generating) = generating_at(&steps, 20.0, generation);
         let before = steps.lock().unwrap().len();
-        let long = GenerateRequest { priority: prompt, ..request(&Rng(6).prompt(2400), Some(1)) };
+        let long = GenerateRequest {
+            lora: None,
+            priority: prompt,
+            ..request(&Rng(6).prompt(2400), Some(1))
+        };
         start(&rt, long).unwrap().finish();
         let after = steps.lock().unwrap().len();
         let ours: Vec<Seen> = steps.lock().unwrap()[before..after].to_vec();
