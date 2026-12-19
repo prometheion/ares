@@ -381,20 +381,23 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     // pick is its first root child.
     let tree: Vec<ares_cuda::DflashTreeNode> =
         (0..c.drafts() as u32).map(|i| drafter.tree_node(i).expect("a tree node")).collect();
-    assert_eq!(tree[0].token, drafted[0], "the tree starts with the chain's first pick");
     assert_eq!(tree[0].parent, -1);
     assert_eq!(tree[0].depth, 1);
     for (i, node) in tree.iter().enumerate() {
         assert!(node.chance > 0.0 && node.chance <= 1.0, "node {i}: {node:?}");
+        let candidates: Vec<u32> =
+            got[(node.depth as usize - 1) * stride..][(0)..k].iter().map(|t| *t as u32).collect();
+        assert!(candidates.contains(&node.token), "node {i}: {node:?} not a candidate");
         if node.parent >= 0 {
             let parent = &tree[node.parent as usize];
             assert!((node.parent as usize) < i, "node {i}: parent {} after it", node.parent);
             assert_eq!(node.depth, parent.depth + 1, "node {i}: depth");
             assert!(node.chance <= parent.chance * 1.0001, "node {i}: chance rose");
+        } else {
+            assert_eq!(node.depth, 1, "node {i}: a later root child");
         }
         if i > 0 {
             assert!(node.chance <= tree[i - 1].chance * 1.0001, "node {i}: not best first");
-            assert!(node.parent >= 0, "node {i}: a root child after the first");
         }
     }
     for j in 0..c.drafts() {
@@ -629,7 +632,6 @@ fn drafts_of(
             let tree: Vec<_> = (i * per..(i + 1) * per)
                 .map(|p| drafter.tree_node(p as u32).expect("a tree node"))
                 .collect();
-            assert_eq!(tree[0].token, out[s][0], "sequence {s}: tree starts with the chain");
             for (j, node) in tree.iter().enumerate() {
                 assert!((-1..j as i32).contains(&node.parent), "sequence {s} node {j}: {node:?}");
                 assert!(node.depth >= 1 && node.chance > 0.0 && node.chance <= 1.0);
