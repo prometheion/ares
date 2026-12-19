@@ -17,6 +17,7 @@ What a request means, field by field, is in [API](api.md). The options a user se
 | `POST /v1/systemone` | Flide's System One decisions (Jev mode, see [Overview](overview.md)) | `systemone.rs` |
 | `GET /v1/models`, `/health`, `/metrics` | the model list, liveness, Prometheus text | `routes.rs`, `metrics.rs` |
 | `GET /props`, `POST /tokenize`, `/detokenize` | llama.cpp's model properties and tokenizer routes | `props.rs` |
+| `GET`, `POST /lora-adapters` | llama.cpp's LoRA adapter list and global scales | `lora.rs` |
 | `POST /models/load`, `/models/unload`, `GET /models/sse` | router mode | `routes.rs` |
 | `GET /slots`, `/tools`, `/v1/stream`, `POST /v1/streams/lookup` | llama.cpp's web UI | `webui.rs`, `replay.rs` |
 

@@ -15,6 +15,55 @@ the K and V of the first pages stay there as far as the load measures that they 
 pool"). A far page costs a step only the cells picked from it. A model with dense attention
 keeps the context its devices hold ([overview.md](overview.md#scope)).
 
+## LoRA adapters
+
+`crates/model/src/lora.rs` reads adapters in llama.cpp's GGUF format
+(`convert_lora_to_gguf.py`): `general.type = "adapter"`, `general.architecture` equal to the
+model's, `adapter.type = "lora"`, an optional `adapter.lora.alpha`, and pairs of tensors named
+after the model's with `.lora_a` / `.lora_b` (also `.lora_a.weight` / `.lora_b.weight`); a tensor
+ending in `_norm.weight` is ignored. Every pair is checked against the base model file's tensor
+name and shape before a device opens. Its values are dequantized to plain `f32` rows and
+`alpha / rank` (when `alpha` is named and not zero) is baked into `B`; a missing or zero alpha
+leaves the pair as stored. The adapters, their starting scales and a fingerprint of each file
+are kept in `LoraSet` beside the model.
+
+- **Runtime delta, not merged weights.** A product adds `scale * B (A x)` after its own result
+  (`y += B (A x)`), so an adapter's scale can change per request without a reload or a new
+  upload. `Mat::lora` indexes a `LoraGroup` in the device weights (`DeviceWeights::lora_groups`);
+  the arena places the adapter's `A` and `B` slices beside the model's weights, cut the same way
+  as the matrix under a tensor split (rows of `B`, columns of `A`). The embedding table stays on
+  the host, so `token_embd.weight` has its own `lora_embed` pairs (`A` one row of rank per token,
+  `B` one row of rank per embedding value, as llama.cpp stores it), and a tied output head
+  transposes the same pair for its matrix product. The down projection of SwiGLU reads a plain
+  `f32` activation (`silu_mul_f32`) when it is adapted, and a mixture's fused stream mixer gives
+  way to the chain of products when one of its matrices is adapted.
+- **Scales per row.** The conductor resolves each request's `lora` field (or the model's global
+  scales when the field is absent or empty) against the adapters, resets omitted adapters to
+  zero, and writes one `f32` per adapter per row of a step into the step record (header words 46
+  and 47; [`RecordView::lora_scale`]). Requests in the same step may therefore use different
+  adapters and scales. The output head's delta reads the scales of the wanted rows named by the
+  record's list of picked rows (`lora_add_picked`, offset by a pass micro-batch's first row); a
+  layer split's group offsets its rows by the group's first row (`lora_add_rows`).
+- **The prompt cache.** A request's chain root extends with the LoRA configuration's words
+  (`ares_runtime::lora::lora_key`: each adapter's file fingerprint and the scale the request
+  applies), so K/V pages and recurrent checkpoints of one configuration never match another.
+  Changing a global scale or the `lora` field is a different chain and computes its prompt again.
+- **Kernels and backends.** CUDA (`crates/cuda/kernels/lora.cu`, its own `lora.fatbin`) and
+  Vulkan (`lora_rank`, `lora_add`, `lora_embed_add`, `silu_mul_f32`) implement the rank product,
+  the output addition, the embedding addition (reading the row's token from the record) and the
+  SwiGLU multiplication. `lora_rank` writes a `rows * rank` scratch buffer sized for the largest
+  rank the model loaded; `lora_add` and `silu_mul_f32` read and write the product's output in
+  place.
+- **What is refused by name.** Routed experts (`*_exps.weight`) and their router
+  (`ffn_gate_inp.weight`), non-2D tensors, the convolution taps (`*.ssm_conv1d.weight`), the
+  n-gram table (`per_layer_token_embd.weight`), and the MTP block (both pipelines draft through
+  records of their own, without the step's per-row scales) are refused at load rather than
+  ignored. The load logs the adapters, pairs and largest rank.
+- **Limits.** Norm weights are not adapted. Drafters from their own files are not in the base
+  model file, so adapter pairs naming their tensors are refused as absent from the model. A
+  mixture whose mixer matrices are adapted runs its stream mixers through the chain of separate
+  products, so two devices cannot share those layers (a tensor split there is refused by name).
+
 ## Expert tiers
 
 Experts live in VRAM, page-locked RAM or on the SSD (`ares-weights`, used by
