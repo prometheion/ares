@@ -601,10 +601,10 @@ impl Kernels {
         weights::check_alignment("lora tmp", tmp, 4)?;
         let args = Args::new().ptr(x).ptr(a).ptr(tmp).u32(rows).u32(n_in).u32(rank);
         // SAFETY: the argument list matches lora_rank.comp.
-        unsafe { self.0.lora_rank.launch(stream, [rows, 1, 1], args) }
+        unsafe { self.0.lora_rank.launch(stream, self.grid(rows), args) }
     }
 
-    /// `y[row][j] += scales[row * scale_stride] * sum_r B[j][r] * tmp[row][r]`.
+    /// `y[row][j] += scales[row * scale_stride] * sum_r B[r][j] * tmp[row][r]`.
     ///
     /// # Safety
     ///
@@ -638,7 +638,8 @@ impl Kernels {
             .u32(rank)
             .u32(n_out)
             .u32(scale_stride);
-        let grid = [n_out.div_ceil(256), rows, 1];
+        let [x, y, _] = self.grid(rows);
+        let grid = [x, y, n_out.div_ceil(256)];
         // SAFETY: the argument list matches lora_add.comp.
         unsafe { self.0.lora_add.launch(stream, grid, args) }
     }
@@ -685,23 +686,24 @@ impl Kernels {
             .u32(n_out)
             .u32(scale_stride)
             .u32(row_offset);
-        let grid = [n_out.div_ceil(256), rows, 1];
+        let [x, y, _] = self.grid(rows);
+        let grid = [x, y, n_out.div_ceil(256)];
         // SAFETY: the argument list matches lora_add_picked.comp.
         unsafe { self.0.lora_add_picked.launch(stream, grid, args) }
     }
 
-    /// `x[row][j] += scales[row * scale_stride] * sum_r B[j][r] * A[token][r]` for the token of
-    /// each row at `tokens`.
+    /// `x[row][j] += scales[row * scale_stride] * sum_r B[r][j] * A[token][r]` for the token of
+    /// each row in the step record `record`.
     ///
     /// # Safety
     ///
-    /// As [`Kernels::lora_add`], with `x` `rows * n_embd` f32 values and `tokens` `rows` u32
-    /// values.
+    /// As [`Kernels::lora_add`], with `x` `rows * n_embd` f32 values and `record` the step record on
+    /// the device.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn lora_embed_add(
         &self,
         stream: &Stream,
-        tokens: DevicePtr,
+        record: DevicePtr,
         a: DevicePtr,
         b: DevicePtr,
         x: DevicePtr,
@@ -716,7 +718,7 @@ impl Kernels {
             return Ok(());
         }
         let args = Args::new()
-            .ptr(tokens)
+            .ptr(record)
             .ptr(a)
             .ptr(b)
             .ptr(x)
@@ -726,7 +728,8 @@ impl Kernels {
             .u32(n_embd)
             .u32(n_vocab)
             .u32(scale_stride);
-        let grid = [n_embd.div_ceil(256), rows, 1];
+        let [x, y, _] = self.grid(rows);
+        let grid = [x, y, n_embd.div_ceil(256)];
         // SAFETY: the argument list matches lora_embed_add.comp.
         unsafe { self.0.lora_embed_add.launch(stream, grid, args) }
     }

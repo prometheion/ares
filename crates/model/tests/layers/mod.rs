@@ -738,6 +738,7 @@ fn run_block(
                 (n * nv) as u32,
                 r.head_v_dim as u32,
                 c.rms_eps,
+                None,
             )
             .unwrap();
     }

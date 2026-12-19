@@ -805,6 +805,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // their scales again before they run.
         let lora = self.lora_step.take();
         self.lora_step.set(None);
+        let active = std::mem::take(&mut self.lora_active);
         let result = match &mut m.layer {
             Draft::Layer(layer) => {
                 f((&mut m.driver, &mut PartLayer { part: self, layer }, &layers))
@@ -814,6 +815,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         };
         self.lora_step.set(lora);
+        self.lora_active = active;
         self.mtp = Some(m);
         result.map(Some)
     }

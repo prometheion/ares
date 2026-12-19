@@ -42,7 +42,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         rank: u32,
     ) -> Result<()>;
 
-    /// `y[row][j] += scales[row * scale_stride] * sum_r B[j][r] * tmp[row][r]`.
+    /// `y[row][j] += scales[row * scale_stride] * sum_r B[r][j] * tmp[row][r]`.
     ///
     /// # Safety
     ///
@@ -85,7 +85,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     ) -> Result<()>;
 
     /// The embedding table's low-rank delta: `x[row][j] += scales[row * scale_stride] *
-    /// sum_r B[j][r] * A[token][r]`.
+    /// sum_r B[r][j] * A[token][r]`.
     ///
     /// # Safety
     ///
@@ -94,7 +94,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     unsafe fn lora_embed_add(
         &self,
         stream: &B::Stream,
-        tokens: DevicePtr,
+        record: DevicePtr,
         a: DevicePtr,
         b: DevicePtr,
         x: DevicePtr,

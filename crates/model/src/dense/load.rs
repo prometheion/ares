@@ -304,6 +304,8 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
     pub lora_groups: Vec<LoraGroup>,
     /// The embedding table's LoRA pairs.
     pub lora_embed: Vec<LoraEmbed>,
+    /// Which `(adapter, tensor)` pairs this device bound.
+    pub lora_bound: Vec<(u32, String)>,
     /// Number of adapters the model was loaded with.
     pub lora_adapters: u32,
     /// Which matrices got which layout, and what choosing took.
@@ -371,8 +373,17 @@ impl<B: Gpu> DeviceWeights<B> {
         laid: Laid<'_>,
         limit: u64,
     ) -> Result<Self, ModelError> {
-        let Laid { items, len, tables, layouts, streams, lora_groups, lora_embed, lora_adapters } =
-            laid;
+        let Laid {
+            items,
+            len,
+            tables,
+            layouts,
+            streams,
+            lora_groups,
+            lora_embed,
+            lora_bound,
+            lora_adapters,
+        } = laid;
         let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head, inbound } =
             tables;
 
@@ -449,6 +460,7 @@ impl<B: Gpu> DeviceWeights<B> {
             layouts,
             lora_groups,
             lora_embed,
+            lora_bound,
             lora_adapters,
         })
     }
@@ -465,6 +477,7 @@ struct Laid<'g> {
     streams: Option<StreamsW>,
     lora_groups: Vec<LoraGroup>,
     lora_embed: Vec<LoraEmbed>,
+    lora_bound: Vec<(u32, String)>,
     lora_adapters: u32,
 }
 
@@ -491,8 +504,10 @@ fn lay_out<'g, B: Gpu>(
     // and decided, once more with the layouts it chose.
     let arena = Arena::with_ranges(Ranges::default(), opts.lora.clone());
     let mut layout = Layout { arena, chooser, model, normed };
-    tables(&mut layout, c, w, plan, draft, index)?;
-    layout.arena.lora_embedding();
+    let (sizing_tables, _) = tables(&mut layout, c, w, plan, draft, index)?;
+    if sizing_tables.embedding.is_some() {
+        layout.arena.lora_embedding();
+    }
     let Layout { arena, mut chooser, .. } = layout;
     chooser.decide(arena.len, balance.map(|b| (b, index)))?;
     let arena = Arena {
@@ -501,12 +516,16 @@ fn lay_out<'g, B: Gpu>(
         ranges: arena.ranges,
         lora: opts.lora.clone(),
         lora_groups: Vec::new(),
+        lora_bound: std::collections::HashSet::new(),
     };
     let mut layout = Layout { arena, chooser, model, normed };
     let (tables, streams) = tables(&mut layout, c, w, plan, draft, index)?;
-    let lora_embed = layout.arena.lora_embedding();
+    let lora_embed =
+        if tables.embedding.is_some() { layout.arena.lora_embedding() } else { Vec::new() };
     let Layout { arena, chooser, .. } = layout;
     let lora_groups = arena.lora_groups;
+    let lora_bound: Vec<(u32, String)> =
+        arena.lora_bound.into_iter().map(|(adapter, name)| (adapter as u32, name)).collect();
     let Arena { items, len, .. } = arena;
     let lora_adapters = opts.lora.as_ref().map_or(0, |l| l.len());
     Ok(Laid {
@@ -517,6 +536,7 @@ fn lay_out<'g, B: Gpu>(
         streams,
         lora_groups,
         lora_embed,
+        lora_bound,
         lora_adapters,
     })
 }

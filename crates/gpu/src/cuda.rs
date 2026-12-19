@@ -321,7 +321,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
     unsafe fn lora_embed_add(
         &self,
         stream: &Stream,
-        tokens: DevicePtr,
+        record: DevicePtr,
         a: DevicePtr,
         b: DevicePtr,
         x: DevicePtr,
@@ -337,7 +337,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
             ares_cuda::Kernels::lora_embed_add(
                 self,
                 stream,
-                tokens,
+                record,
                 a,
                 b,
                 x,
@@ -917,11 +917,12 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::gated_norm_quant(
-                self, stream, gate, o, z, weight, act, items, width, eps,
+                self, stream, gate, o, z, weight, act, items, width, eps, f32_out,
             )
         }?)
     }
@@ -950,11 +951,12 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::gated_norm_f16(
-                self, stream, gate, o, z, weight, act, n_rows, n_heads, width, eps,
+                self, stream, gate, o, z, weight, act, n_rows, n_heads, width, eps, f32_out,
             )
         }?)
     }

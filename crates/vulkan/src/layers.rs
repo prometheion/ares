@@ -1206,7 +1206,9 @@ impl LayerKernels {
     /// # Safety
     ///
     /// `o` and `z` must address `items * width` f32 values (16-byte aligned),
-    /// `weight` `width` values, `act` the bytes above.
+    /// `weight` `width` values, `act` the bytes above; `f32_out`, when given,
+    /// must address `items * width` f32 values (16-byte aligned) and receives
+    /// the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_quant(
         &self,
@@ -1219,6 +1221,7 @@ impl LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         if !matches!(width, 64 | 128 | 256) {
             return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
@@ -1226,19 +1229,28 @@ impl LayerKernels {
         for p in [o, z, weight, act] {
             check_align("gated norm", p, 16)?;
         }
+        if let Some(out) = f32_out {
+            check_align("gated norm f32 output", out, 16)?;
+        }
         if items.checked_mul(width).is_none() {
             return Err(invalid("gated norm", format!("{items} items of {width} values")));
         }
         if items == 0 {
             return Ok(());
         }
-        let args =
-            Args::new().ptr(o).ptr(z).ptr(weight).ptr(act).u32(items).u32(width).f32(eps).u32(
-                match gate {
-                    OutputGate::Silu => 0,
-                    OutputGate::Sigmoid => 1,
-                },
-            );
+        let args = Args::new()
+            .ptr(o)
+            .ptr(z)
+            .ptr(weight)
+            .ptr(act)
+            .u32(items)
+            .u32(width)
+            .f32(eps)
+            .u32(match gate {
+                OutputGate::Silu => 0,
+                OutputGate::Sigmoid => 1,
+            })
+            .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches layer_gated_norm_quant.comp.
         unsafe { self.gated_norm_quant.get()?.launch(stream, self.grid(items.div_ceil(8)), args) }
     }
@@ -1285,7 +1297,8 @@ impl LayerKernels {
     ///
     /// `o` and `z` must address `n_rows * n_heads * width` f32 values, `weight` `width`
     /// values and `act` the f16 activations of `n_rows` rows of `n_heads * width` values, all
-    /// 16-byte aligned, on the stream's device.
+    /// 16-byte aligned, on the stream's device; `f32_out`, when given, must address
+    /// `n_rows * n_heads * width` f32 values and receives the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_f16(
         &self,
@@ -1299,6 +1312,7 @@ impl LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         needs_float16(stream, "the gated norm into f16 activations")?;
         if !matches!(width, 64 | 128 | 256) {
@@ -1306,6 +1320,9 @@ impl LayerKernels {
         }
         for p in [o, z, weight, act] {
             check_align("gated norm", p, 16)?;
+        }
+        if let Some(out) = f32_out {
+            check_align("gated norm f32 output", out, 16)?;
         }
         if n_heads.checked_mul(width).is_none() {
             return Err(invalid("gated norm", format!("{n_heads} heads of {width} values")));
@@ -1325,7 +1342,8 @@ impl LayerKernels {
             .u32(match gate {
                 OutputGate::Silu => 0,
                 OutputGate::Sigmoid => 1,
-            });
+            })
+            .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches layer_gated_norm_f16.comp.
         unsafe { self.gated_norm_f16.get()?.launch(stream, self.grid(n_rows), args) }
     }

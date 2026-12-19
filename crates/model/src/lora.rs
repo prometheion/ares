@@ -87,15 +87,7 @@ impl LoraSet {
 
     /// Identities of the adapters, for the prefix cache's chain name.
     pub fn fingerprints(&self) -> Vec<Vec<u8>> {
-        self.adapters
-            .iter()
-            .map(|adapter| {
-                let mut bytes = Vec::with_capacity(adapter.fingerprint.len() + 8);
-                bytes.extend_from_slice(adapter.fingerprint.as_bytes());
-                bytes.extend_from_slice(&adapter.initial_scale.to_bits().to_le_bytes());
-                bytes
-            })
-            .collect()
+        self.adapters.iter().map(|adapter| adapter.fingerprint.as_bytes().to_vec()).collect()
     }
 
     /// Loads the adapters of `files` (`path`, starting scale) for the model `base`. Everything
@@ -107,13 +99,47 @@ impl LoraSet {
         let mut adapters = Vec::with_capacity(files.len());
         let mut max_rank = 0;
         for (path, initial_scale) in files {
-            let adapter = load_one(base, arch, path, *initial_scale)?;
+            let adapter = load_one(base, arch, path, *initial_scale, true)?;
             for pair in adapter.pairs.values() {
                 max_rank = max_rank.max(pair.rank);
             }
             adapters.push(adapter);
         }
         Ok(Self { adapters, max_rank })
+    }
+
+    /// Checks the adapters of `files` as [`LoraSet::load`] does, reading only their metadata
+    /// and tensor entries: no adapter tensor is dequantized or kept. This is what
+    /// `--check-preset` asks, so it does not read the weights of an adapter.
+    pub fn check(base: &Gguf, files: &[(PathBuf, f32)]) -> Result<(), LoraError> {
+        let arch = base
+            .architecture()
+            .ok_or_else(|| LoraError::Message("the model file names no architecture".into()))?;
+        for (path, initial_scale) in files {
+            load_one(base, arch, path, *initial_scale, false)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that every pair of every adapter was bound to at least one device matrix.
+    pub fn check_bound(
+        &self,
+        bound: &std::collections::HashSet<(u32, String)>,
+    ) -> Result<(), LoraError> {
+        for (adapter, definition) in self.adapters.iter().enumerate() {
+            let mut missing = definition
+                .pairs
+                .keys()
+                .filter(|name| !bound.contains(&(adapter as u32, (*name).clone())));
+            if let Some(name) = missing.next() {
+                let count = 1 + missing.count();
+                return Err(LoraError::Message(format!(
+                    "{}: {count} LoRA pair(s) were not bound to any matrix (starting with '{name}')",
+                    definition.path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -122,6 +148,7 @@ fn load_one(
     arch: &str,
     path: &Path,
     initial_scale: f32,
+    dequantize: bool,
 ) -> Result<Adapter, LoraError> {
     if !initial_scale.is_finite() {
         return Err(LoraError::Message(format!(
@@ -156,6 +183,13 @@ fn load_one(
     if adapter_type != "lora" {
         return Err(LoraError::Message(format!(
             "{}: adapter.type is '{adapter_type}', expected 'lora'",
+            path.display()
+        )));
+    }
+    if let Some((key, _)) = file.metadata().find(|(key, _)| key.starts_with("adapter.alora.")) {
+        return Err(LoraError::Message(format!(
+            "{}: the adapter is an aLoRA ('{key}'), which applies to its invocation tokens only \
+             and is not supported",
             path.display()
         )));
     }
@@ -286,20 +320,24 @@ fn load_one(
                 path.display()
             )));
         }
-        let mut a = vec![0.0f32; a_info.dims.n_values().unwrap_or(0) as usize];
-        ares_quant::dequantize(a_info.ty, file.data(a_info), &mut a).map_err(|e| {
-            LoraError::Message(format!("{}: {base_name} lora_a: {e}", path.display()))
-        })?;
-        let mut b = vec![0.0f32; b_info.dims.n_values().unwrap_or(0) as usize];
-        ares_quant::dequantize(b_info.ty, file.data(b_info), &mut b).map_err(|e| {
-            LoraError::Message(format!("{}: {base_name} lora_b: {e}", path.display()))
-        })?;
-        // Bake alpha / rank (when alpha is named and nonzero) into B, so the kernel only has to
-        // multiply by the adapter's scale.
-        let factor = if alpha != 0.0 { alpha / rank as f32 } else { 1.0 };
-        if factor != 1.0 {
-            for value in &mut b {
-                *value *= factor;
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        if dequantize {
+            a.resize(a_info.dims.n_values().unwrap_or(0) as usize, 0.0);
+            ares_quant::dequantize(a_info.ty, file.data(a_info), &mut a).map_err(|e| {
+                LoraError::Message(format!("{}: {base_name} lora_a: {e}", path.display()))
+            })?;
+            b.resize(b_info.dims.n_values().unwrap_or(0) as usize, 0.0);
+            ares_quant::dequantize(b_info.ty, file.data(b_info), &mut b).map_err(|e| {
+                LoraError::Message(format!("{}: {base_name} lora_b: {e}", path.display()))
+            })?;
+            // Bake alpha / rank (when alpha is named and nonzero) into B, so the kernel only has
+            // to multiply by the adapter's scale.
+            let factor = if alpha != 0.0 { alpha / rank as f32 } else { 1.0 };
+            if factor != 1.0 {
+                for value in &mut b {
+                    *value *= factor;
+                }
             }
         }
         let pair = Pair { kind, rank: rank as u32, n_in: n_in as u32, n_out: n_out as u32, a, b };
@@ -309,7 +347,7 @@ fn load_one(
     Ok(Adapter {
         path: path.to_owned(),
         initial_scale,
-        fingerprint: fingerprint(&file),
+        fingerprint: if dequantize { fingerprint(&file) } else { String::new() },
         pairs: out,
     })
 }
@@ -328,12 +366,15 @@ fn is_mtp_target(base: &Gguf, name: &str) -> bool {
     let (Some(nextn), Some(blocks)) = (key("nextn_predict_layers"), key("block_count")) else {
         return false;
     };
-    if nextn != 1 || blocks == 0 {
+    if nextn == 0 || blocks <= nextn {
         return false;
     }
-    let layer = blocks - 1;
-    name.starts_with(&format!("blk.{layer}."))
-        && base.tensor(&format!("blk.{layer}.nextn.eh_proj.weight")).is_some()
+    let first_mtp = blocks - nextn;
+    let layer = name.strip_prefix("blk.").and_then(|rest| rest.split('.').next());
+    let Some(layer) = layer.and_then(|layer| layer.parse::<u64>().ok()) else {
+        return false;
+    };
+    layer >= first_mtp
 }
 
 /// Why an adapter could not be loaded.
@@ -488,9 +529,10 @@ mod tests {
         let fps = set.fingerprints();
         assert_eq!(fps.len(), 2);
         assert_ne!(fps[0], fps[1]);
-        // The same file with a different starting scale is a different configuration.
+        // The starting scale is not part of the file's identity: the applied scale is part of
+        // the cache key.
         let other = LoraSet::load(&base_gguf, &[(a, 0.75)]).unwrap();
-        assert_ne!(fps[0], other.fingerprints()[0]);
+        assert_eq!(fps[0], other.fingerprints()[0]);
         assert!(LoraSet::load(&base_gguf, &[]).unwrap().is_empty());
     }
 
@@ -538,6 +580,15 @@ mod tests {
                 .tensor_f32("blk.0.ffn_down.weight.lora_a", &[4, 2], &[0.0; 8])
                 .tensor_f32("blk.0.ffn_down.weight.lora_b", &[2, 3], &[0.0; 6]),
             adapter_type_text(),
+        );
+        // An aLoRA applies only to its invocation tokens, not to every token.
+        refuse(
+            "alora.gguf",
+            header()
+                .u32_array("adapter.alora.invocation_tokens", &[1, 2])
+                .tensor_f32("blk.0.ffn_down.weight.lora_a", &[4, 2], &[0.0; 8])
+                .tensor_f32("blk.0.ffn_down.weight.lora_b", &[2, 3], &[0.0; 6]),
+            "aLoRA",
         );
         // An empty adapter.
         refuse("empty.gguf", header(), "holds no LoRA tensors");
@@ -669,8 +720,25 @@ mod tests {
                     .tensor_f32("blk.0.ffn_down.weight.lora_a", &[4, 2], &[0.0; 8])
                     .tensor_f32("blk.0.ffn_down.weight.lora_b", &[2, 3], &[0.0; 6]),
             );
-        let error = LoraSet::load(&base_gguf, &[(path, f32::NAN)]).unwrap_err().to_string();
+        let error = LoraSet::load(&base_gguf, &[(path.clone(), f32::NAN)]).unwrap_err().to_string();
         assert!(error.contains("not a finite number"), "{error}");
+        // The metadata-only check accepts what the load does, and computes nothing.
+        LoraSet::check(&base_gguf, &[(path, 1.0)]).unwrap();
+        // More than one next-token layer is all MTP, not only the last one.
+        let two_mtp = GgufBuilder::new()
+            .str("general.architecture", "qwen4exp")
+            .u64("qwen4exp.block_count", 3)
+            .u64("qwen4exp.nextn_predict_layers", 2)
+            .tensor_f32("blk.2.ffn_down.weight", &[4, 3], &[0.0; 12]);
+        let two_mtp = Gguf::open(dir.file("two-mtp-base.gguf", &two_mtp)).unwrap();
+        let path = dir.file(
+            "two-mtp-adapter.gguf",
+            &header_arch("qwen4exp")
+                .tensor_f32("blk.2.ffn_down.weight.lora_a", &[4, 2], &[0.0; 8])
+                .tensor_f32("blk.2.ffn_down.weight.lora_b", &[2, 3], &[0.0; 6]),
+        );
+        let error = LoraSet::check(&two_mtp, &[(path, 1.0)]).unwrap_err().to_string();
+        assert!(error.contains("MTP block"), "{error}");
         // A model file with no architecture.
         let bare = Gguf::open(dir.file("bare.gguf", &GgufBuilder::new())).unwrap();
         let error = LoraSet::load(&bare, &[]).unwrap_err().to_string();

@@ -343,7 +343,7 @@ pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32, loras: 
         + rows * 12
         + (rows / 16 + slots) * 12
         + wanted * SCORES_PER_ROW * 8
-        + rows * loras as usize * 4;
+        + align(rows * loras as usize * 4);
     bytes.next_multiple_of(256)
 }
 
@@ -1158,6 +1158,21 @@ impl<'a> RecordView<'a> {
         Some(f32::from_bits(self.word(i)))
     }
 
+    /// Which adapters have a non-zero scale on any row of this step. An adapter not named here
+    /// is skipped by the device's low-rank kernels.
+    pub fn lora_active(&self) -> Vec<bool> {
+        let Some((_, count)) = self.lora_section() else { return Vec::new() };
+        let mut active = vec![false; count as usize];
+        for row in 0..self.rows() {
+            for (adapter, slot) in active.iter_mut().enumerate() {
+                if self.lora_scale(row, adapter as u32) != Some(0.0) {
+                    *slot = true;
+                }
+            }
+        }
+        active
+    }
+
     /// `(first row, rows)` of run `i`.
     pub fn run(&self, i: u32) -> (u32, u32) {
         assert!(i < self.runs(), "run {i} of {}", self.runs());
@@ -1484,8 +1499,10 @@ mod tests {
     fn the_buffer_size_covers_a_full_step() {
         // 64 rows of 64 sequences, every row wanted on its own, each sequence
         // with a new page, a commit and a table update: the worst case the
-        // planner can build.
-        let bytes = max_bytes(64, 256, 64, 248_320, 0);
+        // planner can build, with LoRA scales whose section adds alignment
+        // padding after the sections before it.
+        let loras = 2;
+        let bytes = max_bytes(64, 256, 64, 248_320, loras);
         let mut buf = vec![0u8; bytes];
         let mut w = RecordWriter::new(&mut buf, 1, 64, 64).unwrap();
         for i in 0..64 {
@@ -1509,11 +1526,14 @@ mod tests {
             .collect();
         let pages: Vec<PageCopy> =
             (0..64).map(|i| PageCopy { from: i, to: 64 + i, cells: 3 }).collect();
-        w.copies(&states, &pages).unwrap();
-        // Every row an image run of its own.
+        // Every row an image run of its own, then the LoRA scales before the copies as the
+        // conductor writes them: the scales' alignment padding must be counted too.
         let images: Vec<ImageRun> =
             (0..64).map(|row| ImageRun { row, rows: 1, stage: row }).collect();
         w.images(&images).unwrap();
+        let scales = vec![0.25f32; 64 * loras as usize];
+        w.lora_scales(loras, &scales).unwrap();
+        w.copies(&states, &pages).unwrap();
         assert!(w.finish().unwrap() <= bytes);
     }
 
@@ -1708,6 +1728,22 @@ mod tests {
         let view = RecordView::new(&plain[..used]).unwrap();
         assert_eq!(view.lora_section(), None);
         assert_eq!(view.lora_scale(0, 0), None);
+    }
+
+    #[test]
+    fn the_active_adapters_are_those_with_a_non_zero_scale_on_a_row() {
+        let scales = [0.0f32, -0.0, 0.0, 0.5, 0.0, 0.0];
+        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let mut buf = vec![0u8; bytes];
+        let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
+        w.segment(0, 0, 3, true).unwrap();
+        for i in 0..3 {
+            w.row(Row { slot: 0, position: i, token: i, context: 0 }).unwrap();
+        }
+        w.lora_scales(2, &scales).unwrap();
+        let used = w.finish().unwrap();
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(record.lora_active(), vec![false, true]);
     }
 
     #[test]

@@ -48,11 +48,6 @@ Seg step_seg(uint64_t step, uint i) {
     const uint64_t a = step + ldu(step + 16) + 32 * uint64_t(i);
     return Seg(ldu(a), ldu(a + 4), ldu(a + 8), ldu(a + 12), ldu(a + 20));
 }
-uint step_token(uint64_t step, uint row) { return ldu(step + ldu(step + 20) + 4 * uint64_t(row)); }
-int step_pos(uint64_t step, uint row, uint kind) {
-    return int(ldu(step + ldu(step + 24) + 16 * uint64_t(row) + 4 * kind));
-}
-uint step_out_row(uint64_t step, uint i) { return ldu(step + ldu(step + 28) + 4 * uint64_t(i)); }
 
 // The scalar functions, in f32.
 float l_sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }

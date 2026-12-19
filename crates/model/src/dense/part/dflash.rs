@@ -128,6 +128,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let mut hooks = std::mem::take(&mut self.dflash);
         let lora = self.lora_step.take();
         self.lora_step.set(None);
+        let active = std::mem::take(&mut self.lora_active);
         let result = (|| {
             let embed = self.embed.as_ref().ok_or_else(|| {
                 invalid("the DFlash drafter needs the embedding table in host memory")
@@ -154,6 +155,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
         self.lora_step.set(lora);
+        self.lora_active = active;
         self.dflash = hooks;
         result
     }

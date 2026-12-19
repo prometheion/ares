@@ -471,6 +471,8 @@ pub(crate) struct DeviceWeights<B: MixtureGpu = Cuda> {
     pub lora_groups: Vec<LoraGroup>,
     /// The embedding table's LoRA pairs.
     pub lora_embed: Vec<LoraEmbed>,
+    /// Which `(adapter, tensor)` pairs this device bound.
+    pub lora_bound: Vec<(u32, String)>,
     /// Number of adapters the model was loaded with.
     pub lora_adapters: u32,
 }
@@ -526,8 +528,15 @@ impl<B: MixtureGpu> DeviceWeights<B> {
             .map(|(i, share)| layout.layer(c, first + i, &w.layers[first + i], role, share))
             .collect::<Result<Vec<_>, _>>()?;
         let head = head.then(|| layout.head(w, order));
-        let lora_embed = layout.arena.lora_embedding();
+        // Only the part that gathers the embedding table from the host reads its LoRA pair.
+        let lora_embed = if first == 0 && role != Role::Worker {
+            layout.arena.lora_embedding()
+        } else {
+            Vec::new()
+        };
         let lora_groups = std::mem::take(&mut layout.arena.lora_groups);
+        let lora_bound: Vec<(u32, String)> =
+            layout.arena.lora_bound.drain().map(|(adapter, name)| (adapter as u32, name)).collect();
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp dense weights", len)?;
         let arena = layout.allocate::<B>(device, len)?;
@@ -545,6 +554,7 @@ impl<B: MixtureGpu> DeviceWeights<B> {
             upload: started.elapsed(),
             lora_groups,
             lora_embed,
+            lora_bound,
             lora_adapters: lora.as_ref().map_or(0, |l| l.len()),
         })
     }
@@ -567,6 +577,8 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         let mtp_in = layout.mtp_in(w)?;
         let lora_embed = layout.arena.lora_embedding();
         let lora_groups = std::mem::take(&mut layout.arena.lora_groups);
+        let lora_bound: Vec<(u32, String)> =
+            layout.arena.lora_bound.drain().map(|(adapter, name)| (adapter as u32, name)).collect();
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp MTP block weights", len)?;
         let arena = layout.allocate::<B>(device, len)?;
@@ -584,6 +596,7 @@ impl<B: MixtureGpu> DeviceWeights<B> {
             upload: started.elapsed(),
             lora_groups,
             lora_embed,
+            lora_bound,
             lora_adapters: lora.as_ref().map_or(0, |l| l.len()),
         })
     }

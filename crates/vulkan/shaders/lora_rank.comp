@@ -14,7 +14,7 @@ layout(push_constant, std430) uniform Push {
 
 shared float partial[32];
 
-// tmp[row][r] = sum_i a[r][i] * x[row][i]. One workgroup per row; the logs rank by rank.
+// tmp[row][r] = sum_i a[r][i] * x[row][i]. One workgroup per row; it loops rank by rank.
 void main() {
     const uint64_t row = ares_group();
     if (row >= pc.rows) {

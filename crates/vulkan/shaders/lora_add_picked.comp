@@ -4,7 +4,7 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant, std430) uniform Push {
-    WordRef step;
+    uint64_t step;
     FloatRefRO tmp;
     FloatRefRO b;
     FloatRef y;
@@ -16,25 +16,23 @@ layout(push_constant, std430) uniform Push {
     uint row_offset;
 } pc;
 
-// y[row][j] += scales[source * scale_stride] * sum_r b[j][r] * tmp[row][r], where `source` is
+// y[row][j] += scales[source * scale_stride] * sum_r b[r][j] * tmp[row][r], where `source` is
 // the record row of wanted row `row` (its offset in the record's list of picked rows plus
 // `row_offset`).
 void main() {
-    const uint row = gl_WorkGroupID.y;
-    const uint j = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
-    if (row >= pc.rows || j >= pc.n_out) {
+    const uint64_t row = ares_group();
+    const uint j = gl_WorkGroupID.z * 256u + gl_LocalInvocationID.x;
+    if (row >= uint64_t(pc.rows) || j >= pc.n_out) {
         return;
     }
-    const uint64_t picked_at = uint64_t(pc.step) + uint64_t(pc.step.v[7]);
-    const uint source = pc.row_offset + WordRef(picked_at).v[row];
-    const float scale = pc.scales.v[source * pc.scale_stride];
-    FloatRefRO tr = FloatRefRO(uint64_t(pc.tmp) + uint64_t(row) * uint64_t(pc.rank) * 4);
-    FloatRefRO br = FloatRefRO(uint64_t(pc.b) + uint64_t(j) * uint64_t(pc.rank) * 4);
+    const uint source = pc.row_offset + step_out_row(pc.step, uint(row));
+    const float scale = pc.scales.v[uint(uint64_t(source) * uint64_t(pc.scale_stride))];
+    FloatRefRO tr = FloatRefRO(uint64_t(pc.tmp) + row * uint64_t(pc.rank) * 4);
     float sum = 0.0;
     for (uint r = 0; r < pc.rank; r++) {
-        sum += br.v[r] * tr.v[r];
+        sum += pc.b.v[uint(uint64_t(r) * uint64_t(pc.n_out) + uint64_t(j))] * tr.v[r];
     }
-    const uint64_t at = (uint64_t(row) * uint64_t(pc.n_out) + uint64_t(j)) * 4;
+    const uint64_t at = (row * uint64_t(pc.n_out) + uint64_t(j)) * 4;
     FloatRef yref = FloatRef(uint64_t(pc.y) + at);
     yref.v[0] += scale * sum;
 }

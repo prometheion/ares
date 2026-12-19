@@ -14,21 +14,22 @@ layout(push_constant, std430) uniform Push {
     uint scale_stride;
 } pc;
 
-// y[row][j] += scales[row * scale_stride] * sum_r b[j][r] * tmp[row][r].
+// y[row][j] += scales[row * scale_stride] * sum_r b[r][j] * tmp[row][r]. Rows are the workgroup
+// index (folded over x and y by grid_1d), the 256-output block is z; B is transposed so threads
+// along j read it coalesced.
 void main() {
-    const uint row = gl_WorkGroupID.y;
-    const uint j = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
-    if (row >= pc.rows || j >= pc.n_out) {
+    const uint64_t row = ares_group();
+    const uint j = gl_WorkGroupID.z * 256u + gl_LocalInvocationID.x;
+    if (row >= uint64_t(pc.rows) || j >= pc.n_out) {
         return;
     }
-    const float scale = pc.scales.v[row * pc.scale_stride];
-    FloatRefRO tr = FloatRefRO(uint64_t(pc.tmp) + uint64_t(row) * uint64_t(pc.rank) * 4);
-    FloatRefRO br = FloatRefRO(uint64_t(pc.b) + uint64_t(j) * uint64_t(pc.rank) * 4);
+    const float scale = pc.scales.v[uint(row * uint64_t(pc.scale_stride))];
+    FloatRefRO tr = FloatRefRO(uint64_t(pc.tmp) + row * uint64_t(pc.rank) * 4);
     float sum = 0.0;
     for (uint r = 0; r < pc.rank; r++) {
-        sum += br.v[r] * tr.v[r];
+        sum += pc.b.v[uint(uint64_t(r) * uint64_t(pc.n_out) + uint64_t(j))] * tr.v[r];
     }
-    const uint64_t at = (uint64_t(row) * uint64_t(pc.n_out) + uint64_t(j)) * 4;
+    const uint64_t at = (row * uint64_t(pc.n_out) + uint64_t(j)) * 4;
     FloatRef yref = FloatRef(uint64_t(pc.y) + at);
     yref.v[0] += scale * sum;
 }

@@ -662,6 +662,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
     /// count), or `None` for a step without adapters.
     lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
+    /// The adapters with a non-zero scale on some row of the step.
+    lora_active: Vec<bool>,
     /// The first row of the step being enqueued in its record: 0 for a whole step, and the
     /// micro-batch's first row during a pass.
     lora_row: std::cell::Cell<u32>,
@@ -1098,13 +1100,16 @@ impl<B: MixtureGpu> Part<B> {
         let mut f = f;
         let lent_s = f.s;
         f.s = f.own;
+        // The arena holds the adapter slices; the part no longer needs the host's copies.
+        let mut stored_opts = opts.clone();
+        stored_opts.lora = None;
         Ok(Self {
             index,
             role,
             first: starts,
             fused,
             flipped: false,
-            opts: opts.clone(),
+            opts: stored_opts,
             device: device.clone(),
             layers: B::LayerKernels::load(&kernels)?,
             kernels,
@@ -1178,6 +1183,7 @@ impl<B: MixtureGpu> Part<B> {
             graphs: StepGraphs::default(),
             use_graphs: true,
             lora_step: std::cell::Cell::new(None),
+            lora_active: Vec::new(),
             lora_row: std::cell::Cell::new(0),
             recording: false,
             behind: Vec::new(),
@@ -2499,6 +2505,9 @@ impl<B: MixtureGpu> Part<B> {
         let scales = scales.offset(u64::from(self.lora_row.get()) * u64::from(count) * 4);
         let tmp = self.at(self.f.s.lora);
         for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
             // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
             // entry; the scales address `rows * count` f32 values.
             unsafe {
@@ -2533,9 +2542,24 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The LoRA scales of the next step.
-    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>) {
+    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>, active: Vec<bool>) {
         self.lora_step.set(lora);
+        self.lora_active = if lora.is_some() { active } else { Vec::new() };
         self.lora_row.set(0);
+    }
+
+    /// Which `(adapter, tensor)` pairs the part's device bound.
+    pub(crate) fn lora_bound_pairs(&self) -> &[(u32, String)] {
+        &self.w.lora_bound
+    }
+
+    /// Whether the adapter group `id` has any adapter active on this step.
+    pub(super) fn lora_group_active(&self, id: u32) -> bool {
+        let Some(group) = self.w.lora_groups.get(id as usize) else { return false };
+        group
+            .entries
+            .iter()
+            .any(|e| self.lora_active.get(e.adapter as usize).copied().unwrap_or(false))
     }
 
     /// [`Part::lora_add`] for the wanted rows of the output head: the scale of row `row` is
@@ -2571,6 +2595,9 @@ impl<B: MixtureGpu> Part<B> {
         };
         let tmp = self.at(self.f.s.lora);
         for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
             // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
             // entry; `record` is the step record whose picked rows name the scales.
             unsafe {
@@ -2621,6 +2648,9 @@ impl<B: MixtureGpu> Part<B> {
         }
         let scales = scales.offset(u64::from(self.lora_row.get()) * u64::from(count) * 4);
         for e in &self.w.lora_embed {
+            if !self.lora_active.get(e.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
             // SAFETY: the adapter table and the rows are on the device.
             unsafe {
                 self.kernels.lora_embed_add(

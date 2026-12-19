@@ -479,6 +479,8 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
     /// count), or `None` for a step without adapters.
     lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
+    /// The adapters with a non-zero scale on some row of the step.
+    lora_active: Vec<bool>,
     page_bytes: u64,
     /// The model's MTP block, on the device that holds it.
     mtp: Option<mtp::Mtp<B, A>>,
@@ -990,11 +992,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let places =
             Places::new(device, ram, checkpoint.bytes(), checkpoints, opts.profile.is_some())?;
         let rope = &c.attention.rope;
+        // The device weights hold the adapter slices; the part does not need the host's
+        // dequantized copies after this point.
+        let mut stored_opts = opts.clone();
+        stored_opts.lora = None;
         Ok(Self {
             index,
             n_devices: placement.n_devices(),
             split: placement.split,
-            opts: opts.clone(),
+            opts: stored_opts,
             device: device.clone(),
             kernels: kernels.clone(),
             layers,
@@ -1045,6 +1051,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             normed: Normed::No,
             batched: std::cell::Cell::new(false),
             lora_step: std::cell::Cell::new(None),
+            lora_active: Vec::new(),
             page_bytes,
             mtp,
             inbound: None,
@@ -1823,8 +1830,23 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     /// The LoRA scales of the next step: the device pointer to the per-row scales and the
     /// number of adapters each row has, or `None` for no LoRA on this step.
-    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>) {
+    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>, active: Vec<bool>) {
         self.lora_step.set(lora);
+        self.lora_active = if lora.is_some() { active } else { Vec::new() };
+    }
+
+    /// Which `(adapter, tensor)` pairs the part's device bound.
+    pub(crate) fn lora_bound_pairs(&self) -> &[(u32, String)] {
+        &self.w.lora_bound
+    }
+
+    /// Whether the adapter group `id` has any adapter active on this step.
+    pub(crate) fn lora_group_active(&self, id: u32) -> bool {
+        let Some(group) = self.w.lora_groups.get(id as usize) else { return false };
+        group
+            .entries
+            .iter()
+            .any(|e| self.lora_active.get(e.adapter as usize).copied().unwrap_or(false))
     }
 
     /// The rotary positions of the step's rows, as [`Part::set_rotary`] gave them.

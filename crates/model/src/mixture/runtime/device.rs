@@ -189,6 +189,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                         .map(|(at, count)| (step.record_on_device.offset(at as u64), count))
                 })
                 .flatten(),
+            record.lora_active(),
         );
         if rows == 0 {
             return self.enqueue_copies_alone(step);

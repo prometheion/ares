@@ -214,13 +214,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         n: u32,
     ) -> Result<(), ModelError> {
         let shape = r.shape;
-        let forms = self.forms(&[&r.out], n)?;
-        self.batched.set(forms.batched);
+        let form = self.forms(&[&r.out], n)?;
+        self.batched.set(form.batched);
         let weight = self.w.at(r.ssm_norm);
+        // An adapted output projection reads the gated norm's f32 values as its low-rank
+        // delta's input; the fused kernels write them too when this matrix is adapted.
+        let f32_out = (r.out.lora != crate::pipeline::weights::NO_LORA
+            && self.lora_group_active(r.out.lora))
+        .then_some(o);
         // SAFETY: the scratch holds either form of the widest input for the
         // most rows; the weight is in the arena.
         unsafe {
-            if forms.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
+            if form.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
                 self.layers.gated_norm_f16(
                     stream,
                     self.gate,
@@ -232,11 +237,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     shape.n_v_heads,
                     shape.head_dim,
                     self.eps,
+                    f32_out,
                 )?;
                 return Ok(());
             }
-            for (first, rows, act) in self.act_ranges(forms.batched, shape.value_dim(), n) {
+            for (first, rows, act) in self.act_ranges(form.batched, shape.value_dim(), n) {
                 let at = u64::from(first) * u64::from(shape.value_dim()) * 4;
+                let out = f32_out.map(|p| p.offset(at));
                 self.layers.gated_norm_quant(
                     stream,
                     self.gate,
@@ -247,11 +254,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     rows * shape.n_v_heads,
                     shape.head_dim,
                     self.eps,
+                    out,
                 )?;
             }
             // More heads than the fused kernel for f16 keeps: converted from
             // the copy the quantizing one left.
-            if forms.f16 {
+            if form.f16 {
                 let have = Prepared { int8: true, f16: false };
                 self.prepare(stream, o, shape.value_dim(), n, &[&r.out], have)?;
             }
@@ -511,6 +519,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let scales = scales.offset(first_row * u64::from(count) * 4);
         let tmp = self.at(self.s.lora);
         for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
             // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
             // entry's shape; the scales address `n * count` f32 values from the group's first
             // row, with the adapter's at each row.
@@ -575,6 +586,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         let tmp = self.at(self.s.lora);
         for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
             // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
             // entry's shape; `record` is the step's record whose picked rows name the scales.
             unsafe {
@@ -638,6 +652,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         let scales = scales.offset(u64::from(self.row_base) * u64::from(count) * 4);
         for e in &self.w.lora_embed {
+            if !self.lora_active.get(e.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
             // SAFETY: the adapter table and the rows are on the device; `x` holds `rows` rows
             // of `d` values.
             unsafe {

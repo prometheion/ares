@@ -5,6 +5,7 @@
 //! and in which layout) is its own (`dense/load.rs`, `mixture/load.rs`); where the bytes
 //! come from and how they are uploaded is `blocks/arena.rs`.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -38,8 +39,8 @@ pub(crate) struct Mat {
 pub(crate) const NO_LORA: u32 = u32::MAX;
 
 /// One adapter's low-rank pair on a device, for a matrix (or a slice of one) of `n_out` rows
-/// and `n_in` columns: `a` at `a` (of `rank` rows of `n_in` values) and `b` at `b` (of `n_out`
-/// rows of `rank` values).
+/// and `n_in` columns: `a` at `a` (of `rank` rows of `n_in` values) and `b` at `b` (of `rank`
+/// rows of `n_out` values, transposed for coalesced reads along the output).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoraEntry {
     pub adapter: u32,
@@ -162,6 +163,8 @@ pub(crate) struct Arena<'g> {
     pub(crate) lora: Option<Arc<LoraSet>>,
     /// Each matrix's LoRA entries, indexed by [`Mat::lora`].
     pub lora_groups: Vec<LoraGroup>,
+    /// Which `(adapter, base tensor)` pairs this arena bound.
+    pub lora_bound: HashSet<(usize, String)>,
 }
 
 impl<'g> Arena<'g> {
@@ -272,19 +275,16 @@ impl<'g> Arena<'g> {
         let mut entries = Vec::new();
         for (adapter, a_def) in set.adapters.iter().enumerate() {
             let Some(pair) = a_def.pairs.get(name) else { continue };
+            let rank = pair.rank as usize;
             let (a_slice, b_slice, n_in, n_out) = match pair.kind {
                 PairKind::Matrix => {
-                    let a = slice_lora_columns(
-                        &pair.a,
-                        pair.rank as usize,
-                        pair.n_in as usize,
-                        columns,
-                    );
-                    let b = slice_lora_rows(&pair.b, pair.rank as usize, rows);
+                    let a = slice_lora_columns(&pair.a, rank, pair.n_in as usize, columns);
+                    let rows_b = slice_lora_rows(&pair.b, rank, rows);
                     let n_in = columns
                         .map_or(pair.n_in, |c| c.iter().map(|r| r.len() as u32).sum::<u32>());
                     let n_out =
                         rows.map_or(pair.n_out, |r| r.iter().map(Range::len).sum::<usize>() as u32);
+                    let b = transpose_lora_b(&rows_b, n_out as usize, rank);
                     (a, b, n_in, n_out)
                 }
                 // A tied output head uses the embedding table's flipped pair: its stored `a`
@@ -292,7 +292,6 @@ impl<'g> Arena<'g> {
                 // (one row of rank values per embedding value) is transposed to read the hidden
                 // row.
                 PairKind::Embedding => {
-                    let rank = pair.rank as usize;
                     let n_embd = pair.n_in as usize;
                     let a = match columns {
                         None => {
@@ -319,14 +318,16 @@ impl<'g> Arena<'g> {
                             a
                         }
                     };
-                    let b = slice_lora_rows(&pair.a, rank, rows);
                     let n_in = columns
                         .map_or(pair.n_in, |c| c.iter().map(|r| r.len() as u32).sum::<u32>());
                     let n_out =
                         rows.map_or(pair.n_out, |r| r.iter().map(Range::len).sum::<usize>() as u32);
+                    let rows_b = slice_lora_rows(&pair.a, rank, rows);
+                    let b = transpose_lora_b(&rows_b, n_out as usize, rank);
                     (a, b, n_in, n_out)
                 }
             };
+            self.lora_bound.insert((adapter, name.to_owned()));
             let (a, b) = (self.floats(&a_slice), self.floats(&b_slice));
             entries.push(LoraEntry { adapter: adapter as u32, a, b, n_in, n_out, rank: pair.rank });
         }
@@ -347,11 +348,25 @@ impl<'g> Arena<'g> {
             if pair.kind != PairKind::Embedding {
                 continue;
             }
-            let (a, b) = (self.floats(&pair.a), self.floats(&pair.b));
+            let b = transpose_lora_b(&pair.b, pair.n_in as usize, pair.rank as usize);
+            self.lora_bound.insert((adapter, "token_embd.weight".to_owned()));
+            let (a, b) = (self.floats(&pair.a), self.floats(&b));
             out.push(LoraEmbed { adapter: adapter as u32, a, b, rank: pair.rank });
         }
         out
     }
+}
+
+/// The output side `B` stored transposed: `n_out` rows of `rank` values become `rank` rows of
+/// `n_out` values.
+fn transpose_lora_b(values: &[f32], n_out: usize, rank: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rank * n_out];
+    for o in 0..n_out {
+        for r in 0..rank {
+            out[r * n_out + o] = values[o * rank + r];
+        }
+    }
+    out
 }
 
 /// Rows `rows` of the `rows * row_len` f32 values `values`, range after range.
@@ -419,5 +434,8 @@ mod tests {
             slice_lora_columns(&two, 2, 4, Some(&[1..3, 2..3])),
             vec![11.0, 12.0, 12.0, 21.0, 22.0, 22.0]
         );
+        // B is stored transposed: two output rows of rank 3 become three rows of two.
+        let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(transpose_lora_b(&b, 2, 3), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
 }

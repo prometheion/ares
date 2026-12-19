@@ -415,7 +415,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
     unsafe fn lora_embed_add(
         &self,
         stream: &Stream,
-        tokens: DevicePtr,
+        record: DevicePtr,
         a: DevicePtr,
         b: DevicePtr,
         x: DevicePtr,
@@ -431,7 +431,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
             ares_vulkan::Kernels::lora_embed_add(
                 self,
                 stream,
-                vk(tokens),
+                vk(record),
                 vk(a),
                 vk(b),
                 vk(x),
@@ -1300,6 +1300,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -1314,6 +1315,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 items,
                 width,
                 eps,
+                f32_out.map(vk),
             )
         }?)
     }
@@ -1351,6 +1353,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -1366,6 +1369,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 n_heads,
                 width,
                 eps,
+                f32_out.map(vk),
             )
         }?)
     }
