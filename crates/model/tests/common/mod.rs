@@ -20,8 +20,10 @@ pub mod helpers;
 pub mod model;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ares_gguf::Gguf;
+use ares_model::qwen35::synthetic::{Shape as SyntheticShape, Synthetic};
 use ares_tokenizer::Tokenizer;
 
 #[allow(unused_imports)]
@@ -32,6 +34,42 @@ pub fn opened(path: impl AsRef<Path>) -> (Gguf, Tokenizer) {
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     (gguf, tokenizer)
+}
+
+/// The path to the served synthetic `qwen35` file of this test binary,
+/// written once, with `q4_K` matrices, the byte-level vocabulary and the
+/// printable output head (`Shape::served`).
+pub fn synthetic_qwen35_path() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ares-model-qwen35-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("served.gguf");
+        Synthetic::new(SyntheticShape::served()).write(&path).unwrap();
+        path
+    })
+    .clone()
+}
+
+/// The path to the served synthetic `qwen35` file with its next-token block
+/// in the file (`Shape::nextn = true`).
+pub fn synthetic_qwen35_nextn_path() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ares-model-qwen35-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("served-nextn.gguf");
+        let shape = SyntheticShape { nextn: true, ..SyntheticShape::served() };
+        Synthetic::new(shape).write(&path).unwrap();
+        path
+    })
+    .clone()
+}
+
+/// A deterministic prompt of `n` token ids for a synthetic `qwen35` model of
+/// `n_vocab` tokens.
+pub fn synthetic_prompt(n: usize, n_vocab: usize, seed: u64) -> Vec<u32> {
+    (0..n).map(|i| ((i * 37 + seed as usize * 11 + 5) % n_vocab) as u32).collect()
 }
 
 /// A fresh directory under the system temp dir, removed when dropped.

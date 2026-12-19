@@ -1,12 +1,14 @@
-//! The device implementation of `qwen35` as the runtime drives it: the real
-//! Qwen3.5-0.8B on one GPU, and split over two in both ways, through the
-//! device threads, the step record and the links.
+//! The device implementation of `qwen35` as the runtime drives it: the
+//! synthetic served model on one GPU by default (the real Qwen3.5-0.8B when
+//! `ARES_TEST_QWEN35_0_8B` and `ARES_TEST_QWEN35_CAPTURE` are named), and
+//! split over two in both ways, through the device threads, the step record
+//! and the links.
 //!
 //! Needs `ARES_TEST_CUDA=1` (CUDA) or `ARES_TEST_VULKAN=1` (Vulkan, one device: the splits
-//! are not built there), `ARES_TEST_QWEN35_0_8B` and `ARES_TEST_QWEN35_CAPTURE`; the split
-//! tests need two GPUs. Lines that start with `RES` are the measurements.
+//! are not built there); the split tests need two GPUs. Lines that start with
+//! `RES` are the measurements.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use ares_api::{
@@ -33,6 +35,24 @@ mod kv_env;
 fn read_ids(path: &Path) -> Vec<u32> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     text.split_whitespace().map(|t| t.parse().unwrap()).collect()
+}
+
+/// The model and the two prompts (`german`, `english`) of a placement test:
+/// the real files when both variables are set, else the synthetic served
+/// model and two prompts of its vocabulary.
+fn model_and_prompts() -> (PathBuf, Vec<u32>, Vec<u32>) {
+    if let (Some(path), Some(capture)) =
+        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    {
+        return (
+            path,
+            read_ids(&capture.join("german").join("base/prompt.tokens")),
+            read_ids(&capture.join("english").join("base/prompt.tokens")),
+        );
+    }
+    let path = common::synthetic_qwen35_path();
+    let n_vocab = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_vocab;
+    (path, common::synthetic_prompt(240, n_vocab, 1), common::synthetic_prompt(240, n_vocab, 2))
 }
 
 fn options(precision: Precision) -> Options {
@@ -88,11 +108,7 @@ fn every_placement_of_the_0_8b_agrees_with_the_reference() {
 
 fn every_placement_of_the_0_8b_agrees_with_the_reference_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let (Some(path), Some(capture)) =
-        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
+    let (path, german, english) = model_and_prompts();
     let two = D::SPLITS && D::count() >= 2;
     if !two {
         eprintln!("one GPU: the splits are not tested");
@@ -101,8 +117,7 @@ fn every_placement_of_the_0_8b_agrees_with_the_reference_on<D: TestDevice>() {
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
-    for language in ["german", "english"] {
-        let ids = read_ids(&capture.join(language).join("base/prompt.tokens"));
+    for (language, ids) in [("german", german), ("english", english)] {
         let n = ids.len();
         let mut state = SequenceState::new(&c);
         let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
@@ -312,13 +327,7 @@ fn graphs_give_the_bits_of_their_launches_on_every_placement() {
 
 fn graphs_give_the_bits_of_their_launches_on_every_placement_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let (Some(path), Some(capture)) =
-        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
-    let a = read_ids(&capture.join("german/base/prompt.tokens"));
-    let b = read_ids(&capture.join("english/base/prompt.tokens"));
+    let (path, a, b) = model_and_prompts();
     assert!(a.len() >= 80 && b.len() >= 70, "prompts of {} and {} tokens", a.len(), b.len());
     let mut placements = vec![("one device", Spread::Single, vec![0u32], Wire::F16)];
     if D::SPLITS && D::count() >= 2 {
@@ -430,9 +439,7 @@ fn the_engine_answers_alone_and_two_at_once() {
 
 fn the_engine_answers_alone_and_two_at_once_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let Some(path) = env_path("ARES_TEST_QWEN35_0_8B") else {
-        return;
-    };
+    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
     let questions = [
         "Z\u{e4}hle von eins bis zwanzig, jede Zahl als Wort in einer eigenen Zeile, und dann noch einmal.",
         "Write the line 'the quick brown fox jumps over the lazy dog' four times, numbered.",
@@ -512,9 +519,8 @@ fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines() {
 
 fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let Some(path) = env_path("ARES_TEST_QWEN35_0_8B") else {
-        return;
-    };
+    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
+    let synthetic = std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none();
     let (gguf, tokenizer) = common::opened(&path);
     let model = Arc::new(
         Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 8192)
@@ -545,7 +551,8 @@ fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on<D: TestDev
     let take = || std::mem::take(&mut *lines.lock().unwrap());
     ask(&runtime, 1, short, 96);
     let fresh = decode_recording_ms(&take()).expect("profile lines of decode steps");
-    let long = "Ein Satz \u{fc}ber das Wetter am Meer, und noch einer dazu. ".repeat(450);
+    let repeat = if synthetic { 100 } else { 450 };
+    let long = "Ein Satz \u{fc}ber das Wetter am Meer, und noch einer dazu. ".repeat(repeat);
     ask(&runtime, 2, &format!("{long}\nWie viele S\u{e4}tze sind das?"), 16);
     take();
     ask(&runtime, 3, "Count from one to forty in words, one per line.", 96);
@@ -669,9 +676,7 @@ fn every_kind_of_sampler_setting_answers_on_the_real_model() {
 
 fn every_kind_of_sampler_setting_answers_on_the_real_model_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let Some(path) = env_path("ARES_TEST_QWEN35_0_8B") else {
-        return;
-    };
+    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
     let question =
         "Write the line 'the quick brown fox jumps over the lazy dog' four times, numbered.";
     let sampled = |f: &dyn Fn(&mut Sampling)| {
@@ -897,11 +902,7 @@ fn a_row_of_a_draft_window_picks_what_it_picks_alone_on_every_placement() {
 fn a_row_of_a_draft_window_picks_what_it_picks_alone_on<D: TestDevice>() {
     use ares_cuda::CacheFormat;
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let (Some(path), Some(capture)) =
-        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
+    let (path, german, english) = model_and_prompts();
     let mut placements = vec![("one device", Spread::Single, vec![0u32])];
     if D::SPLITS && D::count() >= 2 {
         placements.push(("tensor split", Spread::Tensor(vec![0.625, 0.375]), vec![0, 1]));
@@ -923,7 +924,7 @@ fn a_row_of_a_draft_window_picks_what_it_picks_alone_on<D: TestDevice>() {
                 CacheFormat::Q4 => ("english", 340),
                 _ => ("english", 200),
             };
-            let prompt = read_ids(&capture.join(language).join("base/prompt.tokens"));
+            let prompt = if language == "german" { german.clone() } else { english.clone() };
             let opts = Options { kv: (format, format), logit_rows: 16, ..options(Precision::Fast) };
             let (gguf, tokenizer) = common::opened(&path);
             let model = Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 1024).unwrap());
@@ -972,12 +973,7 @@ fn a_scored_step_reports_the_probabilities_of_its_picks() {
 
 fn a_scored_step_reports_the_probabilities_of_its_picks_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let (Some(path), Some(capture)) =
-        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
-    let ids = read_ids(&capture.join("english").join("base/prompt.tokens"));
+    let (path, _german, ids) = model_and_prompts();
     let mut placements = vec![("one device", Spread::Single, vec![0u32], Wire::F16)];
     if D::SPLITS && D::count() >= 2 {
         let tensor = Spread::Tensor(vec![0.625, 0.375]);

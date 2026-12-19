@@ -1,13 +1,15 @@
 //! The device implementation of `qwen35` on one GPU against the CPU reference
-//! and against what llama.cpp computed, on the real Qwen3.5-0.8B.
+//! and against what llama.cpp computed. The graph, draft-window and synthetic
+//! forward tests run on the synthetic served `qwen35` model; the real-weight
+//! block and forward tests use the real Qwen3.5-0.8B when
+//! `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and `ARES_TEST_QWEN35_CAPTURE` (the
+//! capture directory of `tools/capture`) are named, and skip otherwise.
 //!
 //! Needs `ARES_TEST_CUDA=1` (on CUDA) or `ARES_TEST_VULKAN=1` (on Vulkan, with the switches
-//! of `ares_vulkan::test_devices`), `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and
-//! `ARES_TEST_QWEN35_CAPTURE` (the capture directory of `tools/capture`), and
-//! says so when it skips. `ARES_TEST_DEVICE` picks the GPU (default 0). Lines
-//! that start with `ERR` or `RES` are the measurements; they name the backend.
+//! of `ares_vulkan::test_devices`). `ARES_TEST_DEVICE` picks the GPU (default 0).
+//! Lines that start with `ERR` or `RES` are the measurements; they name the backend.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ares_cuda::{CacheFormat, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
@@ -22,6 +24,19 @@ mod common;
 fn read_ids(path: &Path) -> Vec<u32> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     text.split_whitespace().map(|t| t.parse().unwrap()).collect()
+}
+
+/// The model and a prompt of `n` ids: the real files when both variables are
+/// set, else the synthetic served model and a prompt of its vocabulary.
+fn model_and_prompt(n: usize) -> (PathBuf, Vec<u32>) {
+    if let (Some(path), Some(capture)) =
+        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    {
+        return (path, read_ids(&capture.join("english").join("base/prompt.tokens")));
+    }
+    let path = common::synthetic_qwen35_path();
+    let n_vocab = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_vocab;
+    (path, common::synthetic_prompt(n, n_vocab, 1))
 }
 
 fn read_i32(path: &Path) -> Vec<u32> {
@@ -294,15 +309,11 @@ fn forward_pass_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
 /// steps, draft windows with their commits and a wide step between them.
 #[test]
 fn steps_in_graphs_give_the_bits_of_their_launches() {
-    let (Some(device), Some(path), Some(capture)) =
-        (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
+    let Some(device) = gpu() else { return };
+    let (path, ids) = model_and_prompt(200);
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
-    let ids = read_ids(&capture.join("english/base/prompt.tokens"));
     let prompt = 60usize;
     // The layouts fixed: measured at each load, they may differ between the two harnesses.
     for (precision, layouts) in [
@@ -358,24 +369,20 @@ fn steps_in_graphs_give_the_bits_of_their_launches() {
 /// sequence goes on as if only the accepted rows had ever run.
 #[test]
 fn a_draft_window_and_its_commit_equal_the_direct_steps() {
-    let (Some(path), Some(capture)) =
-        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
+    let (path, ids) = model_and_prompt(200);
     if let Some(device) = gpu() {
-        draft_window_on(device, &path, &capture);
+        draft_window_on(device, &path, &ids);
     }
     if let Some(device) = vulkan() {
-        draft_window_on(device, &path, &capture);
+        draft_window_on(device, &path, &ids);
     }
 }
 
-fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
+fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, ids: &[u32]) {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
-    let ids = read_ids(&capture.join("german/base/prompt.tokens"));
+    let ids = ids.to_vec();
     let prompt = 60usize;
     for precision in [Precision::Exact, Precision::Fast] {
         let opts = options(precision);
@@ -426,5 +433,73 @@ fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
             Precision::Exact => 5e-3,
         };
         assert!(worst < limit && worst_state < limit, "{precision:?}: {worst} {worst_state}");
+    }
+}
+
+/// The device forward pass on the synthetic served model against its CPU
+/// reference: every row's top-1 pick, the greedy continuation and the logits
+/// of the last row, on one device, with exact and fast products and both
+/// state formats. No real model file or capture is needed.
+#[test]
+fn the_synthetic_forward_pass_agrees_with_the_reference() {
+    if let Some(device) = gpu() {
+        synthetic_forward_on(device);
+    }
+    if let Some(device) = vulkan() {
+        synthetic_forward_on(device);
+    }
+}
+
+fn synthetic_forward_on<D: GpuDevice>(device: &D) {
+    let path = common::synthetic_qwen35_path();
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let ids = common::synthetic_prompt(120, c.n_vocab, 3);
+    let reference = Reference::new(&c, &w);
+    let mut state = SequenceState::new(&c);
+    let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
+    let want: Vec<(u32, f32)> =
+        (0..ids.len()).map(|r| argmax_lead(window.logits_of(r).unwrap())).collect();
+    let last = window.logits_of(ids.len() - 1).unwrap().to_vec();
+    let mut generated = vec![want[ids.len() - 1].0];
+    while generated.len() < 24 {
+        let token = *generated.last().unwrap();
+        let next = reference.forward(&mut state, &[token], LogitRows::Last).unwrap();
+        generated.push(argmax(next.logits_of(0).unwrap()));
+    }
+    for (precision, kv) in [
+        (Precision::Exact, CacheFormat::F16),
+        (Precision::Exact, CacheFormat::Q8),
+        (Precision::Fast, CacheFormat::Q8),
+    ] {
+        for state_format in [StateFormat::F32, StateFormat::F16] {
+            if state_format == StateFormat::F16 && precision == Precision::Exact {
+                continue;
+            }
+            let opts = Options { state: state_format, kv: (kv, kv), ..options(precision) };
+            let mut harness =
+                Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
+            let (picks, got_last) = feed(&mut harness, &ids, 0, 16, true);
+            let agree = picks.iter().zip(&want).filter(|(p, r)| **p == r.0).count();
+            let e = rel_l2(&got_last, &last);
+            let tag = format!("{} {precision:?} state {state_format:?}", D::Gpu::NAME);
+            eprintln!(
+                "RES synthetic forward {tag}: top-1 {agree}/{} with the reference, last row {e:.2e}",
+                ids.len()
+            );
+            assert!(agree * 100 >= ids.len() * 90, "{tag}: top-1 {agree}/{}", ids.len());
+            assert!(e < 5e-2, "{tag}: last row {e:.2e}");
+            let mut got_gen = vec![argmax(&got_last)];
+            while got_gen.len() < 24 {
+                let token = *got_gen.last().unwrap();
+                let pos = ids.len() + got_gen.len() - 1;
+                let logits = harness.step(&direct(1, pos), &[token], &[0]).unwrap();
+                got_gen.push(argmax(&logits));
+            }
+            let same = got_gen.iter().zip(&generated).take_while(|(a, b)| a == b).count();
+            eprintln!("RES synthetic greedy {tag}: {same}/24 equal the reference");
+            assert!(same >= 18, "{tag}: greedy {same}/24");
+        }
     }
 }

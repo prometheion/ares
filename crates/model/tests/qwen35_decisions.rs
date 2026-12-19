@@ -1,11 +1,15 @@
-//! Decisions ("Jev mode") on the real `qwen35` models through the engine: a
-//! request's questions forked from their shared start, each read at the first
-//! token of its reply over its labels, must give what each question's prompt
-//! gives alone.
+//! Decisions ("Jev mode") on made-up and real `qwen35` models through the
+//! engine: a request's questions forked from their shared start, each read at
+//! the first token of its reply over its labels, must give what each
+//! question's prompt gives alone.
 //!
-//! - The 0.8B (`ARES_TEST_QWEN35_0_8B`) on one GPU: the labels' logits against
-//!   the CPU reference run on each question's whole prompt, and the chosen
-//!   option against a greedy generation of each question alone.
+//! - The synthetic served model on one GPU with byte-level labels: the
+//!   labels' logits against the CPU reference run on each question's whole
+//!   prompt.
+//! - The real 0.8B (when `ARES_TEST_QWEN35_0_8B` names it) on one GPU: the
+//!   labels' logits against the CPU reference run on each question's whole
+//!   prompt, and the chosen option against a greedy generation of each
+//!   question alone.
 //! - The 27B (`ARES_TEST_QWEN38_27B`) on two GPUs in a tensor split: the
 //!   chosen option against a greedy generation of each question alone, and the
 //!   same decision twice (the second from the prefix cache).
@@ -111,6 +115,77 @@ fn decide(runtime: &Runtime, request: DecisionRequest) -> DecisionResult {
         DecisionOutcome::Decided(result) => result,
         other => panic!("not decided: {other:?}"),
     }
+}
+
+fn decide_with(runtime: &Runtime, request: DecisionRequest, labels: &Labels) -> DecisionResult {
+    let (tx, rx) = mpsc::channel();
+    runtime.decide_with(request, DecisionSink::new(move |o| tx.send(o).unwrap()), labels).unwrap();
+    match rx.recv().unwrap() {
+        DecisionOutcome::Decided(result) => result,
+        other => panic!("not decided: {other:?}"),
+    }
+}
+
+/// A small request whose questions all read single-token labels, for the
+/// synthetic model whose byte-level tokenizer has no two-letter label tokens.
+fn small_email(id: u64) -> DecisionRequest {
+    let state = Json::Object(vec![
+        ("from".into(), string("erika@example.org")),
+        ("subject".into(), string("Zweimal abgebucht")),
+        ("body".into(), string("Bitte den doppelten Betrag zur\u{fc}ckzahlen.")),
+    ]);
+    let choice = |id: &str, instructions: &str, options: &[(&str, Option<&str>)]| Question {
+        id: id.into(),
+        instructions: string(instructions),
+        kind: QuestionKind::Choice {
+            options: options
+                .iter()
+                .map(|(key, description)| ChoiceOption {
+                    key: (*key).into(),
+                    description: description.map_or(Json::Null, string),
+                })
+                .collect(),
+        },
+    };
+    let questions = vec![
+        choice(
+            "route",
+            "Which team should handle this email?",
+            &[
+                ("billing", Some("payments, refunds, invoices")),
+                ("shipping", Some("parcels and delivery")),
+                ("technical", Some("the website and the app")),
+                ("sales", None),
+            ],
+        ),
+        Question {
+            id: "angry".into(),
+            instructions: string("Is the sender angry?"),
+            kind: QuestionKind::Noul {
+                when_true: string("the tone is upset"),
+                when_false: Json::Null,
+            },
+        },
+        Question {
+            id: "urgency".into(),
+            instructions: string("How urgent is this email?"),
+            kind: QuestionKind::Score {
+                levels: ["can wait", "this week", "today", "within the hour", "right now"]
+                    .map(string)
+                    .to_vec(),
+            },
+        },
+    ];
+    DecisionRequest { model: "q".into(), state, questions, priority: 0, id: RequestId(id) }
+}
+
+/// The labels of the synthetic byte-level vocabulary: the bytes of `A`..`Z`,
+/// the special tokens `yes` and `no`, and the bytes of `0`..`9`.
+fn synthetic_labels() -> Labels {
+    let mut singles: Vec<u32> = (b'A'..=b'Z').map(u32::from).collect();
+    singles.extend([270, 271]);
+    singles.extend((b'0'..=b'9').map(u32::from));
+    Labels { singles, pairs: Vec::new() }
 }
 
 /// The token a greedy generation of `question` alone starts its reply with.
@@ -305,6 +380,70 @@ fn the_small_model_decides_as_the_reference_reads_each_question_alone() {
     let checked = against_greedy(&runtime, &labels, &request, &result);
     eprintln!("RES {checked} of {} questions start with a label alone", request.questions.len());
 
+    eprintln!("RES counters: {:?}", runtime.snapshot().unwrap().counters);
+}
+
+#[test]
+fn the_synthetic_model_decides_as_the_reference_reads_each_question_alone() {
+    if !enabled() {
+        return;
+    }
+    let path = common::synthetic_qwen35_path();
+    let options = kv_env::with_env(Options {
+        precision: Precision::Exact,
+        max_rows: 256,
+        logit_rows: 16,
+        ..Options::default()
+    });
+    let (gguf, tokenizer) = common::opened(&path);
+    let model =
+        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 2048).unwrap());
+    let config = RuntimeConfig {
+        pages: 64,
+        cells_per_page: 128,
+        max_slots: 4,
+        cache_ram: 256 << 20,
+        ..RuntimeConfig::default()
+    };
+    let gpu = GpuConfig::new(&config, &*model);
+    let device = Device::open(0, Wait::Block).unwrap();
+    let runtime = Runtime::start_gpu(model.clone(), vec![device], config, gpu).unwrap();
+    let labels = synthetic_labels();
+    assert_eq!(labels.singles.len(), 38);
+
+    let request = small_email(1);
+    let result = decide_with(&runtime, request.clone(), &labels);
+    let again = decide_with(&runtime, small_email(2), &labels);
+    assert!(again.usage.cached_prompt_tokens > 0, "{again:?}");
+    for (a, b) in result.answers.iter().zip(&again.answers) {
+        let diff = probabilities(&a.verdict)
+            .iter()
+            .zip(probabilities(&b.verdict))
+            .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+        assert!(diff < 0.01, "{a:?} against {b:?}");
+    }
+    // The CPU reference on each question's whole prompt.
+    let gguf = ares_gguf::Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let mut worst = 0.0f64;
+    for (question, answer) in request.questions.iter().zip(&result.answers) {
+        let rendered = question.render(&labels).unwrap();
+        let prompt = model.encode(&question_prompt(&request.state, &rendered.text)).unwrap();
+        let mut state = SequenceState::new(&c);
+        let window = reference.forward(&mut state, &prompt, LogitRows::Last).unwrap();
+        let logits = window.logits_of(prompt.len() - 1).unwrap();
+        let read: Vec<f32> = rendered.tokens.iter().map(|t| logits[*t as usize]).collect();
+        let want = question.answer(&read).unwrap();
+        let (got, wanted) = (probabilities(&answer.verdict), probabilities(&want.verdict));
+        let diff = got.iter().zip(&wanted).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        worst = worst.max(diff);
+        assert!(diff < 0.03, "question {}: {got:?} against {wanted:?}", question.id);
+    }
+    eprintln!("RES synthetic decisions: largest probability difference {worst:.4}");
+    let checked = against_greedy(&runtime, &labels, &request, &result);
+    assert_eq!(checked, 0, "the synthetic model's greedy pick is not a label");
     eprintln!("RES counters: {:?}", runtime.snapshot().unwrap().counters);
 }
 

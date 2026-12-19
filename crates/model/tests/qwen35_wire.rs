@@ -1,9 +1,9 @@
 //! The conductor's bookkeeping on the real models: which drafter is worth
 //! what, and requests that wait in line.
 //!
-//! Needs GPUs (`ARES_TEST_CUDA=1`) and the models (`ARES_TEST_QWEN35_0_8B`
-//! for the small one on one device, `ARES_TEST_QWEN38_27B` for the large one
-//! on two).
+//! Needs GPUs (`ARES_TEST_CUDA=1`). The small model on one device is the
+//! synthetic served `qwen35` unless `ARES_TEST_QWEN35_0_8B` names the real
+//! 0.8B; the large one on two needs `ARES_TEST_QWEN38_27B`.
 //!
 //! The measurement of the drafters runs only when `ARES_WIRE_CASE` names
 //! one of its cases (`none`, `w4`, `w8`, `w16`): each
@@ -320,12 +320,15 @@ fn what_each_drafter_is_worth_on_the_27b() {
 /// More requests than the pool holds, on the small model: none is refused,
 /// the ones that do not fit wait in line, and each answers as it does alone
 /// (as far as a sequence does next to others: the kernels of a step of
-/// several sequences round differently from those of one).
+/// several sequences round differently from those of one). The small model is
+/// the synthetic served `qwen35` unless `ARES_TEST_QWEN35_0_8B` names the real
+/// file.
 #[test]
 fn more_requests_than_fit_wait_in_line_and_all_answer() {
-    let (true, Some(path)) = (enabled(), env_path("ARES_TEST_QWEN35_0_8B")) else {
+    if !enabled() {
         return;
-    };
+    }
+    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
     let options = Options {
         precision: Precision::Exact,
         max_rows: 64,

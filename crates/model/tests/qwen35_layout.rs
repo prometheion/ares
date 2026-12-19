@@ -4,12 +4,13 @@
 //! and the text with the model's own drafts.
 //!
 //! - `ARES_TEST_CUDA=1` alone runs the kernels' test (`ARES_TEST_DEVICE`
-//!   picks the GPU, default 0).
+//!   picks the GPU, default 0) and the model layout test on the synthetic
+//!   served model.
 //! - With `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and
 //!   `ARES_TEST_QWEN35_CAPTURE` (the capture directory of `tools/capture`)
-//!   the model is run with every matrix in the file's layout, with every
-//!   matrix that can have it in its device layout, and with the measured
-//!   choice.
+//!   the layout test runs on the real model, with every matrix in the file's
+//!   layout, with every matrix that can have it in its device layout, and
+//!   with the measured choice.
 //! - With two GPUs and `ARES_TEST_QWEN38_27B` the text with the model's own
 //!   drafts is compared with the text without, with the default products
 //!   (`ARES_TEST_DRAFT_VOCAB` names a draft vocabulary).
@@ -429,11 +430,15 @@ fn direct(n: usize, pos0: usize) -> [Segment; 1] {
 /// of 8-bit activations.
 #[test]
 fn the_0_8b_in_either_layout_matches_the_reference() {
-    let (Some(device), Some(path), Some(capture)) =
-        (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
+    let Some(device) = gpu() else { return };
+    // The real 0.8B and its capture when both are named, else the synthetic
+    // served model and prompts of its vocabulary: the layouts and the reference
+    // are exercised either way.
+    let (path, capture) =
+        match (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE")) {
+            (Some(path), Some(capture)) => (path, Some(capture)),
+            _ => (common::synthetic_qwen35_path(), None),
+        };
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -455,7 +460,10 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
 
     // Every block alone, with the hidden state and the state the reference
     // has there: one row, a window of four, and a prompt's rows.
-    let ids = read_ids(&capture.join("german/base/prompt.tokens"));
+    let ids = match &capture {
+        Some(capture) => read_ids(&capture.join("german/base/prompt.tokens")),
+        None => common::synthetic_prompt(120, c.n_vocab, 7),
+    };
     let history = 40usize;
     let mut state = SequenceState::new(&c);
     reference.forward(&mut state, &ids[..history], LogitRows::None).unwrap();
@@ -535,8 +543,20 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
     // The whole forward pass over the captured prompts, rows in steps of 16:
     // the most likely token of every row against the reference's.
     let mut totals = [(0usize, 0usize); 4];
-    for language in ["english", "german", "code"] {
-        let ids = read_ids(&capture.join(language).join("base/prompt.tokens"));
+    let prompts: Vec<(&str, Vec<u32>)> = match &capture {
+        Some(capture) => ["english", "german", "code"]
+            .into_iter()
+            .map(|language| {
+                (language, read_ids(&capture.join(language).join("base/prompt.tokens")))
+            })
+            .collect(),
+        None => ["english", "german", "code"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, language)| (language, common::synthetic_prompt(96, c.n_vocab, 20 + i as u64)))
+            .collect(),
+    };
+    for (language, ids) in prompts {
         let n = ids.len();
         let mut state = SequenceState::new(&c);
         let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
