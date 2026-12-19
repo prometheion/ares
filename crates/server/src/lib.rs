@@ -7,8 +7,8 @@
 //! [`router_over`] turns the models of a server ([`models::Models`]: the
 //! presets of a preset file, or the one model of `--model`, each loaded by
 //! its engine) into an OpenAI-compatible server: `/v1/chat/completions`, `/v1/completions` (plain and streamed), `/v1/models`,
-//! `/health` and `/metrics`, llama-server's `/props`, `/tokenize` and
-//! `/detokenize`, and the routes of router mode (`/models/load`,
+//! `/health` and `/metrics`, llama-server's `/props`, `/tokenize`,
+//! `/detokenize` and `/lora-adapters`, and the routes of router mode (`/models/load`,
 //! `/models/unload`, `/models/sse`), into a server of Anthropic's Messages API on
 //! `POST /v1/messages` and `/v1/messages/count_tokens` (the `anthropic`
 //! module: a Messages request runs as the chat request that asks the same),
@@ -62,6 +62,7 @@ mod images;
 pub mod ini;
 mod listen;
 pub mod load;
+mod lora;
 mod metrics;
 pub mod models;
 mod names;
@@ -169,6 +170,7 @@ fn routes_over(models: Arc<Models>, config: Config, stop: Stop) -> Router {
         .route("/metrics", get(metrics::metrics))
         .route("/v1/models", get(routes::models))
         .route("/props", get(props::props))
+        .route("/lora-adapters", get(lora::list).post(lora::set))
         .route("/tokenize", post(props::tokenize))
         .route("/detokenize", post(props::detokenize))
         .route("/models/load", post(routes::load_model))

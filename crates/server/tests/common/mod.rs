@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use ares_api::{
     ChatFormat, DecisionOutcome, DecisionRequest, DecisionSink, Engine, EngineError, EngineStats,
-    Event, EventSink, FinishReason, GenerateRequest, ModelCard, Prompt, RequestId, ThinkingFormat,
-    ToolFormat, Usage,
+    Event, EventSink, FinishReason, GenerateRequest, LoraAdapter, ModelCard, Prompt, RequestId,
+    ThinkingFormat, ToolFormat, Usage,
 };
 use ares_server::models::Models;
 use ares_server::options::ModelOptions;
@@ -170,6 +170,8 @@ struct Book {
     token_count: Option<usize>,
     /// How many bytes `pieces` answers together, when set.
     piece_bytes: Option<usize>,
+    /// The LoRA adapters the engine holds, with their global scales.
+    loras: Vec<LoraAdapter>,
 }
 
 /// The part of the engine its threads share with the test.
@@ -337,6 +339,11 @@ impl MockEngine {
         self.shared.book.lock().unwrap().images = true;
     }
 
+    /// Loads `adapters` as the engine's LoRA adapters, with their initial scales.
+    pub fn set_loras(&self, adapters: Vec<LoraAdapter>) {
+        self.shared.record(|book| book.loras = adapters);
+    }
+
     /// Makes `tokenize` answer `count` tokens.
     pub fn set_tokenize(&self, count: usize) {
         self.shared.record(|book| book.token_count = Some(count));
@@ -457,6 +464,39 @@ impl Engine for MockEngine {
 
     fn stats(&self) -> Option<EngineStats> {
         self.shared.book.lock().unwrap().stats
+    }
+
+    fn lora_adapters(&self) -> Vec<LoraAdapter> {
+        self.shared.book.lock().unwrap().loras.clone()
+    }
+
+    fn set_lora_adapters(&self, updates: &[(u32, f32)]) -> Result<Vec<LoraAdapter>, EngineError> {
+        let mut book = self.shared.book.lock().unwrap();
+        if book.loras.is_empty() {
+            if updates.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err(EngineError::InvalidRequest(
+                "the model has no LoRA adapters loaded (start it with --lora)".into(),
+            ));
+        }
+        let mut changed = book.loras.clone();
+        for &(id, scale) in updates {
+            let Some(slot) = changed.iter_mut().find(|a| a.id == id) else {
+                return Err(EngineError::InvalidRequest(format!(
+                    "lora-adapters: adapter id {id} does not exist; the model has {} adapter(s)",
+                    book.loras.len()
+                )));
+            };
+            if !scale.is_finite() {
+                return Err(EngineError::InvalidRequest(format!(
+                    "lora-adapters: adapter {id} has scale {scale}, which is not a finite number"
+                )));
+            }
+            slot.scale = scale;
+        }
+        book.loras = changed;
+        Ok(book.loras.clone())
     }
 
     fn failure(&self) -> Option<String> {

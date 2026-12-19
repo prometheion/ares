@@ -47,7 +47,9 @@ use ares_tokenizer::Tokenizer;
 use super::devices::{
     DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
-use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
+use super::files::{
+    MtpFiles, chat_options, drafter_files, lora_set, open_projector, read_vocabulary,
+};
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{experts_line, mixer_reads_line, products_line};
@@ -144,6 +146,8 @@ struct MixtureLoad<'a> {
 struct MixturePlan {
     config: Config,
     asked: Asked,
+    /// The LoRA adapters loaded with the model.
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
 }
 
 impl Pipeline for MixtureLoad<'_> {
@@ -167,7 +171,8 @@ impl Pipeline for MixtureLoad<'_> {
         // holds what of it.
         ares_runtime::expert_store::ExpertPool::system()
             .on_log(Arc::new(|line| tracing::info!("{line}")));
-        Ok(MixturePlan { config, asked })
+        let lora = lora_set(&self.gguf, self.options)?;
+        Ok(MixturePlan { config, asked, lora })
     }
 
     fn hold_devices(&mut self, plan: &MixturePlan) -> Result<Vec<Held>, LoadError> {
@@ -191,7 +196,7 @@ impl Pipeline for MixtureLoad<'_> {
         D::Gpu: MixtureGpu + ares_runtime::Backend,
     {
         let MixtureLoad { gguf, options, site, stop, spread, draft } = self;
-        let MixturePlan { config, asked } = plan;
+        let MixturePlan { config, asked, lora } = plan;
         let (spread, why_split, tower_at) =
             spread.expect("the devices are held before they are placed on");
         // The drafter on a device of its own (`--draft-device`), the last of those held: the
@@ -267,6 +272,7 @@ impl Pipeline for MixtureLoad<'_> {
             own_rows,
             model_context: config.n_ctx as u32,
             heap,
+            lora: lora.clone(),
         };
 
         // Context: tokens of state for all sequences together, then the rows of
@@ -910,6 +916,7 @@ impl FarBlocksMap {
 /// step in the parts' own memory.
 struct Planning<'a, B: MixtureGpu> {
     options: &'a LoadOptions,
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
     site: &'a Site,
     asked: &'a Asked,
     held: &'a [Held],
@@ -953,6 +960,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
                 mtp_window,
+                lora: self.lora.clone(),
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
