@@ -628,9 +628,9 @@ pub const OPTIONS: &[Opt] = &[
          --models-dir. The n-gram drafter takes part with them and never alone; with none the \
          server does not speculate. The length of a draft and whose it is are chosen for every \
          step from the price of a step and the acceptance measured [default: mtp where the \
-         model has an MTP block, in the file or for a model the table knows; a mixture's block \
-         is weighed at the first load and left out where it does not pay; a file whose block is \
-         older drafts with none; dflash is never a default]",
+         table's model drafts with it, or a file the table does not know carries an MTP block; \
+         a mixture's block is weighed at the first load and left out where it does not pay; a \
+         file whose block is older drafts with none; dflash is never a default]",
     )
     .heading("Drafts and steps."),
     Opt::model(

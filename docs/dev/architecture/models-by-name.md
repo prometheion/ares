@@ -162,9 +162,9 @@ drafter is the model file's block, a file the operator named, or the model's **o
   norms, gets it, and a model with other norms never does (`--drafters mtp` refuses it by name).
 - **Default.** For a model the table knows, by name or by a file whose family it matches, the
   default is `mtp` where the table says so (`Named::mtp_by_default`, true for every model of the
-  table), else none. Any file that carries an MTP block drafts with it by default too. A
-  mixture's block by default is weighed at its first load with a setup
-  ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
+  table), else none. A file of a model the table does not know that carries an MTP block drafts
+  with it by default too. A mixture's block by default is weighed at its first load with a
+  setup ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
   `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
   another block than `Named::mtp`.
 - **Setup's preset.** `ares setup` writes `drafters = none` where the field is false and no

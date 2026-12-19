@@ -37,8 +37,8 @@ block) does not speculate, and the plan says so.
 | Model | Default `--drafters` |
 | --- | --- |
 | a dense model whose file carries an MTP block | `mtp` |
-| a model the table knows, by name or by file (`Named::mtp_by_default`, [Models by name](models-by-name.md)) | `mtp`, weighed at its first load (below) |
-| a mixture whose file carries an MTP block | `mtp`, weighed at its first load (below) |
+| a model the table knows, by name or by file (`Named::mtp_by_default`, [Models by name](models-by-name.md)) | `mtp`; a mixture's block is weighed at its first load (below) |
+| a mixture the table does not know whose file carries an MTP block | `mtp`, weighed at its first load (below) |
 | a file whose block is older than the table's (`older_by_default`) | none |
 
 DFlash is never part of the default: it is fetched on first use, and is named with `--drafters

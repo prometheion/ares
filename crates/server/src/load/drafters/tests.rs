@@ -176,6 +176,30 @@ fn a_model_by_name_that_drafts_with_none_by_default_fetches_its_block_only_when_
     assert!(said.contains("MTP/mtp.gguf of someone/Model-GGUF"), "{said}");
 }
 
+/// The table decides for the models it knows: one whose entry drafts with none by default drafts
+/// with none even when its file carries an MTP block. Named with `--drafters mtp`, it takes the
+/// block in its file.
+#[test]
+fn a_known_model_that_drafts_with_none_by_default_ignores_a_block_in_its_file() {
+    let mut w = world_drafting("not-by-default-carried", false);
+    let carried = synthetic().bytes_with_mtp(EXPERTS.unwrap());
+    fs::write(&w.options.model, &carried).unwrap();
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    assert!(Full::mtp(&gguf).is_some());
+    let (found, others) = wanted(&w.options, &gguf).unwrap();
+    assert!(found.is_empty() && others.is_empty(), "{found:?}, {others:?}");
+    assert!(plan(&w.options, Mode::Decide, &STOP).unwrap().is_none());
+    w.options.drafters = Some(vec![Drafter::Mtp]);
+    assert_eq!(missing(&w.options), None, "the block is in the file");
+    let plan = plan_of(&w.options, Mode::Decide);
+    assert!(plan.weigh.is_none(), "{plan:?}");
+    assert!(
+        plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel)
+            || plan.settled == [Drafter::Mtp],
+        "{plan:?}"
+    );
+}
+
 /// A mixture's block by default is measured against the model without it at the first load with
 /// a setup, and kept or left out as that said; a block named by `--drafters` is used.
 #[test]

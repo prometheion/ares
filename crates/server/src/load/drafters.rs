@@ -15,16 +15,15 @@
 //! **Whether the MTP block of a mixture pays at all** (#184, #192). A mixture's block takes VRAM
 //! that the experts' tiers would have, and its windows read experts that may be in no tier: on
 //! some devices the model is faster without it. So where the block drafts by default (no
-//! `--drafters`; a model the table knows with `Named::mtp_by_default`, or any file that carries
-//! the block), the first load with a setup (the devices, `--vram`, `--ram`, the split, the
-//! context, the sequences and the formats of K and V) measures the model's speed with the block,
-//! without it and with it again, as a server drafts ([`acceptance::speed`]). Each measurement
-//! with the block is set against the one without ([`acceptance::Speed::pays_against`]: answers
-//! surely faster, and prompts and short answers not surely slower, or by at most 5 % where the
-//! answers gain at least four times as
-//! much). Where both say it pays it drafts, where neither does it is left
-//! out, and where they disagree the drift of the machine was larger than what the block changes,
-//! and the default stands.
+//! `--drafters`; a model the table knows with `Named::mtp_by_default`, or a file of a model the
+//! table does not know that carries the block), the first load with a setup (the devices,
+//! `--vram`, `--ram`, the split, the context, the sequences and the formats of K and V) measures
+//! the model's speed with the block, without it and with it again, as a server drafts
+//! ([`acceptance::speed`]). Each measurement with the block is set against the one without
+//! ([`acceptance::Speed::pays_against`]: answers surely faster, and prompts and short answers not
+//! surely slower, or by at most 5 % where the answers gain at least four times as much). Where
+//! both say it pays it drafts, where neither does it is left out, and where they disagree the
+//! drift of the machine was larger than what the block changes, and the default stands.
 //! The verdict is kept beside the choice of the block's file, a file per setup and build
 //! (`<model>-mtp-<source>.<hash of the setup>.pays`, which names the setup); a load with another
 //! setup, or another build of Ares, measures once for it. Named, the block is used.
@@ -268,7 +267,7 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     // is left out unless `--drafters` names it.
     let block = Full::mtp(gguf).is_some();
     let named = named_of(options, gguf);
-    let wants_block = named.is_some_and(|named| named.mtp_by_default) || block;
+    let wants_block = named.map_or(block, |named| named.mtp_by_default);
     let list = match &options.drafters {
         Some(list) => list.clone(),
         None if wants_block && older_by_default(options, gguf).is_none() => vec![Drafter::Mtp],

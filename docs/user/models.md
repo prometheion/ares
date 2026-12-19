@@ -189,10 +189,10 @@ model drafter.
 
 | Case | MTP block |
 | --- | --- |
-| A dense model file that carries a block | drafts by default |
-| A model the table knows, by name or by file | drafts by default, except a Qwen4 35B-A3B file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) |
-| A mixture without `--drafters`, by name or by file | the first load with a setup measures whether the block pays (below) |
-| A file the table does not know that carries a block | drafts by default; a mixture's block is weighed like a named model's |
+| A model the table knows, by name or by file | drafts with its block by default where the table says so, except a Qwen4 35B-A3B file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) |
+| A mixture that drafts with its block by default, by name or by file | the first load with a setup measures whether the block pays (below) |
+| A dense model file the table does not know that carries a block | drafts by default |
+| A mixture file the table does not know that carries a block | drafts by default; the block is weighed like a named model's |
 | `--drafters mtp` named | drafts; whether it pays is not measured |
 | A file without a block, whose model Ares does not know | `--drafters mtp` is refused |
 | A dense model under a layer split | drafts with the block its file carries, on the split's last card, and with no other; none is fetched |
