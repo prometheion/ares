@@ -267,6 +267,10 @@ struct Sparse {
     row: u32,
     pos: u32,
     ranges: Vec<Range<u32>>,
+    /// Planned as the row alone would be ([`Planner::sparse_alone`]).
+    alone: bool,
+    /// The tile and the entry the row reads it from instead of the table's.
+    swap: Option<(u32, u32)>,
 }
 
 /// A piece: cells in entries of one kind, as ranges.
@@ -450,6 +454,37 @@ impl Planner {
             row,
             pos,
             ranges: ranges.to_vec(),
+            alone: false,
+            swap: None,
+        });
+    }
+
+    /// As [`Planner::sparse`], for a row whose results must not depend on what else the step
+    /// holds (a decode row, a row of a draft window, a generated link): it gets the pieces it
+    /// has as the only row of a step, so the same bits. `swap` names one tile and the entry the
+    /// row reads it from instead of the table's, as in [`Planner::window`].
+    pub fn sparse_alone(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        let mut kinds = Self::kinds(entries);
+        if let Some((tile, entry)) = swap {
+            assert!((tile as usize) < kinds.len(), "tile {tile} is past the row's cells");
+            kinds[tile as usize] = entry & CONVERTED_BIT != 0;
+        }
+        self.sparse.push(Sparse {
+            table,
+            kinds,
+            row,
+            pos,
+            ranges: ranges.to_vec(),
+            alone: true,
+            swap,
         });
     }
 
@@ -631,12 +666,15 @@ impl Planner {
         work += self
             .sparse
             .iter()
+            .filter(|s| !s.alone)
             .map(|s| s.ranges.iter().map(|r| u64::from(r.end - r.start)).sum::<u64>())
             .sum::<u64>();
         let budget = u64::from((self.cfg.target_blocks / h.max(1)).max(1));
         let max_pieces = self.cfg.max_pieces;
         let pieces_for =
             |cells: u64| -> u32 { ((budget * cells / work.max(1)) as u32).clamp(1, max_pieces) };
+        // The pieces of a row that is alone in its step: all of the budget.
+        let alone_pieces = (budget as u32).clamp(1, max_pieces);
 
         // The shared prefixes: the rows of all members, in tiles of rows.
         let mut shared_pieces: Vec<usize> = vec![0; self.dense.len()];
@@ -665,8 +703,6 @@ impl Planner {
                 b.items(first.table, row0, chunk.len() as u32, &pieces, 0, true, false);
             }
         }
-        // The pieces of a row that is alone in its step: all of the budget.
-        let alone_pieces = (budget as u32).clamp(1, max_pieces);
         for d in self.dense.iter().filter(|d| d.alone) {
             // Rows share a tile while they have the same pieces, which are a function of
             // the entries a row reads, and while their vectors fit an item.
@@ -709,13 +745,12 @@ impl Planner {
         }
         for s in &self.sparse {
             let cells: u64 = s.ranges.iter().map(|r| u64::from(r.end - r.start)).sum();
-            let pieces = Self::pieces_of_ranges(
-                &s.kinds,
-                &s.ranges,
-                pieces_for(cells),
-                self.cfg.min_piece_cells,
-            );
+            let wanted = if s.alone { alone_pieces } else { pieces_for(cells) };
+            let pieces =
+                Self::pieces_of_ranges(&s.kinds, &s.ranges, wanted, self.cfg.min_piece_cells);
+            b.swap = if s.alone { s.swap } else { None };
             b.tile(s.table, s.row, 1, s.pos, pieces, false, 0);
+            b.swap = None;
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
         for (shape, mut items) in AttnShape::ALL.into_iter().zip(groups) {
@@ -1087,6 +1122,73 @@ mod tests {
             item.map(|i| i.n_rows)
         };
         assert_eq!((rows_of(30), rows_of(34), rows_of(40)), (Some(2), Some(2), Some(1)));
+    }
+
+    #[test]
+    fn a_sliding_row_alone_is_cut_as_the_row_alone_whatever_else_the_step_holds() {
+        let geo = geometry();
+        let cfg = PlanConfig::new(84, 16);
+        let width = 2048u32;
+        let (pos0, n) = (10_000u32, 8u32);
+        let entries: Vec<u32> = (0..80u32).map(|e| (300 + e) | CONVERTED_BIT).collect();
+        let other: Vec<u32> = (0..40u32).map(|e| (2000 + e) | CONVERTED_BIT).collect();
+        let mut planner = Planner::new(geo, cfg, n + 30);
+        planner.dense(80, &other, 0, 30, 4000);
+        for r in 0..n {
+            let pos = pos0 + r;
+            let range = (pos + 1).saturating_sub(width)..pos + 1;
+            planner.sparse_alone(0, &entries, 30 + r, pos, std::slice::from_ref(&range), None);
+        }
+        let together = planner.finish();
+        let mut tables = entries.clone();
+        tables.extend(&other);
+        let mut want: Vec<Want> = (0..30).map(|i| window(80, 4000 + i)).collect();
+        want.extend((0..n).map(|r| {
+            let pos = pos0 + r;
+            (0u32, pos, std::iter::once((pos + 1).saturating_sub(width)..pos + 1).collect())
+        }));
+        check(&together, &geo, &tables, &want);
+        for r in 0..n {
+            let pos = pos0 + r;
+            let first = (pos + 1).saturating_sub(width);
+            let range = first..pos + 1;
+            let mut planner = Planner::new(geo, cfg, 1);
+            planner.sparse_alone(0, &entries, 0, pos, std::slice::from_ref(&range), None);
+            let alone = planner.finish();
+            check(&alone, &geo, &entries, &[(0, pos, std::iter::once(range).collect())]);
+            assert_eq!(seen(&together, 30 + r, pos), seen(&alone, 0, pos), "row {r}");
+            assert_eq!(together.rows[(30 + r) as usize].n_slots, alone.rows[0].n_slots);
+        }
+        // An alone row gets the budget's pieces.
+        let rows: Vec<&AttnItem> = together
+            .items
+            .iter()
+            .filter(|i| i.table == 0 && i.kv_head == 0 && i.row0 == 30)
+            .collect();
+        assert!(rows.len() > 1, "the row is cut into the budget's pieces");
+    }
+
+    #[test]
+    fn a_sparse_row_alone_names_the_tile_it_reads_from_another_entry() {
+        let geo = CacheGeometry { k: CacheFormat::Q4, v: CacheFormat::Q4, ..geometry() };
+        let cfg = PlanConfig::new(84, 16);
+        let entries: Vec<u32> = (0..5u32).map(|e| 100 + e).collect();
+        let mut planner = Planner::new(geo, cfg, 1);
+        let swap = Some((1, 9 | CONVERTED_BIT));
+        planner.sparse_alone(0, &entries, 0, 600, std::slice::from_ref(&(0..601)), swap);
+        let plan = planner.finish();
+        let items: Vec<&AttnItem> = plan.items.iter().filter(|i| i.kv_head == 0).collect();
+        let cells: u32 = items.iter().map(|i| i.total).sum();
+        assert_eq!(cells, 601);
+        assert!(items.iter().all(|i| (i.swap_tile, i.swap_entry) == (2, 9 | CONVERTED_BIT)));
+        for item in items {
+            let ranges = &plan.ranges[item.ranges_off as usize..][..3 * item.n_ranges as usize];
+            let converted = item.flags & ITEM_CONVERTED != 0;
+            for r in ranges.chunks(3) {
+                let (start, end) = (r[0], r[1]);
+                assert_eq!(start >= 128 && end <= 256, converted, "{start}..{end}");
+            }
+        }
     }
 
     #[test]

@@ -936,7 +936,10 @@ impl<B: Gpu> Group<B> {
     }
 
     /// Plans the rows of a group of layers, each kind of layer with its sliding window
-    /// (`None`: the layer attends to every cell up to its own position).
+    /// (`None`: the layer attends to every cell up to its own position). A generated row or a
+    /// row of a draft window reads its newest `window` cells as a sparse row planned as it
+    /// would be alone, and from the position a tile leaves the newest cells on it reads the
+    /// tile converted ([`Group::ahead`]).
     pub(crate) fn plan_rows_with_window(
         &self,
         planner: &mut B::Planner,
@@ -955,21 +958,35 @@ impl<B: Gpu> Group<B> {
             let end = pos0 + s.n_rows;
             let need = end.div_ceil(ENTRY_CELLS) as usize;
             let entries = &self.entries(conductor)[table as usize..table as usize + need];
-            let sparse = |planner: &mut B::Planner, from: u32| {
-                for i in from..s.n_rows {
+            let sparse = |planner: &mut B::Planner,
+                          rows: Range<u32>,
+                          entries: &[u32],
+                          alone: bool,
+                          swap: Option<(u32, u32)>| {
+                for i in rows {
                     let pos = pos0 + i;
-                    let first = window_start(pos, window);
-                    planner.sparse(
-                        table,
-                        entries,
-                        s.row0 + i,
-                        pos,
-                        std::slice::from_ref(&(first..pos + 1)),
-                    );
+                    let range = window_start(pos, window)..pos + 1;
+                    let ranges = std::slice::from_ref(&range);
+                    if alone {
+                        planner.sparse_alone(table, entries, s.row0 + i, pos, ranges, swap);
+                    } else {
+                        planner.sparse(table, entries, s.row0 + i, pos, ranges);
+                    }
                 }
             };
             if !(s.direct && s.n_rows > 1) {
-                sparse(planner, 0);
+                // A decode row or a row of a draft window: planned as the row alone would
+                // be, and from the position a tile leaves the newest cells on it reads the
+                // tile converted ([`Group::ahead`]).
+                match self.ahead(s.slot).filter(|a| pos0 < a.from && a.from < end) {
+                    None => sparse(planner, 0..s.n_rows, entries, true, None),
+                    Some(a) => {
+                        let before = a.from - pos0;
+                        sparse(planner, 0..before, entries, true, None);
+                        let swap = Some((a.tile, self.converted_entry(a.page)));
+                        sparse(planner, before..s.n_rows, entries, true, swap);
+                    }
+                }
                 continue;
             }
             // A prompt segment: rows before the window starts are causal dense rows, which
@@ -988,7 +1005,7 @@ impl<B: Gpu> Group<B> {
             if entries[first_tile..].iter().all(|e| e & PAGE_ENTRY != 0) {
                 planner.sliding(table, entries, s.row0 + dense, rest, rest_pos, window);
             } else {
-                sparse(planner, dense);
+                sparse(planner, dense..s.n_rows, entries, false, None);
             }
         }
     }

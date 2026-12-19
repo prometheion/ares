@@ -1177,6 +1177,18 @@ impl crate::Planner<Cuda> for ares_cuda::Planner {
         ares_cuda::Planner::sparse(self, table, entries, row, pos, ranges)
     }
 
+    fn sparse_alone(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_cuda::Planner::sparse_alone(self, table, entries, row, pos, ranges, swap)
+    }
+
     fn sliding(
         &mut self,
         table: u32,
