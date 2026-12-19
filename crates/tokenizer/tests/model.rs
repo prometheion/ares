@@ -1,12 +1,12 @@
 //! The tokenizer of a real model against llama.cpp's results.
 //!
-//! These tests need a model file, so they run only when `ARES_TEST_QWEN35_0_8B` (a
-//! Qwen3.5 or Qwen3.8 file) or `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
+//! These tests need a model file, so they run only when `ARES_TEST_QWEN38_27B` (a
+//! Qwen3.8-27B file) or `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
 //! its file, or any file with its vocabulary) names one, for each model named, and say
 //! so otherwise:
 //!
 //! ```text
-//! ARES_TEST_QWEN35_0_8B=/path/to/Qwen3.5-0.8B-Q4_K_M.gguf \
+//! ARES_TEST_QWEN38_27B=/path/to/Qwen3.8-27B-UD-Q4_K_S.gguf \
 //!     cargo test -p ares-tokenizer --test model
 //! ```
 //!
@@ -35,7 +35,7 @@ struct Model {
 
 fn models() -> Vec<Model> {
     let named = [
-        ("ARES_TEST_QWEN35_0_8B", "qwen35", "qwen35_ids.txt"),
+        ("ARES_TEST_QWEN38_27B", "qwen35", "qwen35_ids.txt"),
         ("ARES_TEST_QWEN4_35B", "qwen4", "qwen4_ids.txt"),
     ];
     let mut found = Vec::new();
@@ -339,7 +339,7 @@ fn renders_the_prompts(gguf: &Gguf, tokenizer: &Tokenizer) {
 fn agrees_with_llama_tokenize() {
     let Some(binary) = std::env::var_os("ARES_TEST_LLAMA_TOKENIZE") else {
         eprintln!(
-            "skipped: set ARES_TEST_LLAMA_TOKENIZE=<llama-tokenize> (and ARES_TEST_QWEN35_0_8B \
+            "skipped: set ARES_TEST_LLAMA_TOKENIZE=<llama-tokenize> (and ARES_TEST_QWEN38_27B \
              or ARES_TEST_QWEN4_35B) to compare with the program"
         );
         return;

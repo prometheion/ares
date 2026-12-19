@@ -3,14 +3,10 @@
 //! their device layout, the model in either layout against the CPU reference,
 //! and the text with the model's own drafts.
 //!
-//! - `ARES_TEST_CUDA=1` alone runs the kernels' test (`ARES_TEST_DEVICE`
-//!   picks the GPU, default 0) and the model layout test on the synthetic
-//!   served model.
-//! - With `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and
-//!   `ARES_TEST_QWEN35_CAPTURE` (the capture directory of `tools/capture`)
-//!   the layout test runs on the real model, with every matrix in the file's
-//!   layout, with every matrix that can have it in its device layout, and
-//!   with the measured choice.
+//! - `ARES_TEST_CUDA=1` runs the kernels' test and the model layout test on
+//!   the synthetic served model (`ARES_TEST_DEVICE` picks the GPU, default 0),
+//!   with every matrix in the file's layout, every matrix that can have it in
+//!   its device layout, and the measured choice.
 //! - With two GPUs and `ARES_TEST_QWEN38_27B` the text with the model's own
 //!   drafts is compared with the text without, with the default products
 //!   (`ARES_TEST_DRAFT_VOCAB` names a draft vocabulary).
@@ -412,33 +408,21 @@ fn the_fused_kernels_by_form() {
     }
 }
 
-fn read_ids(path: &Path) -> Vec<u32> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    text.split_whitespace().map(|t| t.parse().unwrap()).collect()
-}
-
 fn direct(n: usize, pos0: usize) -> [Segment; 1] {
     [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: pos0 as i32, direct: true }]
 }
 
-/// The 0.8B with every matrix in the file's layout, with every matrix that
-/// can have it in its device layout, and with the measured choice, against
-/// the CPU reference: the error of every block alone, and the most likely
-/// token of every prompt row. The device layout is the exact arithmetic of
-/// f16 operands at every number of rows, so its fast products are held to the
-/// limits of the exact ones for a block; the file's layout keeps the limits
-/// of 8-bit activations.
+/// The synthetic served model with every matrix in the file's layout, with
+/// every matrix that can have it in its device layout, and with the measured
+/// choice, against the CPU reference: the error of every block alone, and the
+/// most likely token of every prompt row. The device layout is the exact
+/// arithmetic of f16 operands at every number of rows, so its fast products
+/// are held to the limits of the exact ones for a block; the file's layout
+/// keeps the limits of 8-bit activations.
 #[test]
-fn the_0_8b_in_either_layout_matches_the_reference() {
+fn the_synthetic_model_in_either_layout_matches_the_reference() {
     let Some(device) = gpu() else { return };
-    // The real 0.8B and its capture when both are named, else the synthetic
-    // served model and prompts of its vocabulary: the layouts and the reference
-    // are exercised either way.
-    let (path, capture) =
-        match (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE")) {
-            (Some(path), Some(capture)) => (path, Some(capture)),
-            _ => (common::synthetic_qwen35_path(), None),
-        };
+    let path = common::synthetic_qwen35_path();
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -460,10 +444,7 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
 
     // Every block alone, with the hidden state and the state the reference
     // has there: one row, a window of four, and a prompt's rows.
-    let ids = match &capture {
-        Some(capture) => read_ids(&capture.join("german/base/prompt.tokens")),
-        None => common::synthetic_prompt(120, c.n_vocab, 7),
-    };
+    let ids = common::synthetic_prompt(120, c.n_vocab, 7);
     let history = 40usize;
     let mut state = SequenceState::new(&c);
     reference.forward(&mut state, &ids[..history], LogitRows::None).unwrap();
@@ -483,7 +464,7 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
         );
         match layouts {
             Layouts::File => assert_eq!(report.matrices[1], 0),
-            // The embedding table lies in host memory, and the 0.8B's head, which
+            // The embedding table lies in host memory, and the tied head, which
             // is the same tensor, is a head like any other.
             Layouts::Device => assert_eq!(report.matrices[0], 0),
             Layouts::Measured { .. } => {}
@@ -543,19 +524,11 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
     // The whole forward pass over the captured prompts, rows in steps of 16:
     // the most likely token of every row against the reference's.
     let mut totals = [(0usize, 0usize); 4];
-    let prompts: Vec<(&str, Vec<u32>)> = match &capture {
-        Some(capture) => ["english", "german", "code"]
-            .into_iter()
-            .map(|language| {
-                (language, read_ids(&capture.join(language).join("base/prompt.tokens")))
-            })
-            .collect(),
-        None => ["english", "german", "code"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, language)| (language, common::synthetic_prompt(96, c.n_vocab, 20 + i as u64)))
-            .collect(),
-    };
+    let prompts: Vec<(&str, Vec<u32>)> = ["english", "german", "code"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, language)| (language, common::synthetic_prompt(96, c.n_vocab, 20 + i as u64)))
+        .collect();
     for (language, ids) in prompts {
         let n = ids.len();
         let mut state = SequenceState::new(&c);

@@ -923,8 +923,8 @@ mod tests {
 
     /// The tools of a request, the calls of an assistant message and their
     /// results come out of the chat template of a model file, when one is
-    /// named: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B` or
-    /// `ARES_TEST_FLASH_NEXT`. Reading the metadata of a file needs no GPU.
+    /// named: `ARES_TEST_QWEN38_27B`, `ARES_TEST_FLASH_NEXT` or
+    /// `ARES_TEST_QWEN4_35B`. Reading the metadata of a file needs no GPU.
     #[test]
     fn tools_calls_and_results_reach_the_template_of_a_model_file() {
         let schema = Json::object([
@@ -978,14 +978,10 @@ mod tests {
         }
     }
 
-    /// The variables that name model files: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B),
-    /// `ARES_TEST_QWEN38_27B`, `ARES_TEST_FLASH_NEXT`, `ARES_TEST_QWEN4_35B`.
-    const MODEL_FILES: [&str; 4] = [
-        "ARES_TEST_QWEN35_0_8B",
-        "ARES_TEST_QWEN38_27B",
-        "ARES_TEST_FLASH_NEXT",
-        "ARES_TEST_QWEN4_35B",
-    ];
+    /// The variables that name model files: `ARES_TEST_QWEN38_27B`,
+    /// `ARES_TEST_FLASH_NEXT`, `ARES_TEST_QWEN4_35B`.
+    const MODEL_FILES: [&str; 3] =
+        ["ARES_TEST_QWEN38_27B", "ARES_TEST_FLASH_NEXT", "ARES_TEST_QWEN4_35B"];
 
     /// The tokenizers of the model files the tests name ([`MODEL_FILES`]), with the name of
     /// the variable, and always the synthetic byte-level `qwen35` file with Qwen3.5's

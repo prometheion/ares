@@ -1,14 +1,12 @@
 //! The device implementation of `qwen35` as the runtime drives it: the
-//! synthetic served model on one GPU by default (the real Qwen3.5-0.8B when
-//! `ARES_TEST_QWEN35_0_8B` and `ARES_TEST_QWEN35_CAPTURE` are named), and
-//! split over two in both ways, through the device threads, the step record
-//! and the links.
+//! synthetic served model on one GPU, and split over two in both ways,
+//! through the device threads, the step record and the links.
 //!
 //! Needs `ARES_TEST_CUDA=1` (CUDA) or `ARES_TEST_VULKAN=1` (Vulkan, one device: the splits
 //! are not built there); the split tests need two GPUs. Lines that start with
 //! `RES` are the measurements.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 use ares_api::{
@@ -25,31 +23,16 @@ use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, TokenFilter};
 use ares_sampler::TokenMask;
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
-use common::helpers::{argmax_lead, env_path};
+use common::helpers::argmax_lead;
 
 mod common;
 
 #[path = "common/kv_env.rs"]
 mod kv_env;
 
-fn read_ids(path: &Path) -> Vec<u32> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    text.split_whitespace().map(|t| t.parse().unwrap()).collect()
-}
-
-/// The model and the two prompts (`german`, `english`) of a placement test:
-/// the real files when both variables are set, else the synthetic served
-/// model and two prompts of its vocabulary.
+/// The synthetic served model and two prompts (`german`, `english`) of its
+/// vocabulary.
 fn model_and_prompts() -> (PathBuf, Vec<u32>, Vec<u32>) {
-    if let (Some(path), Some(capture)) =
-        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    {
-        return (
-            path,
-            read_ids(&capture.join("german").join("base/prompt.tokens")),
-            read_ids(&capture.join("english").join("base/prompt.tokens")),
-        );
-    }
     let path = common::synthetic_qwen35_path();
     let n_vocab = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_vocab;
     (path, common::synthetic_prompt(240, n_vocab, 1), common::synthetic_prompt(240, n_vocab, 2))
@@ -97,16 +80,16 @@ fn run(session: &mut Session, ids: &[u32]) -> (Vec<(u32, f32)>, Vec<u32>) {
 /// CPU reference: every placement picks what the reference picks, up to near
 /// ties, and the two cards together write the text one card writes.
 #[test]
-fn every_placement_of_the_0_8b_agrees_with_the_reference() {
+fn every_placement_agrees_with_the_reference() {
     if enabled() {
-        every_placement_of_the_0_8b_agrees_with_the_reference_on::<Device>();
+        every_placement_agrees_with_the_reference_on::<Device>();
     }
     if vulkan_enabled() {
-        every_placement_of_the_0_8b_agrees_with_the_reference_on::<ares_vulkan::Device>();
+        every_placement_agrees_with_the_reference_on::<ares_vulkan::Device>();
     }
 }
 
-fn every_placement_of_the_0_8b_agrees_with_the_reference_on<D: TestDevice>() {
+fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
     let (path, german, english) = model_and_prompts();
     let two = D::SPLITS && D::count() >= 2;
@@ -425,8 +408,9 @@ fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
 }
 
 /// The whole engine: chat requests through the conductor, alone and two at
-/// once. (The 0.8B has no MTP block, so nothing is drafted: the drafts of the
-/// 27B are checked in `qwen35_mtp_runtime`.)
+/// once. (The synthetic served model has no MTP block, so nothing is drafted:
+/// the drafts of the next-token and 27B models are checked in
+/// `qwen35_mtp_runtime`.)
 #[test]
 fn the_engine_answers_alone_and_two_at_once() {
     if enabled() {
@@ -439,7 +423,7 @@ fn the_engine_answers_alone_and_two_at_once() {
 
 fn the_engine_answers_alone_and_two_at_once_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
+    let path = common::synthetic_qwen35_path();
     let questions = [
         "Z\u{e4}hle von eins bis zwanzig, jede Zahl als Wort in einer eigenen Zeile, und dann noch einmal.",
         "Write the line 'the quick brown fox jumps over the lazy dog' four times, numbered.",
@@ -505,8 +489,8 @@ fn decode_recording_ms(lines: &[String]) -> Option<f64> {
 /// engine (and left its checkpoints of recurrent state in page-locked RAM) stays near the time
 /// of a fresh engine. On an RX 9070 XT through RADV, every import of host pages cost every
 /// submission, and a step of one row took 100 ms of the host instead of 4 after a long prompt,
-/// until a restart. The 0.8B's checkpoints are smaller than the 27B's: the bound is a third
-/// more than fresh, plus 2 ms.
+/// until a restart. The synthetic model's checkpoints are smaller than the 27B's: the bound is
+/// a third more than fresh, plus 2 ms.
 #[test]
 fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines() {
     if enabled() {
@@ -519,8 +503,7 @@ fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines() {
 
 fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
-    let synthetic = std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none();
+    let path = common::synthetic_qwen35_path();
     let (gguf, tokenizer) = common::opened(&path);
     let model = Arc::new(
         Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 8192)
@@ -551,7 +534,7 @@ fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on<D: TestDev
     let take = || std::mem::take(&mut *lines.lock().unwrap());
     ask(&runtime, 1, short, 96);
     let fresh = decode_recording_ms(&take()).expect("profile lines of decode steps");
-    let repeat = if synthetic { 100 } else { 450 };
+    let repeat = 100;
     let long = "Ein Satz \u{fc}ber das Wetter am Meer, und noch einer dazu. ".repeat(repeat);
     ask(&runtime, 2, &format!("{long}\nWie viele S\u{e4}tze sind das?"), 16);
     take();
@@ -659,24 +642,24 @@ fn check_probabilities(name: &str, probs: &[TokenProbs], top: Option<usize>) {
     }
 }
 
-/// Every kind of sampler setting through the whole engine on the real model:
+/// Every kind of sampler setting through the whole engine:
 /// each answers, and the probabilities that were asked for come with it. (This
 /// model has no MTP block, so nothing is drafted; that drafts do not change
 /// the answer under these settings is checked on the 27B, in
 /// `qwen35_mtp_runtime`.)
 #[test]
-fn every_kind_of_sampler_setting_answers_on_the_real_model() {
+fn every_kind_of_sampler_setting_answers() {
     if enabled() {
-        every_kind_of_sampler_setting_answers_on_the_real_model_on::<Device>();
+        every_kind_of_sampler_setting_answers_on::<Device>();
     }
     if vulkan_enabled() {
-        every_kind_of_sampler_setting_answers_on_the_real_model_on::<ares_vulkan::Device>();
+        every_kind_of_sampler_setting_answers_on::<ares_vulkan::Device>();
     }
 }
 
-fn every_kind_of_sampler_setting_answers_on_the_real_model_on<D: TestDevice>() {
+fn every_kind_of_sampler_setting_answers_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
-    let path = env_path("ARES_TEST_QWEN35_0_8B").unwrap_or_else(common::synthetic_qwen35_path);
+    let path = common::synthetic_qwen35_path();
     let question =
         "Write the line 'the quick brown fox jumps over the lazy dog' four times, numbered.";
     let sampled = |f: &dyn Fn(&mut Sampling)| {

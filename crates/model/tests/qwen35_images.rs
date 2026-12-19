@@ -1,8 +1,8 @@
 //! An image's rows in `qwen35` on one GPU against the CPU reference: rows that
 //! are not token embeddings, copied over the gathered ones as the runtime's
 //! image stage is, at the rotary positions llama.cpp's `mtmd` gives an image
-//! and the text after it, on the synthetic byte-level `qwen35` file (or the
-//! real Qwen3.5-0.8B when `ARES_TEST_QWEN35_0_8B` names it) with made-up rows.
+//! and the text after it, on the synthetic byte-level `qwen35` file with
+//! made-up rows.
 //!
 //! Needs `ARES_TEST_CUDA=1` (or `ARES_TEST_VULKAN=1`), and says so when it
 //! skips. `ARES_TEST_DEVICE` picks the GPU (default 0).
@@ -137,11 +137,8 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     assert!(moved > 3.0 * worst, "the positions should matter: {moved} against {worst}");
 }
 
-/// The synthetic byte-level model, unless `ARES_TEST_QWEN35_0_8B` names a real file.
+/// The synthetic byte-level model.
 fn qwen35_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        return PathBuf::from(path);
-    }
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("ares-qwen35-images-{}", std::process::id()));

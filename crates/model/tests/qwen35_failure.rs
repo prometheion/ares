@@ -1,10 +1,9 @@
 //! A device that fails reaches the caller as an error that names the device
 //! and the cause, and the runtime neither hangs in its start nor in a step.
 //!
-//! The small `qwen35` model (the synthetic served file by default, the real
-//! Qwen3.5-0.8B when `ARES_TEST_QWEN35_0_8B` names it) split over two GPUs,
-//! with one part that fails on purpose ([`ares_runtime::testing::Faulty`]).
-//! The tensor split is the one
+//! The synthetic served `qwen35` model split over two GPUs, with one part
+//! that fails on purpose ([`ares_runtime::testing::Faulty`]). The tensor
+//! split is the one
 //! that can hang: its merge kernels are enqueued by one thread per device and
 //! each waits on its device for the other's flag, so a thread that fails
 //! before it has enqueued its half leaves the kernel of the other waiting for
@@ -43,10 +42,7 @@ fn model_path() -> Option<PathBuf> {
         eprintln!("skipped: the tensor split needs two devices");
         return None;
     }
-    match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        Some(path) => Some(path.into()),
-        None => Some(common::synthetic_qwen35_path()),
-    }
+    Some(common::synthetic_qwen35_path())
 }
 
 fn model(path: &PathBuf, fault: Fault) -> Faulty<Qwen35> {
@@ -285,26 +281,12 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
     let gguf = Gguf::open(&path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let options = ares_tokenizer::EncodeOptions { add_special: false, parse_special: false };
-    let synthetic = std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none();
-    // The real tokenizer has a token for " giraffe" that the good prompts do
-    // not hold; the byte-level one would spell the last letter, which they
-    // do, so the synthetic prompts carry a byte they do not have.
-    let (poison, good, texts) = if synthetic {
-        // No `g` in the two good prompts, and `giraffe` in both failed ones.
-        let poison = *tokenizer.encode("g", options).last().unwrap();
-        (
-            poison,
-            ["Count from one to ten in words.", "Name the days of the week, in order."],
-            [("Say something about a giraffe.", 0), ("Write a poem about the giraffe.", 5)],
-        )
-    } else {
-        (
-            *tokenizer.encode(" giraffe", options).last().unwrap(),
-            ["Count from one to ten in words.", "Name the days of the week, in order."],
-            [("Say something about a giraffe.", 0), ("Write a poem about the giraffe.", 5)],
-        )
-    };
-    for (text, after) in texts {
+    // No `g` in the two good prompts, and `giraffe` in both failed ones.
+    let poison = *tokenizer.encode("g", options).last().unwrap();
+    let good = ["Count from one to ten in words.", "Name the days of the week, in order."];
+    for (text, after) in
+        [("Say something about a giraffe.", 0), ("Write a poem about the giraffe.", 5)]
+    {
         let fault = Fault { device: 1, step: 0, how: Failure::Sequence { token: poison, after } };
         let runtime = start_with(&path, fault, 3).expect("the warm-up steps hold no fault");
         let alone: Vec<String> = good

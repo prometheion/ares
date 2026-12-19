@@ -6,10 +6,6 @@
 //! - The synthetic served model on one GPU with byte-level labels: the
 //!   labels' logits against the CPU reference run on each question's whole
 //!   prompt.
-//! - The real 0.8B (when `ARES_TEST_QWEN35_0_8B` names it) on one GPU: the
-//!   labels' logits against the CPU reference run on each question's whole
-//!   prompt, and the chosen option against a greedy generation of each
-//!   question alone.
 //! - The 27B (`ARES_TEST_QWEN38_27B`) on two GPUs in a tensor split: the
 //!   chosen option against a greedy generation of each question alone, and the
 //!   same decision twice (the second from the prefix cache).
@@ -293,94 +289,6 @@ fn against_greedy(
         }
     }
     checked
-}
-
-#[test]
-fn the_small_model_decides_as_the_reference_reads_each_question_alone() {
-    let (true, Some(path)) = (enabled(), env_path("ARES_TEST_QWEN35_0_8B")) else {
-        return;
-    };
-    let options = kv_env::with_env(Options {
-        precision: Precision::Exact,
-        max_rows: 256,
-        logit_rows: 16,
-        ..Options::default()
-    });
-    let (gguf, tokenizer) = common::opened(&path);
-    let model =
-        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 2048).unwrap());
-    let config = RuntimeConfig {
-        pages: 64,
-        cells_per_page: 128,
-        max_slots: 4,
-        cache_ram: 256 << 20,
-        ..RuntimeConfig::default()
-    };
-    let gpu = GpuConfig::new(&config, &*model);
-    let device = Device::open(0, Wait::Block).unwrap();
-    let runtime = Runtime::start_gpu(model.clone(), vec![device], config, gpu).unwrap();
-    let labels = runtime.labels().unwrap();
-    eprintln!("RES labels: {} pairs after Z", labels.pairs.len());
-    assert_eq!(labels.most(), 256, "Qwen's vocabulary has the two-letter labels");
-
-    let request = email(1);
-    let begun = Instant::now();
-    let result = decide(&runtime, request.clone());
-    eprintln!(
-        "RES 0.8B decision of {} questions: {:.1} ms, {} tokens ({} shared)",
-        request.questions.len(),
-        begun.elapsed().as_secs_f64() * 1e3,
-        result.usage.prompt_tokens,
-        result.prefix_tokens
-    );
-
-    // The same decision again, before anything else takes the cache's tails:
-    // its shared start from the prefix cache, the same answers.
-    let again = decide(&runtime, email(2));
-    assert!(again.usage.cached_prompt_tokens > 0, "{again:?}");
-    for (a, b) in result.answers.iter().zip(&again.answers) {
-        let diff = probabilities(&a.verdict)
-            .iter()
-            .zip(probabilities(&b.verdict))
-            .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
-        assert!(diff < 0.01, "{a:?} against {b:?}");
-    }
-    // The CPU reference on each question's whole prompt.
-    let gguf = ares_gguf::Gguf::open(&path).unwrap();
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let reference = Reference::new(&c, &w);
-    let mut worst = 0.0f64;
-    for (question, answer) in request.questions.iter().zip(&result.answers) {
-        let rendered = question.render(&labels).unwrap();
-        let prompt = model.encode(&question_prompt(&request.state, &rendered.text)).unwrap();
-        let mut state = SequenceState::new(&c);
-        let window = reference.forward(&mut state, &prompt, LogitRows::Last).unwrap();
-        let logits = window.logits_of(prompt.len() - 1).unwrap();
-        let read: Vec<f32> = rendered.tokens.iter().map(|t| logits[*t as usize]).collect();
-        let want = question.answer(&read).unwrap();
-        let (got, wanted) = (probabilities(&answer.verdict), probabilities(&want.verdict));
-        let diff = got.iter().zip(&wanted).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
-        worst = worst.max(diff);
-        eprintln!("RES question {}: reference {wanted:?}, engine {got:?}", question.id);
-        let mut sorted = wanted.clone();
-        sorted.sort_by(|a, b| b.total_cmp(a));
-        let margin = sorted[0] - sorted.get(1).copied().unwrap_or(0.0);
-        if margin > 0.05 {
-            assert_eq!(
-                chosen(question, &answer.verdict),
-                chosen(question, &want.verdict),
-                "question {}",
-                question.id
-            );
-        }
-        assert!(diff < 0.03, "question {}: {got:?} against {wanted:?}", question.id);
-    }
-    eprintln!("RES the largest difference of a probability from the reference: {worst:.4}");
-    let checked = against_greedy(&runtime, &labels, &request, &result);
-    eprintln!("RES {checked} of {} questions start with a label alone", request.questions.len());
-
-    eprintln!("RES counters: {:?}", runtime.snapshot().unwrap().counters);
 }
 
 #[test]

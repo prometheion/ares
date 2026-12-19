@@ -1,8 +1,7 @@
-//! The prefix cache on real devices, with the served `qwen35` model (the
-//! synthetic served file by default, the real Qwen3.5-0.8B when
-//! `ARES_TEST_QWEN35_0_8B` names it): a prompt that continues text the engine
-//! has computed starts from its pages and from the checkpoints of its
-//! recurrent state instead of reading everything again.
+//! The prefix cache on real devices, with the synthetic served `qwen35`
+//! model: a prompt that continues text the engine has computed starts from
+//! its pages and from the checkpoints of its recurrent state instead of
+//! reading everything again.
 //!
 //! Every test runs the same requests on two engines that differ in one thing,
 //! `Model::prefix_cache`: one has the cache and one does not. The model
@@ -25,8 +24,7 @@
 //! steps of the same sizes, in `qwen35_prefix_part.rs` and
 //! `qwen35_prefix_mtp.rs`.
 //!
-//! Needs `ARES_TEST_CUDA=1`; no model file is needed unless the real 0.8B is
-//! named. Lines that start with `RES` are measurements.
+//! Needs `ARES_TEST_CUDA=1`. Lines that start with `RES` are measurements.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,13 +68,7 @@ fn floor_locks(parts: &[u64]) -> u64 {
 const PAGE: u32 = 128;
 
 fn model_path() -> Option<PathBuf> {
-    if !common::gpu::enabled() {
-        return None;
-    }
-    match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        Some(path) => Some(path.into()),
-        None => Some(common::synthetic_qwen35_path()),
-    }
+    common::gpu::enabled().then(common::synthetic_qwen35_path)
 }
 
 /// Where the model goes.
@@ -169,7 +161,7 @@ impl Executor for Recording {
     }
 }
 
-/// An engine on the 0.8B.
+/// An engine on the served qwen35 model.
 struct Rig {
     runtime: Runtime,
     next: AtomicU64,
@@ -294,7 +286,6 @@ impl Rig {
         max_tokens: u32,
         whole: bool,
     ) -> mpsc::Receiver<Answer> {
-        let synthetic = std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none();
         let (tx, rx) = mpsc::channel();
         let text = Arc::new(Mutex::new(String::new()));
         let sink = EventSink::new(move |event| {
@@ -324,7 +315,7 @@ impl Rig {
                         ignore_eos: whole,
                         // The synthetic model writes one byte again and again;
                         // the loop guard would end a long reply at 256 tokens.
-                        repeat_run_tokens: if synthetic { Some(0) } else { None },
+                        repeat_run_tokens: Some(0),
                         ..Sampling::default()
                     },
                     max_tokens: Some(max_tokens),
@@ -357,67 +348,23 @@ fn passage(seed: u64, sentences: usize) -> String {
     passage_words(seed, sentences, 4)
 }
 
-/// A passage in one-byte words of `letters` letters, for synthetic tests that
-/// need a prompt of a particular number of pages.
+/// A passage in one-byte words of `letters` letters, for tests that need a
+/// prompt of a particular number of pages.
 fn passage_words(seed: u64, sentences: usize, letters: usize) -> String {
-    if std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none() {
-        // The synthetic file reads one byte a token; these sentences are about
-        // as many tokens as the real model's (sixteen).
-        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        let mut word = || {
-            (0..letters)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    char::from(b'a' + (state % 26) as u8)
-                })
-                .collect::<String>()
-        };
-        return (0..sentences)
-            .map(|_| format!("{} {} {}.", word(), word(), word()))
-            .collect::<Vec<_>>()
-            .join(" ");
-    }
-    const SUBJECTS: [&str; 8] = [
-        "The old harbour master",
-        "A tired courier",
-        "Our youngest engineer",
-        "The village baker",
-        "Her grandmother",
-        "That quiet clockmaker",
-        "A visiting botanist",
-        "The night watchman",
-    ];
-    const VERBS: [&str; 8] =
-        ["repaired", "counted", "remembered", "painted", "carried", "measured", "forgot", "sold"];
-    const OBJECTS: [&str; 8] = [
-        "seventeen brass lanterns",
-        "a map of the northern marshes",
-        "three crates of green apples",
-        "the broken weather vane",
-        "every letter from the south",
-        "two hundred paper boats",
-        "a cabinet full of old keys",
-        "the last train timetable",
-    ];
+    // The synthetic file reads one byte a token.
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = |n: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n as u64) as usize
+    let mut word = || {
+        (0..letters)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'a' + (state % 26) as u8)
+            })
+            .collect::<String>()
     };
     (0..sentences)
-        .map(|i| {
-            format!(
-                "{} {} {} on day {}.",
-                SUBJECTS[next(8)],
-                VERBS[next(8)],
-                OBJECTS[next(8)],
-                i * 3 + next(7)
-            )
-        })
+        .map(|_| format!("{} {} {}.", word(), word(), word()))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -457,14 +404,8 @@ fn report(what: &str, layout: Layout, answer: &Answer) {
 #[test]
 fn the_same_prompt_twice_is_answered_alike_and_the_second_time_from_the_cache() {
     let Some(path) = model_path() else { return };
-    // Six pages and a bit, so that checkpoints lie inside the prompt. With
-    // the synthetic byte vocabulary three-letter words give that length.
-    let text = if std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none() {
-        passage_words(1, 60, 3)
-    } else {
-        passage(1, 60)
-    };
-    let prompt = vec![user(copy(text))];
+    // Six pages and a bit, so that checkpoints lie inside the prompt.
+    let prompt = vec![user(copy(passage_words(1, 60, 3)))];
     for layout in layouts() {
         let cold = rig(&path, layout, false, &|_, _| {}).ask(&prompt, 40);
         let cached = rig(&path, layout, true, &|_, _| {});
@@ -599,15 +540,10 @@ fn two_equal_prompts_at_once_are_answered_alike_and_the_second_reads_what_the_fi
 #[test]
 fn requests_that_give_way_under_a_small_page_pool_come_back_from_the_cache() {
     let Some(path) = model_path() else { return };
-    // With short words of the synthetic vocabulary the prompts come to four
-    // pages with only a few cells of the fourth used, as the real ones do.
-    let short = std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none();
-    let (first, second) = if short {
-        (passage_words(5, 33, 3), passage_words(6, 33, 3))
-    } else {
-        (passage(5, 30), passage(6, 30))
-    };
-    let prompts = [vec![user(copy(first))], vec![user(copy(second))]];
+    // Three-letter words make the prompts four pages with only a few cells
+    // of the fourth used.
+    let prompts =
+        [vec![user(copy(passage_words(5, 33, 3)))], vec![user(copy(passage_words(6, 33, 3)))]];
     for layout in layouts() {
         let cold = rig(&path, layout, false, &no_drafts);
         let want: Vec<Answer> = prompts.iter().map(|p| cold.ask(p, 160)).collect();
@@ -988,13 +924,11 @@ fn a_prompt_resumes_from_ssd_on_a_machine_without_room_for_checkpoints() {
         let store = dir.clone();
         let on_ssd = move |config: &mut RuntimeConfig, _: u64| {
             config.ssd = Some(SsdConfig { min_cells: PAGE, ..SsdConfig::new(&store, 4 << 30) });
-            if std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none() {
-                // The synthetic model's checkpoint is smaller than a page of
-                // its K and V: the default budget of sixteen checkpoints is
-                // less than the pages the floor keeps, so the cache would
-                // clean ahead to the drive. Give the writer room to spare.
-                config.cache_ram = 1 << 30;
-            }
+            // The synthetic model's checkpoint is smaller than a page of its
+            // K and V: the default budget of sixteen checkpoints is less than
+            // the pages the floor keeps, so the cache would clean ahead to the
+            // drive. Give the writer room to spare.
+            config.cache_ram = 1 << 30;
         };
 
         let first = vec![user(copy(passage(11, 60)))];

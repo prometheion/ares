@@ -1,6 +1,6 @@
 //! A small made-up `qwen35` model, written as a GGUF file with `GgufBuilder`,
 //! and its weights as generated: the model the tests of the architecture,
-//! the dense pipeline and the server use instead of a real Qwen3.5-0.8B file.
+//! the dense pipeline and the server use instead of a real Qwen3.5/Qwen3.8 file.
 //!
 //! The shape defaults to eight blocks of width 64 (blocks 3 and 7 are
 //! attention), three value heads per key head, two query heads per key/value
@@ -100,7 +100,7 @@ impl Shape {
     /// The default shape with a byte-level vocabulary and Qwen3.5's chat
     /// template, sized for a server: 288 tokens (the 256 bytes, the 14 tokens
     /// of the template and 18 spare control tokens) and a context of 262 144
-    /// tokens, as the 0.8B's file says.
+    /// tokens, as the real qwen35 files say.
     pub fn byte_vocab() -> Self {
         Self { n_vocab: 288, n_ctx: 262_144, byte_vocab: true, ..Self::default() }
     }
@@ -114,7 +114,7 @@ impl Shape {
     /// The served shape the server tests run on: [`Shape::byte_vocab`] at
     /// widths every row of a `Q4_K` matrix holds (embedding 256, feed-forward
     /// 512, query and value widths 256, a head of 64 and recurrent state 64),
-    /// with its matrices in `Q4_K` as the real 0.8B's are in K-quants. About
+    /// with its matrices in `Q4_K` as the real qwen35 files are in K-quants. About
     /// 3 MiB: small enough to load in a test, and through the same weight
     /// kernels and log lines as a real model.
     pub fn served() -> Self {

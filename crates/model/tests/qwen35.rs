@@ -390,7 +390,7 @@ fn every_block_matches_an_independent_implementation() {
 
 #[test]
 fn a_model_with_the_other_head_layout_matches_too() {
-    // One value head per key head (the 0.8B), one query head per key/value head, tied embeddings.
+    // One value head per key head (a small qwen35 shape), one query head per key/value head, tied embeddings.
     let spec = Spec {
         v_heads: 2,
         n_head: 2,

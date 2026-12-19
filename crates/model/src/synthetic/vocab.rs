@@ -2,7 +2,7 @@
 //! architectures use, the control and user-defined tokens of Qwen3.5's chat
 //! template, and the template itself.
 
-/// The chat template of Qwen3.5 (the file of Qwen3.5-0.8B carries it in its
+/// The chat template of Qwen3.5 (the Qwen3.5 files carry it in their
 /// metadata), kept as a resource for synthetic byte-level models. Its hash is
 /// the name of the golden chat fixture of `crates/tokenizer/tests/golden`.
 pub(crate) const QWEN35_CHAT_TEMPLATE: &str =

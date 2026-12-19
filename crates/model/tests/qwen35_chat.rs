@@ -4,10 +4,9 @@
 //! up (`Qwen35::new`) and asked for tokens.
 //!
 //! The model is the synthetic `qwen35` file with a byte-level vocabulary and
-//! Qwen3.5's chat template (`ares_model::qwen35::synthetic`), unless
-//! `ARES_TEST_QWEN35_0_8B` names the real 0.8B file. Its template writes the
-//! thinking of an assistant turn into the prompt only after the last user
-//! message, so the tests put the reply last.
+//! Qwen3.5's chat template (`ares_model::qwen35::synthetic`). Its template
+//! writes the thinking of an assistant turn into the prompt only after the
+//! last user message, so the tests put the reply last.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -20,9 +19,6 @@ use ares_runtime::Model;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Tokenizer};
 
 fn path() -> PathBuf {
-    if let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        return PathBuf::from(path);
-    }
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen35-chat");
