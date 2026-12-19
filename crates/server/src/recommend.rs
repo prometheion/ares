@@ -449,11 +449,10 @@ pub(crate) fn recommend(
             }
         }
     }
-    let (chosen, why) = if named.architecture == ares_model::qwen35::config::ARCHITECTURE {
-        choose_dense(&quants, options)
-    } else {
-        choose_experts(&quants, machine)
-    };
+    let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
+        || named.architecture == ares_model::muse_glimmer::config::ARCHITECTURE;
+    let (chosen, why) =
+        if dense { choose_dense(&quants, options) } else { choose_experts(&quants, machine) };
     let quant = chosen.map(|at| quants[at].quant);
     Recommendation { model: named.name, title: named.title, quant, why, quants }
 }
@@ -617,6 +616,13 @@ mod tests {
         assert_eq!(qwen4.quant, Some("UD-Q6_K_XL"), "{}", qwen4.why);
         assert_eq!(qwen4.quants.len(), 23);
         assert!(view(&qwen4, "UD-IQ2_XXS").text.contains("experts: VRAM 100 %, RAM 0 %"));
+
+        // Muse Glimmer 1.5 30B is dense too: its quant is recommended by the dense rule
+        // (room for the context and the bits), not by the share of experts VRAM and RAM hold.
+        let muse = of("muse-glimmer", &machine);
+        assert!(muse.quant.is_some(), "{}", muse.why);
+        assert_eq!(muse.quants.len(), 15);
+        assert!(muse.why.contains("bits a weight"), "{}", muse.why);
     }
 
     #[test]
