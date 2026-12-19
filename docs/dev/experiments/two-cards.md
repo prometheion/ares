@@ -475,31 +475,53 @@ are asked of the drafter there.
 *Measured* on Qwen4-35B-A3B (Swift Q6_K, MTP Q8_0, q8 K/V, f16 keys, context 524288, parallel 4,
 a fresh prompt cache a session), production preset settings, with the RTX 4070 (PCIe 4.0 x16)
 and the RTX 3060 (PCIe 3.0 x4), release builds of `main` `3e13d762` (base) and
-`model/pass-overlap` (this branch), two rounds alternating, load average 4 to 6. Each session
-reads fresh prompts of 8K, 16K and 32K tokens and then six requests of 300 tokens; prompt times
-are tokens a second of the 8K, 16K and 32K prompts, decode is the mean of the three first and
-three second asks.
+`model/pass-overlap` (this branch), two rounds alternating, load average 1 to 7. Each long
+prompt session reads fresh 8K, 16K and 32K prompts and then six requests of 300 tokens; prompt
+times are tokens a second of the 8K, 16K and 32K prompts, decode is the mean of the three first
+and three second asks.
 
 | Layer split | Bounds | Slots | Prompt 8K | 16K | 32K (tok/s) | Decode, first / second (tok/s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| main, measured at load | 0/36/40 | 4300 | 1605-1630 | 2197-2203 | 2182-2189 | 60-64 / 87-94 |
-| branch, measured at load | 0/26/40 | 7188 | 1342-1357 | 2216-2224 | 2521-2528 | 50-63 / 70-88 |
+| main, measured at load | 0/36/40 | 4300 | 1605-1630 | 2197-2203 | 2182-2189 | 60-61 / 93-94 |
+| branch, measured at load | 0/36/40 | 4300 | 1631-1657 | 2346-2351 | 2380-2384 | 61-64 / 83-88 |
 | main, `--shares 0.5,0.5` | 0/20/40 | 7380-7400 | 1275-1283 | 1538-1539 | 1534-1541 | 62-64 / 82-84 |
 | branch, `--shares 0.5,0.5` | 0/20/40 | 7400 | 1278-1299 | 1692-1696 | 1718-1726 | 62-65 / 80-88 |
 
-- On the measured split the trial at load now weighs each device's stage of the wide step, and
-  keeps 0/26/40 (0/20/40: 383.9/164.5 ms a step, 0/26/40: 108.1/118.6, 0/32/40: 127.3/69.5,
-  0/36/40: 144.1/36.2): it reads a 32K prompt 15 % faster than 0/36/40 and a 16K prompt about
-  the same, but pays 17 % on 8K. The 8K prompt is 8075 tokens, one 8192-row chunk, so it has one
-  group and does not overlap; splitting its single chunk in two was measured slower (1150-1217
-  against 1342-1630) because every layer's experts are brought twice for its two groups. The
-  16K and 32K prompts have two and four chunks.
-- On the fixed 0/20/40 split the overlap reads 16K and 32K 10 and 12 % faster, with the same
-  8K (one chunk) and decode. The extra expert reads of the hand-over on that split, per prompt
-  (uploads and the wait summed over both devices): 16K 2.9k to 4.3k uploads (+50 %), wait 2.6
-  to 3.1 s; 32K 3.95k to 9.06k uploads (+129 %), wait 4.86 to 6.66 s; 8K unchanged (3.5k, 2.25
-  s). The wait is the sum of both device threads' waits, which overlap.
-- Hand-off group size: with the 8192-row chunks (one chunk a group), 0/26/40 read 16K at
-  2216-2224 and 32K at 2521-2528 tok/s; grouping two chunks (16384 rows a group) read 16K at
-  1771 and 32K at 2202 tok/s, with 2.8k and 5.6k uploads against 4.0k and 7.8k. Half the extra
-  uploads do not pay for the lost overlap: 8192 rows, one chunk a group, is kept.
+- The 8K prompt is 8075 tokens, one 8192-row chunk, so it has one group and does not overlap;
+  its time is unchanged (the spread is the cold first prompt). Splitting its single chunk in two
+  was slower in every split tried (1150-1217 against 1342-1630 tok/s), because every layer's
+  experts are brought twice for its two groups; one chunk stays one group.
+- On the 0/36/40 split the overlap reads 16K and 32K 7 and 9 % faster, with 8K and decode within
+  the spread. On the fixed 0/20/40 split it reads 16K and 32K 10 and 12 % faster.
+- The extra expert reads of the hand-over, per prompt on 0/36/40 (uploads, and the wait summed
+  over both device threads, whose waits overlap): 16K 6.44-6.50k to 10.15-10.26k uploads (+56 %),
+  wait 1.66 to 1.67-1.73 s; 32K 7.36-7.37k to 19.42-19.48k (+164 %), wait 3.05-3.07 to
+  3.56-3.59 s; 8K one chunk unchanged. On 0/20/40: 16K 2.87k to 4.32k (+50 %), wait 2.64 to
+  3.07 s; 32K 3.95k to 9.06k (+129 %), wait 4.86 to 6.66 s.
+- Hand-off group size, measured on the 0/26/40 split before the bounds trial was put back to
+  main's: with one 8192-row chunk a group, 16K read at 2216-2224 and 32K at 2521-2528 tok/s;
+  grouping two chunks (16384 rows a group) read 16K at 1771 (one group, no overlap) and 32K at
+  2202 tok/s, with 2.8k and 5.6k uploads against 4.0k and 7.8k. Halving the extra uploads does
+  not pay for the lost overlap; 8192 rows, one chunk a group, is kept.
+- *Agent turns, parallel calls.* `tools/parallel.py --scenarios agents` (two agent sessions at
+  once, a 16.6K-token system prompt and 16 tools, five turns each: a cold pair, each alone, a
+  warm pair, then prefix-cache probes) and `bench.py --suites agent` (three turns, four tools).
+  The first cold turn is 16.7K tokens (two chunks and overlaps); the following turns add only
+  5.8-6.2K tokens, one 8192-row chunk, and do not overlap.
+
+| Agents session | Cold pair wall / mean ttft / turn2 ttft (s) | Alone wall / turn2 ttft (s) | Warm pair wall / turn2 ttft (s) |
+| --- | --- | --- | --- |
+| main 0/36/40, two rounds | 35.4-41.1 / 3.77-3.79 / 6.65-6.89 | 21.0-27.2 / 3.08-5.71 | 16.1-18.9 / 5.24-5.34 |
+| branch 0/36/40, two runs | 32.5-34.2 / 3.60-3.65 / 6.41-6.42 | 20.1-22.6 / 3.07-3.10 | 17.7-21.0 / 5.05-5.22 |
+
+  `bench.py agent`'s 6179-new-token second turn read at 1983 tok/s (3.12 s) on main in the quiet
+  round and 1974-1815 tok/s (3.13-3.41 s) on the branch; the warm second ask 0.30-0.32 s. The
+  prefix-cache probes kept 138.4-138.9k of 140.4-141.3k tokens on both.
+- *Why the bounds trial was left as main's.* Plan item 6 of #412 changed the trial of the layer
+  bounds to keep the split whose longest device stage is shortest, which on this rig kept
+  0/26/40: 0/20/40 stages 383.9/164.5 ms, 0/26/40 108.1/118.6, 0/32/40 127.3/69.5, 0/36/40
+  144.1/36.2. With 0/26/40 the 16.7K and long prompts were faster, but the 6.2K agent turns,
+  which are one chunk and take the sum of the stages, fell to 1374-1403 tok/s (4.4-4.5 s), 29
+  to 42 % slower than 0/36/40, and the concurrent pair's mean ttft rose from 3.8 to 4.4 s. The
+  agent turns matter more, so the trial keeps main's whole wide step (0/36/40) and its timed
+  stage events and log line were removed.
