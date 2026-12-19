@@ -96,13 +96,6 @@ MODELS = [
     },
 ]
 
-# The small model the self-check needs.
-REFERENCE = (
-    "unsloth/Qwen3.5-0.8B-GGUF",
-    "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
-    "Qwen3.5-0.8B-Q4_K_M.gguf",
-)
-
 # ggml's types by number, as ares-core names them, and their blocks (values, bytes).
 TYPES = {
     0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20),
@@ -450,17 +443,12 @@ def main():
     args = parser.parse_args()
     written = {}
     entries = [model(entry, args.headers, written) for entry in MODELS]
-    repository, revision, path = REFERENCE
-    reference = rust_file(4, path, *files(repository, revision)[path]).lstrip()
     written["src/table/sources.rs"] = (
         "//! Written by tools/hub-table.py from what Hugging Face answered: do not edit. Every path, "
         "size\n//! and sha256 is the API's at the revision named beside it.\n\n"
         "use ares_core::GgmlType;\n\n"
         "use super::{File, Licence, Named, Norm, Quant, Single, Source, Table};\n\n"
-        "#[rustfmt::skip]\npub(super) static MODELS: &[Named] = &[\n" + "\n".join(entries) + "\n];\n\n"
-        "#[rustfmt::skip]\npub(super) static REFERENCE: Single = Single {\n"
-        f"    source: Source {{\n        repository: \"{repository}\",\n"
-        f"        revision: \"{revision}\",\n    }},\n    file: {reference},\n}};\n")
+        "#[rustfmt::skip]\npub(super) static MODELS: &[Named] = &[\n" + "\n".join(entries) + "\n];\n")
     differ = []
     for name, text in written.items():
         path = os.path.join(ROOT, name)

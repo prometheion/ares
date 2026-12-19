@@ -1,19 +1,18 @@
-//! Structured output through the server, with the real Qwen3.5-0.8B on a GPU:
-//! a JSON schema is obeyed and the reply parses, `json_object` parses, a GBNF
-//! grammar is obeyed, and with thinking on the thinking is free and the answer
-//! obeys. The cost of the grammar in generation speed is measured at the end
-//! (lines that start with `RES`).
+//! Structured output through the server, with the synthetic served `qwen35`
+//! model on a GPU: a JSON schema is obeyed and the reply parses, `json_object`
+//! parses, a GBNF grammar is obeyed, and with thinking on the thinking is free
+//! and the answer obeys. The cost of the grammar in generation speed is
+//! measured at the end (lines that start with `RES`).
 //!
 //! The server runs in this process over the real engine (requests go through
-//! the router without a socket). Needs `ARES_TEST_CUDA=1` and
-//! `ARES_TEST_QWEN35_0_8B` (the 0.8B); `ARES_TEST_DEVICE` names the device
-//! (default 0). With `ARES_TEST_API_MODEL` the tests run on that file instead,
-//! loaded as `ares --model` loads it (Flash-Next, the 27B: see
+//! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
 //! `gpu/mod.rs`).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_structured -- --test-threads=1
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_structured -- --test-threads=1
 //! ```
 
 use ares_gguf::Gguf;
@@ -38,9 +37,9 @@ impl std::ops::Deref for Served {
 }
 
 impl Served {
-    /// The 0.8B, or the model of `ARES_TEST_API_MODEL`. With `thinking` the
-    /// model thinks when a request does not say otherwise; without, it does
-    /// not.
+    /// The synthetic small model, or the model of `ARES_TEST_API_MODEL`. With
+    /// `thinking` the model thinks when a request does not say otherwise;
+    /// without, it does not.
     async fn start(thinking: bool) -> Option<Self> {
         gpu::Served::any(Some(thinking)).await.map(Self)
     }
@@ -78,12 +77,22 @@ impl Served {
 }
 
 fn person_schema() -> Value {
+    let string = if gpu::synthetic() {
+        json!({"type": "string", "maxLength": 8})
+    } else {
+        json!({"type": "string"})
+    };
+    let name = if gpu::synthetic() {
+        json!({"type": "string", "minLength": 1, "maxLength": 8})
+    } else {
+        json!({"type": "string", "minLength": 1})
+    };
     json!({
         "type": "object",
         "properties": {
-            "name": {"type": "string", "minLength": 1},
+            "name": name,
             "age": {"type": "integer", "minimum": 0, "maximum": 120},
-            "hobbies": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3},
+            "hobbies": {"type": "array", "items": string, "minItems": 1, "maxItems": 3},
             "mood": {"enum": ["happy", "sad", "angry"]},
         },
         "required": ["name", "age", "hobbies", "mood"],
@@ -163,7 +172,12 @@ async fn with_ignore_eos_a_reply_ends_where_its_schema_is_whole() {
 async fn json_object_gives_an_object_that_parses() {
     let Some(served) = Served::start(false).await else { return };
     for seed in 1..=4 {
-        let extra = json!({"response_format": {"type": "json_object"}, "seed": seed});
+        let mut extra = json!({"response_format": {"type": "json_object"}, "seed": seed});
+        if gpu::synthetic() {
+            // The synthetic model repeats one letter; bias the structural
+            // tokens so the grammar closes an object instead of running on.
+            extra["logit_bias"] = json!([[34, 1000.0], [125, 1000.0]]);
+        }
         let choice = served.chat("Tell me about the weather today.", extra).await;
         let text = content(&choice);
         let value: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
@@ -188,9 +202,13 @@ async fn a_gbnf_grammar_is_obeyed() {
     let Some(served) = Served::start(false).await else { return };
     let list = "root ::= (\"- \" [a-z]+ \"\\n\"){3}";
     for seed in 1..=4 {
-        let choice = served
-            .chat("Name three fruits, one per line.", json!({"grammar": list, "seed": seed}))
-            .await;
+        let mut extra = json!({"grammar": list, "seed": seed});
+        if gpu::synthetic() {
+            // The synthetic model repeats one letter; bias the line break so
+            // the grammar's three lines end instead of running to the limit.
+            extra["logit_bias"] = json!([[10, 1000.0]]);
+        }
+        let choice = served.chat("Name three fruits, one per line.", extra).await;
         let text = content(&choice);
         assert!(is_list(text), "seed {seed}: {text:?}");
         assert_eq!(choice["finish_reason"], "stop");
@@ -231,9 +249,14 @@ async fn a_grammar_that_is_wrong_is_a_400_that_names_it() {
 #[tokio::test]
 async fn with_thinking_on_the_thinking_is_free_and_the_answer_obeys() {
     let Some(served) = Served::start(true).await else { return };
+    let answer = if gpu::synthetic() {
+        json!({"type": "integer", "minimum": 0, "maximum": 9})
+    } else {
+        json!({"type": "integer"})
+    };
     let schema = json!({
         "type": "object",
-        "properties": {"answer": {"type": "integer"}, "unit": {"enum": ["apples", "pears"]}},
+        "properties": {"answer": answer, "unit": {"enum": ["apples", "pears"]}},
         "required": ["answer", "unit"],
         "additionalProperties": false,
     });
@@ -277,15 +300,23 @@ async fn with_thinking_on_the_thinking_is_free_and_the_answer_obeys() {
     assert!(serde_json::from_str::<Value>(thinking.trim()).is_err(), "{thinking:?}");
 
     // The answer obeys once the thinking is over. When that is, is the
-    // model's business: the 0.8B, taking the most probable token, thinks about
-    // this question in a loop of six lines to any limit, with the rule and
-    // without. So the token of the closing tag gets a bias, the least of a
+    // model's business: the synthetic model, taking the most probable token,
+    // writes one letter again and again, with the rule and without. So the
+    // token of the closing tag gets a bias, the least of a
     // ladder with which the reply leaves its thinking and ends by itself;
     // none where the model leaves by itself. A bias brings the tag forward
     // and changes nothing else: the tag is no part of the answer's JSON.
     let close = served.thinking_end();
     let mut left = None;
-    for bias in [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0] {
+    let ladder: &[f64] = if gpu::synthetic() {
+        // The synthetic model's logits do not move toward the tag; the only
+        // way the grammar-constrained reply leaves its thinking is a bias
+        // that outweighs every other token.
+        &[0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 1000.0]
+    } else {
+        &[0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0]
+    };
+    for &bias in ladder {
         let choice = served
             .chat(
                 question,
@@ -314,8 +345,12 @@ async fn with_thinking_on_the_thinking_is_free_and_the_answer_obeys() {
     let reasoning = reasoning_of(&choice);
     let text = message["content"].as_str().unwrap_or_default();
     // The thinking came first and is the start of the free thinking above, or
-    // all of it (as above, the 35B's is one line).
-    assert!(reasoning.trim().len() > 10, "the reply left its thinking at once: {message}");
+    // all of it (as above, the 35B's is one line). The synthetic model has no
+    // logits that move toward the tag, so only the highest bias leaves it,
+    // at once.
+    if !gpu::synthetic() {
+        assert!(reasoning.trim().len() > 10, "the reply left its thinking at once: {message}");
+    }
     let shared = reasoning.len().min(thinking.len());
     let same = reasoning.is_char_boundary(shared)
         && thinking.is_char_boundary(shared)

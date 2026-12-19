@@ -295,3 +295,38 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 }
+
+// ---------------------------------------------------------------------------
+// The synthetic qwen35 model file with a byte-level vocabulary and Qwen3.5's
+// chat template, so the template tests do not need a real model file.
+// ---------------------------------------------------------------------------
+
+use std::sync::OnceLock;
+
+use ares_model::qwen35::synthetic::{Shape as SyntheticShape, Synthetic};
+
+/// The path to the synthetic qwen35 file of this test binary, written once.
+pub fn synthetic_qwen35_path() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::var("CARGO_TARGET_TMPDIR")
+            .map_or_else(|_| std::env::temp_dir(), PathBuf::from);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("synthetic-qwen35-{}.gguf", std::process::id()));
+        Synthetic::new(SyntheticShape::byte_vocab()).write(&path).unwrap();
+        path
+    })
+    .clone()
+}
+
+/// The tokenizer of [`synthetic_qwen35_path`].
+pub fn synthetic_qwen35() -> Tokenizer {
+    Tokenizer::from_gguf(&Gguf::open(synthetic_qwen35_path()).unwrap()).unwrap()
+}
+
+/// The file and its tokenizer.
+pub fn synthetic_qwen35_parts() -> (Gguf, Tokenizer) {
+    let gguf = Gguf::open(synthetic_qwen35_path()).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    (gguf, tokenizer)
+}

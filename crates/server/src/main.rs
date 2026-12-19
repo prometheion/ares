@@ -206,9 +206,7 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
-    // The one client there is: what it may fetch is the 0.8B of the correctness run.
-    let hub = Some(ares_hub::Hub::hugging_face());
-    let code = match ares_server::selfcheck::run(&check, hub).await {
+    let code = match ares_server::selfcheck::run(&check).await {
         Ok(report) if report.result == "failed" => 1,
         Ok(_) => 0,
         Err(message) => {

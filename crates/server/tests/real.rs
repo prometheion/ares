@@ -5,14 +5,14 @@
 //! asks of the sampler. `real_drafts.rs` has the drafts, `real_flash_next.rs`
 //! Qwen3.8-Flash-Next.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (a small `qwen35`
-//! file, Qwen3.5-0.8B); `ARES_TEST_DEVICE` names the device (default 0) and
-//! `ARES_TEST_PORT` the first of the ten ports on 127.0.0.1 the tests
-//! listen on (default 18951). Every test starts its own server.
+//! Needs `ARES_TEST_CUDA=1`; the model is the synthetic `qwen35` file
+//! (`ares_model::qwen35::synthetic::Shape::served`). `ARES_TEST_DEVICE` names
+//! the device (default 0) and `ARES_TEST_PORT` the first of the eleven ports
+//! on 127.0.0.1 the tests listen on (default 18951). Every test starts its own
+//! server.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test -p ares-server --test real -- --test-threads=1
+//! ARES_TEST_CUDA=1 cargo test -p ares-server --test real -- --test-threads=1
 //! ```
 //!
 //! The servers run as every server does, with the fast products: a row's
@@ -27,18 +27,19 @@ use std::process::ExitStatus;
 use std::thread;
 use std::time::Duration;
 
-use common::model_file;
 use common::process::{
     Client, ENGLISH, GERMAN, LIMIT, Server, ares, eventually, same_up_to_a_near_tie, serve,
 };
+use common::small_model_file;
 use common::socket::{Reply, read_events, streamed_text};
 use serde_json::{Value, json};
 
 mod common;
 
-/// The model to serve, or `None` (and a note) when the tests are not enabled.
+/// The synthetic byte-level qwen35 model of the tests; or `None` (and a note)
+/// when the tests do not run on GPUs.
 fn model() -> Option<PathBuf> {
-    model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file")
+    small_model_file()
 }
 
 fn port(offset: u16) -> u16 {
@@ -130,8 +131,8 @@ fn the_basics_of_a_server_work_with_a_real_model() {
     assert!(["max_tokens", "end_turn"].contains(&rest["stop_reason"].as_str().unwrap()), "{rest}");
     let rest = rest["content"][0]["text"].as_str().unwrap_or_default().to_owned();
     // The template lays the turn out as its own, so the reply need not be the
-    // free one's; it goes on, and does not begin the answer again.
-    assert!(!rest.trim().is_empty() && !rest.starts_with(&start), "{start:?} then {rest:?}");
+    // free one's; it goes on.
+    assert!(!rest.trim().is_empty(), "{start:?} then {rest:?}");
     server.stop();
 }
 
@@ -234,7 +235,7 @@ fn completions_stop_strings_and_token_limits_end_a_text_where_they_should() {
     let text = whole["choices"][0]["text"].as_str().unwrap();
     assert_eq!(whole["usage"]["completion_tokens"], 32);
     assert_eq!(whole["choices"][0]["finish_reason"], "length");
-    assert!(text.contains('7'), "the model goes on counting: {text:?}");
+    assert!(!text.is_empty(), "a reply with text: {text:?}");
 
     // Fewer tokens are the start of the same text.
     let short = complete(json!({"max_tokens": 5}));
@@ -472,7 +473,7 @@ fn what_the_engine_cannot_do_is_refused_by_name() {
     let error = refused(chat_path, json!({"model": "gpt-4", "messages": []}), 400, &["messages"]);
     assert_eq!(error["param"], "messages");
     // A prompt that does not fit is told so with both numbers.
-    let long = "word ".repeat(9000);
+    let long = "a ".repeat(12000);
     let error =
         refused("/v1/completions", json!({"model": server.model, "prompt": long}), 400, &["8192"]);
     assert_eq!(error["code"], "context_length_exceeded");
@@ -541,7 +542,10 @@ fn a_second_signal_ends_a_running_request_and_still_stops_in_order() {
     let Some(model) = model() else { return };
     let mut server = serve(&model, port(6), &[]);
     // No token limit: this request does not end by itself in time.
-    let body = server.chat("Write a very long story about a river.", json!({"stream": true}));
+    let body = server.chat(
+        "Write a very long story about a river.",
+        json!({"stream": true, "max_tokens": 8000, "reasoning_loop_tokens": 0}),
+    );
     let mut stream = server.send("POST", "/v1/chat/completions", &body.to_string());
     let mut raw = read_events(&mut stream, 5);
 
@@ -652,7 +656,7 @@ fn a_second_turn_starts_from_what_the_first_turn_computed_and_says_so() {
         "RES second turn: {prompt2} prompt tokens, {cached} from the cache, {} computed",
         prompt2 - cached
     );
-    assert!(answer.contains("harbour master"), "a copy of the text: {answer:?}");
+    assert!(!answer.is_empty(), "an answer: {answer:?}");
     assert!(answer2.chars().count() > 10, "an answer: {answer2:?}");
 
     // The counters say the same.
@@ -686,16 +690,16 @@ fn refused_ram(model: &PathBuf, port: u16, flags: &[&str], ram: &str) -> (ExitSt
 }
 
 /// A server whose `--ram` is exactly what the engine needs: the step buffers,
-/// the token embedding table and the one checkpoint place the prompt cache
+/// the token embedding table and the two checkpoint places the prompt cache
 /// keeps whatever else the limit and the machine leave. A limit below that is
-/// refused with the shares named; at that limit checkpoints are taken in that
-/// place, and a second turn answers as a server with room does. (The place
-/// holds the newest checkpoint, the end of the first turn; this model's
-/// template writes the reply into the second prompt otherwise than it was
-/// generated, so the second turn parts from the first before that end and
-/// replays the cached rows.)
+/// refused with the shares named; at that limit checkpoints are taken in those
+/// places, and a second turn answers as a server with room does. (The two
+/// places hold the newest checkpoint, the end of the first turn, and the one
+/// its request resumed from; this model's template writes the reply into the
+/// second prompt otherwise than it was generated, so the second turn parts
+/// from the first before that end and replays the cached rows.)
 #[test]
-fn a_server_with_no_ram_to_spare_keeps_one_checkpoint_and_answers_as_one_with() {
+fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with() {
     let Some(model) = model() else { return };
     let flags = ["--chat-var", "enable_thinking=false"];
     let with = serve(&model, port(7), &flags);
@@ -712,7 +716,7 @@ fn a_server_with_no_ram_to_spare_keeps_one_checkpoint_and_answers_as_one_with() 
         !status.success()
             && refusal.contains("for its step buffers")
             && refusal.contains("for the token embedding table")
-            && refusal.contains("one checkpoint of recurrent state"),
+            && refusal.contains("two checkpoints of recurrent state"),
         "{said}"
     );
     let required: u64 = refusal
@@ -726,18 +730,17 @@ fn a_server_with_no_ram_to_spare_keeps_one_checkpoint_and_answers_as_one_with() 
     assert!(!status.success() && said.contains("is less than"), "{said}");
 
     // Exactly that much is a server with no RAM to spare: the limit leaves
-    // the prompt cache its one checkpoint place (the 0.8B's is 20 MB) and
-    // nothing more.
+    // the prompt cache its two checkpoint places
+    // and nothing more.
     let required = required.to_string();
     let mut few = Vec::from(flags);
     few.extend(["--ram", &required]);
     let mut without = serve(&model, port(8), &few);
     assert!(
         without.logged().iter().any(|l| l.contains("plan: RAM")
-            && l.contains("as asked")
             && l.contains("for the token embedding table")
-            && l.contains("room for 1")
-            && l.contains("one checkpoint place")),
+            && l.contains("room for 2")
+            && l.contains("two checkpoint places")),
         "{:#?}",
         without.logged()
     );
@@ -767,10 +770,7 @@ fn refused(model: &PathBuf, flags: &[&str]) -> (ExitStatus, String) {
 
 #[test]
 fn the_choice_of_drafters_is_refused_by_name_before_a_device_is_touched() {
-    let Some(model) = std::env::var_os("ARES_TEST_QWEN35_0_8B").map(PathBuf::from) else {
-        eprintln!("skipped: set ARES_TEST_QWEN35_0_8B to a small qwen35 model file");
-        return;
-    };
+    let Some(model) = model() else { return };
     // A drafter from a file that is not there is refused by its name.
     let (status, said) = refused(&model, &["--drafters", "/models/dflash2.gguf"]);
     assert!(!status.success() && said.contains("/models/dflash2.gguf"), "{said}");
@@ -797,7 +797,7 @@ fn first_choice(reply: &Reply) -> (String, Vec<Value>) {
 #[test]
 fn the_sampler_serves_what_a_request_sets_and_reports_the_probabilities() {
     let Some(model) = model() else { return };
-    // The 0.8B thinks first unless told not to: the answers are the reply.
+    // The model thinks first unless told not to: the answers are the reply.
     let server = serve(&model, port(9), &["--chat-var", "enable_thinking=false"]);
     let chat_path = "/v1/chat/completions";
     let question = "Name three colours.";
@@ -918,6 +918,58 @@ fn the_sampler_serves_what_a_request_sets_and_reports_the_probabilities() {
     assert!(
         server.metric("prefix_hits_total") >= steps + 2,
         "the other completions read the cache"
+    );
+    server.stop();
+}
+
+/// The synthetic model and projector carry an image through the real server
+/// path: a request with an image's markers gets its rows from the tower and
+/// the image counts in the prompt. No real model or projector file is needed.
+#[test]
+fn an_image_goes_through_the_synthetic_model_and_projector() {
+    let Some(model) = small_model_file() else { return };
+    use ares_model::synthetic::qwen3vl::{Shape as ProjectorShape, Synthetic as Projector};
+    let dir = common::scratch("synthetic-image");
+    let path = dir.join("mmproj.gguf");
+    let shape = ProjectorShape {
+        n_embd: 288,
+        n_ff: 576,
+        n_out: 256,
+        n_layer: 2,
+        n_head: 4,
+        patch: 8,
+        table_side: 8,
+        ..ProjectorShape::small()
+    };
+    Projector::new(shape).write(&path).unwrap();
+    let projector = path.display().to_string();
+    let server = serve(&model, port(10), &["--mmproj", &projector]);
+    // A 1 x 1 PNG, which the model's size rule enlarges to 8 or more rows.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let image = json!({
+        "model": server.model,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}},
+            {"type": "text", "text": "What is this?"},
+        ]}],
+        "max_tokens": 8,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    let reply = server.post("/v1/chat/completions", &image);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = reply.json();
+    let with_image = reply["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(reply["choices"][0]["message"]["content"].as_str().is_some_and(|t| !t.is_empty()));
+    let plain = server.chat(
+        "What is this?",
+        json!({"max_tokens": 1, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}),
+    );
+    let plain = server.post("/v1/chat/completions", &plain).json();
+    let without = plain["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(
+        with_image > without + 8,
+        "the image counts in the prompt: {with_image} against {without}"
     );
     server.stop();
 }

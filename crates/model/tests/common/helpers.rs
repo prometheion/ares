@@ -17,11 +17,6 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
     }
 }
 
-/// The real 0.8B (`ARES_TEST_QWEN35_0_8B`, Qwen3.5-0.8B-Q4_K_M.gguf).
-pub fn model_path() -> Option<PathBuf> {
-    env_path("ARES_TEST_QWEN35_0_8B")
-}
-
 /// The `f32` values of a file, as a capture writes them.
 pub fn read_f32(path: &Path) -> Vec<f32> {
     floats(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))

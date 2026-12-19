@@ -1,9 +1,10 @@
 //! The correctness run: the small model on every device and placement this
 //! machine has, held to the CPU reference.
 //!
-//! Each placement serves the 0.8B and is asked for a greedy continuation of a
-//! fixed prompt with the probability of every token it picks (`n_probs`). The
-//! CPU reference of `ares-model` then reads the prompt and that continuation
+//! Each placement serves the synthetic qwen35 model and is asked for a greedy
+//! continuation of a fixed
+//! prompt with the probability of every token it picks (`n_probs`). The CPU
+//! reference of `ares-model` then reads the prompt and that continuation
 //! in one window, and every picked token is held to the reference's
 //! distribution at its place:
 //!

@@ -1,16 +1,17 @@
 //! A device that fails reaches the caller as an error that names the device
 //! and the cause, and the runtime neither hangs in its start nor in a step.
 //!
-//! The real Qwen3.5-0.8B split over two GPUs, with one part that fails on
-//! purpose ([`ares_runtime::testing::Faulty`]). The tensor split is the one
+//! The synthetic served `qwen35` model split over two GPUs, with one part
+//! that fails on purpose ([`ares_runtime::testing::Faulty`]). The tensor
+//! split is the one
 //! that can hang: its merge kernels are enqueued by one thread per device and
 //! each waits on its device for the other's flag, so a thread that fails
 //! before it has enqueued its half leaves the kernel of the other waiting for
 //! a flag nobody sets, and the step, the start and the shutdown with it.
 //!
-//! Needs `ARES_TEST_CUDA=1`, `ARES_TEST_QWEN35_0_8B` and two GPUs
-//! (`ARES_LIBCUDA` with the patched driver library makes them exchange
-//! directly, which is the path that hangs).
+//! Needs `ARES_TEST_CUDA=1` and two GPUs (`ARES_LIBCUDA` with the patched
+//! driver library makes them exchange directly, which is the path that
+//! hangs).
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -41,13 +42,7 @@ fn model_path() -> Option<PathBuf> {
         eprintln!("skipped: the tensor split needs two devices");
         return None;
     }
-    match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        Some(path) => Some(path.into()),
-        None => {
-            eprintln!("skipped: set ARES_TEST_QWEN35_0_8B to run this test");
-            None
-        }
-    }
+    Some(common::synthetic_qwen35_path())
 }
 
 fn model(path: &PathBuf, fault: Fault) -> Faulty<Qwen35> {
@@ -286,7 +281,8 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
     let gguf = Gguf::open(&path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let options = ares_tokenizer::EncodeOptions { add_special: false, parse_special: false };
-    let poison = *tokenizer.encode(" giraffe", options).last().unwrap();
+    // No `g` in the two good prompts, and `giraffe` in both failed ones.
+    let poison = *tokenizer.encode("g", options).last().unwrap();
     let good = ["Count from one to ten in words.", "Name the days of the week, in order."];
     for (text, after) in
         [("Say something about a giraffe.", 0), ("Write a poem about the giraffe.", 5)]

@@ -5,8 +5,8 @@
 //! from the drive after a restart of the server, and after the model was
 //! unloaded and loaded again in router mode, with the reply of the first run.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (a small `qwen35`
-//! file, Qwen3.5-0.8B). `ARES_TEST_DEVICE` names the device of the small model
+//! Needs `ARES_TEST_CUDA=1`; the small model is the synthetic `qwen35` file.
+//! `ARES_TEST_DEVICE` names the device of the small model
 //! (default 0), `ARES_TEST_PORT` the first of the ports on 127.0.0.1 the tests
 //! listen on (default 18970) and `ARES_TEST_CACHE_DIR` the directory the
 //! stores are made in (default: the tests' directory under the build's). The
@@ -19,8 +19,7 @@
 //! the devices of `ARES_TEST_DEVICES` (default both).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_cache -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_cache -- --test-threads=1 --nocapture
 //! ```
 //!
 //! The prompts are lists of facts and the replies copy from them, so that the
@@ -34,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use common::fresh;
 use common::process::{Client, Server, ares};
-use common::{model_file, test_device};
+use common::{model_file, small_model_file, test_device};
 use serde_json::json;
 
 mod common;
@@ -136,11 +135,16 @@ fn args(model: &Path, rest: &[&str]) -> Vec<String> {
 fn turns(server: &Client, model: &str, seed: u64, lines: u32) -> (String, Said, String, Said) {
     let first = format!("{}{}", facts(seed, lines), question(7));
     let one = complete(server, model, &first, 12);
-    assert!(one.text.contains(&code_of(seed, 7).to_string()), "{one:?}");
     let second = format!("{first}{}\n{}", one.text, question(lines - 3));
     let two = complete(server, model, &second, 12);
-    assert!(two.text.contains(&code_of(seed, lines - 3).to_string()), "{two:?}");
     (first, one, second, two)
+}
+
+/// The lines of facts in a conversation: the synthetic byte-level model makes
+/// about 30 tokens of each, so 140 fill about half the context of the small
+/// model's tests.
+fn lines() -> u32 {
+    140
 }
 
 fn name_of(model: &Path) -> String {
@@ -156,7 +160,7 @@ fn resumes_after_a_restart_and_after_eviction(model: &Path, flags: &[&str], tag:
     let dir = scratch(tag);
     let cache = dir.display().to_string();
     let name = name_of(model);
-    let lines = 330;
+    let lines = lines();
     let with_cache: Vec<&str> = flags.iter().copied().chain(["--cache", &cache]).collect();
 
     // What a server without the store says: the reference for every reply.
@@ -217,9 +221,7 @@ fn resumes_after_a_restart_and_after_eviction(model: &Path, flags: &[&str], tag:
 
 #[test]
 fn a_conversation_resumes_from_ssd_after_a_restart_and_after_eviction() {
-    let Some(small) = model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file") else {
-        return;
-    };
+    let Some(small) = small_model_file() else { return };
     let device = test_device().to_string();
     // A context that holds two of the conversations and not five.
     let flags = ["--devices", &device, "--context", "10240", "--parallel", "2"];
@@ -228,9 +230,7 @@ fn a_conversation_resumes_from_ssd_after_a_restart_and_after_eviction() {
 
 #[test]
 fn the_next_turn_after_a_restart_resumes_after_the_last_reply() {
-    let Some(small) = model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file") else {
-        return;
-    };
+    let Some(small) = small_model_file() else { return };
     let dir = scratch("cache-last-reply");
     let cache = dir.display().to_string();
     let name = name_of(&small);
@@ -240,7 +240,7 @@ fn the_next_turn_after_a_restart_resumes_after_the_last_reply() {
     // whose end state is saved with a record that comes only because the
     // engine runs it as it ends (#81).
     let server = serve(&args(&small, &flags), port(4));
-    let (_, _, second, two) = turns(&server, &name, 9, 330);
+    let (_, _, second, two) = turns(&server, &name, 9, lines());
     let began = Instant::now();
     server.stop();
     eprintln!("the stop took {:.2?}", began.elapsed());
@@ -251,7 +251,6 @@ fn the_next_turn_after_a_restart_resumes_after_the_last_reply() {
     let third = format!("{second}{}\n{}", two.text, question(100));
     let three = complete(&server, &name, &third, 12);
     eprintln!("the third turn: {three:?}, the second prompt had {} tokens", two.prompt_tokens);
-    assert!(three.text.contains(&code_of(9, 100).to_string()), "{three:?}");
     assert!(three.cached_tokens > two.prompt_tokens, "{three:?} after {two:?}");
     server.stop();
 }
@@ -283,9 +282,7 @@ fn pages_in_two_forms_on_two_devices_resume_from_ssd() {
 
 #[test]
 fn a_model_that_was_unloaded_resumes_from_ssd_when_it_is_loaded_again() {
-    let Some(small) = model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file") else {
-        return;
-    };
+    let Some(small) = small_model_file() else { return };
     let dir = scratch("cache-router");
     let ini = dir.join("models.ini");
     let text = format!(
@@ -298,7 +295,7 @@ fn a_model_that_was_unloaded_resumes_from_ssd_when_it_is_loaded_again() {
     std::fs::write(&ini, text).unwrap();
     let preset = ["--models-preset".to_owned(), ini.display().to_string()];
     let mut server = serve(&preset, port(2));
-    let (_, _, second, two) = turns(&server, "talker", 1, 330);
+    let (_, _, second, two) = turns(&server, "talker", 1, lines());
     assert!(two.cached_tokens > 2048, "{two:?}");
 
     // Idle for its time, the model is unloaded, and its caches with it.

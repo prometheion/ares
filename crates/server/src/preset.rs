@@ -16,7 +16,7 @@
 //! load-on-startup = true
 //!
 //! [small]
-//! model = /models/Qwen3.5-0.8B-Q4_K_M.gguf
+//! model = /models/Qwen3.8-27B-UD-Q4_K_S.gguf
 //! devices = 0
 //! context = 16384
 //! ram = 2G

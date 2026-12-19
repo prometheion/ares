@@ -266,7 +266,7 @@ impl PrefixCache {
     /// places share one (`PlaceChunks`; review 1 of #198: with place 0 alone,
     /// the second place locked a chunk of up to `per_chunk` places). It is what
     /// the cache keeps as its floor; the server plans and names it (#78 review:
-    /// the plan named one place, about 19 MiB for the 0.8B split over two
+    /// the plan named one place, about 19 MiB for a small qwen35 model split over two
     /// cards, while the cache kept a chunk of three places on each, about
     /// 58 MiB).
     pub fn floor_bytes(&self) -> u64 {

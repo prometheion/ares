@@ -1,21 +1,21 @@
-//! The OpenAI Responses API through the server, with the real Qwen3.5-0.8B on
-//! a GPU: a response comes back as items, a stream put together is the
-//! response that is returned whole, a required call of a function has
-//! arguments of its schema and its output is answered, a conversation whose
-//! items are sent back (the reasoning item included) is counted and run, and
-//! the counts of the two OpenAI routes are the prompts their requests report
-//! when they run. Lines that start with `RES` say what the model did.
+//! The OpenAI Responses API through the server, with the synthetic served
+//! `qwen35` model on a GPU: a response comes back as items, a stream put
+//! together is the response that is returned whole, a required call of a
+//! function has arguments of its schema and its output is answered, a
+//! conversation whose items are sent back (the reasoning item included) is
+//! counted and run, and the counts of the two OpenAI routes are the prompts
+//! their requests report when they run. Lines that start with `RES` say what
+//! the model did.
 //!
 //! The server runs in this process over the real engine (requests go through
-//! the router without a socket). Needs `ARES_TEST_CUDA=1` and
-//! `ARES_TEST_QWEN35_0_8B` (the 0.8B); `ARES_TEST_DEVICE` names the device
-//! (default 0). With `ARES_TEST_API_MODEL` the tests run on that file instead,
-//! loaded as `ares --model` loads it (Flash-Next, the 27B: see
+//! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
 //! `gpu/mod.rs`).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_responses -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_responses -- --test-threads=1 --nocapture
 //! ```
 
 use axum::Router;
@@ -158,7 +158,7 @@ fn kinds(response: &Value) -> Vec<&str> {
 }
 
 fn weather() -> Value {
-    json!([{
+    let mut tools = json!([{
         "type": "function",
         "name": "get_weather",
         "description": "Get the current weather of a city.",
@@ -171,7 +171,11 @@ fn weather() -> Value {
             "required": ["city", "unit"],
         },
         "strict": true,
-    }])
+    }]);
+    if gpu::synthetic() {
+        tools[0]["parameters"]["properties"]["city"]["maxLength"] = json!(12);
+    }
+    tools
 }
 
 /// The count of a request, which is the input the same request reports.
@@ -194,8 +198,13 @@ async fn a_response_is_items_and_its_stream_is_the_same_response() {
     println!("RES plain: {plain}");
     assert_eq!(kinds(&plain), ["message"], "{plain}");
     let text = plain["output"][0]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Paris"), "{plain}");
-    assert_eq!(plain["status"], "completed");
+    if gpu::synthetic() {
+        assert!(!text.is_empty(), "{plain}");
+        assert!(["completed", "incomplete"].contains(&plain["status"].as_str().unwrap()));
+    } else {
+        assert!(text.contains("Paris"), "{plain}");
+        assert_eq!(plain["status"], "completed");
+    }
     assert!(plain["usage"]["output_tokens"].as_u64().unwrap() > 0);
     assert_eq!(counted(app, &body).await, plain["usage"]["input_tokens"].as_u64().unwrap());
     agree(&served, streamed(app, &body).await, plain, "plain");
@@ -303,12 +312,21 @@ async fn a_required_call_is_a_function_call_item_and_its_output_is_answered() {
     }
 
     // A schema for the text of the answer.
-    let schema = json!({
-        "type": "object",
-        "properties": {"capital": {"type": "string"}},
-        "required": ["capital"],
-        "additionalProperties": false,
-    });
+    let schema = if gpu::synthetic() {
+        json!({
+            "type": "object",
+            "properties": {"capital": {"type": "string", "maxLength": 12}},
+            "required": ["capital"],
+            "additionalProperties": false,
+        })
+    } else {
+        json!({
+            "type": "object",
+            "properties": {"capital": {"type": "string"}},
+            "required": ["capital"],
+            "additionalProperties": false,
+        })
+    };
     let format =
         json!({"type": "json_schema", "name": "capital", "strict": true, "schema": schema});
     let body = request(json!({"text": {"format": format}, "reasoning": no_thinking()}));

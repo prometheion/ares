@@ -256,7 +256,7 @@ fn values_that_do_not_describe_a_model_are_refused() {
     ];
     for (spec, what) in cases {
         let mut synth = Synth::new(Spec::default());
-        synth.spec = spec;
+        synth.shape = spec;
         let mut b = synth.metadata(None);
         for t in &synth.tensors {
             b = b.tensor_f32(&t.name, &t.dims, &t.values);
@@ -390,7 +390,7 @@ fn every_block_matches_an_independent_implementation() {
 
 #[test]
 fn a_model_with_the_other_head_layout_matches_too() {
-    // One value head per key head (the 0.8B), one query head per key/value head, tied embeddings.
+    // One value head per key head (a small qwen35 shape), one query head per key/value head, tied embeddings.
     let spec = Spec {
         v_heads: 2,
         n_head: 2,

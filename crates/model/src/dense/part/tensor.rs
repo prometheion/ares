@@ -41,7 +41,7 @@ use crate::dense::load::BlockW;
 impl Options {
     /// How partial results cross between the devices of a tensor split: as
     /// f16 where the products round anyway, exactly where they are exact.
-    /// Measured on Qwen3.5-0.8B against the CPU reference, f16 moves the
+    /// Measured on a qwen35 model against the CPU reference, f16 moves the
     /// worst logit of a pick from 3.4e-3 to 5.5e-3 with exact products and
     /// is not visible next to the 1e-2 to 4e-2 of 8-bit activations.
     pub fn wire(&self) -> Wire {

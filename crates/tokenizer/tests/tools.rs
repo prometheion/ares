@@ -1,7 +1,7 @@
 //! How the real chat templates write the calls of tools.
 //!
-//! The templates are read from the model files named by `ARES_TEST_QWEN35_0_8B`
-//! (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and
+//! The templates are read from the synthetic byte-level `qwen35` file and the
+//! model files named by `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and
 //! `ARES_TEST_FLASH_NEXT` (Qwen3.8-Flash-Next, first part); a test says so and
 //! passes when a file is not named. Reading the metadata of a file needs no GPU.
 
@@ -9,18 +9,27 @@ use ares_api::{Tool, ToolCall};
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
+mod common;
+
+const SYNTHETIC: &str = "synthetic qwen35";
 const FILES: [(&str, &str); 3] = [
-    ("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B"),
+    (SYNTHETIC, "synthetic qwen35"),
     ("ARES_TEST_QWEN38_27B", "Qwen3.8-27B"),
     ("ARES_TEST_FLASH_NEXT", "Qwen3.8-Flash-Next"),
 ];
 
 fn tokenizer_of(variable: &str, what: &str) -> Option<Tokenizer> {
-    let Some(path) = std::env::var_os(variable) else {
-        eprintln!("skipped: set {variable} to the model file of {what}");
-        return None;
-    };
-    Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap())
+    if variable == SYNTHETIC {
+        eprintln!("{what}: the synthetic byte-level qwen35 file");
+        return Some(common::synthetic_qwen35());
+    }
+    match std::env::var_os(variable) {
+        Some(path) => Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap()),
+        None => {
+            eprintln!("skipped: set {variable} to the model file of {what}");
+            None
+        }
+    }
 }
 
 /// The form all three templates write a call in.

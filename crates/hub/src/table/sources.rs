@@ -1423,17 +1423,3 @@ pub(super) static MODELS: &[Named] = &[
         types: include_str!("../../data/qwen4-35b-a3b.types"),
     },
 ];
-
-#[rustfmt::skip]
-pub(super) static REFERENCE: Single = Single {
-    source: Source {
-        repository: "unsloth/Qwen3.5-0.8B-GGUF",
-        revision: "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
-    },
-    file: File {
-        path: "Qwen3.5-0.8B-Q4_K_M.gguf",
-        bytes: 532517120,
-        sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
-        older: &[],
-    },
-};

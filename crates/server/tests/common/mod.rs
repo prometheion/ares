@@ -725,6 +725,34 @@ pub fn parse_sse(body: &str) -> Stream {
     Stream { chunks, done }
 }
 
+/// The small `qwen35` model for a suite that tests the engine or the server
+/// on a GPU: a synthetic byte-level `qwen35` file with a Qwen3.5 chat template
+/// (`ares_model::qwen35::synthetic::Shape::served`), written once into the
+/// build's test directory. `None`, and a note, unless `ARES_TEST_CUDA` enables
+/// those tests. A real model is `ARES_TEST_API_MODEL` where a suite takes it.
+pub fn small_model_file() -> Option<PathBuf> {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+        return None;
+    }
+    Some(synthetic_qwen35_path())
+}
+
+/// The synthetic byte-level `qwen35` file, written once into the build's test
+/// directory for this test process.
+pub fn synthetic_qwen35_path() -> PathBuf {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("synthetic-qwen35-{}.gguf", std::process::id()));
+        let shape = ares_model::qwen35::synthetic::Shape::served();
+        ares_model::qwen35::synthetic::Synthetic::new(shape).write(&path).unwrap();
+        path
+    })
+    .clone()
+}
+
 /// The model file `variable` names, for a test that opens GPUs: `None`, and
 /// a note of what to set, unless `ARES_TEST_CUDA` enables those tests and
 /// the variable is set.

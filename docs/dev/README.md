@@ -106,6 +106,23 @@ ARES_TEST_CUDA=1 cargo test -p ares-cuda --test gpu -- --test-threads=1
 ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 ```
 
+- **Synthetic models.** `ares-model`'s `synthetic` module (`crates/model/src/synthetic.rs`)
+  writes deterministic made-up GGUF files for every supported architecture, so the core suite
+  and the server's behavior suites need no real model:
+  - `qwen35` (`crates/model/src/qwen35/synthetic`, `Shape::default`, `Shape::byte_vocab`,
+    `Shape::served`, `Synthetic::draft_bytes`): dense recurrent and attention models, in memory,
+    with optional MTP block, tied or untied head, and a byte-level vocabulary with Qwen3.5's
+    chat template; `Shape::served` is the small `Q4_K` model the server's route suites and the
+    `qwen35` GPU placement, prefix and decision tests run on. Tests that check real-weight
+    fidelity (the 27B captures and fork comparison, the 27B decisions, the 27B draft
+    measurements) use the real 27B, Flash-Next and 35B files named by their variables.
+  - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
+    shapes, small and of realistic widths written streamed (`q4synth`).
+  - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
+  `cargo run -p ares-model --example synthetic -- OUT_DIR [kind]` writes the `qwen35` and `qwen3vl`
+  files (`f32|q8_0`, `qwen35-bytes`, `qwen35-served`, `qwen35-mtp`, `qwen3vl`); `q4synth` writes
+  the `qwen4exp` ones. `ares --self-check` generates the synthetic `qwen35` model for its
+  correctness run.
 - **Test threads.** The CUDA tests of `ares-model` take the cards one test at a time
   (`crates/model/tests/common/gpu.rs`), so they run with the default threads. The other crates'
   GPU tests need `--test-threads=1`.
@@ -125,7 +142,6 @@ variable, the same in every crate:
 
 | Variable | Model file |
 | --- | --- |
-| `ARES_TEST_QWEN35_0_8B` | Qwen3.5-0.8B (`Qwen3.5-0.8B-Q4_K_M.gguf`) |
 | `ARES_TEST_QWEN38_27B` | Qwen3.8-27B in Q4_K_S (`Qwen3.8-27B-UD-Q4_K_S.gguf`), on two cards |
 | `ARES_TEST_QWEN38_27B_IQ2` | Qwen3.8-27B in IQ2_XXS (`Qwen3.8-27B-UD-IQ2_XXS.gguf`), on one card |
 | `ARES_TEST_DRAFT_MODEL` | that IQ2_XXS file with its MTP block (`...-with-draft-block.gguf`) |
@@ -152,8 +168,7 @@ variable, the same in every crate:
 
 | Variable | What it names |
 | --- | --- |
-| `ARES_TEST_QWEN35_CAPTURE` | the directory `crates/model/tools/capture` wrote for the 0.8B; without it every test of `qwen35_device` and four of `qwen35_device_runtime` pass with nothing run |
-| `ARES_TEST_QWEN35_CAPTURE27` | the same for the 27B (`german/base`, `english/base`), for `qwen35_mtp` |
+| `ARES_TEST_QWEN35_CAPTURE27` | the directory `crates/model/tools/capture` wrote for the 27B (`german/base`, `english/base`), for the real-weight checks of `qwen35_mtp` and `qwen35_mtp_device` (their synthetic next-token model needs no capture) |
 | `ARES_TEST_QWEN35_MTP_CAPTURE` | what the fork's MTP block computed on those hidden states (`german`, `english`), for `qwen35_mtp` |
 | `ARES_TEST_Q4CAPTURE` | `crates/model/tools/q4capture` built against a llama.cpp with #33626, which `tests/qwen4_dense.rs` runs on the CPU on the made-up dense Qwen4 files |
 | `ARES_TEST_QWEN4_35B_ANSWERS` | answers an engine wrote, which `qwen4exp_35b` judges with the reference (the form is in that test) |
@@ -203,7 +218,7 @@ variable, the same in every crate:
 
 | Variable | What it sets | Default |
 | --- | --- | --- |
-| `ARES_TEST_API_MODEL` | the model the route suites (`real_tools`, `real_structured`, `real_messages`, `real_responses`, `real_systemone`, `real_webui`) run on instead of the 0.8B | the 0.8B |
+| `ARES_TEST_API_MODEL` | the real model the route suites (`real_tools`, `real_structured`, `real_messages`, `real_responses`, `real_systemone`, `real_webui`, `real_sampling`) run on instead of the synthetic served `qwen35` model: the 27B, Qwen4 35B-A3B or Qwen3.8 Flash-Next | the synthetic served `qwen35` |
 | `ARES_TEST_API_FLAGS` | the flags of that model, as `ares` reads them | `--ram 8G` |
 | `ARES_TEST_PORT` | the first port on 127.0.0.1 a suite listens on | per suite |
 | `ARES_TEST_CACHE_DIR` | where `real_cache` makes its stores | the build's test directory |
@@ -240,7 +255,7 @@ watchdog's test).
 | `crates/sched` | Step planning, admission, draft policy, the n-gram drafter |
 | `crates/weights` | Expert tiers and pruning policy |
 | `crates/runtime` | Conductor and device threads: the step loop |
-| `crates/model` | Model architectures: CPU reference and device implementation |
+| `crates/model` | Model architectures: CPU reference, device implementation, and synthetic model generators (`src/synthetic.rs`) |
 | `crates/sampler` | Sampler settings, the arithmetic every backend repeats, the CPU reference of a pick |
 | `crates/grammar` | GBNF grammars, JSON schemas and regular expressions turned into the tokens that may come next |
 | `crates/tokenizer` | Tokenizer and chat templates |

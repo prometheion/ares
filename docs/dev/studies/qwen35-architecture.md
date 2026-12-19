@@ -577,7 +577,7 @@ state of a block (all values of all rows, L2).
 
 ### 8.1 Exactness: the made-up model
 
-A model with f32 weights (`Spec::default()` of `tests/common`, written by
+A model with f32 weights (`Shape::default()` of `ares_model::qwen35::synthetic`, written by
 `examples/synthetic`): eight blocks of width 64, three value heads per key head,
 two query heads per key/value head, partial rotary with sections [3, 3, 2, 0], an own
 output head, 48 prompt tokens and 40 generated. llama.cpp quantizes no activation on f32

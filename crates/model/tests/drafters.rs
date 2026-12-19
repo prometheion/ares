@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use ares_core::GgmlType;
-use ares_gguf::{Gguf, GgufBuilder};
+use ares_gguf::Gguf;
 use ares_model::drafters::{About, Error, Full, Kind, Level, Work, is_written};
 use ares_model::qwen4exp::synthetic::Synthetic;
 use ares_model::{dflash, qwen4exp, qwen35};
@@ -55,29 +55,14 @@ fn dense(block: bool) -> Synth {
     Synth::new(Spec { nextn: block, matrix_type: GgmlType::Q8_0, ..shape })
 }
 
-/// The block of `model` as unsloth's file of the 27B has it: of the model's architecture, with a copy
-/// of the embedding, the head and the last norm.
-fn alone(model: &Gguf) -> GgufBuilder {
-    let mut file = GgufBuilder::new();
-    for (key, ty, bytes) in model.raw_metadata() {
-        file = file.raw(key, ty, bytes);
-    }
-    for tensor in model.tensors() {
-        if !tensor.name.starts_with("blk.") || tensor.name.starts_with("blk.8.") {
-            let data = model.data(tensor).to_vec();
-            file = file.tensor(&tensor.name, tensor.dims.as_slice(), tensor.ty, data);
-        }
-    }
-    file
-}
-
 #[test]
 fn a_dense_models_block_is_written_smaller_from_every_form_of_it() {
     let dir = TempDir::new("drafters-dense");
-    let model = Gguf::open(dir.file("model.gguf", &dense(true).builder().build())).unwrap();
+    let synth = dense(true);
+    let model = Gguf::open(dir.file("model.gguf", &synth.builder().build())).unwrap();
     let config = qwen35::Config::from_gguf(&model).unwrap();
     assert_eq!(config.n_layer, 8, "the block is layer 8");
-    let file = Gguf::open(dir.file("alone.gguf", &alone(&model).build())).unwrap();
+    let file = Gguf::open(dir.file("alone.gguf", &synth.draft_bytes())).unwrap();
     assert!(qwen35::is_mtp_file(&file) && !qwen35::is_mtp_file(&model));
 
     use GgmlType::{F32, Q2_0, Q2_K, Q4_0, Q4_K};
@@ -249,7 +234,7 @@ fn what_is_not_the_drafter_is_not_written() {
     // Values that are none: they have no four bits, which the check of the file finds.
     let wrong = TempDir::new("drafters-nan");
     let mut synth = dense(true);
-    synth.spec.matrix_type = GgmlType::F32;
+    synth.shape.matrix_type = GgmlType::F32;
     for tensor in &mut synth.tensors {
         tensor.ty = GgmlType::F32;
         if tensor.name == "blk.8.ffn_up.weight" {

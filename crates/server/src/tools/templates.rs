@@ -7,10 +7,11 @@
 //! here plays that through with the template and the vocabulary of a model
 //! file: what the template declares, what the server makes of the tokens,
 //! what the next prompt looks like, and how much of the generated sequence it
-//! repeats. The engine is not run. The model files are named by
-//! `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and
-//! `ARES_TEST_FLASH_NEXT` (Qwen3.8-Flash-Next, first part); the test says so
-//! and passes when a file is not named.
+//! repeats. The engine is not run. The templates are those of the synthetic
+//! byte-level `qwen35` file and of the model files named by
+//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B), `ARES_TEST_FLASH_NEXT`
+//! (Qwen3.8-Flash-Next, first part) and `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B,
+//! first part); the test says so and passes when a file is not named.
 
 use ares_api::ChatFormat;
 use ares_gguf::Gguf;
@@ -21,8 +22,9 @@ use crate::reasoning::Splitter;
 use crate::reasoning::templates::streamed;
 use crate::sorter::{Piece, Sorter};
 
+const SYNTHETIC: &str = "synthetic qwen35";
 const FILES: [(&str, &str); 4] = [
-    ("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B"),
+    (SYNTHETIC, "synthetic qwen35"),
     ("ARES_TEST_QWEN38_27B", "Qwen3.8-27B"),
     ("ARES_TEST_FLASH_NEXT", "Qwen3.8-Flash-Next"),
     ("ARES_TEST_QWEN4_35B", "Qwen4-35B-A3B"),
@@ -98,14 +100,40 @@ impl Rig {
 fn rigs() -> Vec<Rig> {
     let mut rigs = Vec::new();
     for (variable, name) in FILES {
-        let Some(path) = std::env::var_os(variable) else {
-            eprintln!("skipped: set {variable} to the model file of {name}");
-            continue;
+        let path = if variable == SYNTHETIC {
+            synthetic_qwen35_path()
+        } else {
+            match std::env::var_os(variable) {
+                Some(path) => std::path::PathBuf::from(path),
+                None => {
+                    eprintln!("skipped: set {variable} to the model file of {name}");
+                    continue;
+                }
+            }
         };
         let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
         rigs.push(Rig { name, tokenizer });
     }
     rigs
+}
+
+/// The synthetic byte-level `qwen35` file with Qwen3.5's own chat template,
+/// written once into the build's test directory.
+fn synthetic_qwen35_path() -> std::path::PathBuf {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ares-tools-templates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synthetic-qwen35.gguf");
+        ares_model::qwen35::synthetic::Synthetic::new(
+            ares_model::qwen35::synthetic::Shape::byte_vocab(),
+        )
+        .write(&path)
+        .unwrap();
+        path
+    })
+    .clone()
 }
 
 #[test]
@@ -189,8 +217,20 @@ fn a_call_opened_inside_the_thinking_goes_back_as_the_template_writes_a_call_aft
         let (_, closed_len, closed_kept) = trips[1];
         assert_eq!(closed_kept, closed_len, "{name}: the closed reply is repeated");
         let (_, open_len, open_kept) = trips[0];
-        let reasoning_tokens = rig.tokens(REASONING).len();
-        assert_eq!(open_kept, prompt.len() + reasoning_tokens, "{name}");
+        // A reply inside its thinking is repeated through its reasoning. The
+        // next prompt writes the closing tag right after the reasoning, while
+        // the reply went on with a blank line: a tokenizer that merges the two
+        // newlines into one token shares none of them; a byte-level one shares
+        // the first newline.
+        let generated_text = format!("{REASONING}\n\n{call}");
+        let next_tail = trips[0].0.strip_prefix(&prompt_text).unwrap_or(&trips[0].0);
+        let shared = rig
+            .tokens(&generated_text)
+            .iter()
+            .zip(&rig.tokens(next_tail))
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert_eq!(open_kept, prompt.len() + shared, "{name}");
         eprintln!(
             "{name}: a call inside the thinking: {} of {} generated tokens are computed again",
             open_len - open_kept,

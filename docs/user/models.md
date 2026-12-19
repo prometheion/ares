@@ -9,7 +9,7 @@ Ares runs two model architectures from GGUF files. A model's id is one of:
 
 | `general.architecture` | Models | Kind |
 | --- | --- | --- |
-| `qwen35` | Qwen3.8 27B; Qwen3.5 (the tests use the small Qwen3.5 0.8B) | dense, with its MTP block; all of it on the devices |
+| `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp"), and so is a

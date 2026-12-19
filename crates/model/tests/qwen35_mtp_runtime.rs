@@ -1,16 +1,18 @@
-//! The model's own drafts through the whole engine, on the real 27B.
+//! The model's own drafts through the whole engine.
 //!
-//! Needs two GPUs (`ARES_TEST_CUDA=1`) and the model
-//! (`ARES_TEST_QWEN38_27B`); `ARES_TEST_DRAFT_VOCAB` names a draft vocabulary
-//! (a token id per line). The model is split by tensor over both devices
-//! with exact products (the fast kernels are held to the same in
-//! `qwen35_windows.rs`, `qwen35_device_runtime.rs` and the server's
-//! `tests/real.rs`): a row computes the same in a window of several rows as
-//! alone, and the texts can be compared:
+//! Needs two GPUs (`ARES_TEST_CUDA=1`). The model is the synthetic next-token
+//! model unless `ARES_TEST_QWEN38_27B` names the real 27B;
+//! `ARES_TEST_DRAFT_VOCAB` names a draft vocabulary (a token id per line).
+//! The model is split by tensor over both devices with exact products (the
+//! fast kernels are held to the same in `qwen35_windows.rs`,
+//! `qwen35_device_runtime.rs` and the server's `tests/real.rs`): a row
+//! computes the same in a window of several rows as alone, and the texts can
+//! be compared:
 //!
 //! - the text with the model's own drafts is the text without them, for
 //!   the most probable token and for sampled tokens (same seed);
-//! - drafts are made on the device and a good share of them is accepted;
+//! - drafts are made on the device and (on the real model) a good share of
+//!   them is accepted;
 //! - the same with the DFlash drafter (`ARES_TEST_DFLASH_27B` names its file),
 //!   alone and next to the MTP block.
 
@@ -168,9 +170,11 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
     if !common::gpu::enabled() {
         return;
     }
-    let Some(model) = env_path("ARES_TEST_QWEN38_27B") else { return };
+    let synthetic = env_path("ARES_TEST_QWEN38_27B").is_none();
+    let model =
+        env_path("ARES_TEST_QWEN38_27B").unwrap_or_else(common::synthetic_qwen35_nextn_path);
     if device_count().unwrap() < 2 {
-        eprintln!("skipped: the 27B needs two devices");
+        eprintln!("skipped: the model needs two devices");
         return;
     }
     let vocabulary: Option<Arc<[u32]>> = std::env::var_os("ARES_TEST_DRAFT_VOCAB")
@@ -202,8 +206,16 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
         );
     }
     assert_eq!(plain, drafted, "the model's own drafts changed the text");
-    assert!(tested[0] >= 50, "the model drafted: {tested:?}");
-    assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts is accepted: {accepted:?}");
+    assert!(counters.model_draft_links > 0, "the model drafted no link: {counters:?}");
+    if !synthetic {
+        assert!(tested[0] >= 50, "the model drafted: {tested:?}");
+        assert!(
+            accepted[0] * 3 >= tested[0],
+            "a third of the first drafts is accepted: {accepted:?}"
+        );
+    } else {
+        assert!(tested[0] > 0, "the model drafted: {tested:?}");
+    }
 }
 
 #[test]
@@ -265,9 +277,11 @@ fn the_text_with_mtp_drafts_is_the_text_without_under_a_layer_split_and_from_a_f
     if !common::gpu::enabled() {
         return;
     }
-    let Some(model) = env_path("ARES_TEST_QWEN38_27B") else { return };
+    let synthetic = env_path("ARES_TEST_QWEN38_27B").is_none();
+    let model =
+        env_path("ARES_TEST_QWEN38_27B").unwrap_or_else(common::synthetic_qwen35_nextn_path);
     if device_count().unwrap() < 2 {
-        eprintln!("skipped: the 27B needs two devices");
+        eprintln!("skipped: the model needs two devices");
         return;
     }
     let mtp_file = std::env::var_os("ARES_TEST_QWEN35_MTP_FILE").map(PathBuf::from);
@@ -297,8 +311,13 @@ fn the_text_with_mtp_drafts_is_the_text_without_under_a_layer_split_and_from_a_f
             counters.steps,
         );
         assert_eq!(plain, drafted, "the MTP drafts under a layer split changed the text ({what})");
-        assert!(tested[0] >= 50, "the model drafted: {tested:?}");
-        assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
+        assert!(counters.model_draft_links > 0, "the model drafted no link: {counters:?}");
+        if !synthetic {
+            assert!(tested[0] >= 50, "the model drafted: {tested:?}");
+            assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
+        } else {
+            assert!(tested[0] > 0, "the model drafted: {tested:?}");
+        }
         accepted_of.push((tested, accepted));
     }
     if let [own, file] = accepted_of.as_slice() {

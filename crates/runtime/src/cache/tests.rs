@@ -1758,7 +1758,7 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // The server refuses a limit below the prompt cache's floor and names the floor at load:
     // two checkpoint places as the devices lock them (#198). Where places share a chunk, the
     // two lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
-    // place locked a chunk of three; #78 review: the plan named one place of the 0.8B split
+    // place locked a chunk of three; #78 review: the plan named one place of a small model split
     // over two cards, about 19 MiB, while the cache kept a chunk of three places on each card).
     const MIB: u64 = 1 << 20;
     let spec = PrefixCache {
