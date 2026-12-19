@@ -1,6 +1,7 @@
-//! What a request can ask of the sampler, through the server, with the real
-//! Qwen3.5-0.8B on a GPU, and with the 27B and its MTP block for what drafts
-//! do to it.
+//! What a request can ask of the sampler, through the server, with the
+//! synthetic served `qwen35` model on a GPU by default (the real Qwen3.5-0.8B
+//! when `ARES_TEST_QWEN35_0_8B` names it), and with the 27B and its MTP block
+//! for what drafts do to it.
 //!
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket), so that a test can read the tokens the
@@ -8,12 +9,13 @@
 //! engine a rule about the tokens of a reply, which is the hook the grammars
 //! will use. `real.rs` runs the binary over sockets.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (the 0.8B);
-//! `ARES_TEST_DEVICE` names the device (default 0). The 0.8B has no draft
-//! block, so nothing is drafted for it: the tests of drafts need
-//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two GPUs, and
-//! compare the reply to a request with the reply to the same request that says
-//! `"draft": false`. Lines that start with `RES` are measurements.
+//! Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE` names the device (default 0).
+//! The synthetic model needs no file; real model-quality assertions are kept
+//! for a real file (`ARES_TEST_QWEN35_0_8B` or `ARES_TEST_API_MODEL`). The
+//! synthetic model has no draft block, so nothing is drafted for it: the tests
+//! of drafts need `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two
+//! GPUs, and compare the reply to a request with the reply to the same request
+//! that says `"draft": false`. Lines that start with `RES` are measurements.
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
@@ -30,9 +32,11 @@ use ares_api::{
     ChatFormat, DecisionRequest, DecisionSink, Engine, EngineError, EngineStats, EventSink,
     GenerateRequest, ModelCard, Prompt, RequestId,
 };
+use ares_gguf::Gguf;
 use ares_model::qwen35::device::Qwen35;
 use ares_runtime::{Model, Runtime, TokenFilter};
 use ares_sampler::TokenMask;
+use ares_tokenizer::Tokenizer;
 use axum::Router;
 use serde_json::{Value, json};
 
@@ -413,18 +417,26 @@ async fn a_logit_bias_forces_and_bans_tokens_and_ignore_eos_bans_the_end() {
     );
 
     // The answer ends where the model ends it; with `ignore_eos` it does not.
-    let short = served
-        .chat(json!({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 64}))
-        .await;
+    // The synthetic model never picks the end token on its own, so the test
+    // gives it a bias and checks that `ignore_eos` bans it even then.
+    let mut short_body =
+        json!({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 64});
+    let mut going_body = json!({
+        "messages": [{"role": "user", "content": "Say hi."}],
+        "max_tokens": 64,
+        "ignore_eos": true,
+    });
+    if gpu::synthetic() {
+        let tokenizer = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        let eos = tokenizer.special_tokens().eos.expect("the synthetic model has an end token");
+        let bias = json!([[eos, 1000]]);
+        short_body["logit_bias"] = bias.clone();
+        going_body["logit_bias"] = bias;
+    }
+    let short = served.chat(short_body).await;
     assert_eq!(short.finish, "stop");
     assert!(short.ids.len() < 40, "{:?}", short.text);
-    let going = served
-        .chat(json!({
-            "messages": [{"role": "user", "content": "Say hi."}],
-            "max_tokens": 64,
-            "ignore_eos": true,
-        }))
-        .await;
+    let going = served.chat(going_body).await;
     assert_eq!(going.finish, "length", "{:?}", going.text);
     assert_eq!(going.ids.len(), 64, "{:?}", going.pieces);
     served.runtime.shutdown();
@@ -452,7 +464,9 @@ async fn the_probabilities_of_the_tokens_come_back_in_every_form_and_add_up() {
         assert!(total <= 1.0 + 1e-4, "step {i}: the probabilities add to {total}");
     }
     let sure = greedy.alternatives.iter().filter(|a| a[0].1.exp() > 0.95).count();
-    assert!(sure >= 4, "a repeated line has tokens the model is sure of: {sure}");
+    if !gpu::synthetic() {
+        assert!(sure >= 4, "a repeated line has tokens the model is sure of: {sure}");
+    }
     assert_eq!(String::from_utf8_lossy(&greedy.bytes), greedy.text);
 
     // With a temperature the pick is not always the best, and its probability

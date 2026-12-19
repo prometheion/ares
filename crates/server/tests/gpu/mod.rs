@@ -1,9 +1,11 @@
 //! What the suites that run the engine in this process on GPUs share: the
-//! models they run on, built here once (the 0.8B on the test device, the 27B
-//! over both cards), the routes of the server over an engine, and the model
-//! the suites of the routes (`real_tools`, `real_structured`,
-//! `real_messages`, `real_responses`, `real_systemone`, `real_webui`) run on in
-//! place of the 0.8B when `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next or
+//! models they run on, built here once (the small qwen35 model on the test
+//! device, the synthetic served file by default and the real 0.8B when
+//! `ARES_TEST_QWEN35_0_8B` names it, and the 27B over both cards), the routes
+//! of the server over an engine, and the model the suites of the routes
+//! (`real_tools`, `real_structured`, `real_messages`, `real_responses`,
+//! `real_systemone`, `real_webui`, `real_sampling`) run on in place of the
+//! 0.8B when `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next or
 //! Qwen4-35B-A3B (the first part of the split file), or the 27B.
 //!
 //! That model is loaded the way `ares --model <file>` loads it
@@ -55,11 +57,18 @@ use ares_tokenizer::ChatOptions;
 use ares_tokenizer::Tokenizer;
 use axum::Router;
 
-use crate::common::{body_text, model_file, post, router_of, test_device};
+use crate::common::{body_text, model_file, post, router_of, small_model_file, test_device};
 
-/// The 0.8B (`ARES_TEST_QWEN35_0_8B`).
+/// The small `qwen35` model: `ARES_TEST_QWEN35_0_8B` when it names the real
+/// file, else the synthetic served model (`common::small_model_file`).
 pub fn small() -> Option<PathBuf> {
-    model_file("ARES_TEST_QWEN35_0_8B", "the Qwen3.5-0.8B model file")
+    small_model_file()
+}
+
+/// Whether the route suites run on the synthetic small model (neither the real
+/// 0.8B nor `ARES_TEST_API_MODEL` is named).
+pub fn synthetic() -> bool {
+    std::env::var_os("ARES_TEST_QWEN35_0_8B").is_none() && api_path().is_none()
 }
 
 /// The 27B in Q4_K_S with its MTP block (`ARES_TEST_QWEN38_27B`), which needs
@@ -169,8 +178,9 @@ pub struct Served {
 }
 
 impl Served {
-    /// The model of `ARES_TEST_API_MODEL` if one is named, else the 0.8B;
-    /// `None` (and a note) when neither is. `thinking` as for
+    /// The model of `ARES_TEST_API_MODEL` if one is named, else the small
+    /// qwen35 model (synthetic unless `ARES_TEST_QWEN35_0_8B` names the real
+    /// file); `None` (and a note) when neither is. `thinking` as for
     /// [`small_model`].
     pub async fn any(thinking: Option<bool>) -> Option<Self> {
         if let Some(path) = api_path() {
