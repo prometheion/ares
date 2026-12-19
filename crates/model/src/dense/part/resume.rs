@@ -15,8 +15,10 @@
 //! sequence has are not read before it writes them. A sequence's indexer carry
 //! is in its slot of the arena, so in its checkpoints.
 //!
-//! **A replay** appends nothing: its rows read the cells that are cached
-//! already and only advance the recurrent state.
+//! **A replay** appends nothing to the shared pages: its rows read the cells
+//! that are cached already and only advance the recurrent state. The
+//! sliding-window rings are written by replay rows like any other rows, so a
+//! resumed prefix rebuilds them.
 
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, StateFormat};
 use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};

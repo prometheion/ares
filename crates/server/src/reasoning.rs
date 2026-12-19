@@ -234,6 +234,14 @@ pub(crate) fn apply(
     let asked = std::mem::take(&mut parsed.reasoning);
     let format = engine.chat_format(model);
     let thinking = format.as_ref().and_then(|format| format.thinking.as_ref());
+    if thinking.is_some_and(|thinking| thinking.channels.is_some()) && structure.is_some() {
+        return Err(ApiError::invalid_param(
+            "json_schema",
+            "structured output (grammar, json_schema or response_format) is not supported with \
+             the channeled chat template of this model: its channel header and separator control \
+             tokens cannot be bound by a grammar",
+        ));
+    }
     let mut plan = plan(&asked, thinking, default)?;
     // A reply that continues the last message goes on where it stands: in its
     // reasoning, when the message is reasoning and no content, else in its
@@ -578,6 +586,11 @@ struct Layout {
 }
 
 impl Splitter {
+    /// Whether the reply is framed in named channels (`ChannelFormat`).
+    pub(crate) fn in_channels(&self) -> bool {
+        self.channels.is_some()
+    }
+
     /// Everything is content: a request without thinking.
     pub fn plain() -> Self {
         Self::new(State::Plain, Layout::default())

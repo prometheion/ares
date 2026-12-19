@@ -129,10 +129,14 @@ impl Default for ChatOptions {
 ///
 /// Anything else makes [`ChatTemplate::new`] fail with [`ChatError::Unsupported`], naming
 /// it and its line, if it is in the template where it can run; the other filters and
-/// tests, other functions and methods, `//`, `/`, `%`, `**`, slices other than `[::-1]`,
-/// dictionary literals, `with`, `call` and `filter` blocks, `{% set x %}` blocks and the
-/// clock (`strftime_now`, `date_string`). It is a short list on purpose: each entry was
-/// compared with llama.cpp on values of every type before it was allowed.
+/// tests, other functions and methods, `//`, `/`, `%`, `**`, slices other than one-sided
+/// bounds and `[::-1]`, dictionary literals, `with`, `call` and `filter` blocks,
+/// `{% set x %}` blocks and the clock (`strftime_now`, `date_string`) are refused.
+/// `strftime_now` is allowed only inside an `if strftime_now is defined` branch (or the
+/// true arm of its conditional expression), where it never runs because Ares leaves the
+/// clock undefined; Muse Glimmer's template therefore renders without its `Current date`
+/// line, which llama.cpp and Hugging Face include. The list is short on purpose: each entry
+/// was compared with llama.cpp on values of every type before it was allowed.
 pub struct ChatTemplate {
     env: Environment<'static>,
     source: String,

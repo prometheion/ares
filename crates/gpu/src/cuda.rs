@@ -1143,6 +1143,10 @@ impl crate::PlanConfig for ares_cuda::PlanConfig {
             self, kv_heads, q_per_kv, rows, alone, sequences, mean,
         )
     }
+
+    fn cut_items_bound(&self, q_per_kv: u32) -> u64 {
+        ares_cuda::PlanConfig::cut_items_bound(self, q_per_kv)
+    }
 }
 
 impl crate::Planner<Cuda> for ares_cuda::Planner {

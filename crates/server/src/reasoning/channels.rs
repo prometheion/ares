@@ -8,6 +8,9 @@ use ares_api::ChannelFormat;
 use super::Split;
 use crate::sorter::{is_space, partial_suffix};
 
+/// The most a recipient name may take before a header is taken as text.
+const MAX_RECIPIENT: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Header,
@@ -23,6 +26,11 @@ pub(crate) struct ChannelSplitter {
     state: State,
     first: bool,
     finished: bool,
+    /// Whether a body of the reasoning or content kind has been emitted already, and
+    /// whether the channel being read has not emitted any body yet.
+    reasoning_written: bool,
+    content_written: bool,
+    body_start: bool,
 }
 
 impl ChannelSplitter {
@@ -33,6 +41,9 @@ impl ChannelSplitter {
             state: State::Header,
             first: true,
             finished: false,
+            reasoning_written: false,
+            content_written: false,
+            body_start: true,
         }
     }
 
@@ -43,6 +54,9 @@ impl ChannelSplitter {
             state: State::Reasoning,
             first: false,
             finished: false,
+            reasoning_written: false,
+            content_written: false,
+            body_start: false,
         }
     }
 
@@ -53,6 +67,9 @@ impl ChannelSplitter {
             state: State::Content,
             first: false,
             finished: false,
+            reasoning_written: false,
+            content_written: false,
+            body_start: false,
         }
     }
 
@@ -70,7 +87,7 @@ impl ChannelSplitter {
         let mut split = Split::default();
         loop {
             let progressed = match self.state {
-                State::Header => self.header(&mut split),
+                State::Header => self.header(),
                 State::Reasoning => self.body(&mut split, true),
                 State::Content => self.body(&mut split, false),
                 State::Done => {
@@ -84,7 +101,7 @@ impl ChannelSplitter {
         }
     }
 
-    fn header(&mut self, split: &mut Split) -> bool {
+    fn header(&mut self) -> bool {
         // After a channel has ended, allow layout whitespace before a turn
         // start, but never strip the space that is part of `recipient`.
         if !self.first && !self.buffer.is_empty() {
@@ -114,10 +131,11 @@ impl ChannelSplitter {
         let prompt = &self.format.prompt;
         if self.buffer.starts_with(prompt.as_str()) {
             self.buffer.drain(..prompt.len());
-        } else if !self.finished
-            && !self.buffer.starts_with(&self.format.recipient)
-            && prompt.starts_with(self.buffer.as_str())
-        {
+        } else if prompt.starts_with(self.buffer.as_str()) {
+            if self.finished {
+                self.buffer.clear();
+                self.state = State::Done;
+            }
             return false;
         }
         if self.buffer.is_empty() {
@@ -126,16 +144,34 @@ impl ChannelSplitter {
             }
             return false;
         }
+        let message = &self.format.message;
+        if self.buffer.starts_with(message.as_str()) {
+            self.buffer.drain(..message.len());
+            self.state = State::Content;
+            self.first = false;
+            self.body_start = true;
+            return true;
+        }
+        if message.starts_with(self.buffer.as_str()) {
+            if self.finished {
+                self.buffer.clear();
+                self.state = State::Done;
+            }
+            return false;
+        }
         let recipient_prefix = &self.format.recipient;
         if !self.buffer.starts_with(recipient_prefix.as_str()) {
-            if !self.finished && recipient_prefix.starts_with(self.buffer.as_str()) {
+            if recipient_prefix.starts_with(self.buffer.as_str()) {
+                if self.finished {
+                    self.buffer.clear();
+                    self.state = State::Done;
+                }
                 return false;
             }
             // Not a channel header: keep the text rather than lose it.
             self.state = State::Content;
             return true;
         }
-        let message = &self.format.message;
         let rest = &self.buffer[recipient_prefix.len()..];
         if let Some(at) = rest.find(message.as_str()) {
             let recipient = rest[..at].to_owned();
@@ -143,11 +179,17 @@ impl ChannelSplitter {
             self.state =
                 if recipient == self.format.reasoning { State::Reasoning } else { State::Content };
             self.first = false;
+            self.body_start = true;
+            return true;
+        }
+        if rest.len() > MAX_RECIPIENT {
+            // A recipient that never gets its message marker is text, not a header.
+            self.state = State::Content;
             return true;
         }
         if self.finished {
-            let rest = std::mem::take(&mut self.buffer);
-            split.content.push_str(&rest);
+            // A header cut short by the token limit is dropped, not content.
+            self.buffer.clear();
             self.state = State::Done;
         }
         false
@@ -162,7 +204,7 @@ impl ChannelSplitter {
             .min_by_key(|(_, at)| *at);
         if let Some((which, at)) = found {
             let ready = self.buffer[..at].to_owned();
-            Self::emit(split, reasoning, &ready);
+            self.emit(split, reasoning, &ready);
             let marker_len = self.format_marker_len(which);
             self.buffer.drain(..at + marker_len);
             if which == 0 {
@@ -175,7 +217,7 @@ impl ChannelSplitter {
         }
         if self.finished {
             let rest = std::mem::take(&mut self.buffer);
-            Self::emit(split, reasoning, &rest);
+            self.emit(split, reasoning, &rest);
             self.state = State::Done;
             return false;
         }
@@ -183,7 +225,7 @@ impl ChannelSplitter {
             .max(partial_suffix(&self.buffer, &self.format.turn_end));
         let ready = self.buffer.len() - held;
         let piece: String = self.buffer.drain(..ready).collect();
-        Self::emit(split, reasoning, &piece);
+        self.emit(split, reasoning, &piece);
         false
     }
 
@@ -191,14 +233,27 @@ impl ChannelSplitter {
         if which == 0 { self.format.channel_end.len() } else { self.format.turn_end.len() }
     }
 
-    fn emit(split: &mut Split, reasoning: bool, text: &str) {
+    fn emit(&mut self, split: &mut Split, reasoning: bool, text: &str) {
         if text.is_empty() {
             return;
         }
+        if self.body_start {
+            let written = if reasoning { self.reasoning_written } else { self.content_written };
+            if written {
+                if reasoning {
+                    split.reasoning.push_str("\n\n");
+                } else {
+                    split.content.push_str("\n\n");
+                }
+            }
+            self.body_start = false;
+        }
         if reasoning {
             split.reasoning.push_str(text);
+            self.reasoning_written = true;
         } else {
             split.content.push_str(text);
+            self.content_written = true;
         }
     }
 }

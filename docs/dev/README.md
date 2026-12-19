@@ -70,6 +70,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
+| [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 
 ## Studies
 
@@ -143,6 +144,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4_35B_MMPROJ` | Qwen4-35B-A3B's image projector (`mmproj-F16.gguf`), for `real_qwen4` |
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
+| `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
 | `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense` |
 | `ARES_TEST_QWEN4_T2_BYTES` | T2 with a byte-level vocabulary (`q4synth OUT dense-35b q4_k 1 bytes`), which `real_qwen4_dense` serves |
 | `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN3VL_FLASH` | the image projectors of the 27B and of Flash-Next |

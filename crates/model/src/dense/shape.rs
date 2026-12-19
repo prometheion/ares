@@ -25,7 +25,7 @@ pub struct Rope {
     /// How many of the `dim / 2` rotated pairs belong to each kind of position
     /// (qwen35: `rope.dimension_sections`: time, height, width, extra). Text
     /// uses the token position for the first three kinds and zero for the
-    /// extra one.
+    /// extra one. Ignored when `normal` is set.
     pub sections: [usize; 4],
     /// The base of the geometric series of rotation frequencies (qwen35:
     /// `rope.freq_base`).

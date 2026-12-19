@@ -332,7 +332,8 @@ pub struct StepEnv<'a, B: Gpu = Cuda> {
     pub pages: DevicePtr,
     pub exchange: Option<&'a Exchange<'a, B>>,
     /// The rows of the step that are a replay (rows of the whole step): they
-    /// read the cells their sequence has cached already and append none.
+    /// read the cells their sequence has cached already and append none to the
+    /// shared pages; ring layers still write them to rebuild the rings.
     pub replay: &'a [Range<u32>],
 }
 
@@ -1084,6 +1085,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 dim: rope.dim as u32,
                 freq_base: rope.freq_base,
                 sections: rope.sections.map(|s| s as u32),
+                normal: rope.normal,
             },
             attn_head_dim: c.attention.head_dim as u32,
             scratch,
@@ -1163,18 +1165,37 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.streams.as_ref().map_or_else(Vec::new, |s| s.kernels.read_choices())
     }
 
-    /// Bytes of state per sequence on this device: the recurrent state, and the
-    /// sliding-window rings where the model keeps any.
-    pub fn state_bytes_per_slot(&self) -> u64 {
-        let rings: u64 = self.ring_pool.as_ref().map_or(0, |_| {
+    /// The pages of one sequence's sliding-window ring.
+    pub fn ring_pages(&self) -> u32 {
+        self.ring_pages
+    }
+
+    /// Bytes of the sliding-window rings per sequence on this device.
+    pub fn ring_bytes_per_slot(&self) -> u64 {
+        self.ring_pool.as_ref().map_or(0, |_| {
             self.attention_at
                 .iter()
                 .flatten()
                 .filter(|at| at.kv.ring)
                 .map(|at| u64::from(self.ring_pages) * at.kv.geo.converted_entry_bytes())
                 .sum()
-        });
-        self.state.slot_bytes() + rings
+        })
+    }
+
+    /// Bytes of state per sequence on this device: the recurrent state, and the
+    /// sliding-window rings where the model keeps any.
+    pub fn state_bytes_per_slot(&self) -> u64 {
+        self.state.slot_bytes() + self.ring_bytes_per_slot()
+    }
+
+    /// Attention layers of this device with a sliding window.
+    pub fn sliding_layers(&self) -> usize {
+        self.attention_at.iter().flatten().filter(|at| at.kv.window.is_some()).count()
+    }
+
+    /// Attention layers of this device whose sliding window keeps K and V in a ring.
+    pub fn ringed_layers(&self) -> usize {
+        self.attention_at.iter().flatten().filter(|at| at.kv.ring).count()
     }
 
     /// Bytes of scratch for a step of the most rows.
@@ -2115,6 +2136,28 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The arena of recurrent state.
     pub fn state(&self) -> &B::DeviceBuffer {
         self.state.buffer()
+    }
+
+    /// The bytes of `slot`'s state on the device: its arena slot followed by its
+    /// sliding-window rings, layer by layer.
+    pub fn read_slot_state(&self, slot: u32) -> Result<Vec<u8>, ModelError> {
+        self.state.check(slot)?;
+        let slot_bytes = self.state.slot_bytes();
+        let mut out = Vec::with_capacity(self.state_bytes_per_slot() as usize);
+        if slot_bytes > 0 {
+            let mut arena = vec![0u8; slot_bytes as usize];
+            self.state.buffer().read(u64::from(slot) * slot_bytes, &mut arena)?;
+            out.extend_from_slice(&arena);
+        }
+        if let Some(pool) = &self.ring_pool {
+            for at in self.attention_at.iter().flatten().filter(|at| at.kv.ring) {
+                let bytes = u64::from(self.ring_pages) * at.kv.geo.converted_entry_bytes();
+                let mut layer = vec![0u8; bytes as usize];
+                pool.read(at.kv.pool + u64::from(slot) * bytes, &mut layer)?;
+                out.extend_from_slice(&layer);
+            }
+        }
+        Ok(out)
     }
 
     /// Where attention block `i` keeps tile `tile` of the sequence in `slot`,

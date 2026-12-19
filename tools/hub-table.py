@@ -114,7 +114,10 @@ MODELS = [
         # Unsloth's NVFP4 file carries separate scale tensors that Ares does not load.
         "skip_quants": ["NVFP4"],
     },
-]# The small model the self-check needs.
+]
+
+
+# The small model the self-check needs.
 REFERENCE = (
     "unsloth/Qwen3.5-0.8B-GGUF",
     "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",

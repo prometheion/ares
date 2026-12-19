@@ -350,7 +350,7 @@ impl Plan {
                 item.slot,
                 item.swap_tile,
                 item.swap_entry,
-                item.pad,
+                item.window,
             ];
             for w in words {
                 dst[at..at + 4].copy_from_slice(&w.to_le_bytes());

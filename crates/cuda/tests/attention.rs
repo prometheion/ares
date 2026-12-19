@@ -1821,7 +1821,7 @@ fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
                 &gate,
                 |p| p.sliding(0, &seq.table, 0, rows as u32, hist as u32, window as u32),
             );
-            let err = sliding_error(&geo, &seq, &q, &gate, &got, hist, rows, window, 8);
+            let err = sliding_error(&geo, &seq, &q, &gate, &got, hist, rows, window, 3);
             println!(
                 "{} {k}/{v} sliding prompt rows: max {:.2e} rms {:.2e}",
                 device.info().name,

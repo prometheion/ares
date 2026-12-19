@@ -48,7 +48,7 @@ impl RowTable {
     ///
     /// The tensor is not two-dimensional, or its size does not fit.
     pub fn new(info: &TensorInfo, block: u64) -> Result<Self, LayoutError> {
-        let dims = info.dims.as_slice();
+        let dims = ares_gguf::trimmed_dims(info.dims.as_slice());
         if dims.len() != 2 {
             return Err(LayoutError::NotATable { name: info.name.clone(), dims: dims.len() });
         }

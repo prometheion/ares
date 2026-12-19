@@ -295,6 +295,17 @@ pub(crate) fn apply(
              JSON object {\"name\": NAME, \"arguments\": {...}} between tags)",
         ));
     };
+    if thinking.splitter.in_channels()
+        && matches!(asked.choice, Choice::Required | Choice::Named(_))
+    {
+        return Err(ApiError::invalid_param(
+            "tool_choice",
+            "forced tool calls (tool_choice \"required\" or a named function) are not supported \
+             with the channeled chat template of this model: the grammar would bind inside the \
+             reasoning channel instead of after the header of a content channel; use \
+             tool_choice \"auto\"",
+        ));
+    }
     if request.structure.is_some() {
         return Err(ApiError::invalid_param(
             "tools",
@@ -323,12 +334,18 @@ pub(crate) fn apply(
     // A reply that thinks may open a call before it closes its reasoning:
     // the marker ends the reasoning, and the rule of a call that has been
     // opened binds what follows.
-    let interrupt = match &thinking.start {
-        Start::Reply => None,
-        Start::AfterReasoning { .. } => Some(Interrupt {
-            text: format.trigger().to_owned(),
-            shape: if triggered { shape.clone() } else { rule(true)? },
-        }),
+    let interrupt = if thinking.splitter.in_channels() {
+        // A channel template names the recipient of each channel; the marker
+        // inside the reasoning channel is reasoning as any other text.
+        None
+    } else {
+        match &thinking.start {
+            Start::Reply => None,
+            Start::AfterReasoning { .. } => Some(Interrupt {
+                text: format.trigger().to_owned(),
+                shape: if triggered { shape.clone() } else { rule(true)? },
+            }),
+        }
     };
     request.structure = Some(Structure {
         shape,

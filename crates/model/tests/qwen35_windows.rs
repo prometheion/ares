@@ -391,7 +391,7 @@ fn every_block_gives_a_row_of_a_window_what_it_gives_the_row_alone() {
 /// A sliding layer kept in a per-sequence ring gives the logits and the
 /// stored state of the same layer kept in full-context pages: two made-up
 /// attention-only models with the same sliding windows, one whose context is
-/// larger than the ring (so the ring layers wrap twice while the sequences run
+/// larger than the ring (so the ring layers wrap once while the sequences run
 /// prompts and rows one at a time, on two slots) and one whose context is
 /// exactly the ring's pages (so every layer stays in the full-context pages).
 #[test]
@@ -446,4 +446,110 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
     for (i, (p, r)) in pages.iter().zip(&ring).enumerate() {
         assert_eq!(p, r, "step {i}: a ringed sliding layer differs from the full pages");
     }
+}
+
+/// A full `max_rows` step that starts one cell past a tile boundary beyond the window uses
+/// the ring's guard tile (W=512, n=128 at pos 513 spans all 6 ring pages), and a checkpoint
+/// saves and restores the ring: a restored slot that replays the prefix and continues gives
+/// the fresh run's logits and state, bit for bit.
+#[test]
+fn a_ring_holds_the_guard_tile_and_a_checkpoint_replays_into_another_slot() {
+    let Some(device) = gpu() else { return };
+    let file = model(Blocks::Attention, GgmlType::F32);
+    let dir = TempDir::new("ring-guard");
+    let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = Options {
+        precision: Precision::Fast,
+        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        max_rows: 128,
+        logit_rows: 16,
+        window_rows: 16,
+        ..Options::default()
+    };
+    let shape_with = |n_ctx: usize| {
+        let mut shape = c.shape();
+        shape.windows = vec![Some(512); shape.n_layer()];
+        shape.n_ctx = n_ctx;
+        shape
+    };
+    let cells = 1024;
+    let ids = tokens(900, 0x000A_11BB);
+    // 6 ring pages (4 window, 1 step, 1 guard) against 8 context pages; the pages model has
+    // exactly 6 context pages, so its rings are off.
+    let (ring_shape, pages_shape) = (shape_with(1024), shape_with(768));
+    let mut ring = Harness::open(device, &ring_shape, &w.tensors(), &opts, 2, cells).unwrap();
+    let mut pages = Harness::open(device, &pages_shape, &w.tensors(), &opts, 2, cells).unwrap();
+    for (pos, len) in [(0usize, 128usize), (128, 128), (256, 128), (384, 128), (512, 1), (513, 128)]
+    {
+        let seg =
+            [Segment { row0: 0, n_rows: len as u32, slot: 0, pos0: pos as i32, direct: true }];
+        let outs: Vec<u32> = if len > 1 { vec![0, len as u32 - 1] } else { vec![0] };
+        let a = ring.step(&seg, &ids[pos..pos + len], &outs).unwrap();
+        let b = pages.step(&seg, &ids[pos..pos + len], &outs).unwrap();
+        assert_eq!(bits(&a), bits(&b), "step at {pos} of {len} rows: ring vs pages");
+    }
+
+    // Checkpoint: save slot 0 at 200, restore it into slot 1, replay the prefix there and
+    // continue; compare with a fresh run of the whole sequence.
+    let mut fresh = Harness::open_with_checkpoints(
+        device,
+        &ring_shape,
+        &w.tensors(),
+        &opts,
+        2,
+        cells,
+        2,
+        1 << 20,
+    )
+    .unwrap();
+    let mut copy = Harness::open_with_checkpoints(
+        device,
+        &ring_shape,
+        &w.tensors(),
+        &opts,
+        2,
+        cells,
+        2,
+        1 << 20,
+    )
+    .unwrap();
+    let run = |h: &mut Harness, slot: u32, from: usize, to: usize, replay: bool| -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut pos = from;
+        while pos < to {
+            let len = (to - pos).min(64);
+            let seg =
+                [Segment { row0: 0, n_rows: len as u32, slot, pos0: pos as i32, direct: true }];
+            let logits = if replay {
+                let range = 0..len as u32;
+                h.step_replay(
+                    &seg,
+                    &ids[pos..pos + len],
+                    &[len as u32 - 1],
+                    std::slice::from_ref(&range),
+                )
+                .unwrap()
+            } else {
+                h.step(&seg, &ids[pos..pos + len], &[len as u32 - 1]).unwrap()
+            };
+            out.push(bits(&logits));
+            pos += len;
+        }
+        out
+    };
+    run(&mut fresh, 0, 0, 200, false);
+    let want = run(&mut fresh, 0, 200, 400, false);
+    run(&mut copy, 0, 0, 200, false);
+    copy.save_state(0, 0).unwrap();
+    copy.restore_state(1, 0).unwrap();
+    run(&mut copy, 1, 0, 200, true);
+    let got = run(&mut copy, 1, 200, 400, false);
+    assert_eq!(got, want, "a restored, replayed slot continues like the fresh run");
+    assert_eq!(
+        copy.read_state(1).unwrap(),
+        fresh.read_state(0).unwrap(),
+        "the restored slot's state and ring equal the fresh run's"
+    );
 }

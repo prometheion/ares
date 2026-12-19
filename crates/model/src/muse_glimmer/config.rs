@@ -134,19 +134,16 @@ impl Config {
         if !freq_base.is_finite() || freq_base <= 0.0 {
             return inconsistent(format!("the RoPE base {freq_base} is not positive"));
         }
-        if !logit_scale.is_finite() || logit_scale == 0.0 {
-            return inconsistent(format!("the logit scale {logit_scale} is not usable"));
+        if !logit_scale.is_finite() || logit_scale <= 0.0 {
+            return inconsistent(format!("the logit scale {logit_scale} is not positive"));
         }
         if !logit_softcap.is_finite() || logit_softcap <= 0.0 {
             return inconsistent(format!("the logit soft cap {logit_softcap} is not positive"));
         }
         // Every pair rotates with the token position. The GGUF stores Q and K in
-        // llama.cpp's normal (adjacent pairs) layout, and the sections are those of
-        // `Shape`'s interleaved layout: this choice gives every pair one of the three
-        // position kinds and all three carry the token position for text.
+        // llama.cpp's normal (adjacent pairs) layout, which takes no sections.
         let rope_dim = head_dim;
-        let pairs = rope_dim / 2;
-        let sections = [pairs.div_ceil(3), (pairs + 1) / 3, pairs / 3, 0];
+        let sections = [0; 4];
         let n_vocab = vocabulary(gguf, n_embd)?;
         Ok(Self {
             n_layer: block_count,
@@ -218,5 +215,104 @@ impl Config {
     /// Whether block `layer` rotates its queries and keys: the sliding-window layers do.
     pub fn rotates(&self, layer: usize) -> bool {
         self.sliding[layer]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ares_gguf::GgufBuilder;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn model_file(
+        pattern: Option<&[bool]>,
+        key_length: u32,
+        value_length: u32,
+        softcap: f32,
+        scale: f32,
+        extra: Option<&str>,
+    ) -> std::path::PathBuf {
+        let mut b = GgufBuilder::new()
+            .str("general.architecture", ARCHITECTURE)
+            .u32("muse-glimmer.block_count", 1)
+            .u32("muse-glimmer.context_length", 64)
+            .u32("muse-glimmer.embedding_length", 8)
+            .u32("muse-glimmer.feed_forward_length", 8)
+            .u32("muse-glimmer.attention.head_count", 1)
+            .u32("muse-glimmer.attention.head_count_kv", 1)
+            .u32("muse-glimmer.attention.key_length", key_length)
+            .u32("muse-glimmer.attention.value_length", value_length)
+            .f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5)
+            .u32("muse-glimmer.attention.sliding_window", 4)
+            .f32("muse-glimmer.rope.freq_base", 10_000.0)
+            .f32("muse-glimmer.final_logit_softcapping", softcap)
+            .f32("muse-glimmer.logit_scale", scale);
+        if let Some(pattern) = pattern {
+            b = b.bool_array("muse-glimmer.attention.sliding_window_pattern", pattern);
+        }
+        if let Some(key) = extra {
+            b = b.f32(key, 1.0);
+        }
+        b = b.tensor_f32("token_embd.weight", &[8, 4], &[0.0; 32]);
+        let path = std::env::temp_dir().join(format!(
+            "ares-muse-config-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, b.build()).unwrap();
+        path
+    }
+
+    fn refused(path: &std::path::Path) -> String {
+        let gguf = Gguf::open(path).unwrap();
+        let message = Config::from_gguf(&gguf).unwrap_err().to_string();
+        let _ = std::fs::remove_file(path);
+        message
+    }
+
+    #[test]
+    fn the_configuration_refuses_the_cases_the_file_does_not_define() {
+        let cases: [(&str, std::path::PathBuf, &str); 7] = [
+            (
+                "unknown key",
+                model_file(
+                    Some(&[true]),
+                    128,
+                    128,
+                    20.0,
+                    0.196,
+                    Some("muse-glimmer.rope.freq_base_swa"),
+                ),
+                "rope.freq_base_swa",
+            ),
+            (
+                "missing pattern",
+                model_file(None, 128, 128, 20.0, 0.196, None),
+                "sliding_window_pattern",
+            ),
+            (
+                "pattern length",
+                model_file(Some(&[true, false]), 128, 128, 20.0, 0.196, None),
+                "entries for 1 blocks",
+            ),
+            (
+                "value length",
+                model_file(Some(&[true]), 128, 64, 20.0, 0.196, None),
+                "value_length is 64",
+            ),
+            ("head length", model_file(Some(&[true]), 64, 64, 20.0, 0.196, None), "head length 64"),
+            (
+                "soft cap",
+                model_file(Some(&[true]), 128, 128, 0.0, 0.196, None),
+                "final_logit_softcapping",
+            ),
+            ("logit scale", model_file(Some(&[true]), 128, 128, 20.0, -0.196, None), "logit_scale"),
+        ];
+        for (name, path, want) in cases {
+            let message = refused(&path);
+            assert!(message.contains(want), "{name}: {message}");
+        }
     }
 }

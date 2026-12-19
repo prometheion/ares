@@ -56,7 +56,8 @@ pub struct AttnItem {
     /// instead of the table; 0 for none.
     pub swap_tile: u32,
     pub swap_entry: u32,
-    pub pad: u32,
+    /// For an item with `ITEM_SLIDING`: the newest cells each row reads.
+    pub window: u32,
 }
 
 impl AttnItem {
@@ -76,7 +77,7 @@ impl AttnItem {
                     i.slot,
                     i.swap_tile,
                     i.swap_entry,
-                    i.pad,
+                    i.window,
                 ]
             })
             .flat_map(u32::to_le_bytes)
@@ -853,7 +854,7 @@ impl Builder {
                     slot: slot0 + slot as u32,
                     swap_tile,
                     swap_entry,
-                    pad: 0,
+                    window: 0,
                 });
             }
         }

@@ -149,6 +149,7 @@ pub(crate) fn prepare(source: &str) -> Result<String, Vec<Unsupported>> {
         problems: Vec::new(),
         macros: HashSet::new(),
         namespaces: HashSet::new(),
+        strftime_guarded: false,
         edits: Vec::new(),
     };
     check.collect_names(&ast);
@@ -160,7 +161,7 @@ pub(crate) fn prepare(source: &str) -> Result<String, Vec<Unsupported>> {
     let mut edits = check.edits;
     edits.sort_by_key(|edit| std::cmp::Reverse((edit.start, edit.end)));
     for edit in edits {
-        rewritten.replace_range(edit.start..edit.end, edit.text);
+        rewritten.replace_range(edit.start..edit.end, &edit.text);
     }
     Ok(rewritten)
 }
@@ -207,7 +208,7 @@ fn without_generation_blocks(source: &str) -> String {
 struct Edit {
     start: usize,
     end: usize,
-    text: &'static str,
+    text: String,
 }
 
 struct Check<'a> {
@@ -216,7 +217,19 @@ struct Check<'a> {
     macros: HashSet<String>,
     /// Variables that hold a `namespace`, whose attributes are the ones assigned.
     namespaces: HashSet<String>,
+    /// Inside the branch of `if strftime_now is defined`.
+    strftime_guarded: bool,
     edits: Vec<Edit>,
+}
+
+/// Whether `expr` is the test `strftime_now is defined`.
+fn is_strftime_defined(expr: &Expr) -> bool {
+    match expr {
+        Expr::Test(test) if test.name == "defined" => {
+            matches!(&test.expr, Expr::Var(var) if var.id == "strftime_now")
+        }
+        _ => false,
+    }
 }
 
 impl Check<'_> {
@@ -273,9 +286,14 @@ impl Check<'_> {
                 self.body(&f.else_body);
             }
             Stmt::IfCond(i) => {
+                let guard = is_strftime_defined(&i.expr);
+                let saved = self.strftime_guarded;
                 self.expr(&i.expr);
+                self.strftime_guarded = saved || guard;
                 self.body(&i.true_body);
+                self.strftime_guarded = saved;
                 self.body(&i.false_body);
+                self.strftime_guarded = saved;
             }
             Stmt::Set(s) => {
                 match &s.target {
@@ -341,24 +359,36 @@ impl Check<'_> {
                     && s.stop.is_none()
                     && s.step.as_ref().and_then(Expr::as_const) == Some(Value::from(-1));
                 let (outer, inner) = (span, s.expr.span());
-                let (inner_end, outer_end) = (inner.end_offset as usize, outer.end_offset as usize);
-                let tail = self
-                    .source
-                    .get(inner_end..outer_end)
-                    .map(|t| t.split_whitespace().collect::<String>());
-                if reversed
-                    && inner.start_offset == outer.start_offset
-                    && tail.as_deref() == Some("[::-1]")
-                {
-                    self.edits.push(Edit {
-                        start: outer.start_offset as usize,
-                        end: outer.start_offset as usize,
-                        text: "(",
-                    });
-                    self.edits.push(Edit { start: inner_end, end: outer_end, text: "|reverse)" });
+                // The slice's and the filtered expression's spans do not always start at the
+                // expression's first byte (an attribute chain's span can begin at its `.`, a
+                // parenthesized expression's at its `(`, a filter's at its name): rewrite from
+                // the earlier of the two starts to the slice's end, using the source before
+                // the slice's `[` as the expression.
+                let start = usize::min(outer.start_offset as usize, inner.start_offset as usize);
+                let end = usize::max(outer.end_offset as usize, inner.end_offset as usize);
+                let open = self.source[..outer.end_offset as usize].rfind('[').unwrap_or(end);
+                let expression = self.source.get(start..open).unwrap_or_default().trim_end();
+                let rewrite =
+                    |text: &str| Edit { start, end, text: format!("({expression}{text})") };
+                if reversed {
+                    self.edits.push(rewrite("|reverse"));
                 } else if s.step.is_none() && s.start.is_some() != s.stop.is_some() {
-                    // A prefix or suffix (`list[1:]`, `text[:-1]`), which MiniJinja slices as
-                    // Python does.
+                    // A prefix or suffix (`list[1:]`, `text[:-1]`): a filter that collects the
+                    // result into a list (or slices a string), since MiniJinja's slice is an
+                    // iterable object that `is sequence`, `|length` and `tojson` do not take.
+                    let bound = |e: Option<&Expr>| -> Option<i64> { e?.as_const()?.as_i64() };
+                    let call = if let Some(start) = s.start.as_ref() {
+                        bound(Some(start)).map(|n| format!("|slice_from({n})"))
+                    } else {
+                        bound(s.stop.as_ref()).map(|n| format!("|slice_to({n})"))
+                    };
+                    match call {
+                        Some(call) => self.edits.push(rewrite(&call)),
+                        None => self.flag(
+                            "a slice other than list[1:], list[:-1] or list[::-1] with whole bounds",
+                            span,
+                        ),
+                    }
                 } else {
                     self.flag("a slice other than list[1:], list[:-1] or list[::-1]", span);
                 }
@@ -384,12 +414,17 @@ impl Check<'_> {
                 }
             }
             Expr::IfExpr(i) => {
+                let guard = is_strftime_defined(&i.test_expr);
+                let saved = self.strftime_guarded;
                 self.expr(&i.test_expr);
+                self.strftime_guarded = saved || guard;
                 self.expr(&i.true_expr);
+                self.strftime_guarded = saved;
                 match &i.false_expr {
                     Some(e) => self.expr(e),
                     None => self.flag("a conditional expression without else", span),
                 }
+                self.strftime_guarded = saved;
             }
             Expr::Filter(f) => {
                 if !FILTERS.contains(&f.name) {
@@ -445,6 +480,13 @@ impl Check<'_> {
                         if CLOCK_VARIABLES.contains(&f.id) {
                             self.flag(format!("'{}', which depends on the clock", f.id), span);
                         }
+                        if f.id == "strftime_now" && !self.strftime_guarded {
+                            self.flag(
+                                "the function 'strftime_now' without an `if strftime_now is \
+                                 defined` guard",
+                                span,
+                            );
+                        }
                     }
                     Expr::GetAttr(method) => {
                         if !METHODS.contains(&method.name) {
@@ -481,6 +523,8 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("items", items);
     env.add_filter("length", length);
     env.add_filter("reverse", reverse);
+    env.add_filter("slice_from", slice_from);
+    env.add_filter("slice_to", slice_to);
     env.add_filter("safe", safe);
     env.add_filter("sort", sort);
     env.add_filter("string", string);
@@ -502,6 +546,7 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_test("boolean", |v: Value| v.kind() == ValueKind::Bool);
     env.add_test("true", |v: Value| v.kind() == ValueKind::Bool && v.is_true());
     env.add_test("false", |v: Value| v.kind() == ValueKind::Bool && !v.is_true());
+    // Primitives are copied by value in MiniJinja; sameas compares them by kind and value.
     env.add_test("sameas", |a: Value, b: Value| a.kind() == b.kind() && a == b);
     env
 }
@@ -657,8 +702,16 @@ fn replace(value: Value, args: Rest<Value>) -> Result<Value, Error> {
 }
 
 /// `|unique(case_sensitive=false)`: the items of a list without repeats, keeping the first of
-/// each, comparing strings by case when `case_sensitive` is false.
+/// each, comparing strings by case when `case_sensitive` is false. Values of different types
+/// stay apart, as Python keeps `1`, `'1'` and `true`.
 fn unique(value: Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Key {
+        None,
+        Bool(bool),
+        Number(String),
+        String(String),
+    }
     let case_sensitive =
         kwargs.get::<Option<Value>>("case_sensitive")?.is_some_and(|v| v.is_true());
     kwargs.assert_all_used()?;
@@ -667,13 +720,15 @@ fn unique(value: Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
         ValueKind::Undefined => Vec::new(),
         kind => return Err(unsupported(format!("the filter unique on a {kind}"))),
     };
-    let key = |item: &Value| -> Result<String, Error> {
+    let key = |item: &Value| -> Result<Key, Error> {
         match item.kind() {
             ValueKind::String => {
                 let s = item.as_str().unwrap_or_default();
-                Ok(if case_sensitive { s.to_owned() } else { s.to_lowercase() })
+                Ok(Key::String(if case_sensitive { s.to_owned() } else { s.to_lowercase() }))
             }
-            ValueKind::Number | ValueKind::Bool | ValueKind::None => Ok(item.to_string()),
+            ValueKind::Number => Ok(Key::Number(item.to_string())),
+            ValueKind::Bool => Ok(Key::Bool(item.is_true())),
+            ValueKind::None => Ok(Key::None),
             kind => Err(unsupported(format!("the filter unique on items of {kind}"))),
         }
     };
@@ -699,10 +754,15 @@ fn value_text(value: &Value) -> Result<String, Error> {
     }
 }
 
-/// `|join(separator)`.
-fn join(value: Value, separator: Value) -> Result<String, Error> {
-    let separator =
-        separator.as_str().ok_or_else(|| unsupported("join takes a string separator".into()))?;
+/// `|join(separator='')`.
+fn join(value: Value, separator: Rest<Value>) -> Result<String, Error> {
+    let separator = match separator.len() {
+        0 => "",
+        1 => separator[0]
+            .as_str()
+            .ok_or_else(|| unsupported("join takes a string separator".into()))?,
+        _ => return Err(unsupported("join takes one separator".into())),
+    };
     let items: Vec<Value> = match value.kind() {
         ValueKind::Seq | ValueKind::Iterable => value.try_iter()?.collect(),
         ValueKind::Undefined => Vec::new(),
@@ -798,6 +858,52 @@ fn reverse(value: Value) -> Result<Vec<Value>, Error> {
         }
         ValueKind::Undefined => Ok(Vec::new()),
         kind => Err(unsupported(format!("[::-1] on a {kind}"))),
+    }
+}
+
+/// The bound of a slice as an index into a sequence of `len` items, clamped as Python does.
+fn slice_bound(bound: i64, len: usize) -> usize {
+    if bound >= 0 {
+        usize::try_from(bound).unwrap_or(usize::MAX).min(len)
+    } else {
+        len.saturating_sub(usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX))
+    }
+}
+
+/// `value[start:]`, as [`prepare`] rewrites it: a list for a sequence and the characters from
+/// `start` on for a string.
+fn slice_from(value: Value, start: i64) -> Result<Value, Error> {
+    match value.kind() {
+        ValueKind::String => {
+            let chars: Vec<char> = value.as_str().unwrap_or_default().chars().collect();
+            let at = slice_bound(start, chars.len());
+            Ok(Value::from(chars[at..].iter().copied().collect::<String>()))
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<Value> = value.try_iter()?.collect();
+            let at = slice_bound(start, items.len());
+            Ok(Value::from(items[at..].to_vec()))
+        }
+        ValueKind::Undefined => Ok(Value::from(Vec::<Value>::new())),
+        kind => Err(unsupported(format!("[:] on a {kind}"))),
+    }
+}
+
+/// `value[:stop]`, as [`prepare`] rewrites it.
+fn slice_to(value: Value, stop: i64) -> Result<Value, Error> {
+    match value.kind() {
+        ValueKind::String => {
+            let chars: Vec<char> = value.as_str().unwrap_or_default().chars().collect();
+            let at = slice_bound(stop, chars.len());
+            Ok(Value::from(chars[..at].iter().copied().collect::<String>()))
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<Value> = value.try_iter()?.collect();
+            let at = slice_bound(stop, items.len());
+            Ok(Value::from(items[..at].to_vec()))
+        }
+        ValueKind::Undefined => Ok(Value::from(Vec::<Value>::new())),
+        kind => Err(unsupported(format!("[:] on a {kind}"))),
     }
 }
 

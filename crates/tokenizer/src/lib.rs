@@ -53,7 +53,14 @@
 //!   llama.cpp's `continue_final_message`, the prefilling of an assistant
 //!   message and images are built above this crate (`ares-model`'s chat code
 //!   marks where a prompt ends and where an image's rows go); the variables
-//!   `datetime` and `date_string` are not supported.
+//!   `datetime` and `date_string` are not supported, and `strftime_now` stays
+//!   undefined, so a template's guarded clock branch is skipped (Muse
+//!   Glimmer's `Current date` line is therefore left out).
+//! - Muse Glimmer's GGUF asks for a beginning-of-text token and the tokenizer
+//!   adds one (dropping the template's duplicate `bos_token`), while
+//!   llama.cpp's `inkling2` pre-tokenizer sets `special_bos_id` to null (a
+//!   llama.cpp that reads the file's `bos_token_id` back adds the same BOS); a
+//!   raw `/completion` prompt that starts with the BOS text gets it twice.
 //! - In templates, a few things follow MiniJinja where llama.cpp does something
 //!   else: `~` and `+` write floats, lists and mappings their own way; an index
 //!   into a string (`s[0]`, `s[-1]`) is by character where llama.cpp indexes

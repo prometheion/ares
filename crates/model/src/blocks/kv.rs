@@ -174,7 +174,9 @@ pub(crate) type GroupPlans<B> = Vec<(u32, Option<u32>, <B as Gpu>::Plan)>;
 
 /// What the segments of a step do to the sequences of a group: `replay` are
 /// the rows of the step that are a replay (rows of the whole step), which read
-/// the cells their sequence has cached already and write none.
+/// the cells their sequence has cached already and write none to the shared
+/// pages. A sliding-window ring rebuilds from its replay rows too, so its
+/// append passes no replay exclusion.
 pub(crate) fn reaches(segments: &[Segment], replay: &[Range<u32>]) -> Vec<Reach> {
     segments
         .iter()
@@ -302,7 +304,7 @@ impl<B: Gpu> Group<B> {
             None
         };
         let synced = slots > 0 || own_table;
-        let stage = synced
+        let stage = (slots > 0)
             .then(|| B::PinnedBuffer::new(device, (entries * 4).max(16)))
             .transpose()
             .map_err(ModelError::from)?;

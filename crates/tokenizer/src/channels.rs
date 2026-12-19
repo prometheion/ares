@@ -86,12 +86,22 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ChannelFormat> {
     }
     let content_head = &content_suffix[..content_suffix.len() - content_message_len];
 
-    let common_head = reason_head
+    let mut common_head = reason_head
         .chars()
         .zip(content_head.chars())
         .take_while(|(a, b)| a == b)
         .map(|(a, _)| a.len_utf8())
         .sum::<usize>();
+    // The recipient name is a word: `self` and `summary` share ` to=s`, whose
+    // `s` belongs to neither prefix. Cut back to the last non-alphanumeric
+    // character (for example the `=` of ` to=`).
+    while common_head > 0 {
+        let last = reason_head[..common_head].chars().next_back().unwrap();
+        if !last.is_alphanumeric() {
+            break;
+        }
+        common_head -= last.len_utf8();
+    }
     if common_head == 0 {
         return None;
     }

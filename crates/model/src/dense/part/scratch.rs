@@ -400,10 +400,10 @@ pub(super) fn plan_bytes<B: Gpu>(
     config: B::PlanConfig,
     slots: u32,
 ) -> u64 {
-    let mut geos: Vec<(CacheGeometry, Option<u32>)> =
-        survey.attention_at.iter().flatten().map(|a| (a.geo, a.kv.window)).collect();
-    geos.sort_unstable_by_key(|(geo, window)| (geo.kv_heads, *window));
-    geos.dedup_by_key(|(geo, window)| (geo.kv_heads, *window));
+    let mut geos: Vec<(CacheGeometry, Option<u32>, bool)> =
+        survey.attention_at.iter().flatten().map(|a| (a.geo, a.kv.window, a.kv.ring)).collect();
+    geos.sort_unstable_by_key(|(geo, window, ring)| (geo.kv_heads, *window, *ring));
+    geos.dedup_by_key(|(geo, window, ring)| (geo.kv_heads, *window, *ring));
     let groups = match (placement.split, opts.pipeline_rows) {
         (Split::Single, _) | (_, 0) => 1,
         (_, per) => u64::from(opts.max_rows.div_ceil(per)),
@@ -415,10 +415,13 @@ pub(super) fn plan_bytes<B: Gpu>(
             .plan_bytes_bound(geo.kv_heads, geo.q_per_kv, opts.max_rows, alone, slots, mean)
             .next_multiple_of(PLAN_LINE);
         if window.is_some() {
-            // A sliding layer plans each prompt row as a sparse row of its own, one item per
-            // KV head and piece: cover rows + the budget's pieces, each with ranges.
+            // A sliding layer plans prompt rows past the window as sparse rows of their own (on
+            // Vulkan, and on CUDA where the entries are not all converted), one item per KV
+            // head and piece: cover rows + the budget's pieces, each with ranges, cut by rows
+            // where the device's shapes hold fewer vectors.
             let items = (u64::from(opts.max_rows) + u64::from(config.target_blocks()))
-                * u64::from(geo.kv_heads);
+                * u64::from(geo.kv_heads)
+                * config.cut_items_bound(geo.q_per_kv);
             planned += (items * (48 + 4 * 12)).next_multiple_of(PLAN_LINE);
         }
         // A step with a row past an indexer's dense limit reads device-made lists: the most
@@ -441,7 +444,7 @@ pub(super) fn plan_bytes<B: Gpu>(
         });
         planned.max(listed)
     };
-    (groups * geos.iter().map(|(geo, window)| plan(geo, *window)).sum::<u64>()).max(PLAN_LINE)
+    (groups * geos.iter().map(|(geo, window, _)| plan(geo, *window)).sum::<u64>()).max(PLAN_LINE)
 }
 
 /// Where each plan of a step starts in the room for plans ([`plan_bytes`]).

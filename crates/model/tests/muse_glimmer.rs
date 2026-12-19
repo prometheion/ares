@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
 
+mod common;
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -61,8 +63,21 @@ fn vector(builder: GgufBuilder, name: &str, len: usize, value: f32) -> GgufBuild
 /// A small four-layer model: two sliding-window layers with RoPE, then a global layer without
 /// RoPE, then a sliding layer.
 fn builder(n_layer: usize, sliding: &[bool], window: usize) -> GgufBuilder {
-    let (n_embd, n_ff, n_vocab, n_head, n_head_kv, head_dim) =
-        (128usize, 128usize, 32usize, 2usize, 1usize, 128usize);
+    builder_with(n_layer, sliding, window, 128, 128, 32, 2, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn builder_with(
+    n_layer: usize,
+    sliding: &[bool],
+    window: usize,
+    n_embd: usize,
+    n_ff: usize,
+    n_vocab: usize,
+    n_head: usize,
+    n_head_kv: usize,
+) -> GgufBuilder {
+    let head_dim = 128usize;
     let q_dim = n_head * head_dim;
     let kv_dim = n_head_kv * head_dim;
     let mut b = GgufBuilder::new()
@@ -120,7 +135,7 @@ fn the_configuration_and_shape_carry_the_sliding_pattern_and_rope() {
         assert_eq!((c.n_layer, c.n_embd, c.n_ff, c.n_vocab, c.n_ctx), (4, 128, 128, 32, 64));
         assert_eq!(c.attention.rope.dim, 128);
         assert!(c.attention.rope.normal);
-        assert_eq!(c.attention.rope.sections.iter().sum::<usize>(), 64);
+        assert_eq!(c.attention.rope.sections, [0; 4], "normal RoPE takes no sections");
         assert_eq!(c.sliding, sliding);
         assert_eq!(w.layers.len(), 4);
         assert_eq!(w.layers[0].attention.gate.rows(), 256);
@@ -203,4 +218,90 @@ fn the_reference_commits_a_prefix_and_continues_the_same_way() {
         // The logits are scaled and soft-capped.
         assert!(a.iter().all(|v| v.abs() <= 20.0 + 1e-4));
     });
+}
+
+fn rel_rms(got: &[f32], want: &[f32]) -> f64 {
+    let (mut diff, mut norm) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        diff += (f64::from(*g) - f64::from(*w)).powi(2);
+        norm += f64::from(*w).powi(2);
+    }
+    (diff / norm.max(1e-30)).sqrt()
+}
+
+/// The dense pipeline runs the made-up Muse Glimmer model as the reference: one sliding layer
+/// and one global layer, the post-norms, the separate gate and the scale and soft cap of the
+/// logits, on one device and under a tensor split (which exercises the post-norm merges).
+#[test]
+fn the_dense_pipeline_matches_the_reference_on_one_device_and_under_a_tensor_split() {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+        return;
+    }
+    use ares_cuda::{Device, Segment, Wait};
+    use ares_model::dense::{
+        Dense, DenseArchitecture, Harness, Options as DenseOptions, Rows, Scoring, Session, Spread,
+        Wanted,
+    };
+    use ares_model::muse_glimmer::Architecture;
+    use std::sync::Arc;
+    let dir = TempDir::new("pipeline");
+    let bytes = builder_with(4, &[true, true, false, true], 4, 128, 256, 32, 4, 2).build();
+    let path = dir.file("model.gguf", &bytes);
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w).threads(2);
+    let tokens: Vec<u32> = (0..16).map(|i| ((i * 7 + 3) % 32) as u32).collect();
+    let window = reference.forward(&mut SequenceState::new(&c), &tokens, LogitRows::All).unwrap();
+    let shape = c.shape();
+
+    let Some(device) = common::gpu::gpu() else { return };
+    let opts =
+        DenseOptions { max_rows: 16, logit_rows: 16, window_rows: 0, ..DenseOptions::default() };
+    let tensors = Architecture::tensors(&gguf, &c).unwrap();
+    let mut harness =
+        Harness::<ares_gpu::Cuda, Architecture>::open(device, &shape, &tensors, &opts, 1, 64)
+            .unwrap();
+    let seg = [Segment { row0: 0, n_rows: 16, slot: 0, pos0: 0, direct: true }];
+    let got = harness.step(&seg, &tokens, &(0..16u32).collect::<Vec<_>>()).unwrap();
+    let mut worst = 0.0f64;
+    for row in 0..16 {
+        let want = window.logits_of(row).unwrap();
+        let have = &got[row * 32..(row + 1) * 32];
+        worst = worst.max(rel_rms(have, want));
+    }
+    eprintln!("RES Muse pipeline on one device: logits within {worst:.2e} of the reference");
+    assert!(worst < 5e-2, "one device logits {worst:.2e} from the reference");
+
+    if ares_cuda::device_count().unwrap_or(0) < 2 {
+        eprintln!("one GPU: the tensor split is not tested");
+        return;
+    }
+    let model = Arc::new(
+        Dense::<Architecture>::new(
+            Gguf::open(&path).unwrap(),
+            common::model::byte_tokenizer(None),
+            "muse",
+            &Spread::Tensor(vec![0.5, 0.5]),
+            opts,
+            64,
+        )
+        .unwrap(),
+    );
+    let devices: Vec<Device> = (0..2).map(|i| Device::open(i, Wait::Block).unwrap()).collect();
+    let mut session = Session::start(model, devices, 1, 64, 256 << 20).unwrap();
+    let pairs: Vec<(u32, u32)> =
+        (0..16u32).flat_map(|row| (0..32u32).map(move |token| (row, token))).collect();
+    let rows = Rows { slot: 0, position: 0, tokens: &tokens, direct: true, wanted: Wanted::All };
+    let scored = session.step_scored(&[rows], Scoring { top: 0, scores: &pairs }).unwrap();
+    let mut worst = 0.0f64;
+    for (i, &(row, token)) in pairs.iter().enumerate() {
+        let want = &window.logits_of(row as usize).unwrap()[token as usize];
+        let got = scored.scores[i];
+        let scale = want.abs().max(1.0);
+        worst = worst.max((f64::from(got) - f64::from(*want)).abs() / f64::from(scale));
+    }
+    eprintln!("RES Muse pipeline under a tensor split: logits within {worst:.2e} of the reference");
+    assert!(worst < 1e-1, "tensor split logits {worst:.2e} from the reference");
 }

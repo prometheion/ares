@@ -117,11 +117,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 let source = self.embed_rows()?;
                 self.layers.embed_gather(stream, env.step, dims, &source, p)?;
                 rows::splice(stream, p, self.d, &std::mem::take(&mut self.spliced))?;
+                A::embedding_input(self, env, p)?;
             } else {
                 stream.fill(p, 0, bytes)?;
             }
         }
-        A::embedding_input(self, env, p)?;
         self.mark(stream, Phase::Layers)?;
         self.enqueue_rope(env)?;
 

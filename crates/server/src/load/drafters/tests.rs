@@ -502,6 +502,48 @@ fn mistakes_of_the_options_are_refused_before_a_request() {
     assert_eq!(w.server.requests(), Vec::<String>::new());
 }
 
+/// A model by name with no MTP block (Muse Glimmer) refuses `--drafters mtp`, and points at its
+/// DFlash drafter where it has one; an older-block line for a model with no newer block names only
+/// the block.
+#[test]
+fn a_named_model_without_an_mtp_block_refuses_mtp_and_points_at_its_dflash() {
+    let root = scratch("drafters-no-mtp");
+    let model = synthetic();
+    let named = |dflash: bool| -> &'static Named {
+        Box::leak(Box::new(Named {
+            name: "no-mtp",
+            title: "No MTP",
+            architecture: "qwen4exp",
+            licence: Licence { name: "none", link: "nowhere" },
+            source: SOURCE,
+            quants: &[],
+            mtp: None,
+            mtp_by_default: false,
+            older_mtp: &[],
+            dflash: dflash
+                .then(|| Single { source: SOURCE, file: file_of("dflash.gguf", b"not a drafter") }),
+            tables: &[],
+            family: &[],
+            shape: "",
+            types: "",
+        }))
+    };
+    for (dflash, words) in [
+        (true, "has no MTP block; --drafters dflash drafts with its DFlash drafter"),
+        (false, "has no MTP block; a file of one is named by its path"),
+    ] {
+        let mut options = by_path(&root, &trunk(&model), Some(vec![Drafter::Mtp]));
+        options.named = Some(named(dflash));
+        let error = plan(&options, Mode::Decide, &STOP).unwrap_err().to_string();
+        assert!(error.contains(&format!("--drafters mtp: No MTP {words}")), "{error}");
+    }
+    let without = named(false);
+    assert_eq!(
+        older_said(without, "the model file's MTP block", true, true),
+        "drafter mtp: the model file's MTP block is an older MTP block of No MTP."
+    );
+}
+
 /// The options of a model file that is no model by name, with the drafters `list`.
 fn by_path(root: &Path, model: &[u8], list: Option<Vec<Drafter>>) -> LoadOptions {
     let path = root.join("model-by-path.gguf");

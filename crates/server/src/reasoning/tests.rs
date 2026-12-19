@@ -814,8 +814,14 @@ fn a_reply_in_named_channels_is_split_whatever_the_pieces_cut() {
         (" to=user<|message|>Hello<|eot|>", ("", "Hello")),
         (
             " to=self<|message|>A <| is text.<|eom|><|start|>assistant to=commentary<|message|>Note.<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>",
-            ("A <| is text.", "Note.Done."),
+            ("A <| is text.", "Note.\n\nDone."),
         ),
+        (" to=user<|message|>Answer.<|eot|>", ("", "Answer.")),
+        (
+            " to=self<|message|>Think.<|eom|><|start|>assistant<|message|>Answer.<|eot|>",
+            ("Think.", "Answer."),
+        ),
+        (" to=self<|message|>Think.", ("Think.", "")),
     ];
     for (text, want) in cases {
         for step in [1usize, 2, 3, 5, 100] {
@@ -832,6 +838,24 @@ fn a_reply_in_named_channels_is_split_whatever_the_pieces_cut() {
             got.content.push_str(&last.content);
             assert_eq!((got.reasoning.as_str(), got.content.as_str()), want, "step {step}: {text}");
         }
+    }
+    // A channel header cut short by the token limit is dropped, not content.
+    for cut in [
+        "<|start|>assist",
+        "<|start|>assistant to=us",
+        "<|start|>assistant<|mess",
+        " to=self<|message|>Think.<|eom|><|start|>assistant to=us",
+    ] {
+        let mut splitter = Splitter::extracting(&format, &format.prompt_on);
+        let mut got = Split::default();
+        let split = splitter.push(cut);
+        got.reasoning.push_str(&split.reasoning);
+        got.content.push_str(&split.content);
+        let last = splitter.finish();
+        got.reasoning.push_str(&last.reasoning);
+        got.content.push_str(&last.content);
+        let think = if cut.starts_with(" to=") { "Think." } else { "" };
+        assert_eq!((got.reasoning.as_str(), got.content.as_str()), (think, ""), "{cut}");
     }
 }
 

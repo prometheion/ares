@@ -144,7 +144,11 @@ fn word_end(text: &[u8], p: usize, classes: &Classes) -> usize {
     q.max(p1)
 }
 
-/// Cuts `text` into words as the `inkling2` pre-tokenizer of llama.cpp's GPT-4o family does:
+/// Cuts `text` into words as the `inkling2` pre-tokenizer of llama.cpp's GPT-4o family does.
+///
+/// Ported from llama.cpp (`https://github.com/ggml-org/llama.cpp`), `src/llama-vocab.cpp`
+/// (`tekken_words_c` and the `inkling2` pre-tokenizer), at commit
+/// `5c008e00085f4d3e394f9a1be649284999de1326`:
 ///
 /// ```text
 /// ([^\r\n\p{L}\p{N}]? (upper* lower+ | upper+ lower*) (contraction)?)
@@ -181,23 +185,46 @@ fn is_lower_ascii(c: u32, k: u8) -> bool {
     is_alpha_class(k) && !(u32::from(b'A')..=u32::from(b'Z')).contains(&c)
 }
 
+/// A letter as llama.cpp's simple case folding sees it for the ASCII contractions
+/// (`'ſ` folds to `'s` too).
+fn folded_letter(c: u32) -> Option<u8> {
+    match char::from_u32(c)? {
+        'ſ' => Some(b's'),
+        'a'..='z' => Some(c as u8),
+        'A'..='Z' => Some((c as u8) | 0x20),
+        _ => None,
+    }
+}
+
 /// The length of a case-insensitive contraction at `p` (which starts with `'`), or 0.
 fn contraction_len(text: &[u8], p: usize) -> usize {
     if text.get(p) != Some(&b'\'') {
         return 0;
     }
-    let lower = |b: u8| b.to_ascii_lowercase();
-    let at = |i: usize| text.get(p + i).copied().map(lower);
-    match at(1) {
-        Some(b's' | b't' | b'm' | b'd') => 2,
-        Some(b'r' | b'v') if at(2) == Some(b'e') => 3,
-        Some(b'l') if at(2) == Some(b'l') => 3,
+    let letter = |at: usize| -> Option<(u8, usize)> {
+        if at >= text.len() {
+            return None;
+        }
+        let (c, l) = cpt_at(text, at);
+        folded_letter(c).map(|letter| (letter, l))
+    };
+    let Some((c1, l1)) = letter(p + 1) else { return 0 };
+    match c1 {
+        b's' | b't' | b'm' | b'd' => 1 + l1,
+        b'r' | b'v' => match letter(p + 1 + l1) {
+            Some((b'e', l2)) => 1 + l1 + l2,
+            _ => 0,
+        },
+        b'l' => match letter(p + 1 + l1) {
+            Some((b'l', l2)) => 1 + l1 + l2,
+            _ => 0,
+        },
         _ => 0,
     }
 }
 
 /// The end of a GPT-4o word body at `s` (after an optional prefix), following the two
-/// ordered alternatives and their greedy quantifiers.
+/// ordered alternatives and their greedy quantifiers in one forward scan.
 fn body_end_inkling2(text: &[u8], s: usize, classes: &Classes) -> Option<usize> {
     let n = text.len();
     if s >= n {
@@ -208,53 +235,45 @@ fn body_end_inkling2(text: &[u8], s: usize, classes: &Classes) -> Option<usize> 
     if !is_alpha_class(k0) {
         return None;
     }
-    // Positions of the code points of the alpha run starting at s.
-    let mut cps: Vec<(usize, u32, u8)> = Vec::new();
+    // Alternative A: upper* lower+. The greedy upper run stops at ASCII lowercase
+    // (lower+ takes from there), at the end or at a non-letter. A non-ASCII letter
+    // or mark is in both sets, so if the run reaches the end without ASCII
+    // lowercase, the last one backtracks to is where upper* ends.
     let mut q = s;
+    let mut last_non_ascii_end = None;
     while q < n {
         let (c, l) = cpt_at(text, q);
         let k = classes.class(c);
-        if !is_alpha_class(k) {
+        if !is_alpha_class(k) || !is_upper_ascii(c, k) {
             break;
         }
-        cps.push((q, c, k));
+        if is_lower_ascii(c, k) {
+            last_non_ascii_end = Some(q + l);
+        }
         q += l;
     }
-    // Alternative A: upper* lower+, with backtracking of upper*.
-    let mut upper_end = 0usize;
-    while upper_end < cps.len() && is_upper_ascii(cps[upper_end].1, cps[upper_end].2) {
-        upper_end += 1;
-    }
-    let lower_from = |start: usize| -> Option<usize> {
-        if start >= cps.len() || !is_lower_ascii(cps[start].1, cps[start].2) {
-            return None;
-        }
-        let mut j = start + 1;
-        while j < cps.len() && is_lower_ascii(cps[j].1, cps[j].2) {
-            j += 1;
-        }
-        // The cell after the last code point of the match.
-        Some(if j < cps.len() { cps[j].0 } else { q })
-    };
-    if let Some(end) = lower_from(upper_end) {
-        return Some(end);
-    }
-    // Backtrack upper* one code point at a time (a non-ASCII letter is in both sets).
-    for j in (0..upper_end).rev() {
-        if let Some(end) = lower_from(j) {
+    if q < n {
+        let (c, l) = cpt_at(text, q);
+        let k = classes.class(c);
+        if is_alpha_class(k) && is_lower_ascii(c, k) {
+            let mut end = q + l;
+            while end < n {
+                let (c, l) = cpt_at(text, end);
+                let k = classes.class(c);
+                if !is_alpha_class(k) || !is_lower_ascii(c, k) {
+                    break;
+                }
+                end += l;
+            }
             return Some(end);
         }
     }
-    // Alternative B: upper+ lower*.
-    if upper_end > 0 {
-        let mut j = upper_end;
-        while j < cps.len() && is_lower_ascii(cps[j].1, cps[j].2) {
-            j += 1;
-        }
-        let end = if j < cps.len() { cps[j].0 } else { q };
+    if let Some(end) = last_non_ascii_end {
         return Some(end);
     }
-    None
+    // Alternative B: upper+ lower* (with no lowercase left to take, this is the
+    // upper run alone).
+    (q > s).then_some(q)
 }
 
 fn word_end_inkling2(text: &[u8], p: usize, classes: &Classes) -> usize {
@@ -465,6 +484,13 @@ mod tests {
     fn splits_inkling2_words_like_gpt4o() {
         assert_eq!(inkling_words("Hello world"), ["Hello", " world"]);
         assert_eq!(inkling_words("don't I'LL"), ["don't", " I'LL"]);
+        assert_eq!(inkling_words("it'ſ"), ["it'ſ"], "long s folds like an s");
+        // A long mixed run is one linear scan, not one allocation per word.
+        let mixed = "aB".repeat(200_000);
+        let started = std::time::Instant::now();
+        let words = inkling_words(&mixed);
+        assert_eq!(words.concat(), mixed);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert_eq!(inkling_words("camelCaseWord"), ["camel", "Case", "Word"]);
         assert_eq!(inkling_words("2024 12345"), ["202", "4", " ", "123", "45"]);
         assert_eq!(inkling_words("x = (y);\n"), ["x", " =", " (", "y", ");\n"]);

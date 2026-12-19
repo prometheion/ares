@@ -96,20 +96,10 @@ pub(crate) struct Table<'g> {
     claimed: HashSet<String>,
 }
 
-/// The dimensions of a tensor without the trailing 1s some GGUF writers pad a tensor's shape to
-/// four dimensions with (unsloth's Muse Glimmer files record every tensor with four). Keeping at
-/// least one dimension, as llama.cpp compares tensor dims.
-fn trimmed_dims(mut dims: &[u64]) -> &[u64] {
-    while dims.len() > 1 && dims[dims.len() - 1] == 1 {
-        dims = &dims[..dims.len() - 1];
-    }
-    dims
-}
-
 /// Whether a tensor recorded with `found` dimensions has the `expected` shape, ignoring trailing
-/// 1s on either side.
+/// 1s on either side (some of unsloth's Muse Glimmer quants record every tensor with four).
 fn dims_match(found: &[u64], expected: &[u64]) -> bool {
-    trimmed_dims(found) == trimmed_dims(expected)
+    ares_gguf::trimmed_dims(found) == ares_gguf::trimmed_dims(expected)
 }
 
 impl<'g> Table<'g> {
@@ -237,23 +227,11 @@ impl<'g> Table<'g> {
         self.decode(info)
     }
 
-    /// The vector `name` of `len` values decoded to `f32`.
+    /// The vector `name` of `len` values decoded to `f32`, stored as a vector or as a matrix of
+    /// one column (`[len, 1]`, as Qwen4-35B-A3B's BF16 file stores the gates of its shared
+    /// experts, or padded with trailing 1s).
     pub(crate) fn vector(&mut self, name: &str, len: usize) -> Result<Vec<f32>, FileError> {
         self.floats(name, &[len as u64])
-    }
-
-    /// The vector `name` of `len` values, stored as a vector or as a matrix of one column
-    /// (`[len, 1]`, as Qwen4-35B-A3B's BF16 file stores the gates of its shared experts).
-    pub(crate) fn vector_or_column(
-        &mut self,
-        name: &str,
-        len: usize,
-    ) -> Result<Vec<f32>, FileError> {
-        let column = [len as u64, 1];
-        match self.gguf.tensor(name) {
-            Some(info) if dims_match(info.dims.as_slice(), &column) => self.floats(name, &column),
-            _ => self.vector(name, len),
-        }
     }
 
     /// The first tensor of the file that no one took and for which `ours`
@@ -283,7 +261,7 @@ impl<'g> Table<'g> {
 pub(crate) fn vocabulary(gguf: &Gguf, n_embd: usize) -> Result<usize, FileError> {
     let name = "token_embd.weight";
     let embd = gguf.tensor(name).ok_or_else(|| FileError::MissingTensor { name: name.into() })?;
-    let dims = trimmed_dims(embd.dims.as_slice());
+    let dims = ares_gguf::trimmed_dims(embd.dims.as_slice());
     if dims.len() != 2 || dims[0] != n_embd as u64 {
         return Err(FileError::TensorShape {
             name: name.into(),
@@ -307,9 +285,9 @@ mod tests {
     use super::*;
     use ares_gguf::GgufBuilder;
 
-    /// A tensor written with four dimensions, padded with trailing 1s (as unsloth's Muse
-    /// Glimmer files are), is taken as the same shape as its real dimensions, by the weight
-    /// table and by the vocabulary check.
+    /// A tensor written with four dimensions, padded with trailing 1s (as some of unsloth's
+    /// Muse Glimmer quants are), is taken as the same shape as its real dimensions, by the
+    /// weight table and by the vocabulary check. A leading or middle 1 is not trimmed.
     #[test]
     fn trailing_one_dimensions_match_their_real_shape() {
         let dir = std::env::temp_dir().join(format!("ares-table-dims-{}", std::process::id()));
@@ -333,6 +311,9 @@ mod tests {
             table.find("token_embd.weight", &[2, 5]),
             Err(FileError::TensorShape { .. })
         ));
+        assert!(!dims_match(&[1, 2], &[2]), "[1, n] is not [n]");
+        assert!(!dims_match(&[2, 1, 3], &[2, 3]), "a 1 before a real dimension stays");
+        assert!(dims_match(&[2, 1, 1, 1], &[2, 1]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

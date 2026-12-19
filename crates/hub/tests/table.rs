@@ -53,7 +53,7 @@ fn every_entry_is_a_pinned_file() {
     // Models with an MTP block draft by default where the table says so; Qwen4 35B-A3B's quants
     // of an older revision do not (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
     for model in table::models() {
-        assert_eq!(model.mtp_by_default, model.mtp.is_some(), "{}", model.name);
+        assert!(!model.mtp_by_default || model.mtp.is_some(), "{}", model.name);
     }
     let muse = table::named("muse-glimmer").unwrap();
     assert!(muse.mtp.is_none());

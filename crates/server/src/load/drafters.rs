@@ -290,10 +290,17 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
         };
         Ok(Origin::Official(match kind {
             Kind::Mtp => named.mtp.as_ref().ok_or_else(|| {
-                refuse(format!(
-                    "--drafters mtp: {} has no MTP block; a file of one is named by its path",
-                    named.title
-                ))
+                refuse(match &named.dflash {
+                    Some(_) => format!(
+                        "--drafters mtp: {} has no MTP block; --drafters dflash drafts with its \
+                         DFlash drafter",
+                        named.title
+                    ),
+                    None => format!(
+                        "--drafters mtp: {} has no MTP block; a file of one is named by its path",
+                        named.title
+                    ),
+                })
             })?,
             Kind::Dflash => named.dflash.as_ref().ok_or_else(|| {
                 refuse(format!(

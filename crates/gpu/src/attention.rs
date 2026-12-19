@@ -145,6 +145,8 @@ pub trait PlanConfig: Copy + Send + Sync + std::fmt::Debug {
         sequences: u32,
         mean: bool,
     ) -> u64;
+    /// The most items one item of the planner becomes when the device's shapes cut it by rows.
+    fn cut_items_bound(&self, q_per_kv: u32) -> u64;
 }
 
 /// The planner of a step's attention (`ares_cuda::Planner`).

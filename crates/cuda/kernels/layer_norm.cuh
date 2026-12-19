@@ -157,23 +157,26 @@ ARES_KERNEL ares_gather_rows(const AresStep* step, const float* x, const float* 
 // the same for every attention layer, so a step builds it once.
 // One block per row, one thread per pair.
 ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, float freq_base, uint32_t s0,
-                            uint32_t s1, uint32_t s2, uint32_t s3) {
+                            uint32_t s1, uint32_t s2, uint32_t s3, uint32_t normal) {
     const uint32_t row = blockIdx.x;
     const uint32_t p = threadIdx.x;
     const uint32_t half = rot >> 1;
     if (row >= step->n_rows || p >= half) {
         return;
     }
-    const uint32_t total = s0 + s1 + s2 + s3;
-    const uint32_t sector = p % total;
-    const uint32_t kind = sector % 3;
-    int stream = 3;
-    if (kind == 0 && sector < 3 * s0) {
-        stream = 0;
-    } else if (kind == 1 && sector < 3 * s1) {
-        stream = 1;
-    } else if (kind == 2 && sector < 3 * s2) {
-        stream = 2;
+    int stream = 0;
+    if (!normal) {
+        const uint32_t total = s0 + s1 + s2 + s3;
+        const uint32_t sector = p % total;
+        const uint32_t kind = sector % 3;
+        stream = 3;
+        if (kind == 0 && sector < 3 * s0) {
+            stream = 0;
+        } else if (kind == 1 && sector < 3 * s1) {
+            stream = 1;
+        } else if (kind == 2 && sector < 3 * s2) {
+            stream = 2;
+        }
     }
     const double position = static_cast<double>(ares_step_pos(step)[static_cast<size_t>(row) * 4 + stream]);
     const double freq = pow(static_cast<double>(freq_base), -2.0 * static_cast<double>(p) / static_cast<double>(rot));

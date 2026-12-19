@@ -38,16 +38,8 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 const uint MAX_DEVICES = 8;
+const uint MAX_CHUNKS_PER_THREAD = 8;
 shared float partial[8];
-
-vec4 wire_sum(uint64_t row, uint64_t chunk0, uint c, uint64_t factors, bool wide,
-              uint64_t src[MAX_DEVICES], float up[MAX_DEVICES], uint n) {
-    vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
-    for (uint r = 1; r < n; r++) {
-        s += wire_load(src[r], chunk0 + c, up[r], wide);
-    }
-    return s;
-}
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -70,10 +62,14 @@ void main() {
     }
 
     float ssq = 0.0;
+    vec4 sums[MAX_CHUNKS_PER_THREAD];
     if (!post) {
         if (live) {
             for (uint c = tid; c < chunks; c += 256) {
-                const vec4 s = wire_sum(row, chunk0, c, factors, wide, src, up, n);
+                vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
+                for (uint r = 1; r < n; r++) {
+                    s += wire_load(src[r], chunk0 + c, up[r], wide);
+                }
                 const vec4 y = ldv4(pc.x + 16 * (chunk0 + c)) + s;
                 LVec4(pc.x + 16 * (chunk0 + c)).v[0] = y;
                 ssq += dot(y, y);
@@ -82,9 +78,16 @@ void main() {
     } else {
         float post_ssq = 0.0;
         if (live) {
-            for (uint c = tid; c < chunks; c += 256) {
-                const vec4 s = wire_sum(row, chunk0, c, factors, wide, src, up, n);
-                post_ssq += dot(s, s);
+            for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
+                const uint c = tid + 256u * i;
+                if (c < chunks) {
+                    vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
+                    for (uint r = 1; r < n; r++) {
+                        s += wire_load(src[r], chunk0 + c, up[r], wide);
+                    }
+                    sums[i] = s;
+                    post_ssq += dot(s, s);
+                }
             }
         }
         post_ssq = subgroupClusteredAdd(post_ssq, 32);
@@ -101,12 +104,14 @@ void main() {
         }
         const float post_scale = inversesqrt(total_s / float(pc.d) + pc.post_eps);
         barrier();
-        for (uint c = tid; c < chunks; c += 256) {
-            const vec4 s = wire_sum(row, chunk0, c, factors, wide, src, up, n);
-            const vec4 nv = s * post_scale * ldv4(pc.post_weight + 16 * uint64_t(c));
-            const vec4 y = ldv4(pc.x + 16 * (chunk0 + c)) + nv;
-            LVec4(pc.x + 16 * (chunk0 + c)).v[0] = y;
-            ssq += dot(y, y);
+        for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
+            const uint c = tid + 256u * i;
+            if (c < chunks) {
+                const vec4 nv = sums[i] * post_scale * ldv4(pc.post_weight + 16 * uint64_t(c));
+                const vec4 y = ldv4(pc.x + 16 * (chunk0 + c)) + nv;
+                LVec4(pc.x + 16 * (chunk0 + c)).v[0] = y;
+                ssq += dot(y, y);
+            }
         }
     }
     if (mode == 0u) {

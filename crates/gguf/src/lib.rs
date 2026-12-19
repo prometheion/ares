@@ -45,6 +45,15 @@ pub struct Dims {
     dims: [u64; MAX_DIMS],
 }
 
+/// The dimensions of a tensor without the trailing 1s some GGUF writers pad a tensor's shape to
+/// four dimensions with, keeping at least one dimension (as llama.cpp compares tensor dims).
+pub fn trimmed_dims(mut dims: &[u64]) -> &[u64] {
+    while dims.len() > 1 && dims[dims.len() - 1] == 1 {
+        dims = &dims[..dims.len() - 1];
+    }
+    dims
+}
+
 impl Dims {
     pub fn new(dims: &[u64]) -> Option<Self> {
         if dims.len() > MAX_DIMS {

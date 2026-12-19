@@ -242,7 +242,10 @@ impl<'g> Full<'g> {
         let name = &*tensor.name;
         let weights = match self.experts {
             true => name.contains("_exps.") || name.contains(".experts."),
-            false => tensor.dims.as_slice().len() == 2 && name.ends_with(".weight"),
+            false => {
+                ares_gguf::trimmed_dims(tensor.dims.as_slice()).len() == 2
+                    && name.ends_with(".weight")
+            }
         };
         let wanted: &[GgmlType] = match level {
             Level::Q4 => &[GgmlType::Q4_K, GgmlType::Q4_0],

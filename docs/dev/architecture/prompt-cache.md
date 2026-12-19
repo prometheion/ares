@@ -11,6 +11,12 @@ A model takes part when its device side moves its state to the host and back
 | RAM | what the devices gave up, page-locked, inside `--ram` | `crates/runtime/src/cache/ram.rs` (what it holds, what goes first), `cache/moves.rs` (when things move) |
 | SSD (`--cache <DIR>`) | what left RAM, and what is worth keeping when an engine ends | `cache/ssd/` (`pump.rs` moves it) over `ares-store` |
 
+**Sliding-window rings** ([sequence-state.md](sequence-state.md#sliding-window-rings)) are
+per-sequence state, not shared pages: the prompt cache keeps only the shared pages of a model's
+global layers (and of sliding layers whose formats keep them in pages), and a ring is saved and
+restored with the sequence's checkpoint. A replay after a restore rebuilds the ring from the
+replayed rows like any step writes it.
+
 A run that comes back from either level enters the index through the same helpers
 (`run_of`, `deepest`, `run_pages`, `take_page`, `keeps_form`, `Cache::hang`): RAM's at once
 inside the look, the drive's across the pump's rounds. A page of a run enters the index only where

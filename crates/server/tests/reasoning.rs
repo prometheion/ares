@@ -334,6 +334,71 @@ async fn an_effort_the_template_refuses_is_its_default_for_high_and_refused_else
     assert!(variables.contains(&("reasoning_effort".to_owned(), Json::String("high".into()))));
 }
 
+/// Muse Glimmer's channel framing, as its template declares it.
+fn channel_thinking() -> ThinkingFormat {
+    ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ares_api::ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    }
+}
+
+/// A channeled template cannot bind structured output with a grammar: the channel
+/// headers and separators are control tokens, and the self channel is optional.
+#[tokio::test]
+async fn structured_output_is_refused_with_a_channeled_template() {
+    let (_, app) = serve(Vec::new(), Some(channel_thinking()), ModelOptions::default()).await;
+    let error = refused(&app, json!({"json_schema": {"type": "object"}})).await;
+    assert_eq!(error["param"], "json_schema");
+    assert!(
+        error["message"].as_str().unwrap().contains("channeled chat template of this model"),
+        "{error}"
+    );
+}
+
+/// Forced tool calls are refused with a channeled template too: the grammar would bind
+/// inside the reasoning channel instead of after a content channel's header.
+#[tokio::test]
+async fn forced_tool_calls_are_refused_with_a_channeled_template() {
+    let engine = MockEngine::script(Vec::new());
+    engine.set_chat_format(ChatFormat {
+        thinking: Some(channel_thinking()),
+        tools: Some(qwen_tools()),
+        system_first: true,
+    });
+    let app = router_of(engine, ModelOptions::default(), Config::default()).await;
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }
+    }]);
+    for choice in
+        [json!("required"), json!({"type": "function", "function": {"name": "get_weather"}})]
+    {
+        let error = refused(&app, json!({"tools": tools, "tool_choice": choice})).await;
+        assert_eq!(error["param"], "tool_choice");
+        assert!(
+            error["message"].as_str().unwrap().contains("channeled chat template of this model"),
+            "{error}"
+        );
+    }
+}
+
 /// A system or developer message inside a conversation is a message of the
 /// user on the chat and Responses routes, as on the Messages route; the ones
 /// before every other message are one system message.

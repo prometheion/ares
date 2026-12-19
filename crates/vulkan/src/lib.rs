@@ -139,9 +139,9 @@ pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };
 pub use layers::{
-    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MergeNorm, NormKind, OutputGate,
-    RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord, Wire,
-    partial_wire_bytes,
+    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
+    NormKind, OutputGate, RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord,
+    Wire, partial_wire_bytes,
 };
 pub use memory::{DeviceBuffer, DevicePtr, HostPages, ShareKind, SharedMemory, StagingBuffer};
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};

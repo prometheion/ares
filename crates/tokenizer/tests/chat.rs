@@ -301,6 +301,7 @@ fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
         ),
         ("{{ 'a' if x }}", "a conditional expression without else"),
         ("{{ f(*args) }}", "the function 'f'"),
+        ("{{ strftime_now('%Y') }}", "without an `if strftime_now is defined` guard"),
     ];
     for (template, what) in cases {
         match ChatTemplate::new(template, "", "") {
@@ -368,6 +369,53 @@ fn reads_a_list_backwards_without_failing_on_an_empty_one() {
         ..ChatOptions::default()
     };
     assert!(matches!(render(on_string, &[user("x")], &options), Err(ChatError::Render(_))));
+}
+
+#[test]
+fn slices_one_sided_bounds_as_lists_and_strings() {
+    let r = |t: &str| render(t, &[user("x")], &no_prompt()).unwrap();
+    assert_eq!(
+        r("{% set xs = [1, 2, 3, 4] %}{{ xs[1:] | length }}{{ xs[1:] is sequence }}{{ \
+             xs[:-1] | tojson }}{{ xs[1:][0] }}|{{ 'abcd'[:-1] }}|{{ 'abcd'[2:] }}"),
+        "3True[1, 2, 3]2|abc|cd"
+    );
+    assert_eq!(
+        r("{% set xs = [1, 2, 3] %}{{ xs[-2:] | tojson }}{{ xs[1:] | tojson }}"),
+        "[2, 3][2, 3]"
+    );
+}
+
+#[test]
+fn unique_keeps_values_of_different_types_apart_and_join_defaults_empty() {
+    let r = |t: &str| render(t, &[user("x")], &no_prompt()).unwrap();
+    assert_eq!(
+        r("{{ ['1', 1, 'true', true, '1', 1] | unique | tojson }}"),
+        r#"["1", 1, "true", true]"#
+    );
+    assert_eq!(r("{{ ['a', 'b', 'c'] | join }}|{{ ['a', 'b'] | join('-') }}"), "abc|a-b");
+}
+
+#[test]
+fn strftime_now_must_be_guarded_by_its_defined_test() {
+    let output = render(
+        "{% if strftime_now is defined %}{{ strftime_now('%Y') }}{% else %}no clock{% endif %}\
+         |{{ strftime_now('%Y') if strftime_now is defined else 'none' }}",
+        &[user("x")],
+        &no_prompt(),
+    )
+    .unwrap();
+    assert_eq!(output, "no clock|none");
+    for template in [
+        "{{ strftime_now('%Y') }}",
+        "{% if true %}{{ strftime_now('%Y') }}{% endif %}",
+        "{{ 'x' if strftime_now is defined else strftime_now('%Y') }}",
+    ] {
+        let error = ChatTemplate::new(template, "", "").unwrap_err();
+        assert!(
+            matches!(&error, ChatError::Unsupported { what, .. } if what.contains("strftime_now")),
+            "{template:?}: {error}"
+        );
+    }
 }
 
 #[test]

@@ -193,7 +193,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// The keys `k` and values `v` of the rows of the step appended to the pool of `state` (a
-    /// replay's rows append none). `n_kv` is this device's KV heads of the layer.
+    /// replay's rows append none to the shared pages; ring layers still write them to rebuild
+    /// their rings). `n_kv` is this device's KV heads of the layer.
     ///
     /// # Safety
     ///

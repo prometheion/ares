@@ -85,7 +85,7 @@ pub(super) const MUSEGLIMMER: Kind = Kind {
     name: "a muse-glimmer model",
     mtp: Ok(MtpFiles {
         is_block: |_| false,
-        described: "a file of architecture 'muse-glimmer' has no MTP block",
+        described: "not a file of architecture 'muse-glimmer', which has no MTP block",
     }),
     no_dflash: None,
     images: false,
@@ -422,7 +422,8 @@ impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
         budget: &Budget,
     ) -> Result<Loaded, LoadError> {
         let (context, pages) = (self.context, self.pages);
-        log_taken(model, &self.held, &self.footprint, self.parallel, pages)?;
+        let kv = self.options.kv.unwrap_or(Options::default().kv);
+        log_taken(model, &self.held, &self.footprint, self.parallel, pages, kv)?;
         match self.near.pages {
             Some(first) => tracing::info!(
                 "context: {context} tokens of sequence state: the recurrent state and the \
@@ -1519,9 +1520,25 @@ fn log_taken<A: DenseArchitecture>(
     footprint: &[Footprint],
     parallel: u32,
     pages: u32,
+    kv: (CacheFormat, CacheFormat),
 ) -> Result<(), LoadError> {
     for ((h, report), f) in held.iter().zip(model.reports()).zip(footprint) {
         let state = report.state_bytes_per_slot * u64::from(parallel);
+        let rings = report.ring_bytes_per_slot * u64::from(parallel);
+        let state_line = if rings > 0 {
+            format!(
+                "state {} ({} per sequence, of which sliding-window rings {}),",
+                Bytes(state),
+                Bytes(report.state_bytes_per_slot),
+                Bytes(rings),
+            )
+        } else {
+            format!(
+                "recurrent state {} ({} per sequence),",
+                Bytes(state),
+                Bytes(report.state_bytes_per_slot),
+            )
+        };
         let kv_bytes = report.page_bytes * u64::from(pages);
         let draft = report.mtp.as_ref().map_or(0, |d| d.carry + d.scratch + d.records);
         let exact = report.exact_bytes + report.mtp.as_ref().map_or(0, |d| d.exact);
@@ -1543,9 +1560,9 @@ fn log_taken<A: DenseArchitecture>(
             kv_bytes = kv_bytes,
             taken_bytes = taken,
             free_bytes = free,
-            "device {} ({}): weights {} in {:.1} s{}{}, recurrent state {} ({} per sequence), K \
-             and V {} ({} per 1000 tokens), exact K/V entries {}, step scratch {}, inputs kept \
-             for draft windows {}, MTP block buffers {}, everything else {}; taken {}, free {}",
+            "device {} ({}): weights {} in {:.1} s{}{}, {} K and V {} ({} per 1000 tokens), \
+             exact K/V entries {}, step scratch {}, inputs kept for draft windows {}, MTP block \
+             buffers {}, everything else {}; taken {}, free {}",
             h.device.ordinal(),
             report.device,
             Bytes(report.weight_bytes),
@@ -1556,8 +1573,7 @@ fn log_taken<A: DenseArchitecture>(
                 .map(|d| format!(" (of which the MTP block {})", Bytes(d.weights)))
                 .unwrap_or_default(),
             embedding_note(&report.embedding),
-            Bytes(state),
-            Bytes(report.state_bytes_per_slot),
+            state_line,
             Bytes(kv_bytes),
             Bytes(report.page_bytes * 1000 / u64::from(CELLS_PER_PAGE)),
             Bytes(exact),
@@ -1597,6 +1613,32 @@ fn log_taken<A: DenseArchitecture>(
         );
         if let Opened::Vulkan(device, _) = &h.device {
             super::placement::check_placement(device);
+        }
+        if report.sliding_layers > 0 {
+            if report.ringed_layers > 0 {
+                tracing::info!(
+                    "device {}: {} of {} sliding-window layers keep their K and V in {}-page \
+                     per-sequence rings ({} per sequence)",
+                    h.device.ordinal(),
+                    report.ringed_layers,
+                    report.sliding_layers,
+                    report.ring_pages,
+                    Bytes(report.ring_bytes_per_slot * u64::from(parallel)),
+                );
+            } else {
+                tracing::info!(
+                    "device {}: sliding-window rings are off with K and V as {:?}/{:?}; the {} \
+                     sliding layers keep full-context pages instead ({} in all, up to {} pages a \
+                     sequence), and every prompt row past its window becomes a sparse item of its \
+                     own",
+                    h.device.ordinal(),
+                    kv.0,
+                    kv.1,
+                    report.sliding_layers,
+                    Bytes(kv_bytes),
+                    pages,
+                );
+            }
         }
         let layouts = &report.layouts;
         tracing::info!(

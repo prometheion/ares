@@ -401,3 +401,45 @@ fn place(terminal: &mut dyn Terminal, here: &Path, text: &str) -> Result<PathBuf
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recommend::Recommendation;
+
+    #[test]
+    fn the_plan_of_a_model_with_a_dflash_drafter_and_no_mtp_block_names_it() {
+        let named = ares_hub::table::named("muse-glimmer").unwrap();
+        assert!(named.mtp.is_none());
+        let quant = named.quant("UD-Q4_K_XL").unwrap();
+        let dflash = named.dflash.as_ref().unwrap();
+        let survey = Survey {
+            machine: Vec::new(),
+            refused: None,
+            dir: PathBuf::from("/models"),
+            free: None,
+            models: Vec::new(),
+        };
+        let offer = Offer {
+            named,
+            recommendation: Recommendation {
+                model: named.name,
+                title: named.title,
+                quant: Some(quant.name),
+                why: "the test".into(),
+                quants: Vec::new(),
+            },
+            here: vec![quant.name],
+            begun: Vec::new(),
+        };
+        let text = plan(&survey, &offer, quant);
+        let line = format!(
+            "  no drafter by default; --drafters dflash fetches {} of {} ({}), where it is not \
+             there, written in Q4 and in Q2\n",
+            dflash.file.path,
+            dflash.source.repository,
+            Bytes(dflash.file.bytes)
+        );
+        assert!(text.contains(&line), "{text}");
+    }
+}

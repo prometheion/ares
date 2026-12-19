@@ -16,6 +16,15 @@ Ares runs three model architectures from GGUF files. A model's id is one of:
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer"), and so is a
 file that names none. A split model loads from any of its parts.
 
+Muse Glimmer's chat template is rendered without its `Current date` line: Ares keeps
+`strftime_now` undefined, so the template's `if strftime_now is defined` branch is skipped
+(llama.cpp and Hugging Face include that line). Its GGUF asks for a beginning-of-text token
+(200000) and the tokenizer adds exactly one, dropping the duplicate when the template writes
+`bos_token` itself. llama.cpp's `inkling2` pre-tokenizer sets `special_bos_id` to null, though
+a llama.cpp that reads the file's `tokenizer.ggml.bos_token_id` back adds the same BOS; against
+a build that leaves it null, a prompt's first token differs by that BOS. A raw `/completion`
+prompt that starts with the BOS text still gets the added BOS and the text's BOS, two in all.
+
 ## Models by name
 
 Four models can be named instead of a file. Ares fetches them; [options.md](options.md#a-model-by-name)

@@ -782,7 +782,12 @@ fn vk_norm_kind(k: NormKind) -> ares_vulkan::NormKind {
 }
 
 fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
-    ares_vulkan::RopeParams { dim: r.dim, freq_base: r.freq_base, sections: r.sections }
+    ares_vulkan::RopeParams {
+        dim: r.dim,
+        freq_base: r.freq_base,
+        sections: r.sections,
+        normal: r.normal,
+    }
 }
 
 fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
@@ -1607,6 +1612,10 @@ impl crate::PlanConfig for ares_vulkan::PlanConfig {
             self, kv_heads, q_per_kv, rows, alone, sequences, mean,
         )
     }
+
+    fn cut_items_bound(&self, _q_per_kv: u32) -> u64 {
+        1
+    }
 }
 
 impl crate::Planner<Vulkan> for ares_vulkan::Planner {
@@ -2023,8 +2032,18 @@ mod tests {
             }
         );
         assert_eq!(
-            vk_rope(RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }),
-            ares_vulkan::RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }
+            vk_rope(RopeParams {
+                dim: 64,
+                freq_base: 1e7,
+                sections: [11, 11, 10, 0],
+                normal: false,
+            }),
+            ares_vulkan::RopeParams {
+                dim: 64,
+                freq_base: 1e7,
+                sections: [11, 11, 10, 0],
+                normal: false,
+            }
         );
         assert_eq!(
             vk_attention_shape(AttentionShape {

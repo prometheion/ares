@@ -40,7 +40,7 @@ pub const ITEM_CAUSAL: u32 = 2;
 pub const ITEM_FINAL: u32 = 4;
 /// The item runs on the tensor-core kernels whatever its vectors and formats.
 pub const ITEM_TENSOR: u32 = 8;
-/// The item's rows see only their newest `pad` cells up to their position (a sliding window).
+/// The item's rows see only their newest `window` cells up to their position (a sliding window).
 pub const ITEM_SLIDING: u32 = 16;
 const CONVERTED_BIT: u32 = 0x8000_0000;
 
@@ -67,7 +67,8 @@ pub struct AttnItem {
     /// instead of the table; 0 for none.
     pub swap_tile: u32,
     pub swap_entry: u32,
-    pub pad: u32,
+    /// For an item with `ITEM_SLIDING`: the newest cells each row reads.
+    pub window: u32,
 }
 
 impl AttnItem {
@@ -93,7 +94,7 @@ impl AttnItem {
                     i.slot,
                     i.swap_tile,
                     i.swap_entry,
-                    i.pad,
+                    i.window,
                 ]
             })
             .flat_map(u32::to_le_bytes)
@@ -347,7 +348,7 @@ impl PlanConfig {
     /// The most items one item of the planner becomes when `fit_items` cuts it to
     /// [`PlanConfig::held_vecs`], for `q_per_kv` vectors a row: 1 where every shape holds its
     /// own vectors.
-    fn cut_items_bound(&self, q_per_kv: u32) -> u64 {
+    pub fn cut_items_bound(&self, q_per_kv: u32) -> u64 {
         let g = q_per_kv.max(1);
         let mut most = 1;
         for held in self.held_vecs {
@@ -485,7 +486,7 @@ struct Dense {
 }
 
 /// Consecutive rows of a sliding-window layer, starting at cell `pos0`, read by the prompt
-/// kernel over aligned prompt tiles with a per-row sliding mask (`pad` in the item is `window`).
+/// kernel over aligned prompt tiles with a per-row sliding mask (`window` in the item).
 #[derive(Debug)]
 struct Sliding {
     table: u32,
@@ -657,10 +658,13 @@ impl Planner {
             "the table has {} entries, {need} are needed",
             entries.len()
         );
+        assert!(window > 0, "a sliding window needs at least one cell");
         let g = self.geo.q_per_kv.max(1);
+        let prompt_held = self.cfg.held(self.geo.head_dim)
+            [AttnShape::ALL.iter().position(|s| *s == AttnShape::Prompt128).unwrap()];
         let per = (AttnShape::Prompt128.max_vecs() / g).max(1);
         let min_rows = AttnShape::Decode48.max_vecs() / g + 1;
-        if per >= min_rows && n_rows >= min_rows {
+        if prompt_held >= g && per >= min_rows && n_rows >= min_rows {
             let full = n_rows / per;
             let leftover = n_rows % per;
             let grouped = if leftover >= min_rows { n_rows } else { full * per };
@@ -939,7 +943,7 @@ impl Planner {
             while r < s.n_rows {
                 let n = per.min(s.n_rows - r);
                 let pos0 = s.pos0 + r;
-                let start = window_start(pos0, s.window);
+                let start = (window_start(pos0, s.window) / 32) * 32;
                 work += u64::from(pos0 + n - start);
                 r += n;
             }
@@ -1018,6 +1022,20 @@ impl Planner {
                 r += n;
             }
         }
+        for s in &self.sliding {
+            let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
+            let mut r = 0;
+            while r < s.n_rows {
+                let n = per.min(s.n_rows - r);
+                let pos0 = s.pos0 + r;
+                let start = (window_start(pos0, s.window) / 32) * 32;
+                let cells = u64::from(pos0 + n - start);
+                prompt_tiles += 1;
+                prompt_cells += cells;
+                longest = longest.max(cells);
+                r += n;
+            }
+        }
         // Their share of a budget, in proportion to their cells as `pieces_for` gives the budget
         // to the other tiles.
         let share = |budget: u64| -> u32 {
@@ -1070,8 +1088,8 @@ impl Planner {
         }
         // Sliding-window prompt rows: tiles of rows read their windows together through the
         // prompt kernel's sliding mask, one aligned range from the earliest window's start to the
-        // last row's cell. The pieces are whole entries of one kind (one piece for the
-        // converted entries of a ring layer).
+        // last row's cell. The pieces are whole entries of one kind, sharing the prompt budget
+        // with the dense prompt tiles (at least one piece, up to one per entry).
         for s in &self.sliding {
             let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
             let mut r = 0;
@@ -1080,7 +1098,7 @@ impl Planner {
                 let pos0 = s.pos0 + r;
                 let start = (window_start(pos0, s.window) / 32) * 32;
                 let end = pos0 + n;
-                let pieces = Self::pieces_of_entries(&s.kinds, start..end, 1);
+                let pieces = Self::pieces_of_entries(&s.kinds, start..end, prompt_pieces);
                 b.tile(s.table, s.first_row + r, n, pos0, pieces, true, 0, None, Some(s.window));
                 r += n;
             }
@@ -1110,19 +1128,33 @@ impl Planner {
             // The prompt kernel's items piece by piece, then KV head: the blocks that run at
             // once read the same cells, which the L2 cache then holds for all of them.
             if shape == AttnShape::Prompt128 {
-                items.sort_by_key(|i| (split && !i.direct(), i.slot, i.kv_head, i.row0));
+                items.sort_by_key(|i| {
+                    (i.flags & ITEM_SLIDING != 0, split && !i.direct(), i.slot, i.kv_head, i.row0)
+                });
             } else {
                 items.sort_by_key(|i| (split && !i.direct(), std::cmp::Reverse(i.total)));
             }
-            let first =
-                if split { items.iter().filter(|i| i.direct()).count() } else { items.len() };
+            // One launch per contiguous run of items with the same sliding flag and, where the
+            // converted and exact kinds run on different kernels, the same kind.
             let start = plan.items.len();
-            plan.items.extend(items);
-            let end = plan.items.len();
-            for part in [start..start + first, start + first..end] {
-                if !part.is_empty() {
-                    plan.groups.push((shape, part));
+            let mut parts = Vec::new();
+            let mut at = 0;
+            while at < items.len() {
+                let sliding = items[at].flags & ITEM_SLIDING != 0;
+                let direct = items[at].direct();
+                let mut end = at + 1;
+                while end < items.len()
+                    && (items[end].flags & ITEM_SLIDING != 0) == sliding
+                    && (!split || items[end].direct() == direct)
+                {
+                    end += 1;
                 }
+                parts.push(start + at..start + end);
+                at = end;
+            }
+            plan.items.extend(items);
+            for part in parts {
+                plan.groups.push((shape, part));
             }
         }
         plan.state_slots = next_slot;
@@ -1213,6 +1245,10 @@ impl Builder {
                 );
                 3
             };
+            if let Some(window) = sliding {
+                assert_eq!(shape, 4, "a sliding item runs on the prompt kernel (shape Prompt128)");
+                assert!(window > 0, "a sliding item needs a window");
+            }
             let ranges_off = self.plan.ranges.len() as u32;
             let mut before = 0;
             for r in &piece.ranges {
@@ -1236,7 +1272,7 @@ impl Builder {
                     slot: slot0 + slot as u32,
                     swap_tile,
                     swap_entry,
-                    pad: sliding.unwrap_or(0),
+                    window: sliding.unwrap_or(0),
                 });
             }
         }
@@ -1450,7 +1486,7 @@ mod tests {
                                 item.flags & ITEM_CONVERTED != 0
                             );
                             let sliding = item.flags & ITEM_SLIDING != 0;
-                            let low = if sliding { window_start(pos, item.pad) } else { 0 };
+                            let low = if sliding { window_start(pos, item.window) } else { 0 };
                             if cell <= pos && cell >= low {
                                 seen[cell as usize] += 1;
                             } else if cell > pos {
@@ -2016,10 +2052,16 @@ mod tests {
         check(&plan, &geo, &entries, &want);
         let sliding: Vec<_> = plan.items.iter().filter(|i| i.flags & ITEM_SLIDING != 0).collect();
         assert!(!sliding.is_empty());
-        assert!(sliding.iter().all(|i| i.pad == window as u32), "window in the item");
+        assert!(sliding.iter().all(|i| i.window == window as u32), "window in the item");
         assert!(sliding.iter().all(|i| i.n_rows * geo.q_per_kv <= AttnShape::Prompt128.max_vecs()));
-        // The tiles are 8 and 4 rows of 16 heads: both on the prompt kernel.
-        assert_eq!(sliding.len(), 4, "two tiles of rows, two KV heads");
+        // The tiles are 8 and 4 rows of 16 heads: both on the prompt kernel, one or more pieces
+        // each and KV head.
+        let tiles: std::collections::BTreeSet<_> =
+            sliding.iter().map(|i| (i.row0, i.kv_head)).collect();
+        assert_eq!(tiles.len(), 4, "two tiles of rows, two KV heads");
+        assert!(sliding.iter().any(|i| {
+            sliding.iter().filter(|j| j.row0 == i.row0 && j.kv_head == i.kv_head).count() > 1
+        }));
         let prompt = plan.groups.iter().find(|(shape, _)| *shape == AttnShape::Prompt128);
         assert!(prompt.is_some(), "the prompt kernel takes the sliding tiles");
         // A range of the prompt kernel starts at a multiple of 32 cells.

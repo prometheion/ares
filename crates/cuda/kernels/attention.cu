@@ -40,10 +40,14 @@ ARES_ATTN_KERNEL(ares_attn_d128_w64, 128, 4, 1, 16, 4, 0)
 // cells that starts at a multiple of 32, 8 warps (on Turing at a head size of 256, 64 vectors
 // and 4 warps, and the `i` kernel does not fit). The `i` kernels take converted entries with
 // K in q8 to q4 and compute the scores in integers; the others take every item.
-ARES_ATTN_PROMPT(ares_attn_d256_p128, 256, false)
-ARES_ATTN_PROMPT(ares_attn_d256_p128i, 256, true)
-ARES_ATTN_PROMPT(ares_attn_d128_p128, 128, false)
-ARES_ATTN_PROMPT(ares_attn_d128_p128i, 128, true)
+ARES_ATTN_PROMPT(ares_attn_d256_p128, 256, false, false)
+ARES_ATTN_PROMPT(ares_attn_d256_p128i, 256, true, false)
+ARES_ATTN_PROMPT(ares_attn_d256_p128s, 256, false, true)
+ARES_ATTN_PROMPT(ares_attn_d256_p128is, 256, true, true)
+ARES_ATTN_PROMPT(ares_attn_d128_p128, 128, false, false)
+ARES_ATTN_PROMPT(ares_attn_d128_p128i, 128, true, false)
+ARES_ATTN_PROMPT(ares_attn_d128_p128s, 128, false, true)
+ARES_ATTN_PROMPT(ares_attn_d128_p128is, 128, true, true)
 ARES_ATTN_MERGE(ares_attn_merge_d256, 256)
 ARES_ATTN_MERGE(ares_attn_merge_d128, 128)
 

@@ -32,9 +32,9 @@ use crate::load::{DeviceFacts, LoadError, outlook, refuse};
 use crate::plan::{Backend, LoadOptions, SplitKind};
 
 /// The rungs of a dense model, from the best: at least so many bits a weight, with room for at least
-/// so much context of all sequences together. 131072 is half of what the models were trained for;
-/// a quant that holds less than 65536 is not named (the owner, 2026-12-06: a realistic K and V, not
-/// a context on paper).
+/// so much context of all sequences together. 131072 is a long context the models serve (Muse
+/// Glimmer was trained for 1M); a quant that holds less than 65536 is not named (the owner,
+/// 2026-12-06: a realistic K and V, not a context on paper).
 const RUNGS: &[(f64, u32)] = &[(4.0, 131_072), (4.0, 65_536), (0.0, 65_536)];
 
 /// The quants above the 8-bit ones, which are never named: half or full precision is no better than

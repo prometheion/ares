@@ -24,7 +24,7 @@ import sys
 
 
 def tokenize(binary, model, path, parse_special):
-    command = [binary, "-m", model, "--ids", "--no-escape", "--log-disable", "-f", path]
+    command = [binary, "-m", model, "--ids", "--no-escape", "--log-disable", "--no-bos", "-f", path]
     if not parse_special:
         command.append("--no-parse-special")
     out = subprocess.run(command, check=True, capture_output=True, text=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}).stdout.strip()

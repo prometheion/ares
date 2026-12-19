@@ -33,6 +33,7 @@ layout(push_constant, std430) uniform Push {
     uint s1;
     uint s2;
     uint s3;
+    uint normal;
 } pc;
 
 // The high 64 bits of a * b.
@@ -80,16 +81,19 @@ void main() {
     if (row >= uint64_t(step_n_rows(pc.step))) {
         return;
     }
-    const uint total = pc.s0 + pc.s1 + pc.s2 + pc.s3;
-    const uint sector = p % total;
-    const uint kind = sector % 3;
-    uint which = 3;
-    if (kind == 0 && sector < 3 * pc.s0) {
-        which = 0;
-    } else if (kind == 1 && sector < 3 * pc.s1) {
-        which = 1;
-    } else if (kind == 2 && sector < 3 * pc.s2) {
-        which = 2;
+    uint which = 0;
+    if (pc.normal == 0u) {
+        const uint total = pc.s0 + pc.s1 + pc.s2 + pc.s3;
+        const uint sector = p % total;
+        const uint kind = sector % 3;
+        which = 3;
+        if (kind == 0 && sector < 3 * pc.s0) {
+            which = 0;
+        } else if (kind == 1 && sector < 3 * pc.s1) {
+            which = 1;
+        } else if (kind == 2 && sector < 3 * pc.s2) {
+            which = 2;
+        }
     }
     const int position = step_pos(pc.step, uint(row), which);
 

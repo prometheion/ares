@@ -322,7 +322,8 @@ pub(crate) fn attend<P: Ops>(
             if a.gate.is_some() { None } else { Some(gate) },
             k,
         )?;
-        // The rows of a replay read cells that are cached already and append none.
+        // The rows of a replay read cells that are cached already and append none to the
+        // shared pages; ring layers still write them, rebuilding their rings.
         part.append(env, at, a.n_kv, k, v)?;
         if let Some((ix, iq, raw)) = index {
             part.index(env, at, ix, iq, raw)?;

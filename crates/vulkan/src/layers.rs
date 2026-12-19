@@ -421,8 +421,11 @@ pub struct RopeParams {
     pub dim: u32,
     /// The base of the frequencies: pair `p` turns by `freq_base^(-2p / dim)` per position.
     pub freq_base: f32,
-    /// The interleaved sections of the pairs over (time, height, width, extra).
+    /// The interleaved sections of the pairs over (time, height, width, extra). Ignored when
+    /// `normal` is set.
     pub sections: [u32; 4],
+    /// Plain adjacent-pair RoPE: every pair takes the token position, without sections.
+    pub normal: bool,
 }
 
 /// The shapes of attention's inputs.
@@ -818,7 +821,11 @@ impl LayerKernels {
     ) -> Result<()> {
         let half = rope.dim / 2;
         let total: u32 = rope.sections.iter().sum();
-        if rope.dim == 0 || !rope.dim.is_multiple_of(2) || half > 1024 || total == 0 {
+        if rope.dim == 0
+            || !rope.dim.is_multiple_of(2)
+            || half > 1024
+            || (!rope.normal && total == 0)
+        {
             return Err(invalid("rope", format!("{rope:?}")));
         }
         // The frequency of pair p is r^p; the kernel takes r as a fraction of 2^64.
@@ -835,8 +842,16 @@ impl LayerKernels {
         }
         let r64 = (r * 18_446_744_073_709_551_616.0) as u64;
         let [s0, s1, s2, s3] = rope.sections;
-        let args =
-            Args::new().ptr(step).ptr(table).u64(r64).u32(rope.dim).u32(s0).u32(s1).u32(s2).u32(s3);
+        let args = Args::new()
+            .ptr(step)
+            .ptr(table)
+            .u64(r64)
+            .u32(rope.dim)
+            .u32(s0)
+            .u32(s1)
+            .u32(s2)
+            .u32(s3)
+            .u32(u32::from(rope.normal));
         let pairs = u64::from(dims.n_rows) * u64::from(half);
         let groups = u32::try_from(pairs.div_ceil(256))
             .map_err(|_| invalid("rope", format!("{} rows of {half} pairs", dims.n_rows)))?;
@@ -886,6 +901,12 @@ impl LayerKernels {
         }
         for p in [qg, k, q_out, k_out] {
             check_align("attention prep", p, 16)?;
+        }
+        if shape.separate_gate && gate_out.is_some() {
+            return Err(invalid(
+                "attention prep",
+                "gate_out is unused with a separate gate projection".into(),
+            ));
         }
         if dims.n_rows == 0 {
             return Ok(());
@@ -1481,11 +1502,18 @@ pub fn partial_wire_bytes(wire: Wire, n_rows: u32, d: u32) -> u64 {
     rows + u64::from(n_rows) * 4
 }
 
+/// The widest row the merge kernels hold in registers: 256 invocations of 4 values times the
+/// 8 chunks each keeps in `layer_merge_wire.comp`.
+pub const MAX_MERGE_WIDTH: u32 = 8192;
+
 /// Rows of the merge kernels are whole groups of 32 values (the groups of the quantized
-/// activations).
+/// activations), at most [`MAX_MERGE_WIDTH`] values.
 fn check_merge_width(what: &'static str, d: u32) -> Result<()> {
-    if d == 0 || !d.is_multiple_of(32) {
-        return Err(invalid(what, format!("rows of {d} values (a multiple of 32)")));
+    if d == 0 || !d.is_multiple_of(32) || d > MAX_MERGE_WIDTH {
+        return Err(invalid(
+            what,
+            format!("rows of {d} values (a multiple of 32, at most {MAX_MERGE_WIDTH})"),
+        ));
     }
     Ok(())
 }

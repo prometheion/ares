@@ -74,20 +74,41 @@ read off the template: `self` goes to reasoning, other recipients to content (wh
 format reads each call), and the channel control tokens are preserved in generated text so
 streaming and non-streaming replies split alike.
 
+## Reference comparison
+
+On `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, the raw completion prompt
+`The capital of France is` is 6 tokens in both Ares and llama.cpp (`075e6c7`, CPU, with
+`--no-bos` off): BOS 200000 and the five text tokens. Both chose ` Paris` first, and
+llama.cpp's `n_probs: 10` and Ares's `logprobs: 10` gave these first-token top-10 logprobs
+(Ares on the two-card CUDA tensor split; llama.cpp on the CPU build):
+
+| Rank | Token | llama.cpp | Ares |
+| ---: | --- | ---: | ---: |
+| 1 | ` Paris` | -0.466 | -0.497 |
+| 2 | ` what` | -3.866 | -3.855 |
+| 3 | ` not` | -4.093 | -4.041 |
+| 4 | ` ________` | -4.109 | -4.019 |
+| 5 | `:` | -4.166 | -4.169 |
+| 6 | ` ____` | -4.257 | -4.225 |
+| 7 | `...` | -4.272 | -4.206 |
+| 8 | ` a` | -4.332 | -4.292 |
+| 9 | `:\n` | -4.499 | -4.427 |
+| 10 | `?` | -4.603 | |
+| 10 | `\n` | | -4.517 |
+
+The shared tokens' logprobs agree within 0.09; the two orders differ only by the close
+`not`/` ________` pair, and the tenth tokens are close (`?` -4.603, `\n` -4.517).
+
 ## State and placement
 
-The three sliding layers of each group use only their newest 2048 cells. They keep K and V in a
-per-sequence ring outside the shared pages: the ring has the window's tiles, the tiles a step of
-`max_rows` rows can span and one guard tile, and each slot's static page table maps logical tile
-`t` to `slot * ring_pages + t % ring_pages`. Global layers keep their K and V in the shared
-pages as before. Ring bytes count as per-sequence state, are kept in checkpoints, and replay
-rows write the ring so a resumed prefix rebuilds it; the prompt cache stores only the global
-layers' pages. On CUDA a prompt step plans sliding rows before the window as causal dense rows
-and batches rows past it into prompt-kernel tiles with a per-row sliding mask (`ITEM_SLIDING`,
-the window in the item's `pad`), so a tile reads its rows' overlapping windows once; Vulkan's
-item kernel holds one row of 16 query heads and keeps per-row sparse plans. The post-attention
-and post-FFN norms are applied after a tensor split's merge
-(`MergeNorm::Post*`), so tensor split works for Muse Glimmer too (DFlash drafts on one device).
-The vision tower whose projector type is `muse-glimmer-1.5` is not built yet. DFlash drafter
-files use the existing `dflash` architecture with target taps `[2, 14, 26, 38, 50]`; the dense
-pipeline applies the model's logit scale and soft cap to the drafter's logits for its selector.
+The three sliding layers of each group use only their newest 2048 cells and keep K and V in a
+per-sequence ring; global layers stay in the shared pages, and the post-attention and post-FFN
+norms are applied after a tensor split's merge. The ring, its checkpoints and replay, the prompt
+cache's treatment and the sliding-window prompt tiles are described in
+[sequence-state.md](../architecture/sequence-state.md#sliding-window-rings),
+[prompt-cache.md](../architecture/prompt-cache.md) and
+[kernels.md](../architecture/kernels.md). Tensor split works for Muse Glimmer too (DFlash drafts
+on one device). The vision tower whose projector type is `muse-glimmer-1.5` is not built yet.
+DFlash drafter files use the existing `dflash` architecture with target taps
+`[2, 14, 26, 38, 50]`; the dense pipeline applies the model's logit scale and soft cap to the
+drafter's logits for its selector.

@@ -738,6 +738,20 @@ f32 registers, the next chunk's stored rows loaded into registers while the tens
   items of up to 64 vectors; the integer kernel does not fit, the f16 kernel takes converted
   entries too; the planner cuts larger items by rows (`PlanConfig::held_vecs`). Other Turing
   shapes: [devices.md](devices.md).
+- **Sliding windows.** A sliding-window layer's prompt rows past the window are prompt-kernel
+  tiles over an aligned range covering the union of their windows (`ITEM_SLIDING`, the window in
+  the item's `window` field); the sliding mask is a template parameter of the prompt kernel, so
+  the non-sliding kernels compile without it. On CUDA the tiles take a share of the prompt
+  budget like dense prompt tiles; Vulkan's prompt item holds one row of 16 query heads at most
+  and keeps per-row sparse plans. The generated rows of a sliding layer use `Planner::sparse_alone`
+  over their newest cells (above). The rings that hold those cells are described in
+  [sequence-state.md](sequence-state.md#sliding-window-rings); the sliding tiles, spills and
+  prompt A/B are in [experiments/muse-glimmer.md](../experiments/muse-glimmer.md).
+- **Tensor-split merges.** The merge kernels (`ares_merge_wire`, `ares_merge_push` and
+  `ares_merge_push2`) take the post-norm modes (`MergeNorm::PostNone`, `PostRows`, `PostQuantized`,
+  `PostF16`, `PostBoth`): the summed partials are RMS-normed by `post_weight` with `post_eps` and
+  added to the residual before the next half's norm, which is then written as the mode says.
+  Muse Glimmer applies its post-attention and post-FFN norms this way under a tensor split.
 
 ### Converting a tile
 
