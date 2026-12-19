@@ -147,10 +147,18 @@ ARES_KERNEL ares_q4_indexer_window(const AresStep* step, const Q4AttnRow* attn_r
     if (seg.n_rows == 0 || (seg.flags & ARES_SEG_REPLAY) != 0) {
         return;
     }
+    const bool tree = (seg.flags & ARES_SEG_TREE) != 0;
+    const bool commit = (seg.flags & ARES_SEG_COMMIT) != 0;
+    // A tree's rows pool nothing in the step that verifies them (their cells
+    // are temporary); the commit pools the accepted path at its canonical cells.
+    if (tree != commit) {
+        return;
+    }
     const Q4AttnRow first_row = attn_rows[seg.row0];
-    const uint32_t c0 = first_row.pos;
+    const uint32_t c0 = tree ? (uint32_t)seg.pos0 : first_row.pos;
+    const uint32_t n = tree ? min(seg.accepted, seg.n_rows) : seg.n_rows;
     const uint32_t j = c0 / g.block + b;
-    if (j >= (c0 + seg.n_rows) / g.block) {
+    if (j >= (c0 + n) / g.block) {
         return;
     }
     const uint32_t first = j * g.block;  // the block's first cell
@@ -210,7 +218,7 @@ ARES_KERNEL ares_q4_indexer_commit(const AresStep* step, const Q4AttnRow* attn_r
     if (m == 0) {
         return;
     }
-    const uint32_t c0 = attn_rows[seg.row0].pos;
+    const uint32_t c0 = (seg.flags & ARES_SEG_TREE) ? (uint32_t)seg.pos0 : attn_rows[seg.row0].pos;
     const uint32_t end = c0 + m;
     const uint32_t first = (end / g.block) * g.block;
     float* carried = carry + static_cast<size_t>(seg.slot) * carry_stride;

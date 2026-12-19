@@ -30,6 +30,10 @@
 // cached already and they write none. The runtime's record sets it (its flag 2
 // is the model's own drafts, which no kernel here reads).
 #define ARES_SEG_REPLAY 4u
+// Segment flag: one path of a draft tree (the runtime record's bit 3).
+#define ARES_SEG_TREE 8u
+// Segment flag: a segment of a commit record (the runtime record's bit 4).
+#define ARES_SEG_COMMIT 16u
 
 struct AresSeg {
     uint32_t row0;      // first row of the segment among the rows of the step

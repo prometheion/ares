@@ -129,6 +129,7 @@ use crate::timing::{Calibration, DRAFT_POSITIONS, Phase, RequestReport, Snapshot
 use crate::watch::Watch;
 use decisions::Decision;
 pub(crate) use decisions::{DecisionSubmission, Role};
+use tree::TreeLayout;
 
 /// The variable of the environment that names a file while which the
 /// conductor holds every step between its dispatch and its collection, as a
@@ -149,6 +150,7 @@ mod progress;
 mod regression;
 mod room;
 mod step_record;
+mod tree;
 mod worth;
 
 /// How long the conductor sleeps on its channel when requests wait and none
@@ -424,6 +426,10 @@ struct Active {
     /// For a window that takes the model's own drafts: the reach its chain
     /// needs for each link ([`ares_sched::need`]).
     model_needs: Vec<f32>,
+    /// The selected nodes of a model drafter's best-first tree for the round,
+    /// and the leaf path segments written into the record for it.
+    tree_nodes: Vec<crate::DraftTreeNode>,
+    tree_layout: Option<TreeLayout>,
     /// Bytes of generated text that are not whole characters yet.
     pending: Vec<u8>,
     /// Text produced this step, not yet delivered.
@@ -986,6 +992,7 @@ impl Conductor {
                 scores: Vec::new(),
                 drafts: Vec::with_capacity(max_rows as usize),
                 draft_probs: Vec::with_capacity(max_rows as usize),
+                draft_tree: Vec::with_capacity(max_rows as usize),
                 draft_ms: 0.0,
                 inexact: Vec::new(),
                 devices: Vec::with_capacity(exec.devices()),

@@ -203,6 +203,7 @@ struct Step<'a> {
 macro_rules! step_env {
     ($self:ident, $step:expr, $device:expr, $fetched:expr, $inbound:expr) => {
         StepEnv {
+            trees: &[],
             stream: &$self.streams[$device],
             record: $step.record,
             segments: $step.segments,
@@ -748,7 +749,15 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             segments.iter().filter(|s| !s.direct).map(|s| (s.row0, s.n_rows)).collect();
         for (index, stream) in self.streams.iter().enumerate() {
             let windows = Some((windows.as_slice(), None));
-            self.flow.begin(u64::from(self.step), dims.n_rows, windows, index, stream, None)?;
+            self.flow.begin(
+                u64::from(self.step),
+                dims.n_rows,
+                &tokens,
+                windows,
+                index,
+                stream,
+                None,
+            )?;
         }
         self.begin_time = prepared.elapsed();
         // The exchanges between a mixer and its worker are numbered through
@@ -1113,7 +1122,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         };
         if windows {
             for (part, stream) in self.parts.iter_mut().zip(&self.streams) {
-                part.enqueue_commit(stream, accepted)?;
+                part.enqueue_commit(stream, accepted, &[], ares_gpu::DevicePtr::NULL)?;
             }
         }
         Ok(())

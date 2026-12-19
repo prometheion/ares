@@ -147,6 +147,7 @@ impl<B: Gpu> Rig<B> {
         let (record, _) = self.upload(segment, tokens);
         let segments = [segment];
         let env = StepEnv {
+            trees: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),
@@ -197,6 +198,7 @@ impl<B: Gpu> Rig<B> {
         let (record, off_tokens) = self.upload(segment, &tokens);
         let segments = [segment];
         let env = StepEnv {
+            trees: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),

@@ -180,6 +180,10 @@ impl Model for Wrapped {
     fn attention_span(&self) -> u32 {
         self.inner.attention_span()
     }
+    fn attention_tree_rows(&self) -> Option<u32> {
+        self.inner.attention_tree_rows()
+    }
+
     fn drafters(&self) -> Vec<Drafter> {
         self.inner.drafters()
     }
@@ -217,6 +221,10 @@ impl Model for Wrapped {
 
     fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
         self.inner.prompt_ahead(slot, position, tokens)
+    }
+
+    fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        self.inner.draft_ahead(nodes);
     }
     fn measuring(&self, on: bool) {
         self.inner.measuring(on);

@@ -55,6 +55,8 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer Half { uint1
 const uint ENTRY_CELLS = 128;
 const uint MAX_ID = 256;
 const uint SEG_REPLAY = 4u;
+const uint SEG_TREE = 8u;
+const uint SEG_COMMIT = 16u;
 const uint THREADS = 64;
 
 uint g_id, g_ih, g_block, g_rot, g_fmt, g_bpe;
@@ -160,9 +162,16 @@ void window() {
     if (seg.n_rows == 0 || (ldu(seg_at + 20) & SEG_REPLAY) != 0u) {
         return;
     }
-    const uint c0 = row_pos(seg.row0);
+    const uint64_t seg_at_tree = pc.step + ldu(pc.step + 16) + 32 * uint64_t(s);
+    const bool tree = (ldu(seg_at_tree + 20) & SEG_TREE) != 0u;
+    const bool commit = (ldu(seg_at_tree + 20) & SEG_COMMIT) != 0u;
+    if (tree != commit) {
+        return;
+    }
+    const uint c0 = tree ? ldu(seg_at_tree + 16) : row_pos(seg.row0);
+    const uint n = tree ? min(seg.accepted, seg.n_rows) : seg.n_rows;
     const uint j = c0 / g_block + b;
-    if (j >= (c0 + seg.n_rows) / g_block) {
+    if (j >= (c0 + n) / g_block) {
         return;
     }
     const uint first = j * g_block;
@@ -209,7 +218,10 @@ void commit() {
     if (m == 0u) {
         return;
     }
-    const uint c0 = row_pos(seg.row0);
+    const uint64_t seg_at_tree = pc.step + ldu(pc.step + 16) + 32 * uint64_t(gl_WorkGroupID.x);
+    const uint c0 = (ldu(seg_at_tree + 20) & SEG_TREE) != 0u
+        ? ldu(seg_at_tree + 16)
+        : row_pos(seg.row0);
     const uint end = c0 + m;
     const uint first = (end / g_block) * g_block;
     const uint64_t carried = pc.carry + 4 * uint64_t(seg.slot) * pc.carry_stride;

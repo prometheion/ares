@@ -39,6 +39,7 @@ struct Seg {
     uint n_rows;
     uint slot;
     uint accepted;
+    uint pos0;
     uint flags;
 };
 
@@ -46,7 +47,7 @@ uint step_n_rows(uint64_t step) { return ldu(step); }
 uint step_n_out(uint64_t step) { return ldu(step + 8); }
 Seg step_seg(uint64_t step, uint i) {
     const uint64_t a = step + ldu(step + 16) + 32 * uint64_t(i);
-    return Seg(ldu(a), ldu(a + 4), ldu(a + 8), ldu(a + 12), ldu(a + 20));
+    return Seg(ldu(a), ldu(a + 4), ldu(a + 8), ldu(a + 12), ldu(a + 16), ldu(a + 20));
 }
 uint step_token(uint64_t step, uint row) { return ldu(step + ldu(step + 20) + 4 * uint64_t(row)); }
 int step_pos(uint64_t step, uint row, uint kind) {

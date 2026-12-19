@@ -68,6 +68,11 @@ const FLAG_DIRECT: u32 = 1;
 /// The rows of the segment are a replay: their cells are cached already, and
 /// they write none (the runtime's record has the same bit).
 const FLAG_REPLAY: u32 = 4;
+/// One path of a draft tree: its rows are a chain from the slot's state and its
+/// cells are temporary (the accepted prefix commits at the canonical position).
+const FLAG_TREE: u32 = 8;
+/// A segment of a commit record (the runtime record's bit 4).
+const FLAG_COMMIT: u32 = 16;
 
 /// One sequence's rows in a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,6 +304,76 @@ impl StepRecord {
 
     /// The byte offset of the `accepted` field of segment `segment` in the
     /// record, for a kernel that writes it on the device.
+    /// Marks segment `segment` as one path of a draft tree: its rows run as a
+    /// chain from the sequence's state and its cells are temporary.
+    pub fn mark_tree(&mut self, segment: usize) -> Result<()> {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 20;
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        let flags = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) | FLAG_TREE;
+        self.bytes[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+        Ok(())
+    }
+
+    /// Whether segment `segment` is one path of a draft tree.
+    pub fn tree(&self, segment: usize) -> bool {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 20;
+        segment < self.dims.n_segs as usize
+            && u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) & FLAG_TREE != 0
+    }
+
+    /// Sets the canonical position of segment `segment`.
+    pub fn set_position(&mut self, segment: usize, position: i32) -> Result<()> {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 16;
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        self.bytes[at..at + 4].copy_from_slice(&position.to_le_bytes());
+        Ok(())
+    }
+
+    /// Marks segment `segment` as one of a commit record.
+    pub fn mark_commit(&mut self, segment: usize) -> Result<()> {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 20;
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        let flags = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) | FLAG_COMMIT;
+        self.bytes[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+        Ok(())
+    }
+
+    /// The segment `segment` as the record carries it.
+    pub fn segment(&self, segment: usize) -> Result<Segment> {
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        let at = HEADER_BYTES + segment * SEG_BYTES;
+        let get = |off: usize| -> u32 {
+            u32::from_le_bytes(self.bytes[at + off..at + off + 4].try_into().unwrap())
+        };
+        Ok(Segment {
+            row0: get(0),
+            n_rows: get(4),
+            slot: get(8),
+            pos0: get(16) as i32,
+            direct: get(20) & FLAG_DIRECT != 0,
+        })
+    }
+
     pub fn accepted_offset(segment: usize) -> u64 {
         (HEADER_BYTES + segment * SEG_BYTES + 12) as u64
     }

@@ -326,6 +326,8 @@ pub struct StepEnv<'a, B: Gpu = Cuda> {
     pub tokens: &'a [u32],
     /// The segments of the record.
     pub segments: &'a [Segment],
+    /// Per segment: whether it is one path of a draft tree (empty: none).
+    pub trees: &'a [bool],
     /// The page tables on the device (`table_stride` entries per slot) and the
     /// memory of the pages.
     pub tables: DevicePtr,
@@ -433,7 +435,7 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     has_deferred: bool,
     /// The outcome of the last step's draft windows, as (slot, rows that
     /// count), until the MTP block has followed that step.
-    outcomes: Vec<(u32, u32)>,
+    outcomes: Vec<(u32, u32, u32, u32)>,
     /// Whether every row of the step being enqueued is generated: a single
     /// row or a row of a draft window, none of a prompt.
     generating: bool,
@@ -831,6 +833,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // page by its far slot (`kv::converted_entry`), the step's by its page, and without
             // exact entries nothing else would write the far slots (Q9).
             block.is_some_and(|b| b.main_exact || exact_slots > 0) || opts.near_of(pages).is_some(),
+            opts.window_rows,
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
@@ -1280,6 +1283,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.plan_config,
                 group.dims.n_rows,
                 &group.segments,
+                env.trees,
                 &self.page_tab,
                 self.table_stride,
                 self.s.attn_state_bytes,
@@ -1418,7 +1422,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// name them. The conversions are queued here, in front of the step's
     /// kernels.
     fn prepare_kv(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        let reaches = kv::reaches(env.segments, env.replay);
+        let reaches = kv::reaches(env.segments, env.replay, env.trees);
         let (kernels, status) = (self.attention.as_ref(), self.at(self.s.status));
         let (stream, tables, pages) = (env.stream, env.tables, env.pages);
         self.kv.prepare(kernels, stream, &reaches, &self.page_tab, tables, pages, status, true)?;
@@ -1455,7 +1459,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             ));
         }
         self.mtp_follow(env.stream, env.tables, env.pages)?;
-        let reaches = kv::reaches(env.segments, env.replay);
+        let reaches = kv::reaches(env.segments, env.replay, env.trees);
         self.prepare_mtp_kv(env, &reaches)?;
         self.mtp_before(env, true)
     }
@@ -1503,7 +1507,32 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let (kv, page_tab) = m.kv_mut(&self.page_tab);
             kv.commit_windows(&accepted, page_tab);
         }
-        self.outcomes = accepted;
+        self.outcomes = accepted.into_iter().map(|(s, a)| (s, 0, a, 0)).collect();
+    }
+
+    /// The tree windows of the step before: their accepted paths commit their
+    /// K and V at the canonical cells, and the MTP block follows them.
+    pub fn commit_tree_windows(&mut self, commits: impl IntoIterator<Item = (u32, u32, u32, u32)>) {
+        self.outcomes = commits.into_iter().collect();
+    }
+
+    /// Appends the accepted paths of trees at their canonical K and V cells.
+    pub fn commit_tree_kv(
+        &mut self,
+        stream: &B::Stream,
+        windows: &[kv::TreeCommit],
+        tables: DevicePtr,
+        pages: DevicePtr,
+    ) -> Result<(), ModelError> {
+        if !self.kv.has_tree() {
+            return Ok(());
+        }
+        let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
+        // SAFETY: the caller's; the kept tree rows are the step before's and the
+        // tables now hold its entries.
+        unsafe {
+            self.kv.commit_tree_kv(&kernels, stream, windows, tables, pages, self.at(self.s.status))
+        }
     }
 
     /// Cuts a step into groups of rows, which a layer split hands over one by
@@ -1625,6 +1654,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let mut result = Ok(());
             for (g, group) in groups.iter().enumerate() {
                 let group_env = StepEnv {
+                    trees: env.trees,
                     stream: env.stream,
                     step: self.group_records.ptr().offset(group.record),
                     dims: group.dims,
@@ -1714,6 +1744,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
+        trees: bool,
+        pages: DevicePtr,
     ) -> Result<(), ModelError> {
         if !std::mem::take(&mut self.has_deferred) {
             return Err(invalid("there is no draft window to commit"));
@@ -1741,7 +1773,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         // SAFETY: nothing of the next step was enqueued yet: the kept keys, the plan and the
         // rotary rows are the last step's.
-        unsafe { self.commit_index(stream, step, dims) }
+        unsafe { self.commit_index(stream, step, dims, trees, pages) }
     }
 
     /// The first stage of [`Part::enqueue`], for tests that drive a block

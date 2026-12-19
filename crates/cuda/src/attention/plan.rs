@@ -490,6 +490,10 @@ struct Sparse {
     row: u32,
     pos: u32,
     ranges: Vec<Range<u32>>,
+    /// Planned as a row alone (a draft tree's row): its window bits and an
+    /// optional swapped tile.
+    alone: bool,
+    swap: Option<(u32, u32)>,
 }
 
 /// A piece: cells in entries of one kind, as ranges.
@@ -634,6 +638,35 @@ impl Planner {
             row,
             pos,
             ranges: ranges.to_vec(),
+            alone: false,
+            swap: None,
+        });
+    }
+
+    /// A row of a draft tree that must have the bits it has alone in a step.
+    pub fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        let need = (pos + 1).div_ceil(ENTRY_CELLS) as usize;
+        assert!(
+            entries.len() >= need,
+            "the table has {} entries, {need} are needed",
+            entries.len()
+        );
+        self.sparse.push(Sparse {
+            table,
+            kinds: Self::kinds(entries),
+            row,
+            pos,
+            ranges: ranges.to_vec(),
+            alone: true,
+            swap,
         });
     }
 
@@ -947,7 +980,8 @@ impl Planner {
                 pieces_for(cells),
                 self.cfg.min_piece_cells,
             );
-            b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, None);
+            let alone = s.alone.then_some(s.swap);
+            b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, alone);
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
         let groups = fit_items(groups, g, self.cfg.held(geo.head_dim));

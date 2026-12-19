@@ -386,7 +386,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     for (i, node) in tree.iter().enumerate() {
         assert!(node.chance > 0.0 && node.chance <= 1.0, "node {i}: {node:?}");
         let candidates: Vec<u32> =
-            got[(node.depth as usize - 1) * stride..][(0)..k].iter().map(|t| *t as u32).collect();
+            got[(node.depth as usize - 1) * stride..][0..k].iter().map(|t| *t as u32).collect();
         assert!(candidates.contains(&node.token), "node {i}: {node:?} not a candidate");
         if node.parent >= 0 {
             let parent = &tree[node.parent as usize];

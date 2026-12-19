@@ -94,9 +94,10 @@ pub use gpu::{GpuConfig, GpuExecutor, required_ram};
 pub use image::{ImageInput, ImageName, ImageSpan, Spans, cell_name};
 pub use links::{Links, MAX_DEVICES};
 pub use model::{
-    Backend, ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Drafter, DrafterKind,
-    Durable, EncodedPrompt, FarPages, GraphCounts, LinkSpec, Logits, Model, ModelDrafts,
-    ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext, Vision, share_of,
+    Backend, ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, DraftTreeNode, Drafter,
+    DrafterKind, Durable, EncodedPrompt, FarPages, GraphCounts, LinkSpec, Logits, Model,
+    ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext, Vision,
+    share_of,
 };
 pub use profile::ProfileLog;
 pub use ram::{

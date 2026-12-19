@@ -128,6 +128,7 @@ impl Rig {
         let rows: Vec<Range<u32>> =
             if replay { std::iter::once(0..n).collect() } else { Vec::new() };
         let env = StepEnv {
+            trees: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),
@@ -152,6 +153,7 @@ impl Rig {
         let (record, off_tokens) = self.upload(segment, &tokens);
         let segments = [segment];
         let env = StepEnv {
+            trees: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),

@@ -201,6 +201,8 @@ impl Conductor {
             model_chances: Vec::with_capacity(self.config.window_rows as usize),
             model_needs: Vec::with_capacity(self.config.window_rows as usize),
             model_probs: Vec::with_capacity(self.config.window_rows as usize),
+            tree_nodes: Vec::with_capacity(self.config.window_rows as usize),
+            tree_layout: None,
             pending: Vec::new(),
             emitted: String::new(),
             finished: None,

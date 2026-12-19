@@ -78,6 +78,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let Some(group) = groups.get(g) else {
             (self.group, self.row_base) = (0, 0);
             return StepEnv {
+                trees: env.trees,
                 stream: env.stream,
                 step: env.step,
                 dims: env.dims,
@@ -91,6 +92,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         (self.group, self.row_base) = (g, group.first_row);
         StepEnv {
+            trees: env.trees,
             stream: env.stream,
             step: self.group_records.ptr().offset(group.record),
             dims: group.dims,

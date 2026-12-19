@@ -172,6 +172,7 @@ pub struct HostExecutor {
     link: Duration,
     drafts: Vec<u32>,
     draft_probs: Vec<f32>,
+    draft_tree: Vec<crate::DraftTreeNode>,
     draft_ms: f64,
     gate: Option<Gate>,
     observer: Option<Observer>,
@@ -440,6 +441,7 @@ impl HostExecutor {
             link: Duration::ZERO,
             drafts: Vec::new(),
             draft_probs: Vec::new(),
+            draft_tree: Vec::new(),
             draft_ms: 0.0,
             gate: None,
             observer: None,
@@ -675,6 +677,7 @@ impl Executor for HostExecutor {
         // the windows that take them and hands the drafts back.
         self.drafts.clear();
         self.draft_probs.clear();
+        self.draft_tree.clear();
         let mut longest = 0;
         let mut patches = Vec::new();
         {
@@ -980,6 +983,8 @@ impl Executor for HostExecutor {
         out.drafts.extend_from_slice(&self.drafts);
         out.draft_probs.clear();
         out.draft_probs.extend_from_slice(&self.draft_probs);
+        out.draft_tree.clear();
+        out.draft_tree.extend_from_slice(&self.draft_tree);
         out.draft_ms = self.draft_ms;
         out.inexact.clear();
         out.inexact.extend_from_slice(&self.inexact);
@@ -1698,7 +1703,7 @@ mod tests {
         let window = Seg { direct: false, ..seg(0, &t, 17, 3) };
         let picks = device.run(&[window], &[(0, 5, &[5])], &[], &[], &[]);
         assert_eq!(picks, (17..20).map(|p| device.right(&t, p)).collect::<Vec<_>>());
-        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2 };
+        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2, position: 0, tree: false };
         let picks = device.run(&[seg(0, &t, 19, 1)], &[], &[commit], &[], &[]);
         assert_eq!(picks, [device.right(&t, 19)]);
         assert_eq!(device.problems(), 0, "{:?}", device.host.problems);
@@ -1851,7 +1856,7 @@ mod tests {
         // The next record commits 2 of them (the state is at 10), saves that
         // state, restores it into another slot in the same record and runs its
         // next row there. Any other order finds the wrong state.
-        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2 };
+        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2, position: 0, tree: false };
         let share = [(1, 0, &[0u32, 1, 2][..])];
         let picks =
             device.run(&[seg(1, &t, 10, 1)], &share, &[commit], &[save(0, 7), restore(1, 7)], &[]);

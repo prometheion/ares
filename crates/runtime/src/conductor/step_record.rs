@@ -92,6 +92,33 @@ impl Conductor {
         }
     }
 
+    /// Tells the model the drafted nodes of a tree window of this round, before
+    /// the step that verifies them is handed to the devices.
+    fn draft_ahead(&self) {
+        let mut nodes = Vec::new();
+        for part in &self.parts {
+            if !matches!(part.kind, PartKind::Window) {
+                continue;
+            }
+            let Some(a) = self.slots[part.slot as usize].as_ref() else { continue };
+            if a.tree_layout.is_none() || a.tree_nodes.is_empty() {
+                continue;
+            }
+            let Some(&newest) = a.tokens.last() else { continue };
+            for node in &a.tree_nodes {
+                let before = if node.parent >= 0 {
+                    a.tree_nodes.get(node.parent as usize).map_or(newest, |p| p.token)
+                } else {
+                    newest
+                };
+                nodes.push((before, node.token, node.chance));
+            }
+        }
+        if !nodes.is_empty() {
+            self.model.draft_ahead(&nodes);
+        }
+    }
+
     /// Runs the step whose record (`used` bytes) is written, for `turn`, with
     /// `generating` sequences generating and `chain_ms` milliseconds of the
     /// drafters' step before it; `observe` lets its time teach the prices. A
@@ -109,6 +136,7 @@ impl Conductor {
         let load = self.parts.iter().fold(Load::default(), |load, part| {
             load.plus(load_of(self.span, part.from, part.rows))
         });
+        self.draft_ahead();
         // The devices.
         let step_ms = match self.run_on_devices(used) {
             Ok(ms) => ms,
@@ -292,7 +320,15 @@ impl Conductor {
         let drafts_only = kind == RecordKind::DraftsOnly;
         let (mut segments, mut rows) = (0u32, 0u32);
         for part in self.parts.iter().filter(|p| !drafts_only || self.takes_model_drafts(p)) {
-            segments += 1;
+            let n = if !drafts_only && matches!(part.kind, PartKind::Window) {
+                self.slots[part.slot as usize]
+                    .as_ref()
+                    .and_then(|a| a.tree_layout.as_ref())
+                    .map_or(1, |l| l.segments.len() as u32)
+            } else {
+                1
+            };
+            segments += n;
             rows += part.rows;
         }
         let mut writer =
@@ -477,6 +513,89 @@ impl Conductor {
         if !drafts_only {
             self.stats.counters.window_rows += 1;
             self.stats.counters.draft_rows += u64::from(part.rows - 1);
+        }
+        let tree = if drafts_only {
+            None
+        } else {
+            self.slots[part.slot as usize].as_ref().and_then(|a| a.tree_layout.clone())
+        };
+        if let Some(layout) = tree {
+            let a = self.slots[part.slot as usize].as_mut().expect("running");
+            let first_cell = part.from as u32;
+            let newest = a.tokens.len() - 1;
+            let nodes = a.tree_nodes.clone();
+            for seg in &layout.segments {
+                writer
+                    .segment(part.slot, first_cell + seg.row_offset, seg.rows, false)
+                    .map_err(full)?;
+                writer.tree().map_err(full)?;
+                let root_pos = first_cell + seg.row_offset;
+                let row = Row {
+                    slot: part.slot,
+                    position: root_pos,
+                    token: a.tokens[newest],
+                    context: self.spec.reduce(a.states[newest], first_cell),
+                };
+                writer.row_at(row, a.spans.rotary(first_cell)).map_err(full)?;
+                let sampler = a.sampler.row(
+                    first_cell,
+                    &a.tokens,
+                    a.prompt_len as usize,
+                    &[],
+                    0,
+                    &mut self.step_rows,
+                );
+                self.samplers.push(sampler);
+                let mut path_tokens = Vec::with_capacity(seg.nodes.len());
+                let window = self.spec.window.max(1) as usize;
+                let mut ctx_tokens: Vec<u32> =
+                    a.tokens[a.tokens.len().saturating_sub(window)..].to_vec();
+                let mut state = a.states[newest];
+                for (depth, &node_id) in seg.nodes.iter().enumerate() {
+                    let node = &nodes[node_id];
+                    let depth = depth as u32 + 1;
+                    path_tokens.push(node.token);
+                    ctx_tokens.push(node.token);
+                    state = self.spec.advance(state, &ctx_tokens);
+                    let position = first_cell + depth;
+                    let cell = first_cell + seg.row_offset + depth;
+                    let row = Row {
+                        slot: part.slot,
+                        position: cell,
+                        token: node.token,
+                        context: self.spec.reduce(state, position),
+                    };
+                    writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
+                    let sampler = a.sampler.row(
+                        position,
+                        &a.tokens,
+                        a.prompt_len as usize,
+                        &path_tokens,
+                        path_tokens.len(),
+                        &mut self.step_rows,
+                    );
+                    self.samplers.push(sampler);
+                }
+            }
+            let row_index = written.rows;
+            match self.runs.last_mut() {
+                Some((first, count)) if *first + *count == row_index => *count += part.rows,
+                _ => self.runs.push((row_index, part.rows)),
+            }
+            if part.rows > 1 && self.drafting.token_ms > 0.0 {
+                self.worth.resize(row_index as usize + 1, 0.0);
+                for node in &layout.row_node {
+                    let worth = match node {
+                        Some(id) => {
+                            (f64::from(nodes[*id].chance).clamp(0.0, 1.0) * self.drafting.token_ms)
+                                as f32
+                        }
+                        None => 0.0,
+                    };
+                    self.worth.push(worth);
+                }
+            }
+            return Ok(());
         }
         let a = self.slots[part.slot as usize].as_mut().expect("running");
         let first_cell = part.from as u32;

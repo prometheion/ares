@@ -171,6 +171,13 @@ const FLAG_DIRECT: u32 = 1;
 const FLAG_OWN_DRAFTS: u32 = 2;
 /// The rows rebuild recurrent state from cached cells and append nothing.
 const FLAG_REPLAY: u32 = 4;
+/// One path of a draft tree: its rows run as a chain from the sequence's state
+/// and its cells are temporary (the accepted path is committed at its canonical
+/// position).
+const FLAG_TREE: u32 = 8;
+/// A segment of a commit record: its accepted rows are certain and the kernels
+/// that pool blocks or settle keys run over them (the indexer does, on a tree).
+const FLAG_COMMIT: u32 = 16;
 
 // Word indices in the runtime header.
 const H_MAGIC: usize = 8;
@@ -301,6 +308,11 @@ pub struct Commit {
     pub rows: u32,
     pub slot: u32,
     pub accepted: u32,
+    /// The cell of the window's first row (canonical, not the temporary cell of a
+    /// tree path).
+    pub position: u32,
+    /// The segment is one path of a draft tree.
+    pub tree: bool,
 }
 
 fn align(n: usize) -> usize {
@@ -454,6 +466,17 @@ impl<'a> RecordWriter<'a> {
         self.put(at, &[row0, rows, slot, rows, position, flags, 0, 0])?;
         self.segs_written += 1;
         self.header[H_MAX_SEG_ROWS] = self.header[H_MAX_SEG_ROWS].max(rows);
+        Ok(())
+    }
+
+    /// Marks the segment written last as one path of a draft tree.
+    pub fn tree(&mut self) -> Result<(), RecordFull> {
+        assert!(self.segs_written > 0, "a segment was written");
+        let at = HEADERS + (self.segs_written as usize - 1) * SEG_BYTES + 20;
+        let capacity = self.buf.len();
+        let word = self.buf.get_mut(at..at + 4).ok_or(RecordFull { capacity })?;
+        let flags = u32::from_le_bytes([word[0], word[1], word[2], word[3]]) | FLAG_TREE;
+        word.copy_from_slice(&flags.to_le_bytes());
         Ok(())
     }
 
@@ -665,7 +688,19 @@ impl<'a> RecordWriter<'a> {
         self.put(off, &[0, commits.len() as u32, 0, 0, KERNEL_HEADER as u32, 0, 0, 0])?;
         let mut at = off + KERNEL_HEADER;
         for c in commits {
-            self.put(at, &[c.row0, c.rows, c.slot, c.accepted.min(c.rows), 0, 0, 0, 0])?;
+            self.put(
+                at,
+                &[
+                    c.row0,
+                    c.rows,
+                    c.slot,
+                    c.accepted.min(c.rows),
+                    c.position,
+                    FLAG_COMMIT | if c.tree { FLAG_TREE } else { 0 },
+                    0,
+                    0,
+                ],
+            )?;
             longest = longest.max(c.rows);
             at += SEG_BYTES;
         }
@@ -1134,7 +1169,20 @@ impl<'a> RecordView<'a> {
         assert!(i < self.commits(), "commit {i} of {}", self.commits());
         let at = self.header[H_OFF_COMMIT] as usize + KERNEL_HEADER + i as usize * SEG_BYTES;
         let (segment, accepted) = self.segment_at(at);
-        Commit { row0: segment.row0, rows: segment.n_rows, slot: segment.slot, accepted }
+        Commit {
+            row0: segment.row0,
+            rows: segment.n_rows,
+            slot: segment.slot,
+            accepted,
+            position: self.word(at + 16),
+            tree: self.word(at + 20) & FLAG_TREE != 0,
+        }
+    }
+
+    /// Whether segment `i` is one path of a draft tree.
+    pub fn tree(&self, i: u32) -> bool {
+        assert!(i < self.segments(), "segment {i} of {}", self.segments());
+        self.word(self.header[4] as usize + i as usize * SEG_BYTES + 20) & FLAG_TREE != 0
     }
 
     /// The commit record, when the step before had draft windows: its byte
@@ -1289,7 +1337,8 @@ mod tests {
         w.segment(5, 0, 1, true).unwrap();
         w.row(Row { slot: 5, position: 0, token: 67, context: 902 }).unwrap();
         w.runs(&[(0, 2), (2, 1)]).unwrap();
-        w.commits(&[Commit { row0: 4, rows: 3, slot: 3, accepted: 2 }]).unwrap();
+        w.commits(&[Commit { row0: 4, rows: 3, slot: 3, accepted: 2, position: 0, tree: false }])
+            .unwrap();
         w.updates([TableUpdate { slot: 3, first: 1, count: 2 }].into_iter(), [40, 41].into_iter())
             .unwrap();
         let used = w.finish().unwrap();
@@ -1317,7 +1366,10 @@ mod tests {
             Segment { row0: 2, n_rows: 1, slot: 5, pos0: 0, direct: true }
         );
         assert_eq!(record.dims(), StepDims { n_rows: 3, n_segs: 2, max_seg_rows: 2, n_out: 3 });
-        assert_eq!(record.commit(0), Commit { row0: 4, rows: 3, slot: 3, accepted: 2 });
+        assert_eq!(
+            record.commit(0),
+            Commit { row0: 4, rows: 3, slot: 3, accepted: 2, position: 0, tree: false }
+        );
         let (_, dims) = record.commit_record().unwrap();
         assert_eq!((dims.n_segs, dims.max_seg_rows), (1, 3));
     }
@@ -1415,7 +1467,7 @@ mod tests {
             [word(commit, 32), word(commit, 36), word(commit, 40), word(commit, 44)],
             [4, 3, 3, 2]
         );
-        assert_eq!(word(commit, 52), 0, "a commit segment is not direct");
+        assert_eq!(word(commit, 52), FLAG_COMMIT, "a commit segment is commit, not direct");
     }
 
     #[test]
@@ -1452,8 +1504,9 @@ mod tests {
         }
         let runs: Vec<(u32, u32)> = (0..64).map(|r| (r, 1)).collect();
         w.runs(&runs).unwrap();
-        let commits: Vec<Commit> =
-            (0..256).map(|s| Commit { row0: 0, rows: 1, slot: s, accepted: 1 }).collect();
+        let commits: Vec<Commit> = (0..256)
+            .map(|s| Commit { row0: 0, rows: 1, slot: s, accepted: 1, position: 0, tree: false })
+            .collect();
         w.commits(&commits).unwrap();
         w.updates((0..256).map(|slot| TableUpdate { slot, first: 0, count: 1 }), 0..(64 + 2 * 256))
             .unwrap();

@@ -438,6 +438,10 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         self.options.window_rows
     }
 
+    fn attention_tree_rows(&self) -> Option<u32> {
+        A::attention_tree_rows(&self.config)
+    }
+
     fn drafters(&self) -> Vec<Drafter> {
         let mtp = self.placement.mtp().is_some();
         step::drafters(mtp, self.dflash_drafts(), self.options.window_rows)
@@ -662,12 +666,44 @@ impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B,
         // The draft windows of the step before settle the cells they accepted (in the tables
         // of that step, which this record's updates may replace), and are committed to
         // recurrent state.
-        self.part.commit_windows((0..record.commits()).map(|i| {
-            let commit = record.commit(i);
-            (commit.slot, commit.accepted)
-        }));
+        let commits: Vec<ares_runtime::Commit> =
+            (0..record.commits()).map(|i| record.commit(i)).collect();
+        let accepted: Vec<(u32, u32)> =
+            commits.iter().filter(|c| c.accepted > 0).map(|c| (c.slot, c.accepted)).collect();
+        self.part.commit_windows(accepted);
+        let trees: Vec<crate::blocks::kv::TreeCommit> = commits
+            .iter()
+            .filter(|c| c.tree && c.accepted > 0)
+            .map(|c| crate::blocks::kv::TreeCommit {
+                slot: c.slot,
+                position: c.position,
+                row0: c.row0,
+                accepted: c.accepted,
+            })
+            .collect();
+        if !trees.is_empty() {
+            self.part.commit_tree_kv(step.stream, &trees, step.tables, step.pages)?;
+        }
+        let injects: Vec<crate::dflash::TreeInject> = trees
+            .iter()
+            .map(|w| crate::dflash::TreeInject {
+                slot: w.slot,
+                row0: w.row0,
+                accepted: w.accepted,
+                position: w.position,
+            })
+            .collect();
+        self.part.dflash_tree_commit(step.kernels, step.stream, &injects)?;
+        self.part
+            .commit_tree_windows(commits.iter().map(|c| (c.slot, c.row0, c.accepted, c.position)));
         if let Some((offset, dims)) = record.commit_record() {
-            self.part.enqueue_commit(step.stream, step.record_on_device.offset(offset), dims)?;
+            self.part.enqueue_commit(
+                step.stream,
+                step.record_on_device.offset(offset),
+                dims,
+                !trees.is_empty(),
+                step.pages,
+            )?;
         }
         Ok(())
     }
@@ -765,6 +801,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
             // the DFlash drafter's passes into the same list.
             if self.part.has_mtp() {
                 self.part.enqueue_chains(&StepEnv {
+                    trees: &self.inputs.trees,
                     stream: step.stream,
                     step: step.record_on_device,
                     dims: record.dims(),
@@ -788,6 +825,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // over the rows it gathers.
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.width()));
         self.part.enqueue(&StepEnv {
+            trees: &self.inputs.trees,
             stream: step.stream,
             step: step.record_on_device,
             dims: record.dims(),
@@ -834,6 +872,10 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
 
     fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
         self.part.drafters().probs(out);
+    }
+
+    fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
+        self.part.drafters().tree(out);
     }
 
     fn model_draft_ms(&mut self) -> f64 {

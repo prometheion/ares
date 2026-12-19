@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::model::DraftTreeNode;
 use crate::sync::Woke;
 use crate::timing::DeviceTimes;
 
@@ -80,6 +81,8 @@ pub struct StepOutput {
     /// [`RecordView::draft_need`](crate::record::RecordView::draft_need)) has
     /// `u32::MAX` for its draft and no probability (NaN).
     pub draft_probs: Vec<f32>,
+    /// The best-first tree nodes of the model's drafters, per place of `drafts`.
+    pub draft_tree: Vec<DraftTreeNode>,
     /// Device milliseconds the model's own drafter took.
     pub draft_ms: f64,
     /// The rows of the step, in order, whose results are not what the rows

@@ -905,7 +905,7 @@ impl<B: Gpu> Driver<B> {
         layer: &mut dyn MtpLayer<B>,
         layers: &B::LayerKernels,
         stream: &B::Stream,
-        accepted: &dyn Fn(u32, u32) -> Option<u32>,
+        accepted: &dyn Fn(u32, u32) -> Option<(u32, u32)>,
         tap: DevicePtr,
         tables: DevicePtr,
         pages: DevicePtr,
@@ -921,14 +921,13 @@ impl<B: Gpu> Driver<B> {
         let mut carries: Vec<(u32, u32)> = Vec::new();
         for tail in &tails {
             let n = tail.tokens.len() as u32;
-            let counted = if tail.direct {
-                n
+            let (counted, base) = if tail.direct {
+                (n, tail.pos0)
             } else {
-                accepted(tail.slot, tail.row0)
-                    .ok_or_else(|| {
-                        invalid(format!("no outcome for the window of slot {}", tail.slot))
-                    })?
-                    .min(n)
+                let (accepted, pos0) = accepted(tail.slot, tail.row0).ok_or_else(|| {
+                    invalid(format!("no outcome for the window of slot {}", tail.slot))
+                })?;
+                (accepted.min(n), pos0)
             };
             if counted == 0 {
                 continue;
@@ -938,7 +937,7 @@ impl<B: Gpu> Driver<B> {
                 self.times.offered[link] += 1;
                 self.times.accepted[link] += u64::from(link as u32 + 1 < counted);
             }
-            let cells = tail.pos0 + counted;
+            let cells = base + counted;
             if lag > 0 && cells.is_multiple_of(ENTRY_CELLS) {
                 at_page_end.push((tail.slot, cells));
             }
@@ -946,7 +945,7 @@ impl<B: Gpu> Driver<B> {
             if !tail.replay {
                 rows.extend((1..counted).map(|r| KeyRow {
                     slot: tail.slot,
-                    pair: tail.pos0 + r,
+                    pair: base + r,
                     token: tail.tokens[r as usize],
                     hidden: tail.row0 + r - 1,
                     // The cell `lag` before the pair's, a row of this tail.

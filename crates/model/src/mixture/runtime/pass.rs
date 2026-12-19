@@ -826,6 +826,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     _ => None,
                 };
                 let env = StepEnv {
+                    trees: &[],
                     stream,
                     record: &micro.record,
                     segments: &micro.segments,
@@ -879,6 +880,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             }
             self.flow.mark_enqueued(self.index, i + 1);
             let env = StepEnv {
+                trees: &[],
                 stream,
                 record: &run.span,
                 segments: &run.segments,
@@ -912,6 +914,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 self.part.pass_renumber(m, block(n_layers, m));
             }
             let env = StepEnv {
+                trees: &[],
                 stream,
                 record: &micro.record,
                 segments: &micro.segments,
@@ -1038,6 +1041,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             let replay: Vec<std::ops::Range<u32>> =
                 if replay { std::iter::once(0..rows).collect() } else { Vec::new() };
             let env = StepEnv {
+                trees: &[],
                 stream,
                 record: &record,
                 segments: &segments,

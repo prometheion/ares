@@ -4643,7 +4643,17 @@ fn start_dflash(
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
     away: bool,
+    shape: (u32, u32),
+) -> (Runtime, Arc<Qwen4Exp>) {
+    start_dflash_window(path, file, away, shape, 4)
+}
+
+fn start_dflash_window(
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    away: bool,
     (rows, cells): (u32, u32),
+    window_rows: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::One);
     let gguf = Gguf::open(path).unwrap();
@@ -4663,7 +4673,7 @@ fn start_dflash(
         pages: 16,
         cells_per_page: 128,
         max_slots: SLOTS,
-        window_rows: 4,
+        window_rows,
         warm_up: false,
         ..RuntimeConfig::default()
     };
@@ -4680,6 +4690,46 @@ fn small_dflash() -> Arc<ares_model::dflash::File> {
     std::fs::write(&path, common::dflash::on_device(false).build())
         .expect("the test directory is writable");
     Arc::new(ares_model::dflash::File::open(&path).expect("the made-up drafter opens"))
+}
+
+/// A DFlash drafter's best-first trees verify like chains in the mixture: on a
+/// made-up model with an indexer budget wide enough for trees to be verified,
+/// the drafts change no token of a greedy answer, and a tree's accepted path is
+/// carried into the next step like a chain's.
+#[test]
+fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash.gguf");
+    let mut synth = model(43);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let file = small_dflash();
+    let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let (runtime, _) = start_dflash_window(&path, file, false, (MAX_ROWS, CELLS), 8);
+    runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+    let drafted: Vec<Vec<u32>> =
+        prompts.iter().zip(51..).map(|(p, id)| ask(&runtime, id, p, 18)).collect();
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.measure_drafts(None);
+    let plain: Vec<Vec<u32>> = prompts
+        .iter()
+        .zip(71..)
+        .map(|(p, id)| ask_sampled(&runtime, id, p, 18, greedy.clone(), false).0)
+        .collect();
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+    eprintln!(
+        "RES DFlash tree in a mixture: {} passes; tested by position {:?}, accepted {:?}",
+        counters.model_draft_steps,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert_eq!(drafted, plain, "a DFlash tree changed a greedy answer");
+    assert!(tested[0] >= 100, "the drafter drafted: {tested:?}");
+    assert!(accepted[0] > 0, "a tree's path was accepted: {tested:?} {accepted:?}");
 }
 
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its

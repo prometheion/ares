@@ -134,6 +134,7 @@ impl<B: Gpu> Rig<B> {
             if replay { std::iter::once(0..n).collect() } else { Vec::new() };
         let segments = [segment];
         let env = StepEnv {
+            trees: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),

@@ -295,7 +295,14 @@ impl<A: DenseArchitecture> Session<A> {
             )));
         }
         for ((row0, rows, slot), accepted) in self.windows.drain(..).zip(accepted) {
-            self.commits.push(Commit { row0, rows, slot, accepted: *accepted });
+            self.commits.push(Commit {
+                row0,
+                rows,
+                slot,
+                accepted: *accepted,
+                position: 0,
+                tree: false,
+            });
         }
         Ok(())
     }

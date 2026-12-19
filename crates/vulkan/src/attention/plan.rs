@@ -267,6 +267,7 @@ struct Sparse {
     row: u32,
     pos: u32,
     ranges: Vec<Range<u32>>,
+    swap: Option<(u32, u32)>,
 }
 
 /// A piece: cells in entries of one kind, as ranges.
@@ -425,6 +426,34 @@ impl Planner {
             row,
             pos,
             ranges: ranges.to_vec(),
+            swap: None,
+        });
+    }
+
+    /// A row of a draft tree that must have the bits it has alone in a step,
+    /// with an optional swapped tile.
+    pub fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        let need = (pos + 1).div_ceil(ENTRY_CELLS) as usize;
+        assert!(
+            entries.len() >= need,
+            "the table has {} entries, {need} are needed",
+            entries.len()
+        );
+        self.sparse.push(Sparse {
+            table,
+            kinds: Self::kinds(entries),
+            row,
+            pos,
+            ranges: ranges.to_vec(),
+            swap,
         });
     }
 
@@ -690,7 +719,9 @@ impl Planner {
                 pieces_for(cells),
                 self.cfg.min_piece_cells,
             );
+            b.swap = s.swap;
             b.tile(s.table, s.row, 1, s.pos, pieces, false, 0);
+            b.swap = None;
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
         for (shape, mut items) in AttnShape::ALL.into_iter().zip(groups) {

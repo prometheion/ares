@@ -84,12 +84,23 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The start of a step: the drafter is told its rows, whose taps the
     /// blocks give it and which it injects at the end.
     pub(super) fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        self.dflash.begin(env.stream, env.segments)
+        self.dflash.begin(env.stream, env.segments, env.trees)
     }
 
     /// Before block `i` (of the model, this part holds every block on the
     /// drafter's device): the residual stream of the step's rows (of the
     /// group being enqueued) when block `i` is a target layer.
+    /// Puts the accepted paths of a draft tree from the last step into the
+    /// drafter's ring at their canonical cells.
+    pub fn dflash_tree_commit(
+        &mut self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        commits: &[crate::dflash::TreeInject],
+    ) -> Result<(), ModelError> {
+        self.dflash.inject_tree(kernels, stream, commits)
+    }
+
     pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         let x =
             self.scratch.ptr().offset(self.s.x + u64::from(self.row_base) * u64::from(self.d) * 4);

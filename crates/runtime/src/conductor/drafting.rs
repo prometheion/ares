@@ -60,6 +60,8 @@ impl Conductor {
             }
             a.draft.clear();
             a.model_drafter = None;
+            a.tree_nodes.clear();
+            a.tree_layout = None;
             a.ngram.clear();
             a.ngram_chances.clear();
             a.model_chances.clear();
@@ -260,12 +262,58 @@ impl Conductor {
                 continue;
             }
             let drafts = &self.output.drafts[at..end];
-            let made = drafts.iter().take_while(|draft| **draft != u32::MAX).count();
-            a.draft.clear();
-            a.draft.extend_from_slice(&drafts[..made]);
-            a.model_probs.clear();
-            if reports {
-                a.model_probs.extend_from_slice(&self.output.draft_probs[at..at + made]);
+            // A DFlash pass fills a best-first tree; the other drafters make a chain.
+            let within = self
+                .model
+                .attention_tree_rows()
+                .is_none_or(|limit| part.from + u64::from(part.rows) <= u64::from(limit));
+            let tree = within
+                && self.drafters[d].kind == DrafterKind::Dflash
+                && self.output.draft_tree.len() >= end
+                && self.output.draft_tree.get(at).is_some_and(|n| n.parent != -2);
+            let made = if tree {
+                let mut nodes = Vec::new();
+                for &node in &self.output.draft_tree[at..end] {
+                    if node.parent == -2 {
+                        break;
+                    }
+                    if node.parent < -1 || (node.parent >= 0 && node.parent as usize >= nodes.len())
+                    {
+                        break;
+                    }
+                    nodes.push(node);
+                }
+                if !nodes.is_empty() {
+                    let made = nodes.len();
+                    let chain_made = drafts.iter().take_while(|draft| **draft != u32::MAX).count();
+                    a.tree_nodes.clear();
+                    a.tree_nodes.extend_from_slice(&nodes);
+                    a.draft.clear();
+                    a.draft.extend_from_slice(&drafts[..chain_made]);
+                    a.model_probs.clear();
+                    if reports {
+                        a.model_probs
+                            .extend_from_slice(&self.output.draft_probs[at..at + chain_made]);
+                    }
+                    at = end;
+                    longest[d] = longest[d].max(made);
+                    let counters = &mut self.stats.counters;
+                    counters.model_links_asked += asked as u64;
+                    counters.model_links_cut += (asked - made) as u64;
+                    continue;
+                }
+                return Err("the drafter made an empty tree".into());
+            } else {
+                a.tree_nodes.clear();
+                drafts.iter().take_while(|draft| **draft != u32::MAX).count()
+            };
+            if !tree {
+                a.draft.clear();
+                a.draft.extend_from_slice(&drafts[..made]);
+                a.model_probs.clear();
+                if reports {
+                    a.model_probs.extend_from_slice(&self.output.draft_probs[at..at + made]);
+                }
             }
             at = end;
             longest[d] = longest[d].max(made);
@@ -306,6 +354,7 @@ impl Conductor {
         let (mut fixed, mut fixed_cells) = (0u32, 0u64);
         let mut asking: Vec<usize> = Vec::new();
         let mut chances: Vec<Vec<f64>> = Vec::new();
+        let mut parents: Vec<Option<Vec<i32>>> = Vec::new();
         let mut drafters: Vec<usize> = Vec::new();
         for (index, part) in self.parts.iter().enumerate() {
             let a = self.slots[part.slot as usize].as_mut().expect("running");
@@ -314,6 +363,18 @@ impl Conductor {
                 fixed_cells += load_of(self.span, part.from, part.rows).cells;
                 continue;
             };
+            if !a.tree_nodes.is_empty() {
+                // A tree: the rule drops forbidden nodes and their children; a
+                // node is worth its whole path's chance.
+                a.sampler.cut_tree(&a.tokens, a.prompt_len as usize, &mut a.tree_nodes);
+                let own: Vec<f64> =
+                    a.tree_nodes.iter().map(|n| f64::from(n.chance).clamp(0.0, 1.0)).collect();
+                parents.push(Some(a.tree_nodes.iter().map(|n| n.parent).collect()));
+                asking.push(index);
+                chances.push(own);
+                drafters.push(d + 1);
+                continue;
+            }
             let mut own = Vec::with_capacity(a.draft.len());
             if a.model_probs.len() == a.draft.len() {
                 own.extend(a.model_probs.iter().map(|p| self.drafting.confidences[d].chance(*p)));
@@ -329,6 +390,7 @@ impl Conductor {
             // and the ones after it are not verified.
             a.sampler.cut_drafts(&a.tokens, a.prompt_len as usize, &mut a.draft, &mut own);
             a.model_probs.truncate(a.draft.len());
+            parents.push(None);
             asking.push(index);
             chances.push(own);
             drafters.push(d + 1);
@@ -336,7 +398,13 @@ impl Conductor {
         let offers: Vec<[Offer<'_>; 1]> = chances
             .iter()
             .zip(&drafters)
-            .map(|(own, drafter)| [Offer { drafter: *drafter, chances: own, parents: None }])
+            .zip(&parents)
+            .map(|((own, drafter), parents)| {
+                [match parents {
+                    Some(p) => Offer::tree(*drafter, own, p),
+                    None => Offer { drafter: *drafter, chances: own, parents: None },
+                }]
+            })
             .collect();
         let wishes: Vec<Wish<'_>> = asking
             .iter()
@@ -349,16 +417,55 @@ impl Conductor {
         let spare_rows = self.model.draft_rows().saturating_sub(self.parts.len() as u32);
         let choices = self.drafting.shorten(&wishes, &step, spare_rows);
         drop(wishes);
-        for ((index, choice), own) in asking.into_iter().zip(choices).zip(chances.iter()) {
+        for (((index, choice), own), parents) in
+            asking.into_iter().zip(choices).zip(chances.iter()).zip(parents)
+        {
             let part = &mut self.parts[index];
             let a = self.slots[part.slot as usize].as_mut().expect("running");
             let pays = if self.measured.is_some() { usize::MAX } else { choice.drafts as usize };
+            if parents.is_some() {
+                let old_rows = part.rows as usize;
+                let mut taken = pays.min(a.tree_nodes.len());
+                while taken > 0 {
+                    if let Some(layout) = TreeLayout::build(&a.tree_nodes[..taken])
+                        && layout.total_rows as usize <= old_rows
+                    {
+                        break;
+                    }
+                    taken -= 1;
+                }
+                self.stats.counters.model_drafts_unverified +=
+                    a.tree_nodes.len().saturating_sub(taken) as u64;
+                a.model_chances.clear();
+                a.model_chances.extend(own.iter().take(taken).copied());
+                a.model_probs.clear();
+                if taken == 0 {
+                    a.tree_nodes.clear();
+                    a.tree_layout = None;
+                    a.draft.clear();
+                    part.rows = 1;
+                    let keep = a.cells.len() - old_rows as u64 + 1;
+                    a.cells.truncate(&mut self.pool, keep);
+                    continue;
+                }
+                let Some(layout) = TreeLayout::build(&a.tree_nodes[..taken]) else {
+                    continue;
+                };
+                a.tree_nodes.truncate(taken);
+                a.draft.truncate(taken);
+                part.rows = layout.total_rows;
+                let keep = a.cells.len() - old_rows as u64 + layout.total_rows as u64;
+                a.cells.truncate(&mut self.pool, keep);
+                a.tree_layout = Some(layout);
+                continue;
+            }
             let taken = pays.min(a.draft.len());
             // The chance of each draft the round verifies, for what its row
             // is worth.
             a.model_chances.clear();
             a.model_chances.extend(own.iter().take(taken).copied());
-            let dropped = part.rows as usize - 1 - taken;
+            let old_rows = part.rows as usize;
+            let dropped = old_rows - 1 - taken;
             self.stats.counters.model_drafts_unverified += (a.draft.len() - taken) as u64;
             a.draft.truncate(taken);
             a.model_probs.truncate(taken);
