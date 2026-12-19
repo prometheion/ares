@@ -215,6 +215,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let dims = self.upload(&record)?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -254,6 +255,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let dims = self.upload(&record)?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -288,6 +290,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let dims = self.upload(&record)?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -342,6 +345,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         e.write(0, &bytes_of(embedding))?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -416,6 +420,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         self.part.scratch().write(self.part.x_offset(), &bytes_of(x))?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -455,6 +460,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let dims = self.upload(&record)?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -665,6 +671,7 @@ impl<A: DenseArchitecture> Harness<Cuda, A> {
         let dims = self.upload(&record)?;
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,

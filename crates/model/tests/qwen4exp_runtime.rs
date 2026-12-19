@@ -4684,6 +4684,42 @@ fn start_dflash_window(
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
+/// [`start_dflash_window`] without a drafter on a device of its own, on `devices` of any
+/// backend.
+fn start_dflash_window_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    (rows, cells): (u32, u32),
+    window_rows: u32,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, rows);
+    opts.part.cells = cells;
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells)
+        .unwrap()
+        .with_dflash(file)
+        .expect("the drafter fits the model");
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
 /// The made-up DFlash drafter of the made-up model: its width, layers and tokens.
 fn small_dflash() -> Arc<ares_model::dflash::File> {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-dflash.gguf");
@@ -4696,19 +4732,9 @@ fn small_dflash() -> Arc<ares_model::dflash::File> {
 /// made-up model with an indexer budget wide enough for trees to be verified,
 /// the drafts change no token of a greedy answer, and a tree's accepted path is
 /// carried into the next step like a chain's.
-#[test]
-fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
-    if !enabled() {
-        return;
-    }
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash.gguf");
-    let mut synth = model(43);
-    synth.shape.top_k = 128;
-    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
-    let file = small_dflash();
+fn dflash_tree_answers_unchanged(runtime: Runtime, what: &str) {
     let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
-    let (runtime, _) = start_dflash_window(&path, file, false, (MAX_ROWS, CELLS), 8);
     runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
     let drafted: Vec<Vec<u32>> =
         prompts.iter().zip(51..).map(|(p, id)| ask(&runtime, id, p, 18)).collect();
@@ -4722,14 +4748,43 @@ fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
     runtime.shutdown();
     let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
     eprintln!(
-        "RES DFlash tree in a mixture: {} passes; tested by position {:?}, accepted {:?}",
+        "RES DFlash tree in a mixture {what}: {} passes; tested by position {:?}, accepted {:?}",
         counters.model_draft_steps,
         &tested[..4],
         &accepted[..4],
     );
-    assert_eq!(drafted, plain, "a DFlash tree changed a greedy answer");
-    assert!(tested[0] >= 100, "the drafter drafted: {tested:?}");
-    assert!(accepted[0] > 0, "a tree's path was accepted: {tested:?} {accepted:?}");
+    assert_eq!(drafted, plain, "a DFlash tree changed a greedy answer ({what})");
+    assert!(tested[0] >= 100, "the drafter drafted ({what}): {tested:?}");
+    assert!(accepted[0] > 0, "a tree's path was accepted ({what}): {tested:?} {accepted:?}");
+}
+
+#[test]
+fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash.gguf");
+    let mut synth = model(43);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let file = small_dflash();
+    let (runtime, _) = start_dflash_window(&path, file, false, (MAX_ROWS, CELLS), 8);
+    dflash_tree_answers_unchanged(runtime, "on CUDA");
+}
+
+/// [`a_dflash_tree_in_a_mixture_verifies_like_a_chain`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`), the shared CUDA/Vulkan tree verification and commit parity.
+#[test]
+fn a_dflash_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash-vk.gguf");
+    let mut synth = model(43);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let file = small_dflash();
+    let (runtime, _) =
+        start_dflash_window_on(vec![device.clone()], &path, file, (MAX_ROWS, CELLS), 8);
+    dflash_tree_answers_unchanged(runtime, "on Vulkan");
 }
 
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its

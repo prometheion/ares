@@ -921,6 +921,9 @@ impl DeltaStep {
                 state.ptr(),
                 self.slot_stride as u64,
                 out.ptr(),
+                DevicePtr::NULL,
+                0,
+                0,
             )?;
         }
         let out = gpu.read(&out, self.rows * self.shape.value_dim() as usize);

@@ -351,6 +351,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                         state.ptr().offset(off),
                         delta_stride,
                         out.ptr(),
+                        DevicePtr::NULL,
+                        0,
+                        0,
                     )
                     .unwrap()
             });
@@ -421,6 +424,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                                 state.ptr().offset(off),
                                 delta_stride,
                                 out.ptr(),
+                                DevicePtr::NULL,
+                                0,
+                                0,
                             )
                             .unwrap()
                     });

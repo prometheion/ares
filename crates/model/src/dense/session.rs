@@ -302,6 +302,7 @@ impl<A: DenseArchitecture> Session<A> {
                 accepted: *accepted,
                 position: 0,
                 tree: false,
+                path: Vec::new(),
             });
         }
         Ok(())

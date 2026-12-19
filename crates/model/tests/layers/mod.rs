@@ -359,6 +359,7 @@ fn recurrent_protocol(
         let q_b = gpu.empty((n * kd * 4) as u64);
         let kv_b = gpu.empty((n * (kd + vd) * 4) as u64);
         let out_b = gpu.empty((n * vd * 4) as u64);
+        let no_tree = gpu.bytes(&[]);
         unsafe {
             layers
                 .conv_window(
@@ -395,6 +396,9 @@ fn recurrent_protocol(
                     delta_b.ptr(),
                     delta_stride as u64,
                     out_b.ptr(),
+                    no_tree.ptr(),
+                    0,
+                    0,
                 )
                 .unwrap();
             // Direct segments commit their window right away, while the inputs are there.
@@ -672,6 +676,7 @@ fn run_block(
     let dims = record.dims();
     let step = gpu.bytes(record.as_bytes());
     let stream = &gpu.stream;
+    let no_tree = gpu.bytes(&[]);
     let n32 = n as u32;
 
     // Mixer.
@@ -722,6 +727,9 @@ fn run_block(
                 delta_state.ptr(),
                 delta_stride,
                 o.ptr(),
+                no_tree.ptr(),
+                0,
+                0,
             )
             .unwrap();
     }

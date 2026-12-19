@@ -202,6 +202,7 @@ impl Conductor {
                         accepted: 1,
                         position: 0,
                         tree: false,
+                        path: Vec::new(),
                     });
                 }
                 return Ok(ms);

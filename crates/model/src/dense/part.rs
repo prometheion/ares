@@ -326,8 +326,10 @@ pub struct StepEnv<'a, B: Gpu = Cuda> {
     pub tokens: &'a [u32],
     /// The segments of the record.
     pub segments: &'a [Segment],
-    /// Per segment: whether it is one path of a draft tree (empty: none).
+    /// Per segment: whether it is one draft tree (empty: none).
     pub trees: &'a [bool],
+    /// Per row: its parent row in a tree segment (empty: none).
+    pub tree_parents: &'a [i32],
     /// The page tables on the device (`table_stride` entries per slot) and the
     /// memory of the pages.
     pub tables: DevicePtr,
@@ -433,9 +435,10 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     rec: Recurrent<B>,
     /// The step whose deferred segments wait for their commit.
     has_deferred: bool,
-    /// The outcome of the last step's draft windows, as (slot, rows that
-    /// count), until the MTP block has followed that step.
-    outcomes: Vec<(u32, u32, u32, u32)>,
+    /// The outcome of the last step's draft windows, as (slot, row0, rows
+    /// that count, first cell, accepted path rows), until the MTP block has
+    /// followed that step.
+    outcomes: Vec<(u32, u32, u32, u32, Vec<u32>)>,
     /// Whether every row of the step being enqueued is generated: a single
     /// row or a row of a draft window, none of a prompt.
     generating: bool,
@@ -894,7 +897,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let state_label = format!("{name} recurrent state");
         let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout)?;
+        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, max_slots)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
@@ -1284,6 +1287,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 group.dims.n_rows,
                 &group.segments,
                 env.trees,
+                env.tree_parents,
                 &self.page_tab,
                 self.table_stride,
                 self.s.attn_state_bytes,
@@ -1507,12 +1511,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let (kv, page_tab) = m.kv_mut(&self.page_tab);
             kv.commit_windows(&accepted, page_tab);
         }
-        self.outcomes = accepted.into_iter().map(|(s, a)| (s, 0, a, 0)).collect();
+        self.outcomes = accepted.into_iter().map(|(s, a)| (s, 0, a, 0, Vec::new())).collect();
     }
 
     /// The tree windows of the step before: their accepted paths commit their
     /// K and V at the canonical cells, and the MTP block follows them.
-    pub fn commit_tree_windows(&mut self, commits: impl IntoIterator<Item = (u32, u32, u32, u32)>) {
+    pub fn commit_tree_windows(
+        &mut self,
+        commits: impl IntoIterator<Item = (u32, u32, u32, u32, Vec<u32>)>,
+    ) {
         self.outcomes = commits.into_iter().collect();
     }
 
@@ -1655,6 +1662,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             for (g, group) in groups.iter().enumerate() {
                 let group_env = StepEnv {
                     trees: env.trees,
+                    tree_parents: &[],
                     stream: env.stream,
                     step: self.group_records.ptr().offset(group.record),
                     dims: group.dims,

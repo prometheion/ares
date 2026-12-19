@@ -827,29 +827,19 @@ fn a_window_across_a_tiles_leaving_point_reads_the_converted_entry_from_there_on
 }
 
 #[test]
-fn a_tree_rows_ranges_clip_a_sliding_path_by_its_logical_position() {
+fn a_tree_rows_ranges_clip_ancestors_by_their_logical_position() {
     use super::tree_row_cells;
-    let cells = |base: u32, offset: u32, row: u32, window: Option<u32>| -> Vec<(u32, u32)> {
-        tree_row_cells(base, offset, row, window).into_iter().map(|r| (r.start, r.end)).collect()
+    let cells = |base: u32, ancestors: &[u32], window: Option<u32>| -> Vec<(u32, u32)> {
+        tree_row_cells(base, ancestors, window).into_iter().map(|r| (r.start, r.end)).collect()
     };
-    // A sequence whose newest cell is 3, the first leaf path at cells 3..7
-    // and a second at 4..8 with its own depth 0 at cell 4. Path depth l has
-    // logical position 3 + l and cell offset + l.
-    assert_eq!(cells(3, 4, 2, None), [(0, 3), (4, 7)]);
-    assert_eq!(cells(3, 3, 2, None), [(0, 6)]);
-    // Window 2 at logical position 5 sees logical 4..=5: depth 1..=2 of the
-    // second path, cells 5..7; the canonical cells have left the window.
-    assert_eq!(cells(3, 4, 2, Some(2)), [(5, 7)]);
-    // Window 4 at logical position 5 sees logical 2..=5: canonical 2..3 and
-    // the second path's cells 4..7, with cell 3 (the first path) between them.
-    assert_eq!(cells(3, 4, 2, Some(4)), [(2, 3), (4, 7)]);
-    assert_eq!(cells(3, 3, 2, Some(4)), [(2, 6)]);
-    // A window as wide as the context sees the canonical prefix and the path.
-    assert_eq!(cells(3, 4, 2, Some(8)), [(0, 3), (4, 7)]);
-    // Window 3 at logical 5 starts at logical 3, the root of the path.
-    assert_eq!(cells(3, 4, 2, Some(3)), [(4, 7)]);
-    // At the root, logical 3: window 2 still sees canonical cell 2 and the
-    // root; window 1 sees only the root.
-    assert_eq!(cells(3, 4, 0, Some(2)), [(2, 3), (4, 5)]);
-    assert_eq!(cells(3, 4, 0, Some(1)), [(4, 5)]);
+    // Rows 0 root, 1 child, 2 its child: cells base+row.
+    assert_eq!(cells(3, &[0, 2], None), [(0, 4), (5, 6)]);
+    assert_eq!(cells(3, &[0, 1, 2], None), [(0, 6)]);
+    // Window 2 at logical 5 sees logical 4..=5: depths 1 and 2.
+    assert_eq!(cells(3, &[0, 1, 2], Some(2)), [(4, 6)]);
+    // Window 4 sees logical 2..=5: canonical 2..3 and depths 0..2.
+    assert_eq!(cells(3, &[0, 1, 2], Some(4)), [(2, 6)]);
+    assert_eq!(cells(3, &[0, 1, 2], Some(8)), [(0, 6)]);
+    assert_eq!(cells(3, &[0], Some(2)), [(2, 4)]);
+    assert_eq!(cells(3, &[0], Some(1)), [(3, 4)]);
 }

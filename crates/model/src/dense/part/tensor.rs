@@ -79,6 +79,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             (self.group, self.row_base) = (0, 0);
             return StepEnv {
                 trees: env.trees,
+                tree_parents: &[],
                 stream: env.stream,
                 step: env.step,
                 dims: env.dims,
@@ -93,6 +94,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         (self.group, self.row_base) = (g, group.first_row);
         StepEnv {
             trees: env.trees,
+            tree_parents: &[],
             stream: env.stream,
             step: self.group_records.ptr().offset(group.record),
             dims: group.dims,

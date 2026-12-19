@@ -1703,7 +1703,15 @@ mod tests {
         let window = Seg { direct: false, ..seg(0, &t, 17, 3) };
         let picks = device.run(&[window], &[(0, 5, &[5])], &[], &[], &[]);
         assert_eq!(picks, (17..20).map(|p| device.right(&t, p)).collect::<Vec<_>>());
-        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2, position: 0, tree: false };
+        let commit = Commit {
+            row0: 0,
+            rows: 3,
+            slot: 0,
+            accepted: 2,
+            position: 0,
+            tree: false,
+            path: Vec::new(),
+        };
         let picks = device.run(&[seg(0, &t, 19, 1)], &[], &[commit], &[], &[]);
         assert_eq!(picks, [device.right(&t, 19)]);
         assert_eq!(device.problems(), 0, "{:?}", device.host.problems);
@@ -1856,7 +1864,15 @@ mod tests {
         // The next record commits 2 of them (the state is at 10), saves that
         // state, restores it into another slot in the same record and runs its
         // next row there. Any other order finds the wrong state.
-        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2, position: 0, tree: false };
+        let commit = Commit {
+            row0: 0,
+            rows: 3,
+            slot: 0,
+            accepted: 2,
+            position: 0,
+            tree: false,
+            path: Vec::new(),
+        };
         let share = [(1, 0, &[0u32, 1, 2][..])];
         let picks =
             device.run(&[seg(1, &t, 10, 1)], &share, &[commit], &[save(0, 7), restore(1, 7)], &[]);

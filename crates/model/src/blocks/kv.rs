@@ -68,30 +68,27 @@ pub(crate) fn window_start(pos: u32, window: u32) -> u32 {
     (pos + 1).saturating_sub(window)
 }
 
-/// The cells row `row` of one leaf path of a draft tree sees: the canonical
-/// cells before `base` (the sequence's newest cell) and the path's own cells,
-/// which live at `offset..=offset + row` and start with the newest token as
-/// depth 0. With `window`, only the newest `window` logical positions count:
-/// the path's cells are temporary storage, so a sliding layer clips them by
-/// their depth on the path, not by their cell numbers.
-pub(crate) fn tree_row_cells(
-    base: u32,
-    offset: u32,
-    row: u32,
-    window: Option<u32>,
-) -> Vec<Range<u32>> {
-    let first = window.map_or(0, |w| window_start(base + row, w));
+/// The cells a tree row sees: the canonical cells before the window's first
+/// cell and the temporary cells of its ancestor rows (itself included), both
+/// clipped by the newest `window` logical positions when given. `ancestors` are
+/// the local tree rows of the root-to-row path, root first; ancestor `j` has
+/// logical position `base + j`.
+pub(crate) fn tree_row_cells(base: u32, ancestors: &[u32], window: Option<u32>) -> Vec<Range<u32>> {
+    let depth = ancestors.len().saturating_sub(1) as u32;
+    let first = window.map_or(0, |w| (base + depth + 1).saturating_sub(w));
     let mut ranges: Vec<Range<u32>> = Vec::new();
     if first < base {
         ranges.push(first..base);
     }
-    let depth0 = first.saturating_sub(base);
-    if depth0 <= row {
-        let path = offset + depth0..offset + row + 1;
-        if let Some(last) = ranges.last_mut().filter(|r| r.end == path.start) {
-            last.end = path.end;
+    for (j, &row) in ancestors.iter().enumerate() {
+        if base + (j as u32) < first {
+            continue;
+        }
+        let cell = base + row;
+        if let Some(last) = ranges.last_mut().filter(|r| r.end == cell) {
+            last.end = cell + 1;
         } else {
-            ranges.push(path);
+            ranges.push(cell..cell + 1);
         }
     }
     ranges
@@ -273,14 +270,12 @@ struct Jobs<B: Gpu> {
 }
 
 /// One accepted tree path to commit: its slot, the canonical cell of the
-/// window's first row, the first row of the path in the step record, and the
-/// accepted rows of the path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// window's first row, and the step rows of the accepted path in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeCommit {
     pub slot: u32,
     pub position: u32,
-    pub row0: u32,
-    pub accepted: u32,
+    pub rows: Vec<u32>,
 }
 
 /// The kept K and V rows of draft windows, for a tree's accepted path: per
@@ -976,6 +971,7 @@ impl<B: Gpu> Group<B> {
         planner: &mut B::Planner,
         segments: &[Segment],
         trees: &[bool],
+        tree_parents: &[i32],
         conductor: &[u32],
         stride: u32,
     ) {
@@ -985,20 +981,32 @@ impl<B: Gpu> Group<B> {
             let entries = &self.entries(conductor)[table as usize..table as usize + need];
             let pos0 = s.pos0 as u32;
             if trees.get(i).copied().unwrap_or(false) {
-                // One path of a tree: row l sees the canonical cells before the
-                // window and the rows of its own path up to itself.
-                let base = segments
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, o)| o.slot == s.slot && trees.get(*j).copied().unwrap_or(false))
-                    .map(|(_, o)| o.pos0 as u32)
-                    .min()
-                    .unwrap_or(pos0);
+                // One segment of a tree: row l is the local tree row l (the
+                // newest token first, then the nodes). Its cell is the
+                // temporary cell `base + l`; it sees the canonical cells before
+                // the window and the cells of its ancestor rows (itself
+                // included).
+                let base = pos0;
                 let ahead = self.ahead(s.slot);
+                let parent = |row: u32| -> i32 {
+                    let at = s.row0 + row;
+                    tree_parents.get(at as usize).copied().unwrap_or(-1)
+                };
                 for l in 0..s.n_rows {
-                    let pos = pos0 + l;
-                    let logical = base + l;
-                    let ranges = tree_row_cells(base, pos0, l, None);
+                    let pos = base + l;
+                    let mut chain = Vec::new();
+                    let mut cur = l as i32;
+                    while cur >= 0 {
+                        chain.push(cur as u32);
+                        cur = parent(cur as u32);
+                        if chain.len() > s.n_rows as usize {
+                            break;
+                        }
+                    }
+                    chain.reverse();
+                    let depth = chain.len().saturating_sub(1) as u32;
+                    let logical = base + depth;
+                    let ranges = tree_row_cells(base, &chain, None);
                     let swap = ahead
                         .filter(|a| logical >= a.from)
                         .map(|a| (a.tile, self.converted_entry(a.page)));
@@ -1077,6 +1085,7 @@ impl<B: Gpu> Group<B> {
         n_rows: u32,
         segments: &[Segment],
         trees: &[bool],
+        tree_parents: &[i32],
         conductor: &[u32],
         stride: u32,
         state_bytes: u64,
@@ -1087,7 +1096,7 @@ impl<B: Gpu> Group<B> {
                 continue;
             }
             let mut planner = B::Planner::new(layer.geo, config, n_rows);
-            self.plan_rows(&mut planner, segments, trees, conductor, stride);
+            self.plan_rows(&mut planner, segments, trees, tree_parents, conductor, stride);
             let plan = planner.finish();
             let state = plan.state_bytes(&layer.geo);
             if state > state_bytes {
@@ -1208,8 +1217,7 @@ impl<B: Gpu> Group<B> {
 
     /// Appends the accepted paths of draft trees at their canonical cells, from
     /// the K and V kept by [`Group::save_tree_kv`]: `windows` names each path's
-    /// slot, canonical first cell, first saved row and accepted rows.
-    #[allow(clippy::too_many_arguments)]
+    /// slot, canonical first cell and step rows.
     pub(crate) unsafe fn commit_tree_kv(
         &mut self,
         kernels: &B::AttentionKernels,
@@ -1219,7 +1227,7 @@ impl<B: Gpu> Group<B> {
         pages: DevicePtr,
         status: DevicePtr,
     ) -> Result<(), ModelError> {
-        let total: u32 = windows.iter().map(|w| w.accepted).sum();
+        let total: u32 = windows.iter().map(|w| w.rows.len() as u32).sum();
         if self.tree.is_none() || total == 0 {
             return Ok(());
         }
@@ -1234,8 +1242,8 @@ impl<B: Gpu> Group<B> {
         let mut offset = 0u32;
         let mut starts = Vec::new();
         for w in windows {
-            starts.push((offset, *w));
-            for t in 0..w.accepted {
+            starts.push((offset, w));
+            for t in 0..w.rows.len() as u32 {
                 let row = ares_gpu::AttnRow {
                     table: w.slot * self.stride,
                     pos: w.position + t,
@@ -1257,7 +1265,7 @@ impl<B: Gpu> Group<B> {
                     }
                 }
             }
-            offset += w.accepted;
+            offset += w.rows.len() as u32;
         }
         {
             let tree = self.tree.as_ref().expect("tree buffer");
@@ -1278,18 +1286,20 @@ impl<B: Gpu> Group<B> {
             let far = self.far_of(layer)?;
             let map = self.far_map_of(layer);
             for &(row_offset, w) in &starts {
-                let at = u64::from(w.row0) * tree.row_bytes[i];
-                let rows_ptr = tree.rows_dev.ptr().offset(u64::from(row_offset) * 16);
-                let k = tree.buffer.ptr().offset(tree.k[i] + at);
-                let v = tree.buffer.ptr().offset(tree.v[i] + at);
-                // SAFETY: `w.row0 + w.accepted` lies in the rows saved by the step
-                // before, and the destination cells lie in the canonical cells of
-                // their sequence in the step's table.
-                unsafe {
-                    kernels.append(
-                        stream, &layer.geo, rows_ptr, w.accepted, k, v, tables, exact, pool, far,
-                        map, status,
-                    )?;
+                for (t, &src_row) in w.rows.iter().enumerate() {
+                    let at = u64::from(src_row) * tree.row_bytes[i];
+                    let rows_ptr =
+                        tree.rows_dev.ptr().offset(u64::from(row_offset + t as u32) * 16);
+                    let k = tree.buffer.ptr().offset(tree.k[i] + at);
+                    let v = tree.buffer.ptr().offset(tree.v[i] + at);
+                    // SAFETY: `src_row` lies in the rows saved by the step before, and
+                    // the destination cell lies in the canonical cells of its sequence.
+                    unsafe {
+                        kernels.append(
+                            stream, &layer.geo, rows_ptr, 1, k, v, tables, exact, pool, far, map,
+                            status,
+                        )?;
+                    }
                 }
             }
         }

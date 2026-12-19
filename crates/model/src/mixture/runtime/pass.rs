@@ -827,6 +827,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 };
                 let env = StepEnv {
                     trees: &[],
+                    tree_parents: &[],
                     stream,
                     record: &micro.record,
                     segments: &micro.segments,
@@ -881,6 +882,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             self.flow.mark_enqueued(self.index, i + 1);
             let env = StepEnv {
                 trees: &[],
+                tree_parents: &[],
                 stream,
                 record: &run.span,
                 segments: &run.segments,
@@ -915,6 +917,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             }
             let env = StepEnv {
                 trees: &[],
+                tree_parents: &[],
                 stream,
                 record: &micro.record,
                 segments: &micro.segments,
@@ -1042,6 +1045,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 if replay { std::iter::once(0..rows).collect() } else { Vec::new() };
             let env = StepEnv {
                 trees: &[],
+                tree_parents: &[],
                 stream,
                 record: &record,
                 segments: &segments,

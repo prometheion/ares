@@ -61,15 +61,34 @@ void window() {
                                     : ldf(pc.taps + 4 * at);
         }
     }
+    const bool tree = (seg.flags & SEG_TREE) != 0u;
     for (uint t = t0; t < t1; t++) {
         precise float acc = 0.0;
         [[unroll]] for (uint k = 0; k < MAX_TAPS; k++) {
             if (k < pc.kernel) {
-                // The index of the input in "history, then the rows of the segment".
-                const uint in_at = t + back - (pc.kernel - 1 - k) * pc.dilation;
-                const float x = in_at < back
-                    ? ldf(hist + 4 * (uint64_t(in_at) * pc.d + ch))
-                    : ldf(pc.nrm + 4 * ((uint64_t(seg.row0) + (in_at - back)) * pc.d + ch));
+                const uint behind = (pc.kernel - 1 - k) * pc.dilation;
+                float x;
+                if (tree) {
+                    int cur = int(t);
+                    int steps = 0;
+                    while (cur >= 0 && steps < int(behind)) {
+                        cur = step_tree_parent(pc.step, seg.row0 + uint(cur));
+                        steps++;
+                    }
+                    if (cur >= 0) {
+                        x = ldf(pc.nrm + 4 * ((uint64_t(seg.row0) + uint64_t(cur)) * pc.d + ch));
+                    } else {
+                        const int depth = steps - 1;
+                        const int past = int(behind) - depth;
+                        x = ldf(hist + 4 * (uint64_t(int(back) - past) * pc.d + ch));
+                    }
+                } else {
+                    // The index of the input in "history, then the rows of the segment".
+                    const uint in_at = t + back - behind;
+                    x = in_at < back
+                        ? ldf(hist + 4 * (uint64_t(in_at) * pc.d + ch))
+                        : ldf(pc.nrm + 4 * ((uint64_t(seg.row0) + (in_at - back)) * pc.d + ch));
+                }
                 acc += w[k] * x;
             }
         }
@@ -105,7 +124,7 @@ void commit() {
         }
         FloatRef(hist + 4 * (uint64_t(i) * pc.d + ch)).v[0] = in_at < pc.back
             ? kept
-            : ldf(pc.nrm + 4 * ((uint64_t(seg.row0) + (in_at - pc.back)) * pc.d + ch));
+            : ldf(pc.nrm + 4 * (uint64_t(step_commit_row(pc.step, seg, in_at - pc.back)) * pc.d + ch));
     }
 }
 

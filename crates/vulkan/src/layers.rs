@@ -200,7 +200,8 @@ impl StepRecord {
         let off_tokens = align(off_segs + segments.len() * SEG_BYTES);
         let off_pos = align(off_tokens + n_rows * 4);
         let off_out = align(off_pos + n_rows * 16);
-        let total = align(off_out + out_rows.len() * 4).max(HEADER_BYTES + 16);
+        let off_tree = align(off_out + out_rows.len() * 4);
+        let total = align(off_tree + n_rows * 8).max(HEADER_BYTES + 16);
         let mut bytes = vec![0u8; total];
         let put = |bytes: &mut [u8], at: usize, v: u32| {
             bytes[at..at + 4].copy_from_slice(&v.to_le_bytes())
@@ -208,6 +209,7 @@ impl StepRecord {
         put(&mut bytes, 0, n_rows as u32);
         put(&mut bytes, 4, segments.len() as u32);
         put(&mut bytes, 8, out_rows.len() as u32);
+        put(&mut bytes, 12, off_tree as u32);
         put(&mut bytes, 16, off_segs as u32);
         put(&mut bytes, 20, off_tokens as u32);
         put(&mut bytes, 24, off_pos as u32);
@@ -331,6 +333,67 @@ impl StepRecord {
         let flags = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) | FLAG_TREE;
         self.bytes[at..at + 4].copy_from_slice(&flags.to_le_bytes());
         Ok(())
+    }
+
+    /// Appends the accepted path rows of a tree commit segment to the record
+    /// bytes and names them in the segment's first reserved word (a byte
+    /// offset from the start of the record).
+    pub fn set_commit_path(&mut self, segment: usize, path: &[u32]) -> Result<()> {
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        while !self.bytes.len().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+        let at = self.bytes.len();
+        for &row in path {
+            self.bytes.extend_from_slice(&row.to_le_bytes());
+        }
+        let segment_at = HEADER_BYTES + segment * SEG_BYTES + 24;
+        self.bytes[segment_at..segment_at + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        Ok(())
+    }
+
+    /// Writes the whole tree table: the parent row and traversal step word of
+    /// every row of the record.
+    pub fn set_tree_arrays(&mut self, parents: &[i32], steps: &[u32]) {
+        assert_eq!(parents.len(), steps.len(), "a parent and a step per row");
+        assert_eq!(parents.len(), self.dims.n_rows as usize, "one tree entry per row");
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
+            let at = off_tree + i * 8;
+            self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
+            self.bytes[at + 4..at + 8].copy_from_slice(&step.to_le_bytes());
+        }
+    }
+
+    /// Writes the tree table rows of a tree segment (parent row and traversal
+    /// step word per row).
+    pub fn set_tree_rows(&mut self, first_row: u32, parents: &[i32], steps: &[u32]) {
+        assert_eq!(parents.len(), steps.len(), "a parent and a step per tree row");
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
+            let at = off_tree + (first_row as usize + i) * 8;
+            self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
+            self.bytes[at + 4..at + 8].copy_from_slice(&step.to_le_bytes());
+        }
+    }
+
+    /// The parent row of tree row `i` (`-1` for the root).
+    pub fn tree_parent(&self, i: u32) -> i32 {
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        let at = off_tree + i as usize * 8;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) as i32
+    }
+
+    /// The traversal step word of tree row `i`.
+    pub fn tree_step(&self, i: u32) -> u32 {
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        let at = off_tree + i as usize * 8 + 4;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap())
     }
 
     /// Whether segment `segment` is one path of a draft tree.
@@ -1101,6 +1164,9 @@ impl LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_slot_stride: u64,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         shape.check()?;
         for p in [q, kv, out] {
@@ -1123,7 +1189,10 @@ impl LayerKernels {
             .u64(state_slot_stride)
             .ptr(out)
             .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads);
+            .u32(shape.n_v_heads)
+            .ptr(tree_scratch)
+            .u64(tree_slot_stride)
+            .u64(tree_branch_stride);
         let grid = [shape.n_v_heads * (shape.head_dim / rows_per_group), dims.n_segs, 1];
         // SAFETY: the argument list matches layer_delta.glsl.
         unsafe { self.launch_3d("delta rule", function, stream, grid, args) }
@@ -1172,7 +1241,10 @@ impl LayerKernels {
             .u64(state_slot_stride)
             .ptr(DevicePtr::NULL)
             .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads);
+            .u32(shape.n_v_heads)
+            .ptr(DevicePtr::NULL)
+            .u64(0)
+            .u64(0);
         let grid = [shape.n_v_heads * (shape.head_dim / rows_per_group), dims.n_segs, 1];
         // SAFETY: the argument list matches layer_delta.glsl.
         unsafe { self.launch_3d("delta commit", function, stream, grid, args) }

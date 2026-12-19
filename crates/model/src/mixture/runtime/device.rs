@@ -313,40 +313,31 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         if self.drives_ngram && !resumes {
             let mut ngram = self.flow.lock_ngram();
             let mut parts = Vec::with_capacity(self.inputs.segments.len());
+            let mut windows = Vec::with_capacity(self.inputs.segments.len());
             // The rows of a sequence start at its canonical cells: a tree's
-            // leaf paths all start at the window's first cell, though their
-            // temporary cells differ.
+            // rows are best first from the window's first cell.
             let mut begun: Vec<u32> = Vec::new();
             for (i, s) in self.inputs.segments.iter().enumerate() {
                 if !begun.contains(&s.slot) {
-                    let position = if self.inputs.trees.get(i).copied().unwrap_or(false) {
-                        self.inputs
-                            .segments
-                            .iter()
-                            .enumerate()
-                            .filter(|(j, o)| {
-                                o.slot == s.slot
-                                    && self.inputs.trees.get(*j).copied().unwrap_or(false)
-                            })
-                            .map(|(_, o)| o.pos0 as u32)
-                            .min()
-                            .unwrap_or(s.pos0 as u32)
-                    } else {
-                        s.pos0 as u32
-                    };
-                    if let Some(fault) = ngram.begin_sequence(s.slot, position)? {
+                    if let Some(fault) = ngram.begin_sequence(s.slot, s.pos0 as u32)? {
                         SequenceFault::add_to(&mut self.faults, fault);
                     }
                     begun.push(s.slot);
                 }
                 let rows = s.row0 as usize..(s.row0 + s.n_rows) as usize;
-                parts.push((s.slot, &self.inputs.tokens[rows]));
+                let tree = self.inputs.trees.get(i).copied().unwrap_or(false);
+                let parents = tree.then(|| &self.inputs.tree_parents[rows.clone()]);
+                let tokens = &self.inputs.tokens[rows];
+                parts.push((s.slot, tokens, parents));
+                windows.push((s.slot, s.row0, tree, tokens));
             }
-            ngram.ask(&parts)?;
-            for (slot, tokens) in parts {
+            ngram.ask_parts(&parts)?;
+            for (slot, row0, tree, tokens) in windows {
                 let direct = self.inputs.segments.iter().any(|s| s.slot == slot && s.direct);
                 if direct {
                     ngram.advance(slot, tokens);
+                } else if tree {
+                    ngram.hold_tree(slot, row0, tokens);
                 } else {
                     ngram.hold(slot, tokens);
                 }
@@ -380,6 +371,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 host.mark_tree(i)?;
             }
         }
+        host.set_tree_arrays(&self.inputs.tree_parents, &self.inputs.tree_steps);
         let (segments, tokens, replay) =
             (&self.inputs.segments, &self.inputs.tokens, &self.inputs.replay);
 
@@ -395,6 +387,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             ($fetched:expr, $inbound:expr) => {
                 StepEnv {
                     trees: &self.inputs.trees,
+                    tree_parents: &self.inputs.tree_parents,
                     stream,
                     record: &host,
                     segments,
@@ -517,11 +510,10 @@ impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
         }
         let injects: Vec<crate::dflash::TreeInject> = (0..step.record.commits())
             .map(|i| step.record.commit(i))
-            .filter(|c| c.tree && c.accepted > 0)
+            .filter(|c| c.tree && !c.path.is_empty())
             .map(|c| crate::dflash::TreeInject {
                 slot: c.slot,
-                row0: c.row0,
-                accepted: c.accepted,
+                rows: c.path.clone(),
                 position: c.position,
             })
             .collect();
@@ -536,7 +528,12 @@ impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
         }
         self.part.enqueue_commit(step.stream, &self.accepted, &self.commits, step.pages)?;
         if self.drives_ngram {
-            self.flow.lock_ngram().settle(&self.accepted)?;
+            let paths: Vec<Option<&[u32]>> = self
+                .commits
+                .iter()
+                .map(|c| (!c.path.is_empty()).then_some(c.path.as_slice()))
+                .collect();
+            self.flow.lock_ngram().settle_with_paths(&self.accepted, &paths)?;
         }
         Ok(())
     }

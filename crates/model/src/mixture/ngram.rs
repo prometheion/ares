@@ -45,7 +45,13 @@ struct Sequence {
 struct Window {
     slot: u32,
     tokens: Vec<u32>,
+    /// The step row of the window's first row, when the window is a tree.
+    row0: Option<u32>,
 }
+
+/// One segment's rows for [`NgramFeed::ask_parts`]: its slot, its tokens and a
+/// tree's parent rows when the segment is a tree.
+type AskPart<'a> = (u32, &'a [u32], Option<&'a [i32]>);
 
 /// Rows of the n-gram table that were asked for before the step that needs
 /// them.
@@ -278,12 +284,59 @@ impl NgramFeed {
         Ok(())
     }
 
+    /// The rows of the table for a tree window's tokens (best-first, root
+    /// first): each row's context is its path from the root, not the rows
+    /// before it in best-first order.
+    fn table_rows_tree(
+        &self,
+        slot: u32,
+        tokens: &[u32],
+        parents: &[i32],
+        out: &mut Vec<u64>,
+    ) -> Result<(), Error> {
+        let Some(ngram) = &self.ngram else { return Ok(()) };
+        let sequence = self
+            .sequences
+            .get(slot as usize)
+            .ok_or_else(|| Error::invalid(format!("slot {slot} of the sequence")))?;
+        let keep = ngram.ngram_size.saturating_sub(1);
+        let mut before: Vec<Vec<u32>> = Vec::with_capacity(tokens.len());
+        for (i, &token) in tokens.iter().enumerate() {
+            let parent = parents.get(i).copied().unwrap_or(-1);
+            let context = if parent < 0 {
+                sequence.recent.clone()
+            } else if (parent as usize) < i {
+                let mut context = before[parent as usize].clone();
+                context.push(tokens[parent as usize]);
+                let surplus = context.len().saturating_sub(keep);
+                context.drain(..surplus);
+                context
+            } else {
+                sequence.recent.clone()
+            };
+            out.extend(pieces::ngram_rows(ngram, token, &context));
+            before.push(context);
+        }
+        Ok(())
+    }
+
     /// Asks for the rows a step with `parts` (slot and tokens) needs, unless
     /// they were asked for already.
     pub(super) fn ask(&mut self, parts: &[(u32, &[u32])]) -> Result<(), Error> {
+        let adapted: Vec<AskPart<'_>> =
+            parts.iter().map(|&(slot, tokens)| (slot, tokens, None)).collect();
+        self.ask_parts(&adapted)
+    }
+
+    /// Asks for the rows a step's segments need, some of them a tree's rows
+    /// with their parents.
+    pub(super) fn ask_parts(&mut self, parts: &[AskPart<'_>]) -> Result<(), Error> {
         let mut table_rows = Vec::new();
-        for (slot, tokens) in parts {
-            self.table_rows(*slot, tokens, &mut table_rows)?;
+        for (slot, tokens, parents) in parts {
+            match parents {
+                Some(parents) => self.table_rows_tree(*slot, tokens, parents, &mut table_rows)?,
+                None => self.table_rows(*slot, tokens, &mut table_rows)?,
+            }
         }
         let last = std::mem::take(&mut self.rest);
         self.retire(last);
@@ -461,11 +514,43 @@ impl NgramFeed {
     /// The rows of `slot` are a draft window: how many count is said by
     /// [`NgramFeed::settle`].
     pub(super) fn hold(&mut self, slot: u32, tokens: &[u32]) {
-        self.windows.push(Window { slot, tokens: tokens.to_vec() });
+        self.windows.push(Window { slot, tokens: tokens.to_vec(), row0: None });
+    }
+
+    /// The rows of `slot` are a tree draft window: its tokens are best first,
+    /// its first row is step row `row0`, and how many count is said by
+    /// [`NgramFeed::settle_with_paths`].
+    pub(super) fn hold_tree(&mut self, slot: u32, row0: u32, tokens: &[u32]) {
+        self.windows.push(Window { slot, tokens: tokens.to_vec(), row0: Some(row0) });
     }
 
     /// Settles the draft windows held: `accepted[i]` rows of the `i`-th count.
     pub(super) fn settle(&mut self, accepted: &[u32]) -> Result<(), Error> {
+        self.settle_impl(accepted, None)
+    }
+
+    /// Settles the draft windows held, with a tree's accepted path rows (step
+    /// rows, root first) for each window whose commit carried one.
+    pub(super) fn settle_with_paths(
+        &mut self,
+        accepted: &[u32],
+        paths: &[Option<&[u32]>],
+    ) -> Result<(), Error> {
+        if paths.len() != self.windows.len() {
+            return Err(Error::invalid(format!(
+                "{} paths for {} draft windows",
+                paths.len(),
+                self.windows.len()
+            )));
+        }
+        self.settle_impl(accepted, Some(paths))
+    }
+
+    fn settle_impl(
+        &mut self,
+        accepted: &[u32],
+        paths: Option<&[Option<&[u32]>]>,
+    ) -> Result<(), Error> {
         if accepted.len() != self.windows.len() {
             return Err(Error::invalid(format!(
                 "{} outcomes for {} draft windows",
@@ -482,8 +567,36 @@ impl NgramFeed {
             }
         }
         let windows = std::mem::take(&mut self.windows);
-        for (window, count) in windows.iter().zip(accepted) {
-            self.advance(window.slot, &window.tokens[..*count as usize]);
+        for (i, (window, count)) in windows.iter().zip(accepted).enumerate() {
+            let path = paths.and_then(|paths| paths.get(i)).and_then(|path| *path);
+            match path {
+                Some(path) => {
+                    let row0 = window.row0.ok_or_else(|| {
+                        Error::invalid("a tree path for a window that is not a tree")
+                    })?;
+                    if path.len() != *count as usize {
+                        return Err(Error::invalid(format!(
+                            "{} path rows for {count} accepted rows",
+                            path.len()
+                        )));
+                    }
+                    let mut tokens = Vec::with_capacity(path.len());
+                    for &row in path {
+                        let local = row.checked_sub(row0).ok_or_else(|| {
+                            Error::invalid(format!("tree path row {row} before window row {row0}"))
+                        })? as usize;
+                        let token = window.tokens.get(local).copied().ok_or_else(|| {
+                            Error::invalid(format!(
+                                "tree path row {row} of a window of {} rows",
+                                window.tokens.len()
+                            ))
+                        })?;
+                        tokens.push(token);
+                    }
+                    self.advance(window.slot, &tokens);
+                }
+                None => self.advance(window.slot, &window.tokens[..*count as usize]),
+            }
         }
         Ok(())
     }
@@ -533,6 +646,30 @@ mod tests {
         assert_eq!(feed.begin_sequence(0, 0).unwrap(), None);
         assert_eq!(feed.position(0), 0);
         assert!(feed.begin_sequence(3, 1).is_err(), "no slot 3");
+    }
+
+    #[test]
+    fn a_tree_window_reads_and_settles_its_accepted_path() {
+        let tokens = [10u32, 20, 30, 40];
+        let parents = [-1i32, 0, 0, 1];
+        let (mut feed, _) = feed_with_table("tree");
+        let expected = {
+            let ngram = feed.ngram.as_ref().unwrap();
+            let mut rows = Vec::new();
+            rows.extend(pieces::ngram_rows(ngram, 10, &[]));
+            rows.extend(pieces::ngram_rows(ngram, 20, &[10]));
+            rows.extend(pieces::ngram_rows(ngram, 30, &[10]));
+            rows.extend(pieces::ngram_rows(ngram, 40, &[10, 20]));
+            rows
+        };
+        let mut got = Vec::new();
+        feed.table_rows_tree(0, &tokens, &parents, &mut got).unwrap();
+        assert_eq!(got, expected);
+        // The accepted path is root row 10 -> node row 12 (token 30).
+        feed.hold_tree(0, 10, &tokens);
+        feed.settle_with_paths(&[2], &[Some(&[10, 12])]).unwrap();
+        assert_eq!(feed.position(0), 2);
+        assert_eq!(feed.sequences[0].recent, vec![10, 30]);
     }
 
     /// A feed of the synthetic model's table, and its config.

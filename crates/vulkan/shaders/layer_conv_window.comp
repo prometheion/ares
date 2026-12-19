@@ -69,6 +69,49 @@ void main() {
     // win[j] is the input j places after the first of the chunk's tap window.
     vec4 win[MAX_TAPS - 1];
     const uint64_t state = pc.conv_state + 4 * uint64_t(seg.slot) * pc.slot_stride;
+    if ((seg.flags & SEG_TREE) != 0u) {
+        for (uint t = t0; t < t1; t++) {
+            const uint64_t row = uint64_t(seg.row0) + t;
+            vec4 y = vec4(0.0);
+            [[unroll]] for (uint ch = 0; ch < 4; ch++) {
+                float acc = 0.0;
+                [[unroll]] for (uint i = 0; i < MAX_TAPS; i++) {
+                    if (i >= pc.kernel) break;
+                    const int behind = int(kk) - int(i);
+                    int cur = int(t);
+                    int steps = 0;
+                    while (cur >= 0 && steps < behind) {
+                        cur = step_tree_parent(pc.step, seg.row0 + uint(cur));
+                        steps++;
+                    }
+                    float input_;
+                    if (cur >= 0) {
+                        input_ = ldf(pc.qkv + 4 * ((uint64_t(seg.row0) + uint64_t(cur)) *
+                                                      uint64_t(pc.conv_dim) + c0 + ch));
+                    } else {
+                        const int depth = steps - 1;
+                        const int past = behind - depth;
+                        input_ = ldf(state + 4 * (uint64_t(c0 + ch) * uint64_t(kk) +
+                                                  uint64_t(kk - past)));
+                    }
+                    acc = fma(w[i][ch], input_, acc);
+                }
+                y[ch] = l_silu(acc);
+            }
+            if (normed) {
+                const float ssq = subgroupClusteredAdd(dot(y, y), 32);
+                y *= inversesqrt(ssq + pc.norm_eps);
+            }
+            if (c0 < pc.key_dim) {
+                LVec4(pc.q_out + 4 * (row * uint64_t(pc.key_dim) + c0)).v[0] = y;
+            } else {
+                LVec4(pc.kv_out + 4 * (row * uint64_t(pc.conv_dim - pc.key_dim) +
+                                       uint64_t(c0 - pc.key_dim)))
+                    .v[0] = y;
+            }
+        }
+        return;
+    }
     [[unroll]] for (uint j = 0; j < MAX_TAPS - 1; j++) {
         win[j] = vec4(0.0);
         if (j < kk) {

@@ -673,12 +673,11 @@ impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B,
         self.part.commit_windows(accepted);
         let trees: Vec<crate::blocks::kv::TreeCommit> = commits
             .iter()
-            .filter(|c| c.tree && c.accepted > 0)
+            .filter(|c| c.tree && !c.path.is_empty())
             .map(|c| crate::blocks::kv::TreeCommit {
                 slot: c.slot,
                 position: c.position,
-                row0: c.row0,
-                accepted: c.accepted,
+                rows: c.path.clone(),
             })
             .collect();
         if !trees.is_empty() {
@@ -688,14 +687,14 @@ impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B,
             .iter()
             .map(|w| crate::dflash::TreeInject {
                 slot: w.slot,
-                row0: w.row0,
-                accepted: w.accepted,
+                rows: w.rows.clone(),
                 position: w.position,
             })
             .collect();
         self.part.dflash_tree_commit(step.kernels, step.stream, &injects)?;
-        self.part
-            .commit_tree_windows(commits.iter().map(|c| (c.slot, c.row0, c.accepted, c.position)));
+        self.part.commit_tree_windows(
+            commits.iter().map(|c| (c.slot, c.row0, c.accepted, c.position, c.path.clone())),
+        );
         if let Some((offset, dims)) = record.commit_record() {
             self.part.enqueue_commit(
                 step.stream,
@@ -802,6 +801,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
             if self.part.has_mtp() {
                 self.part.enqueue_chains(&StepEnv {
                     trees: &self.inputs.trees,
+                    tree_parents: &self.inputs.tree_parents,
                     stream: step.stream,
                     step: step.record_on_device,
                     dims: record.dims(),
@@ -826,6 +826,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.width()));
         self.part.enqueue(&StepEnv {
             trees: &self.inputs.trees,
+            tree_parents: &self.inputs.tree_parents,
             stream: step.stream,
             step: step.record_on_device,
             dims: record.dims(),

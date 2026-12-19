@@ -150,11 +150,10 @@ pub struct PassSeq {
 /// One accepted tree path to put into the drafter's ring from the saved taps
 /// of the step that verified it: its sequence slot, the first step row of
 /// the path, the accepted rows, and the canonical cell of the first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeInject {
     pub slot: u32,
-    pub row0: u32,
-    pub accepted: u32,
+    pub rows: Vec<u32>,
     pub position: u32,
 }
 
@@ -862,7 +861,7 @@ impl<B: Gpu> Drafter<B> {
             return Err(invalid("tree paths to inject with no tree step"));
         }
         self.tree_pending = false;
-        let total: u32 = commits.iter().map(|c| c.accepted).sum();
+        let total: u32 = commits.iter().map(|c| c.rows.len() as u32).sum();
         if total == 0 {
             return Ok(());
         }
@@ -873,11 +872,9 @@ impl<B: Gpu> Drafter<B> {
             )));
         }
         for c in commits {
-            if c.row0 + c.accepted > self.setup.max_rows {
+            if c.rows.iter().any(|&r| r >= self.setup.max_rows) {
                 return Err(invalid(format!(
-                    "tree path rows {}..{} of a step of at most {} rows",
-                    c.row0,
-                    c.row0 + c.accepted,
+                    "a tree path row past the {} rows the drafter keeps",
                     self.setup.max_rows
                 )));
             }
@@ -891,15 +888,15 @@ impl<B: Gpu> Drafter<B> {
             let host: &mut [u8] = &mut self.host;
             let mut at = slots_at as usize;
             for c in commits {
-                for _ in 0..c.accepted {
+                for _ in 0..c.rows.len() {
                     host[at..at + 4].copy_from_slice(&c.slot.to_le_bytes());
                     at += 4;
                 }
             }
             let mut at = positions_at as usize;
             for c in commits {
-                for t in 0..c.accepted {
-                    host[at..at + 4].copy_from_slice(&(c.position + t).to_le_bytes());
+                for t in 0..c.rows.len() {
+                    host[at..at + 4].copy_from_slice(&(c.position + t as u32).to_le_bytes());
                     at += 4;
                 }
             }
@@ -927,51 +924,54 @@ impl<B: Gpu> Drafter<B> {
         let back = self.back();
         let mut off = 0u32;
         for inject in commits {
-            if inject.accepted == 0 {
+            if inject.rows.is_empty() {
                 continue;
             }
-            let n = inject.accepted;
-            let src = fused.offset(u64::from(inject.row0) * u64::from(d) * 4);
-            let slots = self.rec(slots_at).offset(u64::from(off) * 4);
-            let positions = self.rec(positions_at).offset(u64::from(off) * 4);
-            // SAFETY: the scratch holds the rows; the records the positions and
-            // slots of these rows.
-            unsafe {
-                kernels.rms_norm_f32(
-                    stream,
-                    src,
-                    self.weight(self.w.fc_out_norm),
-                    g,
-                    d,
-                    n,
-                    c.eps,
-                )?;
-            }
-            for (l, layer) in self.w.layers.iter().enumerate() {
-                self.product(kernels, stream, &layer.k, g, n, k)?;
-                self.product(kernels, stream, &layer.v, g, n, v)?;
-                // SAFETY: as in `inject`.
+            for &row in &inject.rows {
+                let src = fused.offset(u64::from(row) * u64::from(d) * 4);
+                let slots = self.rec(slots_at).offset(u64::from(off) * 4);
+                let positions = self.rec(positions_at).offset(u64::from(off) * 4);
+                // SAFETY: the scratch holds the row; the records the position and
+                // slot of this row.
                 unsafe {
-                    self.kernels.head_norm_rope(
+                    kernels.rms_norm_f32(
                         stream,
-                        k,
-                        Some(self.weight(layer.k_norm)),
-                        c.n_head_kv as u32,
-                        c.head_dim as u32,
-                        positions,
-                        c.rope_base,
+                        src,
+                        self.weight(self.w.fc_out_norm),
+                        g,
+                        d,
+                        1,
                         c.eps,
-                        n,
                     )?;
-                    self.kernels.ring_write(stream, k, v, &ring, slots, positions, l as u32, n)?;
                 }
+                for (l, layer) in self.w.layers.iter().enumerate() {
+                    self.product(kernels, stream, &layer.k, g, 1, k)?;
+                    self.product(kernels, stream, &layer.v, g, 1, v)?;
+                    // SAFETY: as in `inject`.
+                    unsafe {
+                        self.kernels.head_norm_rope(
+                            stream,
+                            k,
+                            Some(self.weight(layer.k_norm)),
+                            c.n_head_kv as u32,
+                            c.head_dim as u32,
+                            positions,
+                            c.rope_base,
+                            c.eps,
+                            1,
+                        )?;
+                        self.kernels
+                            .ring_write(stream, k, v, &ring, slots, positions, l as u32, 1)?;
+                    }
+                }
+                off += 1;
             }
+            let n = inject.rows.len() as u32;
             let ring = &mut self.rings[inject.slot as usize];
             if !(inject.position <= ring.end && inject.position + back >= ring.end) {
                 *ring = SlotRing { from: inject.position, end: inject.position };
             }
             ring.end = inject.position + n;
-            off += n;
         }
         Ok(())
     }

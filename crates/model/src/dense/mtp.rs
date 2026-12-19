@@ -700,6 +700,7 @@ impl<B: Gpu, A: DenseArchitecture> BlockLayer<'_, B, A> {
     ) -> Result<StepEnv<'r, B>, ModelError> {
         let env = StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: rows.stream,
             step: rows.step,
             dims: rows.record.dims(),
@@ -1002,8 +1003,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let accepted = |slot: u32, row0: u32| {
             outcomes
                 .iter()
-                .find(|(s, r, _, _)| *s == slot && (*r == row0 || *r == 0))
-                .map(|(_, _, accepted, position)| (*accepted, *position))
+                .find(|(s, r, _, _, _)| *s == slot && (*r == row0 || *r == 0))
+                .map(|(_, _, accepted, position, path)| (*accepted, *position, path.clone()))
         };
         self.with_mtp(|(driver, layer, layers)| {
             driver.follow(layer, layers, stream, &accepted, tap, tables, pages)

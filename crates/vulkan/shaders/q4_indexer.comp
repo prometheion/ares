@@ -54,9 +54,6 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer Half { uint1
 
 const uint ENTRY_CELLS = 128;
 const uint MAX_ID = 256;
-const uint SEG_REPLAY = 4u;
-const uint SEG_TREE = 8u;
-const uint SEG_COMMIT = 16u;
 const uint THREADS = 64;
 
 uint g_id, g_ih, g_block, g_rot, g_fmt, g_bpe;
@@ -181,8 +178,9 @@ void window() {
         precise float sum = 0.0;
         for (uint m = 0; m < g_block; m++) {
             const uint cell = first + m;
-            sum += cell < c0 ? ldf(carried + 4 * (uint64_t(cell - carried_first) * g_id + i))
-                             : ldf(pc.raw + 4 * ((uint64_t(seg.row0) + (cell - c0)) * g_id + i));
+            sum += cell < c0
+                ? ldf(carried + 4 * (uint64_t(cell - carried_first) * g_id + i))
+                : ldf(pc.raw + 4 * (uint64_t(step_commit_row(pc.step, seg, cell - c0)) * g_id + i));
         }
         x[i] = sum / float(g_block);
     }
@@ -194,7 +192,7 @@ void window() {
     }
     barrier();
     const uint64_t tab = first >= c0
-        ? pc.rope + 8 * (uint64_t(seg.row0) + (first - c0)) * half_rot
+        ? pc.rope + 8 * uint64_t(step_commit_row(pc.step, seg, first - c0)) * half_rot
         : carried + 4 * uint64_t(g_block - 1) * g_id;
     const uint64_t dst = key_at(row_table(seg.row0), j);
     for (uint i = t; i < g_id; i += THREADS) {
@@ -226,7 +224,8 @@ void commit() {
     const uint first = (end / g_block) * g_block;
     const uint64_t carried = pc.carry + 4 * uint64_t(seg.slot) * pc.carry_stride;
     for (uint cell = max(first, c0); cell < end; cell++) {
-        const uint64_t src = pc.raw + 4 * (uint64_t(seg.row0) + (cell - c0)) * g_id;
+        const uint64_t src =
+            pc.raw + 4 * uint64_t(step_commit_row(pc.step, seg, cell - c0)) * g_id;
         const uint64_t dst = carried + 4 * uint64_t(cell - first) * g_id;
         for (uint i = t; i < g_id; i += THREADS) {
             FloatRef(dst + 4 * i).v[0] = ldf(src + 4 * i);
@@ -234,7 +233,8 @@ void commit() {
     }
     if (first >= c0 && first < end) {
         const uint half_rot = g_rot >> 1;
-        const uint64_t src = pc.rope + 8 * (uint64_t(seg.row0) + (first - c0)) * half_rot;
+        const uint64_t src =
+            pc.rope + 8 * uint64_t(step_commit_row(pc.step, seg, first - c0)) * half_rot;
         const uint64_t dst = carried + 4 * uint64_t(g_block - 1) * g_id;
         for (uint p = t; p < 2 * half_rot; p += THREADS) {
             FloatRef(dst + 4 * p).v[0] = ldf(src + 4 * p);

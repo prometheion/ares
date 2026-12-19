@@ -57,18 +57,21 @@ pub(crate) struct Layout {
     /// The most rows of a draft window.
     window: u64,
     kept: u64,
+    /// The largest delta-rule state of one layer and slot, in bytes.
+    max_delta: u64,
 }
 
 impl Layout {
     /// No layers yet, for windows of up to `window_rows` rows (0: no windows).
     pub(crate) fn new(format: StateFormat, window_rows: u32) -> Self {
-        Self { format, window: u64::from(window_rows), kept: 0 }
+        Self { format, window: u64::from(window_rows), kept: 0, max_delta: 0 }
     }
 
     /// Places a layer of `shape` in `slot`, behind the extents declared there
     /// before, and its kept inputs behind those of the layers before.
     pub(crate) fn layer(&mut self, shape: RecurrentShape, slot: &mut SlotLayout) -> Layer {
         let (conv, delta) = place(&shape, self.format, slot);
+        self.max_delta = self.max_delta.max(shape.delta_state_len() * self.format.bytes());
         let mut kept = [0u64; 4];
         let sizes = [
             u64::from(shape.conv_dim()),
@@ -86,6 +89,11 @@ impl Layout {
     /// Bytes of the kept inputs of the layers placed so far.
     pub(crate) fn kept_bytes(&self) -> u64 {
         self.kept
+    }
+
+    /// Branch state slots the deepest tree of a window this size can need.
+    fn branch_slots(&self) -> u32 {
+        if self.window <= 1 { 0 } else { (((self.window - 1) / 2).clamp(1, 8)) as u32 }
     }
 }
 
@@ -106,6 +114,11 @@ pub(crate) struct Inputs {
 pub(crate) struct Recurrent<B: Gpu = Cuda> {
     format: StateFormat,
     kept: Option<B::DeviceBuffer>,
+    /// Branch states of tree rows, one layer's delta matrices per slot and
+    /// branch slot, reused by every layer in turn.
+    tree: Option<B::DeviceBuffer>,
+    tree_slot_stride: u64,
+    tree_branch_stride: u64,
 }
 
 impl<B: Gpu> Recurrent<B> {
@@ -117,6 +130,7 @@ impl<B: Gpu> Recurrent<B> {
         ledger: &mut Ledger,
         label: &str,
         layout: &Layout,
+        max_slots: u32,
     ) -> Result<Self, ModelError> {
         let bytes = layout.kept_bytes();
         if bytes > 0 {
@@ -124,7 +138,20 @@ impl<B: Gpu> Recurrent<B> {
         }
         let device = ares_gpu::device_of(device);
         let kept = (bytes > 0).then(|| B::DeviceBuffer::new(device, bytes)).transpose()?;
-        Ok(Self { format: layout.format, kept })
+        let branch_slots = layout.branch_slots();
+        let format = layout.format;
+        let elements = layout.max_delta / format.bytes();
+        let (tree, tree_slot_stride, tree_branch_stride) = if branch_slots > 0 && elements > 0 {
+            let slot_stride = elements;
+            let branch_stride = slot_stride * u64::from(max_slots.max(1));
+            let bytes = branch_stride * u64::from(branch_slots) * format.bytes();
+            ledger.reserve(format!("{label} tree branch state"), bytes)?;
+            let buffer = B::DeviceBuffer::new(device, bytes)?;
+            (Some(buffer), slot_stride, branch_stride)
+        } else {
+            (None, 0, 0)
+        };
+        Ok(Self { format, kept, tree, tree_slot_stride, tree_branch_stride })
     }
 
     /// Bytes a draft window's kept inputs take.
@@ -214,6 +241,9 @@ impl<B: Gpu> Recurrent<B> {
                 delta,
                 delta_stride,
                 out,
+                self.tree.as_ref().map_or(DevicePtr::NULL, |b| b.ptr()),
+                self.tree_slot_stride,
+                self.tree_branch_stride,
             )?;
             kernels.conv_commit(
                 stream,

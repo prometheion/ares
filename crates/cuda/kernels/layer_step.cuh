@@ -50,7 +50,7 @@ struct AresStep {
     uint32_t n_rows;
     uint32_t n_segs;
     uint32_t n_out;
-    uint32_t reserved;
+    uint32_t off_tree;    // byte offset of the tree table (parent row, traversal step word)
     uint32_t off_segs;    // byte offsets from the start of the record
     uint32_t off_tokens;
     uint32_t off_pos;
@@ -68,4 +68,27 @@ static __device__ __forceinline__ const int32_t* ares_step_pos(const AresStep* s
 }
 static __device__ __forceinline__ const uint32_t* ares_step_out_rows(const AresStep* s) {
     return reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(s) + s->off_out);
+}
+// The tree table: per row an int32 parent row followed by a uint32 traversal step word.
+static __device__ __forceinline__ int32_t ares_tree_parent(const AresStep* s, uint32_t row) {
+    const int32_t* t = reinterpret_cast<const int32_t*>(
+        reinterpret_cast<const uint8_t*>(s) + s->off_tree);
+    return t[row * 2];
+}
+static __device__ __forceinline__ uint32_t ares_tree_step(const AresStep* s, uint32_t row) {
+    const uint32_t* t = reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const uint8_t*>(s) + s->off_tree);
+    return t[row * 2 + 1];
+}
+// For a commit segment of a tree, the source row of path position `index`
+// (absolute in the kept buffers of the step before); force is the row for a
+// non-tree segment.
+static __device__ __forceinline__ uint32_t ares_commit_row(const AresStep* s, const AresSeg& seg,
+                                                           uint32_t index) {
+    if ((seg.flags & ARES_SEG_TREE) != 0 && seg.reserved0 != 0) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(s) + seg.reserved0);
+        return p[index];
+    }
+    return seg.row0 + index;
 }

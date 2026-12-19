@@ -356,9 +356,10 @@ impl Inbox {
             len = (len + bytes.max(16)).next_multiple_of(64);
             at
         };
-        // A record: header, a segment per slot, a token and four positions
-        // per row, the output rows.
-        inbox.record_cap = (64 + 32 * u64::from(opts.max_slots) + 28 * rows).next_multiple_of(64);
+        // A record: header, a segment per slot, a token, four positions and
+        // the tree table per row, the output rows, and the accepted tree
+        // paths a commit appends.
+        inbox.record_cap = (64 + 32 * u64::from(opts.max_slots) + 36 * rows).next_multiple_of(64);
         inbox.record = take(inbox.record_cap);
         // A plan: the planner's dense plans are a few dozen bytes per row and
         // item; a plan of device-made lists has `MAX_PIECES` items per row

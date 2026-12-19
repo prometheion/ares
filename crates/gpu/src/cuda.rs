@@ -655,6 +655,9 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_slot_stride: u64,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -674,6 +677,9 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
                 state,
                 state_slot_stride,
                 out,
+                tree_scratch,
+                tree_slot_stride,
+                tree_branch_stride,
             )
         }?)
     }

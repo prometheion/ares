@@ -844,6 +844,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
         let ngram_layers: Vec<Option<usize>> = self.parts.iter().map(|p| p.ngram_layer()).collect();
         let env = |device: usize, layer: usize, inbound: Option<ares_gpu::DevicePtr>| StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &self.streams[device],
             record: &record,
             segments: &segments,

@@ -109,6 +109,9 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_slot_stride: u64,
+        tree_branch_stride: u64,
     ) -> Result<()>;
     unsafe fn delta_commit(
         &self,

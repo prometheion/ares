@@ -383,8 +383,10 @@ pub struct StepEnv<'a, B: MixtureGpu = Cuda> {
     pub record: &'a StepRecord,
     /// The segments of the record.
     pub segments: &'a [Segment],
-    /// Per segment: whether it is one path of a draft tree (empty: none).
+    /// Per segment: whether it is one draft tree (empty: none).
     pub trees: &'a [bool],
+    /// Per row: its parent row in a tree segment (empty: none).
+    pub tree_parents: &'a [i32],
     /// A number that differs from step to step: it marks the route records.
     pub token: u32,
     /// The tokens of the rows: the part that holds the first layer stages
@@ -998,7 +1000,7 @@ impl<B: MixtureGpu> Part<B> {
             opts.max_slots,
         )?;
         let tables = B::DeviceBuffer::new(device, tables_bytes)?;
-        let rec = Recurrent::new(device, ledger, label, &f.rec)?;
+        let rec = Recurrent::new(device, ledger, label, &f.rec, opts.max_slots)?;
         let kept_raw =
             (f.raw_bytes > 0).then(|| B::DeviceBuffer::new(device, f.raw_bytes)).transpose()?;
         // The zeros stay zeros.
@@ -2010,7 +2012,14 @@ impl<B: MixtureGpu> Part<B> {
         }
         if last <= ix.dense_limit() {
             let mut planner = B::Planner::new(geo, config, n_rows);
-            kv.plan_rows(&mut planner, env.segments, env.trees, &self.entries, stride);
+            kv.plan_rows(
+                &mut planner,
+                env.segments,
+                env.trees,
+                env.tree_parents,
+                &self.entries,
+                stride,
+            );
             let plan = planner.finish();
             self.check_states(&plan)?;
             return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new(), far });
@@ -3310,12 +3319,12 @@ impl<B: MixtureGpu> Part<B> {
                     has_tree = true;
                     if let Some(o) = outcome {
                         record.set_position(j, o.position as i32)?;
-                        if *count > 0 {
+                        if *count > 0 && !o.path.is_empty() {
+                            record.set_commit_path(j, &o.path)?;
                             tree_windows.push(crate::blocks::kv::TreeCommit {
                                 slot: *slot,
                                 position: o.position,
-                                row0: record.segment(j)?.row0,
-                                accepted: *count,
+                                rows: o.path.clone(),
                             });
                         }
                     } else {

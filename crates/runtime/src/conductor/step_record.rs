@@ -339,7 +339,7 @@ impl Conductor {
                 self.slots[part.slot as usize]
                     .as_ref()
                     .and_then(|a| a.tree_layout.as_ref())
-                    .map_or(1, |l| l.segments.len() as u32)
+                    .map_or(1, |_| 1)
             } else {
                 1
             };
@@ -557,62 +557,70 @@ impl Conductor {
             self.slots[part.slot as usize].as_ref().and_then(|a| a.tree_layout.clone())
         };
         if let Some(layout) = tree {
+            let seg_row0 = written.rows;
             let a = self.slots[part.slot as usize].as_mut().expect("running");
             let first_cell = part.from as u32;
             let newest = a.tokens.len() - 1;
             let nodes = a.tree_nodes.clone();
-            for seg in &layout.segments {
-                writer
-                    .segment(part.slot, first_cell + seg.row_offset, seg.rows, false)
-                    .map_err(full)?;
-                writer.tree().map_err(full)?;
-                let root_pos = first_cell + seg.row_offset;
+            let n = nodes.len();
+            // The states and path tokens of the newest token's row and of every
+            // node, in best-first order (parents before children).
+            let mut states = vec![a.states[newest]; n];
+            let mut depths = vec![0u32; n];
+            let mut paths: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for (i, node) in nodes.iter().enumerate() {
+                let (parent_state, mut path) = if node.parent >= 0 {
+                    let p = node.parent as usize;
+                    (states[p], paths[p].clone())
+                } else {
+                    (a.states[newest], Vec::new())
+                };
+                path.push(node.token);
+                depths[i] = if node.parent >= 0 { depths[node.parent as usize] + 1 } else { 1 };
+                let window = self.spec.window.max(1) as usize;
+                let mut ctx: Vec<u32> = a.tokens[a.tokens.len().saturating_sub(window)..].to_vec();
+                ctx.extend_from_slice(&path);
+                states[i] = self.spec.advance(parent_state, &ctx);
+                paths[i] = path;
+            }
+            writer.segment(part.slot, first_cell, layout.total_rows, false).map_err(full)?;
+            writer.tree().map_err(full)?;
+            writer.tree_rows(seg_row0, &layout.parents, &layout.steps).map_err(full)?;
+            let root = Row {
+                slot: part.slot,
+                position: first_cell,
+                token: a.tokens[newest],
+                context: self.spec.reduce(a.states[newest], first_cell),
+            };
+            writer.row_at(root, a.spans.rotary(first_cell)).map_err(full)?;
+            let sampler = a.sampler.row(
+                first_cell,
+                &a.tokens,
+                a.prompt_len as usize,
+                &[],
+                0,
+                &mut self.step_rows,
+            );
+            self.samplers.push(sampler);
+            for (i, node) in nodes.iter().enumerate() {
+                let position = first_cell + depths[i];
+                let cell = first_cell + i as u32 + 1;
                 let row = Row {
                     slot: part.slot,
-                    position: root_pos,
-                    token: a.tokens[newest],
-                    context: self.spec.reduce(a.states[newest], first_cell),
+                    position: cell,
+                    token: node.token,
+                    context: self.spec.reduce(states[i], position),
                 };
-                writer.row_at(row, a.spans.rotary(first_cell)).map_err(full)?;
+                writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
                 let sampler = a.sampler.row(
-                    first_cell,
+                    position,
                     &a.tokens,
                     a.prompt_len as usize,
-                    &[],
-                    0,
+                    &paths[i],
+                    paths[i].len(),
                     &mut self.step_rows,
                 );
                 self.samplers.push(sampler);
-                let mut path_tokens = Vec::with_capacity(seg.nodes.len());
-                let window = self.spec.window.max(1) as usize;
-                let mut ctx_tokens: Vec<u32> =
-                    a.tokens[a.tokens.len().saturating_sub(window)..].to_vec();
-                let mut state = a.states[newest];
-                for (depth, &node_id) in seg.nodes.iter().enumerate() {
-                    let node = &nodes[node_id];
-                    let depth = depth as u32 + 1;
-                    path_tokens.push(node.token);
-                    ctx_tokens.push(node.token);
-                    state = self.spec.advance(state, &ctx_tokens);
-                    let position = first_cell + depth;
-                    let cell = first_cell + seg.row_offset + depth;
-                    let row = Row {
-                        slot: part.slot,
-                        position: cell,
-                        token: node.token,
-                        context: self.spec.reduce(state, position),
-                    };
-                    writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
-                    let sampler = a.sampler.row(
-                        position,
-                        &a.tokens,
-                        a.prompt_len as usize,
-                        &path_tokens,
-                        path_tokens.len(),
-                        &mut self.step_rows,
-                    );
-                    self.samplers.push(sampler);
-                }
             }
             let row_index = written.rows;
             match self.runs.last_mut() {

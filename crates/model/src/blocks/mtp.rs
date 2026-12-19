@@ -923,7 +923,7 @@ impl<B: Gpu> Driver<B> {
         layer: &mut dyn MtpLayer<B>,
         layers: &B::LayerKernels,
         stream: &B::Stream,
-        accepted: &dyn Fn(u32, u32) -> Option<(u32, u32)>,
+        accepted: &dyn Fn(u32, u32) -> Option<(u32, u32, Vec<u32>)>,
         tap: DevicePtr,
         tables: DevicePtr,
         pages: DevicePtr,
@@ -939,17 +939,26 @@ impl<B: Gpu> Driver<B> {
         let mut carries: Vec<(u32, u32)> = Vec::new();
         for tail in &tails {
             let n = tail.tokens.len() as u32;
-            let (counted, base) = if tail.direct {
-                (n, tail.pos0)
+            let (counted, base, path) = if tail.direct {
+                (n, tail.pos0, Vec::new())
             } else {
-                let (accepted, pos0) = accepted(tail.slot, tail.row0).ok_or_else(|| {
+                let (accepted, pos0, path) = accepted(tail.slot, tail.row0).ok_or_else(|| {
                     invalid(format!("no outcome for the window of slot {}", tail.slot))
                 })?;
-                (accepted.min(n), pos0)
+                (accepted.min(n), pos0, path)
             };
             if counted == 0 {
                 continue;
             }
+            // A tree's accepted path names its step rows; a chain's rows are
+            // the first `counted` rows of its window.
+            let local = |r: u32| -> u32 {
+                if path.is_empty() {
+                    r
+                } else {
+                    path.get(r as usize).copied().unwrap_or(r).saturating_sub(tail.row0)
+                }
+            };
             // Draft `j` was verified when every draft before it was accepted.
             for link in 0..tail.links.min(counted).min(MAX_BATCH) as usize {
                 self.times.offered[link] += 1;
@@ -961,16 +970,26 @@ impl<B: Gpu> Driver<B> {
             }
             // The cells of a replay are cached, the block's with them.
             if !tail.replay {
-                rows.extend((1..counted).map(|r| KeyRow {
-                    slot: tail.slot,
-                    pair: base + r,
-                    token: tail.tokens[r as usize],
-                    hidden: tail.row0 + r - 1,
-                    // The cell `lag` before the pair's, a row of this tail.
-                    rotary: tail.rotary.get((r as usize).wrapping_sub(lag as usize)).copied(),
-                }));
+                for r in 1..counted {
+                    let row = local(r);
+                    let parent = local(r - 1);
+                    let token = tail.tokens.get(row as usize).copied().ok_or_else(|| {
+                        invalid(format!(
+                            "row {row} of a window of {} rows in the block's follow",
+                            tail.tokens.len()
+                        ))
+                    })?;
+                    rows.push(KeyRow {
+                        slot: tail.slot,
+                        pair: base + r,
+                        token,
+                        hidden: tail.row0 + parent,
+                        // The cell `lag` before the pair's, a row of this tail.
+                        rotary: tail.rotary.get(parent as usize).copied(),
+                    });
+                }
             }
-            carries.push((tail.slot, tail.row0 + counted - 1));
+            carries.push((tail.slot, tail.row0 + local(counted - 1)));
         }
         self.times.key_rows += rows.len() as u64;
         if !rows.is_empty() {

@@ -35,16 +35,15 @@ impl Conductor {
                     PartKind::Window => {
                         cursor += part.rows as usize;
                         if let Some(layout) = a.tree_layout.clone() {
-                            for (si, seg) in layout.segments.iter().enumerate() {
-                                self.commits.push(Commit {
-                                    row0: first_row + seg.row_offset,
-                                    rows: seg.rows,
-                                    slot: part.slot,
-                                    accepted: if si == 0 { 1 } else { 0 },
-                                    position: part.from as u32,
-                                    tree: true,
-                                });
-                            }
+                            self.commits.push(Commit {
+                                row0: first_row,
+                                rows: layout.total_rows,
+                                slot: part.slot,
+                                accepted: 1,
+                                position: part.from as u32,
+                                tree: true,
+                                path: layout.path_rows(&[], first_row),
+                            });
                         } else if part.rows > 1 {
                             let commit = Commit {
                                 row0: first_row,
@@ -53,6 +52,7 @@ impl Conductor {
                                 accepted: 1,
                                 position: part.from as u32,
                                 tree: false,
+                                path: Vec::new(),
                             };
                             self.commits.push(commit);
                         }
@@ -188,18 +188,16 @@ impl Conductor {
                         let consumed = (a.completion - before) as usize;
                         let prefix_len = consumed.saturating_sub(1).min(accepted_nodes.len());
                         let accepted_path = &accepted_nodes[..prefix_len];
-                        let chosen = layout.path_of(accepted_path).unwrap_or(0);
-                        for (si, seg) in layout.segments.iter().enumerate() {
-                            let accepted = if si == chosen { consumed as u32 } else { 0 };
-                            self.commits.push(Commit {
-                                row0: first_row + seg.row_offset,
-                                rows: seg.rows,
-                                slot: part.slot,
-                                accepted,
-                                position: part.from as u32,
-                                tree: true,
-                            });
-                        }
+                        let path = layout.path_rows(accepted_path, first_row);
+                        self.commits.push(Commit {
+                            row0: first_row,
+                            rows: layout.total_rows,
+                            slot: part.slot,
+                            accepted: consumed as u32,
+                            position: part.from as u32,
+                            tree: true,
+                            path,
+                        });
                         if let Some(d) = a.model_drafter {
                             let proposed = n.min(self.config.window_rows as usize);
                             a.model_acceptance[d].observe(proposed, prefix_len.min(proposed));
@@ -208,7 +206,6 @@ impl Conductor {
                             for (i, node) in nodes.iter().enumerate() {
                                 let hit = accepted_nodes[..prefix_len].contains(&i);
                                 let p = node.chance;
-                                self.drafting.confidences[d].observe(p, hit);
                                 let bin = ares_sched::Confidence::bin(p);
                                 counters.model_tested_by_p[bin] += 1;
                                 counters.model_accepted_by_p[bin] += u64::from(hit);
@@ -348,6 +345,7 @@ impl Conductor {
                                 accepted: consumed as u32,
                                 position: part.from as u32,
                                 tree: false,
+                                path: Vec::new(),
                             });
                         }
                         // The newest token's row and the accepted drafts keep

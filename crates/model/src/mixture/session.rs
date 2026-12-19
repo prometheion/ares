@@ -204,6 +204,7 @@ macro_rules! step_env {
     ($self:ident, $step:expr, $device:expr, $fetched:expr, $inbound:expr) => {
         StepEnv {
             trees: &[],
+            tree_parents: &[],
             stream: &$self.streams[$device],
             record: $step.record,
             segments: $step.segments,
