@@ -48,10 +48,7 @@ fn every_entry_is_a_pinned_file() {
         assert!(model.family.iter().all(|norm| hex(norm.sha256, 64)));
         assert_eq!(table::named(&model.name.to_uppercase()), Some(model));
     }
-    assert_eq!(
-        table::names(),
-        "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer"
-    );
+    assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer");
     assert!(table::named("qwen3.8").is_none());
     // Models with an MTP block draft by default where the table says so; Qwen4 35B-A3B's quants
     // of an older revision do not (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
@@ -61,7 +58,10 @@ fn every_entry_is_a_pinned_file() {
     let muse = table::named("muse-glimmer").unwrap();
     assert!(muse.mtp.is_none());
     assert_eq!(muse.architecture, "muse-glimmer");
-    assert_eq!(muse.dflash.as_ref().map(|d| d.file.path), Some("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"));
+    assert_eq!(
+        muse.dflash.as_ref().map(|d| d.file.path),
+        Some("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+    );
 }
 
 /// Qwen4 35B-A3B's quants and MTP block are unsloth's of 2026-12-07, and the quants of the revision
@@ -224,7 +224,11 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                 _ => {
                     let config = ares_model::muse_glimmer::Config::from_gguf(&gguf).expect(&at);
                     ares_model::muse_glimmer::Weights::load(&gguf, &config).expect(&at);
-                    assert_eq!((config.n_layer, config.n_embd, config.n_ff), (52, 6656, 19968), "{at}");
+                    assert_eq!(
+                        (config.n_layer, config.n_embd, config.n_ff),
+                        (52, 6656, 19968),
+                        "{at}"
+                    );
                     assert_eq!((config.n_vocab, config.n_ctx), (202048, 1 << 20), "{at}");
                     assert_eq!(gguf.tensors().len(), 731, "{at}");
                 }

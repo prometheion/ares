@@ -1182,11 +1182,10 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     // Named as a file, it is said too; the table's own block is newer.
     let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
     assert!(older_block(&options, &gguf, &named).is_some());
-    let official =
-        Wanted {
-            kind: Kind::Mtp,
-            origin: Origin::Official(options.named.unwrap().mtp.as_ref().unwrap()),
-        };
+    let official = Wanted {
+        kind: Kind::Mtp,
+        origin: Origin::Official(options.named.unwrap().mtp.as_ref().unwrap()),
+    };
     assert_eq!(older_block(&options, &gguf, &official), None);
     // The model drafts with the block in its file, as without the line.
     let plan = plan_of(&options, Mode::Decide);
