@@ -86,9 +86,6 @@ pub struct RoleTime {
     pub decode: Duration,
     /// The fastest timed wide step; `None` when the model runs no wide step.
     pub wide: Option<Duration>,
-    /// A split by layers: the wide step's time on each device alone (its stage), in the
-    /// order of the devices; `None` when the devices share every layer or there is one.
-    pub stages: Option<Vec<Duration>>,
     /// How long opening the choice's parts took, and the whole of its trial.
     pub opened: Duration,
     pub took: Duration,
@@ -182,16 +179,6 @@ fn layer_candidates(layers: usize, devices: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// What the trial of a split by layers weighs a candidate by: the longest stage of its wide
-/// step when the devices were timed apart, else the wide step, else the decode step.
-fn layer_step(time: &RoleTime) -> Duration {
-    time.stages
-        .as_ref()
-        .and_then(|stages| stages.iter().max().copied())
-        .or(time.wide)
-        .unwrap_or(time.decode)
-}
-
 /// Times the `candidates` splits by layers as [`trial`] times the roles: the parts of each,
 /// every expert in a slot of zeros, a wide step of the model's rows and decode steps. Keeps
 /// the split whose wide step is fastest (its decode step where the model runs no wide step).
@@ -239,9 +226,10 @@ pub(super) fn layer_trial<B: MixtureGpu>(
             Err(e) => return Err(e),
         }
     }
+    let cost = |time: &RoleTime| time.wide.unwrap_or(time.decode);
     let bounds = times
         .iter()
-        .min_by(|a, b| layer_step(&a.1).cmp(&layer_step(&b.1)).then(a.1.decode.cmp(&b.1.decode)))
+        .min_by(|a, b| cost(&a.1).cmp(&cost(&b.1)).then(a.1.decode.cmp(&b.1.decode)))
         .map(|(bounds, _)| bounds.clone())
         .unwrap_or_default();
     Ok(LayerTrial { bounds, times, refused, took: started.elapsed(), memory: RoleMemory::None })
@@ -541,7 +529,6 @@ fn parse(text: &str) -> Option<RoleTrial> {
                     choice: parse_choice(&rest[..CHOICE_WORDS])?,
                     decode: ns(at(0))?,
                     wide: if at(1) == "-" { None } else { Some(ns(at(1))?) },
-                    stages: None,
                     opened: ns(at(2))?,
                     took: ns(at(3))?,
                 })
@@ -789,7 +776,6 @@ fn time_choice<B: MixtureGpu>(
     let opened = started.elapsed();
     let mut decode = Vec::with_capacity(DECODE_TIMED as usize);
     let mut wide = None;
-    let mut stages = None;
     if wide_rows > 0 {
         run.step(WIDE_WARM_ROWS.min(wide_rows))?;
     }
@@ -797,15 +783,12 @@ fn time_choice<B: MixtureGpu>(
         run.step(1)?;
     }
     for _ in 0..DECODE_TIMED {
-        decode.push(run.step(1)?.0);
+        decode.push(run.step(1)?);
     }
     if wide_rows > 0 {
         for _ in 0..WIDE_TIMED {
-            let (took, step_stages) = run.step(wide_rows)?;
-            if wide.is_none_or(|w: Duration| took < w) {
-                wide = Some(took);
-                stages = step_stages;
-            }
+            let took = run.step(wide_rows)?;
+            wide = Some(wide.map_or(took, |w: Duration| w.min(took)));
         }
     }
     decode.sort();
@@ -813,7 +796,6 @@ fn time_choice<B: MixtureGpu>(
         choice: placement.tensor.as_ref().map(|t| t.choice.clone()),
         decode: decode[decode.len() / 2],
         wide,
-        stages,
         opened,
         took: started.elapsed(),
     })
@@ -844,9 +826,8 @@ struct Runner<'a, B: MixtureGpu = Cuda> {
 
 impl<B: MixtureGpu> Runner<'_, B> {
     /// One step of `rows` rows of the sequence, timed from its first launch to
-    /// the end of every device; and for a split by layers, the time of each device's stage
-    /// of the wide step alone (from the arrival of its inbound residual to its last layer).
-    fn step(&mut self, rows: u32) -> Result<(Duration, Option<Vec<Duration>>), Error> {
+    /// the end of every device.
+    fn step(&mut self, rows: u32) -> Result<Duration, Error> {
         let c = self.c;
         self.step += 1;
         // Tokens spread over the vocabulary; what they are changes no time.
@@ -901,9 +882,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
                 self.parts[device].end(&env(device, last, None))?;
             }
         } else {
-            let staged = !self.shared && self.order.len() > 1 && rows > MAX_BATCH;
             let mut parcel: Option<B::Parcel> = None;
-            let mut stage_events: Vec<(B::Event, B::Event)> = Vec::new();
             for (at, &device) in self.order.iter().enumerate() {
                 let stream = &self.streams[device];
                 let inbound = match &parcel {
@@ -911,13 +890,6 @@ impl<B: MixtureGpu> Runner<'_, B> {
                     // below, by the copy `Part::begin` enqueues.
                     Some(parcel) => Some(unsafe { self.lanes[at - 1].receive(stream, parcel)? }),
                     None => None,
-                };
-                let stage_start = if staged {
-                    let event = B::Event::timed(self.parts[device].device())?;
-                    event.record(stream)?;
-                    Some(event)
-                } else {
-                    None
                 };
                 self.parts[device].begin(&env(device, 0, inbound))?;
                 if let Some(parcel) = parcel.take() {
@@ -934,11 +906,6 @@ impl<B: MixtureGpu> Runner<'_, B> {
                 }
                 let last = c.n_layer - 1;
                 self.parts[device].end(&env(device, last, None))?;
-                if let Some(start) = stage_start {
-                    let end = B::Event::timed(self.parts[device].device())?;
-                    end.record(stream)?;
-                    stage_events.push((start, end));
-                }
                 if at + 1 < self.order.len() {
                     let values = rows * c.wide() as u32;
                     // SAFETY: the residual of the part holds the step's rows and is not
@@ -948,25 +915,11 @@ impl<B: MixtureGpu> Runner<'_, B> {
                     });
                 }
             }
-            for stream in self.streams {
-                stream.synchronize()?;
-            }
-            let stages = if staged {
-                let mut stages = Vec::with_capacity(stage_events.len());
-                for (start, end) in &stage_events {
-                    let ms = end.elapsed_ms_since(start)?;
-                    stages.push(Duration::from_secs_f64(f64::from(ms) / 1e3));
-                }
-                Some(stages)
-            } else {
-                None
-            };
-            return Ok((started.elapsed(), stages));
         }
         for stream in self.streams {
             stream.synchronize()?;
         }
-        Ok((started.elapsed(), None))
+        Ok(started.elapsed())
     }
 
     /// The picks of layer `i` the mixer's router made, once they have reached the host.
@@ -1118,31 +1071,9 @@ mod tests {
             }),
             decode: Duration::from_secs_f64(decode_ms / 1e3),
             wide: wide_ms.map(|ms| Duration::from_secs_f64(ms / 1e3)),
-            stages: None,
             opened: Duration::ZERO,
             took: Duration::ZERO,
         }
-    }
-
-    /// The trial of the bounds of a split by layers keeps the split whose longest stage of a
-    /// wide step is shortest, not the one whose sequential sum is.
-    #[test]
-    fn the_bounds_of_a_layer_split_are_weighed_by_the_longest_stage() {
-        let stages = |ms: [f64; 2]| RoleTime {
-            stages: Some(ms.iter().map(|ms| Duration::from_secs_f64(ms / 1e3)).collect()),
-            ..time(0.0, 20.0, Some(ms[0] + ms[1]))
-        };
-        let even = stages([6200.0, 14300.0]);
-        let uneven = stages([11100.0, 2900.0]);
-        assert_eq!(layer_step(&even), Duration::from_millis(14300));
-        assert_eq!(layer_step(&uneven), Duration::from_millis(11100));
-        assert_eq!(
-            [even, uneven].iter().min_by_key(|t| layer_step(t)).map(layer_step),
-            Some(Duration::from_millis(11100))
-        );
-        // Without stages (one device, or devices on every layer), the wide step, else decode.
-        assert_eq!(layer_step(&time(0.0, 20.0, Some(7.5))), Duration::from_micros(7500));
-        assert_eq!(layer_step(&time(0.0, 20.0, None)), Duration::from_micros(20000));
     }
 
     /// Each kind of step counts by how much faster it is: a decode step 3 %

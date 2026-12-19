@@ -1918,20 +1918,8 @@ fn log_layer_bounds(placement: &Placement) {
                 .times
                 .iter()
                 .map(|(bounds, time)| {
-                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-                    let total = ms(time.wide.unwrap_or(time.decode));
-                    match &time.stages {
-                        Some(stages) => {
-                            let stages: Vec<String> =
-                                stages.iter().map(|d| format!("{:.1}", ms(*d))).collect();
-                            format!(
-                                "{}: {total:.1} ms (per device {})",
-                                words(bounds),
-                                stages.join("/")
-                            )
-                        }
-                        None => format!("{}: {total:.1} ms", words(bounds)),
-                    }
+                    let ms = time.wide.unwrap_or(time.decode).as_secs_f64() * 1e3;
+                    format!("{}: {ms:.1} ms", words(bounds))
                 })
                 .collect();
             let refused: String = trial
@@ -1941,8 +1929,7 @@ fn log_layer_bounds(placement: &Placement) {
                 .collect();
             tracing::info!(
                 "plan: the bounds of the split by layers {kept}, measured now in {:.1} s ({}): \
-                 a step of the model's rows takes {}{refused}; the split whose longest device \
-                 stage is shortest is kept",
+                 a step of the model's rows takes {}{refused}",
                 trial.took.as_secs_f64(),
                 match memory {
                     RoleMemory::Written(path) => format!("kept in {}", path.display()),
