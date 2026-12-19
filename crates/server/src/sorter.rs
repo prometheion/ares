@@ -29,6 +29,7 @@ pub(crate) struct Sorter {
 
 impl Sorter {
     pub fn new(thinking: Splitter, calls: Option<CallSplitter>) -> Self {
+        let calls = calls.map(|calls| calls.in_channels(thinking.in_channels()));
         let thinking = match &calls {
             Some(calls) => thinking.ends_at(calls.trigger()),
             None => thinking,

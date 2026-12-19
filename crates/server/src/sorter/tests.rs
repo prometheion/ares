@@ -312,4 +312,10 @@ fn a_reply_in_channels_sorts_its_reasoning_commentary_and_atem_call() {
     // One byte at a time, so that every marker is cut across pieces.
     let cuts: Vec<usize> = (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect();
     assert_eq!(sorted_in(sorter(), text, &cuts), expected);
+    // A marker the model wrote at the end of its commentary before the call
+    // in the tool's channel is layout, not content.
+    let stray = " to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>Checking.<atem:function_calls><|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Köln</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    assert_eq!(sorted_in(sorter(), stray, &[]), expected);
+    let cuts: Vec<usize> = (1..stray.len()).filter(|at| stray.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), stray, &cuts), expected);
 }
