@@ -5,7 +5,7 @@
 //! (the step's scratch, the recurrent state's arena, the K/V group and the step's plans) so
 //! that the graph names only what it computes.
 
-use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape};
+use ares_gpu::{AttentionShape, DeviceBuffer as _, DevicePtr, Gpu, RecurrentShape};
 use ares_gpu::{Kernels as _, LayerKernels as _, PlanBuffers as _};
 use ares_runtime::ModelError;
 
@@ -179,13 +179,16 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// `window` of a layer.
     pub(crate) fn attention_plan(
         &self,
+        ring: bool,
         n_kv: u32,
         window: Option<u32>,
     ) -> Result<&B::PlanBuffers, ModelError> {
         self.plans
             .iter()
-            .find(|(group, heads, w, _)| *group == self.group && *heads == n_kv && *w == window)
-            .map(|(_, _, _, plan)| plan)
+            .find(|(group, r, heads, w, _)| {
+                *group == self.group && *r == ring && *heads == n_kv && *w == window
+            })
+            .map(|(_, _, _, _, plan)| plan)
             .ok_or_else(|| invalid("the step has no attention plan"))
     }
 
@@ -205,20 +208,29 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         v: DevicePtr,
     ) -> Result<(), ModelError> {
         let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
-        let plan = self.attention_plan(n_kv, state.kv.window)?;
-        // SAFETY: the caller's.
+        let plan = self.attention_plan(state.kv.ring, n_kv, state.kv.window)?;
+        let (group, pool, replay) = if state.kv.ring {
+            let group = self.ring_kv.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?;
+            let pool =
+                self.ring_pool.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?.ptr();
+            (group, pool, &[][..])
+        } else {
+            (&self.kv, env.pages, env.replay)
+        };
+        // SAFETY: the caller's; the ring group's table is its own and mapped
+        // to the per-sequence ring pages.
         unsafe {
-            self.kv.append(
+            group.append(
                 &kernels,
                 env.stream,
-                state,
+                &state.kv,
                 plan.rows(),
                 k,
                 v,
                 self.step_tables(env),
-                env.pages,
+                pool,
                 self.at(self.s.status),
-                env.replay,
+                replay,
                 self.row_base,
                 env.dims.n_rows,
             )
@@ -245,16 +257,25 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         stage: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
         let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
-        let plan = self.attention_plan(n_kv, state.kv.window)?;
-        // SAFETY: the caller's.
+        let plan = self.attention_plan(state.kv.ring, n_kv, state.kv.window)?;
+        let (group, pool) = if state.kv.ring {
+            let group = self.ring_kv.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?;
+            let pool =
+                self.ring_pool.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?.ptr();
+            (group, pool)
+        } else {
+            (&self.kv, env.pages)
+        };
+        // SAFETY: the caller's; for a ring layer the pool is the ring buffer
+        // and the group's own table maps tiles to the sequence's ring.
         unsafe {
-            self.kv.attend(
+            group.attend(
                 &kernels,
                 env.stream,
-                state,
+                &state.kv,
                 plan,
                 self.step_tables(env),
-                env.pages,
+                pool,
                 q,
                 gate,
                 out,

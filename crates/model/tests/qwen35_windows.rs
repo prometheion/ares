@@ -325,3 +325,63 @@ fn every_block_gives_a_row_of_a_window_what_it_gives_the_row_alone() {
         }
     }
 }
+
+/// A sliding layer kept in a per-sequence ring gives the logits and the
+/// stored state of the same layer kept in full-context pages: two made-up
+/// attention-only models with the same sliding windows, one whose context is
+/// larger than the ring (so the ring layers wrap twice while the sequences run
+/// prompts and rows one at a time, on two slots) and one whose context is
+/// exactly the ring's pages (so every layer stays in the full-context pages).
+#[test]
+fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
+    let Some(device) = gpu() else { return };
+    let file = model(Blocks::Attention, GgmlType::F32);
+    let dir = TempDir::new("ring");
+    let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = Options {
+        precision: Precision::Fast,
+        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        max_rows: 128,
+        logit_rows: 16,
+        window_rows: 16,
+        ..Options::default()
+    };
+    // A window of 512 cells and a step of up to 128 rows: four window pages, one
+    // step page and one guard page, 768 cells (six pages).
+    let windows = vec![Some(512); c.shape().n_layer()];
+    let run = |n_ctx: usize| -> (Vec<Vec<u32>>, u64) {
+        let mut shape = c.shape();
+        shape.windows = windows.clone();
+        shape.n_ctx = n_ctx;
+        let mut h = Harness::open(device, &shape, &w.tensors(), &opts, 2, 1000).unwrap();
+        let ids = tokens(960, 0x000A_11AA);
+        let mut out = Vec::new();
+        for at in (0..900).step_by(100) {
+            for slot in 0..2u32 {
+                let chunk = &ids[at + slot as usize * 17..at + slot as usize * 17 + 100];
+                let seg = [Segment { row0: 0, n_rows: 100, slot, pos0: at as i32, direct: true }];
+                let logits = h.step(&seg, chunk, &[99]).unwrap();
+                out.push(bits(&logits));
+            }
+        }
+        for i in 0..80u32 {
+            for slot in 0..2u32 {
+                let seg =
+                    [Segment { row0: 0, n_rows: 1, slot, pos0: (900 + i) as i32, direct: true }];
+                let logits = h.step(&seg, &[ids[i as usize % ids.len()]], &[0]).unwrap();
+                out.push(bits(&logits));
+            }
+        }
+        (out, h.part().state_bytes_per_slot())
+    };
+    let (pages, pages_state) = run(768);
+    let (ring, ring_state) = run(4096);
+    assert_eq!(pages_state, 0, "a model without recurrent state keeps no per-slot state");
+    assert!(ring_state > 0, "the ring pages are per-slot state");
+    assert_eq!(pages.len(), ring.len());
+    for (i, (p, r)) in pages.iter().zip(&ring).enumerate() {
+        assert_eq!(p, r, "step {i}: a ringed sliding layer differs from the full pages");
+    }
+}

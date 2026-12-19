@@ -1112,7 +1112,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         let near = plan::buffer_near(&largest, &parts, wanted, chosen, 0);
         let fit = self.pages_that_fit_near(devices, footprint, near);
         let checkpoint: u64 = (0..placement.n_devices())
-            .map(|d| checkpoint_bytes(config, placement, d, self.part.state))
+            .map(|d| checkpoint_bytes(config, placement, d, self.part))
             .sum();
         let far_page: u64 = parts.iter().map(|(kv, _)| kv).sum();
         // The runtime gives K and V what the limit leaves beside what the engine needs to run
@@ -1799,7 +1799,7 @@ mod tests {
         // the runtime gives K and V what the limit leaves beside it): 12 pages of a sequence
         // (one may be partly used), 1536 tokens, fewer than the least a model is served with
         // (its whole context of 4096) unless named.
-        let checkpoint = checkpoint_bytes(&config, &placement, 0, part.state);
+        let checkpoint = checkpoint_bytes(&config, &placement, 0, &part);
         let table = plan.estimate.pinned_table(&placement, &part);
         assert!(table > f.per_page_kv, "the table lies in page-locked RAM: {table}");
         let run = plan::RUN_RAM + checkpoint * u64::from(ares_runtime::FLOOR_PLACES) + table;

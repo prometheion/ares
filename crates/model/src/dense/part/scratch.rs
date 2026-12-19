@@ -127,6 +127,10 @@ pub(super) struct Survey {
     pub(super) slot: SlotLayout,
     pub(super) rec_layout: recurrent::Layout,
     pub(super) pool: u64,
+    /// The bytes of the per-sequence rings of the sliding layers, layer by layer.
+    pub(super) ring_pool: u64,
+    /// The ring pages of one sequence (0 when the sliding layers stay in the pages).
+    pub(super) ring_pages: u32,
     pub(super) state_slots: u64,
     /// The indexer of the attention blocks, where they have one, and the cells a sequence may
     /// have (its table's).
@@ -166,6 +170,8 @@ impl Survey {
             slot: SlotLayout::new(),
             rec_layout: recurrent::Layout::new(opts.state, opts.window_rows),
             pool: 0,
+            ring_pool: 0,
+            ring_pages: 0,
             state_slots: 0,
             indexer,
             cells,
@@ -173,7 +179,9 @@ impl Survey {
         };
         let mut exact_at = 0u64;
         let near = opts.near_of(pages).unwrap_or(pages);
-        for (layer, block) in w.blocks.iter().enumerate() {
+        v.ring_pages = c.ring_pages(opts.kv, opts.max_rows);
+        for block in &w.blocks {
+            let layer = block.layer;
             let (mut r_at, mut a_at) = (None, None);
             match &block.mixer {
                 MixerW::Recurrent(r) => {
@@ -188,16 +196,24 @@ impl Survey {
                     let geo = geometry(c, opts.kv, a.n_kv);
                     v.hq = v.hq.max(u64::from(a.n_head) * u64::from(geo.head_dim));
                     v.hkv = v.hkv.max(u64::from(a.n_kv) * u64::from(geo.head_dim));
+                    let ring = v.ring_pages > 0 && c.ring_layer(layer, opts.kv);
                     let kv = kv::Layer {
                         geo,
-                        pool: v.pool,
-                        exact: exact_at,
+                        pool: if ring { v.ring_pool } else { v.pool },
+                        exact: if ring { 0 } else { exact_at },
                         window: c.window(layer).map(|w| w as u32),
+                        ring,
                     };
-                    // The converted entries of the near pages; those of the pages beyond are
-                    // in the far pool (`Part::open_far`).
-                    v.pool += u64::from(near) * geo.converted_entry_bytes();
-                    exact_at += u64::from(exact_slots) * geo.exact_entry_bytes();
+                    if ring {
+                        v.ring_pool += u64::from(max_slots)
+                            * u64::from(v.ring_pages)
+                            * geo.converted_entry_bytes();
+                    } else {
+                        // The converted entries of the near pages; those of the pages beyond are
+                        // in the far pool (`Part::open_far`).
+                        v.pool += u64::from(near) * geo.converted_entry_bytes();
+                        exact_at += u64::from(exact_slots) * geo.exact_entry_bytes();
+                    }
                     let mut partial = partial_state_bytes(plan_config, &geo, opts, max_slots);
                     // The indexer's pooled keys after the block's K and V in the pages, its
                     // carry in the slot, a draft window's raw keys in the kept buffer; a step

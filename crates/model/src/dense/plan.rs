@@ -21,7 +21,7 @@ use ares_runtime::Split;
 
 use super::part::{
     Options, attention_state_bytes, block_input_bytes, block_rows, exact_bytes, page_bytes,
-    page_parts,
+    page_parts, ring_bytes,
 };
 use super::placement::{
     Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes, stream_mixer_bytes,
@@ -226,7 +226,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
             .enumerate()
             .map(|(index, plan)| {
                 let mut weights = 0u64;
-                let mut per_sequence = 0u64;
+                let mut per_sequence = ring_bytes(c, placement, index, options);
                 for (layer, slice) in plan.blocks.iter().enumerate() {
                     let Some(slice) = slice else { continue };
                     // What a tensor split cuts, by the slice; the stream mixers and the indexer
@@ -759,7 +759,7 @@ mod tests {
                             page_bytes(&c, &placement, device, &opts),
                             exact_bytes(&c, &placement, device, &opts, 2),
                             state_slot_bytes(&c, &placement, device, state),
-                            checkpoint_bytes(&c, &placement, device, state),
+                            checkpoint_bytes(&c, &placement, device, &opts),
                             attention_state_bytes(&c, &placement, device, &opts, 2, 46),
                         ]);
                     }
@@ -823,7 +823,7 @@ mod tests {
         let gib = slot as f64 / f64::from(1u32 << 30);
         assert!((0.14..0.16).contains(&gib), "a sequence's state: {gib:.3} GiB");
         // The MTP block's carry: the residual's four streams and its indexer's.
-        let checkpoint = checkpoint_bytes(&h, &single(&h), 0, StateFormat::F32);
+        let checkpoint = checkpoint_bytes(&h, &single(&h), 0, &opts);
         assert_eq!(checkpoint - slot, 4 * 5120 * 4 + (3 * 256 + 64) * 4);
         // A step's row: three more streams of 5120, the normed streams, the gate and the rank
         // of the mixer's read and its four write weights; the indexer's queries and key.

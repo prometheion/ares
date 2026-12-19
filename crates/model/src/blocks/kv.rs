@@ -164,6 +164,9 @@ pub(crate) struct Layer {
     /// The sliding window of the layer in cells, if it attends only to the newest
     /// `window` cells up to its own position.
     pub window: Option<u32>,
+    /// Whether the layer's K and V lie in a per-sequence ring instead of the
+    /// engine's full-context pages.
+    pub ring: bool,
 }
 
 /// The attention plans of a group: one per number of KV heads and sliding window.
@@ -330,6 +333,34 @@ impl<B: Gpu> Group<B> {
             far: None,
             copies: None,
         })
+    }
+
+    /// Gives a ring group's table the mapping of every sequence slot's logical
+    /// tile to the slot's ring page. The ring group keeps no conductor entries:
+    /// its table is static for the life of the part.
+    pub(crate) fn init_ring_table(
+        &mut self,
+        max_slots: u32,
+        ring_pages: u32,
+    ) -> Result<(), ModelError> {
+        let Some(own) = &self.own else {
+            return Err(invalid("a ring group needs a table of its own"));
+        };
+        if ring_pages == 0 || self.mirror.is_empty() {
+            return Err(invalid("a ring group has no ring pages"));
+        }
+        let stride = self.stride as usize;
+        let mut bytes = Vec::with_capacity(self.mirror.len() * 4);
+        for slot in 0..max_slots {
+            let base = slot * ring_pages;
+            for tile in 0..stride {
+                let entry = (base + (tile as u32 % ring_pages)) | super::PAGE_ENTRY;
+                self.mirror[slot as usize * stride + tile] = entry;
+                bytes.extend_from_slice(&entry.to_le_bytes());
+            }
+        }
+        own.write(0, &bytes)?;
+        Ok(())
     }
 
     /// The converted entries of the pages from `far.near` on lie in a far pool

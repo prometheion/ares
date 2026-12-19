@@ -11,7 +11,7 @@
 //! and for the server. `qwen35::Config::shape` fills this one for Qwen3.5 and
 //! Qwen3.8 dense.
 
-use ares_gpu::OutputGate;
+use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
 
 /// Rotary position embedding of the attention layers.
 #[derive(Clone, Debug, PartialEq)]
@@ -261,10 +261,112 @@ impl Shape {
         self.rotary.get(layer).copied().unwrap_or(true)
     }
 
+    /// Whether layer `layer` can keep its K and V in a per-sequence ring of
+    /// `window` cells rather than in the full-context pages: a sliding layer
+    /// whose formats have no exact entries and whose attention has no indexer.
+    pub(crate) fn ring_layer(&self, layer: usize, formats: (CacheFormat, CacheFormat)) -> bool {
+        self.window(layer).is_some()
+            && !formats.0.has_mean()
+            && !formats.1.has_mean()
+            && self.indexer(layer).is_none()
+    }
+
+    /// The pages of one sequence's ring for the sliding layers: the window's
+    /// tiles plus the tiles a step of `max_rows` rows can span, plus one, so
+    /// that a prompt step does not overwrite a tile an earlier row of the step
+    /// reads (the earliest row's window may start partway into a tile, and the
+    /// last row may end partway into another). 0 when the model has no ring
+    /// layer or a full context is no larger.
+    pub(crate) fn ring_pages(&self, formats: (CacheFormat, CacheFormat), max_rows: u32) -> u32 {
+        let has_ring = (0..self.n_layer()).any(|layer| self.ring_layer(layer, formats));
+        if !has_ring {
+            return 0;
+        }
+        let Some(window) = self.windows.iter().flatten().copied().max() else { return 0 };
+        let cells = ENTRY_CELLS as usize;
+        let window_pages = window.div_ceil(cells) as u32;
+        let step_pages = max_rows.max(1).div_ceil(ENTRY_CELLS);
+        let pages = window_pages + step_pages + 1;
+        let context_pages = (self.n_ctx as u64).div_ceil(u64::from(ENTRY_CELLS)) as u32;
+        (pages < context_pages).then_some(pages).unwrap_or(0)
+    }
+
+    /// Whether layer `layer` uses a per-sequence ring under `formats` and
+    /// `max_rows`.
+    pub(crate) fn ringed(
+        &self,
+        layer: usize,
+        formats: (CacheFormat, CacheFormat),
+        max_rows: u32,
+    ) -> bool {
+        self.ring_layer(layer, formats) && self.ring_pages(formats, max_rows) > 0
+    }
+
     /// The width of the query, key and value rows of an attention layer:
     /// `(n_head * head_dim, n_head_kv * head_dim)`.
     pub fn attention_dims(&self) -> (usize, usize) {
         let a = &self.attention;
         (a.n_head * a.head_dim, a.n_head_kv * a.head_dim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dense::shape::{Attention, LayerKind, Recurrent, Rope};
+
+    fn sliding_shape(n_ctx: usize) -> Shape {
+        Shape {
+            layers: vec![LayerKind::Attention { indexer: None }; 4],
+            n_embd: 128,
+            n_stream: 1,
+            mixer_rank: 0,
+            ff: vec![128; 4],
+            n_vocab: 32,
+            n_ctx,
+            rms_eps: 1e-5,
+            n_nextn: 0,
+            attention: Attention {
+                n_head: 2,
+                n_head_kv: 1,
+                head_dim: 128,
+                rope: Rope {
+                    dim: 128,
+                    normal: true,
+                    sections: [22, 21, 21, 0],
+                    freq_base: 500000.0,
+                },
+            },
+            recurrent: Recurrent {
+                conv_kernel: 0,
+                n_k_heads: 0,
+                n_v_heads: 0,
+                head_k_dim: 0,
+                head_v_dim: 0,
+                gate: OutputGate::Silu,
+            },
+            windows: vec![Some(2048), Some(2048), Some(2048), None],
+            rotary: vec![true, true, true, false],
+            post_norm_eps: 1e-8,
+            embedding_norm: true,
+            logit_scale: Some(0.196),
+            logit_softcap: Some(20.0),
+        }
+    }
+
+    #[test]
+    fn sliding_layers_have_a_ring_of_the_window_and_a_steps_tiles() {
+        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
+        let q4 = (CacheFormat::Q4, CacheFormat::Q4);
+        let shape = sliding_shape(1 << 20);
+        assert_eq!(shape.ring_pages(q8, 512), 21, "16 window tiles, 4 step tiles and one guard");
+        assert!(shape.ringed(0, q8, 512));
+        assert!(shape.ringed(2, q8, 512));
+        assert!(!shape.ringed(3, q8, 512), "a global layer stays in the pages");
+        // A tile mean keeps exact entries, which a ring does not hold yet.
+        assert_eq!(shape.ring_pages(q4, 512), 0);
+        assert!(!shape.ringed(0, q4, 512));
+        // A context no larger than the ring keeps the pages.
+        assert_eq!(sliding_shape(2048).ring_pages(q8, 512), 0);
     }
 }

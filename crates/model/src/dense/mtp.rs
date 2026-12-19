@@ -123,7 +123,10 @@ pub(super) fn sizes<B: Gpu>(
     let widest = mtp.block.ffn.as_ref().map_or(0, |f| f.gate.n_out).max(a.out.n_in).max(a.q.n_in);
     let slots = 20 * u64::from(target_blocks) / u64::from(a.n_kv) + 64;
     Some(MtpSizes {
-        at: AttentionAt { kv: kv::Layer { geo, pool, exact: 0, window: None }, index: None },
+        at: AttentionAt {
+            kv: kv::Layer { geo, pool, exact: 0, window: None, ring: false },
+            index: None,
+        },
         pool: u64::from(pages) * geo.converted_entry_bytes(),
         kv_values: u64::from(a.n_kv) * u64::from(geo.head_dim),
         attn_state: slots * u64::from(a.n_head) * (u64::from(geo.head_dim) + 1) * 4,
