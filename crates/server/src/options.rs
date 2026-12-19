@@ -1534,7 +1534,7 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         "--lora" => {
             for item in value.split(',').map(str::trim) {
                 if item.is_empty() {
-                    return Err(invalid("--lora", value, "model files separated by commas"));
+                    return Err(invalid("--lora", value, "adapter files separated by commas"));
                 }
                 load.loras.push(plan::LoraOption { path: PathBuf::from(item), scale: 1.0 });
             }
@@ -1783,8 +1783,8 @@ mod tests {
         assert!(!model.load.lora_init_without_apply);
 
         for (flag, value, words) in [
-            ("--lora", ",", "model files separated by commas"),
-            ("--lora", "a.gguf,", "model files separated by commas"),
+            ("--lora", ",", "adapter files separated by commas"),
+            ("--lora", "a.gguf,", "adapter files separated by commas"),
             ("--lora-scaled", "a.gguf", "FILE:SCALE"),
             ("--lora-scaled", ":1", "FILE:SCALE"),
             ("--lora-scaled", "a.gguf:", "FILE:SCALE"),

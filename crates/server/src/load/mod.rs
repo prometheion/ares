@@ -679,7 +679,7 @@ pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
     let tokenizer =
         ares_tokenizer::Tokenizer::from_gguf(&gguf).map_err(|e| LoadError::Model(e.to_string()))?;
     chat_options(options, &tokenizer)?;
-    files::lora_set(&gguf, options)?;
+    files::lora_check(&gguf, options)?;
     drafters::check(&gguf, options)
 }
 
