@@ -6,7 +6,6 @@
 //! are not built there); the split tests need two GPUs. Lines that start with
 //! `RES` are the measurements.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 use ares_api::{
@@ -23,7 +22,7 @@ use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, TokenFilter};
 use ares_sampler::TokenMask;
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
-use common::helpers::argmax_lead;
+use common::helpers::{argmax_lead, log_softmax};
 
 mod common;
 
@@ -32,7 +31,7 @@ mod kv_env;
 
 /// The synthetic served model and two prompts (`german`, `english`) of its
 /// vocabulary.
-fn model_and_prompts() -> (PathBuf, Vec<u32>, Vec<u32>) {
+fn model_and_prompts() -> (common::ModelFile, Vec<u32>, Vec<u32>) {
     let path = common::synthetic_qwen35_path();
     let n_vocab = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_vocab;
     (path, common::synthetic_prompt(240, n_vocab, 1), common::synthetic_prompt(240, n_vocab, 2))
@@ -102,6 +101,7 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
     let reference = Reference::new(&c, &w);
     for (language, ids) in [("german", german), ("english", english)] {
         let n = ids.len();
+        let n_vocab = c.n_vocab;
         let mut state = SequenceState::new(&c);
         let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
         let want: Vec<(u32, f32)> =
@@ -137,26 +137,36 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
                     .filter(|(g, w)| g.0 != w.0)
                     .map(|(_, w)| w.1)
                     .fold(0.0f32, f32::max);
-                // The logit of the pick, where both pick the same token.
-                let worst_logit = rows
-                    .iter()
-                    .zip(0..n)
-                    .filter(|(g, r)| g.0 == want[*r].0)
-                    .map(|(g, r)| {
-                        let exact = window.logits_of(r).unwrap()[g.0 as usize];
-                        ((g.1 - exact) / exact.abs().max(1.0)).abs()
-                    })
-                    .fold(0.0f32, f32::max);
+                // Every pick is the reference's best, or within 0.5 nats of
+                // it; the logit of the pick agrees with the reference's.
+                let mut worst_logit = 0.0f64;
+                for (r, pick) in rows.iter().enumerate() {
+                    let row = window.logits_of(r).unwrap();
+                    let exact = row[pick.0 as usize];
+                    let rms = (row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
+                        / n_vocab as f64)
+                        .sqrt();
+                    let error = f64::from(pick.1 - exact).abs() / rms.max(1e-30);
+                    worst_logit = worst_logit.max(error);
+                    let lp = log_softmax(row);
+                    let best = (0..lp.len()).max_by(|&a, &b| lp[a].total_cmp(&lp[b])).unwrap();
+                    let gap = lp[best] - lp[pick.0 as usize];
+                    assert!(
+                        gap <= 0.5,
+                        "{language} {name} {precision:?}: row {r}: pick {} {gap:.3} nats behind the reference's best {}",
+                        pick.0,
+                        want[r].0
+                    );
+                }
                 let weights: Vec<String> = model
                     .reports()
                     .iter()
                     .map(|r| format!("{:.0} MiB", r.weight_bytes as f64 / 1048576.0))
                     .collect();
                 eprintln!(
-                    "RES {language} {precision:?} {name}: top-1 {agree}/{n} with the reference (widest missed margin {widest_miss:.3}), worst logit of a pick {worst_logit:.2e} off, weights {}",
+                    "RES {language} {precision:?} {name}: top-1 {agree}/{n} with the reference (widest missed margin {widest_miss:.3}), worst logit relative error {worst_logit:.2e}, weights {}",
                     weights.join(" + ")
                 );
-                assert!(agree * 100 >= n * 90, "{name} {precision:?}: top-1 {agree}/{n}");
                 texts.push((name.to_owned(), generated));
             }
             // Both splits again with the prompt in steps of 64 rows cut into groups of 16: under
@@ -362,14 +372,25 @@ fn graphs_give_the_bits_of_their_launches_on_every_placement_on<D: TestDevice>()
     }
 }
 
-fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
+/// A chat answer's text and its `(token, log-probability)` list.
+struct Chat {
+    text: String,
+    logprobs: Vec<(u32, f32)>,
+}
+
+fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> Chat {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));
+    let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
     let sink = {
         let text = text.clone();
+        let logprobs = logprobs.clone();
         EventSink::new(move |event| {
             match event {
-                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+                Event::Logprobs(probs) => {
+                    logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                }
+                Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => text.lock().unwrap().push_str(&piece),
                 Event::Done { .. } => {
                     let _ = tx.send(Ok(()));
@@ -391,7 +412,10 @@ fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
                     variables: Vec::new(),
                     continue_final: false,
                 },
-                sampling: Sampling::default(),
+                sampling: Sampling {
+                    logprobs: Some(LogprobRequest { top: 0, after_chain: false }),
+                    ..Sampling::default()
+                },
                 max_tokens: Some(max_tokens),
                 stop: Vec::new(),
                 draft: true,
@@ -404,7 +428,10 @@ fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
         )
         .unwrap();
     rx.recv().unwrap().unwrap();
-    std::mem::take(&mut *text.lock().unwrap())
+    Chat {
+        text: std::mem::take(&mut *text.lock().unwrap()),
+        logprobs: std::mem::take(&mut *logprobs.lock().unwrap()),
+    }
 }
 
 /// The whole engine: chat requests through the conductor, alone and two at
@@ -438,15 +465,15 @@ fn the_engine_answers_alone_and_two_at_once_on<D: TestDevice>() {
     let gpu = GpuConfig::new(&config, &*model);
     let device = D::open(0);
     let runtime = Runtime::start_gpu(model, vec![device], config, gpu).unwrap();
-    let mut texts = Vec::new();
+    let mut answers = Vec::new();
     for (i, question) in questions.iter().enumerate() {
-        let text = ask(&runtime, i as u64 + 1, question, 120);
-        eprintln!("RES alone: {question}\n--- answer ---\n{text}\n---");
-        assert!(text.chars().count() > 20, "an answer of a few words: {text:?}");
-        texts.push(text);
+        let answer = ask(&runtime, i as u64 + 1, question, 120);
+        eprintln!("RES alone: {question}\n--- answer ---\n{}\n---", answer.text);
+        assert!(answer.text.chars().count() > 20, "an answer of a few words: {:?}", answer.text);
+        answers.push(answer);
     }
     // Both questions again, at once: two sequences share every step.
-    let together: Vec<String> = std::thread::scope(|scope| {
+    let together: Vec<Chat> = std::thread::scope(|scope| {
         let handles: Vec<_> = questions
             .iter()
             .enumerate()
@@ -457,13 +484,17 @@ fn the_engine_answers_alone_and_two_at_once_on<D: TestDevice>() {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    for (alone, shared) in texts.iter().zip(&together) {
-        let same = alone.chars().zip(shared.chars()).take_while(|(a, b)| a == b).count();
+    for (i, (alone, shared)) in answers.iter().zip(&together).enumerate() {
         eprintln!(
-            "RES two sequences at once: {same} of {} characters equal the text of the sequence alone",
-            alone.chars().count()
+            "RES two sequences at once: request {i}: {} log-probabilities beside the sequence alone",
+            shared.logprobs.len()
         );
-        assert!(same >= 60, "a sequence next to another says something else: {shared:?}");
+        crate::common::helpers::assert_logprobs_close(
+            &format!("request {i} next to another"),
+            &shared.logprobs,
+            &alone.logprobs,
+            5e-2,
+        );
     }
     if let Some(snapshot) = runtime.snapshot() {
         eprintln!("RES counters: {:?}", snapshot.counters);

@@ -188,11 +188,11 @@ fn tools() -> Value {
         }},
     ]);
     if gpu::synthetic() {
-        // A bound on the free string lets the grammar close the argument, and
-        // with no optional argument the grammar cannot repeat one: the
-        // synthetic model writes one letter again and again.
+        // A bound on the free string lets the grammar close the argument; the
+        // synthetic model writes one letter again and again. `unit` stays
+        // optional, so the call grammar's optional arguments are exercised.
         tools[0]["function"]["parameters"]["properties"]["city"]["maxLength"] = json!(12);
-        tools[0]["function"]["parameters"]["required"] = json!(["city", "days", "unit"]);
+        tools[0]["function"]["parameters"]["properties"]["city"]["pattern"] = json!("^[a-z]+$");
     }
     tools
 }
@@ -206,6 +206,14 @@ fn request(question: &str, extra: Value) -> Value {
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": false},
     });
+    if gpu::synthetic() {
+        // The synthetic model writes printable letters when the grammar leaves
+        // a choice: after the required arguments it would repeat the optional
+        // `unit` forever instead of closing the call. A bias on `/` makes the
+        // closing tag (`</function>`) win over another `parameter=` (`p`).
+        body["logit_bias"] = json!([[47, 1000.0]]);
+        body["parallel_tool_calls"] = json!(false);
+    }
     body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     body
 }

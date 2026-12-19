@@ -52,6 +52,7 @@ use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 use ares_server::Config;
 use ares_server::load::{self, Loaded};
 use ares_server::options::{self, Kind, ModelOptions};
+use ares_testing::temp::ModelFile;
 use ares_tokenizer::ChatOptions;
 use ares_tokenizer::Tokenizer;
 use axum::Router;
@@ -59,7 +60,7 @@ use axum::Router;
 use crate::common::{body_text, model_file, post, router_of, small_model_file, test_device};
 
 /// The synthetic served small `qwen35` model (`common::small_model_file`).
-pub fn small() -> Option<PathBuf> {
+pub fn small() -> Option<ModelFile> {
     small_model_file()
 }
 
@@ -174,6 +175,8 @@ pub struct Served {
     pub repeatable: bool,
     /// The model loaded as the server loads it, which this keeps loaded.
     _loaded: Option<ApiModel>,
+    /// The synthetic file of `small()`, kept until the server stops.
+    _file: Option<ModelFile>,
 }
 
 impl Served {
@@ -191,18 +194,30 @@ impl Served {
                 path,
                 repeatable: false,
                 _loaded: Some(model),
+                _file: None,
             });
         }
-        let path = small()?;
-        let (runtime, _) = small_model(&path, thinking);
-        Some(Self::over(runtime, path).await)
+        let file = small()?;
+        let (runtime, _) = small_model(&file, thinking);
+        let path = file.path().to_owned();
+        let mut served = Self::over(runtime, path).await;
+        served._file = Some(file);
+        Some(served)
     }
 
     /// The server over `runtime`, which was built here from `path`.
     pub async fn over(runtime: Arc<Runtime>, path: PathBuf) -> Self {
         let engine: Arc<dyn Engine> = runtime.clone();
         let app = router(engine.clone()).await;
-        Self { app, engine, runtime: Some(runtime), path, repeatable: true, _loaded: None }
+        Self {
+            app,
+            engine,
+            runtime: Some(runtime),
+            path,
+            repeatable: true,
+            _loaded: None,
+            _file: None,
+        }
     }
 
     /// A request with a JSON body: its status and its body.

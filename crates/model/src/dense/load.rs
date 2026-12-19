@@ -972,6 +972,11 @@ mod tests {
     /// What the arenas of the 27B with its MTP block hashed to before step 5.
     const MTP_BEFORE: &str = "f13ababddb7541961ec801d5d159e62e3325445b5bf11f5462731291a4bc5212";
 
+    /// What the arenas of the synthetic served model with a tied head and no
+    /// MTP block hash to; the old small model's hash was dropped with it.
+    const SYNTHETIC_BEFORE: &str =
+        "7ffd9e30a6631336f61fdb99411913c47110797aa0b90a6b93a0cea655b9bc86";
+
     /// Feeds what `source` puts into the arena to `hash`: the bytes of the model file by where
     /// they are in it (`base` is the start of its mapping) and which of them are taken, the
     /// values the host made by their values.
@@ -1106,12 +1111,12 @@ mod tests {
             eprintln!("skipped: set ARES_TEST_CUDA=1");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("ares-dense-load-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("served.gguf");
-        crate::qwen35::synthetic::Synthetic::new(crate::qwen35::synthetic::Shape::served())
-            .write(&path)
-            .unwrap();
+        let dir = ares_testing::temp::TempDir::new("dense-load");
+        let path = dir.file(
+            "served.gguf",
+            &crate::qwen35::synthetic::Synthetic::new(crate::qwen35::synthetic::Shape::served())
+                .bytes(),
+        );
         let gguf = Gguf::open(&path).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         let c = config.shape();
@@ -1166,5 +1171,18 @@ mod tests {
             eprintln!("{variable}: {all}");
             assert_eq!(all, before, "the arenas of {variable} are laid out differently");
         }
+        let dir = ares_testing::temp::TempDir::new("layout-synthetic");
+        let shape = crate::qwen35::synthetic::Shape {
+            tied: true,
+            ..crate::qwen35::synthetic::Shape::served()
+        };
+        let path =
+            dir.file("served-tied.gguf", &crate::qwen35::synthetic::Synthetic::new(shape).bytes());
+        let all = digest(path.as_os_str());
+        eprintln!("synthetic served tied: {all}");
+        assert_eq!(
+            all, SYNTHETIC_BEFORE,
+            "the arenas of the synthetic served model are laid out differently"
+        );
     }
 }

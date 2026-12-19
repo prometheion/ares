@@ -54,8 +54,9 @@ the first that loads with the check's context is measured.
   quant recommended here (`ares setup`, or `--model <name> --quant <quant>`; where no quant runs
   here it says why), the MTP block with the file and where it is.
 - **The synthetic correctness model** is written when a device would run it: a small `qwen35`
-  file from `ares_model::qwen35::synthetic` with the widths the device kernels take. It needs no
-  download; the check removes it when the correctness run ends.
+  file from `ares_model::qwen35::synthetic` with the widths the device kernels take and unbiased
+  weights, so its output depends on every block and on the prompt. It needs no download; the
+  check removes it when the correctness run ends.
 - **A file that does not fit** is named in the report with the reason the server gave.
 - **Flash-Next's MTP block** is any file of architecture `qwen4exp-mtp` in the same places, and
   any file of `qwen4exp` that holds the block alone (`mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`, and the

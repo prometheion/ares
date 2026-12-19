@@ -8,29 +8,22 @@
 //! writes the thinking of an assistant turn into the prompt only after the
 //! last user message, so the tests put the reply last.
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::Path;
 
 use ares_api::{ChatFormat, Json, Message, Prompt, Role};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
-use ares_model::qwen35::synthetic::{Shape, Synthetic};
+use ares_model::qwen35::synthetic::Shape;
 use ares_runtime::Model;
+use ares_testing::synthetic::qwen35_file;
+use ares_testing::temp::ModelFile;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Tokenizer};
 
-fn path() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen35-chat");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("synthetic-qwen35.gguf");
-        Synthetic::new(Shape::byte_vocab()).write(&path).unwrap();
-        path
-    })
-    .clone()
+fn path() -> ModelFile {
+    qwen35_file(Shape::byte_vocab())
 }
 
-fn model(path: &PathBuf, chat: ChatOptions) -> Qwen35 {
+fn model(path: &Path, chat: ChatOptions) -> Qwen35 {
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     Qwen35::new(gguf, tokenizer, "q", &Spread::Single, Options::default(), 4096)
@@ -50,7 +43,7 @@ fn prompt(messages: Vec<Message>, variables: Vec<(String, Json)>) -> Prompt {
 }
 
 /// The tokens of the same text with `text`'s own tokenizer.
-fn tokens(path: &PathBuf, text: &str) -> Vec<u32> {
+fn tokens(path: &Path, text: &str) -> Vec<u32> {
     let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     tokenizer.encode(text, EncodeOptions { add_special: true, parse_special: true })
 }

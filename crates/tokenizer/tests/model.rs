@@ -295,7 +295,7 @@ fn renders_the_prompts_of_llama_cpp() {
     }
     // The synthetic byte-level qwen35 file carries the same template, so the
     // golden fixture of its hash runs without a real model file.
-    let (gguf, tokenizer) = common::synthetic_qwen35_parts();
+    let (_file, gguf, tokenizer) = common::synthetic_qwen35_parts();
     renders_the_prompts(&gguf, &tokenizer);
 }
 
@@ -400,10 +400,9 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
         texts.push((format!("generated-{i}"), text));
     }
 
-    let dir = std::env::temp_dir().join(format!("ares-tokenizer-model-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("model-llama-tokenize");
     let run = |binary: &Path, name: &str, text: &[u8], special: bool| -> Vec<u32> {
-        let file = dir.join(format!("{name}-{special}"));
+        let file = dir.path().join(format!("{name}-{special}"));
         std::fs::write(&file, text).unwrap();
         let mut command = std::process::Command::new(binary);
         command
@@ -446,5 +445,4 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
             });
         }
     });
-    let _ = std::fs::remove_dir_all(dir);
 }

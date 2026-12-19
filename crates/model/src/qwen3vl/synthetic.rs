@@ -110,6 +110,9 @@ impl Synthetic {
             .u32("clip.vision.spatial_merge_size", s.merge as u32);
         let vector = |b: GgufBuilder, name: &str, dims: &[u64], scale: f32| {
             let count: u64 = dims.iter().product();
+            // A weight of a matrix is spread over its input width, so that
+            // its rows' sums keep a standard deviation of about `scale`.
+            let scale = if dims.len() >= 2 { scale / (dims[0] as f32).sqrt() } else { scale };
             let values = self.values(name, count, scale);
             b.tensor_f32(name, dims, &values)
         };
@@ -143,7 +146,7 @@ impl Synthetic {
         b = vector(b, "v.post_ln.bias", &[e as u64], 1.0);
         let cols = (4 * e) as u64;
         let mm0: Vec<u8> = self
-            .values("mm.0.weight", cols * cols, 1.0)
+            .values("mm.0.weight", cols * cols, 1.0 / (cols as f32).sqrt())
             .iter()
             .flat_map(|v| ares_quant::f32_to_bf16(*v).to_le_bytes())
             .collect();
@@ -153,8 +156,10 @@ impl Synthetic {
         vector(b, "mm.2.bias", &[out as u64], 1.0)
     }
 
-    /// `count` values of about the standard deviation `scale` (between
-    /// `-sqrt(3) * scale` and `+sqrt(3) * scale`), from the seed and `name`.
+    /// `count` values uniform in `[-scale, scale)`, with standard deviation
+    /// `scale / sqrt(3)`, from the seed and `name`. The scalars that the
+    /// builder passes are divided by the square root of the input width of a
+    /// matrix (a value's row sums then keep about that standard deviation).
     fn values(&self, name: &str, count: u64, scale: f32) -> Vec<f32> {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for byte in name.bytes() {

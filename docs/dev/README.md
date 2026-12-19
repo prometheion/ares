@@ -106,16 +106,18 @@ ARES_TEST_CUDA=1 cargo test -p ares-cuda --test gpu -- --test-threads=1
 ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 ```
 
-- **Synthetic models.** `ares-model`'s `synthetic` module (`crates/model/src/synthetic.rs`)
-  writes deterministic made-up GGUF files for every supported architecture, so the core suite
-  and the server's behavior suites need no real model:
-  - `qwen35` (`crates/model/src/qwen35/synthetic`, `Shape::default`, `Shape::byte_vocab`,
-    `Shape::served`, `Synthetic::draft_bytes`): dense recurrent and attention models, in memory,
-    with optional MTP block, tied or untied head, and a byte-level vocabulary with Qwen3.5's
-    chat template; `Shape::served` is the small `Q4_K` model the server's route suites and the
-    `qwen35` GPU placement, prefix and decision tests run on. Tests that check real-weight
-    fidelity (the 27B captures and fork comparison, the 27B decisions, the 27B draft
-    measurements) use the real 27B, Flash-Next and 35B files named by their variables.
+- **Synthetic models.** `ares-model`'s `synthetic` module (`crates/model/src/synthetic.rs`,
+  re-exporting the generators) writes deterministic made-up GGUF files for every supported
+  architecture, so the core suite and the server's behavior suites need no real model:
+  - `qwen35` (`crates/testing/src/synthetic/qwen35`, `Shape::default`, `Shape::byte_vocab`,
+    `Shape::served`, `Shape::served_printable`, `Synthetic::draft_bytes`): dense recurrent and
+    attention models, in memory, with optional MTP block, tied or untied head, and a byte-level
+    vocabulary with Qwen3.5's template; `Shape::served` is the unbiased small `Q4_K` model the
+    self-check and the `qwen35` GPU numerical tests run on, and `Shape::served_printable` is
+    the same with a printable output head for the server's route and cache suites. Tests that
+    check real-weight fidelity (the 27B captures and fork comparison, the 27B decisions, the
+    27B draft measurements) use the real 27B, Flash-Next and 35B files named by their
+    variables.
   - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
     shapes, small and of realistic widths written streamed (`q4synth`).
   - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
@@ -130,9 +132,10 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   (`qwen35_device`, `qwen35_device_runtime`) run on one Vulkan device. Splits and CUDA graphs are
   CUDA's only.
 - **One standard for both backends.** The crate `ares-testing` (`crates/testing`, never
-  published) holds what both backends' GPU tests share: a generator with a fixed sequence, weight
-  blocks of every type, and the CPU emulation of a weight product with its allowed deviations
-  (`matvec`). Each backend's tests open their own devices.
+  published) holds what the crates' tests share: a generator with a fixed sequence, weight
+  blocks of every type, the CPU emulation of a weight product with its allowed deviations
+  (`matvec`), the synthetic `qwen35` file and temporary files that remove themselves (`temp`).
+  Each backend's tests open their own devices.
 - **A Turing test build.** `ARES_CUDA_TURING_PATHS=1` at build time compiles every class with
   the Turing paths of the kernels, so a newer card runs them against the reference
   ([`architecture/devices.md`](architecture/devices.md), [`turing-profiling.md`](turing-profiling.md)).

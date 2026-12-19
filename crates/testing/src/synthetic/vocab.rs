@@ -1,20 +1,28 @@
 //! The tokenizers of synthetic model files: the byte-level alphabet both
 //! architectures use, the control and user-defined tokens of Qwen3.5's chat
 //! template, and the template itself.
+//!
+//! The chat template in `qwen35/chat_template.jinja` is Qwen's template from
+//! <https://huggingface.co/Qwen/Qwen3.5-0.8B> (`chat_template.jinja` at commit
+//! 2fc06364715b967f1860aea9cf38778875588b17, Apache-2.0; the license is in
+//! `THIRD-PARTY-NOTICES`). The loop over a tool call's argument mapping is the
+//! one `Qwen3.5-0.8B-Q4_K_M.gguf` of `unsloth/Qwen3.5-0.8B-GGUF` carries; the
+//! rest of the text is that commit's. The credit stays here rather than in the
+//! template because a comment in it would change its hash, the name of the
+//! golden chat fixture of `crates/tokenizer/tests/golden`.
 
 /// The chat template of Qwen3.5 (the Qwen3.5 files carry it in their
 /// metadata), kept as a resource for synthetic byte-level models. Its hash is
 /// the name of the golden chat fixture of `crates/tokenizer/tests/golden`.
-pub(crate) const QWEN35_CHAT_TEMPLATE: &str =
-    include_str!("../qwen35/synthetic/chat_template.jinja");
+pub const QWEN35_CHAT_TEMPLATE: &str = include_str!("qwen35/chat_template.jinja");
 
 /// The id of the first token after the 256 bytes of a byte-level vocabulary.
-pub(crate) const BYTE_TOKENS: usize = 256;
+pub const BYTE_TOKENS: usize = 256;
 
 /// The control and user-defined tokens a served byte-level `qwen35` file
 /// carries after the 256 bytes: `(text, token_type)`. The types are llama.cpp's:
 /// 3 for control tokens, 4 for user-defined tokens the text may spell out.
-pub(crate) const QWEN35_SPECIAL_TOKENS: &[(&str, i32)] = &[
+pub const QWEN35_SPECIAL_TOKENS: &[(&str, i32)] = &[
     ("<|endoftext|>", 3),
     ("<|im_start|>", 3),
     ("<|im_end|>", 3),
@@ -37,7 +45,7 @@ pub(crate) const QWEN35_SPECIAL_TOKENS: &[(&str, i32)] = &[
 
 /// The smallest byte-level vocabulary of `qwen35` or `qwen4exp`: the 256 bytes
 /// and the control tokens of its chat template.
-pub(crate) const fn byte_vocab_len(specials: &[(&str, i32)]) -> usize {
+pub const fn byte_vocab_len(specials: &[(&str, i32)]) -> usize {
     BYTE_TOKENS + specials.len()
 }
 
@@ -53,7 +61,7 @@ fn byte_text(byte: u8) -> String {
 /// A byte-level vocabulary of `n_vocab` tokens: the 256 bytes in GPT-2's
 /// byte-level alphabet, then control tokens (type 3) `<made N>` up to
 /// `n_vocab`. This is the vocabulary of made-up `qwen4exp` files.
-pub(crate) fn byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
+pub fn byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
     let mut tokens: Vec<String> = (0..=255u8).take(n_vocab).map(byte_text).collect();
     tokens.extend((BYTE_TOKENS..n_vocab).map(|i| format!("<made {i}>")));
     let types = (0..n_vocab).map(|i| if i < BYTE_TOKENS { 1 } else { 3 }).collect();
@@ -64,7 +72,7 @@ pub(crate) fn byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
 /// control and user-defined tokens of Qwen3.5's template, then `<|extra_N|>`
 /// control tokens up to `n_vocab`. Panics when `n_vocab` cannot hold the bytes
 /// and the template's tokens.
-pub(crate) fn qwen35_byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
+pub fn qwen35_byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
     let needed = byte_vocab_len(QWEN35_SPECIAL_TOKENS);
     assert!(
         n_vocab >= needed,
@@ -85,7 +93,7 @@ pub(crate) fn qwen35_byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) 
 
 /// The id of the special token with exactly `text` in a `qwen35` byte-level
 /// vocabulary.
-pub(crate) fn qwen35_special_id(text: &str) -> Option<u32> {
+pub fn qwen35_special_id(text: &str) -> Option<u32> {
     QWEN35_SPECIAL_TOKENS
         .iter()
         .position(|(candidate, _)| *candidate == text)

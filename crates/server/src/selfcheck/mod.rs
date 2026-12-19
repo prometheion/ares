@@ -685,17 +685,59 @@ fn split_name(split: SplitKind) -> &'static str {
     }
 }
 
-/// A synthetic `qwen35` file for the correctness run, written into a
-/// directory of its own in the temporary directory.
-fn synthetic_correctness_model() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("ares-self-check-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+/// The synthetic `qwen35` file of the correctness run and the directory that
+/// holds it; the directory is removed when the guard is dropped, also when a
+/// panic leaves the run.
+struct CorrectnessModel {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for CorrectnessModel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A synthetic `qwen35` file for the correctness run, written into a fresh
+/// directory of its own in the temporary directory. The directory is made by
+/// `create_dir` under a nonce, never by `create_dir_all`, so an existing entry
+/// (such as a symbolic link) is not taken over.
+fn synthetic_correctness_model() -> Result<CorrectnessModel, String> {
+    let mut unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut dir = None;
+    for _ in 0..16 {
+        let candidate =
+            std::env::temp_dir().join(format!("ares-self-check-{}-{unique}", std::process::id()));
+        unique = unique.wrapping_add(1);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                dir = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("cannot make {}: {error}", candidate.display()));
+            }
+        }
+    }
+    let dir = dir.ok_or_else(|| "cannot make a temporary directory for the model".to_owned())?;
     let path = dir.join("synthetic-qwen35.gguf");
     let shape = ares_model::qwen35::synthetic::Shape::served();
-    ares_model::qwen35::synthetic::Synthetic::new(shape)
-        .write(&path)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(path)
+    let bytes = ares_model::qwen35::synthetic::Synthetic::new(shape).bytes();
+    if let Err(error) = std::fs::write(&path, bytes) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    Ok(CorrectnessModel { dir, path })
 }
 
 /// The correctness run, each placement written into the report as it ends.
@@ -728,8 +770,13 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
             None => vulkan.push(ordinal),
         }
     }
+    let planned = placements(&runnable, &vulkan);
+    if planned.is_empty() {
+        progress.report.correctness = checks;
+        return;
+    }
     let small = match synthetic_correctness_model() {
-        Ok(path) => path,
+        Ok(model) => model,
         Err(why) => {
             if !runnable.is_empty() || vulkan.is_empty() {
                 checks.push(skipped("cuda", runnable, why.clone()));
@@ -742,13 +789,13 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
         }
     };
     progress.report.correctness = checks;
-    say(&format!("the synthetic qwen35 correctness model is {}", small.display()));
+    say(&format!("the synthetic qwen35 correctness model is {}", small.path.display()));
 
     // Every placement answers first; the reference reads the answers after,
     // when no model holds the devices.
     let mut answered = Vec::new();
-    for (backend, devices, split) in placements(&runnable, &vulkan) {
-        let mut model = model_options(&small, options, 4096);
+    for (backend, devices, split) in planned {
+        let mut model = model_options(&small.path, options, 4096);
         model.load.devices = Some(devices.clone());
         model.load.split = Some(split);
         model.load.drafters = Some(Vec::new());
@@ -794,7 +841,7 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
             Some((_, rows)) => rows.clone(),
             None => {
                 progress.at("correctness: the CPU reference reads the answer".into());
-                let (path, given) = (small.clone(), reply.clone());
+                let (path, given) = (small.path.clone(), reply.clone());
                 let rows = tokio::task::spawn_blocking(move || correct::reference(&path, &given))
                     .await
                     .unwrap_or_else(|e| Err(format!("the reference failed: {e}")));
@@ -815,9 +862,6 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
                 check.reason = Some(format!("the CPU reference failed: {error}"));
             }
         }
-    }
-    if let Some(dir) = small.parent() {
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -1086,6 +1130,37 @@ mod tests {
         let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
         assert!(found_line(dense, &recommendations).contains("--quant UD-IQ3_XXS"));
         assert_eq!(dense.download, Some(file));
+    }
+
+    /// #138: on a machine with a Vulkan device and no CUDA, the correctness
+    /// row names the Vulkan device, not `cuda []`.
+    #[tokio::test]
+    async fn a_vulkan_only_machine_names_the_vulkan_device() {
+        let dir = crate::load::hub_server::scratch("selfcheck-vulkan-only");
+        let out = dir.join("report.json");
+        let options = Options {
+            mode: Mode::Quick,
+            places: Vec::new(),
+            models_dir: None,
+            out: out.clone(),
+            ram: None,
+            vram: None,
+            devices: None,
+        };
+        let mut report = blank_report();
+        let mut device = vulkan_device(0, "discrete");
+        device.unusable = Some("it implements Vulkan 1.1".into());
+        report.machine.vulkan.devices = vec![device];
+        let mut progress = Progress { out: &out, begun: Instant::now(), report };
+        correctness(&options, &mut progress).await;
+        let [check] = progress.report.correctness.as_slice() else {
+            panic!("{:?}", progress.report.correctness)
+        };
+        assert_eq!((check.backend, check.devices.as_slice()), ("vulkan", &[0][..]));
+        assert_eq!(check.names, ["GPU 0"]);
+        let summary = report::summary(&progress.report);
+        assert!(summary.contains("| vulkan [0] (GPU 0) single | skipped: "), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #129: a device the server would not serve on (an integrated GPU beside a discrete one) is

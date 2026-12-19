@@ -100,40 +100,23 @@ impl Rig {
 fn rigs() -> Vec<Rig> {
     let mut rigs = Vec::new();
     for (variable, name) in FILES {
-        let path = if variable == SYNTHETIC {
-            synthetic_qwen35_path()
+        let tokenizer = if variable == SYNTHETIC {
+            let file = ares_testing::synthetic::qwen35_file(
+                ares_model::qwen35::synthetic::Shape::byte_vocab(),
+            );
+            Tokenizer::from_gguf(&Gguf::open(&*file).unwrap()).unwrap()
         } else {
             match std::env::var_os(variable) {
-                Some(path) => std::path::PathBuf::from(path),
+                Some(path) => Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap(),
                 None => {
                     eprintln!("skipped: set {variable} to the model file of {name}");
                     continue;
                 }
             }
         };
-        let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
         rigs.push(Rig { name, tokenizer });
     }
     rigs
-}
-
-/// The synthetic byte-level `qwen35` file with Qwen3.5's own chat template,
-/// written once into the build's test directory.
-fn synthetic_qwen35_path() -> std::path::PathBuf {
-    use std::sync::OnceLock;
-    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("ares-tools-templates-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("synthetic-qwen35.gguf");
-        ares_model::qwen35::synthetic::Synthetic::new(
-            ares_model::qwen35::synthetic::Shape::byte_vocab(),
-        )
-        .write(&path)
-        .unwrap();
-        path
-    })
-    .clone()
 }
 
 #[test]
@@ -223,13 +206,22 @@ fn a_call_opened_inside_the_thinking_goes_back_as_the_template_writes_a_call_aft
         // newlines into one token shares none of them; a byte-level one shares
         // the first newline.
         let generated_text = format!("{REASONING}\n\n{call}");
-        let next_tail = trips[0].0.strip_prefix(&prompt_text).unwrap_or(&trips[0].0);
+        let next_tail = trips[0]
+            .0
+            .strip_prefix(&prompt_text)
+            .unwrap_or_else(|| panic!("{name}: the next prompt does not start with the prompt"));
         let shared = rig
             .tokens(&generated_text)
             .iter()
             .zip(&rig.tokens(next_tail))
             .take_while(|(a, b)| a == b)
             .count();
+        let reasoning = rig.tokens(REASONING).len();
+        let through_newline = rig.tokens(&format!("{REASONING}\n")).len();
+        assert!(
+            (reasoning..=through_newline).contains(&shared),
+            "{name}: {shared} generated tokens shared, expected {reasoning}..={through_newline}"
+        );
         assert_eq!(open_kept, prompt.len() + shared, "{name}");
         eprintln!(
             "{name}: a call inside the thinking: {} of {} generated tokens are computed again",

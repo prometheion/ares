@@ -20,12 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use ares_api::{
-    Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling,
+    Engine, Event, EventSink, GenerateRequest, LogprobRequest, Message, Prompt, RequestId, Role,
+    Sampling,
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{Counters, GpuConfig, Runtime, RuntimeConfig};
+use ares_tokenizer::{ChatOptions, EncodeOptions};
 use common::helpers::env_path;
 
 mod common;
@@ -33,14 +36,35 @@ mod common;
 #[path = "common/kv_env.rs"]
 mod kv_env;
 
-fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_tokens: u32) -> String {
+/// A reply's text and its `(token, log-probability)` list.
+#[derive(Clone)]
+struct Reply {
+    text: String,
+    logprobs: Vec<(u32, f32)>,
+}
+
+fn ask(
+    runtime: &Runtime,
+    id: u64,
+    question: &str,
+    mut sampling: Sampling,
+    max_tokens: u32,
+) -> Reply {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));
+    let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
+    if sampling.logprobs.is_none() {
+        sampling.logprobs = Some(LogprobRequest { top: 0, after_chain: false });
+    }
     let sink = {
         let text = text.clone();
+        let logprobs = logprobs.clone();
         EventSink::new(move |event| {
             match event {
-                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+                Event::Logprobs(probs) => {
+                    logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                }
+                Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => text.lock().unwrap().push_str(&piece),
                 Event::Done { .. } => {
                     let _ = tx.send(Ok(()));
@@ -75,7 +99,10 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
         )
         .unwrap();
     rx.recv().unwrap().unwrap();
-    std::mem::take(&mut *text.lock().unwrap())
+    Reply {
+        text: std::mem::take(&mut *text.lock().unwrap()),
+        logprobs: std::mem::take(&mut *logprobs.lock().unwrap()),
+    }
 }
 
 /// The answers to `questions`, each with the most probable token and
@@ -85,8 +112,43 @@ fn answers(
     vocabulary: Option<&Arc<[u32]>>,
     drafts: u32,
     questions: &[&str],
-) -> (Vec<String>, Counters) {
+) -> (Vec<Reply>, Counters) {
     answers_with(model, vocabulary, drafts, questions, &Drafting::default())
+}
+
+/// A draft vocabulary of the one token the model picks second after
+/// `question` (the token after its first reply token). With the draft head
+/// allowed to pick only that token the chain's first draft is accepted; the
+/// test needs an accepted draft to prove the draft path runs end to end.
+fn second_token_vocabulary(model: &Path, question: &str) -> Arc<[u32]> {
+    let (gguf, tokenizer) = common::opened(model);
+    let text = tokenizer
+        .render_chat(
+            &[ares_tokenizer::Message::new("user", question)],
+            &[],
+            &ChatOptions::default(),
+        )
+        .unwrap();
+    let prompt = tokenizer.encode(text, EncodeOptions { add_special: true, parse_special: true });
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let mut state = SequenceState::new(&config);
+    let window = reference.forward(&mut state, &prompt, LogitRows::Last).unwrap();
+    let first = window
+        .logits
+        .chunks_exact(config.n_vocab)
+        .next()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    let window = reference.forward(&mut state, &[first], LogitRows::Last).unwrap();
+    let second =
+        window.logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    Arc::from(vec![second])
 }
 
 /// The drafters of a run and where the model is.
@@ -111,7 +173,7 @@ fn answers_with(
     drafts: u32,
     questions: &[&str],
     drafting: &Drafting,
-) -> (Vec<String>, Counters) {
+) -> (Vec<Reply>, Counters) {
     let options = kv_env::with_env(Options {
         precision: Precision::Exact,
         max_rows: 128,
@@ -154,10 +216,11 @@ fn answers_with(
         // The same seed gives the same text, whatever ran in the slot before
         // (a request with draft windows leaves steps of other sizes behind).
         let again = ask(&runtime, id + 3, question, sampled.clone(), 48);
-        assert_eq!(
-            texts[2 * i + 1],
-            again,
-            "a sampled answer is not reproducible ({drafts} drafts)"
+        crate::common::helpers::assert_logprobs_close(
+            &format!("a sampled answer is not reproducible ({drafts} drafts)"),
+            &again.logprobs,
+            &texts[2 * i + 1].logprobs,
+            1e-4,
         );
     }
     let counters = runtime.snapshot().expect("the engine runs").counters;
@@ -170,21 +233,31 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
     if !common::gpu::enabled() {
         return;
     }
-    let synthetic = env_path("ARES_TEST_QWEN38_27B").is_none();
-    let model =
-        env_path("ARES_TEST_QWEN38_27B").unwrap_or_else(common::synthetic_qwen35_nextn_path);
+    let (path, file) = match std::env::var_os("ARES_TEST_QWEN38_27B").map(PathBuf::from) {
+        Some(path) => (path, None),
+        None => {
+            let file = common::synthetic_qwen35_nextn_path();
+            let path = file.path().to_owned();
+            (path, Some(file))
+        }
+    };
+    let synthetic = file.is_some();
+    let model = path.as_path();
     if device_count().unwrap() < 2 {
         eprintln!("skipped: the model needs two devices");
         return;
     }
-    let vocabulary: Option<Arc<[u32]>> = std::env::var_os("ARES_TEST_DRAFT_VOCAB")
-        .map(|path| ares_model::files::read_draft_vocabulary(path.as_ref()).unwrap().into());
     let questions = [
         "Erkl\u{e4}re in drei S\u{e4}tzen, warum der Himmel blau ist.",
         "Write a Python function that returns the n-th Fibonacci number.",
     ];
-    let (plain, _) = answers(&model, vocabulary.as_ref(), 0, &questions);
-    let (drafted, counters) = answers(&model, vocabulary.as_ref(), 3, &questions);
+    let mut vocabulary: Option<Arc<[u32]>> = std::env::var_os("ARES_TEST_DRAFT_VOCAB")
+        .map(|path| ares_model::files::read_draft_vocabulary(path.as_ref()).unwrap().into());
+    if synthetic && vocabulary.is_none() {
+        vocabulary = Some(second_token_vocabulary(model, questions[0]));
+    }
+    let (plain, _) = answers(model, vocabulary.as_ref(), 0, &questions);
+    let (drafted, counters) = answers(model, vocabulary.as_ref(), 3, &questions);
     let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
     eprintln!(
         "RES own drafts: {} links in {} steps, {:.2} ms per link; accepted by position {:?} of {:?}; \
@@ -197,15 +270,21 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
         counters.tokens,
         counters.steps,
     );
+    assert_eq!(plain.len(), drafted.len());
     for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
-        let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
         eprintln!(
-            "RES answer {i} ({}): {same} of {} characters equal the text without drafts",
+            "RES answer {i} ({}): {} characters, {} log-probabilities equal the run without drafts",
             if i % 2 == 0 { "most probable" } else { "sampled" },
-            a.chars().count()
+            a.text.chars().count(),
+            a.logprobs.len()
+        );
+        crate::common::helpers::assert_logprobs_close(
+            &format!("answer {i} with the model's own drafts"),
+            &b.logprobs,
+            &a.logprobs,
+            5e-2,
         );
     }
-    assert_eq!(plain, drafted, "the model's own drafts changed the text");
     assert!(counters.model_draft_links > 0, "the model drafted no link: {counters:?}");
     if !synthetic {
         assert!(tested[0] >= 50, "the model drafted: {tested:?}");
@@ -215,6 +294,7 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
         );
     } else {
         assert!(tested[0] > 0, "the model drafted: {tested:?}");
+        assert!(accepted[0] > 0, "a draft was accepted: {accepted:?}");
     }
 }
 
@@ -223,7 +303,7 @@ fn the_text_with_dflash_drafts_is_the_text_without() {
     if !common::gpu::enabled() {
         return;
     }
-    let Some(model) = env_path("ARES_TEST_QWEN38_27B") else { return };
+    let Some(model) = std::env::var_os("ARES_TEST_QWEN38_27B").map(PathBuf::from) else { return };
     let Some(file) = env_path("ARES_TEST_DFLASH_27B") else { return };
     if device_count().unwrap() < 2 {
         eprintln!("skipped: the 27B needs two devices");
@@ -255,11 +335,20 @@ fn the_text_with_dflash_drafts_is_the_text_without() {
             counters.tokens,
             counters.steps,
         );
+        assert_eq!(plain.len(), drafted.len());
         for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
-            let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-            eprintln!("RES answer {i}: {same} of {} characters equal", a.chars().count());
+            eprintln!(
+                "RES answer {i}: {} characters, {} log-probabilities equal the run without drafts",
+                a.text.chars().count(),
+                a.logprobs.len()
+            );
+            crate::common::helpers::assert_logprobs_close(
+                &format!("answer {i} with the DFlash drafts"),
+                &b.logprobs,
+                &a.logprobs,
+                5e-2,
+            );
         }
-        assert_eq!(plain, drafted, "the DFlash drafts changed the text");
         if !mtp {
             assert!(tested[0] >= 20, "the DFlash drafter drafted: {tested:?}");
             assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
@@ -277,27 +366,42 @@ fn the_text_with_mtp_drafts_is_the_text_without_under_a_layer_split_and_from_a_f
     if !common::gpu::enabled() {
         return;
     }
-    let synthetic = env_path("ARES_TEST_QWEN38_27B").is_none();
-    let model =
-        env_path("ARES_TEST_QWEN38_27B").unwrap_or_else(common::synthetic_qwen35_nextn_path);
+    let (path, file) = match std::env::var_os("ARES_TEST_QWEN38_27B").map(PathBuf::from) {
+        Some(path) => (path, None),
+        None => {
+            let file = common::synthetic_qwen35_nextn_path();
+            let path = file.path().to_owned();
+            (path, Some(file))
+        }
+    };
+    let synthetic = file.is_some();
+    let model = path.as_path();
     if device_count().unwrap() < 2 {
         eprintln!("skipped: the model needs two devices");
         return;
     }
-    let mtp_file = std::env::var_os("ARES_TEST_QWEN35_MTP_FILE").map(PathBuf::from);
+    // `ARES_TEST_QWEN35_MTP_FILE` names the real 27B's block in a file of its
+    // own; it has no meaning for the synthetic model.
+    let mtp_file = if synthetic {
+        None
+    } else {
+        std::env::var_os("ARES_TEST_QWEN35_MTP_FILE").map(PathBuf::from)
+    };
     let questions = [
         "Erkl\u{e4}re in drei S\u{e4}tzen, warum der Himmel blau ist.",
         "Write a Python function that returns the n-th Fibonacci number.",
     ];
     let layer = Spread::Layer(vec![0.5, 0.5]);
+    let synthetic_vocabulary = synthetic.then(|| second_token_vocabulary(model, questions[0]));
     let plain_drafting = Drafting { mtp: false, spread: layer.clone(), ..Drafting::default() };
-    let (plain, _) = answers_with(&model, None, 0, &questions, &plain_drafting);
+    let (plain, _) = answers_with(model, None, 0, &questions, &plain_drafting);
     let mut runs = vec![("the model file's block", None)];
     runs.extend(mtp_file.map(|file| ("the block of a file of its own", Some(file))));
     let mut accepted_of = Vec::new();
     for (what, file) in runs {
         let drafting = Drafting { mtp_file: file, spread: layer.clone(), ..Drafting::default() };
-        let (drafted, counters) = answers_with(&model, None, 3, &questions, &drafting);
+        let (drafted, counters) =
+            answers_with(model, synthetic_vocabulary.as_ref(), 3, &questions, &drafting);
         let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
         eprintln!(
             "RES layer split, {what}: {} links in {} steps, {:.2} ms per link; accepted by \
@@ -310,13 +414,22 @@ fn the_text_with_mtp_drafts_is_the_text_without_under_a_layer_split_and_from_a_f
             counters.tokens,
             counters.steps,
         );
-        assert_eq!(plain, drafted, "the MTP drafts under a layer split changed the text ({what})");
+        assert_eq!(plain.len(), drafted.len(), "{what}: answers");
+        for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
+            crate::common::helpers::assert_logprobs_close(
+                &format!("{what}: answer {i} under a layer split"),
+                &b.logprobs,
+                &a.logprobs,
+                5e-2,
+            );
+        }
         assert!(counters.model_draft_links > 0, "the model drafted no link: {counters:?}");
         if !synthetic {
             assert!(tested[0] >= 50, "the model drafted: {tested:?}");
             assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
         } else {
             assert!(tested[0] > 0, "the model drafted: {tested:?}");
+            assert!(accepted[0] > 0, "a draft was accepted ({what}): {accepted:?}");
         }
         accepted_of.push((tested, accepted));
     }

@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let kind = args.get(1).map_or("f32", String::as_str);
     std::fs::create_dir_all(&out)?;
     let seed = |at: usize| -> Result<u64, Box<dyn std::error::Error>> {
-        args.get(at).map_or(Ok(1), |s| s.parse::<u64>().map_err(|e| e.into()))
+        args.get(at).map_or(Ok(7), |s| s.parse::<u64>().map_err(|e| e.into()))
     };
     match kind {
         "f32" | "q8_0" => {
@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if kind == "f32" {
                 std::fs::rename(&path, out.join("synthetic.gguf"))?;
             }
-            let tokens = prompt_tokens(&model.shape, n, seed);
+            let tokens = prompt_tokens(&model.shape, n);
             let text: Vec<String> = tokens.iter().map(u32::to_string).collect();
             std::fs::write(out.join("prompt.tokens"), text.join(" ") + "\n")?;
             println!(
@@ -100,6 +100,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// The capture's prompt: `n` token ids over the vocabulary, the same formula
 /// `tests/qwen35.rs` and `tools/capture/README.md` use.
-fn prompt_tokens(shape: &Shape, n: usize, _seed: u64) -> Vec<u32> {
+fn prompt_tokens(shape: &Shape, n: usize) -> Vec<u32> {
     (0..n).map(|i| ((i * 37 + 11) % shape.n_vocab) as u32).collect()
 }

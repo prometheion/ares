@@ -6,8 +6,6 @@
 
 #![allow(dead_code)] // every test file uses some of it
 
-use std::path::PathBuf;
-
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_tokenizer::Tokenizer;
 
@@ -244,27 +242,7 @@ impl Tiny {
     }
 }
 
-/// A fresh directory under the system temp dir, removed when dropped.
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("ares-tokenizer-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub use ares_testing::temp::TempDir;
 
 /// Opens the model a builder describes.
 pub fn open(builder: &GgufBuilder, tag: &str) -> (TempDir, Gguf) {
@@ -301,32 +279,22 @@ impl Rng {
 // chat template, so the template tests do not need a real model file.
 // ---------------------------------------------------------------------------
 
-use std::sync::OnceLock;
+use ares_testing::synthetic::qwen35::Shape as SyntheticShape;
+use ares_testing::synthetic::qwen35_file;
+use ares_testing::temp::ModelFile;
 
-use ares_model::qwen35::synthetic::{Shape as SyntheticShape, Synthetic};
-
-/// The path to the synthetic qwen35 file of this test binary, written once.
-pub fn synthetic_qwen35_path() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = std::env::var("CARGO_TARGET_TMPDIR")
-            .map_or_else(|_| std::env::temp_dir(), PathBuf::from);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("synthetic-qwen35-{}.gguf", std::process::id()));
-        Synthetic::new(SyntheticShape::byte_vocab()).write(&path).unwrap();
-        path
-    })
-    .clone()
-}
-
-/// The tokenizer of [`synthetic_qwen35_path`].
+/// The tokenizer of a fresh synthetic qwen35 file, which is removed at once
+/// after the tokenizer has read its vocabulary and template.
 pub fn synthetic_qwen35() -> Tokenizer {
-    Tokenizer::from_gguf(&Gguf::open(synthetic_qwen35_path()).unwrap()).unwrap()
+    let file = qwen35_file(SyntheticShape::byte_vocab());
+    let gguf = Gguf::open(&*file).unwrap();
+    Tokenizer::from_gguf(&gguf).unwrap()
 }
 
-/// The file and its tokenizer.
-pub fn synthetic_qwen35_parts() -> (Gguf, Tokenizer) {
-    let gguf = Gguf::open(synthetic_qwen35_path()).unwrap();
+/// The file and its tokenizer; the file stays until the guard is dropped.
+pub fn synthetic_qwen35_parts() -> (ModelFile, Gguf, Tokenizer) {
+    let file = qwen35_file(SyntheticShape::byte_vocab());
+    let gguf = Gguf::open(&*file).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    (gguf, tokenizer)
+    (file, gguf, tokenizer)
 }

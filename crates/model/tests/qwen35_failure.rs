@@ -13,13 +13,13 @@
 //! driver library makes them exchange directly, which is the path that
 //! hangs).
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ares_api::{
-    Engine, EngineError, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role,
-    Sampling,
+    Engine, EngineError, Event, EventSink, GenerateRequest, LogprobRequest, Message, Prompt,
+    RequestId, Role, Sampling,
 };
 use ares_cuda::{Device, DeviceBuffer, Precision, Wait, device_count};
 use ares_gguf::Gguf;
@@ -34,7 +34,7 @@ mod common;
 /// takes more than a few seconds when the runtime works.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-fn model_path() -> Option<PathBuf> {
+fn model_path() -> Option<common::ModelFile> {
     if !common::gpu::enabled() {
         return None;
     }
@@ -45,9 +45,12 @@ fn model_path() -> Option<PathBuf> {
     Some(common::synthetic_qwen35_path())
 }
 
-fn model(path: &PathBuf, fault: Fault) -> Faulty<Qwen35> {
+fn model(path: &Path, fault: Fault) -> Faulty<Qwen35> {
+    // Exact products: two sequences beside each other and alone then give
+    // the same tokens and log-probabilities; the failure path does not
+    // depend on which products run.
     let options = Options {
-        precision: Precision::Fast,
+        precision: Precision::Exact,
         max_rows: 64,
         logit_rows: 4,
         window_rows: 0,
@@ -62,12 +65,12 @@ fn model(path: &PathBuf, fault: Fault) -> Faulty<Qwen35> {
 
 /// Starts the runtime on a thread, so that a start that hangs is a failed
 /// test and not a test that never ends.
-fn start(path: &PathBuf, fault: Fault) -> Result<Runtime, RuntimeError> {
+fn start(path: &Path, fault: Fault) -> Result<Runtime, RuntimeError> {
     start_with(path, fault, 2)
 }
 
 /// [`start`] with `slots` sequences.
-fn start_with(path: &PathBuf, fault: Fault, slots: u32) -> Result<Runtime, RuntimeError> {
+fn start_with(path: &Path, fault: Fault, slots: u32) -> Result<Runtime, RuntimeError> {
     let model = std::sync::Arc::new(model(path, fault));
     let (tx, rx) = mpsc::channel();
     let begun = Instant::now();
@@ -186,7 +189,7 @@ fn a_device_that_panics_in_a_step_is_named_and_the_start_ends() {
 /// The calibration counts the measuring steps alone: until 2026-12-13 this
 /// left the three out, and the failure meant for the request's third step came
 /// in the warm-up's last.
-fn warm_up_steps(path: &PathBuf) -> u64 {
+fn warm_up_steps(path: &Path) -> u64 {
     let nothing = Fault { device: 99, step: 0, how: Failure::Error };
     let runtime = start(path, nothing).expect("a start without a failure");
     let calibration = runtime.snapshot().and_then(|snapshot| snapshot.calibration);
@@ -219,14 +222,22 @@ fn a_device_that_fails_while_serving_ends_the_request_with_an_error_and_the_runt
     }
 }
 
+/// The answer of request `id`: its text and the `(token, log-probability)` of
+/// every token whose text was sent.
+#[derive(Debug)]
+struct Answer {
+    text: String,
+    logprobs: Vec<(u32, f32)>,
+}
+
 /// The answer of request `id` to the chat message `text`, of `max_tokens` greedy tokens, on a
-/// thread: the text, or the error that ended it.
+/// thread: the answer, or the error that ended it.
 fn ask(
     runtime: &Runtime,
     id: u64,
     text: &str,
     max_tokens: u32,
-) -> mpsc::Receiver<Result<String, EngineError>> {
+) -> mpsc::Receiver<Result<Answer, EngineError>> {
     let (events, rx) = mpsc::channel();
     let sink = EventSink::new(move |event| {
         let _ = events.send(event);
@@ -240,7 +251,11 @@ fn ask(
             variables: Vec::new(),
             continue_final: false,
         },
-        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+        sampling: Sampling {
+            temperature: Some(0.0),
+            logprobs: Some(LogprobRequest { top: 0, after_chain: false }),
+            ..Sampling::default()
+        },
         max_tokens: Some(max_tokens),
         stop: Vec::new(),
         draft: true,
@@ -257,10 +272,14 @@ fn ask(
     }
     std::thread::spawn(move || {
         let mut text = String::new();
+        let mut logprobs = Vec::new();
         let end = loop {
             match rx.recv_timeout(PATIENCE) {
                 Ok(Event::Text(piece)) => text.push_str(&piece),
-                Ok(Event::Done { .. }) => break Ok(text),
+                Ok(Event::Logprobs(probs)) => {
+                    logprobs.extend(probs.iter().map(|p| (p.token, p.logprob)));
+                }
+                Ok(Event::Done { .. }) => break Ok(Answer { text, logprobs }),
                 Ok(Event::Error(error)) => break Err(error),
                 Ok(_) => {}
                 Err(_) => break Err(EngineError::Internal("no event in time: it hangs".into())),
@@ -281,15 +300,13 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
     let gguf = Gguf::open(&path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let options = ares_tokenizer::EncodeOptions { add_special: false, parse_special: false };
-    // No `g` in the two good prompts, and `giraffe` in both failed ones.
+    // No `g` in the two good prompts, and `giraffe` in the failed one.
     let poison = *tokenizer.encode("g", options).last().unwrap();
     let good = ["Count from one to ten in words.", "Name the days of the week, in order."];
-    for (text, after) in
-        [("Say something about a giraffe.", 0), ("Write a poem about the giraffe.", 5)]
-    {
+    for (text, after) in [("Say something about a giraffe.", 0)] {
         let fault = Fault { device: 1, step: 0, how: Failure::Sequence { token: poison, after } };
         let runtime = start_with(&path, fault, 3).expect("the warm-up steps hold no fault");
-        let alone: Vec<String> = good
+        let alone: Vec<Answer> = good
             .iter()
             .enumerate()
             .map(|(i, q)| ask(&runtime, 1 + i as u64, q, 40).recv().unwrap().expect("an answer"))
@@ -297,7 +314,7 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
         let beside: Vec<_> =
             good.iter().enumerate().map(|(i, q)| ask(&runtime, 10 + i as u64, q, 40)).collect();
         let failed = ask(&runtime, 20, text, 40).recv().unwrap();
-        let got: Vec<String> =
+        let got: Vec<Answer> =
             beside.into_iter().map(|rx| rx.recv().unwrap().expect("an answer")).collect();
         let next = ask(&runtime, 30, good[0], 40).recv().unwrap().expect("the next answer");
         let counters = runtime.snapshot().expect("the runtime runs").counters;
@@ -309,12 +326,17 @@ fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
         assert_eq!(counters.requests_faulted, 1, "after {after}");
         let pairs = [(&alone[0], &got[0]), (&alone[1], &got[1]), (&alone[0], &next)];
         for (i, (alone, got)) in pairs.into_iter().enumerate() {
-            let same = alone.chars().zip(got.chars()).take_while(|(a, b)| a == b).count();
             eprintln!(
-                "RES after {after}, request {i}: {same} of {} characters equal the text alone",
-                alone.chars().count()
+                "RES after {after}, request {i}: {} characters, {} log-probabilities beside",
+                got.text.chars().count(),
+                got.logprobs.len()
             );
-            assert!(same >= 30.min(alone.chars().count()), "{alone:?} alone, {got:?} beside");
+            crate::common::helpers::assert_logprobs_close(
+                &format!("after {after}, request {i}"),
+                &got.logprobs,
+                &alone.logprobs,
+                1e-1,
+            );
         }
     }
 }

@@ -146,3 +146,40 @@ impl Rng {
         (self.next() >> 20) % n
     }
 }
+
+/// Checks that two runs of a request gave the same tokens and the same
+/// log-probabilities, up to `limit` nats (rounding differs with the sizes of
+/// the steps that compute a row). A missing or wrong state moves a token or
+/// its probability far beyond that.
+#[track_caller]
+pub fn assert_logprobs_close(what: &str, got: &[(u32, f32)], want: &[(u32, f32)], limit: f32) {
+    assert_eq!(want.len(), got.len(), "{what}: {} tokens against {}", got.len(), want.len());
+    assert!(!want.is_empty(), "{what}: no token probability was reported");
+    for (i, (&(got_token, got_lp), &(want_token, want_lp))) in got.iter().zip(want).enumerate() {
+        let diff = (got_lp - want_lp).abs();
+        if got_token != want_token {
+            // Two runs may pick different tokens at a near tie; their
+            // log-probabilities are then the same within the limit. After
+            // that the contexts differ and the rest is expected to differ.
+            assert!(
+                diff <= limit,
+                "{what}: token {i}: {got_token} (logprob {got_lp}) against {want_token} \
+                 ({want_lp}), {diff} nats apart, not a near tie"
+            );
+            return;
+        }
+        assert!(
+            diff <= limit,
+            "{what}: token {i} ({want_token}): logprob {got_lp} against {want_lp}, {diff} nats \
+             apart"
+        );
+    }
+}
+
+/// The log-probabilities of a row of logits, as the self-check judges them.
+pub fn log_softmax(logits: &[f32]) -> Vec<f64> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|&l| (f64::from(l) - max).exp()).sum();
+    let base = sum.ln() + max;
+    logits.iter().map(|&l| f64::from(l) - base).collect()
+}

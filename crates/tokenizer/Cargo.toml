@@ -20,7 +20,7 @@ serde_json = "1"
 
 [dev-dependencies]
 # The synthetic model files of the chat-template and template tests.
-ares-model = { path = "../model" }
+ares-testing = { path = "../testing" }
 
 [[example]]
 name = "draft_vocab"

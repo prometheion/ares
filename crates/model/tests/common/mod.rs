@@ -19,11 +19,13 @@ pub mod gpu;
 pub mod helpers;
 pub mod model;
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::Path;
 
 use ares_gguf::Gguf;
-use ares_model::qwen35::synthetic::{Shape as SyntheticShape, Synthetic};
+use ares_model::qwen35::synthetic::Shape as SyntheticShape;
+use ares_testing::synthetic::qwen35_file;
+#[allow(unused_imports)]
+pub use ares_testing::temp::{ModelFile, TempDir};
 use ares_tokenizer::Tokenizer;
 
 #[allow(unused_imports)]
@@ -36,70 +38,24 @@ pub fn opened(path: impl AsRef<Path>) -> (Gguf, Tokenizer) {
     (gguf, tokenizer)
 }
 
-/// The path to the served synthetic `qwen35` file of this test binary,
-/// written once, with `q4_K` matrices, the byte-level vocabulary and the
-/// printable output head (`Shape::served`).
-pub fn synthetic_qwen35_path() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("ares-model-qwen35-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("served.gguf");
-        Synthetic::new(SyntheticShape::served()).write(&path).unwrap();
-        path
-    })
-    .clone()
+/// A freshly written synthetic served `qwen35` file with `q4_K` matrices, the
+/// byte-level vocabulary and unbiased weights (`Shape::served`), removed when
+/// the guard is dropped.
+pub fn synthetic_qwen35_path() -> ModelFile {
+    qwen35_file(SyntheticShape::served())
 }
 
-/// The path to the served synthetic `qwen35` file with its next-token block
-/// in the file (`Shape::nextn = true`).
-pub fn synthetic_qwen35_nextn_path() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("ares-model-qwen35-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("served-nextn.gguf");
-        let shape = SyntheticShape { nextn: true, ..SyntheticShape::served() };
-        Synthetic::new(shape).write(&path).unwrap();
-        path
-    })
-    .clone()
+/// The served synthetic `qwen35` file with its next-token block in the file
+/// (`Shape::nextn = true`), removed when the guard is dropped.
+pub fn synthetic_qwen35_nextn_path() -> ModelFile {
+    let shape = SyntheticShape { nextn: true, ..SyntheticShape::served() };
+    qwen35_file(shape)
 }
 
 /// A deterministic prompt of `n` token ids for a synthetic `qwen35` model of
 /// `n_vocab` tokens.
 pub fn synthetic_prompt(n: usize, n_vocab: usize, seed: u64) -> Vec<u32> {
     (0..n).map(|i| ((i * 37 + seed as usize * 11 + 5) % n_vocab) as u32).collect()
-}
-
-/// A fresh directory under the system temp dir, removed when dropped.
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn new(tag: &str) -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("ares-model-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-
-    pub fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 // ---------------------------------------------------------------------------

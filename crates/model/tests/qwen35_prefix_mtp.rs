@@ -259,19 +259,25 @@ struct Setup {
     device: Device,
     config: Config,
     gguf: Gguf,
+    _file: Option<common::ModelFile>,
 }
 
 fn setup() -> Option<Setup> {
     if !common::gpu::enabled() {
         return None;
     }
-    let path = std::env::var_os("ARES_TEST_QWEN38_27B")
-        .map(PathBuf::from)
-        .unwrap_or_else(common::synthetic_qwen35_nextn_path);
+    let (path, file) = match std::env::var_os("ARES_TEST_QWEN38_27B") {
+        Some(path) => (PathBuf::from(path), None),
+        None => {
+            let file = common::synthetic_qwen35_nextn_path();
+            let path = file.path().to_owned();
+            (path, Some(file))
+        }
+    };
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let gguf = Gguf::open(&path).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
-    Some(Setup { device: Device::open(ordinal, Wait::Block).unwrap(), config, gguf })
+    Some(Setup { device: Device::open(ordinal, Wait::Block).unwrap(), config, gguf, _file: file })
 }
 
 /// Only the MTP block, the embedding rows it keeps and the head on the device.

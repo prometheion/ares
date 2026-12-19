@@ -849,7 +849,10 @@ fn a_recurrent_block_of_the_synthetic_model_matches_the_reference() {
                     let out =
                         run_block(&chain, &c, &bw, &x_b, n, &conv_b, &delta_b, StateFormat::F32);
                     let got = gpu.read(&out, n * c.n_embd);
-                    let e_out = rel_l2(&got, &want);
+                    let delta = |v: &[f32]| -> Vec<f32> {
+                        v.iter().zip(&x_in).map(|(a, b)| a - b).collect()
+                    };
+                    let e_out = rel_l2(&delta(&got), &delta(&want));
                     let e_conv = rel_max(
                         &gpu.read(&conv_b, state.conv(layer).unwrap().len()),
                         committed.conv(layer).unwrap(),

@@ -415,6 +415,52 @@ fn a_model_with_the_other_head_layout_matches_too() {
     });
 }
 
+/// The independent implementation against the reference at the served widths
+/// (head 256, rope 64 / [11, 11, 10, 0], state 128, `Q4_K` matrices) and
+/// without the printable head's bias. The device tests run the same shape
+/// against the reference; this holds the reference itself to a literal CPU
+/// implementation of the architecture.
+#[test]
+fn the_served_dimensions_match_the_independent_implementation() {
+    let mut synth = Synth::new(Spec { printable_output: false, ..Spec::served() });
+    let dir = TempDir::new("served-reference");
+    let path = dir.file("served.gguf", &synth.bytes());
+    let gguf = Gguf::open(&path).unwrap();
+    // The independent implementation reads the values the file carries, after
+    // its `Q4_K` blocks are decoded, not the generator's pre-quantization
+    // values.
+    for tensor in &mut synth.tensors {
+        if tensor.ty == GgmlType::F32 {
+            continue;
+        }
+        let info = gguf.tensor(&tensor.name).unwrap();
+        let mut decoded = vec![0.0f32; tensor.values.len()];
+        ares_quant::dequantize(info.ty, gguf.data(info), &mut decoded).unwrap();
+        tensor.values = decoded;
+    }
+    let prompt = common::synthetic_prompt(8, synth.shape.n_vocab, 3);
+    let expected = naive(&synth, &prompt);
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let mut state = SequenceState::new(&c);
+    let window = reference.forward(&mut state, &prompt, LogitRows::All).unwrap();
+    let mut worst = 0.0f64;
+    for (block, hidden) in expected.hidden.iter().enumerate().take(c.n_layer) {
+        for (row, want) in hidden.iter().enumerate().take(prompt.len()) {
+            let err = max_relative(window.hidden_row(block, row), want);
+            worst = worst.max(err);
+            assert!(err < 2e-5, "served block {block} row {row}: relative error {err:e}");
+        }
+    }
+    for (row, want) in expected.logits.iter().enumerate().take(prompt.len()) {
+        let err = max_relative(window.logits_of(row).unwrap(), want);
+        worst = worst.max(err);
+        assert!(err < 2e-5, "served logits of row {row}: relative error {err:e}");
+    }
+    eprintln!("served: worst relative difference to the independent implementation {worst:e}");
+}
+
 /// The same weights and prompt were run by llama.cpp-native (f8f346786) on the
 /// CPU with `-fa off -ctk f32 -ctv f32`, which keeps every activation in f32
 /// (`tools/capture/README.md`, "The made-up model"). The values below are what

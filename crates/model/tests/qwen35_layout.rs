@@ -29,7 +29,7 @@ use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_quant::act;
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{download, gpu, upload};
-use common::helpers::{argmax, argmax_lead, env_path, rel_l2};
+use common::helpers::{argmax, argmax_lead, env_path, log_softmax, rel_l2};
 
 mod common;
 
@@ -464,8 +464,8 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
         );
         match layouts {
             Layouts::File => assert_eq!(report.matrices[1], 0),
-            // The embedding table lies in host memory, and the tied head, which
-            // is the same tensor, is a head like any other.
+            // The embedding table lies in host memory, and the served shape's
+            // untied head is a head like any other.
             Layouts::Device => assert_eq!(report.matrices[0], 0),
             Layouts::Measured { .. } => {}
         }
@@ -501,7 +501,9 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
                         .unwrap();
                 }
                 let got = harness.block(layer, &direct(n, history), &x_in).unwrap();
-                let e = rel_l2(&got, &want);
+                let delta =
+                    |v: &[f32]| -> Vec<f32> { v.iter().zip(&x_in).map(|(a, b)| a - b).collect() };
+                let e = rel_l2(&delta(&got), &delta(&want));
                 if c.is_attention(layer) {
                     worst_a = worst_a.max(e);
                 } else {
@@ -511,10 +513,11 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
             eprintln!("ERR block {name} n={n}: recurrent {worst_r:.2e} attention {worst_a:.2e}");
             // The limits of `qwen35_device.rs`: exact products, or 8-bit
             // activations. K and V are q8 here, which an attention block
-            // carries in either case.
+            // carries in either case. The block's delta is compared, not
+            // x_in plus it.
             let limit = match (layouts, precision) {
-                (Layouts::Device, _) | (_, Precision::Exact) => 5e-3,
-                _ => 5e-2,
+                (Layouts::Device, _) | (_, Precision::Exact) => 1e-2,
+                _ => 1e-1,
             };
             assert!(worst_r < limit, "{name} n={n}: recurrent block {worst_r}");
             assert!(worst_a < 5e-2, "{name} n={n}: attention block {worst_a}");
@@ -546,13 +549,14 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
                 512,
             )
             .unwrap();
-            let (mut picks, mut got_last) = (Vec::new(), Vec::new());
+            let (mut picks, mut got_rows, mut got_last) = (Vec::new(), Vec::new(), Vec::new());
             for (chunk, tokens) in ids.chunks(16).enumerate() {
                 let rows: Vec<u32> = (0..tokens.len() as u32).collect();
                 let logits =
                     harness.step(&direct(tokens.len(), chunk * 16), tokens, &rows).unwrap();
                 let vocab = logits.len() / tokens.len();
                 picks.extend(logits.chunks_exact(vocab).map(argmax));
+                got_rows.extend(logits.chunks_exact(vocab).map(<[f32]>::to_vec));
                 got_last = logits[logits.len() - vocab..].to_vec();
             }
             let agree = picks.iter().zip(&want).filter(|(p, w)| **p == w.0).count();
@@ -567,9 +571,22 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
                  margin {widest_miss:.3}); last row's logits {:.2e} from the reference",
                 rel_l2(&got_last, &last)
             );
+            for (r, (pick, row)) in picks.iter().zip(&got_rows).enumerate() {
+                let want_row = window.logits_of(r).unwrap();
+                let want_lp = log_softmax(want_row);
+                let got_lp = log_softmax(row);
+                let best =
+                    (0..want_lp.len()).max_by(|&a, &b| want_lp[a].total_cmp(&want_lp[b])).unwrap();
+                let gap = want_lp[best] - want_lp[*pick as usize];
+                let diff = (got_lp[*pick as usize] - want_lp[*pick as usize]).abs();
+                assert!(
+                    gap <= 0.5 && diff <= 0.5,
+                    "{language} {name} {precision:?}: row {r}: pick {pick} against best {best}: gap {gap:.3}, logprob difference {diff:.3} (reference best {})",
+                    want[r].0
+                );
+            }
             totals[p].0 += agree;
             totals[p].1 += n;
-            assert!(agree * 100 >= n * 90, "{language} {name}: top-1 {agree}/{n}");
         }
     }
     for ((name, ..), (agree, n)) in policies.iter().zip(totals) {

@@ -67,6 +67,8 @@ struct Said {
     prompt_tokens: u64,
     cached_tokens: u64,
     first_ms: f64,
+    /// The log-probability of every token of the reply, in order.
+    logprobs: Vec<f64>,
 }
 
 /// The most probable continuation of `prompt` by `model`, `max_tokens` long
@@ -78,16 +80,36 @@ fn complete(server: &Client, model: &str, prompt: &str, max_tokens: u32) -> Said
         "max_tokens": max_tokens,
         "temperature": 0,
         "stop": ["\n"],
+        "logprobs": 1,
     });
     let reply = server.post("/v1/completions", &body);
     assert_eq!(reply.status, 200, "{}", reply.body);
     let reply = reply.json();
     let usage = &reply["usage"];
+    let logprobs = reply["choices"][0]["logprobs"]["token_logprobs"]
+        .as_array()
+        .expect("the token log-probabilities")
+        .iter()
+        .map(|v| v.as_f64().expect("a log-probability"))
+        .collect();
     Said {
         text: reply["choices"][0]["text"].as_str().expect("a text").to_owned(),
         prompt_tokens: usage["prompt_tokens"].as_u64().expect("prompt tokens"),
         cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
         first_ms: reply["timings"]["prompt_ms"].as_f64().unwrap_or(f64::NAN),
+        logprobs,
+    }
+}
+
+/// Checks that two replies to the same prompt have the same token
+/// log-probabilities, up to the server's rounding (fast products differ a
+/// little with the size of a step); a cache that restored the wrong state
+/// moves them much more.
+#[track_caller]
+fn assert_same(what: &str, got: &Said, want: &Said) {
+    assert_eq!(got.logprobs.len(), want.logprobs.len(), "{what}");
+    for (i, (a, b)) in got.logprobs.iter().zip(&want.logprobs).enumerate() {
+        assert!((a - b).abs() <= 5e-2, "{what}: token {i}: log-probability {a} against {b}");
     }
 }
 
@@ -130,13 +152,23 @@ fn args(model: &Path, rest: &[&str]) -> Vec<String> {
     args
 }
 
-/// The two turns of a conversation over `seed`'s facts: the first prompt,
-/// and the second, which goes on from the first reply.
-fn turns(server: &Client, model: &str, seed: u64, lines: u32) -> (String, Said, String, Said) {
+fn turns(
+    server: &Client,
+    model: &str,
+    seed: u64,
+    lines: u32,
+    check_codes: bool,
+) -> (String, Said, String, Said) {
     let first = format!("{}{}", facts(seed, lines), question(7));
     let one = complete(server, model, &first, 12);
+    if check_codes {
+        assert!(one.text.contains(&code_of(seed, 7).to_string()), "{one:?}");
+    }
     let second = format!("{first}{}\n{}", one.text, question(lines - 3));
     let two = complete(server, model, &second, 12);
+    if check_codes {
+        assert!(two.text.contains(&code_of(seed, lines - 3).to_string()), "{two:?}");
+    }
     (first, one, second, two)
 }
 
@@ -156,7 +188,13 @@ fn name_of(model: &Path) -> String {
 /// writes it, and the second turn resumes from the drive with the reply of
 /// the first run; then other conversations take the pages of the pool, and
 /// the first one comes back from RAM, still without a write.
-fn resumes_after_a_restart_and_after_eviction(model: &Path, flags: &[&str], tag: &str, at: u16) {
+fn resumes_after_a_restart_and_after_eviction(
+    model: &Path,
+    flags: &[&str],
+    tag: &str,
+    at: u16,
+    check_codes: bool,
+) {
     let dir = scratch(tag);
     let cache = dir.display().to_string();
     let name = name_of(model);
@@ -165,15 +203,15 @@ fn resumes_after_a_restart_and_after_eviction(model: &Path, flags: &[&str], tag:
 
     // What a server without the store says: the reference for every reply.
     let plain = serve(&args(model, flags), port(at));
-    let (_, _, second, reference) = turns(&plain, &name, 1, lines);
+    let (_, _, second, reference) = turns(&plain, &name, 1, lines, check_codes);
     assert_eq!(plain.metric("cache_ssd_pages_written_total"), 0);
     plain.stop();
 
     let server = serve(&args(model, &with_cache), port(at));
-    let (_, one, _, two) = turns(&server, &name, 1, lines);
+    let (_, one, _, two) = turns(&server, &name, 1, lines, check_codes);
     assert_eq!(one.cached_tokens, 0);
     assert!(two.cached_tokens > 2048, "the second turn starts from the first: {two:?}");
-    assert_eq!(two.text, reference.text);
+    assert_same("the second turn with and without the store", &two, &reference);
     // Nothing is written while the devices and RAM hold the conversation.
     assert_eq!(settled(&server), 0);
     assert_eq!(server.metric("cache_ssd_written_bytes_total"), 0);
@@ -190,7 +228,7 @@ fn resumes_after_a_restart_and_after_eviction(model: &Path, flags: &[&str], tag:
     let began = Instant::now();
     let again = complete(&server, &name, &second, 12);
     let took = began.elapsed();
-    assert_eq!(again.text, reference.text, "the reply after a restart");
+    assert_same("the reply after a restart", &again, &reference);
     assert!(again.cached_tokens > 2048, "{again:?}");
     let read = server.metric("cache_ssd_pages_read_total");
     assert!(read > 0 && server.metric("cache_ssd_checkpoints_read_total") >= 1);
@@ -205,11 +243,11 @@ fn resumes_after_a_restart_and_after_eviction(model: &Path, flags: &[&str], tag:
     // Other conversations until the pool has given up the first one's pages,
     // which RAM keeps: they come back from there, and nothing is written.
     for seed in 2..6 {
-        turns(&server, &name, seed, lines);
+        turns(&server, &name, seed, lines, check_codes);
     }
     let before = server.metric("cache_ram_pages_read_total");
     let back = complete(&server, &name, &second, 12);
-    assert_eq!(back.text, reference.text, "the reply after eviction");
+    assert_same("the reply after eviction", &back, &reference);
     assert!(back.cached_tokens > 2048, "{back:?}");
     let read = server.metric("cache_ram_pages_read_total") - before;
     assert!(read > 0, "the pages came back from RAM: {:#?}", server.logged());
@@ -225,7 +263,7 @@ fn a_conversation_resumes_from_ssd_after_a_restart_and_after_eviction() {
     let device = test_device().to_string();
     // A context that holds two of the conversations and not five.
     let flags = ["--devices", &device, "--context", "10240", "--parallel", "2"];
-    resumes_after_a_restart_and_after_eviction(&small, &flags, "cache-small", 0);
+    resumes_after_a_restart_and_after_eviction(&small, &flags, "cache-small", 0, false);
 }
 
 #[test]
@@ -240,7 +278,7 @@ fn the_next_turn_after_a_restart_resumes_after_the_last_reply() {
     // whose end state is saved with a record that comes only because the
     // engine runs it as it ends (#81).
     let server = serve(&args(&small, &flags), port(4));
-    let (_, _, second, two) = turns(&server, &name, 9, lines());
+    let (_, _, second, two) = turns(&server, &name, 9, lines(), false);
     let began = Instant::now();
     server.stop();
     eprintln!("the stop took {:.2?}", began.elapsed());
@@ -277,7 +315,7 @@ fn pages_in_two_forms_on_two_devices_resume_from_ssd() {
         "--kv",
         "q5",
     ];
-    resumes_after_a_restart_and_after_eviction(&model, &flags, "cache-two-forms", 1);
+    resumes_after_a_restart_and_after_eviction(&model, &flags, "cache-two-forms", 1, true);
 }
 
 #[test]
@@ -295,7 +333,7 @@ fn a_model_that_was_unloaded_resumes_from_ssd_when_it_is_loaded_again() {
     std::fs::write(&ini, text).unwrap();
     let preset = ["--models-preset".to_owned(), ini.display().to_string()];
     let mut server = serve(&preset, port(2));
-    let (_, _, second, two) = turns(&server, "talker", 1, lines());
+    let (_, _, second, two) = turns(&server, "talker", 1, lines(), false);
     assert!(two.cached_tokens > 2048, "{two:?}");
 
     // Idle for its time, the model is unloaded, and its caches with it.
@@ -303,7 +341,7 @@ fn a_model_that_was_unloaded_resumes_from_ssd_when_it_is_loaded_again() {
 
     // The next request loads it again; the conversation comes from the drive.
     let again = complete(&server, "talker", &second, 12);
-    assert_eq!(again.text, two.text, "the reply after an unload and a reload");
+    assert_same("the reply after an unload and a reload", &again, &two);
     assert!(again.cached_tokens > 2048, "{again:?}");
     let log = server.stop();
     let stores = log.iter().filter(|line| line.contains("prompt cache on SSD")).count();

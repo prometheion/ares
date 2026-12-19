@@ -98,8 +98,8 @@ impl Default for Shape {
 
 impl Shape {
     /// The default shape with a byte-level vocabulary and Qwen3.5's chat
-    /// template, sized for a server: 288 tokens (the 256 bytes, the 14 tokens
-    /// of the template and 18 spare control tokens) and a context of 262 144
+    /// template, sized for a server: 288 tokens (the 256 bytes, the 18 tokens
+    /// of the template and 14 spare control tokens) and a context of 262 144
     /// tokens, as the real qwen35 files say.
     pub fn byte_vocab() -> Self {
         Self { n_vocab: 288, n_ctx: 262_144, byte_vocab: true, ..Self::default() }
@@ -111,12 +111,14 @@ impl Shape {
         byte_vocab_len(QWEN35_SPECIAL_TOKENS)
     }
 
-    /// The served shape the server tests run on: [`Shape::byte_vocab`] at
-    /// widths every row of a `Q4_K` matrix holds (embedding 256, feed-forward
-    /// 512, query and value widths 256, a head of 64 and recurrent state 64),
-    /// with its matrices in `Q4_K` as the real qwen35 files are in K-quants. About
-    /// 3 MiB: small enough to load in a test, and through the same weight
-    /// kernels and log lines as a real model.
+    /// The served shape the numerical tests and the self-check run on:
+    /// [`Shape::byte_vocab`] at widths every row of a `Q4_K` matrix holds
+    /// (embedding 256, feed-forward 512, query and value widths 256, a head of
+    /// 64 and recurrent state 128), with its matrices in `Q4_K` as the real
+    /// qwen35 files are in K-quants. About 3 MiB: small enough to load in a
+    /// test, and through the same weight kernels and log lines as a real model.
+    /// The weights are unbiased, so its output depends on every block and on
+    /// the prompt.
     pub fn served() -> Self {
         Self {
             n_embd: 256,
@@ -130,9 +132,17 @@ impl Shape {
             v_heads: 6,
             state: 128,
             matrix_type: GgmlType::Q4_K,
-            printable_output: true,
+            printable_output: false,
             ..Self::byte_vocab()
         }
+    }
+
+    /// The served shape with the printable output head for server suites that
+    /// need readable text to stop, stream and compare. Numeric tests and the
+    /// self-check use [`Shape::served`] instead: the head flattens the model's
+    /// dependence on the prompt and on the blocks.
+    pub fn served_printable() -> Self {
+        Self { printable_output: true, ..Self::served() }
     }
 
     pub fn is_attention(&self, layer: usize) -> bool {

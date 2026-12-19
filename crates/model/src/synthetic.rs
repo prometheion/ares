@@ -5,7 +5,7 @@
 //!
 //! Each architecture has its generator under its own module:
 //!
-//! - [`qwen35`] (`crates/model/src/qwen35/synthetic`): dense recurrent and
+//! - [`qwen35`] (`crates/testing/src/synthetic/qwen35`, re-exported here): dense recurrent and
 //!   attention models, in memory, with optional next-token-prediction block,
 //!   tied or untied head and a byte-level vocabulary with Qwen3.5's chat
 //!   template;
@@ -18,7 +18,7 @@
 //! machine. A file carries the metadata its loader checks and, when byte-level
 //! vocabulary mode is on, the tokenizer keys a served file needs.
 
-pub mod vocab;
+pub use ares_testing::synthetic::vocab;
 
 pub use crate::qwen3vl::synthetic as qwen3vl;
 pub use crate::qwen4exp::synthetic as qwen4exp;

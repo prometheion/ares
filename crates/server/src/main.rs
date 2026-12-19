@@ -206,12 +206,21 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
-    let code = match ares_server::selfcheck::run(&check).await {
-        Ok(report) if report.result == "failed" => 1,
-        Ok(_) => 0,
-        Err(message) => {
-            tracing::error!("self-check: {message}");
-            eprintln!("error: {message}");
+    // A signal drops the check's future, and the guard of its synthetic model
+    // removes the temporary directory on the way out.
+    let mut signals = Signals::install();
+    let code = tokio::select! {
+        result = ares_server::selfcheck::run(&check) => match result {
+            Ok(report) if report.result == "failed" => 1,
+            Ok(_) => 0,
+            Err(message) => {
+                tracing::error!("self-check: {message}");
+                eprintln!("error: {message}");
+                1
+            }
+        },
+        () = signals.next() => {
+            tracing::info!("self-check: interrupted");
             1
         }
     };

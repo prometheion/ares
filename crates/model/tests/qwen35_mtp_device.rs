@@ -276,16 +276,34 @@ fn the_mtp_block_on_the_device_drafts_what_the_reference_drafts() {
 }
 
 fn mtp_block_on<D: TestDevice>() {
-    let real = env_path("ARES_TEST_QWEN38_27B").zip(env_path("ARES_TEST_QWEN35_CAPTURE27"));
-    let (model, capture) =
-        real.unwrap_or_else(|| (common::synthetic_qwen35_nextn_path(), PathBuf::new()));
-    let capture = (!capture.as_os_str().is_empty()).then_some(capture);
-    let fork = std::env::var_os("ARES_TEST_QWEN35_MTP_CAPTURE").map(PathBuf::from);
+    let (model_path, _synthetic_file, capture) = match (
+        std::env::var_os("ARES_TEST_QWEN38_27B").map(PathBuf::from),
+        env_path("ARES_TEST_QWEN35_CAPTURE27"),
+    ) {
+        (Some(model), Some(capture)) => (model, None, Some(capture)),
+        (None, None) => {
+            let file = common::synthetic_qwen35_nextn_path();
+            let path = file.path().to_owned();
+            (path, Some(file), None)
+        }
+        _ => {
+            eprintln!(
+                "skipped: set both ARES_TEST_QWEN38_27B and ARES_TEST_QWEN35_CAPTURE27 for \
+                     the real 27B, or neither for the synthetic model"
+            );
+            return;
+        }
+    };
+    let model = model_path.as_path();
+    // The fork's capture belongs to the real 27B's hidden states.
+    let fork = capture
+        .as_ref()
+        .and_then(|_| std::env::var_os("ARES_TEST_QWEN35_MTP_CAPTURE").map(PathBuf::from));
     let vocabulary =
         std::env::var_os("ARES_TEST_DRAFT_VOCAB").map(|p| read_vocabulary(Path::new(&p)));
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
 
-    let gguf = Gguf::open(&model).unwrap();
+    let gguf = Gguf::open(model).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);

@@ -178,8 +178,12 @@ fn small_email(id: u64) -> DecisionRequest {
 /// The labels of the synthetic byte-level vocabulary: the bytes of `A`..`Z`,
 /// the special tokens `yes` and `no`, and the bytes of `0`..`9`.
 fn synthetic_labels() -> Labels {
+    use ares_model::synthetic::vocab::qwen35_special_id;
     let mut singles: Vec<u32> = (b'A'..=b'Z').map(u32::from).collect();
-    singles.extend([270, 271]);
+    singles.extend([
+        qwen35_special_id("yes").expect("the template's yes token"),
+        qwen35_special_id("no").expect("the template's no token"),
+    ]);
     singles.extend((b'0'..=b'9').map(u32::from));
     Labels { singles, pairs: Vec::new() }
 }
@@ -345,13 +349,16 @@ fn the_synthetic_model_decides_as_the_reference_reads_each_question_alone() {
         let read: Vec<f32> = rendered.tokens.iter().map(|t| logits[*t as usize]).collect();
         let want = question.answer(&read).unwrap();
         let (got, wanted) = (probabilities(&answer.verdict), probabilities(&want.verdict));
+        // The synthetic model's labels are spread, so a wrong fork moves the
+        // probabilities well past the tolerance.
+        let spread = wanted.iter().copied().fold(f64::MIN, f64::max)
+            - wanted.iter().copied().fold(f64::MAX, f64::min);
+        assert!(spread > 1e-3, "question {}: flat probabilities {wanted:?}", question.id);
         let diff = got.iter().zip(&wanted).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
         worst = worst.max(diff);
-        assert!(diff < 0.03, "question {}: {got:?} against {wanted:?}", question.id);
+        assert!(diff < 0.01, "question {}: {got:?} against {wanted:?}", question.id);
     }
     eprintln!("RES synthetic decisions: largest probability difference {worst:.4}");
-    let checked = against_greedy(&runtime, &labels, &request, &result);
-    assert_eq!(checked, 0, "the synthetic model's greedy pick is not a label");
     eprintln!("RES counters: {:?}", runtime.snapshot().unwrap().counters);
 }
 

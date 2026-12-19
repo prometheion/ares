@@ -22,7 +22,7 @@
 //! (`same_up_to_a_near_tie`), unless its tokens follow with a wide margin.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitStatus;
 use std::thread;
 use std::time::Duration;
@@ -30,15 +30,15 @@ use std::time::Duration;
 use common::process::{
     Client, ENGLISH, GERMAN, LIMIT, Server, ares, eventually, same_up_to_a_near_tie, serve,
 };
-use common::small_model_file;
 use common::socket::{Reply, read_events, streamed_text};
+use common::{content_model_file, small_model_file};
 use serde_json::{Value, json};
 
 mod common;
 
 /// The synthetic byte-level qwen35 model of the tests; or `None` (and a note)
 /// when the tests do not run on GPUs.
-fn model() -> Option<PathBuf> {
+fn model() -> Option<common::ModelFile> {
     small_model_file()
 }
 
@@ -51,7 +51,8 @@ fn port(offset: u16) -> u16 {
 /// log names what the weight kernels were measured to be on the device.
 #[test]
 fn the_basics_of_a_server_work_with_a_real_model() {
-    let Some(model) = model() else { return };
+    let Some(model) = content_model_file() else { return };
+    let real = model.is_real();
     let mut server = serve(&model, port(5), &[]);
     let device = format!("device {}: the tensor cores add f16 products", common::test_device());
     eventually("the line of the products", || server.logged().iter().any(|l| l.contains(&device)));
@@ -131,8 +132,12 @@ fn the_basics_of_a_server_work_with_a_real_model() {
     assert!(["max_tokens", "end_turn"].contains(&rest["stop_reason"].as_str().unwrap()), "{rest}");
     let rest = rest["content"][0]["text"].as_str().unwrap_or_default().to_owned();
     // The template lays the turn out as its own, so the reply need not be the
-    // free one's; it goes on.
+    // free one's; it goes on, and does not begin the answer again on a real
+    // model.
     assert!(!rest.trim().is_empty(), "{start:?} then {rest:?}");
+    if real {
+        assert!(!rest.trim_start().starts_with(&start), "{start:?} then {rest:?}");
+    }
     server.stop();
 }
 
@@ -214,7 +219,8 @@ fn a_chat_gives_the_same_text_streamed_and_plain_for_the_same_seed() {
 
 #[test]
 fn completions_stop_strings_and_token_limits_end_a_text_where_they_should() {
-    let Some(model) = model() else { return };
+    let Some(model) = content_model_file() else { return };
+    let real = model.is_real();
     let server = serve(&model, port(1), &[]);
     let complete = |extra: Value| {
         let mut body = json!({
@@ -235,7 +241,11 @@ fn completions_stop_strings_and_token_limits_end_a_text_where_they_should() {
     let text = whole["choices"][0]["text"].as_str().unwrap();
     assert_eq!(whole["usage"]["completion_tokens"], 32);
     assert_eq!(whole["choices"][0]["finish_reason"], "length");
-    assert!(!text.is_empty(), "a reply with text: {text:?}");
+    if real {
+        assert!(text.contains('7'), "the model goes on counting: {text:?}");
+    } else {
+        assert!(!text.is_empty(), "a reply with text: {text:?}");
+    }
 
     // Fewer tokens are the start of the same text.
     let short = complete(json!({"max_tokens": 5}));
@@ -316,19 +326,40 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
     let Some(model) = model() else { return };
     let process = serve(&model, port(3), &["--parallel", "2"]);
     let server: &Client = &process;
+    let logprobs = |chunks: &[Value]| -> Vec<(u32, f64)> {
+        chunks
+            .iter()
+            .flat_map(|chunk| {
+                chunk["choices"][0]["logprobs"]["content"].as_array().cloned().unwrap_or_default()
+            })
+            .map(|token| {
+                (
+                    token["id"].as_u64().expect("a token id") as u32,
+                    token["logprob"].as_f64().expect("a log-probability"),
+                )
+            })
+            .collect()
+    };
     let ask = |question: &str, seed: u64| {
-        let extra = json!({"max_tokens": 160, "temperature": 0.7, "seed": seed, "stream": true});
+        let extra = json!({
+            "max_tokens": 160,
+            "temperature": 0.7,
+            "seed": seed,
+            "stream": true,
+            "logprobs": true,
+        });
         let reply = server.post("/v1/chat/completions", &server.chat(question, extra));
         assert_eq!(reply.status, 200, "{}", reply.body);
         let (chunks, done) = reply.events();
         assert!(done);
         let finish = chunks.last().unwrap()["choices"][0]["finish_reason"].clone();
-        (streamed_text(&chunks), finish, chunks.last().unwrap()["timings"].clone())
+        let logprobs = logprobs(&chunks);
+        (streamed_text(&chunks), finish, chunks.last().unwrap()["timings"].clone(), logprobs)
     };
 
     // Alone, one after the other.
-    let (german, _, alone) = ask(GERMAN, 1);
-    let (english, _, _) = ask(ENGLISH, 2);
+    let (german, _, alone, german_logprobs) = ask(GERMAN, 1);
+    let (english, _, _, english_logprobs) = ask(ENGLISH, 2);
     assert!(alone["draft_n"].as_u64().is_some(), "{alone}");
 
     // Together.
@@ -343,7 +374,20 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
     });
     assert_eq!(most.into_inner(), 2, "both sequences were in the engine at the same time");
     // Alone, a request read all of its prompt but the template's start; next to
-    // the other one it reads the last token, the rest from the cache.
+    // the other one it reads the last token, the rest from the cache. The
+    // log-probabilities say the same, not only the (flattened) text.
+    let check = |what: &str, got: &[(u32, f64)], want: &[(u32, f64)]| {
+        assert_eq!(got.len(), want.len(), "{what}: token counts");
+        for (i, ((_, gl), (_, wl))) in got.iter().zip(want).enumerate() {
+            // A near tie may pick another token, with the same log-probability.
+            assert!(
+                (gl - wl).abs() <= 1e-1,
+                "{what}: token {i}: log-probability {gl} against {wl}"
+            );
+        }
+    };
+    check("German next to another request", &german_together.3, &german_logprobs);
+    check("English next to another request", &english_together.3, &english_logprobs);
     same_up_to_a_near_tie("German next to another request", &german_together.0, &german, 24);
     same_up_to_a_near_tie("English next to another request", &english_together.0, &english, 24);
     assert_ne!(german_together.0, english_together.0, "each its own text");
@@ -541,7 +585,7 @@ fn a_signal_lets_a_running_request_finish_and_then_stops_in_order() {
 fn a_second_signal_ends_a_running_request_and_still_stops_in_order() {
     let Some(model) = model() else { return };
     let mut server = serve(&model, port(6), &[]);
-    // No token limit: this request does not end by itself in time.
+    // A long limit: this request does not end by itself in time during the test.
     let body = server.chat(
         "Write a very long story about a river.",
         json!({"stream": true, "max_tokens": 8000, "reasoning_loop_tokens": 0}),
@@ -611,17 +655,24 @@ fn passage(sentences: usize) -> String {
 /// Two turns of a conversation on `server`: the first message to copy a text,
 /// then its answer and a second message. Returns the usage, the timings and
 /// the answer of each turn.
-fn two_turns(server: &Client) -> [(Value, Value, String); 2] {
+fn two_turns(server: &Client) -> [(Value, Value, String, Vec<f64>); 2] {
     let first = format!("{}\n\nCopy the text above word for word.", passage(60));
     let ask = |messages: Value| {
         let body = json!({
             "model": server.model, "messages": messages, "max_tokens": 48, "temperature": 0,
+            "logprobs": true,
         });
         let reply = server.post("/v1/chat/completions", &body);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let reply = reply.json();
         let text = reply["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
-        (reply["usage"].clone(), reply["timings"].clone(), text)
+        let logprobs: Vec<f64> = reply["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .expect("the token log-probabilities")
+            .iter()
+            .map(|token| token["logprob"].as_f64().expect("a log-probability"))
+            .collect();
+        (reply["usage"].clone(), reply["timings"].clone(), text, logprobs)
     };
     let one = ask(json!([{"role": "user", "content": first}]));
     let two = ask(json!([
@@ -634,9 +685,10 @@ fn two_turns(server: &Client) -> [(Value, Value, String); 2] {
 
 #[test]
 fn a_second_turn_starts_from_what_the_first_turn_computed_and_says_so() {
-    let Some(model) = model() else { return };
+    let Some(model) = content_model_file() else { return };
+    let real = model.is_real();
     let mut server = serve(&model, port(7), &["--chat-var", "enable_thinking=false"]);
-    let [(usage, timings, answer), (usage2, timings2, answer2)] = two_turns(&server);
+    let [(usage, timings, answer, _), (usage2, timings2, answer2, _)] = two_turns(&server);
 
     // The first turn computes its whole prompt.
     let prompt = usage["prompt_tokens"].as_u64().unwrap();
@@ -656,7 +708,11 @@ fn a_second_turn_starts_from_what_the_first_turn_computed_and_says_so() {
         "RES second turn: {prompt2} prompt tokens, {cached} from the cache, {} computed",
         prompt2 - cached
     );
-    assert!(!answer.is_empty(), "an answer: {answer:?}");
+    if real {
+        assert!(answer.contains("harbour master"), "a copy of the text: {answer:?}");
+    } else {
+        assert!(!answer.is_empty(), "an answer: {answer:?}");
+    }
     assert!(answer2.chars().count() > 10, "an answer: {answer2:?}");
 
     // The counters say the same.
@@ -675,7 +731,7 @@ fn a_second_turn_starts_from_what_the_first_turn_computed_and_says_so() {
 /// which it refuses: its exit status and what it said. The port is named so
 /// that a server that starts after all takes no other, and such a server is
 /// killed.
-fn refused_ram(model: &PathBuf, port: u16, flags: &[&str], ram: &str) -> (ExitStatus, String) {
+fn refused_ram(model: &Path, port: u16, flags: &[&str], ram: &str) -> (ExitStatus, String) {
     let device = common::test_device().to_string();
     let mut command = ares();
     command
@@ -736,8 +792,11 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
     let mut few = Vec::from(flags);
     few.extend(["--ram", &required]);
     let mut without = serve(&model, port(8), &few);
+    // `--ram` on one model is the server's limit, and the plan names it as
+    // the server's beside what the model locks.
     assert!(
         without.logged().iter().any(|l| l.contains("plan: RAM")
+            && l.contains("of the server's limit")
             && l.contains("for the token embedding table")
             && l.contains("room for 2")
             && l.contains("two checkpoint places")),
@@ -757,13 +816,23 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
     );
     assert!(without.metric("checkpoints_saved_total") >= 1, "checkpoints are taken in the place");
     assert!(without.metric("checkpoint_ram_bytes") > 0, "the place holds one");
-    assert_eq!(without_second.2, with_second.2, "the second answer, with and without checkpoints");
+    assert_eq!(
+        without_second.3.len(),
+        with_second.3.len(),
+        "the second answer's token count, with and without checkpoints"
+    );
+    for (i, (a, b)) in without_second.3.iter().zip(&with_second.3).enumerate() {
+        assert!(
+            (a - b).abs() <= 5e-2,
+            "the second answer's log-probabilities, token {i}: {a} against {b}"
+        );
+    }
     without.stop();
 }
 
 /// The server run with `flags` on the small model, which is refused before
 /// any device is touched: its exit status and what it said.
-fn refused(model: &PathBuf, flags: &[&str]) -> (ExitStatus, String) {
+fn refused(model: &Path, flags: &[&str]) -> (ExitStatus, String) {
     let output = ares().arg("--model").arg(model).args(flags).output().unwrap();
     (output.status, String::from_utf8_lossy(&output.stderr).into_owned())
 }

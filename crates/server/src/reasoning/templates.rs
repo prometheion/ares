@@ -17,8 +17,6 @@
 //! `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B, first part); a test says so and passes
 //! when the file it needs is not named.
 
-use std::path::PathBuf;
-
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
@@ -54,39 +52,21 @@ pub(crate) fn streamed(tokenizer: &Tokenizer, ids: &[u32]) -> Vec<String> {
 const SYNTHETIC: &str = "synthetic qwen35";
 
 fn rig(variable: &str, name: &'static str) -> Option<Rig> {
-    let path = if variable == SYNTHETIC {
-        synthetic_qwen35_path()
+    let tokenizer = if variable == SYNTHETIC {
+        let file = ares_testing::synthetic::qwen35_file(
+            ares_model::qwen35::synthetic::Shape::byte_vocab(),
+        );
+        Tokenizer::from_gguf(&Gguf::open(&*file).unwrap()).unwrap()
     } else {
         match std::env::var_os(variable) {
-            Some(path) => PathBuf::from(path),
+            Some(path) => Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap(),
             None => {
                 eprintln!("skipped: set {variable} to the model file of {name}");
                 return None;
             }
         }
     };
-    let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     Some(Rig { name, tokenizer })
-}
-
-/// The synthetic byte-level `qwen35` file with Qwen3.5's own chat template,
-/// written once into the build's test directory.
-fn synthetic_qwen35_path() -> PathBuf {
-    use std::sync::OnceLock;
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir =
-            std::env::temp_dir().join(format!("ares-reasoning-templates-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("synthetic-qwen35.gguf");
-        ares_model::qwen35::synthetic::Synthetic::new(
-            ares_model::qwen35::synthetic::Shape::byte_vocab(),
-        )
-        .write(&path)
-        .unwrap();
-        path
-    })
-    .clone()
 }
 
 /// What a model says after the prompt, and how it ends.
@@ -454,7 +434,7 @@ fn a_client_that_sends_only_the_content_back_parts_where_the_reasoning_began() {
 #[test]
 fn the_template_of_qwen35_never_repeats_the_thinking_of_an_earlier_turn() {
     let Some(rig) = rig(SYNTHETIC, "synthetic qwen35") else { return };
-    let thinking_tokens = rig.tokens("<\u{74}hink>\n").len();
+    let thinking_tokens = rig.tokens("<think>\n").len();
     for say in [
         stops("The user asks for a sum.\n2 and 2 are 4.\n</think>\n\nThe answer is 4."),
         stops("\n</think>\n\nThe answer is 4."),

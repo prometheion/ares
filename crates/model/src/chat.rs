@@ -1000,21 +1000,12 @@ mod tests {
         found
     }
 
-    /// The tokenizer of the synthetic byte-level `qwen35` file with Qwen3.5's
-    /// chat template, written once into the temporary directory.
+    /// The tokenizer of a fresh synthetic byte-level `qwen35` file with
+    /// Qwen3.5's chat template; the file is removed after it has been read.
     fn synthetic_qwen35_tokenizer() -> Tokenizer {
-        use std::sync::OnceLock;
-        static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
-        let path = PATH.get_or_init(|| {
-            let dir = std::env::temp_dir()
-                .join(format!("ares-model-chat-synthetic-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("synthetic-qwen35.gguf");
-            let shape = crate::qwen35::synthetic::Shape::byte_vocab();
-            crate::qwen35::synthetic::Synthetic::new(shape).write(&path).unwrap();
-            path
-        });
-        Tokenizer::from_gguf(&ares_gguf::Gguf::open(path).unwrap()).unwrap()
+        let file =
+            ares_testing::synthetic::qwen35_file(crate::qwen35::synthetic::Shape::byte_vocab());
+        Tokenizer::from_gguf(&ares_gguf::Gguf::open(&*file).unwrap()).unwrap()
     }
 
     fn rendered(tokenizer: &Tokenizer, chat: &ChatOptions, prompt: &Prompt) -> String {

@@ -20,7 +20,6 @@
 //! Needs `ARES_TEST_CUDA=1` (CUDA) or `ARES_TEST_VULKAN=1` (Vulkan).
 
 use std::ops::Range;
-use std::path::PathBuf;
 
 use ares_core::Ledger;
 use ares_cuda::{ENTRY_CELLS, Precision, Segment, StepRecord};
@@ -39,7 +38,7 @@ mod common;
 
 const PAGE: u32 = ENTRY_CELLS;
 
-fn model_path() -> Option<PathBuf> {
+fn model_path() -> Option<common::ModelFile> {
     Some(common::synthetic_qwen35_path())
 }
 

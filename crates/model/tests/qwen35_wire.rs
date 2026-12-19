@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use ares_api::{
-    Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling, Usage,
+    Engine, Event, EventSink, GenerateRequest, LogprobRequest, Message, Prompt, RequestId, Role,
+    Sampling, Usage,
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
@@ -35,16 +36,32 @@ struct Answer {
     first: f64,
     /// Seconds from the first text to the end.
     rest: f64,
+    /// `(token, log-probability)` of the emitted tokens, in order.
+    logprobs: Vec<(u32, f32)>,
 }
 
-fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_tokens: u32) -> Answer {
+fn ask(
+    runtime: &Runtime,
+    id: u64,
+    question: &str,
+    mut sampling: Sampling,
+    max_tokens: u32,
+) -> Answer {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Mutex::new((String::new(), None::<Instant>)));
+    let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
+    if sampling.logprobs.is_none() {
+        sampling.logprobs = Some(LogprobRequest { top: 0, after_chain: false });
+    }
     let sink = {
         let state = state.clone();
+        let logprobs = logprobs.clone();
         EventSink::new(move |event| {
             match event {
-                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+                Event::Logprobs(probs) => {
+                    logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                }
+                Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => {
                     let mut state = state.lock().unwrap();
                     state.0.push_str(&piece);
@@ -116,8 +133,15 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
     });
     let (usage, done) = result.unwrap().unwrap();
     let (text, first) = std::mem::take(&mut *state.lock().unwrap());
+    let logprobs = std::mem::take(&mut *logprobs.lock().unwrap());
     let first = first.unwrap_or(done);
-    Answer { text, usage, first: (first - begun).as_secs_f64(), rest: (done - first).as_secs_f64() }
+    Answer {
+        text,
+        usage,
+        first: (first - begun).as_secs_f64(),
+        rest: (done - first).as_secs_f64(),
+        logprobs,
+    }
 }
 
 /// A German text of everyday prose, for a request that writes its prompt
@@ -359,10 +383,10 @@ fn more_requests_than_fit_wait_in_line_and_all_answer() {
         "Spell the word 'engine' letter by letter, then spell it backwards.",
     ];
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
-    let alone: Vec<String> = questions
+    let alone: Vec<Answer> = questions
         .iter()
         .enumerate()
-        .map(|(i, question)| ask(&runtime, 1 + i as u64, question, greedy.clone(), 120).text)
+        .map(|(i, question)| ask(&runtime, 1 + i as u64, question, greedy.clone(), 120))
         .collect();
     let before = runtime.take_snapshot().expect("the engine runs").counters;
     let together: Vec<Answer> = std::thread::scope(|scope| {
@@ -397,17 +421,17 @@ fn more_requests_than_fit_wait_in_line_and_all_answer() {
         "every page is back: free, or held by the prefix cache"
     );
     for (i, (alone, shared)) in alone.iter().zip(&together).enumerate() {
-        let same = alone.chars().zip(shared.text.chars()).take_while(|(a, b)| a == b).count();
         eprintln!(
-            "RES request {i}: {} tokens, {same} of {} characters equal its text alone",
+            "RES request {i}: {} tokens and {} log-probabilities next to the others",
             shared.usage.completion_tokens,
-            alone.chars().count()
+            shared.logprobs.len()
         );
         assert!(shared.usage.completion_tokens > 0, "request {i} wrote nothing");
-        assert!(
-            same >= 40.min(alone.chars().count()),
-            "request {i} says something else next to the others: {:?}",
-            shared.text
+        crate::common::helpers::assert_logprobs_close(
+            &format!("request {i} next to the others"),
+            &shared.logprobs,
+            &alone.logprobs,
+            5e-2,
         );
     }
     runtime.shutdown();

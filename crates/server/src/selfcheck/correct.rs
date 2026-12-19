@@ -219,6 +219,88 @@ mod tests {
         assert!(judged.failure.is_some());
     }
 
+    fn greedy(path: &Path, prompt: &[u32], n: usize) -> Reply {
+        use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
+        let gguf = ares_gguf::Gguf::open(path).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let reference = Reference::new(&config, &weights);
+        let mut state = SequenceState::new(&config);
+        let mut window = reference.forward(&mut state, prompt, LogitRows::Last).unwrap();
+        let mut row = prompt.len() - 1;
+        let mut tokens = Vec::new();
+        let mut logprobs = Vec::new();
+        for _ in 0..n {
+            let want = log_softmax(window.logits_of(row).unwrap());
+            let best = (0..want.len()).max_by(|&a, &b| want[a].total_cmp(&want[b])).unwrap();
+            tokens.push(best as u32);
+            logprobs.push(want[best]);
+            window = reference.forward(&mut state, &[best as u32], LogitRows::Last).unwrap();
+            row = 0;
+        }
+        Reply { prompt: prompt.to_vec(), tokens, logprobs }
+    }
+
+    fn rows_for(path: &Path, prompt: &[u32], tokens: &[u32]) -> Vec<Vec<f32>> {
+        use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
+        let gguf = ares_gguf::Gguf::open(path).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let reference = Reference::new(&config, &weights);
+        let mut all = prompt.to_vec();
+        all.extend_from_slice(&tokens[..tokens.len() - 1]);
+        let mut state = SequenceState::new(&config);
+        let window = reference.forward(&mut state, &all, LogitRows::All).unwrap();
+        (prompt.len() - 1..all.len()).map(|row| window.logits_of(row).unwrap().to_vec()).collect()
+    }
+
+    /// The self-check's judge catches a model whose blocks do nothing, and one
+    /// that computes from another prompt: with unbiased served weights, a
+    /// zeroed path or a changed context moves the answer past the limits.
+    #[test]
+    fn a_faulty_model_fails_the_correctness_judge() {
+        use ares_model::qwen35::synthetic::{Shape, Synthetic};
+        use ares_testing::temp::TempDir;
+        let dir = TempDir::new("selfcheck-faults");
+        let good = Synthetic::new(Shape::served());
+        let good_path = dir.file("good.gguf", &good.bytes());
+        let gguf = ares_gguf::Gguf::open(&good_path).unwrap();
+        let tokenizer = ares_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+        let prompt = tokenizer.encode(PROMPT, ares_tokenizer::EncodeOptions::default());
+        let reply = greedy(&good_path, &prompt, 6);
+        let rows = rows_for(&good_path, &prompt, &reply.tokens);
+        let judged = judge(&rows, &reply);
+        assert!(judged.failure.is_none(), "the good model passes: {judged:?}");
+
+        type Fault = (&'static str, fn(&str) -> bool);
+        let faults: [Fault; 4] = [
+            ("attention output zeroed", |name| name.ends_with("attn_output.weight")),
+            ("recurrent output zeroed", |name| name.ends_with("ssm_out.weight")),
+            ("feed-forward output zeroed", |name| name.ends_with("ffn_down.weight")),
+            ("every block output zeroed", |name| {
+                name.ends_with("attn_output.weight")
+                    || name.ends_with("ssm_out.weight")
+                    || name.ends_with("ffn_down.weight")
+            }),
+        ];
+        for (what, pick) in faults {
+            let mut faulty = good.clone();
+            for tensor in &mut faulty.tensors {
+                if pick(&tensor.name) {
+                    tensor.values.fill(0.0);
+                }
+            }
+            let path = dir.file(&format!("{}.gguf", what.replace(' ', "-")), &faulty.bytes());
+            let reply = greedy(&path, &prompt, 6);
+            let judged = judge(&rows, &reply);
+            assert!(judged.failure.is_some(), "{what}: the judge passed {judged:?}");
+        }
+        let reversed: Vec<u32> = prompt.iter().rev().copied().collect();
+        let reply = greedy(&good_path, &reversed, 6);
+        let judged = judge(&rows, &reply);
+        assert!(judged.failure.is_some(), "a prompt reversed: the judge passed {judged:?}");
+    }
+
     #[test]
     fn log_softmax_sums_to_one() {
         let lp = log_softmax(&[1.0, 2.0, 3.0, -50.0]);
