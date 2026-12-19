@@ -81,6 +81,8 @@ pub(crate) use frame::{Frame, PartShape, frame_plan_config, geometry};
 use frame::{Scratch, act_bytes, kv_layer};
 pub(super) use mailbox::HostFlags;
 use mailbox::Mailbox;
+#[cfg(test)]
+pub use pass::ChunkAt;
 pub use pass::{
     MicroPlan, PASS_RING, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at,
 };

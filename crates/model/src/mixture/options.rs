@@ -59,6 +59,11 @@ pub enum WorkerLag {
     Overtaken,
     /// It stands still from this layer on.
     Stuck(usize),
+    /// By layers, on the last part: after the first micro-batch of its first group, it
+    /// stands still until the engine has been asked something and the device before has
+    /// filled the link with the next group's parcels; then it goes on to pause, with those
+    /// parcels still in the link. For the test of a pause that drains them.
+    LayersAwaitAsk,
 }
 
 /// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the

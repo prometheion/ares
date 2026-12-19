@@ -886,15 +886,16 @@ impl<B: MixtureGpu> Part<B> {
         Some((c.record, row0, c.rows))
     }
 
-    /// In a pass, while a micro-batch runs: its first row among the pass's rows, and the
-    /// pass's rows.
-    pub(super) fn pass_rows(&self) -> Option<(u32, u32)> {
+    /// In a pass, while a micro-batch runs: its first row among the running group's rows,
+    /// the group's rows, and the rows of the whole pass.
+    pub(super) fn pass_rows(&self) -> Option<(u32, u32, u32)> {
         let state = self.pass.as_ref()?;
         let (chunk, row0, _) = state.micro[state.running?];
         let chunks = &state.at.chunks[state.group.clone()];
         let group_first = state.at.chunks[state.group.start].first;
         let all = chunks.iter().map(|c| c.rows).sum();
-        Some((state.at.chunks[chunk].first + row0 - group_first, all))
+        let pass_rows = state.at.chunks.iter().map(|c| c.rows).sum();
+        Some((state.at.chunks[chunk].first + row0 - group_first, all, pass_rows))
     }
 
     /// While a pass runs: where the outputs of the running group's rows lie, per chunk its
