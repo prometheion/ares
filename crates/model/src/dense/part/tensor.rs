@@ -121,6 +121,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 stream.fill(p, 0, bytes)?;
             }
         }
+        A::embedding_input(self, env, p)?;
         self.mark(stream, Phase::Layers)?;
         self.enqueue_rope(env)?;
 

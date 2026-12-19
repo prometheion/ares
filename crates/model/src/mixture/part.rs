@@ -1110,6 +1110,7 @@ impl<B: MixtureGpu> Part<B> {
                 n_head: a.n_head as u32,
                 n_kv_head: a.n_head_kv as u32,
                 head_dim: a.head_dim as u32,
+                separate_gate: false,
             },
             base: scratch.ptr(),
             scratch,

@@ -173,7 +173,7 @@ impl Survey {
         };
         let mut exact_at = 0u64;
         let near = opts.near_of(pages).unwrap_or(pages);
-        for block in &w.blocks {
+        for (layer, block) in w.blocks.iter().enumerate() {
             let (mut r_at, mut a_at) = (None, None);
             match &block.mixer {
                 MixerW::Recurrent(r) => {
@@ -188,7 +188,12 @@ impl Survey {
                     let geo = geometry(c, opts.kv, a.n_kv);
                     v.hq = v.hq.max(u64::from(a.n_head) * u64::from(geo.head_dim));
                     v.hkv = v.hkv.max(u64::from(a.n_kv) * u64::from(geo.head_dim));
-                    let kv = kv::Layer { geo, pool: v.pool, exact: exact_at };
+                    let kv = kv::Layer {
+                        geo,
+                        pool: v.pool,
+                        exact: exact_at,
+                        window: c.window(layer).map(|w| w as u32),
+                    };
                     // The converted entries of the near pages; those of the pages beyond are
                     // in the far pool (`Part::open_far`).
                     v.pool += u64::from(near) * geo.converted_entry_bytes();
@@ -379,20 +384,27 @@ pub(super) fn plan_bytes<B: Gpu>(
     config: B::PlanConfig,
     slots: u32,
 ) -> u64 {
-    let mut geos: Vec<CacheGeometry> =
-        survey.attention_at.iter().flatten().map(|a| a.geo).collect();
-    geos.sort_unstable_by_key(|geo| geo.kv_heads);
-    geos.dedup_by_key(|geo| geo.kv_heads);
+    let mut geos: Vec<(CacheGeometry, Option<u32>)> =
+        survey.attention_at.iter().flatten().map(|a| (a.geo, a.kv.window)).collect();
+    geos.sort_unstable_by_key(|(geo, window)| (geo.kv_heads, *window));
+    geos.dedup_by_key(|(geo, window)| (geo.kv_heads, *window));
     let groups = match (placement.split, opts.pipeline_rows) {
         (Split::Single, _) | (_, 0) => 1,
         (_, per) => u64::from(opts.max_rows.div_ceil(per)),
     };
     let alone = opts.window_rows.max(slots);
     let mean = opts.kv.0.has_mean() || opts.kv.1.has_mean();
-    let plan = |geo: &CacheGeometry| {
-        let planned = config
+    let plan = |geo: &CacheGeometry, window: Option<u32>| {
+        let mut planned = config
             .plan_bytes_bound(geo.kv_heads, geo.q_per_kv, opts.max_rows, alone, slots, mean)
             .next_multiple_of(PLAN_LINE);
+        if window.is_some() {
+            // A sliding layer plans each prompt row as a sparse row of its own, one item per
+            // KV head and piece: cover rows + the budget's pieces, each with ranges.
+            let items = (u64::from(opts.max_rows) + u64::from(config.target_blocks()))
+                * u64::from(geo.kv_heads);
+            planned += (items * (48 + 4 * 12)).next_multiple_of(PLAN_LINE);
+        }
         // A step with a row past an indexer's dense limit reads device-made lists: the most
         // pieces on every row, and the hand-over of each row behind the plan.
         let listed = survey.indexer.as_ref().map_or(0, |ix| {
@@ -413,7 +425,7 @@ pub(super) fn plan_bytes<B: Gpu>(
         });
         planned.max(listed)
     };
-    (groups * geos.iter().map(plan).sum::<u64>()).max(PLAN_LINE)
+    (groups * geos.iter().map(|(geo, window)| plan(geo, *window)).sum::<u64>()).max(PLAN_LINE)
 }
 
 /// Where each plan of a step starts in the room for plans ([`plan_bytes`]).

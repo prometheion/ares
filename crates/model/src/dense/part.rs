@@ -409,6 +409,9 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     // Model sizes.
     d: u32,
     eps: f32,
+    post_norm_eps: f32,
+    logit_scale: f32,
+    logit_softcap: Option<f32>,
     /// How the gated norm of a recurrent block gates its output ([`super::Recurrent::gate`]).
     gate: OutputGate,
     rope: RopeParams,
@@ -446,8 +449,8 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// table, and the rules of their rows.
     kv: kv::Group<B>,
     plan_config: B::PlanConfig,
-    /// The attention plans of the step, by group and number of KV heads.
-    plans: Vec<(usize, u32, B::PlanBuffers)>,
+    /// The attention plans of the step, by group, number of KV heads and sliding window.
+    plans: Vec<(usize, u32, Option<u32>, B::PlanBuffers)>,
     /// Where the plans of a step are written on the host and where one copy
     /// on the step's stream puts them on the device.
     plan_host: B::PinnedBuffer,
@@ -998,6 +1001,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             rotary: Vec::new(),
             d: d as u32,
             eps: c.rms_eps,
+            post_norm_eps: c.post_norm_eps,
+            logit_scale: c.logit_scale.unwrap_or(1.0),
+            logit_softcap: c.logit_softcap,
             gate: c.recurrent.gate,
             rope: RopeParams {
                 dim: rope.dim as u32,
@@ -1284,7 +1290,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.table_stride,
                 self.s.attn_state_bytes,
             )?;
-            for (heads, plan) in plans {
+            for (heads, window, plan) in plans {
                 // The plan goes to the device with the one copy below, which
                 // the stream orders in front of the step's kernels; nothing
                 // is allocated and the host does not wait.
@@ -1303,7 +1309,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 // device's room before any launch of the step reads them, and
                 // the room lives as long as the part.
                 let buffers = unsafe { plan.on_device(self.plan_device.ptr().offset(at)) };
-                self.plans.push((g, heads, buffers));
+                self.plans.push((g, heads, window, buffers));
             }
         }
         if planned > first {
@@ -1388,7 +1394,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // SAFETY: the copy at the end of `begin` puts the plan's bytes at `at` of the device's
         // room before any launch of the step reads them, and the room lives as long as the part.
         let buffers = unsafe { plan.on_device(base) };
-        self.plans.push((g, geo.kv_heads, buffers));
+        self.plans.push((g, geo.kv_heads, None, buffers));
         let listed = index::Listed {
             group: g,
             items: base.offset(items),
@@ -1849,6 +1855,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.layers.embed_gather(stream, env.step, dims, &source, x)?;
                 rows::splice(stream, x, self.d, &std::mem::take(&mut self.spliced))?;
             }
+            A::embedding_input(self, env, x)?;
             if self.streams.is_some() {
                 self.embed_into_streams(env)?;
             }
@@ -1920,6 +1927,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         }
         self.mark(stream, Phase::Weights)?;
+        A::transform_logits(self, env, logits, dims.n_out, head.n_out)?;
         Ok(Some(Logits { ptr: logits, stride: head.n_out, first_token: head.first_token }))
     }
 

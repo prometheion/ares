@@ -173,7 +173,7 @@ impl<'a> Rig<'a> {
         let policy = KvPolicy::new(k, v);
         let stride = 24;
         let mut ledger = Ledger::new("test", 1 << 34);
-        let layers = vec![Layer { geo, pool: 0, exact: 0 }];
+        let layers = vec![Layer { geo, pool: 0, exact: 0, window: None }];
         let formats = (geo.k, geo.v);
         let group = Group::new(
             device,

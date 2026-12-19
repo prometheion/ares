@@ -23,6 +23,7 @@ pub mod dflash;
 pub mod drafters;
 pub mod files;
 pub mod mixture;
+pub mod muse_glimmer;
 pub mod pipeline;
 pub mod qwen35;
 pub mod qwen3vl;

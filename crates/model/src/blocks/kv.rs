@@ -161,7 +161,13 @@ pub(crate) struct Layer {
     pub geo: CacheGeometry,
     pub pool: u64,
     pub exact: u64,
+    /// The sliding window of the layer in cells, if it attends only to the newest
+    /// `window` cells up to its own position.
+    pub window: Option<u32>,
 }
+
+/// The attention plans of a group: one per number of KV heads and sliding window.
+pub(crate) type GroupPlans<B> = Vec<(u32, Option<u32>, <B as Gpu>::Plan)>;
 
 /// What the segments of a step do to the sequences of a group: `replay` are
 /// the rows of the step that are a replay (rows of the whole step), which read
@@ -898,6 +904,40 @@ impl<B: Gpu> Group<B> {
         }
     }
 
+    /// Plans the rows of a group of layers, each kind of layer with its sliding window
+    /// (`None`: the layer attends to every cell up to its own position).
+    pub(crate) fn plan_rows_with_window(
+        &self,
+        planner: &mut B::Planner,
+        segments: &[Segment],
+        conductor: &[u32],
+        stride: u32,
+        window: Option<u32>,
+    ) {
+        let Some(window) = window else {
+            self.plan_rows(planner, segments, conductor, stride);
+            return;
+        };
+        for s in segments {
+            let table = s.slot * stride;
+            let pos0 = s.pos0 as u32;
+            let end = pos0 + s.n_rows;
+            let need = end.div_ceil(ENTRY_CELLS) as usize;
+            let entries = &self.entries(conductor)[table as usize..table as usize + need];
+            for i in 0..s.n_rows {
+                let pos = pos0 + i;
+                let first = window_start(pos, window);
+                planner.sparse(
+                    table,
+                    entries,
+                    s.row0 + i,
+                    pos,
+                    std::slice::from_ref(&(first..pos + 1)),
+                );
+            }
+        }
+    }
+
     /// Plans the rows of the links of an MTP block that attend over the newest `window` cells
     /// of their sequences instead of the indexer's picks (#327): a row that sees no more than
     /// `window` cells reads them all, as a row alone ([`Group::plan_rows`]), a later one the
@@ -946,14 +986,17 @@ impl<B: Gpu> Group<B> {
         conductor: &[u32],
         stride: u32,
         state_bytes: u64,
-    ) -> Result<Vec<(u32, B::Plan)>, ModelError> {
-        let mut plans: Vec<(u32, B::Plan)> = Vec::new();
+    ) -> Result<GroupPlans<B>, ModelError> {
+        let mut plans: GroupPlans<B> = Vec::new();
         for layer in &self.layers {
-            if plans.iter().any(|(heads, _)| *heads == layer.geo.kv_heads) {
+            if plans
+                .iter()
+                .any(|(heads, window, _)| *heads == layer.geo.kv_heads && *window == layer.window)
+            {
                 continue;
             }
             let mut planner = B::Planner::new(layer.geo, config, n_rows);
-            self.plan_rows(&mut planner, segments, conductor, stride);
+            self.plan_rows_with_window(&mut planner, segments, conductor, stride, layer.window);
             let plan = planner.finish();
             let state = plan.state_bytes(&layer.geo);
             if state > state_bytes {
@@ -977,7 +1020,7 @@ impl<B: Gpu> Group<B> {
                         .collect::<Vec<_>>(),
                 )));
             }
-            plans.push((layer.geo.kv_heads, plan));
+            plans.push((layer.geo.kv_heads, layer.window, plan));
         }
         Ok(plans)
     }

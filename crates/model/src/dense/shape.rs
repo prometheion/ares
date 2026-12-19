@@ -172,6 +172,22 @@ pub struct Shape {
     pub attention: Attention,
     /// The recurrent layers.
     pub recurrent: Recurrent,
+    /// Per layer: the width of its sliding window in cells, where it attends only
+    /// to the newest `window` cells up to its own position (`None`: every cell).
+    /// Empty for a model whose layers all attend to every cell.
+    pub windows: Vec<Option<usize>>,
+    /// Per layer: whether its attention rotates queries and keys (`true` for every
+    /// layer while the list is empty).
+    pub rotary: Vec<bool>,
+    /// The epsilon of the post-attention and post-FFN RMS norms of a layer that
+    /// applies one before adding its half to the residual; 0 when a model has none.
+    pub post_norm_eps: f32,
+    /// Whether the embeddings pass through a weightless RMS norm before the first layer.
+    pub embedding_norm: bool,
+    /// The scale applied to every logit after the head, where the model has one.
+    pub logit_scale: Option<f32>,
+    /// The tanh soft cap of the logits after the scale, where the model has one.
+    pub logit_softcap: Option<f32>,
 }
 
 impl Shape {
@@ -230,6 +246,17 @@ impl Shape {
         }
         let (d, wide) = (self.n_embd as u64, self.wide() as u64);
         4 * ((wide - d) + 2 * wide + self.mixer_rank as u64 + self.n_stream as u64)
+    }
+
+    /// The sliding window of layer `layer` in cells, or `None` when it attends to
+    /// every cell up to its own position.
+    pub fn window(&self, layer: usize) -> Option<usize> {
+        self.windows.get(layer).copied().flatten()
+    }
+
+    /// Whether layer `layer` rotates its queries and keys.
+    pub fn rotates(&self, layer: usize) -> bool {
+        self.rotary.get(layer).copied().unwrap_or(true)
     }
 
     /// The width of the query, key and value rows of an attention layer:

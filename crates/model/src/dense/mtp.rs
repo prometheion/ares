@@ -123,7 +123,7 @@ pub(super) fn sizes<B: Gpu>(
     let widest = mtp.block.ffn.as_ref().map_or(0, |f| f.gate.n_out).max(a.out.n_in).max(a.q.n_in);
     let slots = 20 * u64::from(target_blocks) / u64::from(a.n_kv) + 64;
     Some(MtpSizes {
-        at: AttentionAt { kv: kv::Layer { geo, pool, exact: 0 }, index: None },
+        at: AttentionAt { kv: kv::Layer { geo, pool, exact: 0, window: None }, index: None },
         pool: u64::from(pages) * geo.converted_entry_bytes(),
         kv_values: u64::from(a.n_kv) * u64::from(geo.head_dim),
         attn_state: slots * u64::from(a.n_head) * (u64::from(geo.head_dim) + 1) * 4,
@@ -497,7 +497,12 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
         // Only the keys are wanted of what prepares attention's inputs: the
         // queries it computes next to them come from, and go to, memory
         // nothing reads.
-        let shape = AttentionShape { n_head: a.n_kv, n_kv_head: a.n_kv, head_dim: geo.head_dim };
+        let shape = AttentionShape {
+            n_head: a.n_kv,
+            n_kv_head: a.n_kv,
+            head_dim: geo.head_dim,
+            separate_gate: false,
+        };
         // SAFETY: at the start of a step the step's scratch is free but for
         // the hidden states the driver gathered into `x` and the embeddings
         // in `p`; its buffers hold the step's rows of `d` values and of all
@@ -570,7 +575,12 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
         let (x, xn, p) = (layer.at(s.x), layer.at(s.xn), layer.at(s.p));
         let (tables, exact) = (layer.kv.table(rows.tables), layer.exact_pool());
         let pool = rows.pages.offset(layer.at.pool);
-        let shape = AttentionShape { n_head: a.n_head, n_kv_head: a.n_kv, head_dim: geo.head_dim };
+        let shape = AttentionShape {
+            n_head: a.n_head,
+            n_kv_head: a.n_kv,
+            head_dim: geo.head_dim,
+            separate_gate: false,
+        };
         let inner = ffn.gate.n_out;
         // SAFETY: the link's scratch holds `max_slots` rows of every buffer
         // and `n` is at most that; the records hold what `bytes` wrote for
