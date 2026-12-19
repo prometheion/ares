@@ -11,6 +11,8 @@ use ares_api::ThinkingFormat;
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatTemplate, Tokenizer};
 
+mod common;
+
 /// The structure of the Qwen3.5 template: the reasoning of an assistant turn
 /// between think tags, trimmed, kept for earlier turns unless
 /// `preserve_thinking` is off, a prompt that opens the block or closes an empty
@@ -190,11 +192,18 @@ fn a_template_that_refuses_a_later_system_message_takes_one_only_first() {
 }
 
 fn tokenizer_of(variable: &str, what: &str) -> Option<Tokenizer> {
-    let Some(path) = std::env::var_os(variable) else {
-        eprintln!("skipped: set {variable} to the model file of {what}");
-        return None;
-    };
-    Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap())
+    match std::env::var_os(variable) {
+        Some(path) => Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap()),
+        // Qwen3.5's template is carried by the synthetic byte-level file too.
+        None if variable == "ARES_TEST_QWEN35_0_8B" => {
+            eprintln!("{what}: the synthetic byte-level qwen35 file");
+            Some(common::synthetic_qwen35())
+        }
+        None => {
+            eprintln!("skipped: set {variable} to the model file of {what}");
+            None
+        }
+    }
 }
 
 /// What the templates of Qwen3.8-27B and Qwen3.8-Flash-Next declare: the

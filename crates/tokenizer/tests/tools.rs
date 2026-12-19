@@ -9,6 +9,8 @@ use ares_api::{Tool, ToolCall};
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
+mod common;
+
 const FILES: [(&str, &str); 3] = [
     ("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B"),
     ("ARES_TEST_QWEN38_27B", "Qwen3.8-27B"),
@@ -16,11 +18,18 @@ const FILES: [(&str, &str); 3] = [
 ];
 
 fn tokenizer_of(variable: &str, what: &str) -> Option<Tokenizer> {
-    let Some(path) = std::env::var_os(variable) else {
-        eprintln!("skipped: set {variable} to the model file of {what}");
-        return None;
-    };
-    Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap())
+    match std::env::var_os(variable) {
+        Some(path) => Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap()),
+        // Qwen3.5's template is carried by the synthetic byte-level file too.
+        None if variable == "ARES_TEST_QWEN35_0_8B" => {
+            eprintln!("{what}: the synthetic byte-level qwen35 file");
+            Some(common::synthetic_qwen35())
+        }
+        None => {
+            eprintln!("skipped: set {variable} to the model file of {what}");
+            None
+        }
+    }
 }
 
 /// The form all three templates write a call in.

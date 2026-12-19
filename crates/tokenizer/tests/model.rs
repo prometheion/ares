@@ -21,6 +21,8 @@ use ares_api::{Json, Tool, ToolCall};
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
 
+mod common;
+
 /// A model file the environment names, and the golden token ids of its vocabulary.
 struct Model {
     gguf: Gguf,
@@ -108,6 +110,7 @@ fn decodes_the_corpus_to_the_text_it_came_from() {
     for Model { tokenizer, .. } in models() {
         decodes_the_corpus(&tokenizer);
     }
+    decodes_the_corpus(&common::synthetic_qwen35());
 }
 
 fn decodes_the_corpus(tokenizer: &Tokenizer) {
@@ -290,6 +293,10 @@ fn renders_the_prompts_of_llama_cpp() {
     for Model { gguf, tokenizer, .. } in models() {
         renders_the_prompts(&gguf, &tokenizer);
     }
+    // The synthetic byte-level qwen35 file carries the same template, so the
+    // golden fixture of its hash runs without a real model file.
+    let (gguf, tokenizer) = common::synthetic_qwen35_parts();
+    renders_the_prompts(&gguf, &tokenizer);
 }
 
 fn renders_the_prompts(gguf: &Gguf, tokenizer: &Tokenizer) {

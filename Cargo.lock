@@ -286,6 +286,7 @@ version = "0.0.1"
 dependencies = [
  "ares-api",
  "ares-gguf",
+ "ares-model",
  "minijinja",
  "serde_json",
  "sha2 0.10.9",
