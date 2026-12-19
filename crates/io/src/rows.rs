@@ -48,7 +48,11 @@ impl RowTable {
     ///
     /// The tensor is not two-dimensional, or its size does not fit.
     pub fn new(info: &TensorInfo, block: u64) -> Result<Self, LayoutError> {
-        let dims = ares_gguf::trimmed_dims(info.dims.as_slice());
+        // A table is two-dimensional; a file padded with trailing 1s records
+        // it as 2-D or as more dimensions that trim back to two. A plain
+        // one-row table written `[n, 1]` keeps its two dimensions.
+        let written = info.dims.as_slice();
+        let dims = if written.len() > 2 { ares_gguf::trimmed_dims(written) } else { written };
         if dims.len() != 2 {
             return Err(LayoutError::NotATable { name: info.name.clone(), dims: dims.len() });
         }
@@ -853,6 +857,20 @@ mod tests {
             size: 540,
         };
         assert!(matches!(RowTable::new(&info, 512), Err(LayoutError::NotATable { dims: 3, .. })));
+    }
+
+    #[test]
+    fn a_table_padded_with_trailing_ones_is_still_a_table() {
+        let info = TensorInfo {
+            name: "table".into(),
+            dims: Dims::new(&[45, 2, 1, 1]).unwrap(),
+            ty: GgmlType::F16,
+            part: 0,
+            offset: 1024,
+            size: 180,
+        };
+        let t = RowTable::new(&info, 512).unwrap();
+        assert_eq!((t.row_bytes(), t.n_rows()), (90, 2));
     }
 
     fn row(n: u8) -> [u8; 10] {
