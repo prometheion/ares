@@ -64,7 +64,7 @@ mod gpu;
 mod guard;
 mod image;
 mod links;
-mod lora;
+pub mod lora;
 mod model;
 mod profile;
 mod ram;

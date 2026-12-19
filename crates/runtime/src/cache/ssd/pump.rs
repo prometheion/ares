@@ -637,7 +637,8 @@ impl Cache {
         // own pages are held): a page whose parent the index does not know would hang on that
         // missing parent until it enters (`PrefixIndex::adopt`, #260). The run ends there
         // instead, and what follows hangs on nothing.
-        let follows = parent == self.root || self.index.page(parent).is_some();
+        let follows =
+            parent == self.root || parent == job.root || self.index.page(parent).is_some();
         let came = ok && !job.failed && follows;
         if !follows {
             job.failed = true;

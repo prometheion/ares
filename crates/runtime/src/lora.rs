@@ -15,6 +15,11 @@ fn hash(bytes: &[u8]) -> u64 {
     h
 }
 
+/// The bits of a scale in the chain key: `0.0` and `-0.0` are the same scale.
+fn scale_bits(scale: f32) -> u64 {
+    if scale == 0.0 { u64::from(0.0f32.to_bits()) } else { u64::from(scale.to_bits()) }
+}
+
 /// The words that name a LoRA configuration in the prefix cache's chain: each adapter's file
 /// fingerprint and the scale of every adapter, so two configurations never share state.
 pub fn lora_key(info: Option<&LoraModel>, scales: &[f32]) -> Vec<u64> {
@@ -22,7 +27,7 @@ pub fn lora_key(info: Option<&LoraModel>, scales: &[f32]) -> Vec<u64> {
     let mut key = Vec::with_capacity(info.files.len() * 2);
     for (file, &scale) in info.files.iter().zip(scales) {
         key.push(hash(&file.fingerprint));
-        key.push(u64::from(scale.to_bits()));
+        key.push(scale_bits(scale));
     }
     key
 }
@@ -172,5 +177,10 @@ mod tests {
         let mut moved = info.clone();
         moved.files[0].path = "/somewhere/else.gguf".into();
         assert_eq!(key, lora_key(Some(&moved), &[1.0, 0.5]));
+        // Zero has one sign in the key, and a starting scale is not in the fingerprint.
+        assert_eq!(lora_key(Some(&info), &[0.0, 0.5]), lora_key(Some(&info), &[-0.0, 0.5]));
+        let mut initial = info.clone();
+        initial.files[0].initial_scale = 7.0;
+        assert_eq!(key, lora_key(Some(&initial), &[1.0, 0.5]));
     }
 }

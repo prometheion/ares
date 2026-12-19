@@ -188,11 +188,14 @@ enum Note {
     /// A page that left the devices, into RAM.
     ToRam(Leaving),
     /// A page or tail from RAM into the transfer's page of the pool, which
-    /// enters the index under `owner` with the checkpoint that hangs on it.
+    /// enters the index under `owner` with the checkpoint that hangs on it;
+    /// `root` is the chain root the run's pages extend (which the model's root
+    /// differs from for a LoRA configuration).
     FromRam {
         hash: ChainHash,
         parent: ChainHash,
         owner: Owner,
+        root: ChainHash,
     },
     /// A page of the devices on its way to the drive, through a buffer of
     /// RAM: when the engine ends.
@@ -1137,14 +1140,8 @@ impl Cache {
         chain
     }
 
-    /// The chain of a sequence that starts from `found`, with the full pages of
-    /// `tokens` named.
-    #[allow(dead_code)]
-    pub(crate) fn chain_after(&self, found: &PrefixMatch, tokens: &[u64]) -> Chain {
-        self.chain_after_for(found, tokens, &[])
-    }
-
-    /// [`Cache::chain_after`] for a LoRA configuration named by `lora_key`.
+    /// The chain of a sequence that starts from `found`, for a LoRA configuration named by
+    /// `lora_key`, with the full pages of `tokens` named.
     pub(crate) fn chain_after_for(
         &self,
         found: &PrefixMatch,

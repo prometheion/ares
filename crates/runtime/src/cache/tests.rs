@@ -1010,6 +1010,76 @@ fn a_page_that_leaves_the_devices_goes_to_ram_and_comes_back_from_there() {
     assert_eq!(f.cache.ram_counters().checkpoints, 1);
 }
 
+/// Publishes three pages of a chain whose root is extended by `lora_key` and returns its
+/// tokens and page names.
+fn lora_chain(f: &mut Following, lora_key: &[u64]) -> (Vec<u64>, Vec<ChainHash>) {
+    let tokens: Vec<u64> = (0..13).collect();
+    let mut chain = f.cache.chain_for(&tokens, lora_key);
+    let mut seq = Sequence::new();
+    seq.append(&mut f.pool, 12).unwrap();
+    let pool = &mut f.pool;
+    f.cache.index.publish(pool, &mut seq, &mut chain, &tokens, 12, Priority::NORMAL);
+    seq.release(&mut f.pool);
+    (tokens, chain.hashes().to_vec())
+}
+
+#[test]
+fn a_lora_chains_pages_come_back_from_ram_and_the_drive() {
+    let key = [0xA5A5_0001u64, 0x5A5A_0002];
+    // The tier in RAM: the chain root is extended by the LoRA key, not the model's root.
+    let mut f = Following::with("lora-ram", false, 4 * STATE + 64 * PAGE);
+    let mut devices = Devices::default();
+    f.cache.index.clear(&mut f.pool);
+    let (tokens, hashes) = lora_chain(&mut f, &key);
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    f.cache.evict(&mut f.pool, 3);
+    f.cache.settle_leaving(&mut f.pool, &mut devices);
+    assert_eq!(f.cache.index.len(), 0);
+    assert_eq!(f.cache.ram_counters().pages, 3);
+    let chain = f.cache.chain_for(&tokens, &key);
+    devices.asked.clear();
+    let mut pool = std::mem::replace(&mut f.pool, PagePool::new(1, PER_PAGE));
+    let probe = f.cache.probe(&mut pool, Some(&mut devices), &chain, &tokens);
+    f.pool = pool;
+    assert_eq!(probe.found.pages.len(), 3, "RAM brought the LoRA chain's pages back");
+    assert_eq!(of(&devices.asked, TransferKind::PageIn).len(), 3);
+    assert_eq!(f.cache.index.len(), 3);
+
+    // The drive: the pages leave RAM for the store, then come back into a fresh pool under the
+    // same LoRA chain root.
+    let mut f = Following::new("lora-drive");
+    let mut devices = Devices::default();
+    f.cache.index.clear(&mut f.pool);
+    let (tokens, hashes) = lora_chain(&mut f, &key);
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    for i in 1..10 {
+        f.text(i);
+    }
+    f.all_into_ram(&mut devices);
+    f.machine.has(0);
+    for _ in 0..3 {
+        f.trimmed(&mut devices);
+        f.written();
+        f.pumped(&mut devices);
+    }
+    assert!(f.cache.in_ram.as_ref().is_some_and(|ram| ram.get(hashes[0]).is_none()));
+    let chain = f.cache.chain_for(&tokens, &key);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert!(probe.found.computing.is_some(), "the LoRA run is brought back from the drive");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.busy() {
+        assert!(std::time::Instant::now() < deadline, "the LoRA run did not come back");
+        f.cache.pump(&mut f.pool, &mut devices);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(f.cache.ssd_counters().imports_cut, 0, "the LoRA run came whole");
+    f.cache.release_landed(&mut f.pool);
+    let again = f.cache.probe(&mut f.pool, None, &chain, &tokens);
+    assert_eq!(again.found.pages.len(), 3, "the LoRA chain's pages entered the index");
+}
+
 #[test]
 fn ram_writes_a_checkpoint_ahead_only_once_its_save_has_run() {
     // Room for the floor and four pages more: RAM writes what is beyond its reserve.
