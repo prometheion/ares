@@ -955,16 +955,40 @@ impl<B: Gpu> Group<B> {
             let end = pos0 + s.n_rows;
             let need = end.div_ceil(ENTRY_CELLS) as usize;
             let entries = &self.entries(conductor)[table as usize..table as usize + need];
-            for i in 0..s.n_rows {
-                let pos = pos0 + i;
-                let first = window_start(pos, window);
-                planner.sparse(
-                    table,
-                    entries,
-                    s.row0 + i,
-                    pos,
-                    std::slice::from_ref(&(first..pos + 1)),
-                );
+            let sparse = |planner: &mut B::Planner, from: u32| {
+                for i in from..s.n_rows {
+                    let pos = pos0 + i;
+                    let first = window_start(pos, window);
+                    planner.sparse(
+                        table,
+                        entries,
+                        s.row0 + i,
+                        pos,
+                        std::slice::from_ref(&(first..pos + 1)),
+                    );
+                }
+            };
+            if !(s.direct && s.n_rows > 1) {
+                sparse(planner, 0);
+                continue;
+            }
+            // A prompt segment: rows before the window starts are causal dense rows, which
+            // the prompt kernel batches; rows past it become sliding prompt tiles when their
+            // entries are all converted (the ring layers').
+            let dense = if pos0 < window { (window - pos0).min(s.n_rows) } else { 0 };
+            if dense > 0 {
+                planner.dense(table, entries, s.row0, dense, pos0);
+            }
+            let rest = s.n_rows - dense;
+            if rest == 0 {
+                continue;
+            }
+            let rest_pos = pos0 + dense;
+            let first_tile = (window_start(rest_pos, window) / ENTRY_CELLS) as usize;
+            if entries[first_tile..].iter().all(|e| e & PAGE_ENTRY != 0) {
+                planner.sliding(table, entries, s.row0 + dense, rest, rest_pos, window);
+            } else {
+                sparse(planner, dense);
             }
         }
     }

@@ -82,7 +82,11 @@ per-sequence ring outside the shared pages: the ring has the window's tiles, the
 `t` to `slot * ring_pages + t % ring_pages`. Global layers keep their K and V in the shared
 pages as before. Ring bytes count as per-sequence state, are kept in checkpoints, and replay
 rows write the ring so a resumed prefix rebuilds it; the prompt cache stores only the global
-layers' pages. The post-attention and post-FFN norms are applied after a tensor split's merge
+layers' pages. On CUDA a prompt step plans sliding rows before the window as causal dense rows
+and batches rows past it into prompt-kernel tiles with a per-row sliding mask (`ITEM_SLIDING`,
+the window in the item's `pad`), so a tile reads its rows' overlapping windows once; Vulkan's
+item kernel holds one row of 16 query heads and keeps per-row sparse plans. The post-attention
+and post-FFN norms are applied after a tensor split's merge
 (`MergeNorm::Post*`), so tensor split works for Muse Glimmer too (DFlash drafts on one device).
 The vision tower whose projector type is `muse-glimmer-1.5` is not built yet. DFlash drafter
 files use the existing `dflash` architecture with target taps `[2, 14, 26, 38, 50]`; the dense

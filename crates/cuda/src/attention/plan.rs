@@ -40,6 +40,8 @@ pub const ITEM_CAUSAL: u32 = 2;
 pub const ITEM_FINAL: u32 = 4;
 /// The item runs on the tensor-core kernels whatever its vectors and formats.
 pub const ITEM_TENSOR: u32 = 8;
+/// The item's rows see only their newest `pad` cells up to their position (a sliding window).
+pub const ITEM_SLIDING: u32 = 16;
 const CONVERTED_BIT: u32 = 0x8000_0000;
 
 /// One block of work, as the kernels read it (48 bytes).
@@ -91,7 +93,7 @@ impl AttnItem {
                     i.slot,
                     i.swap_tile,
                     i.swap_entry,
-                    0,
+                    i.pad,
                 ]
             })
             .flat_map(u32::to_le_bytes)
@@ -482,6 +484,18 @@ struct Dense {
     swap: Option<(u32, u32)>,
 }
 
+/// Consecutive rows of a sliding-window layer, starting at cell `pos0`, read by the prompt
+/// kernel over aligned prompt tiles with a per-row sliding mask (`pad` in the item is `window`).
+#[derive(Debug)]
+struct Sliding {
+    table: u32,
+    kinds: Vec<bool>,
+    first_row: u32,
+    n_rows: u32,
+    pos0: u32,
+    window: u32,
+}
+
 /// One row that sees a list of ranges of cells.
 #[derive(Debug)]
 struct Sparse {
@@ -539,6 +553,7 @@ pub struct Planner {
     geo: CacheGeometry,
     cfg: PlanConfig,
     dense: Vec<Dense>,
+    sliding: Vec<Sliding>,
     sparse: Vec<Sparse>,
     n_rows: u32,
 }
@@ -546,7 +561,7 @@ pub struct Planner {
 impl Planner {
     /// A planner for a step of `n_rows` rows.
     pub fn new(geo: CacheGeometry, cfg: PlanConfig, n_rows: u32) -> Self {
-        Self { geo, cfg, dense: Vec::new(), sparse: Vec::new(), n_rows }
+        Self { geo, cfg, dense: Vec::new(), sliding: Vec::new(), sparse: Vec::new(), n_rows }
     }
 
     fn kinds(entries: &[u32]) -> Vec<bool> {
@@ -616,6 +631,72 @@ impl Planner {
             alone: true,
             swap,
         });
+    }
+
+    /// Consecutive rows `first_row..first_row + n_rows` of a sequence starting at cell `pos0`,
+    /// each seeing only its newest `window` cells up to its own position. Rows whose vectors fit
+    /// an item of the prompt kernel (`AttnShape::Prompt128`) are grouped into prompt tiles of
+    /// rows; the remaining few rows are planned one by one as sparse rows. `entries` is the host
+    /// copy of the sequence's table covering the cells up to the last row.
+    pub fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        let need = (pos0 + n_rows).div_ceil(ENTRY_CELLS) as usize;
+        assert!(
+            entries.len() >= need,
+            "the table has {} entries, {need} are needed",
+            entries.len()
+        );
+        let g = self.geo.q_per_kv.max(1);
+        let per = (AttnShape::Prompt128.max_vecs() / g).max(1);
+        let min_rows = AttnShape::Decode48.max_vecs() / g + 1;
+        if per >= min_rows && n_rows >= min_rows {
+            let full = n_rows / per;
+            let leftover = n_rows % per;
+            let grouped = if leftover >= min_rows { n_rows } else { full * per };
+            if leftover >= min_rows || full > 0 {
+                let kinds = Self::kinds(&entries[..need]);
+                self.sliding.push(Sliding {
+                    table,
+                    kinds,
+                    first_row,
+                    n_rows: grouped,
+                    pos0,
+                    window,
+                });
+            }
+            if grouped < n_rows {
+                for i in grouped..n_rows {
+                    let pos = pos0 + i;
+                    let first = window_start(pos, window);
+                    self.sparse(
+                        table,
+                        entries,
+                        first_row + i,
+                        pos,
+                        std::slice::from_ref(&(first..pos + 1)),
+                    );
+                }
+            }
+            return;
+        }
+        for i in 0..n_rows {
+            let pos = pos0 + i;
+            let first = window_start(pos, window);
+            self.sparse(
+                table,
+                entries,
+                first_row + i,
+                pos,
+                std::slice::from_ref(&(first..pos + 1)),
+            );
+        }
     }
 
     /// Row `row` of the step is the cell `pos` of a sequence and sees the cells in
@@ -817,6 +898,17 @@ impl Planner {
                 r += n;
             }
         }
+        for s in &self.sliding {
+            let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
+            let mut r = 0;
+            while r < s.n_rows {
+                let n = per.min(s.n_rows - r);
+                let pos0 = s.pos0 + r;
+                let start = window_start(pos0, s.window);
+                work += u64::from(pos0 + n - start);
+                r += n;
+            }
+        }
         work += self
             .sparse
             .iter()
@@ -851,7 +943,7 @@ impl Planner {
                     b.plan.row_ids.extend_from_slice(chunk);
                     at
                 };
-                b.items(first.table, row0, chunk.len() as u32, &pieces, 0, true, false, None);
+                b.items(first.table, row0, chunk.len() as u32, &pieces, 0, true, false, None, None);
             }
         }
         // The pieces of a row that is alone in its step: all of the budget.
@@ -867,7 +959,7 @@ impl Planner {
                 let entry_end = (pos / ENTRY_CELLS + 1) * ENTRY_CELLS;
                 let n = per.min(d.n_rows - r).min(entry_end - pos);
                 let pieces = Self::pieces_of_entries(&d.kinds, 0..pos + n, alone_pieces);
-                b.tile(d.table, d.first_row + r, n, pos, pieces, true, 0, Some(d.swap));
+                b.tile(d.table, d.first_row + r, n, pos, pieces, true, 0, Some(d.swap), None);
                 r += n;
             }
         }
@@ -935,7 +1027,25 @@ impl Planner {
                     true,
                     shared_pieces[i] as u32,
                     None,
+                    None,
                 );
+                r += n;
+            }
+        }
+        // Sliding-window prompt rows: tiles of rows read their windows together through the
+        // prompt kernel's sliding mask, one aligned range from the earliest window's start to the
+        // last row's cell. The pieces are whole entries of one kind (one piece for the
+        // converted entries of a ring layer).
+        for s in &self.sliding {
+            let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
+            let mut r = 0;
+            while r < s.n_rows {
+                let n = per.min(s.n_rows - r);
+                let pos0 = s.pos0 + r;
+                let start = (window_start(pos0, s.window) / 32) * 32;
+                let end = pos0 + n;
+                let pieces = Self::pieces_of_entries(&s.kinds, start..end, 1);
+                b.tile(s.table, s.first_row + r, n, pos0, pieces, true, 0, None, Some(s.window));
                 r += n;
             }
         }
@@ -947,7 +1057,7 @@ impl Planner {
                 pieces_for(cells),
                 self.cfg.min_piece_cells,
             );
-            b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, None);
+            b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, None, None);
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
         let groups = fit_items(groups, g, self.cfg.held(geo.head_dim));
@@ -1012,6 +1122,7 @@ impl Builder {
         causal: bool,
         before: u32,
         alone: Option<Option<(u32, u32)>>,
+        sliding: Option<u32>,
     ) {
         let n_pieces = before + pieces.len() as u32;
         let single = n_pieces == 1;
@@ -1027,7 +1138,7 @@ impl Builder {
         if !single {
             self.next_slot += n_rows * n_pieces;
         }
-        self.items(table, first_row, n_rows, &pieces, before, causal, single, alone);
+        self.items(table, first_row, n_rows, &pieces, before, causal, single, alone, sliding);
     }
 
     /// Emits one item per piece and KV head for the `n_rows` rows listed in `row_ids`
@@ -1045,6 +1156,7 @@ impl Builder {
         causal: bool,
         single: bool,
         alone: Option<Option<(u32, u32)>>,
+        sliding: Option<u32>,
     ) {
         let (swap_tile, swap_entry) =
             alone.flatten().map_or((0, 0), |(tile, entry)| (tile + 1, entry));
@@ -1086,11 +1198,12 @@ impl Builder {
                     flags: (if piece.converted { ITEM_CONVERTED } else { 0 })
                         | (if causal { ITEM_CAUSAL } else { 0 })
                         | (if single { ITEM_FINAL } else { 0 })
-                        | (if alone.is_some() { ITEM_TENSOR } else { 0 }),
+                        | (if alone.is_some() { ITEM_TENSOR } else { 0 })
+                        | (if sliding.is_some() { ITEM_SLIDING } else { 0 }),
                     slot: slot0 + slot as u32,
                     swap_tile,
                     swap_entry,
-                    pad: 0,
+                    pad: sliding.unwrap_or(0),
                 });
             }
         }
@@ -1225,6 +1338,12 @@ fn fit_items(groups: [Vec<AttnItem>; 5], g: u32, held: [u32; 5]) -> [Vec<AttnIte
     out
 }
 
+/// The first cell a row at `pos` sees with a sliding `window`: the newest `window` cells up to
+/// the row's own.
+fn window_start(pos: u32, window: u32) -> u32 {
+    (pos + 1).saturating_sub(window)
+}
+
 /// Rows per tile of a window: all of them while the vectors fit a decode shape (up to 48),
 /// otherwise tiles of up to 128 vectors (the prompt kernel), as equal as they can be.
 fn rows_per_tile(n_rows: u32, g: u32) -> u32 {
@@ -1297,13 +1416,17 @@ mod tests {
                                 entry & CONVERTED_BIT != 0,
                                 item.flags & ITEM_CONVERTED != 0
                             );
-                            if cell <= pos {
+                            let sliding = item.flags & ITEM_SLIDING != 0;
+                            let low = if sliding { window_start(pos, item.pad) } else { 0 };
+                            if cell <= pos && cell >= low {
                                 seen[cell as usize] += 1;
-                            } else {
+                            } else if cell > pos {
                                 assert!(
                                     item.flags & ITEM_CAUSAL != 0,
                                     "cell {cell} beyond row {row}"
                                 );
+                            } else {
+                                assert!(sliding, "cell {cell} before the window of row {row}");
                             }
                         }
                     }
@@ -1758,6 +1881,50 @@ mod tests {
                 PlanConfig { held_vecs: turing_vecs(), ..PlanConfig::for_multiprocessors(28) };
             assert!(*turing_items <= items * cfg.cut_items_bound(q_per_kv), "G {q_per_kv}");
             assert!(turing_items > items, "G {q_per_kv}: nothing was cut");
+        }
+    }
+    /// Sliding-window rows of a prompt are read in prompt tiles of rows over an aligned
+    /// range, each tile flagged with the window, and only the rows of each row's window reach it.
+    #[test]
+    fn sliding_rows_are_prompt_tiles_with_a_window_flag() {
+        let geo = CacheGeometry {
+            k: CacheFormat::Q8,
+            v: CacheFormat::Q8,
+            head_dim: 128,
+            kv_heads: 2,
+            kv_total: 2,
+            first_kv_head: 0,
+            q_per_kv: 16,
+        };
+        let (pos0, rows, window) = (6000usize, 12usize, 2048usize);
+        let entries: Vec<u32> =
+            vec![CONVERTED_BIT | 1; (pos0 + rows).div_ceil(ENTRY_CELLS as usize)];
+        let mut planner = Planner::new(geo, PlanConfig::for_multiprocessors(46), rows as u32);
+        planner.sliding(0, &entries, 0, rows as u32, pos0 as u32, window as u32);
+        let plan = planner.finish();
+        let want: Vec<Want> = (pos0..pos0 + rows)
+            .map(|pos| {
+                (
+                    0u32,
+                    pos as u32,
+                    std::iter::once(window_start(pos as u32, window as u32)..pos as u32 + 1)
+                        .collect(),
+                )
+            })
+            .collect();
+        check(&plan, &geo, &entries, &want);
+        let sliding: Vec<_> = plan.items.iter().filter(|i| i.flags & ITEM_SLIDING != 0).collect();
+        assert!(!sliding.is_empty());
+        assert!(sliding.iter().all(|i| i.pad == window as u32), "window in the item");
+        assert!(sliding.iter().all(|i| i.n_rows * geo.q_per_kv <= AttnShape::Prompt128.max_vecs()));
+        // The tiles are 8 and 4 rows of 16 heads: both on the prompt kernel.
+        assert_eq!(sliding.len(), 4, "two tiles of rows, two KV heads");
+        let prompt = plan.groups.iter().find(|(shape, _)| *shape == AttnShape::Prompt128);
+        assert!(prompt.is_some(), "the prompt kernel takes the sliding tiles");
+        // A range of the prompt kernel starts at a multiple of 32 cells.
+        for item in &sliding {
+            let start = plan.ranges[item.ranges_off as usize];
+            assert_eq!(start % 32, 0, "range start {start} is aligned");
         }
     }
 }

@@ -1641,6 +1641,18 @@ impl crate::Planner<Vulkan> for ares_vulkan::Planner {
         ares_vulkan::Planner::sparse(self, table, entries, row, pos, ranges)
     }
 
+    fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        ares_vulkan::Planner::sliding(self, table, entries, first_row, n_rows, pos0, window)
+    }
+
     fn finish(self) -> ares_vulkan::Plan {
         ares_vulkan::Planner::finish(self)
     }

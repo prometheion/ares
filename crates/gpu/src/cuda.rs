@@ -1177,6 +1177,18 @@ impl crate::Planner<Cuda> for ares_cuda::Planner {
         ares_cuda::Planner::sparse(self, table, entries, row, pos, ranges)
     }
 
+    fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        ares_cuda::Planner::sliding(self, table, entries, first_row, n_rows, pos0, window)
+    }
+
     fn finish(self) -> ares_cuda::Plan {
         ares_cuda::Planner::finish(self)
     }

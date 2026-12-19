@@ -27,6 +27,7 @@
 #define ITEM_CONVERTED 1u
 #define ITEM_CAUSAL 2u
 #define ITEM_FINAL 4u
+#define ITEM_SLIDING 16u
 #define CELL_NONE 0xffffffffu
 
 struct AttnItem {

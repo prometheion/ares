@@ -76,7 +76,7 @@ impl AttnItem {
                     i.slot,
                     i.swap_tile,
                     i.swap_entry,
-                    0,
+                    i.pad,
                 ]
             })
             .flat_map(u32::to_le_bytes)
@@ -407,6 +407,31 @@ impl Planner {
             alone: true,
             swap,
         });
+    }
+
+    /// Consecutive rows of a sliding-window layer, each seeing its newest `window` cells up to
+    /// its own position. This backend's kernel holds one row of a model with 16 query heads a
+    /// KV head (Muse Glimmer) at most, so its rows are planned one by one as sparse rows.
+    pub fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        for i in 0..n_rows {
+            let pos = pos0 + i;
+            let first = (pos + 1).saturating_sub(window);
+            self.sparse(
+                table,
+                entries,
+                first_row + i,
+                pos,
+                std::slice::from_ref(&(first..pos + 1)),
+            );
+        }
     }
 
     /// Row `row` of the step is the cell `pos` of a sequence and sees the cells in

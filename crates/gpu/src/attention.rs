@@ -161,6 +161,18 @@ pub trait Planner<B: Gpu>: Sized {
         swap: Option<(u32, u32)>,
     );
     fn sparse(&mut self, table: u32, entries: &[u32], row: u32, pos: u32, ranges: &[Range<u32>]);
+    /// Consecutive rows of a sliding-window layer: each sees its newest `window` cells up to its
+    /// own position. A backend that can batch rows in the prompt kernel does; one that cannot
+    /// plans them as sparse rows.
+    fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    );
     fn finish(self) -> B::Plan;
 }
 
