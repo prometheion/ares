@@ -37,7 +37,7 @@
 //! of JSON, the name after the arguments, several calls in one array) are
 //! among those.
 
-use ares_api::{Json, Tool, ToolCall, ToolFormat};
+use ares_api::{ChannelFormat, Json, Tool, ToolCall, ToolFormat};
 
 use crate::chat::{ChatOptions, ChatTemplate, Message};
 
@@ -55,6 +55,9 @@ const LAST_VALUE: &str = "VALUE_PROBE_b59e";
 /// Reads the format off `template`, or `None` if the template writes calls in
 /// another form, or not at all ([`ChatTemplate::tool_format`]).
 pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
+    if let Some(channels) = crate::channels::detect(template) {
+        return channel_format(template, &channels);
+    }
     let text = rendered(template, true)?;
     // The names stand in the list of tools too, which comes first.
     if let Some(at) = text.find(ANSWER) {
@@ -213,6 +216,79 @@ fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
         text.extend([&format.call_open, *name, &format.name_close, *object, &format.call_close]);
     }
     calls[skip..].starts_with(&text).then_some(format)
+}
+
+/// The call body of a template whose replies are channels: each tool call
+/// channel holds the body of one call, with its own channel header outside it.
+fn channel_format(template: &ChatTemplate, channels: &ChannelFormat) -> Option<ToolFormat> {
+    let text = rendered(template, false)?;
+    let rendered_channels = crate::channels::channels_of(&text, channels);
+    let body_of = |name: &str| {
+        rendered_channels.iter().find(|(recipient, _)| recipient == name).map(|(_, body)| body.as_str())
+    };
+    let (first, second, third) = (body_of(FIRST)?, body_of(SECOND)?, body_of(THIRD)?);
+    let at = first.find(FIRST)?;
+    let call_open = &first[..at];
+    let rest = &first[at + FIRST.len()..];
+    let key_at = rest.find(TEXT_KEY)?;
+    let name_to_key = &rest[..key_at];
+    let param_open = &name_to_key[name_to_key.rfind('<')?..];
+    let name_close = name_to_key.strip_suffix(param_open)?;
+    let after_key = &rest[key_at + TEXT_KEY.len()..];
+    let value_at = after_key.find(TEXT_VALUE)?;
+    let key_close = &after_key[..value_at];
+    let after_value = &after_key[value_at + TEXT_VALUE.len()..];
+    let number_key_at = after_value.find(NUMBER_KEY)?;
+    let param_close = after_value[..number_key_at].strip_suffix(param_open)?;
+    let after_number_key = &after_value[number_key_at + NUMBER_KEY.len()..];
+    let number_value_at = after_number_key.find(NUMBER_VALUE)?;
+    if &after_number_key[..number_value_at] != key_close {
+        return None;
+    }
+    let after_number_value = &after_number_key[number_value_at + NUMBER_VALUE.len()..];
+    let call_close = after_number_value.strip_prefix(param_close)?;
+    let format = ToolFormat {
+        call_open: call_open.to_owned(),
+        name_close: name_close.to_owned(),
+        param_open: param_open.to_owned(),
+        key_close: key_close.to_owned(),
+        param_close: param_close.to_owned(),
+        call_close: call_close.to_owned(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    };
+    let pieces = [
+        &format.call_open,
+        &format.name_close,
+        &format.param_open,
+        &format.key_close,
+        &format.param_close,
+        &format.call_close,
+    ];
+    if pieces.iter().any(|piece| piece.is_empty()) || format.trigger().is_empty() {
+        return None;
+    }
+    let one = |name: &str, args: &[(&str, &str)]| -> String {
+        let mut text = String::new();
+        text.push_str(&format.call_open);
+        text.push_str(name);
+        text.push_str(&format.name_close);
+        for (key, value) in args {
+            text.push_str(&format.param_open);
+            text.push_str(key);
+            text.push_str(&format.key_close);
+            text.push_str(value);
+            text.push_str(&format.param_close);
+        }
+        text.push_str(&format.call_close);
+        text
+    };
+    let first_written =
+        one(FIRST, &[(TEXT_KEY, TEXT_VALUE), (NUMBER_KEY, NUMBER_VALUE)]);
+    let second_written = one(SECOND, &[(LAST_KEY, LAST_VALUE)]);
+    let third_written = one(THIRD, &[]);
+    (first == first_written && second == second_written && third == third_written)
+        .then_some(format)
 }
 
 /// The calls of the probe message as the pieces of `format` write them.

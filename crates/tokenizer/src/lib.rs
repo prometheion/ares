@@ -74,6 +74,7 @@
 
 mod bpe;
 mod cache;
+mod channels;
 mod chat;
 mod error;
 mod fingerprint;
