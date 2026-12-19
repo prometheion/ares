@@ -41,8 +41,9 @@ one.
   slot table), so the layer never misses: it takes no transit, reads nothing ahead and keeps no
   free slot.
 - A VRAM loan for a prompt read alone takes the drafter's slots before the model's; promotions
-  bring its experts back afterwards, and the model's drafts pause meanwhile
-  ([flash-next-prompts.md](flash-next-prompts.md)).
+  bring its experts back afterwards, the drafter's layer before the model's, and the first step
+  after the pass waits for that layer while the model's layers fill behind it. The model's drafts
+  pause meanwhile ([flash-next-prompts.md](flash-next-prompts.md)).
 - After a step that only drafted, the store learns its picks as counts
   (`ExpertStore::drafter_picked`): heat, by which promotions bring its experts into VRAM, and
   reads into RAM of what no tier holds. While such a step runs, nothing of the layer is evicted

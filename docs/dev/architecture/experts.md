@@ -124,7 +124,9 @@ slowly and by heat. Misses are served by the CPU or over the link, whichever end
     slot evicts nothing and fills at once: a returned VRAM loan gives back thousands of empty
     slots, and filling them a step's room at a time left the reply after a long prompt at 10 to
     13 tokens/s against 36. The split of the steps' misses counts every upload on the link, so it
-    gives the CPU what would wait behind the fill.
+    gives the CPU what would wait behind the fill. A drafter's layer goes first (#423): its links
+    read no expert from RAM, and the first step after a pass waits for it
+    (`ExpertStore::drafter_filling`) while the model's layers fill behind it.
   - The pairing runs while both devices wait for the next step, so it walks the slots of the two
     tiers (`SlotSet::holdings`) instead of every expert, skips a layer where no outsider can take
     a free slot and no candidate beats the coldest member, and takes pairs from heaps (`Pairs`):

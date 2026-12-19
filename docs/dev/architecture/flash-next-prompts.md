@@ -174,8 +174,11 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
   model's layers give any (`Tier::vacate`'s first members). A prompt read alone is when no sequence
   drafts. While the loan holds such slots the model says its drafters are paused
   (`ExpertStore::drafter_on_loan`, `Model::drafters_paused`) and the conductor asks them for
-  nothing; when the loan returns, promotions refill the slots from RAM (`return_scratch`). A store
-  without the CPU half has no such promotions and lends none of the drafter's slots.
+  nothing; when the loan returns, promotions refill the slots from RAM (`return_scratch`), the
+  drafter's layer before the model's (`promote_hot`), and the first step after the pass waits for
+  that layer's bytes and table entries (`ExpertStore::drafter_filling`, `Flow::lend_pass`) while
+  the model's layers fill behind it (#423). A store without the CPU half has no such promotions
+  and lends none of the drafter's slots.
   - A sequence that generates beside a pass drafts nothing until the pass is done. On two cards
     that cost nothing: the sequence wrote 17 to 18 tokens a second either way, and the pass ran 2
     to 5 % faster ([`qwen4-35b.md`](../experiments/qwen4-35b.md), "Drafting pauses beside a pass").

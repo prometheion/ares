@@ -890,7 +890,22 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// follows when the bytes are there ([`ExpertStore::poll`]). Until then a
     /// step that needs the expert gets it from the CPU. As many uploads may be
     /// on the link as it has time for beside the uploads steps wait for.
+    /// A drafter's slots are the first a loan gives back, and its links read no expert
+    /// from RAM: fill its layer before any of the model's, whose thousands of uploads
+    /// would leave the block's hottest experts behind them on the link (#423).
     pub(super) fn promote_hot(&mut self) -> Result<(), StoreError> {
+        self.promote_hot_layers(false)
+    }
+
+    /// [`Self::promote_hot_layers`] for a drafter's layers alone.
+    pub(super) fn promote_drafter_hot(&mut self) -> Result<(), StoreError> {
+        self.promote_hot_layers(true)
+    }
+
+    /// Queues the promotions of the layers `only_drafter` names or, with false, of every
+    /// layer. A caller that waits for a drafter's layer before it queues the model's fills
+    /// the drafter's bytes and table entries first (#423).
+    fn promote_hot_layers(&mut self, only_drafter: bool) -> Result<(), StoreError> {
         let Some(hybrid) = self.hybrid.as_ref() else { return Ok(()) };
         let rule = hybrid.rule;
         let room: Vec<usize> = (0..self.devices.len()).map(|d| hybrid.promotion_room(d)).collect();
@@ -901,6 +916,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut keeps: Vec<(usize, u32, u32)> = Vec::new();
         let mut pairs = Pairs::default();
         for layer in 0..self.layers.len() {
+            if only_drafter && !self.layers[layer].drafter {
+                continue;
+            }
             let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
             let heat = self.heat.layer(layer);
             // The slots of both tiers, not every expert of the layer: members
@@ -940,7 +958,13 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.vram.sets[layer].keep_loan(expert, member);
             self.worth_stale[layer] = true;
         }
-        wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // A drafter's slots are the first a loan gives back, and its links read no expert
+        // from RAM: fill its layer before any of the model's, whose thousands of uploads
+        // would leave the block's hottest experts behind them on the link (#423).
+        wanted.sort_by(|a, b| {
+            let drafter = self.layers[a.1].drafter;
+            self.layers[b.1].drafter.cmp(&drafter).then_with(|| b.0.total_cmp(&a.0))
+        });
         for (_, layer, expert, leaves) in wanted {
             let device = self.layers[layer].device;
             let in_flight = self.hybrid.as_ref().map_or(usize::MAX, |h| h.in_flight[device]);
@@ -1204,6 +1228,12 @@ fn heat_of(order: u32) -> f32 {
 }
 
 impl Hybrid {
+    /// Whether a promotion of `layer`'s experts is on its way into its slots or has landed
+    /// and not been entered in its table yet.
+    pub(super) fn promoting_layer(&self, layer: usize) -> bool {
+        self.promoting.iter().any(|(l, _)| *l == layer)
+    }
+
     /// The promotions that may be on the link of `device` at once: as many
     /// uploads as the link does in the time of a step beside the uploads a
     /// step waits for, by the measured times of a step and of an upload, and
