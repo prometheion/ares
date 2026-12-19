@@ -717,7 +717,7 @@ impl NgramDrafter {
     /// Proposes up to `max_nodes` nodes of a best-first tree of continuations:
     /// the children of the longest matched suffix are the tokens that followed
     /// it in the corpus, best first, and each node's children are the tokens
-    /// that followed its own context, at most [`NGRAM_TREE_BRANCH`] a node.
+    /// that followed its own context, at most four a node.
     /// Each node's path chance is the product of the corpus's acceptance table
     /// cells along it. Empty when there is no match.
     pub fn draft_tree(&mut self, corpus: &NgramCorpus, max_nodes: usize) -> Vec<NgramNode> {
