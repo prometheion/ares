@@ -640,6 +640,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// For tests with the layers lag: whether the last part of a split by layers has
+    /// reached its hold; `None` before the parts are open.
+    pub fn layers_lag_at(&self) -> Option<bool> {
+        Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Whether a device has VRAM of its expert slots lent now (for wide steps or a pass);
     /// `None` before the parts are open.
     pub fn holds_loan(&self) -> Option<bool> {

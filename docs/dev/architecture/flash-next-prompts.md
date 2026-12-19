@@ -240,6 +240,22 @@ every other request waiting for seconds.
   are written before the next micro-batch's of that layer and after its own of the layer before, so
   every row sees what a step of all rows would. Only the `red.add` order of the experts' outputs and
   the attention plan's pieces differ, as between any two step widths.
+- *Overlap by layers.* On a split by layers the pass's chunks are **groups** of one chunk each
+  (`PassGroup`): a device runs its layers for a group, writes the group's last layer into its
+  residuals, sends them to the next device and goes on with the next group while the next device
+  receives and computes the group before. Every group keeps its chunk's buffers in the loan, so a
+  group handed over is not overwritten; a layer's experts are brought once for each group's rows.
+  A last chunk under a quarter of the group before is merged into that group, so its few rows do
+  not bring the layer's experts once more. A pass of one chunk (8K rows at most) is one group and
+  does not overlap. The counters of parcels sent and released are kept per hop (`Flow::pass_sent`,
+  `pass_released`, `pass_stopped`), so a split over three or more devices checks each link. A
+  pause stops all devices: the waiting loops (`await_parcel`, `await_room`) and the layer loop stop
+  when another part paused (`Flow::pass_paused`); a part with a device before takes every parcel
+  already sent into its micro-batch's chunk buffer (until the sender says it has stopped) and a
+  part with a device after waits until that device has taken everything it sent, so no parcel is
+  left in a link for the steps between the pieces. Each device goes on where it stopped. Prompt
+  progress counts groups, layers and micro-batches (`pass_share`), not layers over all the pass's
+  micro-batches, so the first group does not read as nearly complete.
 - *What a row keeps* between layers lies in VRAM the slots lend for the pass, in **chunks** of up to
   sixteen micro-batches or 8192 rows (`chunk_rows`), each buffer of a chunk in one range and one
   piece of the loan: the residual streams (40 KiB a row on Flash-Next), the layer's MoE output (the

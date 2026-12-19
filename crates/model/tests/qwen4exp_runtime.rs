@@ -2098,6 +2098,61 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
     }
 }
 
+/// A pause of a pass split by layers while the device before waits in `await_room` leaves
+/// no parcel of the pass in the link: the last part takes the parcels already sent into its
+/// chunks before it pauses, the short request that cuts in reads its own rows, and the pass
+/// goes on from where it stopped. Both answers are as they are alone. (Before the parcels
+/// were drained, the short request's first step on the last part read the pass's parcel as
+/// its residual and answered with wrong tokens.)
+#[test]
+fn a_pause_with_parcels_in_the_link_keeps_them_for_the_pass() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let long = prompt(480, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let short_reference = reference_answer_at(&path, &short, 8);
+    let long_reference = reference_answer_at(&path, &long, 8);
+    let (runtime, _) = start_passing(&path, Placement::Layers, 16, 512, 16);
+    let long_alone = ask(&runtime, 1, &long, 8);
+    let short_alone = ask(&runtime, 2, &short, 8);
+    runtime.shutdown();
+    let (runtime, model) = start_serving_with_lag(
+        &path,
+        Placement::Layers,
+        16,
+        512,
+        16,
+        Serve::Measured,
+        None,
+        RuntimeConfig { warm_up: false, ..RuntimeConfig::default() },
+        Some(WorkerLag::LayersAwaitAsk),
+    );
+    let long_rx = submit(&runtime, 3, &long, 8);
+    // The long prompt's pass has begun and the last part is held after its first
+    // micro-batch; the short request then asks the pass to pause while the device before
+    // fills the link with the next group's parcels.
+    let waited = std::time::Instant::now();
+    while model.layers_lag_at() != Some(true) {
+        assert!(waited.elapsed() < Duration::from_secs(60), "the last part never reached its hold");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let short_rx = submit(&runtime, 4, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+    runtime.shutdown();
+    eprintln!(
+        "PAUSE LINK Layers: {paused} steps paused; short {short_got:?} (alone {short_alone:?}, \
+         reference {short_reference:?}); long {long_got:?} (alone {long_alone:?}, reference \
+         {long_reference:?})"
+    );
+    assert!(paused >= 1, "the long prompt's pass never paused");
+    assert_near_the_reference("Layers, short", &path, &short, &short_got);
+    assert_near_the_reference("Layers, long", &path, &long, &long_got);
+}
+
 /// A request that cuts in between the pieces of a long prompt whose K and V lie in host
 /// memory: its prompt step of the own rows is a pass of one micro-batch with a copy of the far
 /// slots on a loan ([`a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy`]), and it
@@ -2761,12 +2816,29 @@ fn start_serving_with(
     slot_bytes: Option<u64>,
     config: RuntimeConfig,
 ) -> (Runtime, Arc<Qwen4Exp>) {
+    start_serving_with_lag(path, placement, pages, pass_rows, own, serve, slot_bytes, config, None)
+}
+
+/// [`start_serving_with`] whose test holds a part back with `lag` ([`WorkerLag`]).
+#[allow(clippy::too_many_arguments)]
+fn start_serving_with_lag(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, own);
     opts.pass_rows = pass_rows;
     opts.serve = serve;
+    opts.worker_lag = lag;
     if slot_bytes.is_some() {
         opts.slot_bytes = slot_bytes;
         opts.reserve = None;
