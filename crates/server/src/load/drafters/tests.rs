@@ -213,21 +213,24 @@ fn a_mixtures_block_by_default_is_weighed_once_for_each_setup() {
     assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
 }
 
-/// A mixture's file that carries its block, loaded by path, drafts with no block by default:
-/// the block of a mixture drafts by default only where its table says so. Named, it drafts.
+/// A mixture's file that carries its block, loaded by path, drafts with it by default and is
+/// weighed at its first load like the same model by name. Named, it drafts without weighing;
+/// `--drafters none` turns it off.
 #[test]
-fn a_mixtures_file_with_its_block_drafts_by_default_only_by_name() {
+fn a_mixtures_file_with_its_block_drafts_by_default_and_is_weighed() {
     let root = scratch("drafters-carried");
     let model = synthetic();
     let carried = model.bytes_with_mtp(EXPERTS.unwrap());
     let by_default = by_path(&root, &carried, None);
     let gguf = Gguf::open(&by_default.model).unwrap();
     assert!(Full::mtp(&gguf).is_some() && mixture(&gguf));
-    assert!(
-        plan(&by_default, Mode::Decide, &STOP)
-            .unwrap()
-            .is_none_or(|p| p.settled.is_empty() && p.open.is_empty() && p.weigh.is_none())
-    );
+    let default = plan_of(&by_default, Mode::Decide);
+    assert!(default.weigh.is_some(), "a mixture's default block is weighed: {default:?}");
+    assert!(!default.open.is_empty() || !default.settled.is_empty(), "{default:?}");
+    // The explicit way off.
+    let off = LoadOptions { drafters: Some(Vec::new()), ..by_default.clone() };
+    assert!(plan(&off, Mode::Decide, &STOP).unwrap().is_none());
+    // Named, it drafts without weighing.
     let named = by_path(&root, &carried, Some(vec![Drafter::Mtp]));
     let used = plan_of(&named, Mode::Decide);
     assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
@@ -235,6 +238,29 @@ fn a_mixtures_file_with_its_block_drafts_by_default_only_by_name() {
     let dense = root.join("no-experts.gguf");
     ares_gguf::GgufBuilder::new().str("general.architecture", "qwen4exp").write(&dense).unwrap();
     assert!(!mixture(&Gguf::open(&dense).unwrap()));
+}
+
+/// A file of a model the table knows, by the family of its norms, drafts with the model's
+/// official MTP block by default, like the same model by name. Needs the small 27B file, which
+/// carries no block.
+#[test]
+fn a_known_family_file_drafts_with_the_tables_official_mtp_block_by_default() {
+    let Some(path) = std::env::var_os("ARES_TEST_QWEN38_27B_IQ2") else {
+        eprintln!("skipped: set ARES_TEST_QWEN38_27B_IQ2 to run this test on that file");
+        return;
+    };
+    let mut options = LoadOptions::new(path);
+    options.models_dir = Some(scratch("drafters-family"));
+    let gguf = Gguf::open(&options.model).unwrap();
+    let named = family(&gguf).expect("the file is of the model");
+    assert_eq!(named.name, "qwen3.8-27b");
+    assert!(Full::mtp(&gguf).is_none());
+    let (found, others) = wanted(&options, &gguf).unwrap();
+    assert!(others.is_empty(), "{others:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].kind, Kind::Mtp);
+    assert_eq!(found[0].origin, Origin::Official(&named.mtp));
+    assert!(missing(&options).unwrap().contains("MTP/mtp-Qwen3.8-27B-Q4_0.gguf"));
 }
 
 /// The block is measured before and after the model without it: where the two disagree the
