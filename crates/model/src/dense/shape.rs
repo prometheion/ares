@@ -288,7 +288,7 @@ impl Shape {
         let step_pages = max_rows.max(1).div_ceil(ENTRY_CELLS);
         let pages = window_pages + step_pages + 1;
         let context_pages = (self.n_ctx as u64).div_ceil(u64::from(ENTRY_CELLS)) as u32;
-        (pages < context_pages).then_some(pages).unwrap_or(0)
+        if pages < context_pages { pages } else { 0 }
     }
 
     /// Whether layer `layer` uses a per-sequence ring under `formats` and

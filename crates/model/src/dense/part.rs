@@ -386,6 +386,10 @@ struct Group {
     record: u64,
 }
 
+/// Where an attention plan of the step is: its group, whether it is the ring group's
+/// plan, its number of KV heads and its sliding window, with the plan on the device.
+type StepPlan<B> = (usize, bool, u32, Option<u32>, <B as Gpu>::PlanBuffers);
+
 /// One device's part of the model, which runs the layer graph of architecture `A`.
 pub struct Part<B: Gpu, A: DenseArchitecture> {
     index: usize,
@@ -457,7 +461,7 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     plan_config: B::PlanConfig,
     /// The attention plans of the step, by group, whether of the ring group, number of KV
     /// heads and sliding window.
-    plans: Vec<(usize, bool, u32, Option<u32>, B::PlanBuffers)>,
+    plans: Vec<StepPlan<B>>,
     /// Where the plans of a step are written on the host and where one copy
     /// on the step's stream puts them on the device.
     plan_host: B::PinnedBuffer,
