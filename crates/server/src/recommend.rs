@@ -242,9 +242,11 @@ fn view_of(
     };
     let said = |e: LoadError| e.to_string();
     let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
-    // A dense model goes to the dense pipeline's plan: a `qwen35` model, and a `qwen4exp` one
-    // whose layers have no experts (decided by its header, as the load decides by the file).
+    // A dense model goes to the dense pipeline's plan: a `qwen35` or `muse-glimmer` model, and a
+    // `qwen4exp` one whose layers have no experts (decided by its header, as the load decides by
+    // the file).
     let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
+        || named.architecture == ares_model::muse_glimmer::config::ARCHITECTURE
         || crate::load::dense_qwen4(&hollow(false)?).map_err(said)?;
     if dense {
         // With the block of a fetched drafter where the file has none.
