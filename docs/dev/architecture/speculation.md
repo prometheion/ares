@@ -589,8 +589,8 @@ for the chain runs) show where each wins with one row per node:
 
 The honest result is that a branch set pays where alternative continuations exist (German DFlash,
 some MTP prompts); a deep near-certain chain or a copying text is at least as well served by the
-chain, and the scheduler may choose either per window. #21 stays open for further tree-shape
-tuning and measurements on more models.
+chain, and the scheduler may choose either per window. Further tree-shape tuning and measurements
+on more models build on this.
 
 **Not built:**
 
