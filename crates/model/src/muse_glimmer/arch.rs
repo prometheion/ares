@@ -17,10 +17,8 @@ pub struct Architecture;
 impl DenseArchitecture for Architecture {
     const NAME: &'static str = "muse-glimmer";
     const MTP_LABEL: &'static str = "muse-glimmer MTP block";
-    // The post-norms after each half are applied to the whole half's result on a device; a
-    // tensor split sums partial results before them, which this builder does not express yet.
-    const TENSOR_SPLIT: bool = false;
-    const TENSOR_SPLIT_BY_DEFAULT: bool = false;
+    // A tensor split sums the halves' partial results and applies the post-norm to the sum
+    // before the residual add (`dense/part/tensor.rs`).
     type Config = Config;
     type Error = Error;
 
@@ -60,14 +58,18 @@ impl DenseArchitecture for Architecture {
         match half.kind {
             HalfKind::Attention { block, weights, state } => {
                 halves::attend(part, env, weights, &state, false)?;
-                if let Some(weight) = block.attn_post_norm {
+                if let Some(weight) = block.attn_post_norm
+                    && !part.is_tensor_split()
+                {
                     part.post_norm_partial(env, part.weight_at(weight))?;
                 }
                 Ok(())
             }
             HalfKind::Ffn { block, weights } => {
                 halves::ffn(part, env, weights)?;
-                if let Some(weight) = block.ffn_post_norm {
+                if let Some(weight) = block.ffn_post_norm
+                    && !part.is_tensor_split()
+                {
                     part.post_norm_partial(env, part.weight_at(weight))?;
                 }
                 Ok(())

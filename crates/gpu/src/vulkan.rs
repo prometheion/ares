@@ -843,7 +843,29 @@ fn vk_merge_norm(n: MergeNorm) -> Result<ares_vulkan::MergeNorm> {
         MergeNorm::Quantized { weight, act } => {
             ares_vulkan::MergeNorm::Quantized { weight: vk(weight), act: vk(act) }
         }
-        MergeNorm::F16 { .. } | MergeNorm::Both { .. } => {
+        MergeNorm::PostNone { post_weight, post_eps } => {
+            ares_vulkan::MergeNorm::PostNone { post_weight: vk(post_weight), post_eps }
+        }
+        MergeNorm::PostRows { post_weight, post_eps, weight, out } => {
+            ares_vulkan::MergeNorm::PostRows {
+                post_weight: vk(post_weight),
+                post_eps,
+                weight: vk(weight),
+                out: vk(out),
+            }
+        }
+        MergeNorm::PostQuantized { post_weight, post_eps, weight, act } => {
+            ares_vulkan::MergeNorm::PostQuantized {
+                post_weight: vk(post_weight),
+                post_eps,
+                weight: vk(weight),
+                act: vk(act),
+            }
+        }
+        MergeNorm::F16 { .. }
+        | MergeNorm::Both { .. }
+        | MergeNorm::PostF16 { .. }
+        | MergeNorm::PostBoth { .. } => {
             return Err(ares_vulkan::Error::Invalid {
                 what: "merge",
                 detail: "the merges that write f16 activations are not built on Vulkan".into(),

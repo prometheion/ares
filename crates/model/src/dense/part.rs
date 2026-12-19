@@ -1813,6 +1813,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.d
     }
 
+    /// Whether the parts of this model share each layer across devices.
+    pub(crate) fn is_tensor_split(&self) -> bool {
+        self.split == Split::Tensor
+    }
+
     /// The rotary positions of the next step's rows, a set of four per row, or
     /// none when every row is at its cell (`(p, p, p, 0)` for cell `p`).
     pub fn set_rotary(&mut self, rotary: Vec<[i32; 4]>) {

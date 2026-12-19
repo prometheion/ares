@@ -1419,20 +1419,42 @@ pub enum MergeNorm {
     /// kernels: the layout of `Kernels::quantize_activations` over all rows, then the
     /// f32 values (the bytes of [`ares_quant::act::Layout`]).
     Quantized { weight: DevicePtr, act: DevicePtr },
+    /// Sum the partials, RMS-normalise the sum with `post_weight` and
+    /// `post_eps`, add that to the residual, and nothing more.
+    PostNone { post_weight: DevicePtr, post_eps: f32 },
+    /// As [`MergeNorm::PostNone`], then [`MergeNorm::Rows`].
+    PostRows { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, out: DevicePtr },
+    /// As [`MergeNorm::PostNone`], then [`MergeNorm::Quantized`].
+    PostQuantized { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, act: DevicePtr },
 }
 
 impl MergeNorm {
-    /// The kernel's arguments: weight, rows, activations, and the mode with
-    /// the bit for the wide wire form.
-    fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, u32) {
+    /// The kernel's arguments: weight, rows, activations, the post-norm weight
+    /// and epsilon, and the mode with the bit for the wide wire form.
+    fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, DevicePtr, f32, u32) {
         let wide = match wire {
             Wire::F16 => 0,
             Wire::F32 => 256,
         };
         match self {
-            Self::None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, wide),
-            Self::Rows { weight, out } => (weight, out, DevicePtr::NULL, 1 | wide),
-            Self::Quantized { weight, act } => (weight, DevicePtr::NULL, act, 2 | wide),
+            Self::None => {
+                (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0.0, wide)
+            }
+            Self::Rows { weight, out } => {
+                (weight, out, DevicePtr::NULL, DevicePtr::NULL, 0.0, 1 | wide)
+            }
+            Self::Quantized { weight, act } => {
+                (weight, DevicePtr::NULL, act, DevicePtr::NULL, 0.0, 2 | wide)
+            }
+            Self::PostNone { post_weight, post_eps } => {
+                (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, post_weight, post_eps, 8 | wide)
+            }
+            Self::PostRows { post_weight, post_eps, weight, out } => {
+                (weight, out, DevicePtr::NULL, post_weight, post_eps, 9 | wide)
+            }
+            Self::PostQuantized { post_weight, post_eps, weight, act } => {
+                (weight, DevicePtr::NULL, act, post_weight, post_eps, 10 | wide)
+            }
         }
     }
 }
@@ -1537,8 +1559,8 @@ impl LayerKernels {
                 ),
             ));
         }
-        let (weight, xn, act, mode) = norm.args(form);
-        for ptr in [x, own, peers, weight, xn, act] {
+        let (weight, xn, act, post_weight, post_eps, mode) = norm.args(form);
+        for ptr in [x, own, peers, weight, xn, act, post_weight] {
             check_align("merge", ptr, 16)?;
         }
         if n_rows == 0 {
@@ -1557,7 +1579,9 @@ impl LayerKernels {
             .u32(n_rows)
             .u32(d)
             .f32(eps)
-            .u32(mode);
+            .u32(mode)
+            .ptr(post_weight)
+            .f32(post_eps);
         // SAFETY: the argument list matches layer_merge_wire.comp.
         unsafe { self.merge_wire.get()?.launch(stream, self.grid(n_rows), args) }
     }
