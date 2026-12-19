@@ -1621,6 +1621,25 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
             )
         }?)
     }
+
+    unsafe fn tree(
+        &self,
+        stream: &Stream,
+        vals: DevicePtr,
+        lattice: DevicePtr,
+        seqs: DevicePtr,
+        k: u32,
+        positions: u32,
+        tree: DevicePtr,
+        sequences: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::tree(
+                self, stream, vals, lattice, seqs, k, positions, tree, sequences,
+            )
+        }?)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

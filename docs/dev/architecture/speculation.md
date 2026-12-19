@@ -7,7 +7,7 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | --- | --- | --- |
 | N-gram drafter (`ngram`) | continues the longest earlier occurrence of the current text, in this request or another: one suffix automaton over a corpus all sequences share (`NgramCorpus`, `NgramDrafter`; after TensorRT-LLM, SGLang and vLLM's suffix decoding), with a confidence per proposed token and a bound on memory. llama.cpp's map and cache variants are not built | built; takes part next to a model drafter, never alone |
 | MTP (`mtp`) | the model's own draft block: one more layer of its own kind | built for every model on one driver (`blocks/mtp.rs`) in every placement, from the model file or a file of the block. The chain and its picks stay on the device. A chain has up to the window's rows less one links (7 on the 27B, 3 on the mixtures by default) |
-| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, not under a layer split. The pass walks a chain; the lattice tree fill (`dflash::grow_tree`) is built for the tree verification still to come. DSpark and DFlash 1 files are refused by name |
+| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, not under a layer split. The pass walks a chain and keeps the lattice; the lattice tree fill (`dflash::grow_tree` on the CPU, and `ares_dflash_tree` on the device for the drafter's windows) is built for the tree verification still to come. DSpark and DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
 | Draft trees | several branches verified in one window | partly built (#21): the choice ranks tree offers by path chance (`Offer::parents` in `crates/sched/src/window.rs`) and the DFlash lattice grows a best-first tree with optional MTP spine links (`dflash::grow_tree`); tree verification in the shared blocks, device tree fill and experts read ahead are not built |
@@ -542,8 +542,9 @@ Flash-Next's 71 %, 26 % and 6 %
 
 - Trees (#21): the lattice is computed and kept per pass (`Drafter::lattice`); the walk takes only its
   first-choice path. The tree fill from the lattice (with MTP links mixed into the spine) and the
-  scheduler's ranking of tree offers are built in `ares-model` and `ares-sched`; the device selector,
-  tree verification in the shared blocks (attention over a node's ancestors, recurrent state per
+  scheduler's ranking of tree offers are built in `ares-model` and `ares-sched`, and the device
+  selector fills the best-first tree of each drafter's window (`ares_dflash_tree`); tree
+  verification in the shared blocks (attention over a node's ancestors, recurrent state per
   branch, commit of the accepted path into canonical cells) and reading a tree's experts ahead are
   not.
 - On a device of its own: the MTP block, the dense pipeline's drafter, a drafter on a device of

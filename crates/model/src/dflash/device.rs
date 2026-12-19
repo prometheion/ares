@@ -111,6 +111,7 @@ struct Scratch {
     lattice: u64,
     drafts: u64,
     probs: u64,
+    tree: u64,
     // The inject, `inject_rows` rows.
     fused: u64,
     y: u64,
@@ -255,6 +256,7 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.lattice = take(drafted * (k + k * k) * 4);
     s.drafts = take(drafted * 4);
     s.probs = take(drafted * 4);
+    s.tree = take(drafted * 16);
     s.fused = take(inject * d * 4);
     s.y = take(inject * d * 4);
     s.part = take(inject * d * 4);
@@ -302,6 +304,8 @@ pub struct Drafter<B: Gpu = Cuda> {
     pass: Vec<PassSeq>,
     /// The drafts' shares of the last pass, copied to the host.
     probs_host: B::PinnedBuffer,
+    /// The tree nodes of the last pass, one [`ares_cuda::DflashTreeNode`] per place.
+    tree_host: B::PinnedBuffer,
     drafted: u32,
     clock: [B::Event; 2],
     clock_pending: bool,
@@ -475,6 +479,7 @@ impl<B: Gpu> Drafter<B> {
             taps: 0,
             pass: Vec::new(),
             probs_host: B::PinnedBuffer::new(device, drafted * 4)?,
+            tree_host: B::PinnedBuffer::new(device, drafted * 16)?,
             drafted: 0,
             clock: [B::Event::timed(device)?, B::Event::timed(device)?],
             clock_pending: false,
@@ -1131,12 +1136,27 @@ impl<B: Gpu> Drafter<B> {
                 self.at(s.probs),
                 n,
             )?;
-            // The shares, to where the host reads them after the step.
+            self.kernels.tree(
+                stream,
+                self.at(s.vals),
+                self.at(s.lattice),
+                self.rec(self.pass_select),
+                k,
+                drafted,
+                self.at(s.tree),
+                n,
+            )?;
+            // The shares and the best-first trees, to where the host reads them after the step.
             let total = self.pass.iter().map(|p| p.place + p.wanted).max().unwrap_or(0);
             stream.copy_to_host(
                 self.probs_host.as_mut_ptr(),
                 self.at(s.probs),
                 total as usize * 4,
+            )?;
+            stream.copy_to_host(
+                self.tree_host.as_mut_ptr(),
+                self.at(s.tree),
+                total as usize * 16,
             )?;
             self.drafted = total;
         }
@@ -1154,6 +1174,19 @@ impl<B: Gpu> Drafter<B> {
         let at = place as usize * 4;
         let b = &self.probs_host[at..at + 4];
         f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    /// Node `place` of the best-first tree of the last pass: its token, its
+    /// parent node in its window (`None` for a child of the newest token),
+    /// its depth and the chance of its path. `None` for an unused place.
+    pub fn tree_node(&self, place: u32) -> Option<ares_cuda::DflashTreeNode> {
+        if place >= self.drafted {
+            return None;
+        }
+        let at = place as usize * ares_cuda::DflashTreeNode::BYTES;
+        let b = &self.tree_host[at..at + ares_cuda::DflashTreeNode::BYTES];
+        let node = ares_cuda::DflashTreeNode::from_bytes(b);
+        (node.parent != -2).then_some(node)
     }
 
     /// The drafts of the last pass in the list: one past the last place.
