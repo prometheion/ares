@@ -287,7 +287,7 @@ fn dense_qwen4_lora_on<D: TestDevice>() {
                 .unwrap();
             check_logits(
                 &format!("{placement}, decode {step}"),
-                &out.scores,
+                out.scores,
                 &next_want,
                 &mut worst,
             );
