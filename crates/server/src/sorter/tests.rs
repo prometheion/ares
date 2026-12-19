@@ -264,3 +264,52 @@ fn each_reply_of_a_request_ends_its_reasoning_at_the_marker() {
     let got = sorted_in(other, &format!("I look.\n{NOW}"), &[]);
     assert_eq!(got, reply("I look.", "", &[("now", "{}")]));
 }
+
+#[test]
+fn a_reply_in_channels_sorts_its_reasoning_commentary_and_atem_call() {
+    let thinking = ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ares_api::ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    };
+    let format = ToolFormat {
+        call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+        name_close: "\">\n".into(),
+        param_open: "<atem:parameter name=\"".into(),
+        key_close: "\">".into(),
+        param_close: "</atem:parameter>\n".into(),
+        call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    };
+    let weather: ares_api::Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+    }))
+    .unwrap();
+    let tools: HashMap<String, ares_api::Json> = [("get_weather".to_owned(), weather)].into();
+    let sorter = || {
+        Sorter::new(
+            Splitter::extracting(&thinking, &thinking.prompt_on),
+            Some(CallSplitter::new(format.clone(), tools.clone(), true, "call_".into())),
+        )
+    };
+    let text = " to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>Checking.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Köln</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    let expected = reply("Think.", "Checking.", &[("get_weather", r#"{"city":"Köln"}"#)]);
+    assert_eq!(sorted_in(sorter(), text, &[]), expected);
+    // One byte at a time, so that every marker is cut across pieces.
+    let cuts: Vec<usize> = (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), text, &cuts), expected);
+}

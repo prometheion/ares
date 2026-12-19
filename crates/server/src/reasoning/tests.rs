@@ -835,3 +835,47 @@ fn a_reply_in_named_channels_is_split_whatever_the_pieces_cut() {
         }
     }
 }
+
+/// Muse Glimmer's channel framing, as its template declares it.
+fn channels() -> ThinkingFormat {
+    use ares_api::ChannelFormat;
+    ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    }
+}
+
+#[test]
+fn a_channel_reply_follows_reasoning_format_none_and_both_kinds_of_continuation() {
+    let format = channels();
+    // `reasoning_format: none`: the reply is raw text, with the end of the
+    // prompt in front of it, channel markers included.
+    let asked = asked_from(&[("reasoning_format", text("none"))]).unwrap();
+    let plan = plan(&asked, Some(&format), ReasoningFormat::Auto).unwrap();
+    let reply =
+        " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+    assert_eq!(sorted(plan, reply), pair("", &format!("<|start|>assistant{reply}")));
+    // Continuing reasoning: the continuation is reasoning until the channel
+    // ends, then the answer channel is content.
+    let rest = "more thought<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+    assert_eq!(whole(Splitter::continuing(&format), rest), pair("more thought", "Answer."));
+    // Continuing content: the body goes on as content and the turn's end is
+    // layout.
+    assert_eq!(
+        whole(Splitter::continuing_content(&format), " more answer.<|eot|>"),
+        pair("", " more answer.")
+    );
+}

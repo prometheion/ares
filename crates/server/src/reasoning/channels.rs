@@ -140,11 +140,8 @@ impl ChannelSplitter {
         if let Some(at) = rest.find(message.as_str()) {
             let recipient = rest[..at].to_owned();
             self.buffer.drain(..recipient_prefix.len() + at + message.len());
-            self.state = if recipient == self.format.reasoning {
-                State::Reasoning
-            } else {
-                State::Content
-            };
+            self.state =
+                if recipient == self.format.reasoning { State::Reasoning } else { State::Content };
             self.first = false;
             return true;
         }
@@ -191,11 +188,7 @@ impl ChannelSplitter {
     }
 
     fn format_marker_len(&self, which: usize) -> usize {
-        if which == 0 {
-            self.format.channel_end.len()
-        } else {
-            self.format.turn_end.len()
-        }
+        if which == 0 { self.format.channel_end.len() } else { self.format.turn_end.len() }
     }
 
     fn emit(split: &mut Split, reasoning: bool, text: &str) {

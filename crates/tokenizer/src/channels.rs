@@ -65,9 +65,7 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ChannelFormat> {
 
     let mut assistant = Message::new("assistant", ANSWER);
     assistant.reasoning_content = REASONING.to_owned();
-    let text = template
-        .render(&[user.clone(), assistant], &[], &no_gen)
-        .ok()?;
+    let text = template.render(&[user.clone(), assistant], &[], &no_gen).ok()?;
     let rpos = text.find(REASONING)?;
     let before = &text[..rpos];
     let ppos = before.rfind(&prompt)?;
@@ -76,9 +74,8 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ChannelFormat> {
     let message = &reason_suffix[reason_suffix.len() - message_len..];
     let reason_head = &reason_suffix[..reason_suffix.len() - message_len];
 
-    let content_text = template
-        .render(&[user.clone(), Message::new("assistant", ANSWER)], &[], &no_gen)
-        .ok()?;
+    let content_text =
+        template.render(&[user.clone(), Message::new("assistant", ANSWER)], &[], &no_gen).ok()?;
     let apos = content_text.find(ANSWER)?;
     let before_answer = &content_text[..apos];
     let ppos = before_answer.rfind(&prompt)?;
@@ -156,11 +153,7 @@ pub(crate) fn channels_of(text: &str, format: &ChannelFormat) -> Vec<(String, St
         let body_start = start + format.recipient.len() + message_at + format.message.len();
         let body_rest = &text[body_start..];
         let ends = [body_rest.find(&format.channel_end), body_rest.find(&format.turn_end)];
-        let found = ends
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .min_by_key(|(_, at)| *at);
+        let found = ends.into_iter().flatten().enumerate().min_by_key(|(_, at)| *at);
         match found {
             Some((which, end)) => {
                 out.push((recipient, body_rest[..end].to_owned()));

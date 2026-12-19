@@ -224,7 +224,10 @@ fn channel_format(template: &ChatTemplate, channels: &ChannelFormat) -> Option<T
     let text = rendered(template, false)?;
     let rendered_channels = crate::channels::channels_of(&text, channels);
     let body_of = |name: &str| {
-        rendered_channels.iter().find(|(recipient, _)| recipient == name).map(|(_, body)| body.as_str())
+        rendered_channels
+            .iter()
+            .find(|(recipient, _)| recipient == name)
+            .map(|(_, body)| body.as_str())
     };
     let (first, second, third) = (body_of(FIRST)?, body_of(SECOND)?, body_of(THIRD)?);
     let at = first.find(FIRST)?;
@@ -283,12 +286,10 @@ fn channel_format(template: &ChatTemplate, channels: &ChannelFormat) -> Option<T
         text.push_str(&format.call_close);
         text
     };
-    let first_written =
-        one(FIRST, &[(TEXT_KEY, TEXT_VALUE), (NUMBER_KEY, NUMBER_VALUE)]);
+    let first_written = one(FIRST, &[(TEXT_KEY, TEXT_VALUE), (NUMBER_KEY, NUMBER_VALUE)]);
     let second_written = one(SECOND, &[(LAST_KEY, LAST_VALUE)]);
     let third_written = one(THIRD, &[]);
-    (first == first_written && second == second_written && third == third_written)
-        .then_some(format)
+    (first == first_written && second == second_written && third == third_written).then_some(format)
 }
 
 /// The calls of the probe message as the pieces of `format` write them.
@@ -477,6 +478,83 @@ mod tests {
         assert_eq!(format.after_trigger(), "\n{\"name\": \"");
         // The tagged form is not.
         assert!(!detect(&template(TAGGED)).expect("a format").json_arguments());
+    }
+
+    /// A template that frames replies in named channels and writes each tool
+    /// call as an ATEM body in the channel named after the tool (Muse
+    /// Glimmer's form).
+    const CHANNELS: &str = r#"{%- macro render_atem(tc) -%}
+{{- '<atem:function_calls>\n<atem:invoke name="' -}}{{- tc.function.name -}}{{- '">\n' -}}
+{%- for key, value in tc.function.arguments|items -%}
+{{- '<atem:parameter name="' -}}{{- key -}}{{- '">' -}}{{- value -}}{{- '</atem:parameter>\n' -}}
+{%- endfor -%}
+{{- '</atem:invoke>\n</atem:function_calls>' -}}
+{%- endmacro -%}
+{%- for message in messages -%}
+{%- if message.role == 'user' -%}<|start|>user<|message|>{{ message.content }}<|eot|>
+{%- elif message.role == 'assistant' -%}
+{%- if message.reasoning_content -%}<|start|>assistant to=self<|message|>{{ message.reasoning_content }}<|eom|>{%- endif -%}
+{%- if message.tool_calls -%}
+{%- if message.content -%}<|start|>assistant to=commentary<|message|>{{ message.content }}<|eom|>{%- endif -%}
+{%- for tool_call in message.tool_calls -%}
+<|start|>assistant to={{ tool_call.function.name }}<|message|>{{ render_atem(tool_call) }}{{ '<|eot|>' if loop.last else '<|eom|>' }}
+{%- endfor -%}
+{%- elif message.content -%}<|start|>assistant to=user<|message|>{{ message.content }}<|eot|>{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}"#;
+
+    #[test]
+    fn the_calls_of_a_channel_template_are_read_off_its_tool_channels() {
+        let template = template(CHANNELS);
+        let format = detect(&template).expect("a channel format");
+        assert_eq!(
+            format,
+            ToolFormat {
+                call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+                name_close: "\">\n".into(),
+                param_open: "<atem:parameter name=\"".into(),
+                key_close: "\">".into(),
+                param_close: "</atem:parameter>\n".into(),
+                call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+                before_calls: String::new(),
+                between_calls: String::new(),
+            }
+        );
+        assert_eq!(format.trigger(), "<atem:function_calls>");
+        let thinking = template.thinking_format().expect("channel thinking");
+        let channels = thinking.channels.expect("the channel framing");
+        assert_eq!(
+            (channels.prompt.as_str(), channels.reasoning.as_str()),
+            ("<|start|>assistant", "self")
+        );
+        assert_eq!(
+            (thinking.prompt_on.as_str(), thinking.end.as_str()),
+            ("<|start|>assistant", "<|eom|>")
+        );
+        // The rendered assistant turn has the commentary channel and one
+        // channel per call, each call body framed by the format's pieces.
+        let text = rendered(&template, false).expect("a rendering");
+        let own = crate::channels::channels_of(&text, &channels);
+        assert_eq!(own.len(), 4);
+        assert_eq!(own[0], ("commentary".to_owned(), ANSWER.to_owned()));
+        let body = |name: &str, args: &[(&str, &str)]| {
+            let mut body = format!("{}{name}{}", format.call_open, format.name_close);
+            for (key, value) in args {
+                body.push_str(&format!(
+                    "{}{key}{}{value}{}",
+                    format.param_open, format.key_close, format.param_close
+                ));
+            }
+            body.push_str(&format.call_close);
+            body
+        };
+        assert_eq!(
+            own[1],
+            (FIRST.to_owned(), body(FIRST, &[(TEXT_KEY, TEXT_VALUE), (NUMBER_KEY, NUMBER_VALUE)]))
+        );
+        assert_eq!(own[2], (SECOND.to_owned(), body(SECOND, &[(LAST_KEY, LAST_VALUE)])));
+        assert_eq!(own[3], (THIRD.to_owned(), body(THIRD, &[])));
     }
 
     #[test]
