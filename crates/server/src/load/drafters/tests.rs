@@ -283,7 +283,7 @@ fn a_known_family_file_drafts_with_the_tables_official_mtp_block_by_default() {
     assert!(others.is_empty(), "{others:?}");
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].kind, Kind::Mtp);
-    assert_eq!(found[0].origin, Origin::Official(&named.mtp));
+    assert_eq!(found[0].origin, Origin::Official(named.mtp.as_ref().unwrap()));
     assert!(missing(&options).unwrap().contains("MTP/mtp-Qwen3.8-27B-Q4_0.gguf"));
 }
 
