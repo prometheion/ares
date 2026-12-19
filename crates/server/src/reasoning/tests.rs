@@ -821,8 +821,7 @@ fn a_reply_in_named_channels_is_split_whatever_the_pieces_cut() {
         for step in [1usize, 2, 3, 5, 100] {
             let mut splitter = Splitter::extracting(&format, &format.prompt_on);
             let mut got = Split::default();
-            let mut pieces = text.as_bytes().chunks(step);
-            while let Some(chunk) = pieces.next() {
+            for chunk in text.as_bytes().chunks(step) {
                 let piece = std::str::from_utf8(chunk).unwrap();
                 let split = splitter.push(piece);
                 got.reasoning.push_str(&split.reasoning);

@@ -248,7 +248,7 @@ fn the_post_norms_after_a_merge_match_the_formula() {
     let f16_bytes = |n_in: u32, n: u32| Kernels::activation_bytes(ActivationForm::F16, n_in, n);
     let copy_at = |values: u64| act::Layout::of(values).values_at;
     let f32s = |bytes: &[u8]| -> Vec<f32> {
-        bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     };
     let rel_max = |got: &[f32], want: &[f32]| -> f32 {
         let scale = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
