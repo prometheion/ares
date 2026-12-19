@@ -482,11 +482,16 @@ and three second asks.
 
 | Layer split | Bounds | Slots | Prompt 8K | 16K | 32K (tok/s) | Decode, first / second (tok/s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| main, measured at load | 0/36/40 | 4300 | 1605-1630 | 2197-2203 | 2182-2189 | 60-61 / 93-94 |
+| main, measured at load | 0/36/40 | 4300 | 1605-1630 | 2197-2203 | 2182-2189 | 60-65 / 87-94 |
 | branch, measured at load | 0/36/40 | 4300 | 1631-1657 | 2346-2351 | 2380-2384 | 61-64 / 83-88 |
 | main, `--shares 0.5,0.5` | 0/20/40 | 7380-7400 | 1275-1283 | 1538-1539 | 1534-1541 | 62-64 / 82-84 |
 | branch, `--shares 0.5,0.5` | 0/20/40 | 7400 | 1278-1299 | 1692-1696 | 1718-1726 | 62-65 / 80-88 |
 
+- Decode varies with the drafts accepted from run to run (58.5-66.9 % across these sessions): over
+  all six decode requests of a 0/36/40 session main averaged 75.8-77.7 tok/s (65.0 % accepted over
+  four rounds) and the branch 71.6 and 76.0 tok/s (58.5 and 66.0 % accepted); on 0/20/40 main
+  averaged 72.1-73.7 and the branch 71.2-76.3. First asks match (61.9 against 62.2 tok/s on
+  0/36/40); the table's lower second-ask column is the branch run with 58.5 % accepted.
 - The 8K prompt is 8075 tokens, one 8192-row chunk, so it has one group and does not overlap;
   its time is unchanged (the spread is the cold first prompt). Splitting its single chunk in two
   was slower in every split tried (1150-1217 against 1342-1630 tok/s), because every layer's
