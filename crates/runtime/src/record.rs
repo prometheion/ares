@@ -22,7 +22,7 @@
 //! | tokens | 1 per row | |
 //! | positions | 4 per row | the rotary position: time, height, width, extra; `(p, p, p, 0)` for text at rotary position `p` (see [Images](#images)) |
 //! | row extras | 3 per row | sequence slot, context, cell (the row's place in its sequence) |
-//! | tree table | 2 per row | for a tree segment's row (one segment of the newest token and every node, parents before children): its parent row (`-1` for the newest token) and its traversal step word (`node | restore << 16 | save << 24`); header word 3 names the table |
+//! | tree table | 2 per row | for a tree segment's row (one segment of the newest token and every node, parents before children): its parent row (`-1` for the newest token) and its traversal step word (`node + (restore << 16) + (save << 24)`); header word 3 names the table |
 //! | wanted rows | 1 each | the rows whose logits are wanted, in order |
 //! | runs | 2 each | first row, number of rows: the wanted rows as ranges |
 //! | sampler rows | 32 each | how each wanted row is picked ([`SampleRow`]), in the order of the wanted rows |
