@@ -106,6 +106,21 @@ ARES_TEST_CUDA=1 cargo test -p ares-cuda --test gpu -- --test-threads=1
 ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 ```
 
+- **Synthetic models.** `ares-model`'s `synthetic` module (`crates/model/src/synthetic.rs`)
+  writes deterministic made-up GGUF files for every supported architecture, so the core suite
+  and the server's behavior suites need no real model:
+  - `qwen35` (`crates/model/src/qwen35/synthetic`, `Shape::default`, `Shape::byte_vocab`,
+    `Shape::served`, `Synthetic::draft_bytes`): dense recurrent and attention models, in memory,
+    with optional MTP block, tied or untied head, and a byte-level vocabulary with Qwen3.5's
+    chat template; `Shape::served` is the small `Q4_K` model the server tests run by default
+    (with `ARES_TEST_QWEN35_0_8B` still the override for a real file).
+  - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
+    shapes, small and of realistic widths written streamed (`q4synth`).
+  - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
+  `cargo run -p ares-model --example synthetic -- OUT_DIR [kind]` writes the `qwen35` and `qwen3vl`
+  files (`f32|q8_0`, `qwen35-bytes`, `qwen35-served`, `qwen35-mtp`, `qwen3vl`); `q4synth` writes
+  the `qwen4exp` ones. `ares --self-check` generates the synthetic `qwen35` model for its
+  correctness run when no real 0.8B is found.
 - **Test threads.** The CUDA tests of `ares-model` take the cards one test at a time
   (`crates/model/tests/common/gpu.rs`), so they run with the default threads. The other crates'
   GPU tests need `--test-threads=1`.
@@ -125,7 +140,7 @@ variable, the same in every crate:
 
 | Variable | Model file |
 | --- | --- |
-| `ARES_TEST_QWEN35_0_8B` | Qwen3.5-0.8B (`Qwen3.5-0.8B-Q4_K_M.gguf`) |
+| `ARES_TEST_QWEN35_0_8B` | Qwen3.5-0.8B (`Qwen3.5-0.8B-Q4_K_M.gguf`); optional, since the core tests and self-check default to the synthetic `qwen35` model |
 | `ARES_TEST_QWEN38_27B` | Qwen3.8-27B in Q4_K_S (`Qwen3.8-27B-UD-Q4_K_S.gguf`), on two cards |
 | `ARES_TEST_QWEN38_27B_IQ2` | Qwen3.8-27B in IQ2_XXS (`Qwen3.8-27B-UD-IQ2_XXS.gguf`), on one card |
 | `ARES_TEST_DRAFT_MODEL` | that IQ2_XXS file with its MTP block (`...-with-draft-block.gguf`) |
@@ -240,7 +255,7 @@ watchdog's test).
 | `crates/sched` | Step planning, admission, draft policy, the n-gram drafter |
 | `crates/weights` | Expert tiers and pruning policy |
 | `crates/runtime` | Conductor and device threads: the step loop |
-| `crates/model` | Model architectures: CPU reference and device implementation |
+| `crates/model` | Model architectures: CPU reference, device implementation, and synthetic model generators (`src/synthetic.rs`) |
 | `crates/sampler` | Sampler settings, the arithmetic every backend repeats, the CPU reference of a pick |
 | `crates/grammar` | GBNF grammars, JSON schemas and regular expressions turned into the tokens that may come next |
 | `crates/tokenizer` | Tokenizer and chat templates |
