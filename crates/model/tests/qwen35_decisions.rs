@@ -139,6 +139,7 @@ fn first_token(runtime: &Runtime, id: u64, state: &Json, question: &str) -> u32 
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "q".into(),
                 prompt: question_prompt(state, question),
                 sampling: Sampling {

@@ -312,6 +312,7 @@ impl Rig {
         self.runtime
             .submit(
                 GenerateRequest {
+                    lora: None,
                     model: "q".into(),
                     prompt: Prompt::Chat {
                         messages: messages.to_vec(),

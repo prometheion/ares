@@ -25,6 +25,7 @@
 //! rearranged by a kernel into its own.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
@@ -45,7 +46,8 @@ use crate::dense::tensors::{
     Columns, DraftBlock, InboundTensors, MixerTensors, MtpTensors, StreamMixerTensors, Tensors,
 };
 use crate::files::Matrix;
-use crate::pipeline::weights::{self, Arena, Item};
+use crate::lora::LoraSet;
+use crate::pipeline::weights::{self, Arena, Item, LoraEmbed, LoraGroup};
 
 pub(crate) use crate::pipeline::weights::{
     AttentionW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
@@ -208,9 +210,11 @@ pub(crate) struct HeadW {
 
 /// What a load needs to know of the model's options: how the layouts are
 /// chosen and which rows the products will run with.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LoadOptions {
     pub layouts: Layouts,
+    /// The LoRA adapters whose pairs go into each device's arena.
+    pub lora: Option<Arc<LoraSet>>,
     pub precision: Precision,
     /// The rows of the products of a decode step of the model's blocks.
     pub decode_rows: u32,
@@ -296,6 +300,12 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
     /// How long the upload took, the rearranging of the matrices in their
     /// device layout included.
     pub upload: Duration,
+    /// The LoRA entries of each matrix, indexed by `Mat::lora`.
+    pub lora_groups: Vec<LoraGroup>,
+    /// The embedding table's LoRA pairs.
+    pub lora_embed: Vec<LoraEmbed>,
+    /// Number of adapters the model was loaded with.
+    pub lora_adapters: u32,
     /// Which matrices got which layout, and what choosing took.
     pub layouts: LayoutReport,
 }
@@ -361,7 +371,8 @@ impl<B: Gpu> DeviceWeights<B> {
         laid: Laid<'_>,
         limit: u64,
     ) -> Result<Self, ModelError> {
-        let Laid { items, len, tables, layouts, streams } = laid;
+        let Laid { items, len, tables, layouts, streams, lora_groups, lora_embed, lora_adapters } =
+            laid;
         let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head, inbound } =
             tables;
 
@@ -436,6 +447,9 @@ impl<B: Gpu> DeviceWeights<B> {
             inbound,
             upload: begun.elapsed(),
             layouts,
+            lora_groups,
+            lora_embed,
+            lora_adapters,
         })
     }
 }
@@ -449,6 +463,9 @@ struct Laid<'g> {
     layouts: LayoutReport,
     /// The stream mixers, apart from the tables (whose digest a test holds for one stream).
     streams: Option<StreamsW>,
+    lora_groups: Vec<LoraGroup>,
+    lora_embed: Vec<LoraEmbed>,
+    lora_adapters: u32,
 }
 
 /// Lays out the arena of what `plan` gives device `index` ([`DeviceWeights::load`]).
@@ -472,16 +489,36 @@ fn lay_out<'g, B: Gpu>(
     // The tensors are laid out twice: once for the chooser to see every
     // matrix and what the weights take in all, and, when it has probed
     // and decided, once more with the layouts it chose.
-    let arena = Arena::with_ranges(Ranges::default());
+    let arena = Arena::with_ranges(Ranges::default(), opts.lora.clone());
     let mut layout = Layout { arena, chooser, model, normed };
     tables(&mut layout, c, w, plan, draft, index)?;
+    layout.arena.lora_embedding();
     let Layout { arena, mut chooser, .. } = layout;
     chooser.decide(arena.len, balance.map(|b| (b, index)))?;
-    let arena = Arena { items: Vec::new(), len: 0, ranges: arena.ranges };
+    let arena = Arena {
+        items: Vec::new(),
+        len: 0,
+        ranges: arena.ranges,
+        lora: opts.lora.clone(),
+        lora_groups: Vec::new(),
+    };
     let mut layout = Layout { arena, chooser, model, normed };
     let (tables, streams) = tables(&mut layout, c, w, plan, draft, index)?;
-    let Layout { arena: Arena { items, len, .. }, chooser, .. } = layout;
-    Ok(Laid { items, len, tables, layouts: chooser.finish(), streams })
+    let lora_embed = layout.arena.lora_embedding();
+    let Layout { arena, chooser, .. } = layout;
+    let lora_groups = arena.lora_groups;
+    let Arena { items, len, .. } = arena;
+    let lora_adapters = opts.lora.as_ref().map_or(0, |l| l.len());
+    Ok(Laid {
+        items,
+        len,
+        tables,
+        layouts: chooser.finish(),
+        streams,
+        lora_groups,
+        lora_embed,
+        lora_adapters,
+    })
 }
 
 /// Lays out what `plan` gives device `index`: the rows of the embedding table
@@ -1062,6 +1099,7 @@ mod tests {
                 for (index, plan) in placement.devices.iter().enumerate() {
                     let opts = LoadOptions {
                         layouts,
+                        lora: None,
                         precision: Precision::Fast,
                         decode_rows: 1,
                         prompt_rows: 512,
@@ -1123,6 +1161,7 @@ mod tests {
         let placement = Placement::single(&c);
         let opts = LoadOptions {
             layouts: Layouts::Device,
+            lora: None,
             precision: Precision::Fast,
             decode_rows: 1,
             prompt_rows: 512,
@@ -1130,7 +1169,8 @@ mod tests {
         };
         let lay = || {
             let plan = &placement.devices[0];
-            lay_out::<Cuda>(&device, &kernels, &layers, &c, &w, plan, None, 0, opts, None).unwrap()
+            lay_out::<Cuda>(&device, &kernels, &layers, &c, &w, plan, None, 0, opts.clone(), None)
+                .unwrap()
         };
         let laid = lay();
         assert!(laid.items.iter().any(|item| item.rearrange.is_some()), "no matrix rearranged");

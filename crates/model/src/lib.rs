@@ -22,6 +22,7 @@ pub mod dense;
 pub mod dflash;
 pub mod drafters;
 pub mod files;
+pub mod lora;
 pub mod mixture;
 pub mod pipeline;
 pub mod qwen35;

@@ -146,7 +146,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // scratch holds a step of `max_rows` rows, more than `rows`.
             unsafe {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
-                self.product(stream, &head, rows, hooks.logits())?;
+                self.product(stream, &head, h, rows, hooks.logits())?;
             }
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();

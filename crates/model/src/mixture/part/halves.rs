@@ -84,12 +84,13 @@ impl<B: MixtureGpu> Ops for Part<B> {
         y: DevicePtr,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        let act = match x {
-            Input::Half => self.at(s.m),
-            Input::Core => self.at(s.act),
+        let rows = env.record.dims().n_rows;
+        let (act, src) = match x {
+            Input::Half => (self.at(s.m), self.act_values(s.m, self.n, rows)),
+            Input::Core => (self.at(s.act), self.at(s.o)),
         };
         // SAFETY: the caller's.
-        unsafe { Part::product(self, env.stream, m, act, y, env.record.dims().n_rows) }
+        unsafe { Part::product(self, env.stream, m, act, src, y, rows) }
     }
 
     unsafe fn product_two(
@@ -102,13 +103,13 @@ impl<B: MixtureGpu> Ops for Part<B> {
         x: Input,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        let act = match x {
-            Input::Half => self.at(s.m),
-            Input::Core => self.at(s.act),
-        };
         let rows = env.record.dims().n_rows;
+        let (act, src) = match x {
+            Input::Half => (self.at(s.m), self.act_values(s.m, self.n, rows)),
+            Input::Core => (self.at(s.act), self.at(s.o)),
+        };
         // SAFETY: the caller's.
-        unsafe { Part::product_two(self, env.stream, a, ya, b, yb, None, act, rows) }
+        unsafe { Part::product_two(self, env.stream, a, ya, b, yb, None, act, src, rows) }
     }
 
     unsafe fn prepare_for(

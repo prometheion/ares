@@ -20,13 +20,24 @@ pub struct Matrix<'g> {
     rows: usize,
     cols: usize,
     data: &'g [u8],
+    /// The tensor's name in the model file, for LoRA adapters.
+    name: Option<&'g str>,
 }
 
 impl<'g> Matrix<'g> {
     /// A matrix of `rows` rows of `cols` values of `ty` in `data`, whose rows
     /// were checked to be whole blocks that decode.
     pub(crate) fn new(ty: GgmlType, rows: usize, cols: usize, data: &'g [u8]) -> Self {
-        Self { ty, rows, cols, data }
+        Self { ty, rows, cols, data, name: None }
+    }
+
+    pub(crate) fn named(mut self, name: &'g str) -> Self {
+        self.name = Some(name);
+        self
+    }
+
+    pub(crate) fn name(&self) -> Option<&'g str> {
+        self.name
     }
 
     /// The rows `rows` of the matrix as a matrix of their own.
@@ -37,6 +48,7 @@ impl<'g> Matrix<'g> {
             rows: rows.len(),
             cols: self.cols,
             data: &self.data[rows.start * size..rows.end * size],
+            name: self.name,
         }
     }
 
@@ -157,7 +169,7 @@ impl<'g> Table<'g> {
     ) -> Result<Option<Matrix<'g>>, FileError> {
         let Some(info) = self.find(name, &[cols as u64, rows as u64])? else { return Ok(None) };
         let data = self.rows(info, cols, rows as u64)?;
-        Ok(Some(Matrix::new(info.ty, rows, cols, data)))
+        Ok(Some(Matrix::new(info.ty, rows, cols, data).named(info.name.as_str())))
     }
 
     /// The matrix `name` of `rows` rows of `cols` values.

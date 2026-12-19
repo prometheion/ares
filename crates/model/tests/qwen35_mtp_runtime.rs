@@ -53,6 +53,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "q".into(),
                 prompt: Prompt::Chat {
                     messages: vec![Message::new(Role::User, question)],

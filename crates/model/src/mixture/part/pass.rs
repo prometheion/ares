@@ -341,6 +341,9 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     at: PassAt,
     /// Per micro-batch: its chunk, its first row in the chunk and its rows.
     micro: Vec<(usize, u32, u32)>,
+    /// Per micro-batch: its first row in the span (its row offset in the step record's
+    /// LoRA scales).
+    starts: Vec<u32>,
     /// The output of each micro-batch's last half block, which its next read writes.
     pending: Vec<Option<Pending>>,
     /// The scratch ranges that are the rows of the running micro-batch: (offset, bytes,
@@ -448,6 +451,7 @@ impl<B: MixtureGpu> Part<B> {
         self.pass = Some(State {
             at,
             pending: vec![None; placed.len()],
+            starts: micro.iter().map(|&(first, _)| first).collect(),
             micro: placed,
             redirects: Vec::new(),
             running: None,
@@ -679,8 +683,10 @@ impl<B: MixtureGpu> Part<B> {
         let s = self.f.s;
         let ib = self.f.inbox;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
+        let start = *state.starts.get(m).ok_or_else(|| invalid(format!("no micro-batch {m}")))?;
         let &(chunk, row0, rows) =
             state.micro.get(m).ok_or_else(|| invalid(format!("no micro-batch {m}")))?;
+        self.lora_row.set(start);
         if rows != n {
             return Err(invalid(format!("micro-batch {m} has {rows} rows, its step {n}")));
         }
@@ -801,6 +807,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             let source = crate::blocks::rows::source(&table.shape(), ares_gpu::KeptRows::NONE, at);
             self.layers.embed_gather(stream, self.inbox_at(ib.record), dims, &source, x)?;
+            self.lora_embed(stream, self.inbox_at(ib.record), x, n)?;
             // Rows another source computed (an image's) go over theirs.
             crate::blocks::rows::splice(stream, x, self.n, &std::mem::take(&mut self.spliced))?;
             stream.fill(r, 0, (n * self.wide * 4) as usize)?;

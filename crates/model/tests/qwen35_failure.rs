@@ -104,6 +104,7 @@ fn say(runtime: &Runtime, text: &str) -> Result<String, EngineError> {
     });
     runtime.submit(
         GenerateRequest {
+            lora: None,
             model: "q".into(),
             prompt: Prompt::Chat {
                 messages: vec![Message::new(Role::User, text)],
@@ -238,6 +239,7 @@ fn ask(
         true
     });
     let request = GenerateRequest {
+        lora: None,
         model: "q".into(),
         prompt: Prompt::Chat {
             messages: vec![Message::new(Role::User, text)],

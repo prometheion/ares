@@ -1130,6 +1130,7 @@ fn ask(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: String::new(),
                 prompt: Prompt::Chat {
                     messages: vec![ares_api::Message::new(Role::User, question)],
@@ -1221,6 +1222,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
         // A qwen35 model's attention reads every cell: its K and V stay in VRAM.
+        lora: None,
         pool_pages: 0,
         near_pages: None,
     };
@@ -1567,6 +1569,7 @@ fn converse(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: String::new(),
                 prompt: Prompt::Chat {
                     messages,

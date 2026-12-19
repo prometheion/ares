@@ -472,6 +472,7 @@ fn submit_sampled(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling,
@@ -557,6 +558,7 @@ fn submit_text(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(prompt),
                 sampling: Sampling::default(),
@@ -2263,6 +2265,7 @@ fn submit_timed(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling: Sampling::default(),
@@ -3016,6 +3019,7 @@ fn a_cancelled_request_frees_its_place_for_the_next() {
         runtime
             .submit(
                 GenerateRequest {
+                    lora: None,
                     model: "made".into(),
                     prompt: Prompt::Text(words.join(" ")),
                     sampling: Sampling::default(),

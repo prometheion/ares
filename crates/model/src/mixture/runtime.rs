@@ -843,6 +843,25 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.placement.n_devices()
     }
 
+    fn lora(&self) -> Option<ares_runtime::LoraModel> {
+        self.opts.part.lora.as_ref().map(|set| ares_runtime::LoraModel {
+            files: set
+                .adapters
+                .iter()
+                .zip(set.fingerprints())
+                .map(|(a, fingerprint)| ares_runtime::LoraFile {
+                    path: a.path.display().to_string(),
+                    fingerprint,
+                    initial_scale: a.initial_scale,
+                })
+                .collect(),
+        })
+    }
+
+    fn lora_count(&self) -> u32 {
+        self.opts.part.lora.as_ref().map_or(0, |s| s.len())
+    }
+
     fn links(&self) -> LinkSpec {
         // A split by layers hands the residual of all rows of a step over at
         // once, in a ring of two parcels; the devices that share every layer

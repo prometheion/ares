@@ -116,6 +116,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             if self.w.embedding.is_some() {
                 let source = self.embed_rows()?;
                 self.layers.embed_gather(stream, env.step, dims, &source, p)?;
+                self.lora_embed(stream, env.step, p, dims.n_rows)?;
                 rows::splice(stream, p, self.d, &std::mem::take(&mut self.spliced))?;
             } else {
                 stream.fill(p, 0, bytes)?;

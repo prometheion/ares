@@ -499,6 +499,7 @@ fn ask(runtime: &Runtime, id: u64, prompt: &[u32], max_tokens: u32, draft: bool)
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling: Sampling::default(),

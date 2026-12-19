@@ -1,0 +1,34 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    FloatRefRO tmp;
+    FloatRefRO b;
+    FloatRef y;
+    FloatRefRO scales;
+    uint rows;
+    uint rank;
+    uint n_out;
+    uint scale_stride;
+} pc;
+
+// y[row][j] += scales[row * scale_stride] * sum_r b[j][r] * tmp[row][r].
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint j = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
+    if (row >= pc.rows || j >= pc.n_out) {
+        return;
+    }
+    const float scale = pc.scales.v[row * pc.scale_stride];
+    FloatRefRO tr = FloatRefRO(uint64_t(pc.tmp) + uint64_t(row) * uint64_t(pc.rank) * 4);
+    FloatRefRO br = FloatRefRO(uint64_t(pc.b) + uint64_t(j) * uint64_t(pc.rank) * 4);
+    float sum = 0.0;
+    for (uint r = 0; r < pc.rank; r++) {
+        sum += br.v[r] * tr.v[r];
+    }
+    const uint64_t at = (uint64_t(row) * uint64_t(pc.n_out) + uint64_t(j)) * 4;
+    FloatRef yref = FloatRef(uint64_t(pc.y) + at);
+    yref.v[0] += scale * sum;
+}

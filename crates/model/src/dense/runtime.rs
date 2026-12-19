@@ -374,6 +374,25 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         self.placement.n_devices()
     }
 
+    fn lora(&self) -> Option<ares_runtime::LoraModel> {
+        self.options.lora.as_ref().map(|set| ares_runtime::LoraModel {
+            files: set
+                .adapters
+                .iter()
+                .zip(set.fingerprints())
+                .map(|(a, fingerprint)| ares_runtime::LoraFile {
+                    path: a.path.display().to_string(),
+                    fingerprint,
+                    initial_scale: a.initial_scale,
+                })
+                .collect(),
+        })
+    }
+
+    fn lora_count(&self) -> u32 {
+        self.options.lora.as_ref().map_or(0, |s| s.len())
+    }
+
     fn links(&self) -> LinkSpec {
         let d = self.shape.n_embd as u32;
         let o = &self.options;
@@ -721,6 +740,16 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
                 record.step()
             )));
         }
+        // The LoRA scales of the step's rows, from its record's section.
+        self.part.set_lora_step(
+            (record.rows() > 0)
+                .then(|| {
+                    record
+                        .lora_section()
+                        .map(|(at, count)| (step.record_on_device.offset(at as u64), count))
+                })
+                .flatten(),
+        );
         // The commit of the step before, the pages, the tables, the MTP block's following
         // and the copies of the prefix cache (`pipeline::step`); then this step.
         pipeline::step::settle(self, record, step)?;
