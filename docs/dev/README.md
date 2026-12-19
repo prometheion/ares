@@ -65,6 +65,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, expert slots giving VRAM back, plans and speed without a cap |
 | [`server.md`](experiments/server.md) | priorities of requests |
 | [`load-and-stop.md`](experiments/load-and-stop.md) | a model loaded again in the same process, a stop while Flash-Next's tiers fill, a first start on Vulkan |
+| [`lora.md`](experiments/lora.md) | LoRA adapters on the 27B: load, unload, VRAM and the cost of unused and active rank-16 and rank-64 adapters |
 | [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference, its MTP block, speed and memory by placement, images |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |

@@ -74,7 +74,7 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   rank 4 and 1024 rows a part, and 512 KiB at 32768 rows. The step record grows by 4 bytes per
   adapter per row of the step, plus any alignment padding. Keeping the matrices as `f32` trades
   VRAM for kernels that need no type decoding and a scale that changes without re-uploading
-  them.
+  them. Measurements on the 27B are in [`experiments/lora.md`](../experiments/lora.md).
 - **What is refused by name.** aLoRA files (`adapter.alora.*`), routed experts
   (`*_exps.weight`) and their router (`ffn_gate_inp.weight`), non-2D tensors, the convolution
   taps (`*.ssm_conv1d.weight`), the n-gram table (`per_layer_token_embd.weight`), and the MTP
