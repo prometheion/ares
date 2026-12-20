@@ -134,6 +134,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.attention_tree_rows()
     }
 
+    fn draft_trees(&self) -> bool {
+        self.inner.draft_trees()
+    }
+
     fn drafters(&self) -> Vec<crate::Drafter> {
         self.inner.drafters()
     }

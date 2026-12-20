@@ -95,6 +95,9 @@ impl Conductor {
     /// Tells the model the drafted nodes of a tree window of this round, before
     /// the step that verifies them is handed to the devices.
     fn draft_ahead(&self) {
+        if !self.model.draft_trees() {
+            return;
+        }
         let mut nodes = Vec::new();
         for part in &self.parts {
             if !matches!(part.kind, PartKind::Window) {
@@ -112,7 +115,8 @@ impl Conductor {
                     } else {
                         newest
                     };
-                    nodes.push((before, node.token, node.chance));
+                    let chance = if node.chance.is_nan() { 0.0 } else { node.chance };
+                    nodes.push((before, node.token, chance.clamp(0.0, 1.0)));
                 }
             } else {
                 // A chain of a model drafter or the n-gram drafter: its path's
@@ -122,7 +126,8 @@ impl Conductor {
                 let mut before = newest;
                 let mut reach = 1.0f32;
                 for (i, &token) in a.draft.iter().enumerate() {
-                    let chance = cond.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+                    let chance = cond.get(i).copied().unwrap_or(1.0);
+                    let chance = if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) } as f32;
                     reach *= chance;
                     nodes.push((before, token, reach));
                     before = token;
@@ -335,15 +340,7 @@ impl Conductor {
         let drafts_only = kind == RecordKind::DraftsOnly;
         let (mut segments, mut rows) = (0u32, 0u32);
         for part in self.parts.iter().filter(|p| !drafts_only || self.takes_model_drafts(p)) {
-            let n = if !drafts_only && matches!(part.kind, PartKind::Window) {
-                self.slots[part.slot as usize]
-                    .as_ref()
-                    .and_then(|a| a.tree_layout.as_ref())
-                    .map_or(1, |_| 1)
-            } else {
-                1
-            };
-            segments += n;
+            segments += 1;
             rows += if drafts_only {
                 self.slots[part.slot as usize]
                     .as_ref()
@@ -353,10 +350,19 @@ impl Conductor {
                 part.rows
             };
         }
+        let has_tree = !drafts_only
+            && self.parts.iter().any(|part| {
+                matches!(part.kind, PartKind::Window)
+                    && self.slots[part.slot as usize]
+                        .as_ref()
+                        .is_some_and(|a| a.tree_layout.is_some())
+            });
         let mut writer =
-            RecordWriter::new(buffer, self.step_no + 1, segments, rows).map_err(full)?;
+            RecordWriter::new_with_trees(buffer, self.step_no + 1, segments, rows, has_tree)
+                .map_err(full)?;
         self.write_head(&mut writer, kind)?;
         let mut written = Written::default();
+        let mut tree_slot_base = 0u32;
         for i in 0..self.parts.len() {
             let part = self.parts[i];
             let own = if drafts_only {
@@ -373,7 +379,14 @@ impl Conductor {
                     self.write_prompt(&mut writer, part, completes, resuming, &mut written)?;
                 }
                 PartKind::Window => {
-                    self.write_window(&mut writer, part, own, drafts_only, &mut written)?;
+                    self.write_window(
+                        &mut writer,
+                        part,
+                        own,
+                        drafts_only,
+                        &mut written,
+                        &mut tree_slot_base,
+                    )?;
                 }
             }
             written.rows += if drafts_only {
@@ -537,6 +550,7 @@ impl Conductor {
         own: Option<usize>,
         drafts_only: bool,
         written: &mut Written,
+        tree_slot_base: &mut u32,
     ) -> Result<(), String> {
         let rows = if drafts_only {
             self.slots[part.slot as usize]
@@ -583,9 +597,29 @@ impl Conductor {
                 states[i] = self.spec.advance(parent_state, &ctx);
                 paths[i] = path;
             }
+            let base = *tree_slot_base;
+            let capacity = self.model.tree_branch_slots();
+            if base.saturating_add(layout.slots) > capacity {
+                return Err(format!(
+                    "a step's draft trees need {} branch slots, the model has {capacity}",
+                    base + layout.slots
+                ));
+            }
+            *tree_slot_base = base + layout.slots;
             writer.segment(part.slot, first_cell, layout.total_rows, false).map_err(full)?;
             writer.tree().map_err(full)?;
-            writer.tree_rows(seg_row0, &layout.parents, &layout.steps).map_err(full)?;
+            let mut steps = layout.steps.clone();
+            if base > 0 {
+                for word in &mut steps {
+                    let word_value = *word;
+                    let restore = (word_value >> 16) & 0xff;
+                    let save = (word_value >> 24) & 0xff;
+                    let restore = if restore > 0 { restore + base } else { 0 };
+                    let save = if save > 0 { save + base } else { 0 };
+                    *word = (word_value & 0xffff) | (restore << 16) | (save << 24);
+                }
+            }
+            writer.tree_rows(seg_row0, &layout.parents, &steps).map_err(full)?;
             let root = Row {
                 slot: part.slot,
                 position: first_cell,
@@ -629,11 +663,12 @@ impl Conductor {
             }
             if rows > 1 && self.drafting.token_ms > 0.0 {
                 self.worth.resize(row_index as usize + 1, 0.0);
-                for node in &layout.row_node {
+                for node in &layout.row_node[1..] {
                     let worth = match node {
                         Some(id) => {
-                            (f64::from(nodes[*id].chance).clamp(0.0, 1.0) * self.drafting.token_ms)
-                                as f32
+                            let chance = f64::from(nodes[*id].chance);
+                            let chance = if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) };
+                            (chance * self.drafting.token_ms) as f32
                         }
                         None => 0.0,
                     };

@@ -838,6 +838,14 @@ pub trait Model: Send + Sync + 'static {
     /// ones, so it bounds them.
     fn draft_rows(&self) -> u32;
 
+    /// The branch state slots a draft tree of a window can save: the most
+    /// branching nodes a forest of all the step's windows, whose rows are at
+    /// most `draft_rows`, can have.
+    fn tree_branch_slots(&self) -> u32 {
+        let rows = self.draft_rows();
+        if rows <= 1 { 0 } else { ((rows - 1) / 2).min(crate::MAX_TREE_BRANCH_SLOTS) }
+    }
+
     /// How a request's tokens are picked where the request does not say: the
     /// sampling settings that suit a model are the model's.
     fn sampling(&self) -> SampleParams {
@@ -858,6 +866,13 @@ pub trait Model: Send + Sync + 'static {
     /// chains there, not trees. `None`: a tree can be verified anywhere.
     fn attention_tree_rows(&self) -> Option<u32> {
         None
+    }
+
+    /// Whether the model's drafters offer best-first draft trees and the
+    /// runtime verifies them. False makes every drafter offer its chain, for
+    /// alternating measurements; a model then keeps no tree memory either.
+    fn draft_trees(&self) -> bool {
+        true
     }
 
     /// The drafters the model runs on its devices, none by default. The

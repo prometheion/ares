@@ -202,7 +202,6 @@ impl Conductor {
             ngram_tree: Vec::with_capacity(self.config.window_rows as usize),
             ngram_tree_chances: Vec::with_capacity(self.config.window_rows as usize),
             ngram_tree_parents: Vec::with_capacity(self.config.window_rows as usize),
-            ngram_tree_costs: Vec::with_capacity(self.config.window_rows as usize),
             offered: (0..self.drafters.len()).map(|_| Vec::new()).collect(),
             model_chances: Vec::with_capacity(self.config.window_rows as usize),
             model_needs: Vec::with_capacity(self.config.window_rows as usize),

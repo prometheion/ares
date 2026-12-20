@@ -16,9 +16,9 @@
 //!
 //! | section | words | content |
 //! | --- | --- | --- |
-//! | kernel header | 8 | rows, segments, wanted rows, 0, byte offsets of segments, tokens, positions, wanted rows |
+//! | kernel header | 8 | rows, segments, wanted rows, byte offset of the tree table (0 without one), byte offsets of segments, tokens, positions, wanted rows |
 //! | runtime header | 40 | magic, step number, counts of runs, updates, entries, commits, copies, corrections, masks and freed pages, byte offsets of the sections below, the longest segment, the longest commit, the words of a mask, the record's flags (1: drafts only, 2: the paused step is given up), the rows of the row worth and its offset, the image runs and their offset, the milliseconds a step that pauses may run before it pauses (0: no bound), what the engine had been asked when the conductor last took its commands (the low 32 bits), the count and the offset of the saves inside the step, the count and the offset of the scores, two words unused |
-//! | segments | 8 each | first row, rows, sequence slot, accepted rows, first position, flags (1: direct), the drafter of a window whose drafts the model makes, 0 |
+//! | segments | 8 each | first row, rows, sequence slot, accepted rows, first position, flags (1: direct, 2: the model's own drafts, 4: replay, 8: draft tree), the drafter of a window whose drafts the model makes, 0 |
 //! | tokens | 1 per row | |
 //! | positions | 4 per row | the rotary position: time, height, width, extra; `(p, p, p, 0)` for text at rotary position `p` (see [Images](#images)) |
 //! | row extras | 3 per row | sequence slot, context, cell (the row's place in its sequence) |
@@ -53,6 +53,12 @@
 //! drafters makes them (word 6 of the segment names which, as its place in
 //! [`Model::drafters`](crate::Model::drafters) plus one), and the host reads
 //! them back.
+//!
+//! A **tree** segment (flag 8) is one window verifying a selected tree: row 0
+//! is the newest token and the following rows are the selected nodes best
+//! first. Its rows' cells are temporary; the tree table names each row's parent
+//! row and its depth-first traversal step word, and the commit record carries
+//! the accepted path's source rows (`Commit::path`) for the canonical cells.
 //!
 //! # A step that only drafts
 //!
@@ -172,9 +178,8 @@ const FLAG_DIRECT: u32 = 1;
 const FLAG_OWN_DRAFTS: u32 = 2;
 /// The rows rebuild recurrent state from cached cells and append nothing.
 const FLAG_REPLAY: u32 = 4;
-/// One path of a draft tree: its rows run as a chain from the sequence's state
-/// and its cells are temporary (the accepted path is committed at its canonical
-/// position).
+/// One draft tree segment: the newest token's row and its selected nodes best
+/// first, the accepted path committed at its canonical cells.
 const FLAG_TREE: u32 = 8;
 /// A segment of a commit record: its accepted rows are certain and the kernels
 /// that pool blocks or settle keys run over them (the indexer does, on a tree).
@@ -310,11 +315,12 @@ pub struct Commit {
     pub slot: u32,
     pub accepted: u32,
     /// The cell of the window's first row (canonical, not the temporary cell of a
-    /// tree path).
+    /// tree row).
     pub position: u32,
-    /// The segment is one path of a draft tree.
+    /// The segment is one draft tree.
     pub tree: bool,
-    /// For a tree: the step rows of the accepted path, root first. Empty otherwise.
+    /// For a tree: the step rows of the accepted path, root first. Empty
+    /// only when the tree accepted its root row alone.
     pub path: Vec<u32>,
 }
 
@@ -396,14 +402,28 @@ pub struct RecordWriter<'a> {
 }
 
 impl<'a> RecordWriter<'a> {
-    /// Starts a record of `n_segs` segments with `n_rows` rows in all.
+    /// Starts a record of `n_segs` segments with `n_rows` rows in all,
+    /// including the tree table.
     pub fn new(buf: &'a mut [u8], step: u64, n_segs: u32, n_rows: u32) -> Result<Self, RecordFull> {
+        Self::new_with_trees(buf, step, n_segs, n_rows, true)
+    }
+
+    /// Starts a record; the tree table is laid out only when `trees` is set,
+    /// and header word 3 names it (0 without one).
+    pub fn new_with_trees(
+        buf: &'a mut [u8],
+        step: u64,
+        n_segs: u32,
+        n_rows: u32,
+        trees: bool,
+    ) -> Result<Self, RecordFull> {
         let off_segs = HEADERS;
         let off_tokens = align(off_segs + n_segs as usize * SEG_BYTES);
         let off_pos = align(off_tokens + n_rows as usize * 4);
         let off_extra = align(off_pos + n_rows as usize * 16);
-        let off_tree = align(off_extra + n_rows as usize * 12);
-        let end = align(off_tree + n_rows as usize * 8);
+        let row_end = align(off_extra + n_rows as usize * 12);
+        let off_tree = if trees { row_end } else { 0 };
+        let end = if trees { align(row_end + n_rows as usize * 8) } else { row_end };
         if end > buf.len() {
             return Err(RecordFull { capacity: buf.len() });
         }
@@ -481,7 +501,7 @@ impl<'a> RecordWriter<'a> {
         Ok(())
     }
 
-    /// Marks the segment written last as one path of a draft tree.
+    /// Marks the segment written last as one draft tree.
     pub fn tree(&mut self) -> Result<(), RecordFull> {
         assert!(self.segs_written > 0, "a segment was written");
         let at = HEADERS + (self.segs_written as usize - 1) * SEG_BYTES + 20;
@@ -502,6 +522,7 @@ impl<'a> RecordWriter<'a> {
         steps: &[u32],
     ) -> Result<(), RecordFull> {
         assert_eq!(parents.len(), steps.len(), "a parent and a step per tree row");
+        assert!(self.off_tree != 0, "the record has no tree table");
         let capacity = self.buf.len();
         for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
             let at = self.off_tree + (first_row as usize + i) * 8;
@@ -724,7 +745,9 @@ impl<'a> RecordWriter<'a> {
         let mut paths = Vec::new();
         for c in commits {
             assert!(
-                !c.tree || c.path.is_empty() || c.path.len() == c.accepted as usize,
+                !c.tree
+                    || (c.path.is_empty() && c.accepted <= 1)
+                    || c.path.len() == c.accepted as usize,
                 "a tree commit path has one row per accepted row"
             );
             let reserved0 = if c.tree && !c.path.is_empty() {
@@ -924,8 +947,9 @@ impl<'a> RecordView<'a> {
         }
         let view = Self { bytes, header };
         let (rows, segs) = (header[0] as usize, header[1] as usize);
+        let tree_end = if header[3] != 0 { header[3] as usize + rows * 8 } else { 0 };
         let ends = [
-            header[3] as usize + rows * 8,
+            tree_end,
             header[4] as usize + segs * SEG_BYTES,
             header[5] as usize + rows * 4,
             header[6] as usize + rows * 16,
@@ -1241,20 +1265,28 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    /// The parent row of row `i` in a tree segment (`-1` for the root and
-    /// rows outside trees).
+    /// The parent row of row `i` in a tree segment (`-1` for the root). Rows
+    /// outside tree segments, and every row of a record without a tree table,
+    /// have 0.
     pub fn tree_parent(&self, i: u32) -> i32 {
+        if self.header[3] == 0 {
+            return 0;
+        }
         let at = self.header[3] as usize + i as usize * 8;
         self.word(at) as i32
     }
 
-    /// The traversal step word of row `i` in a tree segment.
+    /// The traversal step word of row `i` in a tree segment (0 without a
+    /// tree table).
     pub fn tree_step(&self, i: u32) -> u32 {
+        if self.header[3] == 0 {
+            return 0;
+        }
         let at = self.header[3] as usize + i as usize * 8 + 4;
         self.word(at)
     }
 
-    /// Whether segment `i` is one path of a draft tree.
+    /// Whether segment `i` is one draft tree.
     pub fn tree(&self, i: u32) -> bool {
         assert!(i < self.segments(), "segment {i} of {}", self.segments());
         self.word(self.header[4] as usize + i as usize * SEG_BYTES + 20) & FLAG_TREE != 0
@@ -1463,6 +1495,27 @@ mod tests {
         );
         let (_, dims) = record.commit_record().unwrap();
         assert_eq!((dims.n_segs, dims.max_seg_rows), (1, 3));
+    }
+
+    #[test]
+    fn a_record_without_trees_leaves_the_tree_table_out() {
+        let mut buf = vec![0u8; 512];
+        let mut w = RecordWriter::new_with_trees(&mut buf, 1, 1, 1, false).unwrap();
+        w.segment(2, 7, 1, true).unwrap();
+        w.row(Row { slot: 2, position: 7, token: 5, context: 0 }).unwrap();
+        let used = w.finish().unwrap();
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(record.row(0), Row { slot: 2, position: 7, token: 5, context: 0 });
+        assert_eq!(record.header[3], 0, "the record has no tree table");
+        assert_eq!((record.tree_parent(0), record.tree_step(0)), (0, 0));
+        // The table with it is larger by its rows.
+        let mut with = vec![0u8; 512];
+        let mut w = RecordWriter::new_with_trees(&mut with, 1, 1, 1, true).unwrap();
+        w.segment(2, 7, 1, true).unwrap();
+        w.row(Row { slot: 2, position: 7, token: 5, context: 0 }).unwrap();
+        let larger = w.finish().unwrap();
+        assert!(larger > used, "{larger} against {used}");
+        assert!(RecordView::new(&with[..larger]).unwrap().header[3] != 0);
     }
 
     #[test]

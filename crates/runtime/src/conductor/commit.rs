@@ -122,6 +122,21 @@ impl Conductor {
                         let nodes = a.tree_nodes.clone();
                         let n = nodes.len();
                         let root_id = n;
+                        // A row the model left without what it would have
+                        // waited for, and every row of the segment after it,
+                        // has no pick that counts: the rows before it stay
+                        // exact. No child below such a row is accepted.
+                        let exact = self
+                            .output
+                            .inexact
+                            .iter()
+                            .find(|row| (first_row..first_row + part.rows).contains(row))
+                            .map_or(part.rows, |row| row - first_row)
+                            as usize;
+                        if exact < part.rows as usize {
+                            self.stats.counters.windows_left += 1;
+                        }
+                        self.stats.counters.tree_windows += 1;
                         let mut pick_of: Vec<Option<crate::exec::Pick>> = vec![None; n + 1];
                         let mut row_of = vec![0u32; n + 1];
                         for (r, node) in layout.row_node.iter().enumerate() {
@@ -140,7 +155,9 @@ impl Conductor {
                             let child = (0..n).find(|&i| {
                                 let parent = nodes[i].parent;
                                 let parent = if parent < 0 { root_id } else { parent as usize };
-                                parent == cur && nodes[i].token == pick.token
+                                parent == cur
+                                    && nodes[i].token == pick.token
+                                    && (row_of[i] as usize) < exact
                             });
                             let Some(child) = child else { break };
                             accepted_nodes.push(child);
@@ -188,6 +205,9 @@ impl Conductor {
                         let consumed = (a.completion - before) as usize;
                         let prefix_len = consumed.saturating_sub(1).min(accepted_nodes.len());
                         let accepted_path = &accepted_nodes[..prefix_len];
+                        if accepted_path.iter().enumerate().any(|(t, &node)| node != t) {
+                            self.stats.counters.tree_branches += 1;
+                        }
                         let path = layout.path_rows(accepted_path, first_row);
                         self.commits.push(Commit {
                             row0: first_row,
@@ -202,11 +222,41 @@ impl Conductor {
                             let proposed = n.min(self.config.window_rows as usize);
                             a.model_acceptance[d].observe(proposed, prefix_len.min(proposed));
                             self.drafting.engines[d].observe(proposed, prefix_len.min(proposed));
+                            // Each verified child of an accepted path node is
+                            // a draft tested at its conditional probability,
+                            // as a chain's link is: count it and teach the
+                            // drafter's calibrated chance.
+                            let on_path: Vec<bool> = {
+                                let mut mark = vec![false; n];
+                                for &node in &accepted_nodes {
+                                    if let Some(slot) = mark.get_mut(node) {
+                                        *slot = true;
+                                    }
+                                }
+                                mark
+                            };
                             let counters = &mut self.stats.counters;
                             for (i, node) in nodes.iter().enumerate() {
-                                let hit = accepted_nodes[..prefix_len].contains(&i);
-                                let p = node.chance;
-                                let bin = ares_sched::Confidence::bin(p);
+                                let parent = node.parent;
+                                let parent_on_path =
+                                    parent < 0 || (parent as usize) < n && on_path[parent as usize];
+                                let parent_path = if parent >= 0 && (parent as usize) < n {
+                                    sanitize_chance(nodes[parent as usize].chance)
+                                } else {
+                                    1.0
+                                };
+                                let path = sanitize_chance(node.chance);
+                                let cond = if parent_path > 0.0 {
+                                    (path / parent_path).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                if !parent_on_path || row_of[i] as usize >= exact {
+                                    continue;
+                                }
+                                let hit = on_path[i];
+                                self.drafting.confidences[d].observe(cond as f32, hit);
+                                let bin = ares_sched::Confidence::bin(cond as f32);
                                 counters.model_tested_by_p[bin] += 1;
                                 counters.model_accepted_by_p[bin] += u64::from(hit);
                             }
@@ -512,4 +562,10 @@ impl Conductor {
             }
         }
     }
+}
+
+/// A chance clamped to [0, 1]; an undefined one is no chance.
+fn sanitize_chance(chance: f32) -> f64 {
+    let chance = f64::from(chance);
+    if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) }
 }

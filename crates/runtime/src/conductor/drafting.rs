@@ -39,6 +39,22 @@ impl Conductor {
         // the price of the step counts them in.
         let (mut quiet, mut quiet_cells) = (0u32, 0u64);
         let paused = self.paused.map(|p| p.slot as usize);
+        let trees = self.model.draft_trees();
+        let tree_capacity = self.model.tree_branch_slots();
+        // The attention planner picks dense or sparse for the whole step: a
+        // tree is only valid while every window of the step stays within the
+        // model's tree rows.
+        let tree_within = trees
+            && self.model.attention_tree_rows().is_none_or(|limit| {
+                let limit = u64::from(limit);
+                self.slots.iter().enumerate().all(|(slot, a)| {
+                    let Some(a) = a else { return true };
+                    if Some(slot) == paused || !a.generating() {
+                        return true;
+                    }
+                    a.cells.len() + u64::from(self.config.window_rows) <= limit
+                })
+            });
         for (slot, a) in self.slots.iter_mut().enumerate() {
             let Some(a) = a else { continue };
             // The paused step's sequence runs only that step, alone.
@@ -70,7 +86,6 @@ impl Conductor {
             a.ngram_tree.clear();
             a.ngram_tree_chances.clear();
             a.ngram_tree_parents.clear();
-            a.ngram_tree_costs.clear();
             a.model_chances.clear();
             a.offered.iter_mut().for_each(Vec::clear);
             if drafting && a.draft_allowed {
@@ -109,17 +124,19 @@ impl Conductor {
                     // drafter is measured it alone drafts.
                     if self.measured.is_none() {
                         a.drafter.draft(&self.corpus, cap, &mut a.ngram, &mut a.ngram_chances);
-                        a.ngram_tree = a
-                            .drafter
-                            .draft_tree(&self.corpus, cap)
-                            .into_iter()
-                            .map(|node| crate::DraftTreeNode {
-                                token: node.token,
-                                parent: node.parent,
-                                depth: node.depth,
-                                chance: node.chance as f32,
-                            })
-                            .collect();
+                        if tree_within {
+                            a.ngram_tree = a
+                                .drafter
+                                .draft_tree(&self.corpus, cap)
+                                .into_iter()
+                                .map(|node| crate::DraftTreeNode {
+                                    token: node.token,
+                                    parent: node.parent,
+                                    depth: node.depth,
+                                    chance: node.chance as f32,
+                                })
+                                .collect();
+                        }
                     }
                     // A draft that a rule of the request forbids cannot be
                     // picked: it and the ones after it are not offered.
@@ -131,13 +148,12 @@ impl Conductor {
                     );
                     a.sampler.cut_tree(&a.tokens, a.prompt_len as usize, &mut a.ngram_tree);
                     a.ngram_tree_chances.clear();
-                    a.ngram_tree_chances.extend(
-                        a.ngram_tree.iter().map(|node| f64::from(node.chance.clamp(0.0, 1.0))),
-                    );
+                    a.ngram_tree_chances.extend(a.ngram_tree.iter().map(|node| {
+                        let chance = f64::from(node.chance);
+                        if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) }
+                    }));
                     a.ngram_tree_parents.clear();
                     a.ngram_tree_parents.extend(a.ngram_tree.iter().map(|node| node.parent));
-                    a.ngram_tree_costs.clear();
-                    a.ngram_tree_costs.extend(super::tree::row_costs(&a.ngram_tree));
                     // The model's drafters know no rule: a request with one
                     // asks for them while the rule leaves its next token
                     // free. The round verifies their drafts with their masks
@@ -188,28 +204,15 @@ impl Conductor {
                 continue;
             };
             let mut own: Vec<Offer<'_>> = Vec::new();
-            if !a.ngram_tree_chances.is_empty() {
-                own.push(Offer::tree_with_costs(
-                    NGRAM,
-                    &a.ngram_tree_chances,
-                    &a.ngram_tree_parents,
-                    &a.ngram_tree_costs,
-                ));
-            }
             if !a.ngram_chances.is_empty() {
-                own.push(Offer {
-                    drafter: ngram_chain_id(self.drafters.len()),
-                    chances: &a.ngram_chances,
-                    parents: None,
-                    costs: None,
-                });
+                own.push(Offer::chain(ngram_chain_id(self.drafters.len()), &a.ngram_chances));
             }
-            own.extend(a.offered.iter().enumerate().map(|(d, chances)| Offer {
-                drafter: d + 1,
-                chances,
-                parents: None,
-                costs: None,
-            }));
+            if !a.ngram_tree_chances.is_empty() {
+                own.push(Offer::tree(NGRAM, &a.ngram_tree_chances, &a.ngram_tree_parents));
+            }
+            own.extend(
+                a.offered.iter().enumerate().map(|(d, chances)| Offer::chain(d + 1, chances)),
+            );
             if own.is_empty() {
                 continue;
             }
@@ -253,8 +256,10 @@ impl Conductor {
                     let taken = drafts.min(a.ngram_tree.len());
                     if taken == 0 {
                         extra_rows = 0;
-                    } else if let Some(layout) = TreeLayout::build(&a.ngram_tree[..taken]) {
-                        let nodes = a.ngram_tree[..taken].to_vec();
+                    } else if let Some((layout, fit)) =
+                        TreeLayout::fit(&a.ngram_tree[..taken], taken as u32 + 1, tree_capacity)
+                    {
+                        let nodes = a.ngram_tree[..fit].to_vec();
                         extra_rows = layout.extra_rows() as usize;
                         a.tree_nodes.clear();
                         a.tree_nodes.extend(nodes);
@@ -265,7 +270,6 @@ impl Conductor {
                     a.ngram_tree.clear();
                     a.ngram_tree_chances.clear();
                     a.ngram_tree_parents.clear();
-                    a.ngram_tree_costs.clear();
                     a.draft.clear();
                     a.model_drafter = None;
                     a.draft_links = None;
@@ -275,7 +279,6 @@ impl Conductor {
                     a.ngram_tree.clear();
                     a.ngram_tree_chances.clear();
                     a.ngram_tree_parents.clear();
-                    a.ngram_tree_costs.clear();
                     a.model_drafter = None;
                     a.draft_links = None;
                 }
@@ -288,7 +291,6 @@ impl Conductor {
                     a.ngram_tree.clear();
                     a.ngram_tree_chances.clear();
                     a.ngram_tree_parents.clear();
-                    a.ngram_tree_costs.clear();
                     asked[d] = true;
                     a.draft.resize(drafts, 0);
                     a.model_chances.clear();
@@ -300,8 +302,7 @@ impl Conductor {
                     // A chain that is measured ends at no bar.
                     let bar = |need: &f32| if self.measured.is_some() { 0.0 } else { *need };
                     a.model_needs.extend(needs.iter().take(drafts.saturating_sub(1)).map(bar));
-                    tree_room =
-                        matches!(self.drafters[d].kind, DrafterKind::Dflash | DrafterKind::Mtp);
+                    tree_room = tree_within && self.drafters[d].kind == DrafterKind::Dflash;
                 }
                 None => {
                     a.tree_nodes.clear();
@@ -309,7 +310,6 @@ impl Conductor {
                     a.ngram_tree.clear();
                     a.ngram_tree_chances.clear();
                     a.ngram_tree_parents.clear();
-                    a.ngram_tree_costs.clear();
                     a.model_drafter = None;
                     a.draft_links = None;
                 }
@@ -334,10 +334,7 @@ impl Conductor {
                 && room > 0
             {
                 let most = self.drafters[d].drafts as usize;
-                let cap = match self.drafters[d].kind {
-                    DrafterKind::Dflash => (a.draft_cap as usize).min(most),
-                    DrafterKind::Mtp => a.draft_cap as usize,
-                };
+                let cap = (a.draft_cap as usize).min(most);
                 let grant = cap.saturating_sub(*rows).min(room);
                 *rows += grant;
                 room -= grant;
@@ -385,6 +382,11 @@ impl Conductor {
         // The drafts of every chain, in the order of the windows: those of the
         // links that were made, and what the drafter said of them.
         let reports = self.output.draft_probs.len() == self.output.drafts.len();
+        let within = self.model.draft_trees()
+            && self.model.attention_tree_rows().is_none_or(|limit| {
+                let limit = u64::from(limit);
+                self.parts.iter().all(|p| p.from + u64::from(p.rows) <= limit)
+            });
         let mut at = 0usize;
         let mut longest = vec![0usize; self.drafters.len()];
         for part in &self.parts {
@@ -401,29 +403,29 @@ impl Conductor {
             let drafts = &self.output.drafts[at..end];
             // A DFlash pass or an MTP block's candidates fill a best-first
             // tree; the n-gram drafter's tree was made on the host.
-            let within = self
-                .model
-                .attention_tree_rows()
-                .is_none_or(|limit| part.from + u64::from(part.rows) <= u64::from(limit));
             let tree = within
                 && matches!(self.drafters[d].kind, DrafterKind::Dflash | DrafterKind::Mtp)
                 && self.output.draft_tree.len() >= end
                 && self.output.draft_tree.get(at).is_some_and(|n| n.parent != -2);
-            let made = if tree {
+            let chain_made = drafts.iter().take_while(|draft| **draft != u32::MAX).count();
+            if tree {
                 let mut nodes = Vec::new();
+                let mut malformed = false;
                 for &node in &self.output.draft_tree[at..end] {
                     if node.parent == -2 {
                         break;
                     }
                     if node.parent < -1 || (node.parent >= 0 && node.parent as usize >= nodes.len())
                     {
+                        malformed = true;
                         break;
                     }
                     nodes.push(node);
                 }
+                if malformed {
+                    nodes.clear();
+                }
                 if !nodes.is_empty() {
-                    let made = nodes.len();
-                    let chain_made = drafts.iter().take_while(|draft| **draft != u32::MAX).count();
                     a.tree_nodes.clear();
                     a.tree_nodes.extend_from_slice(&nodes);
                     a.draft.clear();
@@ -434,30 +436,28 @@ impl Conductor {
                             .extend_from_slice(&self.output.draft_probs[at..at + chain_made]);
                     }
                     at = end;
-                    longest[d] = longest[d].max(made);
+                    longest[d] = longest[d].max(chain_made);
                     let counters = &mut self.stats.counters;
                     counters.model_links_asked += asked as u64;
-                    counters.model_links_cut += (asked - made) as u64;
+                    counters.model_links_cut += (asked.saturating_sub(chain_made)) as u64;
                     continue;
                 }
-                return Err("the drafter made an empty tree".into());
-            } else {
-                a.tree_nodes.clear();
-                drafts.iter().take_while(|draft| **draft != u32::MAX).count()
-            };
-            if !tree {
-                a.draft.clear();
-                a.draft.extend_from_slice(&drafts[..made]);
-                a.model_probs.clear();
-                if reports {
-                    a.model_probs.extend_from_slice(&self.output.draft_probs[at..at + made]);
-                }
+                // A malformed or empty tree falls back to the chain of the
+                // same pass rather than ending the engine.
+            }
+            a.tree_nodes.clear();
+            let made = chain_made;
+            a.draft.clear();
+            a.draft.extend_from_slice(&drafts[..made]);
+            a.model_probs.clear();
+            if reports {
+                a.model_probs.extend_from_slice(&self.output.draft_probs[at..at + made]);
             }
             at = end;
             longest[d] = longest[d].max(made);
             let counters = &mut self.stats.counters;
             counters.model_links_asked += asked as u64;
-            counters.model_links_cut += (asked - made) as u64;
+            counters.model_links_cut += (asked.saturating_sub(made)) as u64;
         }
         if longest.iter().any(|links| *links > 0) {
             let counters = &mut self.stats.counters;
@@ -494,6 +494,7 @@ impl Conductor {
             chain_chances: Vec<f64>,
         }
         let span = u64::from(self.span);
+        let tree_capacity = self.model.tree_branch_slots();
         let (mut fixed, mut fixed_cells) = (0u32, 0u64);
         let mut asks: Vec<Ask> = Vec::new();
         let variants = self.drafters.len();
@@ -516,18 +517,18 @@ impl Conductor {
                 chain_chances: Vec::new(),
             };
             // The tree the drafter filled: the request's rule drops forbidden
-            // nodes and their children; a node is worth its whole path chance.
-            if !a.tree_nodes.is_empty() {
+            // nodes and their children; a node is worth its whole path chance,
+            // calibrated by the drafter's probabilities as a chain's links are.
+            let calibrated = if !a.tree_nodes.is_empty() {
                 a.sampler.cut_tree(&a.tokens, a.prompt_len as usize, &mut a.tree_nodes);
-                let fit = super::tree::fit_nodes(&a.tree_nodes, part.rows);
-                if fit > 0 {
-                    ask.tree_chances = a.tree_nodes[..fit]
-                        .iter()
-                        .map(|n| f64::from(n.chance).clamp(0.0, 1.0))
-                        .collect();
-                    ask.tree_parents = a.tree_nodes[..fit].iter().map(|n| n.parent).collect();
-                    ask.tree_id = Some(base_id);
-                }
+                tree_path_chances(&a.tree_nodes, &self.drafting.confidences[d])
+            } else {
+                Vec::new()
+            };
+            if let Some((_, fit)) = TreeLayout::fit(&a.tree_nodes, part.rows, tree_capacity) {
+                ask.tree_chances = calibrated[..fit].to_vec();
+                ask.tree_parents = a.tree_nodes[..fit].iter().map(|n| n.parent).collect();
+                ask.tree_id = Some(base_id);
             }
             // The chain the same pass made: its conditional chances, one draft
             // after the other, up to the rows the window has room for. When the
@@ -552,7 +553,7 @@ impl Conductor {
                 a.sampler.cut_drafts(&a.tokens, a.prompt_len as usize, &mut a.draft, &mut own);
                 a.model_probs.truncate(a.draft.len());
                 if !a.tree_nodes.is_empty() {
-                    own = chain_path_chances(&a.tree_nodes, &a.draft, &own);
+                    own = chain_path_chances(&a.tree_nodes, &calibrated, &a.draft, &own);
                 }
                 let take = own.len().min(capacity);
                 own.truncate(take);
@@ -573,21 +574,12 @@ impl Conductor {
             .iter()
             .map(|ask| {
                 let mut offers = Vec::with_capacity(2);
-                if let Some(id) = ask.tree_id {
-                    offers.push(Offer {
-                        drafter: id,
-                        chances: &ask.tree_chances,
-                        parents: Some(&ask.tree_parents),
-                        costs: None,
-                    });
-                }
+                // Chain first: on an equal rate the chain stays.
                 if let Some(id) = ask.chain_id {
-                    offers.push(Offer {
-                        drafter: id,
-                        chances: &ask.chain_chances,
-                        parents: None,
-                        costs: None,
-                    });
+                    offers.push(Offer::chain(id, &ask.chain_chances));
+                }
+                if let Some(id) = ask.tree_id {
+                    offers.push(Offer::tree(id, &ask.tree_chances, &ask.tree_parents));
                 }
                 offers
             })
@@ -608,7 +600,7 @@ impl Conductor {
             let part = &mut self.parts[ask.index];
             let old_rows = part.rows as usize;
             let a = self.slots[part.slot as usize].as_mut().expect("running");
-            let (tree, taken) = if measured {
+            let (tree, requested) = if measured {
                 if ask.tree_id.is_some() {
                     (true, ask.tree_chances.len().min(a.tree_nodes.len()))
                 } else {
@@ -630,21 +622,13 @@ impl Conductor {
                 }
             };
             if tree {
-                self.stats.counters.model_drafts_unverified +=
-                    a.tree_nodes.len().saturating_sub(taken) as u64;
-                a.model_chances.clear();
-                a.model_chances.extend(ask.tree_chances.iter().take(taken).copied());
-                a.model_probs.clear();
-                if taken == 0 {
-                    a.tree_nodes.clear();
-                    a.tree_layout = None;
-                    a.draft.clear();
-                    part.rows = 1;
-                    let keep = a.cells.len() - old_rows as u64 + 1;
-                    a.cells.truncate(&mut self.pool, keep);
-                    continue;
-                }
-                let Some(layout) = TreeLayout::build(&a.tree_nodes[..taken]) else {
+                let fitted = if requested == 0 {
+                    None
+                } else {
+                    TreeLayout::fit(&a.tree_nodes[..requested], requested as u32 + 1, tree_capacity)
+                };
+                let Some((layout, taken)) = fitted else {
+                    self.stats.counters.model_drafts_unverified += a.tree_nodes.len() as u64;
                     a.tree_nodes.clear();
                     a.tree_layout = None;
                     a.draft.clear();
@@ -653,6 +637,11 @@ impl Conductor {
                     a.cells.truncate(&mut self.pool, keep);
                     continue;
                 };
+                self.stats.counters.model_drafts_unverified +=
+                    a.tree_nodes.len().saturating_sub(taken) as u64;
+                a.model_chances.clear();
+                a.model_chances.extend(ask.tree_chances.iter().take(taken).copied());
+                a.model_probs.clear();
                 a.tree_nodes.truncate(taken);
                 a.draft.clear();
                 part.rows = layout.total_rows;
@@ -661,6 +650,7 @@ impl Conductor {
                 a.tree_layout = Some(layout);
                 continue;
             }
+            let taken = requested;
             self.stats.counters.model_drafts_unverified += (a.draft.len() - taken) as u64;
             a.model_chances.clear();
             a.model_chances.extend(ask.chain_chances.iter().take(taken).copied());
@@ -688,10 +678,42 @@ fn ngram_chain_id(drafters: usize) -> usize {
     1 + 2 * drafters
 }
 
-/// The conditional chances of `chain` along a tree's path, in the tree's own
+/// The calibrated path chances of a draft tree's nodes, in best-first order.
+fn tree_path_chances(nodes: &[DraftTreeNode], confidence: &ares_sched::Confidence) -> Vec<f64> {
+    let raw = |chance: f32| {
+        let chance = f64::from(chance);
+        if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) }
+    };
+    let mut out = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let parent = node.parent;
+        let (parent_raw, parent_cal) = if parent >= 0 && (parent as usize) < i {
+            (raw(nodes[parent as usize].chance), out[parent as usize])
+        } else {
+            (1.0, 1.0)
+        };
+        let path = raw(node.chance);
+        let cond = if parent_raw > 0.0 { (path / parent_raw).clamp(0.0, 1.0) } else { 0.0 };
+        let cond_cal = if cond <= 0.0 { 0.0 } else { confidence.chance(cond as f32) };
+        let mut chance = (parent_cal * cond_cal).clamp(0.0, 1.0);
+        // Offers are best first; keep the order after calibration.
+        if let Some(previous) = out.last() {
+            chance = chance.min(*previous);
+        }
+        out.push(chance);
+    }
+    out
+}
+
+/// The conditional chances of `chain` along a tree's path, from its calibrated
 /// path chances; `fallback` supplies the conditional chance where the tree
 /// does not hold the chain's token.
-fn chain_path_chances(nodes: &[DraftTreeNode], chain: &[u32], fallback: &[f64]) -> Vec<f64> {
+fn chain_path_chances(
+    nodes: &[DraftTreeNode],
+    path_chances: &[f64],
+    chain: &[u32],
+    fallback: &[f64],
+) -> Vec<f64> {
     let mut out = Vec::with_capacity(chain.len());
     let mut parent: Option<i32> = Some(-1);
     let mut parent_chance = 1.0f64;
@@ -701,7 +723,7 @@ fn chain_path_chances(nodes: &[DraftTreeNode], chain: &[u32], fallback: &[f64]) 
                 .iter()
                 .enumerate()
                 .find(|(_, n)| n.parent == p && n.token == token)
-                .map(|(j, n)| (j, f64::from(n.chance).clamp(0.0, 1.0)))
+                .and_then(|(j, _)| path_chances.get(j).copied().map(|chance| (j, chance)))
         });
         match found {
             Some((index, chance)) => {
@@ -715,7 +737,8 @@ fn chain_path_chances(nodes: &[DraftTreeNode], chain: &[u32], fallback: &[f64]) 
                 parent_chance = chance;
             }
             None => {
-                let cond = fallback.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let chance = fallback.get(i).copied().unwrap_or(0.0);
+                let cond = if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) };
                 out.push(cond);
                 parent = None;
                 parent_chance *= cond;
@@ -758,9 +781,10 @@ mod tests {
     fn a_chain_offer_uses_the_tree_path_chances_where_it_has_the_tokens() {
         let nodes = [node(10, -1, 0.5), node(20, 0, 0.25), node(30, -1, 0.1)];
         let fallback = [0.9, 0.8, 0.7];
-        let chances = chain_path_chances(&nodes, &[10, 20], &fallback);
+        let paths = [0.5, 0.25, 0.1];
+        let chances = chain_path_chances(&nodes, &paths, &[10, 20], &fallback);
         assert_eq!(chances, [0.5, 0.5]);
-        let mixed = chain_path_chances(&nodes, &[10, 99, 20], &fallback);
+        let mixed = chain_path_chances(&nodes, &paths, &[10, 99, 20], &fallback);
         assert_eq!(mixed, [0.5, 0.8, 0.7]);
     }
 
@@ -769,5 +793,26 @@ mod tests {
         assert_eq!(ngram_chain_id(0), 1);
         assert_eq!(ngram_chain_id(1), 3);
         assert_eq!(ngram_chain_id(2), 5);
+    }
+
+    #[test]
+    fn tree_path_chances_calibrate_conditional_chances_and_stay_best_first() {
+        let mut confidence = ares_sched::Confidence::new(1.0);
+        for _ in 0..400 {
+            confidence.observe(0.5, true);
+        }
+        let nodes = [node(10, -1, 0.5), node(20, 0, 0.25), node(30, -1, 0.1)];
+        let chances = tree_path_chances(&nodes, &confidence);
+        // The root child's conditional 0.5 is calibrated to nearly 1; the
+        // child's path chance times its calibrated 0.5, and the second root
+        // child's raw 0.1 stays at the belief for its own range.
+        assert!(chances[0] > 0.95, "{chances:?}");
+        assert!(chances[1] > 0.9 && chances[1] <= chances[0], "{chances:?}");
+        assert!(chances[2] > 0.0 && chances[2] <= chances[1], "{chances:?}");
+        // A value that is not a number is no chance, and the order holds.
+        let bad = [node(10, -1, f32::NAN), node(20, -1, 0.5)];
+        let chances = tree_path_chances(&bad, &confidence);
+        assert_eq!(chances[0], 0.0);
+        assert_eq!(chances[1], 0.0);
     }
 }

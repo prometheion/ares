@@ -51,16 +51,6 @@
 //! follows what verification reports ([`NgramDrafter::observe`]), so it
 //! stays right for the model and the sampling in use.
 
-/// For measurements only: while set, the drafter offers its chain instead of
-/// a tree offer, to alternate the two on the same text.
-static NGRAM_TREES_PAUSED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// For measurements only: pauses or resumes the n-gram drafter's tree offers.
-pub fn pause_ngram_trees(paused: bool) {
-    NGRAM_TREES_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// No state, no position.
 const NONE: u32 = u32::MAX;
 /// The start state of an automaton.
@@ -721,9 +711,6 @@ impl NgramDrafter {
     /// Each node's path chance is the product of the corpus's acceptance table
     /// cells along it. Empty when there is no match.
     pub fn draft_tree(&mut self, corpus: &NgramCorpus, max_nodes: usize) -> Vec<NgramNode> {
-        if NGRAM_TREES_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
-            return Vec::new();
-        }
         struct Frontier {
             chance: f64,
             sequence: usize,

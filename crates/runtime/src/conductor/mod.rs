@@ -432,7 +432,6 @@ struct Active {
     ngram_tree: Vec<crate::DraftTreeNode>,
     ngram_tree_chances: Vec<f64>,
     ngram_tree_parents: Vec<i32>,
-    ngram_tree_costs: Vec<u32>,
     offered: Vec<Vec<f64>>,
     model_chances: Vec<f64>,
     /// For a window that takes the model's own drafts: the reach its chain
@@ -1477,28 +1476,42 @@ impl Conductor {
     /// rows, the checkpoints there are taken and the step goes on).
     fn parts_of(&mut self, planned: &Plan) {
         let mut stage_room = self.stage_rows;
+        let tree_capacity = self.model.tree_branch_slots();
         // A tree window the plan granted fewer rows than its layout needs is
-        // cut to the largest tree that fits those rows.
+        // cut to the largest tree that fits those rows, and a model-drafted
+        // window's links are clipped to the rows the plan granted.
         for part in &planned.parts {
             if !matches!(part.kind, PartKind::Window) {
                 continue;
             }
             let Some(a) = self.slots[part.seq.0 as usize].as_mut() else { continue };
             if a.tree_layout.as_ref().is_some_and(|layout| layout.total_rows > part.rows) {
-                let mut taken = a.tree_nodes.len();
-                while taken > 0 {
-                    if let Some(layout) = TreeLayout::build(&a.tree_nodes[..taken])
-                        && layout.total_rows <= part.rows
-                    {
-                        a.tree_nodes.truncate(taken);
-                        a.tree_layout = Some(layout);
-                        break;
-                    }
-                    taken -= 1;
-                }
-                if taken == 0 {
+                if let Some((layout, fit)) =
+                    TreeLayout::fit(&a.tree_nodes, part.rows, tree_capacity)
+                {
+                    a.tree_nodes.truncate(fit);
+                    a.tree_layout = Some(layout);
+                } else {
                     a.tree_nodes.clear();
                     a.tree_layout = None;
+                }
+            }
+            if a.model_drafter.is_some() {
+                let cap = part.rows.saturating_sub(1);
+                if a.draft_links.is_none_or(|links| links > cap) {
+                    if cap == 0 {
+                        a.model_drafter = None;
+                        a.draft_links = None;
+                        a.draft.clear();
+                        a.model_probs.clear();
+                        a.model_chances.clear();
+                        a.model_needs.clear();
+                    } else {
+                        a.draft_links = Some(cap);
+                        a.draft.truncate(cap as usize);
+                        a.model_chances.truncate(cap as usize);
+                        a.model_needs.truncate(cap as usize);
+                    }
                 }
             }
         }

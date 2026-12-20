@@ -5,9 +5,6 @@
 
 use crate::DraftTreeNode;
 
-/// The most branch state slots a tree traversal can save.
-pub(super) const MAX_BRANCH_SLOTS: u32 = 8;
-
 /// The rows of a selected draft tree, and the tables the kernels read for it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct TreeLayout {
@@ -20,13 +17,15 @@ pub(super) struct TreeLayout {
     /// (the traversal order of a depth-first walk over the tree).
     pub steps: Vec<u32>,
     pub total_rows: u32,
+    /// Branch state slots this tree traversal needs.
+    pub slots: u32,
 }
 
 impl TreeLayout {
-    /// The rows and tables of `nodes`, best-first and parent before children.
-    /// `None` for an empty tree, bad parents, or a tree needing more than
-    /// [`MAX_BRANCH_SLOTS`] saved branch states.
-    pub(super) fn build(nodes: &[DraftTreeNode]) -> Option<Self> {
+    /// The rows and tables of `nodes`, best-first and parent before children,
+    /// needing at most `capacity` branch state slots. `None` for an empty
+    /// tree, bad parents, or a tree needing more slots.
+    pub(super) fn build(nodes: &[DraftTreeNode], capacity: u32) -> Option<Self> {
         if nodes.is_empty() {
             return None;
         }
@@ -43,15 +42,30 @@ impl TreeLayout {
             };
             parents.push(row);
         }
-        let (steps, slots) = tree_schedule(&parents)?;
-        if slots > MAX_BRANCH_SLOTS {
-            return None;
-        }
+        let (steps, slots) = tree_schedule(&parents, capacity)?;
         let mut row_node = Vec::with_capacity(nodes.len() + 1);
         row_node.push(None);
         row_node.extend((0..nodes.len()).map(Some));
         let total_rows = row_node.len() as u32;
-        Some(Self { row_node, parents, steps, total_rows })
+        Some(Self { row_node, parents, steps, total_rows, slots })
+    }
+
+    /// The largest best-first prefix of `nodes` that fits in `max_rows` rows
+    /// (the newest token's row included) and `capacity` branch state slots.
+    pub(super) fn fit(
+        nodes: &[DraftTreeNode],
+        max_rows: u32,
+        capacity: u32,
+    ) -> Option<(Self, usize)> {
+        let most = nodes.len().min(max_rows.saturating_sub(1) as usize);
+        for taken in (1..=most).rev() {
+            if let Some(layout) = Self::build(&nodes[..taken], capacity)
+                && layout.total_rows <= max_rows
+            {
+                return Some((layout, taken));
+            }
+        }
+        None
     }
 
     /// Rows beyond the window's own newest token row.
@@ -71,9 +85,9 @@ impl TreeLayout {
 
 /// The depth-first traversal of a parent array (root row 0, parents before
 /// children), with one step word per traversal position and the number of
-/// branch state slots the walk needs. `None` for invalid parents or more than
-/// `MAX_BRANCH_SLOTS` slots.
-fn tree_schedule(parents: &[i32]) -> Option<(Vec<u32>, u32)> {
+/// branch state slots the walk needs. `None` for invalid parents or a walk
+/// needing more than `capacity` slots.
+fn tree_schedule(parents: &[i32], capacity: u32) -> Option<(Vec<u32>, u32)> {
     let n = parents.len();
     if n == 0 || parents[0] != -1 || n > u32::MAX as usize {
         return None;
@@ -91,7 +105,7 @@ fn tree_schedule(parents: &[i32]) -> Option<(Vec<u32>, u32)> {
         free_after: bool,
     }
     let mut stack = vec![Frame { node: 0, restore: 0, free_after: false }];
-    let mut used = [false; MAX_BRANCH_SLOTS as usize];
+    let mut used = vec![false; capacity as usize];
     let mut max_slots = 0u32;
     let mut out = Vec::with_capacity(n);
     while let Some(frame) = stack.pop() {
@@ -123,22 +137,10 @@ fn tree_schedule(parents: &[i32]) -> Option<(Vec<u32>, u32)> {
     Some((out, max_slots))
 }
 
-/// Per node of `nodes`, the extra rows needed to verify it with its parents:
-/// one row per node, in best-first order.
-pub(super) fn row_costs(nodes: &[DraftTreeNode]) -> Vec<u32> {
-    (1..=nodes.len() as u32).collect()
-}
-
-/// The longest best-first prefix of `nodes` whose rows fit in `rows` rows
-/// (the base newest token row included).
-pub(super) fn fit_nodes(nodes: &[DraftTreeNode], rows: u32) -> usize {
-    nodes.len().min(rows.saturating_sub(1) as usize)
-}
-
 /// The traversal step words of `parents`, for tests and the record writer.
 #[cfg(test)]
 pub(super) fn steps_of(parents: &[i32]) -> Option<Vec<u32>> {
-    tree_schedule(parents).map(|(steps, _)| steps)
+    tree_schedule(parents, crate::MAX_TREE_BRANCH_SLOTS).map(|(steps, _)| steps)
 }
 
 #[cfg(test)]
@@ -151,15 +153,15 @@ mod tests {
 
     #[test]
     fn a_tree_is_one_segment_with_the_newest_token_first_and_parent_rows() {
-        // root children A and B, A's child A1: rows 0 root, 1 A, 2 B, 3 A1.
+        // root children A and B, A's child A1 and A1's child A2: rows 0 root,
+        // 1 A, 2 A1, 3 B, 4 A2.
         let nodes = [node(10, -1, 1), node(20, 0, 2), node(30, -1, 1), node(40, 1, 3)];
-        let layout = TreeLayout::build(&nodes).expect("a tree");
+        let layout = TreeLayout::build(&nodes, 8).expect("a tree");
         assert_eq!(layout.total_rows, 5);
         assert_eq!(layout.row_node, [None, Some(0), Some(1), Some(2), Some(3)]);
         assert_eq!(layout.parents, [-1, 0, 1, 0, 2]);
         assert_eq!(layout.path_rows(&[0, 1, 3], 100), vec![100, 101, 102, 104]);
-        // The rows are root, A, A1, B, A1's child; DFS visits root, A, A1,
-        // A1's child, B, so B restores the root's saved state.
+        // DFS visits root, A, A1, A2, B, so B restores the root's saved state.
         let steps = steps_of(&layout.parents).unwrap();
         let nodes_of = |steps: &[u32]| -> Vec<u32> { steps.iter().map(|s| s & 0xffff).collect() };
         assert_eq!(nodes_of(&steps), vec![0, 1, 2, 4, 3]);
@@ -171,14 +173,14 @@ mod tests {
     #[test]
     fn a_chain_has_one_step_per_row_and_a_bad_parent_refuses_the_tree() {
         let chain = [node(1, -1, 1), node(2, 0, 2), node(3, 1, 3)];
-        let layout = TreeLayout::build(&chain).expect("a chain");
+        let layout = TreeLayout::build(&chain, 8).expect("a chain");
         assert_eq!(layout.total_rows, 4);
         assert_eq!(layout.parents, [-1, 0, 1, 2]);
         assert_eq!(steps_of(&layout.parents).unwrap(), vec![0, 1, 2, 3]);
         assert_eq!(layout.path_rows(&[0, 1, 2], 0), vec![0, 1, 2, 3]);
-        assert!(TreeLayout::build(&[]).is_none());
-        assert!(TreeLayout::build(&[node(1, -1, 1), node(2, 5, 2)]).is_none());
-        assert!(TreeLayout::build(&[node(1, -2, 1)]).is_none());
+        assert!(TreeLayout::build(&[], 8).is_none());
+        assert!(TreeLayout::build(&[node(1, -1, 1), node(2, 5, 2)], 8).is_none());
+        assert!(TreeLayout::build(&[node(1, -2, 1)], 8).is_none());
     }
 
     #[test]
@@ -197,11 +199,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_row_costs_one_row_per_node() {
-        let nodes = [node(10, -1, 1), node(20, 0, 2), node(30, -1, 1)];
-        assert_eq!(row_costs(&nodes), vec![1, 2, 3]);
-        assert_eq!(fit_nodes(&nodes, 1), 0);
-        assert_eq!(fit_nodes(&nodes, 3), 2);
-        assert_eq!(fit_nodes(&nodes, 4), 3);
+    fn a_tree_finds_the_largest_prefix_that_fits_its_rows_and_slots() {
+        // root's children 10, 20, 30; 10's children 40, 50. Two branching
+        // levels, and a prefix of the first two needs one slot.
+        let nodes =
+            [node(10, -1, 1), node(20, -1, 1), node(30, -1, 1), node(40, 0, 2), node(50, 0, 2)];
+        assert_eq!(TreeLayout::fit(&nodes, 4, 8).map(|(l, n)| (l.total_rows, n)), Some((4, 3)));
+        assert_eq!(TreeLayout::fit(&nodes, 6, 8).map(|(l, n)| (l.total_rows, n)), Some((6, 5)));
+        // With one branch slot the tree keeps one child of 10 but not the
+        // second branching level.
+        assert_eq!(TreeLayout::fit(&nodes, 6, 1).map(|(l, n)| (l.total_rows, n)), Some((5, 4)));
+        assert!(TreeLayout::fit(&nodes, 1, 8).is_none());
+        // A tree with no branching needs no slot.
+        let chain = [node(1, -1, 1), node(2, 0, 2), node(3, 1, 3)];
+        assert_eq!(TreeLayout::fit(&chain, 4, 0).map(|(l, n)| (l.total_rows, n)), Some((4, 3)));
     }
 }
