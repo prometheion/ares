@@ -459,6 +459,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// more, or the MTP block's too), the tier in RAM the engine's limit
     /// leaves, and the transit of wide steps.
     fn plan_store(&self, build: &mut Build<B>, ram: &PinnedRam) -> Result<(), ModelError> {
+        let hosts: Vec<_> = build.devices.iter().flatten().map(|d| d.host()).collect();
+        super::super::feed::one_tier_reachable(&hosts)?;
         let (c, layout) = (&self.config, &self.layout);
         let vram = layout.slot_vram(&self.placement, &build.room);
         let reader = super::super::feed::reader(&self.gguf, self.mtp.as_deref())?;
