@@ -283,6 +283,9 @@ pub(crate) struct Physical {
     /// Turing).
     #[allow(dead_code)]
     pub(crate) architecture: gate::Architecture,
+    /// Whether the device is opened with `VK_EXT_device_fault` (its feature `deviceFault`), so
+    /// that the cause of a lost device can be asked of the driver (`Device::fault_report`).
+    pub(crate) device_fault: bool,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit
     /// buffer access and clustered subgroup operations; every desktop GPU of the
@@ -487,6 +490,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
     let has_dot_product = has_extension(ash::khr::shader_integer_dot_product::NAME);
     let has_coop = has_extension(ash::khr::cooperative_matrix::NAME);
+    let has_fault = has_extension(ash::ext::device_fault::NAME);
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
@@ -565,6 +569,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         unusable.get_or_insert(reason);
     };
     let mut coop_supported = false;
+    let mut device_fault = false;
     let mut full_subgroups = false;
     let mut storage_16bit = false;
     // The width the kernels see, and the one their pipelines require when it is not the
@@ -615,6 +620,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
         let mut coop_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut features =
             vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
         if has_size_control {
@@ -626,14 +632,22 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         if has_coop {
             features = features.push_next(&mut coop_features);
         }
+        if has_fault {
+            features = features.push_next(&mut fault_features);
+        }
         // SAFETY: the device reports Vulkan 1.2, which defines the structures
-        // (the dot product one only when its extension is listed).
+        // (the others only when their extensions are listed).
         unsafe { instance.get_physical_device_features2(raw, &mut features) };
         let int64 = features.features.shader_int64 == vk::TRUE;
         shader_float64 = features.features.shader_float64 == vk::TRUE;
         let int16 = features.features.shader_int16 == vk::TRUE;
         storage_16bit = v11.storage_buffer16_bit_access == vk::TRUE;
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
+        // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes
+        // it. Qualcomm's own driver is left out (`gate::fault_reports_safe`).
+        device_fault = has_fault
+            && fault_features.device_fault == vk::TRUE
+            && gate::fault_reports_safe(&facts);
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         full_subgroups = size_features.compute_full_subgroups == vk::TRUE;
@@ -847,6 +861,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         unusable,
         matrix_gate,
         architecture,
+        device_fault,
         attention_unsupported,
         sampler_unsupported,
         shader_float64,

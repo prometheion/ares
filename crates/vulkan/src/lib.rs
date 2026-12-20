@@ -99,6 +99,7 @@ mod device;
 mod division;
 mod error;
 mod experts;
+mod fault;
 mod gate;
 mod host;
 mod instance;
@@ -134,6 +135,7 @@ pub use experts::{
     ExpertKernels, ExpertSample, ExpertShape, HostShare, NearEntry, PredictedList, Prune,
     PruneLayer, PruneRule, PruneWeights, RouteGroup, RouteRecord,
 };
+pub use fault::{DeviceFault, FaultAddress, FaultReport, VendorFault};
 pub use gate::{Architecture, MatrixGate};
 pub use host::{HostRegistration, PinnedBuffer};
 pub use instance::{

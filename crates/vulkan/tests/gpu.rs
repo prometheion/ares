@@ -823,6 +823,54 @@ fn copies_and_fills_refuse_what_vulkan_cannot_do() {
     }
 }
 
+/// A device is opened with `VK_EXT_device_fault` where the driver lists it, and the extension
+/// changes nothing: a healthy device reports no fault, and its kernels run and finish as before.
+/// (A real loss is never provoked here: the cards also run the owner's production.)
+#[test]
+fn a_healthy_device_reports_no_fault_and_keeps_working_with_the_fault_extension_on() {
+    let Some(gpus) = gpus() else { return };
+    let reports = ares_vulkan::device_reports().unwrap();
+    for Gpu { device, kernels } in gpus {
+        let info = device.info();
+        let report = &reports[info.ordinal as usize];
+        // NVIDIA's proprietary driver (VkDriverId 4) lists it with the feature.
+        if info.vendor_id == 0x10de && info.driver_id == 4 {
+            assert!(report.device_faults, "{}: the fault extension is off", info.name);
+        }
+        let asked = device.fault_report();
+        if report.device_faults {
+            // A device that is not lost has nothing to report. NVIDIA's driver answers the
+            // question with `ERROR_UNKNOWN` (seen on both RTX cards) where others say it is
+            // empty; what it must never do is describe a fault that did not happen.
+            let refused = ares_vulkan::FaultReport::Unreadable("ERROR_UNKNOWN".into());
+            assert!(
+                asked == ares_vulkan::FaultReport::Empty
+                    || (info.vendor_id == 0x10de && asked == refused),
+                "{}: {asked:?}",
+                info.name
+            );
+        } else {
+            assert_eq!(asked, ares_vulkan::FaultReport::Unavailable, "{}", info.name);
+        }
+        eprintln!(
+            "{}: device faults {}, a healthy device says: {asked}",
+            info.name, report.device_faults
+        );
+        // Submission works with the extension on, and the report is still empty after it.
+        let stream = Stream::new(device).unwrap();
+        let n = 4096u32;
+        let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let (dx, dy) = (upload_f32(device, &x), upload_f32(device, &x));
+        // SAFETY: both buffers hold `n` values on this device.
+        unsafe { kernels.add_f32(&stream, dy.ptr(), dx.ptr(), n).unwrap() };
+        stream.synchronize().unwrap();
+        device.synchronize().unwrap();
+        let want: Vec<f32> = x.iter().map(|v| v + v).collect();
+        assert_eq!(read_f32(&dy, n as usize), want);
+        assert_eq!(device.fault_report(), asked, "{}", info.name);
+    }
+}
+
 #[test]
 fn add_and_rms_norm_match_the_cpu() {
     let Some(gpus) = gpus() else { return };

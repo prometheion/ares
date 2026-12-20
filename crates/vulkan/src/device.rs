@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::ffi::c_char;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
 use ash::vk;
 
 use crate::error::{Check, Error, HeapState, Result};
+use crate::fault::FaultReport;
 use crate::instance::{Instance, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance};
 use crate::memory::DevicePtr;
 use crate::placement::KernelMemory;
@@ -250,6 +251,11 @@ pub(crate) struct Inner {
     pub(crate) host_memory: Option<ash::ext::external_memory_host::Device>,
     /// File descriptors of semaphores (`VK_KHR_external_semaphore_fd`).
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    /// The driver's report of a device's faults (`VK_EXT_device_fault`), where the device is
+    /// opened with it ([`Physical::device_fault`]).
+    fault: Option<ash::ext::device_fault::Device>,
+    /// What the driver reported when the device was first found lost ([`Device::lost_report`]).
+    lost: OnceLock<FaultReport>,
     /// Whether streams made from now on take a profile of their commands
     /// ([`Device::profile_streams`]).
     profiled: AtomicBool,
@@ -371,6 +377,12 @@ impl Device {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             features = features.push_next(&mut coop_features);
         }
+        // What the driver knows of a lost device (`Device::fault_report`), where it lists it.
+        let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        if physical.device_fault {
+            extensions.push(ash::ext::device_fault::NAME.as_ptr());
+            features = features.push_next(&mut fault_features);
+        }
         // A subgroup width of the engine's own, where the kernels need one required
         // (`Physical::required_subgroup`) or the tile kernels need 32 (`Physical::runs_32`).
         // The extension is enabled whenever it is used: the instance is made for Vulkan 1.2,
@@ -435,6 +447,8 @@ impl Device {
             .then(|| ash::ext::external_memory_host::Device::new(&instance.raw, &raw));
         let semaphore_fd = listed(ash::khr::external_semaphore_fd::NAME)
             .then(|| ash::khr::external_semaphore_fd::Device::new(&instance.raw, &raw));
+        let fault =
+            physical.device_fault.then(|| ash::ext::device_fault::Device::new(&instance.raw, &raw));
 
         let device = Self(Arc::new(Inner {
             instance,
@@ -452,6 +466,8 @@ impl Device {
             memory_fd,
             host_memory,
             semaphore_fd,
+            fault,
+            lost: OnceLock::new(),
             profiled: AtomicBool::new(false),
             submits: AtomicU64::new(0),
             submit_ns: AtomicU64::new(0),
@@ -716,6 +732,29 @@ impl Device {
         let ty = crate::memory::pick_memory_type(memory, u32::MAX, crate::memory::HOST_RULES)?;
         let heap = memory.memory_types[ty as usize].heap_index as usize;
         self.heaps().into_iter().nth(heap)
+    }
+
+    /// What the driver reports of the faults of this device (`VK_EXT_device_fault`): the
+    /// description, the addresses that faulted (with the buffer of this device that holds a read
+    /// or a write) and the vendor's codes. Asked of a lost device it says why; asked of a healthy
+    /// one it finds nothing ([`FaultReport::Empty`]), or a driver refuses it
+    /// ([`FaultReport::Unreadable`]: NVIDIA's answers `ERROR_UNKNOWN`, which no fault is behind,
+    /// and which leaves the device as it was). [`FaultReport::Unavailable`] where the
+    /// device is not opened with the extension. It asks the driver every time; the error of a
+    /// lost device carries the answer of the first time (`Device::lost_report`).
+    pub fn fault_report(&self) -> FaultReport {
+        let Some(fault) = &self.0.fault else {
+            return FaultReport::Unavailable;
+        };
+        // A copy of the registry, so that no lock is held while the driver is asked.
+        let buffers = self.0.buffers.read().unwrap_or_else(PoisonError::into_inner).clone();
+        crate::fault::query(fault, |address| crate::fault::buffer_of(&buffers, address))
+    }
+
+    /// [`Device::fault_report`] as it was when the device was first found lost: the driver is
+    /// asked once per device, however many streams see the loss.
+    pub(crate) fn lost_report(&self) -> FaultReport {
+        self.0.lost.get_or_init(|| self.fault_report()).clone()
     }
 
     /// Waits until the timeline `semaphore` has reached `value`, in the way

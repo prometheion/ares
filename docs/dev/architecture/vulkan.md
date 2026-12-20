@@ -345,6 +345,32 @@ destroying a device whose shader compiler thread was still working after hundred
 The tests never destroy their devices (`crates/model/tests/common/gpu.rs`); the engine needs the
 same care at shutdown.
 
+### Lost devices
+
+A device is opened with `VK_EXT_device_fault` where it lists the extension and its `deviceFault`
+feature (the vendor's binary dump, `deviceFaultVendorBinary`, is not asked for: nothing decodes
+it). Qualcomm's own driver is left out: its `vkGetDeviceFaultInfoEXT` crashed on an Adreno 840
+(llama.cpp #30649, `gate::fault_reports_safe`). The load log says per device whether it reports
+faults. Enabling it changes no kernel and no submission: the GPU tests run unchanged with it on.
+
+`Device::fault_report()` asks the driver (the counts, then the description, the address faults
+and the vendor faults) and returns a `FaultReport`: `Unavailable` (no extension), `Empty`,
+`Unreadable` (the call failed) or the report. The fields and their order are llama.cpp's
+`ggml_vk_print_device_fault_info`. The text, for a write outside any buffer of the device layer:
+
+```
+the driver's fault report: "VM fault in a shader"; address faults: a write to an invalid address at 0x7f0012345678 (within 0x7f0012345000..=0x7f0012345fff), in no buffer of the device layer, the instruction pointer of the fault at 0x100200; vendor faults: "GCVM_L2_PROTECTION_FAULT" code 0x1f data 0x12
+```
+
+A read or a write is placed in the device layer's registry of buffers (`inside a buffer of 2.0
+MiB at 0x7f0000000000 (offset 0x101000)`), which says whether the kernel ran past a buffer of
+ours or elsewhere. A lost device is asked once (`Device::lost_report`), however many streams see
+the loss.
+
+The report is never provoked on the local cards (an out-of-bounds kernel or an endless loop
+would take the owner's production down with it): the text is tested with synthetic driver
+structures, and a healthy device is asked to show that it reports nothing.
+
 ## Kernels
 
 ### Weight kernels

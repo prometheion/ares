@@ -1012,7 +1012,15 @@ fn kernel_widths(report: &ares_vulkan::DeviceReport) -> String {
             format!("cooperative matrices {} ({why})", report.cooperative_matrix.join(", "))
         }
     };
-    format!("{} {}; {width}{range}{tiles}; {matrices}", report.driver_name, report.driver_info)
+    let faults = if report.device_faults {
+        "device faults reported (VK_EXT_device_fault)"
+    } else {
+        "no device fault reports"
+    };
+    format!(
+        "{} {}; {width}{range}{tiles}; {matrices}; {faults}",
+        report.driver_name, report.driver_info
+    )
 }
 
 /// [`hold_devices`] on CUDA.
@@ -1463,6 +1471,7 @@ mod tests {
             shader_float16: true,
             shader_float64: true,
             cooperative_matrix: vec!["16x16x16 F16*F16+F32=F32".into()],
+            device_faults: true,
             matrix_gate: ares_vulkan::MatrixGate::Checked(
                 "RDNA4 through this driver is not known to compute them right: checked at load \
                  against the host"
@@ -1478,7 +1487,7 @@ mod tests {
             "radv Mesa 25.2.4; subgroups of 64 required by every pipeline, a pipeline may \
              require 32 to 64, the tile kernels 32; cooperative matrices 16x16x16 F16*F16+F32=F32 \
              (RDNA4 through this driver is not known to compute them right: checked at load \
-             against the host)"
+             against the host); device faults reported (VK_EXT_device_fault)"
         );
         let nvidia = ares_vulkan::DeviceReport {
             driver_name: "NVIDIA".into(),
@@ -1489,11 +1498,13 @@ mod tests {
             tiles_at_32: false,
             cooperative_matrix: Vec::new(),
             matrix_gate: ares_vulkan::MatrixGate::Absent,
+            device_faults: false,
             ..report.clone()
         };
         assert_eq!(
             kernel_widths(&nvidia),
-            "NVIDIA 615.78; subgroups of 32 (the driver's own); no cooperative matrices"
+            "NVIDIA 615.78; subgroups of 32 (the driver's own); no cooperative matrices; no \
+             device fault reports"
         );
         // A driver whose matrices the engine does not use says why, and names no shapes.
         let amdvlk = ares_vulkan::DeviceReport {
@@ -1510,7 +1521,7 @@ mod tests {
             "radv Mesa 25.2.4; subgroups of 64 required by every pipeline, a pipeline may \
              require 32 to 64, the tile kernels 32; cooperative matrices off: AMDVLK reports \
              them on every GPU, and the matrix units exist only from RDNA3 on; this GPU is \
-             RDNA2 (4 shapes reported)"
+             RDNA2 (4 shapes reported); device faults reported (VK_EXT_device_fault)"
         );
     }
 
