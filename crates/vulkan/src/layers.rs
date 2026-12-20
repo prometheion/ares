@@ -1614,3 +1614,31 @@ impl LayerKernels {
         unsafe { self.merge_wire.get()?.launch(stream, self.grid(n_rows), args) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_MERGE_WIDTH;
+
+    /// The widest row of the merge kernels is what the shader holds in registers: 256
+    /// invocations of 4 values times `MAX_CHUNKS_PER_THREAD` chunks. The number is written in two
+    /// places, so a change to one is caught here.
+    #[test]
+    fn the_widest_merge_row_is_what_the_shader_holds() {
+        let source = include_str!("../shaders/layer_merge_wire.comp");
+        let chunks: u32 = source
+            .lines()
+            .find_map(|line| line.strip_prefix("const uint MAX_CHUNKS_PER_THREAD = "))
+            .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+            .expect("the shader names MAX_CHUNKS_PER_THREAD");
+        let invocations: u32 = source
+            .lines()
+            .find_map(|line| line.strip_prefix("layout(local_size_x = "))
+            .and_then(|rest| rest.split(')').next()?.parse().ok())
+            .expect("the shader names its workgroup size");
+        assert_eq!(MAX_MERGE_WIDTH, invocations * 4 * chunks);
+        // The loops over the registers are unrolled, or the array is indexed at run time.
+        for line in source.lines().filter(|l| l.contains("i < MAX_CHUNKS_PER_THREAD")) {
+            assert!(line.contains("[[unroll]]"), "{line}");
+        }
+    }
+}

@@ -38,6 +38,8 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 const uint MAX_DEVICES = 8;
+// 256 invocations of 4 values times this many chunks: `MAX_MERGE_WIDTH` in layers.rs, which a
+// test ties to this number. The loops over `sums` are unrolled so that it stays in registers.
 const uint MAX_CHUNKS_PER_THREAD = 8;
 shared float partial[8];
 
@@ -78,7 +80,7 @@ void main() {
     } else {
         float post_ssq = 0.0;
         if (live) {
-            for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
+            [[unroll]] for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
                 const uint c = tid + 256u * i;
                 if (c < chunks) {
                     vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
@@ -104,7 +106,7 @@ void main() {
         }
         const float post_scale = inversesqrt(total_s / float(pc.d) + pc.post_eps);
         barrier();
-        for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
+        [[unroll]] for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
             const uint c = tid + 256u * i;
             if (c < chunks) {
                 const vec4 nv = sums[i] * post_scale * ldv4(pc.post_weight + 16 * uint64_t(c));

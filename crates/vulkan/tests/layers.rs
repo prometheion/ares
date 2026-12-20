@@ -833,6 +833,39 @@ fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
 
         report(&gpu, "rope_table(absolute)", seen);
 
+        // Plain RoPE (`normal`, the layers of a text model): every pair takes the row's first
+        // position, whatever sections are given, and none are needed. The row with different
+        // positions per kind tells it from the sectioned table.
+        for sections in [[11, 11, 10, 0], [0, 0, 0, 0]] {
+            let plain = RopeParams { sections, normal: true, ..rope };
+            let table = gpu.empty((n * half * 8) as u64);
+            unsafe {
+                gpu.layers
+                    .rope_table(&gpu.stream, step.ptr(), record.dims(), table.ptr(), plain)
+                    .unwrap();
+            }
+            let got = gpu.read(&table, n * half * 2);
+            for r in 0..n {
+                for p in 0..half {
+                    let freq =
+                        f64::from(plain.freq_base).powf(-2.0 * p as f64 / f64::from(plain.dim));
+                    let angle = f64::from(positions[r][0]) * freq;
+                    let (gc, gs) = (
+                        f64::from(got[(r * half + p) * 2]),
+                        f64::from(got[(r * half + p) * 2 + 1]),
+                    );
+                    assert!(
+                        (gc - angle.cos()).abs() < 1e-7 && (gs - angle.sin()).abs() < 1e-7,
+                        "plain rope, sections {sections:?}, row {r} pair {p}: ({gc}, {gs})"
+                    );
+                }
+            }
+        }
+        // The sectioned table of row 5 differs from the plain one, so the check above could fail.
+        let (sectioned, _) = rope_pair(positions[5], 1, &rope);
+        let freq = f64::from(rope.freq_base).powf(-2.0 / f64::from(rope.dim));
+        assert!((sectioned - (f64::from(positions[5][0]) * freq).cos()).abs() > 1e-4);
+
         let qg = random_floats(&mut rng, n * nh * 2 * hd, 3.0);
         let k = random_floats(&mut rng, n * nkv * hd, 3.0);
         let q_norm: Vec<f32> = (0..hd).map(|_| 0.5 + rng.unit().abs()).collect();
