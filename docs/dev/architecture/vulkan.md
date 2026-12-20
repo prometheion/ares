@@ -172,6 +172,52 @@ same table. Why:
 - A read-only mapping (a model file mapped read-only) is refused by name where the driver does not
   import it (NVIDIA pins for writing). Nothing registers such memory today.
 
+**AMD's drivers take no host pages at all** (#438, #345). On RADV, AMDVLK and AMD's proprietary
+driver (told by `VkDriverId`, 3, 2 and 1; `Device::host_rule`, logged at load as `device N: host
+memory: ...`) amdgpu looks up every page of every imported host allocation again at each
+submission, so the more is imported, the longer each step waits: the 35B's step took 24.2 s on an
+RX 9070 XT with its RAM tier imported. Such a device is told by `HostRule::Allocate`, and what
+the rule changes:
+
+- A `HostRegistration` of the caller's pages is refused by name (`Error::Unsupported`, which
+  names the rule); `HostDevice::imports_host_pages` (`ares_gpu`) is false, and the callers that
+  lock their own pages ask the device for memory instead, `HostDevice::allocated` /
+  `PinnedBuffer::allocated`: memory the driver allocates (`HOST_VISIBLE | HOST_COHERENT`, cached
+  for the CPU where the driver offers it), mapped by the host, used at the address the driver
+  mapped it at, in no list of the submissions.
+- **The expert tier** is the memory of the pieces (`ExpertPiece`, one allocation each, the size
+  the books take) instead of pages of one reserved range: the tier's region is address space
+  only, and a piece found at its own address (`HostRegion::at`, `Locked::elsewhere`). A piece
+  given back is freed (`gate::retire`) and not made again by the same pages; what the driver
+  cannot allocate is `StoreError::NoRoom`, as a limit is. `--ram` books a piece before it is
+  allocated, the host-heap cap (#369) bounds the same bytes as before, and the tier stays
+  elastic.
+- **The far pool** is one allocation of the driver's memory for each piece, holding the piece's
+  slots of all attention layers one after the other (`ContextRegion::lock_piece`); the table of
+  the pieces holds each layer's address inside it, the shaders read it as before. A piece the
+  driver has no room for is `ContextShort`, the context shorter, not an error of the step.
+- **Reads into such memory** with direct I/O fail with `EFAULT` as for the driver's other
+  mappings (above), so the reader (`ares-io`) goes through a buffer of its own for these
+  (`Stats::bounced`; the log says once that the reads into the tier go through a buffer).
+- **Resident memory**: amdgpu maps the driver's host memory `VM_PFNMAP`, which the resident set
+  does not count (expected, not yet measured on an AMD card: `the_rss_counts_the_drivers_host_memory_as_the_rule_says`
+  is the test), so it is added to the process's own memory where the books follow the machine
+  (`ares_vulkan::host_bytes_outside_rss`, `Meminfo::own`); otherwise the tier's growth would look
+  like another program's. NVIDIA's driver counts it, twice (shmem and file pages,
+  [the measurement](../experiments/vulkan-amd-host-memory.md)), and the rule says so for it.
+- **Several devices** do not share such a tier: the other cards cannot read a piece the AMD
+  device made, so a RAM tier of experts over several devices is refused by name where one of them
+  takes no host pages (`one_tier_reachable`). The step records and image stages that several
+  devices share are small and stay imports into every device that can import at all
+  (`Device::can_import_host`).
+
+`ARES_TEST_VULKAN_HOST_PAGES=allocated` (a test switch, not an option) makes any Vulkan device
+take this path; `imported` makes a device that can import take host pages even where its driver
+is AMD's (the comparison with the rule and the benchmark of imports); any other value, and
+`imported` on a driver without `VK_EXT_external_memory_host`, leaves the rule to the driver. The measurements on the RTX 4070 (where both paths
+are possible) are in [vulkan-amd-host-memory.md](../experiments/vulkan-amd-host-memory.md); the
+AMD side is checked by the testers of #345.
+
 ### Where device memory lives
 
 `src/placement.rs` (#134). A device buffer takes the first device-local type the CPU cannot map,
@@ -547,8 +593,9 @@ sequences reach far pages, and given back when no page in use lies in a piece.
 
 CUDA reads registered memory at its host address, so a layer's far slots are one range there
 (`far + s * entry`). On Vulkan each locked piece of each layer is an import
-(`HostRegistration::mapped`) at its own address. **The far pool uses a table of the pieces that
-the shaders index:**
+(`HostRegistration::mapped`) at its own address, or, on a device that takes no host pages (AMD's
+drivers, #438), a layer's part of one allocation of the driver's memory per piece. **The far pool
+uses a table of the pieces that the shaders index:**
 
 - The kernels' `far_pool` is the address of the layer's table in VRAM with bit 0 set: the slots of
   a piece, then each piece's address (0 while unlocked). `conv_slot` in `attn_common.glsl` reads a
