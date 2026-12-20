@@ -401,7 +401,8 @@ pub const OPTIONS: &[Opt] = &[
         "--help-json",
         "",
         "Print every option as JSON and exit: its flag, its key in a file, its variable of the \
-         environment, the kind of its value, its choices, its default, its scope and its help",
+         environment, the kind of its value, its choices, its default, its scope and its help, \
+         and the model architectures the build loads",
     )
     .switch(None),
     Opt::command(
