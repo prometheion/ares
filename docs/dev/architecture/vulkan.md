@@ -123,40 +123,85 @@ device reports** (`choose_width` in `instance.rs`), never from its name.
 - The load log names every Vulkan device's driver, the width its pipelines require, the range a
   pipeline may require, whether the tile kernels require 32 apart, and its cooperative matrices.
 
-**Test switches** (`ares_vulkan::test_devices`; the server takes the first two too, with a warning):
+**Test switches** (`ares_vulkan::test_devices`; the server takes the subgroup, plain and check switches too, with a warning):
 
 | Switch | Effect |
 | --- | --- |
 | `ARES_TEST_VULKAN_SUBGROUP=<n>` | require width `n` in every pipeline where the device can run it (devices that cannot are skipped; 16 and 64 on NVIDIA); also on a one-width device, so the required-width path runs there |
 | `ARES_TEST_VULKAN_PLAIN=1` | hide the cooperative matrices, so the paths without them run |
+| `ARES_TEST_VULKAN_CHECK_MATRICES=1` | check the cooperative matrices against the host at load on every device, also where the gate trusts the driver, so the check runs on the cards there are (`ares_vulkan::check_cooperative_matrices`) |
 | `ARES_TEST_VULKAN_DEVICE=<name>` | pick a device by name; also lists CPU devices, which the engine never uses (lavapipe: width 8 by default, 4 or 16 with `LP_NATIVE_VECTOR_WIDTH`, never 32, and 32 KiB of shared memory, so it runs only the first kernels; tests that need more skip it with the reason) |
 
 ### Cooperative matrices: which drivers
 
 A device's cooperative matrices (`VK_KHR_cooperative_matrix`) are used only where its driver and
-architecture are not known to fail with them. **The verdict comes from what the device reports**
-(`gate.rs`, `MatrixGate`), never from its name: the vendor id, `VkDriverId`, the subgroup range,
-and the properties each architecture shows in (`VK_AMD_shader_core_properties`,
+architecture are not known to fail with them, and are checked against the host where they are
+not known to be right. **The verdict comes from what the device reports** (`gate.rs`,
+`MatrixGate`), never from its name: the vendor id, `VkDriverId`, the subgroup range, and the
+properties each architecture shows in (`VK_AMD_shader_core_properties`,
 `VK_NV_shader_sm_builtins`, `VK_EXT_shader_float8`, the integer dot product's accelerated bits).
 The classes and the drivers' faults are llama.cpp's (`get_device_architecture`,
-`ggml_vk_khr_cooperative_matrix_support`, `ggml_vk_integer_dot_broken`; `THIRD-PARTY-NOTICES`).
-A device the gate turns off has an empty list of shapes, as with `ARES_TEST_VULKAN_PLAIN`: the
-extension is not enabled, and every prompt kernel takes the tiles in shared memory. The load log
-says per device what was decided and why (`cooperative matrices off: ...`).
+`ggml_vk_khr_cooperative_matrix_support`, `ggml_vk_integer_dot_broken`; `THIRD-PARTY-NOTICES`);
+the split of the later NVIDIA cards from Turing and the check at load are Ares's.
 
-| Driver | Architecture | Cooperative matrices |
+| Driver | Architecture | Verdict |
 | --- | --- | --- |
+| NVIDIA's proprietary driver | after Turing (`shaderWarpsPerSM` not 32): the RTX 30 and 40 cards, where the kernels ran; later cards by the same property | trusted |
+| NVIDIA's proprietary driver | Turing (32 warps per SM) | checked at load: NVIDIA's compiler has miscompiled coopmat1 attention there (llama.cpp avoids it) |
+| NVK, and NVIDIA's without the SM builtins | any | checked |
 | AMD's proprietary driver, AMDVLK | GCN, RDNA1, RDNA2, or not told | off: the driver reports them on every GPU; the units exist from RDNA3 |
-| AMD's proprietary driver, AMDVLK | RDNA3, RDNA4 | used as reported |
+| AMD's proprietary driver, AMDVLK | RDNA3, RDNA4 | checked |
+| RADV and other AMD drivers | any | checked |
 | Intel's Windows driver | Xe1, discrete (Arc A-series) | off: it fails llama.cpp's backend tests with them (Ares is Linux-only; the fact stays in one place) |
+| Other Intel drivers (ANV) and Xe1 integrated | any | checked: Arc output corruption is reported against llama.cpp (#31828, #34341) |
 | Qualcomm | not Adreno with matrix units (`VK_QCOM_cooperative_matrix_conversion`) | off: only Gen 6 and later run them right and fast |
-| Every other (NVIDIA, RADV, NVK, ANV, Adreno with matrix units, Apple, ARM, lavapipe) | any | used as reported |
+| Qualcomm | Adreno with matrix units | checked |
+| Every other (Apple, ARM, lavapipe, ...) | any | checked |
+
+**Off** gives the device an empty list of shapes, as `ARES_TEST_VULKAN_PLAIN` does: the extension
+is not enabled, and every prompt kernel takes the tiles in shared memory. **Checked** and
+**trusted** use the shapes as reported; the log line of each device says which and why
+(`cooperative matrices 16x16x16 F16*F16+F32=F32 (...)`, or `cooperative matrices off: ...`).
 
 The architecture classes: AMD by the subgroup range (none: GCN; 64 only: GCN; 32 to 64 with 20
 wavefronts per SIMD: RDNA1, with float8: RDNA4, with the mixed signedness dot product
 accelerated: RDNA3, else RDNA2), Intel by the least subgroup width (16: Xe2, and Xe3; 8 with the
-signed dot product accelerated: Xe1), NVIDIA by the extension (none: before Turing; 32 warps per
-SM: Turing), Qualcomm by the conversion extension.
+signed dot product accelerated: Xe1), NVIDIA by the extension and the warps (no extension: before
+Turing; 32 warps per SM: Turing; more: after Turing), Qualcomm by the conversion extension.
+
+**The check at load** (`prefill/check.rs`). On a checked device `Prefill::load` multiplies one
+problem on each matrix path the device has, before the family is chosen, and compares it with the
+host's product. A path that is wrong is not used; the load's probe then races the cooperative
+tiles against the tiles in shared memory as before, and on a checked device a probe that cannot
+run means the tiles (on a trusted one it keeps the matrices).
+- *The problem* is fixed and the same on every device: a Q4_K matrix of 160 rows of 1024 values
+  (rows scaled by 2^((row mod 7) - 3)) times 80 rows of activations (scaled by
+  2^((row mod 5) - 2)), made by a xorshift generator. That is two whole tiles and a partial one
+  of weight rows and a whole and a partial one of activation rows: partial tiles are where
+  drivers have failed (llama.cpp #35067). The reference is the host's: the weights as
+  `ares_quant::dequantize` decodes them, f64 sums; the int8 path's reference uses the activations
+  as `ares_quant::act::dequantized` gives them. The reference is the host and not the tile
+  kernels because a driver whose compiler is wrong may be wrong in both families.
+- *The limits* are two per path: an element's error in units of its magnitude (the sum of its
+  absolute products) and the rms error in units of the rms of the results.
+
+  | Path | element | rms | what it allows |
+  | --- | --- | --- | --- |
+  | f16 with f32 sums (`mm_f`) | 2^-6 | 2^-9 | the weights and activations rounded to f16 |
+  | f16 with f16 sums (`mm_h`) | 2^-4 | 2^-7 | plus the partial sums of 64 in f16 |
+  | int8 (`mm_q4_K`) | 2^-10 | 2^-12 | only the f32 rounding of the scaled sums |
+
+  `Outcome::worst` is the larger of the two errors over their limits (1.0 is the limit). A value
+  that is not finite, a result of the wrong length, or a check that cannot run fails (`worst`
+  infinite). Both f16 kernels pass or fail together: they share the loads and stores.
+- *The log* (`products_line`) says per path how far it was from its limit
+  (`cooperative matrices checked at load against the host: f16 at 3 % of the limit, int8 at 1 %
+  of the limit`), or that it failed and what serves instead.
+- *The device layouts' kernels* need no check of their own: they load only where
+  `check_register_operand` and `check_near_operands` pass, which already run real products
+  against an expected result, and only where the f16 path passed.
+- *Cost*: about 13 M multiply-adds on the host and three small launches at load; under 1 MiB
+  of transient buffers, freed before `load` returns. Nothing on a trusted device.
 
 **The integer dot product** is refused for the weight kernels on Turnip (Mesa) on Adreno 6xx
 (the top byte of the device id is 6): it computes the packed 8-bit product wrong (Mesa work item
@@ -169,7 +214,8 @@ SM: Turing), Qualcomm by the conversion extension.
 - Intel's Windows specialization constants and warptiles: Windows-only and tied to llama.cpp's
   shaders.
 - Turing's coopmat1 attention bug: Ares has no attention on cooperative matrices. A future one
-  must stay off on Turing.
+  must read `Physical::architecture` and stay off on Turing.
+- Coopmat1 attention's need of full subgroups: no such kernel.
 
 ### Exact division
 

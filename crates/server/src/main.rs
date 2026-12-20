@@ -145,6 +145,9 @@ fn check_preset(options: cli::Options) -> ExitCode {
 ///   (`ares_vulkan::without_cooperative_matrices`), so that the prompt kernels of devices without
 ///   them (tiles in shared memory, #216) run on a card that has them, for a check of the whole
 ///   model against the matrix path on the same card.
+/// - `ARES_TEST_VULKAN_CHECK_MATRICES=1` checks the cooperative matrices of every Vulkan device
+///   against the host at load (`ares_vulkan::check_cooperative_matrices`), also on a driver and
+///   an architecture the gate trusts, so that the check runs on the cards there are.
 /// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
 ///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
 ///   so that a tester can time each lever against main's behaviour with one build.
@@ -152,6 +155,7 @@ fn test_switches() -> Result<(), String> {
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
     const PLAIN: &str = "ARES_TEST_VULKAN_PLAIN";
+    const CHECK: &str = "ARES_TEST_VULKAN_CHECK_MATRICES";
     if let Some(text) = std::env::var_os(SUBGROUP) {
         let text = text.to_string_lossy();
         let lanes: u32 =
@@ -167,6 +171,13 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{PLAIN}: the Vulkan devices' cooperative matrices are hidden, the prompt kernels run \
              on tiles in shared memory (a test switch, not for serving)"
+        );
+    }
+    if std::env::var_os(CHECK).is_some() {
+        ares_vulkan::check_cooperative_matrices().map_err(|e| format!("{CHECK}: {e}"))?;
+        tracing::warn!(
+            "{CHECK}: the Vulkan devices' cooperative matrices are checked against the host at \
+             load, also where the driver is trusted (a test switch, not for serving)"
         );
     }
     if let Some(text) = std::env::var_os(STEP) {

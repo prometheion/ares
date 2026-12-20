@@ -50,6 +50,24 @@ pub fn without_cooperative_matrices() -> Result<()> {
     Ok(())
 }
 
+/// Whether [`check_cooperative_matrices`] was asked for.
+static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A switch for tests: devices whose cooperative matrices are trusted ([`MatrixGate::Trusted`])
+/// are checked at load as if they were not ([`MatrixGate::Checked`]), so that the check against
+/// the host runs on the cards there are. It must be called before the first device is described
+/// or opened, and is refused after.
+pub fn check_cooperative_matrices() -> Result<()> {
+    if INSTANCE.get().is_some() {
+        return Err(Error::invalid(
+            "check_cooperative_matrices",
+            "the devices were described already; call it before anything else of the crate",
+        ));
+    }
+    CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 /// The subgroup width [`require_subgroup_size`] asked for (0: none).
 static FORCED_SUBGROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -260,6 +278,11 @@ pub(crate) struct Physical {
     pub(crate) unusable: Option<String>,
     /// What the engine does with the device's cooperative matrices, and why (`gate::matrix_gate`).
     pub(crate) matrix_gate: MatrixGate,
+    /// The class of the device's architecture, as far as its properties tell it. Kept for a
+    /// kernel that must stay off on an architecture (attention on cooperative matrices, on
+    /// Turing).
+    #[allow(dead_code)]
+    pub(crate) architecture: gate::Architecture,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit
     /// buffer access and clustered subgroup operations; every desktop GPU of the
@@ -752,7 +775,12 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     // Whether the driver and the architecture are ones whose matrices the engine uses; where
     // not, the device has none for the engine's purposes (`gate::matrix_gate`).
     let architecture = gate::architecture(&facts);
-    let matrix_gate = gate::matrix_gate(&facts, architecture, shapes.len());
+    let matrix_gate = match gate::matrix_gate(&facts, architecture, shapes.len()) {
+        MatrixGate::Trusted(why) if CHECKED.load(std::sync::atomic::Ordering::Relaxed) => {
+            MatrixGate::Checked(format!("{why}; checked at load as the test switch asks"))
+        }
+        gate => gate,
+    };
     let cooperative_matrix =
         if matches!(matrix_gate, MatrixGate::Off(_)) { Vec::new() } else { shapes };
     let sharing = describe_sharing(
@@ -818,6 +846,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         memory_budget,
         unusable,
         matrix_gate,
+        architecture,
         attention_unsupported,
         sampler_unsupported,
         shader_float64,

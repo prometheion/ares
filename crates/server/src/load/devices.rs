@@ -1008,7 +1008,7 @@ fn kernel_widths(report: &ares_vulkan::DeviceReport) -> String {
     let matrices = match &report.matrix_gate {
         ares_vulkan::MatrixGate::Absent => "no cooperative matrices".to_owned(),
         ares_vulkan::MatrixGate::Off(why) => format!("cooperative matrices off: {why}"),
-        ares_vulkan::MatrixGate::Checked(why) => {
+        ares_vulkan::MatrixGate::Trusted(why) | ares_vulkan::MatrixGate::Checked(why) => {
             format!("cooperative matrices {} ({why})", report.cooperative_matrix.join(", "))
         }
     };
@@ -1463,7 +1463,11 @@ mod tests {
             shader_float16: true,
             shader_float64: true,
             cooperative_matrix: vec!["16x16x16 F16*F16+F32=F32".into()],
-            matrix_gate: ares_vulkan::MatrixGate::Checked("used as reported".into()),
+            matrix_gate: ares_vulkan::MatrixGate::Checked(
+                "RDNA4 through this driver is not known to compute them right: checked at load \
+                 against the host"
+                    .into(),
+            ),
             unusable: None,
             quantized_unsupported: None,
             attention_unsupported: None,
@@ -1473,7 +1477,8 @@ mod tests {
             kernel_widths(&report),
             "radv Mesa 25.2.4; subgroups of 64 required by every pipeline, a pipeline may \
              require 32 to 64, the tile kernels 32; cooperative matrices 16x16x16 F16*F16+F32=F32 \
-             (used as reported)"
+             (RDNA4 through this driver is not known to compute them right: checked at load \
+             against the host)"
         );
         let nvidia = ares_vulkan::DeviceReport {
             driver_name: "NVIDIA".into(),

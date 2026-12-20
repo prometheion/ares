@@ -68,6 +68,9 @@ pub enum Architecture {
     IntelXe2,
     NvidiaPreTuring,
     NvidiaTuring,
+    /// Ampere, Ada, Blackwell: llama.cpp tells no more than "not Turing"; Ares tells them by
+    /// the warps per SM that `VK_NV_shader_sm_builtins` reports (48 and more).
+    NvidiaAfterTuring,
     QualcommAdreno,
     /// Not told by the properties of the device.
     Other,
@@ -85,6 +88,7 @@ impl fmt::Display for Architecture {
             Architecture::IntelXe2 => "Xe2",
             Architecture::NvidiaPreTuring => "pre-Turing",
             Architecture::NvidiaTuring => "Turing",
+            Architecture::NvidiaAfterTuring => "after Turing",
             Architecture::QualcommAdreno => "Adreno with matrix units",
             Architecture::Other => "an architecture its properties do not tell",
         })
@@ -118,15 +122,12 @@ pub(crate) fn architecture(facts: &DeviceFacts) -> Architecture {
             (Some((8, _)), Some(dot)) if dot.signed => Architecture::IntelXe1,
             _ => Architecture::Other,
         },
-        NVIDIA => {
-            if !facts.cooperative_matrix {
-                Architecture::NvidiaPreTuring
-            } else if facts.warps_per_sm == Some(32) {
-                Architecture::NvidiaTuring
-            } else {
-                Architecture::Other
-            }
-        }
+        NVIDIA => match facts.warps_per_sm {
+            _ if !facts.cooperative_matrix => Architecture::NvidiaPreTuring,
+            Some(32) => Architecture::NvidiaTuring,
+            Some(_) => Architecture::NvidiaAfterTuring,
+            None => Architecture::Other,
+        },
         QUALCOMM if facts.cooperative_matrix && facts.qualcomm_conversion => {
             Architecture::QualcommAdreno
         }
@@ -140,16 +141,20 @@ pub enum MatrixGate {
     /// The device reports none (or the test switch hides them).
     Absent,
     /// Used as reported: the driver and architecture are ones the kernels were tested on.
+    Trusted(String),
+    /// Used only where the load's check against the host passes (`prefill::check`): the
+    /// driver and architecture are not known to compute them right.
     Checked(String),
     /// Not used: why.
     Off(String),
 }
 
 impl fmt::Display for MatrixGate {
+    /// The reason the log gives.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MatrixGate::Absent => f.write_str("no cooperative matrices"),
-            MatrixGate::Checked(reason) => write!(f, "used ({reason})"),
+            MatrixGate::Trusted(reason) | MatrixGate::Checked(reason) => f.write_str(reason),
             MatrixGate::Off(reason) => write!(f, "off: {reason}"),
         }
     }
@@ -162,13 +167,18 @@ pub(crate) fn matrix_gate(facts: &DeviceFacts, arch: Architecture, shapes: usize
     if shapes == 0 {
         return MatrixGate::Absent;
     }
-    let used = || MatrixGate::Checked("used as reported".into());
+    let unknown = || {
+        MatrixGate::Checked(format!(
+            "{arch} through this driver is not known to compute them right: checked at load \
+             against the host"
+        ))
+    };
     match facts.vendor_id {
         AMD if facts.driver == vk::DriverId::AMD_PROPRIETARY
             || facts.driver == vk::DriverId::AMD_OPEN_SOURCE =>
         {
             if matches!(arch, Architecture::AmdRdna3 | Architecture::AmdRdna4) {
-                return used();
+                return unknown();
             }
             let driver = if facts.driver == vk::DriverId::AMD_PROPRIETARY {
                 "AMD's proprietary driver"
@@ -194,7 +204,20 @@ pub(crate) fn matrix_gate(facts: &DeviceFacts, arch: Architecture, shapes: usize
             "only Adreno GPUs with matrix units (VK_QCOM_cooperative_matrix_conversion, Gen 6 \
              and later) run them right and fast; this one is {arch} ({shapes} shapes reported)"
         )),
-        _ => used(),
+        NVIDIA if facts.driver == vk::DriverId::NVIDIA_PROPRIETARY => match arch {
+            Architecture::NvidiaAfterTuring => MatrixGate::Trusted(
+                "NVIDIA's own driver on an architecture after Turing, where the kernels were \
+                 tested"
+                    .into(),
+            ),
+            Architecture::NvidiaTuring => MatrixGate::Checked(
+                "Turing, whose compiler has miscompiled cooperative matrices (llama.cpp avoids \
+                 them in attention there): checked at load against the host"
+                    .into(),
+            ),
+            _ => unknown(),
+        },
+        _ => unknown(),
     }
 }
 
@@ -314,11 +337,14 @@ mod tests {
                 },
                 Architecture::Other,
             ),
-            // NVIDIA: no matrices means before Turing, 32 warps Turing; llama.cpp tells no
-            // more (the cards after it have 48).
+            // NVIDIA: no matrices means before Turing, 32 warps Turing, more warps after it
+            // (the RTX 30 and 40 cards have 48); without the SM builtins nothing is told.
             (nvidia(vk::DriverId::NVIDIA_PROPRIETARY, None, false), Architecture::NvidiaPreTuring),
             (nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(32), true), Architecture::NvidiaTuring),
-            (nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(48), true), Architecture::Other),
+            (
+                nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(48), true),
+                Architecture::NvidiaAfterTuring,
+            ),
             (nvidia(vk::DriverId::NVIDIA_PROPRIETARY, None, true), Architecture::Other),
             // Qualcomm: matrix units only with the conversion extension.
             (adreno(true), Architecture::QualcommAdreno),
@@ -336,19 +362,42 @@ mod tests {
         matrix_gate(&facts, architecture(&facts), shapes)
     }
 
-    fn used() -> MatrixGate {
-        MatrixGate::Checked("used as reported".into())
+    /// The verdict "not known to compute them right: checked at load" for an architecture.
+    fn checked(arch: &str) -> MatrixGate {
+        MatrixGate::Checked(format!(
+            "{arch} through this driver is not known to compute them right: checked at load \
+             against the host"
+        ))
     }
 
+    /// One row of the table in `docs/dev/architecture/vulkan.md` for each device it stands for.
     #[test]
-    fn the_gate_table_names_the_drivers_and_architectures_that_are_never_used() {
+    fn the_gate_table_decides_each_driver_and_architecture() {
+        let other = "an architecture its properties do not tell";
         // A device that reports no shape has none, whatever its driver.
         assert_eq!(gate(rdna(vk::DriverId::MESA_RADV, 16, true, true), 0), MatrixGate::Absent);
-        // The RTX cards (NVIDIA's driver, 48 warps), an RTX 2060 (32), NVK and the others.
-        assert_eq!(gate(nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(48), true), 6), used());
-        assert_eq!(gate(nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(32), true), 6), used());
-        assert_eq!(gate(nvidia(vk::DriverId::MESA_NVK, None, true), 6), used());
-        // AMD's own drivers report matrices on every GPU: only from RDNA3 they have units.
+        // Row 1: the RTX 4070 and 3060 (NVIDIA's driver, 48 warps per SM): trusted.
+        assert_eq!(
+            gate(nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(48), true), 6),
+            MatrixGate::Trusted(
+                "NVIDIA's own driver on an architecture after Turing, where the kernels were \
+                 tested"
+                    .into()
+            )
+        );
+        // Row 2: an RTX 2060 (32 warps): checked.
+        assert_eq!(
+            gate(nvidia(vk::DriverId::NVIDIA_PROPRIETARY, Some(32), true), 6),
+            MatrixGate::Checked(
+                "Turing, whose compiler has miscompiled cooperative matrices (llama.cpp avoids \
+                 them in attention there): checked at load against the host"
+                    .into()
+            )
+        );
+        // Row 3: NVK, and NVIDIA's driver without the SM builtins: checked.
+        assert_eq!(gate(nvidia(vk::DriverId::MESA_NVK, None, true), 6), checked(other));
+        assert_eq!(gate(nvidia(vk::DriverId::NVIDIA_PROPRIETARY, None, true), 6), checked(other));
+        // Row 4: AMD's own drivers report matrices on every GPU; the units are from RDNA3.
         assert_eq!(
             gate(rdna(vk::DriverId::AMD_OPEN_SOURCE, 16, false, false), 4),
             MatrixGate::Off(
@@ -357,7 +406,6 @@ mod tests {
                     .into()
             )
         );
-        assert_eq!(gate(rdna(vk::DriverId::AMD_OPEN_SOURCE, 16, false, true), 4), used());
         assert_eq!(
             gate(
                 DeviceFacts {
@@ -373,11 +421,13 @@ mod tests {
                     .into()
             )
         );
-        // RADV is trusted, whichever the architecture (an RX 9070 XT).
-        assert_eq!(gate(rdna(vk::DriverId::MESA_RADV, 16, true, true), 4), used());
-        assert_eq!(gate(rdna(vk::DriverId::MESA_RADV, 16, false, false), 4), used());
-        // Intel: the Windows driver on a discrete Xe1 (Arc A-series), never; on an integrated
-        // one, and ANV, as reported.
+        // Row 5: from RDNA3 on they are checked.
+        assert_eq!(gate(rdna(vk::DriverId::AMD_OPEN_SOURCE, 16, false, true), 4), checked("RDNA3"));
+        assert_eq!(gate(rdna(vk::DriverId::AMD_PROPRIETARY, 16, true, true), 4), checked("RDNA4"));
+        // Row 6: RADV, whatever the architecture (an RX 9070 XT): checked.
+        assert_eq!(gate(rdna(vk::DriverId::MESA_RADV, 16, true, true), 4), checked("RDNA4"));
+        assert_eq!(gate(rdna(vk::DriverId::MESA_RADV, 16, false, false), 4), checked("RDNA2"));
+        // Row 7: Intel's Windows driver on a discrete Xe1 (Arc A-series): never.
         let windows = vk::DriverId::INTEL_PROPRIETARY_WINDOWS;
         assert_eq!(
             gate(intel(windows, 8, true, true), 3),
@@ -387,10 +437,14 @@ mod tests {
                     .into()
             )
         );
-        assert_eq!(gate(intel(windows, 8, true, false), 3), used());
-        assert_eq!(gate(intel(vk::DriverId::INTEL_OPEN_SOURCE_MESA, 16, true, false), 3), used());
-        // Qualcomm: only Adreno with matrix units.
-        assert_eq!(gate(adreno(true), 2), used());
+        // Row 8: an integrated Xe1 on it, and ANV on Xe2: checked.
+        assert_eq!(gate(intel(windows, 8, true, false), 3), checked("Xe1"));
+        assert_eq!(
+            gate(intel(vk::DriverId::INTEL_OPEN_SOURCE_MESA, 16, true, false), 3),
+            checked("Xe2")
+        );
+        // Rows 9 and 10: Qualcomm without the conversion extension never, with it checked.
+        assert_eq!(gate(adreno(true), 2), checked("Adreno with matrix units"));
         assert_eq!(
             gate(adreno(false), 2),
             MatrixGate::Off(
@@ -400,8 +454,17 @@ mod tests {
                     .into()
             )
         );
-        // Mesa's lavapipe and every vendor not named.
-        assert_eq!(gate(bare(0x10005, vk::DriverId::MESA_LLVMPIPE), 1), used());
+        // Row 11: Mesa's lavapipe and every vendor not named.
+        assert_eq!(gate(bare(0x10005, vk::DriverId::MESA_LLVMPIPE), 1), checked(other));
+    }
+
+    /// The text the log shows after the shapes.
+    #[test]
+    fn the_verdicts_read_as_the_log_shows_them() {
+        assert_eq!(MatrixGate::Absent.to_string(), "no cooperative matrices");
+        assert_eq!(MatrixGate::Trusted("because".into()).to_string(), "because");
+        assert_eq!(MatrixGate::Checked("checked".into()).to_string(), "checked");
+        assert_eq!(MatrixGate::Off("no".into()).to_string(), "off: no");
     }
 
     /// Turnip computes the packed dot product wrong on Adreno 6xx (the device id's top byte).
