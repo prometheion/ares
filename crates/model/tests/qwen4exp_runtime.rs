@@ -5736,9 +5736,12 @@ fn start_lending_lora(
 }
 
 /// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
-/// slots lend, answers with the tokens it gives with every step on the own scratch, with an
-/// adapter active: the LoRA temporary of a lent step is its own and not the residual
-/// stream's (finding 2 of the review of #443).
+/// slots lend, answers as it does with every step on the own scratch, with an adapter active:
+/// the LoRA temporary of a lent step is its own and not the residual stream's (finding 2 of
+/// the review of #443). A made-up model's later tokens follow near ties that the order of the
+/// experts' sums in a wide step flips (`a_prompt_read_alone_runs_on_vram_the_expert_slots_lend`),
+/// so the replies are held to their first tokens: a temporary written over the residual changes
+/// the very first one.
 #[test]
 fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
     if !enabled() {
@@ -5749,6 +5752,7 @@ fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
     let base = Gguf::open(&path).unwrap();
     let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 1.0)]).unwrap());
     let prompt = prompt(100, 7);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
     // The adapter has pairs on mixer matrices, which two devices on every layer refuse
     // (`two_devices_on_every_layer_refuse_an_adapter_on_a_mixer`).
     for placement in placements().into_iter().filter(|p| *p != Placement::Shared) {
@@ -5764,7 +5768,9 @@ fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
         let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
         runtime.shutdown();
         assert!(loans > 0, "{placement:?}: the prompt ran on no loan");
-        assert_eq!(lent, own, "{placement:?}: lent VRAM changed the reply");
+        let same = leading(&lent, &own);
+        eprintln!("LENT LORA {placement:?}: {same} of {} tokens as the own scratch's", own.len());
+        assert!(same >= 4, "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}");
     }
 }
 
