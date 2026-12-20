@@ -211,7 +211,8 @@ like any other.
 - Norms, vectors and Flash-Next's dense matrices (97 of 2647 MiB) stay, as does a matrix already
   at as few bits. The selector's tables and gate and the convolution projections of a DFlash
   drafter steer discrete draft picks; cutting them to Q4_K and Q2_K gave 0.86 and 0.17 right drafts
-  of three against 1.82 for the source, and Q8_0 gave 1.81 at Q4 and 1.69 at Q2 (`ENCODER` 2).
+  of three against 1.82 for the source, and Q8_0 gave 1.81 at Q4 and 1.69 at Q2 (a DFlash drafter's
+  encoder number is 2; an MTP block's stays 1, so its files are not made again for this).
 - The encoders are in `ares-quant` (`encode.rs`): `Q4_K` and `Q2_K` are ggml's byte for byte;
   `Q2_0` is Strata's search of 17 scales for the least squared error (ggml's own takes the largest
   magnitude as the scale and never uses the level +2). The work is cut by rows among the
@@ -238,7 +239,8 @@ like any other.
   sizes, small ones whole, samples of the others). So the files, choice and verdicts of one block
   are never taken for another's.
 - Each file says in its metadata (`ares.drafter.*`) what it is of and by which encoders
-  (`ENCODER`); one that says something else is made again, and so is a choice of other encoders.
+  (`Kind::encoder`: 1 for an MTP block, 2 for a DFlash drafter); one that says something else is
+  made again, and so is a choice of other encoders.
   A kept file that is gone is made again by itself (a download is fetched again): the choice
   holds and nothing is measured.
 - Files are kept per model file, so another quant of the same model fetches the drafter again.

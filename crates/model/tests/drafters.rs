@@ -33,8 +33,20 @@ fn write(gguf: &Gguf, level: Level, path: &Path) -> Gguf {
     assert_eq!(written.bytes, full.bytes_at(level));
     assert!(written.error < 1.0, "{written:?}");
     let file = Gguf::open(path).unwrap();
-    assert!(is_written(&file, level, &about()));
+    assert!(is_written(&file, full.kind(), level, &about()));
+    // The number of the encoders is of a kind: what another kind's number names is not this
+    // file, and the other way round.
+    let other = if full.kind() == Kind::Mtp { Kind::Dflash } else { Kind::Mtp };
+    assert!(!is_written(&file, other, level, &about()));
     file
+}
+
+/// The MTP copies of builds before the DFlash rule for selectors and convolutions are still the
+/// MTP copies of this build: only the DFlash number went up.
+#[test]
+fn the_encoder_number_of_mtp_copies_is_not_the_one_of_dflash() {
+    assert_eq!(Kind::Mtp.encoder(), 1);
+    assert_eq!(Kind::Dflash.encoder(), 2);
 }
 
 fn ty(gguf: &Gguf, name: &str) -> GgmlType {
@@ -248,7 +260,7 @@ fn a_dflash_drafter_is_written_with_its_tables_and_convolutions_kept_high() {
         // Written again from what was written: what it says of itself is there once.
         if level == Level::Q4 {
             let again = write(&written, Level::Q2, &dir.path().join("again.gguf"));
-            assert!(!is_written(&again, Level::Q4, &about()));
+            assert!(!is_written(&again, Kind::Dflash, Level::Q4, &about()));
         }
     }
 }
@@ -299,13 +311,13 @@ fn a_written_drafter_is_of_one_model_one_source_and_one_level() {
     let other = |change: fn(&mut About)| {
         let mut about = about();
         change(&mut about);
-        is_written(&written, Level::Q2, &about)
+        is_written(&written, Kind::Mtp, Level::Q2, &about)
     };
     assert!(other(|_| {}));
     assert!(!other(|about| about.model.push('0')));
     assert!(!other(|about| about.source.clear()));
-    assert!(!is_written(&written, Level::Q4, &about()));
-    assert!(!is_written(&model, Level::Q2, &about()));
+    assert!(!is_written(&written, Kind::Mtp, Level::Q4, &about()));
+    assert!(!is_written(&model, Kind::Mtp, Level::Q2, &about()));
 
     // The fingerprint is the file's, wherever it lies, and another's is another.
     let copy = Gguf::open(dir.file("copy.gguf", &dense(true).builder().build())).unwrap();

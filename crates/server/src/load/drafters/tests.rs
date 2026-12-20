@@ -874,6 +874,7 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
     let files = Files {
         dir: root.clone(),
         stem: "0123-mtp-abcd".to_owned(),
+        kind: Kind::Mtp,
         about: About { model: "0123".to_owned(), source: "abcd".to_owned() },
         setup: "a setup".to_owned(),
     };
@@ -886,7 +887,7 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
         choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial, &mut Vec::new()).unwrap();
     assert_eq!(drafter, Drafter::File(PathBuf::from("q2")));
     let text = fs::read_to_string(files.choice()).unwrap();
-    assert!(text.starts_with("q2\nencoder 2\n"), "{text}");
+    assert!(text.starts_with(&format!("q2\nencoder {}\n", Kind::Mtp.encoder())), "{text}");
     assert!(text.contains("the drafter as it is: 0.80 drafts of three are right"), "{text}");
     assert!(text.contains("Q2: 0.79 drafts of three are right (± 0.01), of 6000 chains"), "{text}");
     assert!(files.level(Level::Q2).exists() && !files.level(Level::Q4).exists());
@@ -926,7 +927,8 @@ fn what_could_not_be_decided_is_kept_with_its_reason_for_its_setup_alone() {
     let text = fs::read_to_string(files.held_file()).unwrap();
     assert!(text.starts_with("q4\nsetup ares "), "{text}");
     assert!(text.contains("context Some(262144)"), "{text}");
-    assert!(text.contains("\nencoder 2\nnothing was decided: "), "{text}");
+    let encoder = format!("\nencoder {}\nnothing was decided: ", files.kind.encoder());
+    assert!(text.contains(&encoder), "{text}");
     assert!(text.contains("the drafter as it is does not load: file is too large"), "{text}");
     assert!(!files.choice().exists() && files.level(Level::Q2).exists(), "nothing is decided");
     let again = plan_of(&options, Mode::Decide);

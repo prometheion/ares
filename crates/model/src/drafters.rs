@@ -29,9 +29,6 @@ use sha2::{Digest, Sha256};
 use crate::qwen4exp::weights::MtpForm;
 use crate::{dflash, qwen4exp, qwen35};
 
-/// Counts up when the encoders or the choice of types change: a file of another number is made again.
-pub const ENCODER: u64 = 2;
-
 /// The most output one piece of a tensor has for a thread.
 const PIECE: usize = 8 << 20;
 
@@ -46,6 +43,17 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Counts up when the encoders or the choice of types of this kind change: a file of another
+    /// number is made again. Each kind has its own, so a change of one leaves the copies of the
+    /// other as they are (the DFlash rule for the selector and the convolutions, 2, did not touch
+    /// an MTP block, 1).
+    pub fn encoder(self) -> u64 {
+        match self {
+            Kind::Mtp => 1,
+            Kind::Dflash => 2,
+        }
+    }
+
     /// Its name, as `--drafters` takes it and as the names of files have it.
     pub fn name(self) -> &'static str {
         match self {
@@ -303,7 +311,7 @@ impl<'g> Full<'g> {
             .str(&key("model"), &about.model)
             .str(&key("source"), &about.source)
             .str(&key("level"), level.name())
-            .u64(&key("encoder"), ENCODER);
+            .u64(&key("encoder"), self.kind.encoder());
         let mut writer = Writer::create(path, &meta, &planned)?;
         for (tensor, planned) in self.tensors.iter().zip(&planned) {
             self.write_tensor(tensor, planned.ty, &mut writer, work)?;
@@ -464,14 +472,14 @@ fn key(what: &str) -> String {
     format!("{ABOUT}{what}")
 }
 
-/// Whether `gguf` is the drafter written at `level` of what `about` names, by the encoders of this
-/// build.
-pub fn is_written(gguf: &Gguf, level: Level, about: &About) -> bool {
+/// Whether `gguf` is the drafter of `kind` written at `level` of what `about` names, by the
+/// encoders of this build.
+pub fn is_written(gguf: &Gguf, kind: Kind, level: Level, about: &About) -> bool {
     let is = |what: &str, value: &str| gguf.str(&key(what)) == Some(value);
     is("model", &about.model)
         && is("source", &about.source)
         && is("level", level.name())
-        && gguf.u64(&key("encoder")) == Some(ENCODER)
+        && gguf.u64(&key("encoder")) == Some(kind.encoder())
 }
 
 /// What a file is, in so many hexadecimal digits of a digest of its size, its header and samples of

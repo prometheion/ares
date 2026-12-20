@@ -367,6 +367,10 @@ not). It is a check of the path, not a comparison of builds.
 What "off by" is: the root of the mean square of the difference over that of the values, the worst matrix, over
 64 rows of each. The times to write are of a machine with other builds and runs on it.
 
+The two DFlash rows were measured before the selector tables and convolution projections were kept at
+Q8_0 at most (below): their sizes, "off by" and right drafts are of copies that wrote them in Q4_K and
+Q2_K, and are out of date for the copies written now (larger by the Q8_0 matrices, closer to the source).
+
 - **Every block of every kind that was compared is ggml's, byte for byte**: the Q4_K matrices of the 27B's block and
   Flash-Next's gate and up, its down in Q4_0, and (for the blocks of the Q2 files) Strata's `q2_0` and ggml's `Q2_K`
   (`crosscheck.py` of the branch's scratch directory; the golden fixtures in `crates/quant/tests/golden` are
@@ -494,4 +498,5 @@ with the chains in brackets:
   --shares 0.5,0.5`, under other load (not quiet, one run each): source 74.7 tok/s; Q4 with Q8_0
   specials 69.8; Q2 with Q8_0 70.6; Q2 with BF16 specials 72.4. These are not a quiet A/B.
 - The choice (`drafters.rs`): Q4 and Q2 write the special matrices in at most Q8_0 (source type if
-  it is narrower); `ENCODER` is 2, so files and choices written before are made again.
+  it is narrower); the encoder number of a DFlash drafter (`Kind::encoder`) is 2, so its files and
+  choices written before are made again; an MTP block's stays 1, as its copies did not change.
