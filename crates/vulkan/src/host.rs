@@ -23,6 +23,12 @@
 //! ([`PinnedBuffer::for_device`]), is memory the driver allocates and the host maps, entered in
 //! the same table; a [`HostRegistration`] of the caller's memory, and a pinned buffer for
 //! several devices, are imports.
+//!
+//! On AMD's drivers that cost is the rule, not a case (#438): such a device takes no host pages
+//! at all ([`Device::host_rule`]). A [`HostRegistration`] for it is refused by name, a pinned
+//! buffer for several devices leaves it out of the import, and the callers that would have
+//! locked their own pages take [`PinnedBuffer::allocated`] instead: memory the driver
+//! allocates, cached for the CPU, which the caller uses at the address the driver mapped it at.
 
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -31,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use crate::Device;
 use crate::device::lock;
 use crate::error::{Error, Result};
-use crate::memory::{DeviceBuffer, DevicePtr, HostPages};
+use crate::memory::{DeviceBuffer, DevicePtr, HostFill, HostPages};
 
 /// One locked range and its address on each device it was imported into.
 struct Range {
@@ -73,13 +79,16 @@ impl Imports {
     }
 
     /// Imports `len` bytes at `ptr` (the memory of `pages`, or the caller's) into every open
-    /// device and enters them in the table.
+    /// device that takes host pages and enters them in the table. A device that takes none
+    /// ([`Device::host_rule`]) is left out: it reaches the range only where the caller made it
+    /// the driver's memory for it ([`PinnedBuffer::allocated`]).
     ///
     /// # Safety
     ///
     /// The range must stay mapped while the value lives and be aligned for imports.
     unsafe fn new(ptr: *mut u8, len: usize, pages: Option<&Arc<HostPages>>) -> Result<Self> {
-        let devices = Device::open_devices();
+        let devices: Vec<Device> =
+            Device::open_devices().into_iter().filter(|d| d.imports_host_pages()).collect();
         if devices.is_empty() {
             return Err(Error::invalid("page-locked memory", "no device is open"));
         }
@@ -129,6 +138,14 @@ pub(crate) fn address(device: &Device, ptr: usize, len: usize) -> Result<DeviceP
     Ok(base.offset((ptr - range.start) as u64))
 }
 
+/// Whether `device` reaches the `len` bytes at `ptr`: they lie in locked host memory that was
+/// imported into it, or is its own ([`PinnedBuffer::for_device`], [`PinnedBuffer::allocated`]).
+/// Where several devices share a mixture's RAM tier and one takes no host pages, the others'
+/// pieces are not reachable from it (#438).
+pub fn reaches(device: &Device, ptr: *const u8, len: usize) -> bool {
+    address(device, ptr as usize, len).is_ok()
+}
+
 /// Page-locked host memory, freed when dropped: `len` zeroed bytes that every device open
 /// when it was made copies from and to on its streams (CUDA's portable `cuMemHostAlloc`), or
 /// one device ([`PinnedBuffer::for_device`]). It counts against a ledger of host RAM as device
@@ -167,10 +184,12 @@ impl PinnedBuffer {
         }
         let devices = Device::open_devices();
         let open: Vec<usize> = devices.iter().map(key).collect();
-        if only(&open, key(device)) {
+        if only(&open, key(device)) || !device.imports_host_pages() {
             return Self::for_device(device, len);
         }
-        let mut refs: Vec<&Device> = devices.iter().collect();
+        // The devices that take host pages import the buffer; one that takes none (AMD's
+        // drivers) leaves it out and reaches it by no address (`reaches`).
+        let mut refs: Vec<&Device> = devices.iter().filter(|d| d.imports_host_pages()).collect();
         if !open.contains(&key(device)) {
             refs.push(device);
         }
@@ -191,6 +210,23 @@ impl PinnedBuffer {
             return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
         }
         let (buffer, ptr) = DeviceBuffer::host(device, len)?;
+        let imports = Imports::enter(ptr.as_ptr() as usize, len, vec![buffer])?;
+        Ok(Self { ptr, len, imported: false, _imports: imports, _pages: None })
+    }
+
+    /// Allocates `len` bytes that only `device` copies from and to, in the driver's memory in a
+    /// type the CPU caches: for the pieces of the RAM tier and of the far pool on a device that
+    /// takes no host pages ([`Device::host_rule`], #438), where the caller cannot lock memory of
+    /// its own. The CPU reads and writes it at the speed of RAM at [`PinnedBuffer::as_ptr`],
+    /// and the device's kernels read and write it over the bus at [`PinnedBuffer::device_ptr`].
+    /// Zeroed for [`HostFill::Zero`]; for [`HostFill::Any`] the pages are not touched, and the
+    /// caller writes a byte before anything reads it. A device without a cached host-visible
+    /// memory type is refused by name. A copy on another device's stream is refused.
+    pub fn allocated(device: &Device, len: usize, fill: HostFill) -> Result<Self> {
+        if len == 0 {
+            return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
+        }
+        let (buffer, ptr) = DeviceBuffer::host_cached(device, len, fill)?;
         let imports = Imports::enter(ptr.as_ptr() as usize, len, vec![buffer])?;
         Ok(Self { ptr, len, imported: false, _imports: imports, _pages: None })
     }
@@ -275,6 +311,7 @@ impl HostRegistration {
         len: usize,
         read_only: bool,
     ) -> Result<Self> {
+        crate::memory::check_imports_host(device)?;
         if read_only {
             return Err(Error::Unsupported {
                 device: device.info().name.clone(),

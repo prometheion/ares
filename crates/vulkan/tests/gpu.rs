@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 use ares_core::GgmlType;
 use ares_vulkan::{
     Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, FIRST_BATCH,
-    HostGate, HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation, MAX_BATCH, Module,
-    PinnedBuffer, Result, StagingBuffer, Stream, Wait, device_count, devices, test_devices,
+    HostFill, HostGate, HostPages, HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation,
+    MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stream, Wait, device_count, devices,
+    test_devices,
 };
 
 struct Gpu {
@@ -257,7 +258,17 @@ fn page_locked_host_memory_is_copied_from_and_to_on_a_stream() {
         let want: Vec<u8> = (1000..5096).map(|i| (i * 7 % 251) as u8).collect();
         assert_eq!(&pinned[5000..9096], &want[..], "{}: the round trip", device.info().name);
 
-        // Memory of the test's own, locked in place.
+        // Memory of the test's own, locked in place: only on a device that takes host pages
+        // (AMD's drivers take none, #438; `a_device_that_takes_no_host_pages_refuses_imports_by_name`
+        // has their side).
+        if !device.imports_host_pages() {
+            eprintln!(
+                "skipped the registrations: {} takes no host pages in place ({})",
+                device.info().name,
+                device.host_rule()
+            );
+            continue;
+        }
         let len = 3 * 4096;
         // SAFETY: an anonymous private mapping of `len` bytes, unmapped below.
         let map = unsafe {
@@ -391,6 +402,32 @@ fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() 
         assert!(locked.iter().all(|b| !b.is_import()), "the device's own memory");
         let with_pinned = submit_ns(&stream, &target, SUBMITS);
         drop(locked);
+        // The same bytes as the driver's cached memory, which the tier and the far pool take
+        // on a device that takes no host pages (#438).
+        let allocated: Vec<PinnedBuffer> = (0..CHUNKS)
+            .map(|_| PinnedBuffer::allocated(device, CHUNK, HostFill::Any).unwrap())
+            .collect();
+        let with_allocated = submit_ns(&stream, &target, SUBMITS);
+        drop(allocated);
+        eprintln!(
+            "{name}: a submission takes the host {:.1} us with {} MiB of the driver's cached \
+             memory ({})",
+            with_allocated / 1e3,
+            (CHUNK * CHUNKS) >> 20,
+            device.host_rule()
+        );
+        assert!(
+            with_allocated <= 2.0 * fresh + 50_000.0,
+            "{name}: a submission takes {:.1} us with {} MiB of the driver's cached memory, \
+             {:.1} us without",
+            with_allocated / 1e3,
+            (CHUNK * CHUNKS) >> 20,
+            fresh / 1e3
+        );
+        if !device.imports_host_pages() {
+            // The device takes no imports, so there is no cost of them to compare with.
+            continue;
+        }
         // The same bytes as imports of host pages: what every checkpoint cost before.
         let len = CHUNK * CHUNKS;
         // SAFETY: an anonymous private mapping of `len` bytes, unmapped below.
@@ -432,6 +469,108 @@ fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() 
             len >> 20,
             fresh / 1e3
         );
+    }
+}
+
+/// #438: memory the driver allocates for the host, cached for the CPU: the tier of experts and
+/// the far pool on a device that takes no host pages. The CPU writes it, the device copies from
+/// and to it and its kernels reach it at an address of its own, and what comes back is what the
+/// CPU wrote. `HostFill::Zero` gives zeros.
+#[test]
+fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
+    let Some(gpus) = gpus() else { return };
+    const LEN: usize = 64 << 20;
+    for Gpu { device, .. } in gpus {
+        let name = &device.info().name;
+        let stream = Stream::new(device).unwrap();
+        let mut source = PinnedBuffer::allocated(device, LEN, HostFill::Any).unwrap();
+        assert!(!source.is_import(), "{name}: the driver's own memory");
+        let begun = Instant::now();
+        for (i, byte) in source.iter_mut().enumerate() {
+            *byte = (i * 31 + i / 4096) as u8;
+        }
+        let wrote = begun.elapsed();
+        let begun = Instant::now();
+        let sum: u64 = source.iter().map(|b| u64::from(*b)).sum();
+        let read = begun.elapsed();
+        eprintln!(
+            "{name} ({}): the CPU wrote {} MiB of the driver's cached memory in {wrote:.1?} and \
+             read it in {read:.1?} (sum {sum})",
+            device.host_rule(),
+            LEN >> 20
+        );
+        let dev = DeviceBuffer::new(device, LEN as u64).unwrap();
+        let mut back = PinnedBuffer::allocated(device, LEN, HostFill::Zero).unwrap();
+        assert!(back.iter().all(|b| *b == 0), "{name}: zeroed on request");
+        assert!(source.device_ptr(device).is_ok(), "{name}: the kernels' address");
+        assert!(back.device_ptr(device).is_ok(), "{name}: the kernels' address");
+        // SAFETY: the ranges are the whole buffers.
+        unsafe {
+            stream.copy_from_host(dev.ptr(), source.as_ptr(), LEN).unwrap();
+            stream.copy_to_host(back.as_mut_ptr(), dev.ptr(), LEN).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert!(back[..] == source[..], "{name}: the round trip changed the bytes");
+        // Inside the buffer, at offsets that are no multiple of anything.
+        let mut part = PinnedBuffer::allocated(device, 1 << 20, HostFill::Zero).unwrap();
+        // SAFETY: both ranges are inside the buffers.
+        unsafe {
+            stream
+                .copy_to_host(part.as_mut_ptr().add(12_345), dev.ptr().offset(777), 5000)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(&part[12_345..12_345 + 5000], &source[777..777 + 5000], "{name}: a part");
+        assert!(part[..12_345].iter().all(|b| *b == 0), "{name}: nothing before the copy");
+        // The device does not reach another device's allocation.
+        if gpus.len() > 1 {
+            let other = gpus.iter().find(|g| g.device.ordinal() != device.ordinal()).unwrap();
+            assert!(source.device_ptr(&other.device).is_err(), "{name}: one device's own memory");
+        }
+        // The count of a piece's own address is its range.
+        assert!(ares_vulkan::reaches(device, source.as_ptr(), LEN));
+        assert!(!ares_vulkan::reaches(device, source.as_ptr(), LEN + 1));
+    }
+}
+
+/// #438: a device that takes no host pages (AMD's drivers, or any device under
+/// `ARES_TEST_VULKAN_HOST_PAGES=allocated`) refuses imports by name, as `Unsupported`, never as
+/// `Invalid` (the mesh stops at once on that), and a pinned buffer for several devices is its
+/// own memory.
+#[test]
+fn a_device_that_takes_no_host_pages_refuses_imports_by_name() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in gpus {
+        let name = &device.info().name;
+        if device.imports_host_pages() {
+            eprintln!("skipped: {name} takes host pages in place ({})", device.host_rule());
+            continue;
+        }
+        eprintln!("{name}: {}", device.host_rule());
+        let named = |result: Result<()>, what: &str| match result {
+            Err(Error::Unsupported { reason, .. }) => {
+                assert!(reason.contains("takes no host pages in place"), "{what}: {reason}");
+                assert!(reason.contains(&device.host_rule().to_string()), "{what}: {reason}");
+            }
+            other => panic!("{name}: {what} gave {other:?}, not Unsupported"),
+        };
+        let pages = std::sync::Arc::new(HostPages::new(&[device], 4096).unwrap());
+        named(DeviceBuffer::import_host(device, &pages).map(drop), "DeviceBuffer::import_host");
+        // SAFETY: the pages are a page long and stay allocated through the calls.
+        unsafe {
+            named(
+                HostRegistration::new(device, pages.as_ptr(), 4096, false).map(drop),
+                "HostRegistration::new",
+            );
+            named(
+                HostRegistration::mapped(device, pages.as_ptr(), 4096).map(drop),
+                "HostRegistration::mapped",
+            );
+        }
+        // A pinned buffer is the device's own memory, not an import.
+        let pinned = PinnedBuffer::new(device, 4096).unwrap();
+        assert!(!pinned.is_import(), "{name}: PinnedBuffer::new");
+        assert!(pinned.device_ptr(device).is_ok(), "{name}: its own address");
     }
 }
 
@@ -494,6 +633,14 @@ fn page_locked_host_memory_is_copied_on_every_device() {
     let Some(gpus) = gpus() else { return };
     if gpus.len() < 2 {
         eprintln!("skipped: one device");
+        return;
+    }
+    if let Some(refuses) = gpus.iter().find(|g| !g.device.imports_host_pages()) {
+        eprintln!(
+            "skipped: {} takes no host pages in place ({})",
+            refuses.device.info().name,
+            refuses.device.host_rule()
+        );
         return;
     }
     let len = 4096 * gpus.len();

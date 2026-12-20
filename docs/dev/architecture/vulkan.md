@@ -239,6 +239,10 @@ buffer is refused by name before the driver is asked (#257).
   size's layers pass 4 GiB together.
 - A test switch, `ARES_TEST_VULKAN_MAX_BUFFER=<bytes>`, gives every device that largest buffer, so
   the paths above run on a card with a large one (NVIDIA's 1 TiB).
+- A test switch, `ARES_TEST_VULKAN_HOST_PAGES=allocated`, makes every device take host memory the
+  way AMD's drivers do (#438: `Device::host_rule`): no import of the host's own pages, only
+  memory the driver allocates, so the paths of an AMD card run on the NVIDIA cards here.
+  `imported` does the reverse on an AMD card, for the comparison. Anything else counts as unset.
 - The DFlash drafter's weights (1 to 2 GiB) and the recurrent state of the slots (about 150 MiB a
   sequence for the 27B, times `--parallel`) are single buffers that stay under it unless
   `--parallel` is in the twenties.

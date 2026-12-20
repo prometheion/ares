@@ -65,6 +65,26 @@ pub(crate) fn check_buffer_size(len: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
+/// Refuses an import of host pages on a device that takes none: AMD's drivers, and a driver
+/// without `VK_EXT_external_memory_host` (the rule, [`Device::host_rule`], names why). It is
+/// [`Error::Unsupported`], never [`Error::invalid`]: a caller that the rule missed fails by
+/// name where it imports, instead of importing quietly (#438).
+pub(crate) fn check_imports_host(device: &Device) -> Result<()> {
+    if !device.imports_host_pages() {
+        return Err(Error::Unsupported {
+            device: device.info().name.clone(),
+            reason: format!("it takes no host pages in place: {}", device.host_rule()),
+        });
+    }
+    if !device.physical().sharing.host_pointer || device.0.host_memory.is_none() {
+        return Err(Error::Unsupported {
+            device: device.info().name.clone(),
+            reason: "it cannot import host memory (VK_EXT_external_memory_host)".into(),
+        });
+    }
+    Ok(())
+}
+
 /// The index of the first memory type allowed by `type_bits` (the bit mask
 /// Vulkan gives for a buffer) that satisfies the earliest rule of `rules`.
 /// A rule is the flags a type must have and the flags it must not have. Vulkan
@@ -142,6 +162,22 @@ pub(crate) const HOST_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags
         vk::MemoryPropertyFlags::from_raw(DEVICE_LOCAL.as_raw() | NEVER.as_raw());
     &[(CACHED, LOCAL_OR_NEVER), (COHERENT, LOCAL_OR_NEVER), (CACHED, NEVER), (COHERENT, NEVER)]
 };
+
+/// The cached rows of [`HOST_RULES`]: system memory the CPU reads at the speed of RAM. The
+/// RAM tier's pieces are read by the CPU's expert workers and copied by it, so a type without
+/// the cache (write-combined memory reads at about 100 MB/s) is no choice for them (#438).
+pub(crate) const CACHED_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] =
+    &[HOST_RULES[0], HOST_RULES[2]];
+
+/// What a fresh allocation of host memory holds ([`DeviceBuffer::host_cached`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFill {
+    /// Zeros: every byte is valid as it is (the far pool's entries).
+    Zero,
+    /// Whatever the driver gave: the caller writes a byte before anything reads it (the tier's
+    /// slots), and the pages are not touched, so the allocation costs no time to fill.
+    Any,
+}
 
 /// How memory of one device is handed to another one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +314,8 @@ enum Source {
     ImportHost { ptr: *mut u8, len: usize, pages: Option<Arc<HostPages>> },
     /// Fresh host memory of the driver, which the host maps ([`DeviceBuffer::host`]).
     Host,
+    /// The same, in a type the CPU caches ([`DeviceBuffer::host_cached`]).
+    HostCached,
 }
 
 /// An allocation of device memory, freed when dropped.
@@ -346,12 +384,7 @@ impl DeviceBuffer {
     /// valid in kernels of `device` (the device reads and writes host memory
     /// over the bus through it).
     pub fn import_host(device: &Device, pages: &Arc<HostPages>) -> Result<Self> {
-        if !device.physical().sharing.host_pointer || device.0.host_memory.is_none() {
-            return Err(Error::Unsupported {
-                device: device.info().name.clone(),
-                reason: "it cannot import host memory (VK_EXT_external_memory_host)".into(),
-            });
-        }
+        check_imports_host(device)?;
         let source = Source::ImportHost {
             ptr: pages.as_ptr(),
             len: pages.len(),
@@ -373,12 +406,7 @@ impl DeviceBuffer {
         ptr: *mut u8,
         len: usize,
     ) -> Result<Self> {
-        if !device.physical().sharing.host_pointer || device.0.host_memory.is_none() {
-            return Err(Error::Unsupported {
-                device: device.info().name.clone(),
-                reason: "it cannot import host memory (VK_EXT_external_memory_host)".into(),
-            });
-        }
+        check_imports_host(device)?;
         Self::allocate(device, len as u64, Source::ImportHost { ptr, len, pages: None })
     }
 
@@ -411,6 +439,35 @@ impl DeviceBuffer {
         Ok((buffer, ptr))
     }
 
+    /// `len` bytes of host memory that the driver allocates for `device` and the host maps, in
+    /// a type the CPU caches: [`DeviceBuffer::host`] for the pieces of the RAM tier and of the
+    /// far pool on a device that takes no host pages (#438). The CPU reads and writes it at the
+    /// speed of RAM, which write-combined memory does not give (a read there runs at about
+    /// 100 MB/s). Zeroed for [`HostFill::Zero`], untouched for [`HostFill::Any`]. A device
+    /// without such a memory type is refused by name.
+    pub(crate) fn host_cached(
+        device: &Device,
+        len: usize,
+        fill: HostFill,
+    ) -> Result<(Self, NonNull<u8>)> {
+        let buffer = Self::allocate(device, len as u64, Source::HostCached)?;
+        let raw = device.raw();
+        // SAFETY: the memory is host-visible (the rules of `Source::HostCached`), bound to the
+        // buffer and not mapped yet; it stays mapped until it is freed with the buffer.
+        let mapped = unsafe {
+            raw.map_memory(buffer.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }
+        .check("vkMapMemory")?;
+        let ptr = NonNull::new(mapped.cast::<u8>())
+            .ok_or_else(|| Error::invalid("host allocation", "the driver mapped memory at null"))?;
+        if fill == HostFill::Zero {
+            // SAFETY: the mapping covers at least `len` writable bytes that nothing else uses
+            // yet.
+            unsafe { ptr.as_ptr().write_bytes(0, len) };
+        }
+        Ok((buffer, ptr))
+    }
+
     /// Exports the memory of a buffer made with
     /// [`DeviceBuffer::new_exportable`]. Every call gives a new descriptor, to
     /// be imported once by [`DeviceBuffer::import`].
@@ -439,7 +496,9 @@ impl DeviceBuffer {
         // Storage and the address are for kernels; both transfer bits for the
         // copy commands of streams and of `write` and `read`.
         let handle_type = match &source {
-            Source::Local | Source::Host => vk::ExternalMemoryHandleTypeFlags::empty(),
+            Source::Local | Source::Host | Source::HostCached => {
+                vk::ExternalMemoryHandleTypeFlags::empty()
+            }
             Source::Export(kind) => kind.flag(),
             Source::ImportFd(shared) => shared.kind.flag(),
             Source::ImportHost { .. } => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
@@ -502,11 +561,18 @@ impl DeviceBuffer {
                 rules = HOST_RULES;
             }
             Source::Host => rules = HOST_RULES,
+            Source::HostCached => rules = CACHED_RULES,
             _ => {}
         }
         let Some(memory_type) = pick_memory_type(&device.physical().memory, type_bits, rules)
         else {
             destroy_buffer();
+            if matches!(source, Source::HostCached) {
+                return Err(Error::Unsupported {
+                    device: device.info().name.clone(),
+                    reason: "no host-visible cached memory type".into(),
+                });
+            }
             return Err(Error::invalid(
                 "device allocation",
                 format!(
@@ -517,7 +583,7 @@ impl DeviceBuffer {
             ));
         };
         let imported = matches!(source, Source::ImportFd(_) | Source::ImportHost { .. });
-        let host = matches!(source, Source::ImportHost { .. } | Source::Host);
+        let host = matches!(source, Source::ImportHost { .. } | Source::Host | Source::HostCached);
         if !imported
             && let Err(error) = check_fits_heap(
                 &device.physical().memory,
@@ -604,7 +670,7 @@ impl DeviceBuffer {
                 let _ = shared.fd.into_raw_fd();
                 (None, None)
             }
-            Source::Local | Source::Host => (None, None),
+            Source::Local | Source::Host | Source::HostCached => (None, None),
         };
         // SAFETY: the memory is at least as large as the buffer requires and
         // is bound once, at offset 0.

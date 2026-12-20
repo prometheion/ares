@@ -563,6 +563,26 @@ impl Device {
         self.physical().max_buffer_size
     }
 
+    /// How the device takes memory that the host reads and writes too: the RAM tier of experts,
+    /// and K and V beyond VRAM (#438). AMD's drivers take only memory they allocate themselves
+    /// (amdgpu faults imported host pages in again at every submission); the others import the
+    /// host's own pages. `ARES_TEST_VULKAN_HOST_PAGES` (`allocated` or `imported`) overrides it,
+    /// for tests.
+    pub fn host_rule(&self) -> crate::HostRule {
+        self.physical().host_rule
+    }
+
+    /// Whether the device imports the host's own pages ([`Device::host_rule`] is `Import`).
+    pub fn imports_host_pages(&self) -> bool {
+        self.physical().host_rule == crate::HostRule::Import
+    }
+
+    /// `maxMemoryAllocationCount`: the most allocations the device has live at once (the
+    /// driver's memory for the host takes one per piece).
+    pub fn max_allocations(&self) -> u32 {
+        self.physical().max_allocations
+    }
+
     /// Whether the device's memory is the system's (an integrated GPU): one pool of memory for
     /// the device and the host, so the plan counts it once and nothing is copied from RAM to
     /// "VRAM" (#207).
