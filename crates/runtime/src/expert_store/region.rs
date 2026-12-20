@@ -101,10 +101,18 @@ struct DeviceLock(ares_gpu::HostDevice);
 
 impl Locker for DeviceLock {
     unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
-        // Mapped for the devices, as the engine's tier is (`PinnedRam::expert_pieces`).
-        // SAFETY: the caller's contract is that of the registration.
-        let registration = unsafe { crate::ram::lock_for_device(&self.0, ptr, len, "RAM tier")? };
-        Ok(Locked::here(Box::new(registration)))
+        // Mapped for the devices, as the engine's tier is (`PinnedRam::expert_pieces`), or, on a
+        // device that takes no host pages, memory of the piece's own (#438).
+        // SAFETY: the caller's contract is that of the lock.
+        let (hold, at) = unsafe { crate::ram::lock_piece(&self.0, ptr, len, "RAM tier")? };
+        Ok(match at {
+            Some(at) => Locked::elsewhere(Box::new(hold), at),
+            None => Locked::here(Box::new(hold)),
+        })
+    }
+
+    fn in_place(&self) -> bool {
+        self.0.imports_host_pages()
     }
 }
 
@@ -305,7 +313,10 @@ impl HostRegion {
     /// The memory is the process's own, locked in place for the device
     /// (`cuMemHostRegister`), not memory the driver allocates
     /// (`cuMemHostAlloc`): direct I/O cannot read into the driver's mapping,
-    /// and the reads of the tier would fall back to the page cache.
+    /// and the reads of the tier would fall back to the page cache. A device
+    /// that takes no host pages (AMD's Vulkan drivers, #438) has memory of its
+    /// own for each piece, which the reader's reads reach through a buffer
+    /// (`ares_io`'s EFAULT bounce).
     pub fn pinned(
         device: impl Into<ares_gpu::HostDevice>,
         ledger: &mut Ledger,

@@ -54,6 +54,7 @@
 mod cgroup;
 mod machine;
 
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
@@ -1374,6 +1375,52 @@ pub(crate) unsafe fn lock_for_device(
     }
 }
 
+/// What holds a piece of host memory that a device reaches.
+pub(crate) enum PieceHold {
+    /// The process's own pages, locked in place for the device.
+    Locked { _lock: HostLock },
+    /// Memory the driver allocated for the host (a device that takes no host pages, #438),
+    /// freed when this is dropped.
+    Owned { _memory: HostPinned },
+}
+
+/// Makes `len` bytes at `ptr` reachable by `device`: locked in place where the device takes host
+/// pages ([`lock_for_device`]), otherwise memory of its own that the driver allocates (the pages
+/// are not touched, and `ptr` is not used), at the address the second part gives. The driver's
+/// refusal for lack of memory is [`StoreError::NoRoom`]: a piece is then not taken, and the tier
+/// stays as it is.
+///
+/// # Safety
+///
+/// That of the registration where the device takes host pages: `ptr` valid for `len` bytes
+/// until the hold is dropped.
+pub(crate) unsafe fn lock_piece(
+    device: &HostDevice,
+    ptr: *mut u8,
+    len: usize,
+    what: &str,
+) -> Result<(PieceHold, Option<NonNull<u8>>), StoreError> {
+    if device.imports_host_pages() {
+        // SAFETY: the caller's.
+        let lock = unsafe { lock_for_device(device, ptr, len, what)? };
+        return Ok((PieceHold::Locked { _lock: lock }, None));
+    }
+    // Not zeroed: the tier's slots are written (read from the file or copied down from VRAM)
+    // before anything reads them.
+    match device.allocated(len, false) {
+        Ok((mut memory, _)) => {
+            let at = NonNull::new(memory.as_mut_ptr())
+                .ok_or_else(|| StoreError::Plan(format!("the driver mapped the {what} at null")))?;
+            Ok((PieceHold::Owned { _memory: memory }, Some(at)))
+        }
+        Err(e) if e.is_out_of_memory() => Err(StoreError::NoRoom(format!(
+            "the driver has no room for {} of the {what}: {e}",
+            Bytes(len as u64)
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
 struct ExpertPieces {
     ram: PinnedRam,
     device: HostDevice,
@@ -1382,19 +1429,28 @@ struct ExpertPieces {
 impl Locker for ExpertPieces {
     unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
         self.ram.book_experts(len as u64).map_err(StoreError::NoRoom)?;
-        // Given back as it is dropped when the registration fails.
+        // Given back as it is dropped when the lock fails.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Experts, bytes: len as u64 };
         // Mapped for the devices: those that read the misses where they lie in RAM read
-        // the tier at its host addresses (`expert_store/far.rs`, #219).
-        // SAFETY: the caller's contract is that of the registration.
-        let registration = unsafe { lock_for_device(&self.device, ptr, len, "tier of experts")? };
-        Ok(Locked::here(Box::new(ExpertPiece(Some((registration, booking))))))
+        // the tier at its host addresses (`expert_store/far.rs`, #219). A device that takes no
+        // host pages has memory of its own for the piece (#438).
+        // SAFETY: the caller's contract is that of the lock.
+        let (hold, at) = unsafe { lock_piece(&self.device, ptr, len, "tier of experts")? };
+        let piece = Box::new(ExpertPiece(Some((hold, booking))));
+        Ok(match at {
+            Some(at) => Locked::elsewhere(piece, at),
+            None => Locked::here(piece),
+        })
+    }
+
+    fn in_place(&self) -> bool {
+        self.device.imports_host_pages()
     }
 }
 
-/// A locked piece of the tier of experts: unlocked and then unbooked when it is
-/// dropped, where no step runs.
-struct ExpertPiece(Option<(HostLock, Booking)>);
+/// A locked piece of the tier of experts: unlocked (or its memory freed) and then unbooked when
+/// it is dropped, where no step runs.
+struct ExpertPiece(Option<(PieceHold, Booking)>);
 
 impl Drop for ExpertPiece {
     fn drop(&mut self) {

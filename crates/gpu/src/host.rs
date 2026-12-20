@@ -47,6 +47,39 @@ impl HostDevice {
         }
     }
 
+    /// Whether the device takes host pages where they lie ([`HostDevice::register`],
+    /// [`HostDevice::mapped`]): CUDA's always, a Vulkan device's by its driver (AMD's drivers
+    /// re-fault every page of imported memory at each submission and take only memory they
+    /// allocate themselves, [`HostDevice::allocated`], #438).
+    pub fn imports_host_pages(&self) -> bool {
+        match self {
+            HostDevice::Cuda(_) => true,
+            HostDevice::Vulkan(device) => device.imports_host_pages(),
+        }
+    }
+
+    /// `len` bytes of memory that the driver allocated for the host and only this device copies
+    /// from and to, and where the device's kernels read and write it: for a device that takes no
+    /// host pages ([`HostDevice::imports_host_pages`]). The memory is in a type the CPU caches
+    /// (it reads and writes it at the speed of RAM) and is zeroed when `zeroed`; otherwise its
+    /// pages are untouched, and the caller writes a byte before anything reads it. A CUDA device
+    /// refuses it by name: it locks the host's own memory.
+    pub fn allocated(&self, len: usize, zeroed: bool) -> Result<(HostPinned, DevicePtr)> {
+        match self {
+            HostDevice::Cuda(_) => Err(crate::Error::from(ares_cuda::Error::Invalid {
+                what: "host allocation",
+                detail: "CUDA locks the host's own pages in place and allocates none".into(),
+            })),
+            HostDevice::Vulkan(device) => {
+                let fill =
+                    if zeroed { ares_vulkan::HostFill::Zero } else { ares_vulkan::HostFill::Any };
+                let buffer = ares_vulkan::PinnedBuffer::allocated(device, len, fill)?;
+                let at = buffer.device_ptr(device)?;
+                Ok((HostPinned::Vulkan(buffer), crate::vulkan::ptr(at)))
+            }
+        }
+    }
+
     /// `len` bytes of page-locked memory that every device of the backend copies from and to
     /// (`ares_cuda::PinnedBuffer::new`, `ares_vulkan::PinnedBuffer::new`).
     pub fn pinned(&self, len: usize) -> Result<HostPinned> {
