@@ -15,7 +15,7 @@ const FILL: u8 = 0xA5;
 /// Gives every piece memory of its own (`std::alloc`, aligned to a page), as the driver's
 /// memory is on AMD's Vulkan drivers, and counts the bytes that are alive. The region the
 /// pieces belong to is address space only: a read or write of the tier that does not go through
-/// the piece's own address faults, or finds [`FILL`], in a test.
+/// the piece's own address faults, or finds the fill byte `0xA5`, in a test.
 #[derive(Clone, Debug, Default)]
 pub struct DisplacedLocker {
     /// The bytes of the pieces made and not yet dropped.

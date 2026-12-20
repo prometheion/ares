@@ -169,7 +169,7 @@ pub(crate) const HOST_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags
 pub(crate) const CACHED_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] =
     &[HOST_RULES[0], HOST_RULES[2]];
 
-/// What a fresh allocation of host memory holds ([`DeviceBuffer::host_cached`]).
+/// What a fresh allocation of host memory holds ([`crate::PinnedBuffer::allocated`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostFill {
     /// Zeros: every byte is valid as it is (the far pool's entries).

@@ -358,7 +358,7 @@ impl HostRegion {
 
     /// Whether pieces are locked where they lie in the region ([`Locker::in_place`]). If not,
     /// every locked piece has memory of its own, the region's own pages are never touched, and
-    /// an address in the tier is found with [`HostRegion::at`].
+    /// an address in the tier is found with `HostRegion::at`.
     pub fn in_place(&self) -> bool {
         self.in_place
     }
