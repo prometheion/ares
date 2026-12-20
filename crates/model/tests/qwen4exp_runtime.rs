@@ -3342,7 +3342,27 @@ fn start_window_on<D: GpuDevice>(
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
-    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    start_window_files_on(
+        devices,
+        (&gguf_path(seed), &draft_path(seed)),
+        placement,
+        (near, pass),
+        window,
+    )
+}
+
+/// [`start_window_on`] for the model in the file `files.0` and the MTP block in `files.1`.
+fn start_window_files_on<D: GpuDevice>(
+    devices: Vec<D>,
+    files: (&std::path::Path, &std::path::Path),
+    placement: Placement,
+    (near, pass): (Option<u32>, bool),
+    window: MtpWindow,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let gguf = Gguf::open(files.0).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, if pass { 16 } else { MAX_ROWS });
@@ -3354,7 +3374,7 @@ where
     opts.part.near_pages = near;
     opts.part.mtp_window = window;
     let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    let inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the block fits");
+    let inner = inner.with_mtp(Gguf::open(files.1).unwrap()).expect("the block fits");
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
         pages,
@@ -4739,20 +4759,29 @@ fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
     dflash_tree_answers_unchanged(runtime, "on CUDA");
 }
 
-/// A mixture's draft trees verify on Vulkan through its MTP block (DFlash is
-/// CUDA-only): the drafts change no token of a greedy answer, a tree segment
-/// runs, and its accepted path is carried into the next step.
-#[test]
-fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
-    let Some(device) = common::gpu::vulkan() else { return };
-    let (runtime, model) = start_window_on(
-        vec![device.clone()],
-        1,
-        Placement::One,
-        (None, false),
-        MtpWindow::default(),
+/// The files of a made-up model and its MTP block whose indexer budget (`top_k` 128: a dense
+/// limit of 2 051 cells) covers the prompts and windows of the tree tests. With the default
+/// made-up indexer (`top_k` 8, a dense limit of 11 cells) every step of a prompt of 40 tokens
+/// stays chains, and no tree is ever verified.
+fn tree_files(seed: u64) -> (PathBuf, PathBuf) {
+    let mut synth = model(seed);
+    synth.shape.top_k = 128;
+    synth.shape.expert_ff = (GgmlType::Q2_0.block_values() as usize).max(64);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (gguf, draft) = (
+        dir.join(format!("q4rt-tree-{seed}.gguf")),
+        dir.join(format!("q4rt-tree-{seed}-draft.gguf")),
     );
-    warm(&model);
+    std::fs::write(&gguf, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    std::fs::write(&draft, synth.draft_bytes(Some((GgmlType::IQ2_S, GgmlType::Q2_0)))).unwrap();
+    (gguf, draft)
+}
+
+/// A mixture's own MTP block drafts best-first trees from the sampler's candidates (no tree of
+/// the test's): they change no token of a greedy answer, a tree segment runs, and its accepted
+/// path is carried into the next step. `runtime` is over [`tree_files`]; shuts it down.
+fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<B>, what: &str) {
+    warm(model);
     let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
     runtime.measure_drafts(Some((DrafterKind::Mtp, 3)));
@@ -4768,15 +4797,49 @@ fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
     runtime.shutdown();
     let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
     eprintln!(
-        "RES MTP tree in a mixture on Vulkan: {} passes, {} tree windows; tested by position {:?}, accepted {:?}",
+        "RES MTP tree in a mixture {what}: {} passes, {} tree windows; tested by position {:?}, accepted {:?}",
         counters.model_draft_steps,
         counters.tree_windows,
         &tested[..4],
         &accepted[..4],
     );
-    assert!(counters.tree_windows > 0, "no MTP tree segment ran on Vulkan");
-    assert_eq!(drafted, plain, "an MTP tree changed a greedy answer on Vulkan");
-    assert!(tested[0] > 0 && accepted[0] > 0, "the MTP tree drafted nothing: {tested:?}");
+    assert!(counters.tree_windows > 0, "no MTP tree segment ran ({what})");
+    assert_eq!(drafted, plain, "an MTP tree changed a greedy answer ({what})");
+    assert!(tested[0] > 0 && accepted[0] > 0, "the MTP tree drafted nothing ({what}): {tested:?}");
+}
+
+/// A mixture's draft trees verify on CUDA through its MTP block, with no tree of the test's.
+#[test]
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain() {
+    if !enabled() {
+        return;
+    }
+    let (gguf, draft) = tree_files(43);
+    let (runtime, model) = start_window_files_on(
+        open_devices(Placement::One),
+        (&gguf, &draft),
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+    );
+    mtp_tree_answers_unchanged(runtime, &model, "on CUDA");
+}
+
+/// A mixture's draft trees verify on Vulkan through its MTP block (DFlash is
+/// CUDA-only): the drafts change no token of a greedy answer, a tree segment
+/// runs, and its accepted path is carried into the next step.
+#[test]
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let (gguf, draft) = tree_files(44);
+    let (runtime, model) = start_window_files_on(
+        vec![device.clone()],
+        (&gguf, &draft),
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+    );
+    mtp_tree_answers_unchanged(runtime, &model, "on Vulkan");
 }
 
 /// What a test replaces in the model's draft-tree output, and what the last
