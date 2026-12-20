@@ -385,6 +385,43 @@ fn slices_one_sided_bounds_as_lists_and_strings() {
     );
 }
 
+/// The slice cuts what a chain of lookups, calls and slices gives, whatever the chain's spans
+/// are: MiniJinja's span of every step after the first begins at the step before it.
+#[test]
+fn slices_what_a_chain_of_lookups_gives() {
+    let r = |t: &str| render(t, &[user("axbxc")], &no_prompt());
+    let set = "{% set m = {'a': [1, 2, 3], 'b': {'c': [4, 5, 6]}, 'l': [{'c': 'wxyz'}]} %}\
+               {% set ns = namespace(a=[1, 2, 3]) %}{% set xs = [1, 2, 3, 4] %}";
+    let case = |expression: &str| {
+        r(&format!("{set}{{{{ {expression} | tojson }}}}"))
+            .unwrap_or_else(|e| panic!("{expression}: {e}"))
+    };
+    assert_eq!(case("ns.a[1:]"), "[2, 3]");
+    assert_eq!(case("m.a[1:]"), "[2, 3]");
+    assert_eq!(case("m.b.c[1:]"), "[5, 6]");
+    assert_eq!(case("m.b.c[::-1]"), "[6, 5, 4]");
+    assert_eq!(case("m.b.c[:-1]"), "[4, 5]");
+    assert_eq!(case("m['b'].c[1:]"), "[5, 6]");
+    assert_eq!(case("m.l[0].c[1:]"), "\"xyz\"");
+    assert_eq!(case("m.l[0].c[:-1]"), "\"wxy\"");
+    assert_eq!(case("messages[0].content[1:]"), "\"xbxc\"");
+    assert_eq!(case("messages[0].content.split('x')[1:]"), "[\"b\", \"c\"]");
+    assert_eq!(case("'a\\nb'.split('\\n')[1:]"), "[\"b\"]");
+    assert_eq!(case("xs[1:][::-1]"), "[4, 3, 2]");
+    assert_eq!(case("xs[1:][1:]"), "[3, 4]");
+    assert_eq!(case("xs[:-1][1:][:-1]"), "[2]");
+    assert_eq!(case("m.b.c[1:][1:]"), "[6]");
+    assert_eq!(case("(xs + [5])[1:]"), "[2, 3, 4, 5]");
+    assert_eq!(case("(m.b.c)[::-1][1:]"), "[5, 4]");
+    assert_eq!(case("(xs | sort)[1:]"), "[2, 3, 4]");
+    assert_eq!(case("(xs[1:] + m.a[1:])"), "[2, 3, 4, 2, 3]");
+    assert_eq!(case("[xs[1:], m.b.c[:-1]]"), "[[2, 3, 4], [4, 5]]");
+    assert_eq!(
+        r(&format!("{set}{{{{ xs[1:] is sequence }}}}{{{{ m.b.c[1:] | length }}}}")).unwrap(),
+        "True2"
+    );
+}
+
 #[test]
 fn unique_keeps_values_of_different_types_apart_and_join_defaults_empty() {
     let r = |t: &str| render(t, &[user("x")], &no_prompt()).unwrap();

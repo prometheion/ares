@@ -222,6 +222,31 @@ struct Check<'a> {
     edits: Vec<Edit>,
 }
 
+/// Where the text of a chain of lookups (`a.b[0].c(d)[1:]`) begins. MiniJinja gives the first
+/// step of a chain the span of the whole expression it starts from (a parenthesized one with
+/// its `(`), and each later step a span that begins at the one step before it, so only the
+/// innermost step of the chain knows where the chain starts.
+fn chain_start(expr: &Expr) -> usize {
+    let mut start = expr.span().start_offset as usize;
+    let mut at = expr;
+    loop {
+        at = match at {
+            Expr::GetAttr(step) => &step.expr,
+            Expr::GetItem(step) => &step.expr,
+            Expr::Slice(step) => &step.expr,
+            Expr::Call(step) => &step.expr,
+            _ => return start,
+        };
+        match at {
+            Expr::GetAttr(step) => start = step.span().start_offset as usize,
+            Expr::GetItem(step) => start = step.span().start_offset as usize,
+            Expr::Slice(step) => start = step.span().start_offset as usize,
+            Expr::Call(step) => start = step.span().start_offset as usize,
+            _ => {}
+        }
+    }
+}
+
 /// Whether `expr` is the test `strftime_now is defined`.
 fn is_strftime_defined(expr: &Expr) -> bool {
     match expr {
@@ -358,20 +383,12 @@ impl Check<'_> {
                 let reversed = s.start.is_none()
                     && s.stop.is_none()
                     && s.step.as_ref().and_then(Expr::as_const) == Some(Value::from(-1));
-                let (outer, inner) = (span, s.expr.span());
-                // The slice's and the filtered expression's spans do not always start at the
-                // expression's first byte (an attribute chain's span can begin at its `.`, a
-                // parenthesized expression's at its `(`, a filter's at its name): rewrite from
-                // the earlier of the two starts to the slice's end, using the source before
-                // the slice's `[` as the expression.
-                let start = usize::min(outer.start_offset as usize, inner.start_offset as usize);
-                let end = usize::max(outer.end_offset as usize, inner.end_offset as usize);
-                let open = self.source[..outer.end_offset as usize].rfind('[').unwrap_or(end);
-                let expression = self.source.get(start..open).unwrap_or_default().trim_end();
-                let rewrite =
-                    |text: &str| Edit { start, end, text: format!("({expression}{text})") };
-                if reversed {
-                    self.edits.push(rewrite("|reverse"));
+                // Two edits that nest: a `(` where the expression the slice cuts begins, and
+                // the slice's brackets turned into a filter and the closing `)`. Nested slices
+                // (`xs[1:][::-1]`) put their `(` at the same place and their filters one after
+                // the other.
+                let call = if reversed {
+                    Some("|reverse".to_owned())
                 } else if s.step.is_none() && s.start.is_some() != s.stop.is_some() {
                     // A prefix or suffix (`list[1:]`, `text[:-1]`): a filter that collects the
                     // result into a list (or slices a string), since MiniJinja's slice is an
@@ -382,15 +399,24 @@ impl Check<'_> {
                     } else {
                         bound(s.stop.as_ref()).map(|n| format!("|slice_to({n})"))
                     };
-                    match call {
-                        Some(call) => self.edits.push(rewrite(&call)),
-                        None => self.flag(
+                    if call.is_none() {
+                        self.flag(
                             "a slice other than list[1:], list[:-1] or list[::-1] with whole bounds",
                             span,
-                        ),
+                        );
                     }
+                    call
                 } else {
                     self.flag("a slice other than list[1:], list[:-1] or list[::-1]", span);
+                    None
+                };
+                if let Some(call) = call {
+                    let start = chain_start(expr);
+                    let end = span.end_offset as usize;
+                    let open =
+                        self.source.get(..end).and_then(|text| text.rfind('[')).unwrap_or(end);
+                    self.edits.push(Edit { start, end: start, text: "(".to_owned() });
+                    self.edits.push(Edit { start: open, end, text: format!("{call})") });
                 }
             }
             Expr::UnaryOp(u) => self.expr(&u.expr),
