@@ -318,4 +318,26 @@ fn a_reply_in_channels_sorts_its_reasoning_commentary_and_atem_call() {
     assert_eq!(sorted_in(sorter(), stray, &[]), expected);
     let cuts: Vec<usize> = (1..stray.len()).filter(|at| stray.is_char_boundary(*at)).collect();
     assert_eq!(sorted_in(sorter(), stray, &cuts), expected);
+    // White space between the marker and the end of the message goes with it, and the marker
+    // in the middle of a message is text.
+    let spaced = stray
+        .replace("Checking.<atem", "Checking.\n <atem")
+        .replace("calls><|eom|>", "calls>\n<|eom|>");
+    assert_eq!(sorted_in(sorter(), &spaced, &[]), expected);
+    let cuts: Vec<usize> = (1..spaced.len()).filter(|at| spaced.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), &spaced, &cuts), expected);
+    // An answer that explains the format keeps its marker and the white space before it, and
+    // so does one that ends with it before a message of another channel (not a call).
+    let explained = " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Wrap calls in\n\n<atem:function_calls> tags.<|eom|>";
+    let expected = reply("Think.", "Wrap calls in\n\n<atem:function_calls> tags.", &[]);
+    assert_eq!(sorted_in(sorter(), explained, &[]), expected);
+    let cuts: Vec<usize> =
+        (1..explained.len()).filter(|at| explained.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), explained, &cuts), expected);
+    // The reasoning channel keeps its marker: it names no call there.
+    let planned = " to=self<|message|>I will write <atem:function_calls><|eom|><|start|>assistant to=user<|message|>Hi.<|eom|>";
+    let expected = reply("I will write <atem:function_calls>", "Hi.", &[]);
+    assert_eq!(sorted_in(sorter(), planned, &[]), expected);
+    let cuts: Vec<usize> = (1..planned.len()).filter(|at| planned.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), planned, &cuts), expected);
 }

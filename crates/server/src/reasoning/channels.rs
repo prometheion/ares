@@ -31,6 +31,9 @@ pub(crate) struct ChannelSplitter {
     reasoning_written: bool,
     content_written: bool,
     body_start: bool,
+    /// The marker that opens a call of a tool: one that ends a body right before its
+    /// channel's end opens no call and is layout (see [`ChannelSplitter::dropping`]).
+    marker: Option<String>,
 }
 
 impl ChannelSplitter {
@@ -44,6 +47,7 @@ impl ChannelSplitter {
             reasoning_written: false,
             content_written: false,
             body_start: true,
+            marker: None,
         }
     }
 
@@ -57,6 +61,7 @@ impl ChannelSplitter {
             reasoning_written: false,
             content_written: false,
             body_start: false,
+            marker: None,
         }
     }
 
@@ -70,7 +75,19 @@ impl ChannelSplitter {
             reasoning_written: false,
             content_written: false,
             body_start: false,
+            marker: None,
         }
+    }
+
+    /// The same splitter for a reply that may call tools, whose calls open with `marker`. A
+    /// model may end a message with a bare marker (while planning a call in a commentary
+    /// channel, before the call in the tool's own channel): that marker, and the white space
+    /// before it, is dropped from a body of content. A marker anywhere else in it is text,
+    /// such as an answer that explains the format, and in the reasoning channel (where it
+    /// names no call) it is reasoning.
+    pub fn dropping(mut self, marker: &str) -> Self {
+        self.marker = (!marker.is_empty()).then(|| marker.to_owned());
+        self
     }
 
     pub fn push(&mut self, text: &str) -> Split {
@@ -203,7 +220,14 @@ impl ChannelSplitter {
             .filter_map(|(which, marker)| self.buffer.find(marker.as_str()).map(|at| (which, at)))
             .min_by_key(|(_, at)| *at);
         if let Some((which, at)) = found {
-            let ready = self.buffer[..at].to_owned();
+            let mut ready = &self.buffer[..at];
+            if !reasoning
+                && let Some(marker) = &self.marker
+                && let Some(before) = ready.trim_end_matches(is_space).strip_suffix(marker.as_str())
+            {
+                ready = before.trim_end_matches(is_space);
+            }
+            let ready = ready.to_owned();
             self.emit(split, reasoning, &ready);
             let marker_len = self.format_marker_len(which);
             self.buffer.drain(..at + marker_len);
@@ -221,12 +245,31 @@ impl ChannelSplitter {
             self.state = State::Done;
             return false;
         }
-        let held = partial_suffix(&self.buffer, &self.format.channel_end)
+        let ends = partial_suffix(&self.buffer, &self.format.channel_end)
             .max(partial_suffix(&self.buffer, &self.format.turn_end));
+        let held = if reasoning { ends } else { ends + self.held_marker(self.buffer.len() - ends) };
         let ready = self.buffer.len() - held;
         let piece: String = self.buffer.drain(..ready).collect();
         self.emit(split, reasoning, &piece);
         false
+    }
+
+    /// How much of the first `upto` bytes of the buffer, from their end, is a call marker or the
+    /// start of one, with the white space before it and after it: what may still be dropped, if
+    /// the channel ends next (the rest of the buffer, from `upto`, is the start of the end).
+    fn held_marker(&self, upto: usize) -> usize {
+        let Some(marker) = &self.marker else { return 0 };
+        let body = &self.buffer[..upto];
+        let text = body.trim_end_matches(is_space);
+        let start = if text.ends_with(marker.as_str()) {
+            text.len() - marker.len()
+        } else {
+            match partial_suffix(body, marker) {
+                0 => return 0,
+                partial => body.len() - partial,
+            }
+        };
+        body.len() - body[..start].trim_end_matches(is_space).len()
     }
 
     fn format_marker_len(&self, which: usize) -> usize {

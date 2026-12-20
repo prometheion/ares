@@ -101,10 +101,6 @@ pub(crate) struct CallSplitter {
     /// Whether text other than white space and the code fence came before
     /// the object held as a call of the JSON form: then it is not read as one.
     led: bool,
-    /// Whether the reply is framed in named channels: a marker that opens no
-    /// call there (one a channel wrote while planning, before its real call)
-    /// is layout, not content.
-    channels: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,15 +174,7 @@ impl CallSplitter {
             json_off: false,
             spoke: false,
             led: false,
-            channels: false,
         }
-    }
-
-    /// Marks the splitter of a reply framed in named channels: a marker that
-    /// opens no call is dropped instead of being kept as content.
-    pub fn in_channels(mut self, channels: bool) -> Self {
-        self.channels = channels;
-        self
     }
 
     /// The same splitter for another reply, whose calls have ids that start
@@ -566,17 +554,11 @@ impl CallSplitter {
     }
 
     /// The buffer is not a call after all: `seen`, the markup read so far, is
-    /// content with the white space before it, and so is what follows. In a
-    /// channeled reply the marker is layout: the model wrote one while planning
-    /// in a channel before the call in its tool channel.
+    /// content with the white space before it, and so is what follows.
     fn not_a_call(&mut self, parts: &mut Vec<Part>, seen: &str) -> bool {
         self.unread += 1;
-        if self.channels {
-            self.layout.clear();
-        } else {
-            Self::content(parts, &std::mem::take(&mut self.layout));
-            Self::content(parts, seen);
-        }
+        Self::content(parts, &std::mem::take(&mut self.layout));
+        Self::content(parts, seen);
         self.state = State::Text;
         true
     }
