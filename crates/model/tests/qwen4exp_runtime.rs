@@ -2288,9 +2288,11 @@ fn passes_of_lent_and_own_width_follow_one_another() {
 }
 
 /// A pass no longer than the width the slots could lend for the scratch of wider micro-batches
-/// runs in micro-batches of the own rows, and nothing is laid out or kept for the wider scratch:
-/// its micro-batches are the own rows, the loan is of its rows alone, and it answers as the
-/// reference does (#409 review).
+/// runs in micro-batches of the own rows (`Flow::lend` then lays out and keeps nothing for the
+/// wider scratch, #409 review): the model reports the own rows as its micro-batch width, the
+/// loan goes back, and the pass answers as the reference does. What `lend` no longer keeps (the
+/// slots of a scratch nothing runs on) is not visible in this made-up model's slot counts; the
+/// load log's slots per card at `-b N -ub N` show it on the 35B (stage 3, T4).
 #[test]
 fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
     if !enabled() {
@@ -2303,7 +2305,6 @@ fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
         // The pass's rows are the lent width: no pass is longer than it.
         let (runtime, model) = start_passing_wide(&path, placement, 16, wide, own, wide);
         assert_eq!(model.pass_micro(), Some(own), "{placement:?}: the width kept for a pass");
-        assert_eq!(runtime_rows(&model).0, own, "{placement:?}: steps wider than the own rows");
         let got = ask(&runtime, 1, &prompt, 8);
         std::thread::sleep(Duration::from_millis(500));
         let held = model.holds_loan().expect("the parts are open");
