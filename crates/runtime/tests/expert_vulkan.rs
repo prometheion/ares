@@ -58,13 +58,15 @@ fn the_tier_the_engines_locker_makes_serves_experts_and_gives_pieces_back_and_ta
     for pair in [[0, 1], [2, 3], [4, 5], [6, 7], [6, 7], [0, 1]] {
         rig.step(&[&pair[..], &pair[..], &pair[..]]);
     }
+    // The process's own pages take direct reads, so none goes through a buffer. The driver's
+    // memory takes them or not by its mapping: amdgpu's refuses with EFAULT (`bounced` counts
+    // the chunks that went through a buffer then, which `ares-io`'s tests hold with an injected
+    // fault), NVIDIA's takes them, also where the switch makes its memory the rule.
     let bounced = rig.store.reader_stats().bounced;
     eprintln!("chunks read through a buffer: {bounced}");
-    assert_eq!(
-        bounced > 0,
-        !device.imports_host_pages(),
-        "the reads reach driver memory through a buffer, and the process's own pages directly"
-    );
+    if device.imports_host_pages() {
+        assert_eq!(bounced, 0, "the process's own pages take direct reads");
+    }
     rig.store.take_stats();
 
     // Half of it must go: the pieces' memory is freed once their releases are dropped.
