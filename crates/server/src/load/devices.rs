@@ -1005,9 +1005,12 @@ fn kernel_widths(report: &ares_vulkan::DeviceReport) -> String {
         _ => String::new(),
     };
     let tiles = if report.tiles_at_32 { ", the tile kernels 32" } else { "" };
-    let matrices = match report.cooperative_matrix.len() {
-        0 => "no cooperative matrices".to_owned(),
-        _ => format!("cooperative matrices {}", report.cooperative_matrix.join(", ")),
+    let matrices = match &report.matrix_gate {
+        ares_vulkan::MatrixGate::Absent => "no cooperative matrices".to_owned(),
+        ares_vulkan::MatrixGate::Off(why) => format!("cooperative matrices off: {why}"),
+        ares_vulkan::MatrixGate::Checked(why) => {
+            format!("cooperative matrices {} ({why})", report.cooperative_matrix.join(", "))
+        }
     };
     format!("{} {}; {width}{range}{tiles}; {matrices}", report.driver_name, report.driver_info)
 }
@@ -1460,6 +1463,7 @@ mod tests {
             shader_float16: true,
             shader_float64: true,
             cooperative_matrix: vec!["16x16x16 F16*F16+F32=F32".into()],
+            matrix_gate: ares_vulkan::MatrixGate::Checked("used as reported".into()),
             unusable: None,
             quantized_unsupported: None,
             attention_unsupported: None,
@@ -1468,7 +1472,8 @@ mod tests {
         assert_eq!(
             kernel_widths(&report),
             "radv Mesa 25.2.4; subgroups of 64 required by every pipeline, a pipeline may \
-             require 32 to 64, the tile kernels 32; cooperative matrices 16x16x16 F16*F16+F32=F32"
+             require 32 to 64, the tile kernels 32; cooperative matrices 16x16x16 F16*F16+F32=F32 \
+             (used as reported)"
         );
         let nvidia = ares_vulkan::DeviceReport {
             driver_name: "NVIDIA".into(),
@@ -1478,11 +1483,29 @@ mod tests {
             required_subgroup: None,
             tiles_at_32: false,
             cooperative_matrix: Vec::new(),
-            ..report
+            matrix_gate: ares_vulkan::MatrixGate::Absent,
+            ..report.clone()
         };
         assert_eq!(
             kernel_widths(&nvidia),
             "NVIDIA 615.78; subgroups of 32 (the driver's own); no cooperative matrices"
+        );
+        // A driver whose matrices the engine does not use says why, and names no shapes.
+        let amdvlk = ares_vulkan::DeviceReport {
+            cooperative_matrix: Vec::new(),
+            matrix_gate: ares_vulkan::MatrixGate::Off(
+                "AMDVLK reports them on every GPU, and the matrix units exist only from RDNA3 \
+                 on; this GPU is RDNA2 (4 shapes reported)"
+                    .into(),
+            ),
+            ..report
+        };
+        assert_eq!(
+            kernel_widths(&amdvlk),
+            "radv Mesa 25.2.4; subgroups of 64 required by every pipeline, a pipeline may \
+             require 32 to 64, the tile kernels 32; cooperative matrices off: AMDVLK reports \
+             them on every GPU, and the matrix units exist only from RDNA3 on; this GPU is \
+             RDNA2 (4 shapes reported)"
         );
     }
 

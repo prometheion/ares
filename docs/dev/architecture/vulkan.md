@@ -131,6 +131,46 @@ device reports** (`choose_width` in `instance.rs`), never from its name.
 | `ARES_TEST_VULKAN_PLAIN=1` | hide the cooperative matrices, so the paths without them run |
 | `ARES_TEST_VULKAN_DEVICE=<name>` | pick a device by name; also lists CPU devices, which the engine never uses (lavapipe: width 8 by default, 4 or 16 with `LP_NATIVE_VECTOR_WIDTH`, never 32, and 32 KiB of shared memory, so it runs only the first kernels; tests that need more skip it with the reason) |
 
+### Cooperative matrices: which drivers
+
+A device's cooperative matrices (`VK_KHR_cooperative_matrix`) are used only where its driver and
+architecture are not known to fail with them. **The verdict comes from what the device reports**
+(`gate.rs`, `MatrixGate`), never from its name: the vendor id, `VkDriverId`, the subgroup range,
+and the properties each architecture shows in (`VK_AMD_shader_core_properties`,
+`VK_NV_shader_sm_builtins`, `VK_EXT_shader_float8`, the integer dot product's accelerated bits).
+The classes and the drivers' faults are llama.cpp's (`get_device_architecture`,
+`ggml_vk_khr_cooperative_matrix_support`, `ggml_vk_integer_dot_broken`; `THIRD-PARTY-NOTICES`).
+A device the gate turns off has an empty list of shapes, as with `ARES_TEST_VULKAN_PLAIN`: the
+extension is not enabled, and every prompt kernel takes the tiles in shared memory. The load log
+says per device what was decided and why (`cooperative matrices off: ...`).
+
+| Driver | Architecture | Cooperative matrices |
+| --- | --- | --- |
+| AMD's proprietary driver, AMDVLK | GCN, RDNA1, RDNA2, or not told | off: the driver reports them on every GPU; the units exist from RDNA3 |
+| AMD's proprietary driver, AMDVLK | RDNA3, RDNA4 | used as reported |
+| Intel's Windows driver | Xe1, discrete (Arc A-series) | off: it fails llama.cpp's backend tests with them (Ares is Linux-only; the fact stays in one place) |
+| Qualcomm | not Adreno with matrix units (`VK_QCOM_cooperative_matrix_conversion`) | off: only Gen 6 and later run them right and fast |
+| Every other (NVIDIA, RADV, NVK, ANV, Adreno with matrix units, Apple, ARM, lavapipe) | any | used as reported |
+
+The architecture classes: AMD by the subgroup range (none: GCN; 64 only: GCN; 32 to 64 with 20
+wavefronts per SIMD: RDNA1, with float8: RDNA4, with the mixed signedness dot product
+accelerated: RDNA3, else RDNA2), Intel by the least subgroup width (16: Xe2, and Xe3; 8 with the
+signed dot product accelerated: Xe1), NVIDIA by the extension (none: before Turing; 32 warps per
+SM: Turing), Qualcomm by the conversion extension.
+
+**The integer dot product** is refused for the weight kernels on Turnip (Mesa) on Adreno 6xx
+(the top byte of the device id is 6): it computes the packed 8-bit product wrong (Mesa work item
+17155). Ares has no weight kernels without it, so such a device is refused by name.
+
+**Not ported from llama.cpp**, for want of a counterpart:
+- The AMD large-tile rules (`ggml_vk_amd_large_tile_supported`): Ares has one cooperative tile
+  (64 weight rows by 64 activation rows). If a second is ever added, a timing probe at load
+  chooses it, as it does the family.
+- Intel's Windows specialization constants and warptiles: Windows-only and tied to llama.cpp's
+  shaders.
+- Turing's coopmat1 attention bug: Ares has no attention on cooperative matrices. A future one
+  must stay off on Turing.
+
 ### Exact division
 
 Divisions whose result must equal the CPU's bit for bit (the scales of quantized activations, the

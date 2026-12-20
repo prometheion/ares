@@ -6,6 +6,7 @@
 use ash::vk;
 
 use crate::Result;
+use crate::gate::MatrixGate;
 use crate::instance::instance;
 
 /// The facts of one device for a report.
@@ -28,8 +29,12 @@ pub struct DeviceReport {
     /// `shaderFloat16`, `shaderFloat64`.
     pub shader_float16: bool,
     pub shader_float64: bool,
-    /// The cooperative matrix shapes, `16x16x16 f16*f16+f32`.
+    /// The cooperative matrix shapes the engine uses, `16x16x16 f16*f16+f32`; none where the
+    /// gate keeps the device's matrices off ([`MatrixGate::Off`]).
     pub cooperative_matrix: Vec<String>,
+    /// What the engine does with the device's cooperative matrices, and why: decided from its
+    /// driver and architecture, never its name.
+    pub matrix_gate: MatrixGate,
     /// Why the engine cannot use the device at all, and why its weight kernels, its attention
     /// kernels and its sampler cannot run there; `None` where they can.
     pub unusable: Option<String>,
@@ -92,6 +97,7 @@ pub fn device_reports() -> Result<Vec<DeviceReport>> {
                         )
                     })
                     .collect(),
+                matrix_gate: physical.matrix_gate.clone(),
                 unusable: physical.unusable.clone(),
                 quantized_unsupported: physical.quantized_unsupported.clone(),
                 attention_unsupported: physical.attention_unsupported.clone(),

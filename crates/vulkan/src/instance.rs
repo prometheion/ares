@@ -11,6 +11,7 @@ use ash::{Entry, vk};
 
 use crate::device::{ComponentType, CooperativeMatrix, DeviceInfo, DeviceType, PciAddress};
 use crate::error::{Check, Error, Result};
+use crate::gate::{self, DeviceFacts, DotFacts, MatrixGate};
 
 /// The Vulkan version this crate is written against. Buffer device addresses,
 /// timeline semaphores and subgroup operations are core in it, so a device
@@ -257,6 +258,8 @@ pub(crate) struct Physical {
     pub(crate) memory_budget: bool,
     /// Why the engine cannot use this device, if it cannot.
     pub(crate) unusable: Option<String>,
+    /// What the engine does with the device's cooperative matrices, and why (`gate::matrix_gate`).
+    pub(crate) matrix_gate: MatrixGate,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit
     /// buffer access and clustered subgroup operations; every desktop GPU of the
@@ -471,6 +474,11 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     // The largest buffer (`maxBufferSize`, VK_KHR_maintenance4 or 1.3) and the largest
     // allocation (`maxMemoryAllocationSize`, 1.1) the driver promises (#257).
     let has_maintenance4 = has_extension(ash::khr::maintenance4::NAME);
+    // What tells the architecture of an AMD or an NVIDIA GPU (`gate::architecture`).
+    let has_core_properties = has_extension(ash::amd::shader_core_properties::NAME);
+    let has_sm_builtins = has_extension(ash::nv::shader_sm_builtins::NAME);
+    let mut core_properties = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
+    let mut sm_builtins = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
     let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
     let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
     {
@@ -496,8 +504,14 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         if has_size_control {
             props2 = props2.push_next(&mut size_control);
         }
+        if has_core_properties {
+            props2 = props2.push_next(&mut core_properties);
+        }
+        if has_sm_builtins {
+            props2 = props2.push_next(&mut sm_builtins);
+        }
         // SAFETY: the chain holds only structures of properties this device
-        // reports (the PCI one only when its extension is listed).
+        // reports (each other one only when its extension is listed).
         unsafe { instance.get_physical_device_properties2(raw, &mut props2) };
     }
 
@@ -542,6 +556,27 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         .limits
         .max_compute_work_group_invocations
         .min(props.limits.max_compute_work_group_size[0]);
+    let facts = DeviceFacts {
+        vendor_id: props.vendor_id,
+        device_id: props.device_id,
+        driver: if props.api_version >= REQUIRED_API {
+            v12_properties.driver_id
+        } else {
+            vk::DriverId::from_raw(0)
+        },
+        discrete: device_type == DeviceType::Discrete,
+        subgroup_range: has_size_control
+            .then_some((size_control.min_subgroup_size, size_control.max_subgroup_size)),
+        wavefronts_per_simd: has_core_properties.then_some(core_properties.wavefronts_per_simd),
+        warps_per_sm: has_sm_builtins.then_some(sm_builtins.shader_warps_per_sm),
+        float8: has_extension(c"VK_EXT_shader_float8"),
+        dot_product: has_dot_product.then_some(DotFacts {
+            signed: dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+            mixed: dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE,
+        }),
+        cooperative_matrix: has_coop,
+        qualcomm_conversion: has_extension(c"VK_QCOM_cooperative_matrix_conversion"),
+    };
     let mut shader_float64 = false;
     let mut shader_float16 = false;
     let mut quantized_unsupported = None;
@@ -620,6 +655,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             no_quantized(
                 "it lacks shaderIntegerDotProduct (VK_KHR_shader_integer_dot_product)".into(),
             );
+        } else if let Some(reason) = gate::integer_dot_broken(&facts) {
+            no_quantized(reason.into());
         }
         shader_float16 = v12.shader_float16 == vk::TRUE;
         if v12.vulkan_memory_model != vk::TRUE {
@@ -690,28 +727,34 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
 
     // The shapes of matrix the tensor cores multiply for a whole subgroup, if the device
     // exposes them through VK_KHR_cooperative_matrix.
-    let cooperative_matrix = if coop_supported && !PLAIN.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
-        // SAFETY: the extension is supported and `raw` belongs to the instance.
-        unsafe { loader.get_physical_device_cooperative_matrix_properties(raw) }
-            .unwrap_or_default()
-            .iter()
-            .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
-            .map(|p| CooperativeMatrix {
-                m: p.m_size,
-                n: p.n_size,
-                k: p.k_size,
-                a: ComponentType::from_raw(p.a_type),
-                b: ComponentType::from_raw(p.b_type),
-                c: ComponentType::from_raw(p.c_type),
-                result: ComponentType::from_raw(p.result_type),
-                saturating: p.saturating_accumulation == vk::TRUE,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let shapes: Vec<CooperativeMatrix> =
+        if coop_supported && !PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
+            let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+            // SAFETY: the extension is supported and `raw` belongs to the instance.
+            unsafe { loader.get_physical_device_cooperative_matrix_properties(raw) }
+                .unwrap_or_default()
+                .iter()
+                .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
+                .map(|p| CooperativeMatrix {
+                    m: p.m_size,
+                    n: p.n_size,
+                    k: p.k_size,
+                    a: ComponentType::from_raw(p.a_type),
+                    b: ComponentType::from_raw(p.b_type),
+                    c: ComponentType::from_raw(p.c_type),
+                    result: ComponentType::from_raw(p.result_type),
+                    saturating: p.saturating_accumulation == vk::TRUE,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    // Whether the driver and the architecture are ones whose matrices the engine uses; where
+    // not, the device has none for the engine's purposes (`gate::matrix_gate`).
+    let architecture = gate::architecture(&facts);
+    let matrix_gate = gate::matrix_gate(&facts, architecture, shapes.len());
+    let cooperative_matrix =
+        if matches!(matrix_gate, MatrixGate::Off(_)) { Vec::new() } else { shapes };
     let sharing = describe_sharing(
         instance,
         raw,
@@ -760,7 +803,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         cooperative_matrix,
         integer_dot_product: has_dot_product
             && dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE
-            && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+            && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+            && gate::integer_dot_broken(&facts).is_none(),
     };
     Some(Physical {
         raw,
@@ -773,6 +817,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         max_work_group_count: props.limits.max_compute_work_group_count,
         memory_budget,
         unusable,
+        matrix_gate,
         attention_unsupported,
         sampler_unsupported,
         shader_float64,
