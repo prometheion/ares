@@ -192,6 +192,14 @@ impl HostDevice {
     }
 }
 
+/// The bytes of memory the drivers of this process allocated for the host that the kernel does
+/// not count in the process's resident set (AMD's Vulkan drivers' memory, #438): what the
+/// engine's view of the machine's memory adds to the process's resident memory to know what it
+/// holds itself. 0 on CUDA and wherever a driver's host memory is in the process's pages.
+pub fn driver_host_bytes_outside_rss() -> u64 {
+    ares_vulkan::host_bytes_outside_rss()
+}
+
 /// Page-locked memory of either backend, freed when dropped.
 #[derive(Debug)]
 pub enum HostPinned {

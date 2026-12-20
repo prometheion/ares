@@ -38,7 +38,7 @@ pub use ares_vulkan::HostGate;
 pub use attention::{AttentionKernels, ListedRow, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
 pub use experts::{ExpertKernels, ExpertRowKernels};
-pub use host::{FarTable, HostDevice, HostLock, HostPinned};
+pub use host::{FarTable, HostDevice, HostLock, HostPinned, driver_host_bytes_outside_rss};
 pub use indexer::IndexerKernels;
 pub use kernels::Kernels;
 pub use layers::LayerKernels;

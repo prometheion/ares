@@ -577,6 +577,14 @@ impl Device {
         self.physical().host_rule == crate::HostRule::Import
     }
 
+    /// Whether the kernel counts the memory this device's driver allocates for the host in the
+    /// process's resident set (`VmRSS`): not for AMD's drivers, whose host memory is the GPU
+    /// driver's own (`amdgpu`'s GTT, outside the process's pages); [`crate::host_bytes_outside_rss`]
+    /// sums what is outside. A rule by driver, checked by a test on the device at hand (#438).
+    pub fn host_memory_in_rss(&self) -> bool {
+        !crate::instance::is_amd_driver(self.info().driver_id)
+    }
+
     /// `maxMemoryAllocationCount`: the most allocations the device has live at once (the
     /// driver's memory for the host takes one per piece).
     pub fn max_allocations(&self) -> u32 {

@@ -150,6 +150,7 @@ pub use layers::{
 };
 pub use memory::{
     DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
+    host_bytes_outside_rss,
 };
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};

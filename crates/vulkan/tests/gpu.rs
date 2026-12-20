@@ -23,7 +23,7 @@ use ares_vulkan::{
     Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, FIRST_BATCH,
     HostFill, HostGate, HostPages, HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation,
     MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stream, Wait, device_count, devices,
-    test_devices,
+    host_bytes_outside_rss, test_devices,
 };
 
 struct Gpu {
@@ -469,6 +469,46 @@ fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() 
             len >> 20,
             fresh / 1e3
         );
+    }
+}
+
+/// What the kernel counts of the driver's memory for the host in the process's resident set is
+/// what `Device::host_memory_in_rss` says, and the bytes outside it are summed
+/// (`host_bytes_outside_rss`): the engine's view of the machine's memory adds them to the
+/// process's own (#438). Measured on 256 MiB that the CPU writes.
+#[test]
+fn the_rss_counts_the_drivers_host_memory_as_the_rule_says() {
+    let Some(gpus) = gpus() else { return };
+    const LEN: usize = 256 << 20;
+    let rss = || -> i64 {
+        let text = std::fs::read_to_string("/proc/self/statm").unwrap();
+        text.split_whitespace().nth(1).unwrap().parse::<i64>().unwrap() * 4096
+    };
+    for Gpu { device, .. } in gpus {
+        let name = &device.info().name;
+        let (before, outside) = (rss(), host_bytes_outside_rss());
+        let buffer = PinnedBuffer::allocated(device, LEN, HostFill::Zero).unwrap();
+        let (during, counted) = (rss(), host_bytes_outside_rss());
+        let delta = during - before;
+        eprintln!(
+            "{name} ({}, driver id {}): 256 MiB of the driver's host memory, written: resident \
+             set {:+} MiB; counted outside it {} MiB; the rule says {}",
+            device.host_rule(),
+            device.info().driver_id,
+            delta >> 20,
+            (counted - outside) >> 20,
+            if device.host_memory_in_rss() { "in the set" } else { "outside it" },
+        );
+        assert_eq!(
+            delta > (LEN as i64) * 3 / 4,
+            device.host_memory_in_rss(),
+            "{name}: the resident set grew {delta} bytes, the rule says {}",
+            device.host_memory_in_rss()
+        );
+        let outside_expected = if device.host_memory_in_rss() { 0 } else { LEN as u64 };
+        assert_eq!(counted - outside, outside_expected, "{name}: bytes counted outside");
+        drop(buffer);
+        assert_eq!(host_bytes_outside_rss(), outside, "{name}: given back with the buffer");
     }
 }
 

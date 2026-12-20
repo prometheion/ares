@@ -343,7 +343,21 @@ pub struct DeviceBuffer {
     allocation: u64,
     /// The host pages this buffer is a view of.
     _pages: Option<Arc<HostPages>>,
+    /// Bytes of the driver's host memory that the kernel does not count as this process's
+    /// resident memory ([`host_bytes_outside_rss`]); 0 for any other buffer.
+    outside_rss: u64,
 }
+
+/// The bytes of memory the drivers of this process allocated for the host that the kernel does
+/// not count in the process's resident set (`VmRSS`), summed over its devices: AMD's drivers
+/// map memory of the GPU driver (`amdgpu`'s GTT), which `/proc/self/statm` does not hold
+/// ([`crate::Device::host_memory_in_rss`], #438). The engine's view of the machine's memory adds
+/// it to the process's own, or it would take the memory this holds for other programs growing.
+pub fn host_bytes_outside_rss() -> u64 {
+    OUTSIDE_RSS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static OUTSIDE_RSS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl DeviceBuffer {
     /// Allocates `len` bytes of video memory on `device`. The contents are
@@ -436,7 +450,17 @@ impl DeviceBuffer {
             .ok_or_else(|| Error::invalid("host allocation", "the driver mapped memory at null"))?;
         // SAFETY: the mapping covers at least `len` writable bytes that nothing else uses yet.
         unsafe { ptr.as_ptr().write_bytes(0, len) };
-        Ok((buffer, ptr))
+        Ok((buffer.counted_outside_rss(), ptr))
+    }
+
+    /// Counts the buffer's bytes in [`host_bytes_outside_rss`] where the device's host memory is
+    /// not in the process's resident set.
+    fn counted_outside_rss(mut self) -> Self {
+        if !self.device.host_memory_in_rss() {
+            self.outside_rss = self.len;
+            OUTSIDE_RSS.fetch_add(self.len, std::sync::atomic::Ordering::Relaxed);
+        }
+        self
     }
 
     /// `len` bytes of host memory that the driver allocates for `device` and the host maps, in
@@ -465,7 +489,7 @@ impl DeviceBuffer {
             // yet.
             unsafe { ptr.as_ptr().write_bytes(0, len) };
         }
-        Ok((buffer, ptr))
+        Ok((buffer.counted_outside_rss(), ptr))
     }
 
     /// Exports the memory of a buffer made with
@@ -703,6 +727,7 @@ impl DeviceBuffer {
             export,
             allocation: allocation_size,
             _pages: pages,
+            outside_rss: 0,
         })
     }
 
@@ -779,6 +804,9 @@ impl Drop for DeviceBuffer {
             raw.free_memory(self.memory, None);
         }
         self.device.count_release(self.reserved);
+        if self.outside_rss > 0 {
+            OUTSIDE_RSS.fetch_sub(self.outside_rss, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
