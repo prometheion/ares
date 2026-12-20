@@ -36,8 +36,8 @@ pub(crate) fn mtp_takes_part(
 pub(crate) struct MtpFiles {
     /// Whether a file is one.
     pub is_block: fn(&Gguf) -> bool,
-    /// What they are, for the refusal of another file ("a file of
-    /// architecture 'qwen35-mtp'").
+    /// What they are, as a clause for the refusal of another file ("an MTP block is a file of
+    /// architecture 'qwen35-mtp'", or "a muse-glimmer model has no MTP block").
     pub described: &'static str,
 }
 
@@ -78,8 +78,8 @@ pub(crate) fn drafter_files(
             return Err(refuse("--drafters: one MTP block and one DFlash drafter at most"));
         } else {
             return Err(named(format!(
-                "a file of architecture '{}' is no drafter of this model (an MTP block is {}, a \
-                 DFlash drafter 'dflash')",
+                "a file of architecture '{}' is no drafter of this model ({}; a DFlash drafter is a \
+                 file of architecture 'dflash')",
                 gguf.architecture().unwrap_or("none"),
                 mtp.described
             )));
@@ -251,4 +251,49 @@ pub(crate) fn settle_effort_for(
     }
     variables.retain(|(name, _)| name != "reasoning_effort");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_gguf::GgufBuilder;
+
+    use super::*;
+
+    /// The refusal of a file that is no drafter, for a model with an MTP block and one without.
+    #[test]
+    fn a_file_that_is_no_drafter_is_refused_with_what_the_model_drafts_with() {
+        let dir = crate::load::hub_server::scratch("no-drafter");
+        let path = dir.join("other.gguf");
+        GgufBuilder::new()
+            .str("general.architecture", "other")
+            .tensor_f32("x", &[4], &[0.0; 4])
+            .write(&path)
+            .unwrap();
+        let options = LoadOptions {
+            drafters: Some(vec![Drafter::File(path.clone())]),
+            ..LoadOptions::new("model.gguf")
+        };
+        let with_block = MtpFiles {
+            is_block: |_| false,
+            described: "an MTP block is a file of architecture 'x-mtp'",
+        };
+        let error = drafter_files(&options, &with_block).err().expect("refused").to_string();
+        assert!(
+            error.contains(
+                "a file of architecture 'other' is no drafter of this model (an MTP block is a \
+                 file of architecture 'x-mtp'; a DFlash drafter is a file of architecture 'dflash')"
+            ),
+            "{error}"
+        );
+        let without =
+            MtpFiles { is_block: |_| false, described: "a muse-glimmer model has no MTP block" };
+        let error = drafter_files(&options, &without).err().expect("refused").to_string();
+        assert!(
+            error.contains(
+                "(a muse-glimmer model has no MTP block; a DFlash drafter is a file of \
+                 architecture 'dflash')"
+            ),
+            "{error}"
+        );
+    }
 }
