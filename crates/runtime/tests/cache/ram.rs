@@ -246,6 +246,10 @@ fn a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier() {
     assert!(s.counters.ssd.imports_cut <= 1, "the run was not asked for again and again: {s}");
     assert!(s.counters.ssd.pages_read > 0, "the history came back from the drive: {s}");
     assert!(c.report.cached_tokens >= 256, "{:?}", c.report);
+    // The writer puts away the far pages the first conversation's turn made go before the
+    // next turn looks for its history: on a loaded machine the turn came while the late
+    // writer was still busy and found only the start of the last conversation (#364).
+    e.written();
     // The conversation that ended before it kept its far pages above the tier (#246), or
     // went to the drive with them: its next turn finds its history too.
     let last = others.last().expect("texts");

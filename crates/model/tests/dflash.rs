@@ -52,6 +52,19 @@ impl Normal {
 }
 
 #[test]
+fn a_block_count_past_the_architectural_bound_is_refused() {
+    let dir = common::TempDir::new("dflash-blocks");
+    // One past the architectural bound of 4096.
+    let bytes = common::dflash::with_block_count(4097).build();
+    let gguf = Gguf::open(dir.file("blocks.gguf", &bytes)).unwrap();
+    let e = Config::from_gguf(&gguf).unwrap_err();
+    assert!(
+        matches!(&e, Error::File(ares_model::files::FileError::BadKey { key, .. }) if key == "dflash.block_count"),
+        "{e}"
+    );
+}
+
+#[test]
 fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
     if let Some(path) = file("ARES_TEST_DFLASH_27B") {
         let gguf = Gguf::open(&path).unwrap();

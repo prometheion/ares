@@ -32,14 +32,14 @@ pub struct Named {
     /// The official MTP block, for the files that carry none. Its revision may be newer than the
     /// quants' (`source`).
     pub mtp: Single,
-    /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
-    /// `ares setup` writes no `drafters` key; else `drafters = none`). Where a mixture's block
-    /// drafts by default, its first load with a setup measures whether it pays there
-    /// (`ares-server`'s drafters), and leaves it out where it does not. A file of the model that
-    /// carries an older block ([`Named::older_mtp`], the quants of Qwen4 35B-A3B's revision
-    /// 85a51187, which the table takes too) drafts with none by default. The quants of the table's
-    /// revision carry the block of [`Named::mtp`] where it drafts by default (`tools/hub-table.py`
-    /// checks it).
+    /// Whether a load of this model, by name or by a file whose family matches it, drafts with
+    /// the MTP block when `--drafters` is not given (and `ares setup` writes no `drafters` key;
+    /// else `drafters = none`). Where a mixture's block drafts by default, its first load with a
+    /// setup measures whether it pays there (`ares-server`'s drafters), and leaves it out where
+    /// it does not. A file of the model that carries an older block ([`Named::older_mtp`], the
+    /// quants of Qwen4 35B-A3B's revision 85a51187, which the table takes too) drafts with none
+    /// by default. The quants of the table's revision carry the block of [`Named::mtp`] where it
+    /// drafts by default (`tools/hub-table.py` checks it).
     pub mtp_by_default: bool,
     /// A norm of each MTP block older than [`Named::mtp`] that files of this model carried (the
     /// quants of the source's revisions before the block's), by which a file with such a block is

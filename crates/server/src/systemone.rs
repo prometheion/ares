@@ -169,21 +169,10 @@ fn missing(loc: Vec<Json>) -> Refusal {
 
 // --- the request ----------------------------------------------------------------
 
-/// A request body as Python's `json` module reads an object: the last value
-/// of a repeated key, at the place of the first.
-fn dict(members: &[(String, Json)]) -> Vec<(&str, &Json)> {
-    let mut kept: Vec<(&str, &Json)> = Vec::with_capacity(members.len());
-    for (key, value) in members {
-        match kept.iter_mut().find(|(k, _)| *k == key.as_str()) {
-            Some(entry) => entry.1 = value,
-            None => kept.push((key, value)),
-        }
-    }
-    kept
-}
-
-fn field<'a>(members: &[(&str, &'a Json)], name: &str) -> Option<&'a Json> {
-    members.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+/// The member `name` of an object; its keys are already unique, as `Json`
+/// keeps the last value of a repeated key at its first place.
+fn field<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+    members.iter().find(|(key, _)| key == name).map(|(_, value)| value)
 }
 
 /// One request of a body, understood: the decision without its id and its
@@ -206,8 +195,7 @@ pub(crate) fn read_request(value: &Json, loc: &[Json]) -> Result<Asked, Refusal>
             "model_type",
         ));
     };
-    let members = dict(members);
-    let model = match field(&members, "model") {
+    let model = match field(members, "model") {
         None | Some(Json::Null) => None,
         Some(Json::String(name)) => Some(name.clone()),
         Some(_) => {
@@ -219,7 +207,7 @@ pub(crate) fn read_request(value: &Json, loc: &[Json]) -> Result<Asked, Refusal>
         }
     };
     for name in ["images", "files"] {
-        match field(&members, name) {
+        match field(members, name) {
             None | Some(Json::Null) => {}
             Some(Json::Array(items)) if items.is_empty() => {}
             Some(_) => {
@@ -227,11 +215,11 @@ pub(crate) fn read_request(value: &Json, loc: &[Json]) -> Result<Asked, Refusal>
             }
         }
     }
-    let state = field(&members, "state").cloned().unwrap_or(Json::Null);
-    let questions = match field(&members, "questions") {
+    let state = field(members, "state").cloned().unwrap_or(Json::Null);
+    let questions = match field(members, "questions") {
         None => return Err(missing(at(loc, &["questions"]))),
-        Some(Json::Object(questions)) => dict(questions)
-            .into_iter()
+        Some(Json::Object(questions)) => questions
+            .iter()
             .map(|(id, question)| read_question(id, question, &at(loc, &["questions", id])))
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => {
@@ -256,16 +244,15 @@ fn read_question(id: &str, value: &Json, loc: &[Json]) -> Result<Question, Refus
             "model_type",
         ));
     };
-    let members = dict(members);
-    let instructions = field(&members, "instructions").cloned().unwrap_or(Json::Null);
-    let criteria = field(&members, "criteria");
-    let kind = match field(&members, "type") {
+    let instructions = field(members, "instructions").cloned().unwrap_or(Json::Null);
+    let criteria = field(members, "criteria");
+    let kind = match field(members, "type") {
         None => return Err(missing(at(loc, &["type"]))),
         Some(Json::String(name)) if name == "choice" => match criteria {
             None => return Err(missing(at(loc, &["criteria"]))),
             Some(Json::Object(options)) => {
-                let options: Vec<ChoiceOption> = dict(options)
-                    .into_iter()
+                let options: Vec<ChoiceOption> = options
+                    .iter()
                     .map(|(key, description)| ChoiceOption {
                         key: key.to_owned(),
                         description: description.clone(),
@@ -331,8 +318,7 @@ fn read_question(id: &str, value: &Json, loc: &[Json]) -> Result<Question, Refus
                 QuestionKind::Noul { when_true: Json::Null, when_false: Json::Null }
             }
             Some(Json::Object(sides)) => {
-                let sides = dict(sides);
-                let side = |name| field(&sides, name).cloned().unwrap_or(Json::Null);
+                let side = |name| field(sides, name).cloned().unwrap_or(Json::Null);
                 QuestionKind::Noul { when_true: side("true"), when_false: side("false") }
             }
             Some(_) => {
@@ -512,11 +498,10 @@ async fn try_decide(app: App, request: Request) -> Result<Response, Refusal> {
     let json: Json = serde_json::from_slice(&body).map_err(|_| {
         Refusal::invalid(vec![Json::String("body".into())], "invalid JSON", "json_invalid")
     })?;
-    let batch = json.as_object().map(dict).and_then(|members| {
-        field(&members, "requests").map(|items| {
-            let mixed =
-                field(&members, "state").is_some() || field(&members, "questions").is_some();
-            (items.clone(), field(&members, "model").cloned(), mixed)
+    let batch = json.as_object().and_then(|members| {
+        field(members, "requests").map(|items| {
+            let mixed = field(members, "state").is_some() || field(members, "questions").is_some();
+            (items.clone(), field(members, "model").cloned(), mixed)
         })
     });
     match batch {

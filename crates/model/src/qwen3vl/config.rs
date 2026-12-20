@@ -9,7 +9,7 @@
 
 use ares_gguf::{Gguf, Value};
 
-use crate::files::Keys;
+use crate::files::{Keys, MAX_BLOCKS};
 use crate::qwen3vl::error::{Error, Result};
 
 /// `general.architecture` of a projector file.
@@ -73,6 +73,18 @@ impl Config {
         self.n_embd / self.n_head
     }
 
+    /// The rows of the learned position table, or `None` when the side
+    /// squared overflows.
+    pub(crate) fn table_rows(&self) -> Option<usize> {
+        self.table_side.checked_mul(self.table_side)
+    }
+
+    /// The values of the learned position table, or `None` when their count
+    /// overflows.
+    pub(crate) fn table_values(&self) -> Option<usize> {
+        self.table_rows()?.checked_mul(self.n_embd)
+    }
+
     /// What both sides of an image are multiples of, in pixels.
     pub fn align(&self) -> usize {
         self.patch * self.merge
@@ -105,6 +117,11 @@ impl Config {
             return Err(keys.bad("has_vision_encoder", "must be true").into());
         }
         let n_layer = keys.uint("vision.block_count")?;
+        if n_layer > MAX_BLOCKS {
+            return Err(keys
+                .bad("vision.block_count", format!("is {n_layer}, more than {MAX_BLOCKS}"))
+                .into());
+        }
         if let Some(Value::Array(layers)) = keys.get("vision.is_deepstack_layers") {
             let flags: Vec<Option<bool>> = layers.iter().map(|v| v.as_bool()).collect();
             if flags.len() != n_layer || flags.iter().any(|f| *f != Some(false)) {
@@ -148,7 +165,29 @@ impl Config {
         if config.std.contains(&0.0) {
             return inconsistent("vision.image_std has a zero".to_owned());
         }
-        Ok(Self { table_side: image_size / config.patch, ..config })
+        let table_side = image_size / config.patch;
+        if table_side > u32::MAX as usize {
+            return inconsistent(format!(
+                "vision.image_size {image_size} and vision.patch_size {} give a position \
+                 table side of {table_side}, more than a 32-bit count",
+                config.patch
+            ));
+        }
+        let config = Self { table_side, ..config };
+        let table_values = config.table_values().ok_or_else(|| Error::Inconsistent {
+            what: format!(
+                "the position table of {table_side} x {table_side} rows of {} values overflows",
+                config.n_embd
+            ),
+        })?;
+        if table_values.checked_mul(4).is_none() {
+            return inconsistent(format!(
+                "the position table of {table_side} x {table_side} rows of {} values overflows \
+                 its byte size",
+                config.n_embd
+            ));
+        }
+        Ok(config)
     }
 }
 

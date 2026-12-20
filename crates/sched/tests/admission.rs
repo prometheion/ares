@@ -390,6 +390,7 @@ fn run(
                 prompt_cells: prompt,
                 cached_cells: cached * PER_PAGE,
                 idle_cached_pages: idle,
+                idle_cached_tail: false,
                 max_new_tokens: max_new,
                 priority,
             };
@@ -412,11 +413,11 @@ fn run(
             match r.phase {
                 Phase::Waiting => {
                     let (cached, idle) = world.cached(r);
-                    a.refresh(SeqId(*seq), cached * PER_PAGE, idle);
+                    a.refresh(SeqId(*seq), cached * PER_PAGE, idle, false);
                 }
                 Phase::Spilled => {
                     let (rows, idle) = world.recompute(r);
-                    a.set_recompute(SeqId(*seq), rows, idle);
+                    a.set_recompute(SeqId(*seq), rows, idle, false);
                 }
                 Phase::Running => {}
             }

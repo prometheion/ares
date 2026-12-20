@@ -408,20 +408,25 @@ impl TokenTable {
         if layers == 0 || width == 0 || n_experts == 0 || n_experts >= usize::from(NO_EXPERT) {
             return Err(TableError::Shape);
         }
-        let slots = layers * width;
-        let entry_bytes = 8 + slots * 3;
-        let expected = HEADER + entries * entry_bytes;
+        let slots = layers.checked_mul(width).ok_or(TableError::Shape)?;
+        let entry_bytes =
+            slots.checked_mul(3).and_then(|n| n.checked_add(8)).ok_or(TableError::Shape)?;
+        let expected = entries
+            .checked_mul(entry_bytes)
+            .and_then(|n| n.checked_add(HEADER))
+            .ok_or(TableError::Shape)?;
         if bytes.len() != expected {
             return Err(TableError::Length { expected, found: bytes.len() });
         }
+        let total = entries.checked_mul(slots).ok_or(TableError::Shape)?;
 
         let mut table = Self {
             layers,
             width,
             n_experts,
             keys: Vec::with_capacity(entries),
-            experts: Vec::with_capacity(entries * slots),
-            shares: Vec::with_capacity(entries * slots),
+            experts: Vec::with_capacity(total),
+            shares: Vec::with_capacity(total),
         };
         for (at, entry) in bytes[HEADER..].chunks_exact(entry_bytes).enumerate() {
             let key = u64::from_le_bytes(entry[..8].try_into().expect("8 bytes"));
@@ -459,7 +464,8 @@ pub enum TableError {
     NotATable,
     /// A version this code does not read.
     Version(u16),
-    /// A header with no layers, no width, or numbers of experts that cannot be.
+    /// A header with no layers, no width, numbers of experts that cannot be, or
+    /// a table size that overflows.
     Shape,
     /// The length is not that of the header's entries.
     Length { expected: usize, found: usize },
@@ -668,5 +674,18 @@ mod tests {
             }),
             TableError::BadEntry { entry: 0 }
         );
+    }
+
+    #[test]
+    fn header_arithmetic_that_overflows_is_refused_before_allocating() {
+        let mut header = Vec::new();
+        header.extend_from_slice(b"ARTT");
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&43692u16.to_le_bytes());
+        header.extend_from_slice(&65534u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&(1u32 << 31).to_le_bytes());
+        assert_eq!(header.len(), HEADER);
+        assert_eq!(TokenTable::from_bytes(&header), Err(TableError::Shape));
     }
 }

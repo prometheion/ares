@@ -876,6 +876,15 @@ impl Cache {
                             ssd.unqueue(Kind::State, out.hash);
                             ssd.free_states.push(parts);
                             ssd.counters.states_skipped += 1;
+                            if let Some(ram) = &mut self.in_ram {
+                                ram.update(out.hash, |entry| {
+                                    if let Some(held) = &mut entry.checkpoint
+                                        && held.place == out.place
+                                    {
+                                        held.stored = false;
+                                    }
+                                });
+                            }
                         }
                     }
                 }

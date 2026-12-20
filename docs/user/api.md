@@ -110,7 +110,8 @@ image is read at the size the model's vision tower takes), and `index` of a
 call (its place in a stream). Refused by name: other members of a message
 (`audio`, `refusal`, `function_call`, `reasoning_details`, ...), of a part, a
 call (`extra_content`, calls that are not of a function) or a tool
-(`defer_loading`).
+(`defer_loading`), names of tools given twice, and more than 128 tools or 1 MiB
+of tool JSON in one request.
 
 Also refused: `best_of` other than 1, `echo: true`, `suffix`, the legacy
 `functions` and `function_call`, a cut of the prompt to its last tokens
@@ -375,7 +376,8 @@ Images need `--mmproj`; without it they are refused.
 JPEG, PNG, GIF (its first frame), WebP and BMP are read; an alpha channel is
 dropped, and no EXIF orientation or color profile is applied, as in llama.cpp.
 An image has at most 16384 pixels a side and 64 megapixels, within the 64 MiB of
-a body. Remote URLs are not fetched. One image becomes at most
+a body; one request carries at most 64 images and 256 MiB of decoded RGB pixels
+together. Remote URLs are not fetched. One image becomes at most
 `--image-max-tokens` tokens; a larger one is shrunk.
 
 ## Documents
@@ -408,9 +410,12 @@ What is read:
   byte order mark is dropped.
 - **A PDF.** The text of its pages, in the order of the pages with a blank line between pages, as the
   file's text operators place it: lines and words are as the file has them, and tables and columns are
-  not laid out again. A PDF is known by its media type (`application/pdf`) or its first bytes
-  (`%PDF-`), never by its name (text that carries a `.pdf` name is read as text). Pictures in a PDF are
-  not read.
+  not laid out again. A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its
+  page content and font streams may inflate to at most 16 MiB together; one request's PDFs give
+  at most 16 MiB of text and inflate at most 64 MiB together, and each stream loaded from the
+  object and cross-reference data may inflate up to 16 MiB. A PDF is known by its media type
+  (`application/pdf`) or its first bytes (`%PDF-`), never by its name (text that carries a `.pdf`
+  name is read as text). Pictures in a PDF are not read.
 
 Refused with a 400 that names the part:
 
@@ -511,8 +516,8 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 | --- | --- |
 | `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning" or "uploading", "bytes_done", "bytes_total"}`, the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
 | `/props` | `model`, `build_info` (what the binary is, as `ares --version` prints it), `loaded`, `context_length`, `default_generation_settings` (`params`, `n_ctx`), `chat_template`, `chat_template_caps` (tools, reasoning, effort, `enable_thinking`, thinks by default), `reasoning` (its tags), `modalities` (`vision` true when the model was loaded with `--mmproj`, or its preset names one; `audio` false), `drafters` (Ares' own: `active`, the drafters the model drafts with, and `left_out`, each with `name`, `why` and `named`, true where `--drafters` named it); a model that is not loaded is described from its file without a load |
-| `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters) |
-| `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing |
+| `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters); at most 1,000,000 tokens and 16 MiB of pieces |
+| `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing; at most 1,000,000 tokens and 16 MiB of text |
 | `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); `ares_drafters_active` (the drafters the model drafts with) and `ares_drafters_left_out` (those `--drafters` names that the load left out, with why in `/props`); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, Flash-Next's experts, and the pieces of steps that ran as CUDA graphs (`ares_graph_pieces_total`, `ares_graph_instances_total`, `ares_graph_failures_total`); the copies in VRAM of the blocks of K and V beyond VRAM, where the load keeps them (CUDA): `ares_far_block_reads_total` (the blocks the rows of steps read, a block counted for every row that reads it) of which `ares_far_block_hits_total` were read from a copy, `ares_far_block_copies_total` copied over the link and `ares_far_block_in_place_total` read over the link for want of a slot, and `ares_far_block_short_total` (the steps of a layer that had more misses than slots); `ares_requests_waiting` (the requests in line for a sequence now); `ares_thinking_tokens_total` (generated tokens that were thinking, over the replies that ended); `ares_unread_tool_calls_total` (the tool calls the model wrote that could not be read as calls and stayed text); `ares_vram_bytes{device="N"}` (what the model took of each device when its load ended), `ares_ram_bytes` (page-locked RAM its engine holds now: the prompt cache's pages, the checkpoints of recurrent state and the tier of experts) and `ares_ram_limit_bytes` (its share of `--ram`), `ares_process_resident_bytes{kind="anonymous"|"file"|"shared"}` and `ares_process_swapped_bytes` (what the whole process holds in RAM by kind, Linux: its own memory, the pages of the model's files it maps, which the kernel drops when it needs the memory and `--ram` does not count, and shared memory; and its own memory in swap), `ares_expert_total_experts` (the experts the model has, beside `ares_expert_vram_experts` and `ares_expert_ram_experts`, and `ares_expert_outside_experts`: those neither holds, whose picks read the drive) and `ares_last_load_seconds`. It is answered while a long step runs, from the statistics the engine kept when the step began and at every second of it (at most a second old, and never behind a figure it gave before), not after the step |
 | `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
 

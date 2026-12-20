@@ -49,7 +49,11 @@ jobs:
     name: ${{ matrix.task }}
     runs-on: ubuntu-24.04
     container:
-      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
+      # Docker Hub's anonymous pulls from GitHub-hosted runners fail with
+      # "unauthorized" or "toomanyrequests"; Google's pull-through mirror serves the same image
+      # (nvidia/cuda:13.0.3-devel-ubuntu24.04). Pinned by digest so a moved tag cannot change
+      # what CI builds with, and the mirror cannot serve it stale.
+      image: mirror.gcr.io/nvidia/cuda@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266
       # Docker's default seccomp profile refuses io_uring, which ares-io reads
       # the model files with; its tests open a ring.
       options: --security-opt seccomp=unconfined

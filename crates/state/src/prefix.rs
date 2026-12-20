@@ -390,6 +390,10 @@ pub struct PrefixIndex {
     leaves: BTreeSet<(Priority, u64, ChainHash)>,
     /// Pages that are being computed.
     computing: HashMap<ChainHash, Owner>,
+    /// For a hash the index holds no page of, the entries and tails it holds under it: the
+    /// first pages of texts under their roots, and pages that entered before the page they
+    /// follow, which counts them as its children when it enters (#260).
+    unattached: HashMap<ChainHash, u32>,
     /// How many entries and tails carry a checkpoint.
     pub(crate) checkpoints: usize,
     pub(crate) clock: u64,
@@ -730,15 +734,85 @@ impl PrefixIndex {
                 entry.children += 1;
                 entry.depth
             }
-            None => 0,
+            None => {
+                *self.unattached.entry(parent).or_default() += 1;
+                0
+            }
         }
     }
 
     fn detach(&mut self, parent: ChainHash) {
-        if let Some(entry) = self.entries.get_mut(&parent) {
-            entry.children -= 1;
-            if entry.children == 0 {
-                self.leaves.insert((entry.class, entry.last_used, parent));
+        match self.entries.get_mut(&parent) {
+            Some(entry) => {
+                entry.children -= 1;
+                if entry.children == 0 {
+                    self.leaves.insert((entry.class, entry.last_used, parent));
+                }
+            }
+            None => {
+                if let Some(count) = self.unattached.get_mut(&parent) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.unattached.remove(&parent);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Panics before a page is taken into the index when the caller's `parent` chain already
+    /// reaches `hash`: linking the new page to that parent would make a cycle. Chain hashes
+    /// cannot collide, so only a caller that names the links itself can do this.
+    ///
+    /// A cycle needs a page that names `hash` its parent, or `parent` to be `hash` itself.
+    /// While `hash` is not in the index such a page is counted in `unattached`, so only then
+    /// does it walk the parent links: a walk on every insert would cost the depth of the
+    /// chain each time, the square of it for a long prompt.
+    fn refuse_cycle(&self, parent: ChainHash, hash: ChainHash) {
+        if parent != hash && !self.unattached.contains_key(&hash) {
+            return;
+        }
+        let mut at = parent;
+        let mut seen = std::collections::HashSet::new();
+        while at != hash {
+            if !seen.insert(at) {
+                return;
+            }
+            match self.entries.get(&at) {
+                Some(entry) => at = entry.parent,
+                None => return,
+            }
+        }
+        panic!("a page cannot follow itself: {hash:?} lies under itself in the parent links");
+    }
+
+    /// The entry `hash`, which has just entered, takes the entries and tails that entered
+    /// under it before it as its children, and the depths of the entries below it count from
+    /// its own (#260). A run from the drive or from RAM enters in order and ends at a page
+    /// whose parent has left the index; this keeps the index whole for any caller.
+    fn adopt(&mut self, hash: ChainHash) {
+        let Some(children) = self.unattached.remove(&hash) else { return };
+        let entry = self.entries.get_mut(&hash).expect("the entry has just entered");
+        entry.children = children;
+        self.leaves.remove(&(entry.class, entry.last_used, hash));
+        let depth = entry.depth;
+        // Down the tree: rare, so one look at every entry, then at its descendants alone.
+        let mut below: HashMap<ChainHash, Vec<ChainHash>> = HashMap::new();
+        for (&child, entry) in &self.entries {
+            below.entry(entry.parent).or_default().push(child);
+        }
+        let mut level = vec![(hash, depth)];
+        let mut seen = std::collections::HashSet::from([hash]);
+        while let Some((parent, depth)) = level.pop() {
+            let Some(kids) = below.get(&parent) else { continue };
+            for &child in kids {
+                assert!(
+                    seen.insert(child),
+                    "a page cannot follow itself: {child:?} lies under itself in the parent links"
+                );
+                let entry = self.entries.get_mut(&child).expect("a child is in the entries");
+                entry.depth = depth + 1;
+                level.push((child, entry.depth));
             }
         }
     }
@@ -753,6 +827,12 @@ impl PrefixIndex {
     /// This is the plain form for a caller that names pages itself. A
     /// sequence that runs publishes through [`PrefixIndex::publish`], which
     /// also drops the sequence's own copy of a page that is cached already.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the caller names a page its own ancestor (the new page's `parent`
+    /// reaches `hash` through the pages that follow it): chain hashes cannot collide, so
+    /// only a caller that makes the links itself can do that.
     pub fn insert(
         &mut self,
         pool: &mut PagePool,
@@ -786,6 +866,7 @@ impl PrefixIndex {
             self.touch(hash);
             return Some(known);
         }
+        self.refuse_cycle(parent, hash);
         pool.retain(page);
         pool.set_cached(page, true);
         self.computing.remove(&hash);
@@ -807,6 +888,7 @@ impl PrefixIndex {
             },
         );
         self.leaves.insert((class, self.clock, hash));
+        self.adopt(hash);
         // The text went on past the tails that this page begins with.
         if let Some(tails) = self.tails.get_mut(&parent) {
             for tail in tails.iter_mut().filter(|tail| tokens.starts_with(&tail.tokens)) {
@@ -1244,6 +1326,7 @@ impl PrefixIndex {
     pub fn clear(&mut self, pool: &mut PagePool) -> Vec<CheckpointId> {
         self.leaves.clear();
         self.tail_prior.clear();
+        self.unattached.clear();
         self.checkpoints = 0;
         let mut checkpoints = Vec::new();
         for (_, entry) in self.entries.drain() {
@@ -1972,5 +2055,92 @@ mod tests {
         assert_eq!(index.evictable(&pool), 2);
         index.clear(&mut pool);
         assert_eq!(pool.free_pages(), 32);
+    }
+
+    /// #260: a page that enters the index after a page or a tail that follows it (a run from
+    /// the drive or from RAM whose page before had left the index and came back later) counts
+    /// them as its children, and the depths below it count from its own. Until 2026-12-16 it
+    /// counted none: it was a leaf that could go while its followers lived, the follower that
+    /// went first took its count below zero ("attempt to subtract with overflow" in `detach`,
+    /// a wrap in a release build that kept the page for good), and the follower's depth stayed
+    /// that of a first page, above its parent's (the subtraction of `checkpoint_nodes`).
+    #[test]
+    fn a_page_that_enters_after_its_followers_counts_them_and_their_depths() {
+        let mut pool = PagePool::new(8, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"late");
+        let first = root.extend(&[1, 2, 3, 4]);
+        let second = first.extend(&[5, 6, 7, 8]);
+        let third = second.extend(&[9, 10, 11, 12]);
+        let fourth = third.extend(&[13, 14, 15, 16]);
+        // The index holds each page alone, as one from the drive.
+        let put = |index: &mut PrefixIndex, pool: &mut PagePool, parent, hash| {
+            let page = pool.alloc().unwrap();
+            assert!(index.insert(pool, parent, hash, page));
+            pool.release(page);
+        };
+        // The third and fourth pages and a tail after the second come before the second.
+        put(&mut index, &mut pool, second, third);
+        put(&mut index, &mut pool, third, fourth);
+        let tail = pool.alloc().unwrap();
+        assert!(index.insert_tail(&mut pool, second, &[5, 6], tail, Priority::NORMAL).is_none());
+        pool.release(tail);
+        put(&mut index, &mut pool, root, first);
+        put(&mut index, &mut pool, first, second);
+        let depth = |index: &PrefixIndex, hash| index.page(hash).map(|(_, _, depth)| depth);
+        assert_eq!(depth(&index, second), Some(2));
+        assert_eq!(depth(&index, third), Some(3), "the third page counts from the second");
+        assert_eq!(depth(&index, fourth), Some(4));
+        // Only leaves go: the fourth page, the tail, then each page above them.
+        let mut gone = Vec::new();
+        while let Some(evicted) = index.evict(&mut pool) {
+            gone.push(evicted.hash);
+        }
+        assert_eq!(gone.len(), 5, "every page and the tail went");
+        let at = |hash| gone.iter().position(|h| *h == hash).unwrap();
+        assert!(at(fourth) < at(third) && at(third) < at(second) && at(second) < at(first));
+        assert!(at(PrefixIndex::tail_hash(second, &[5, 6])) < at(second));
+        assert_eq!(pool.free_pages(), 8);
+    }
+
+    /// #260: a caller that names a page its own ancestor would make the walk of `adopt` go
+    /// round for ever and overflow the depths; the visited set stops at the second visit.
+    #[test]
+    #[should_panic(expected = "a page cannot follow itself")]
+    fn a_page_that_enters_under_one_of_its_followers_is_refused() {
+        let mut pool = PagePool::new(4, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"cycle");
+        let first = root.extend(&[1, 2, 3, 4]);
+        let second = first.extend(&[5, 6, 7, 8]);
+        let put = |index: &mut PrefixIndex, pool: &mut PagePool, parent, hash| {
+            let page = pool.alloc().unwrap();
+            assert!(index.insert(pool, parent, hash, page));
+            pool.release(page);
+        };
+        // The first page enters before the second it follows; then the second names the
+        // first as its parent, and the two make a loop through `adopt`.
+        put(&mut index, &mut pool, second, first);
+        put(&mut index, &mut pool, first, second);
+    }
+
+    /// A page named its own parent is refused too, though nothing waits under it yet, and
+    /// before the index or the pool take it: the check runs on every insert only for that,
+    /// and walks the parent links only when a page waits under the one that enters.
+    #[test]
+    fn a_page_named_its_own_parent_is_refused_before_it_enters() {
+        let mut pool = PagePool::new(4, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"own parent");
+        let first = root.extend(&[1, 2, 3, 4]);
+        let page = pool.alloc().unwrap();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index.insert(&mut pool, first, first, page)
+        }));
+        assert!(refused.is_err(), "a page that follows itself entered");
+        assert_eq!(index.len(), 0);
+        assert!(index.page(first).is_none());
+        pool.release(page);
+        assert_eq!(pool.free_pages(), 4, "the pool kept no reference for the refused page");
     }
 }

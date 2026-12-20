@@ -252,3 +252,33 @@ lanes, so 10G.
   requests answered). Fixed afterwards in the conductor (`make_places_room`): the tier gives past
   its allowance what the places lack, else the request that restores ends with 507 and the model
   serves on. Not rerun on the GPU.
+
+## The replay that stuck on the tier's weighing, 2026-12-16 (#361, #374)
+
+The 35B (UD-Q4_K_XL), `tools/agent-replay.py` with 50 turns. The before logs are from earlier main
+builds, not from 31ab5843: two cards tensor at `--ram 12G --context 131072 --parallel 1` on
+fc3b54d5 (`/var/tmp/ares-nsplit/runs/main-tensor-2.log`) stuck in request 6, the watchdog ended it
+after 90 s in one step and the request ended with 503; one card with DFlash2 at `--ram 8G
+--context 98304 --parallel 1` on 798a51ae (`/var/tmp/ares-drafter/ab/results/r35-A-1`, and r35-B-1
+with `--draft-device 1`) stuck in one step for 600 s and ended with 503. On the branch 17140cc7
+the root cause was a re-entry of the feed lock on the device thread in the tier's weighing
+(`Flow::finish` called `PinnedRam::set_experts_worth` under the lock, whose hook took the lock
+again). The same replay passes, all 50 turns, exit 0:
+
+| Run | Settings | Ready | Turns wall | Prompt | Cached tokens | Last prompt | Load start / end |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| fix-r2 | 2 cards tensor, `--ram 12G --context 131072 --parallel 1`, GDB=1 | 44.1 s | 251.97 s | 202.2 s | 1,796,732 | 75,976 | 12.42 / 15.64 |
+| fix-r2p4 | 2 cards tensor, same, `--parallel 4` | 52.9 s | 199.15 s | 150.3 s | 1,796,021 | 76,101 | 5.19 / 5.06 |
+| fix-r1b | 1 card, DFlash2, `--ram 8G --context 98304 --parallel 1 --draft-device head` | 49.3 s | 1189.2 s | 959.3 s | 1,791,756 | 75,838 | 13.85 / 7.57 |
+
+`GDB=1` in `fix-r2` marks the server run under `gdb`; when the replay stood still its harness
+interrupted the server and gdb printed every thread's stack. The other two runs ran the server
+directly (`GDB=0`). `fix-r1b` ran beside the lane's host checks in its first half (load up to 16)
+and read 154 MB of prompt-cache pages back from the SSD; the two-card runs read none.
+`--draft-device head` is where
+the first load's own measurement leaves the drafter on this setup and skips its 409 s trial. The
+new GPU test `qwen4exp_runtime::the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram`
+hangs on main after the weighing line and passed in 1.14 s on the branch; the existing RAM-tier
+test passed in 0.67 s and `ares-runtime --test gpu` passed all 13 tests in 14.5 s. The host tests
+for #357 and #260 fail before their fixes: the paused probe test reports the overrun notes, and
+without `adopt` the page depth is 1 instead of 3 and the checkpoint saves 0 rows instead of 4.

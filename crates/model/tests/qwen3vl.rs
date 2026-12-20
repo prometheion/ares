@@ -271,6 +271,65 @@ fn the_configuration_is_read_and_strict() {
 }
 
 #[test]
+fn a_position_table_that_overflows_is_refused() {
+    let metadata = |image_size: u64, patch: u64, block_count: u64| {
+        GgufBuilder::new()
+            .str("general.architecture", "clip")
+            .str("clip.projector_type", "qwen3vl_merger")
+            .bool("clip.use_gelu", true)
+            .bool("clip.has_vision_encoder", true)
+            .u64("clip.vision.projection_dim", 6)
+            .u64("clip.vision.image_size", image_size)
+            .u64("clip.vision.patch_size", patch)
+            .u64("clip.vision.embedding_length", 8)
+            .u64("clip.vision.feed_forward_length", 12)
+            .u64("clip.vision.block_count", block_count)
+            .u64("clip.vision.attention.head_count", 2)
+            .f32("clip.vision.attention.layer_norm_epsilon", 1e-6)
+            .f32_array("clip.vision.image_mean", &[0.5, 0.4, 0.3])
+            .f32_array("clip.vision.image_std", &[0.5, 0.25, 0.2])
+            .u64("clip.vision.spatial_merge_size", 2)
+    };
+    let refused = |image_size: u64, patch: u64, block_count: u64| {
+        let dir = TempDir::new("qwen3vl-size");
+        let gguf =
+            Gguf::open(dir.file("mmproj.gguf", &metadata(image_size, patch, block_count).build()))
+                .unwrap();
+        Config::from_gguf(&gguf).unwrap_err()
+    };
+    // Zero is already refused as a count, before the table is made.
+    let e = refused(8, 0, 2);
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "clip.vision.patch_size"),
+        "{e}"
+    );
+    // A side that does not fit 32 bits.
+    let e = refused((u64::from(u32::MAX) + 1) * 8, 8, 2);
+    assert!(
+        matches!(&e, Error::Inconsistent { what } if what.contains("position table side")),
+        "{e}"
+    );
+    // A side that fits 32 bits whose row values overflow a usize.
+    let e = refused(u64::from(u32::MAX), 1, 2);
+    assert!(
+        matches!(&e, Error::Inconsistent { what } if what.contains("rows of 8 values overflows")),
+        "{e}"
+    );
+    // A table whose values fit but whose byte size overflows a usize.
+    let e = refused(1 << 30, 1, 2);
+    assert!(
+        matches!(&e, Error::Inconsistent { what } if what.contains("overflows its byte size")),
+        "{e}"
+    );
+    // The block count is bounded like the other architectures.
+    let e = refused(8, 2, 4097);
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "clip.vision.block_count"),
+        "{e}"
+    );
+}
+
+#[test]
 fn an_image_that_is_not_made_of_merged_patches_is_refused() {
     with_small(&small(), |c, w| {
         let reference = Reference::new(c, w);

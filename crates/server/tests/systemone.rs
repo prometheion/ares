@@ -384,6 +384,18 @@ async fn a_repeated_question_or_option_keeps_its_last_value_as_python_reads_it()
 }
 
 #[tokio::test]
+async fn extra_members_do_not_make_the_request_reader_quadratic() {
+    let mut body = String::from("{");
+    for i in 0..20_000 {
+        body.push_str(&format!("\"k{i}\":{i},"));
+    }
+    body.push_str("\"questions\":{\"q\":{\"type\":\"noul\"}}}");
+    let request = received(&body).await;
+    assert_eq!(request.questions.len(), 1);
+    assert_eq!(request.questions[0].id, "q");
+}
+
+#[tokio::test]
 async fn the_model_is_named_or_is_the_one_served() {
     // Named: it goes to the engine as it is.
     let two = vec![

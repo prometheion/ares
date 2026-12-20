@@ -1147,6 +1147,23 @@ fn a_paused_step_runs_again_until_its_rows_are_done() {
     e.consistent();
 }
 
+/// The steps that measure what a step costs, at the start, run to their end where the model
+/// pauses them, and the first request answers as without them (#357: a probe of 16 rows of the
+/// 35B that read K and V beyond VRAM was a pass the model paused after its first piece, and the
+/// first request's prompt found it paused in its slot and ended with 500).
+#[test]
+fn the_steps_that_measure_run_to_their_end_where_the_model_pauses_them() {
+    let mut rng = Rng(15);
+    let prompt = rng.prompt(200);
+    let shape = |c: &mut SyntheticConfig| c.own_rows = 64;
+    let model = model(Some(CHECKPOINT), shape);
+    let config = RuntimeConfig { warm_up: true, warm_up_prices: true, ..paused_config() };
+    let e = engine_with(&model, config, |host| host.with_pauses(16, 4));
+    let first = e.ask(&prompt, 20);
+    assert_eq!(first.run.text, fresh_run(shape, &prompt, 20).text, "as without pauses");
+    e.consistent();
+}
+
 /// The steps an executor ran: per step, the slot and the rows of each of its segments.
 type Steps = Vec<Vec<(u32, u32)>>;
 
@@ -1562,6 +1579,45 @@ fn a_cancelled_request_gives_its_paused_step_up() {
     // before its paused step.
     let again = e.ask(&long, 20);
     assert_eq!(again.run.text, fresh_run(shape, &long, 20).text);
+    e.consistent();
+}
+
+/// The owner measures after a request whose step was paused ended: the first step that
+/// measures gives the paused step up, and the record that said so stays the only one. The
+/// steps of the next request give nothing up.
+#[test]
+fn the_steps_that_measure_give_up_a_paused_step_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rng = Rng(16);
+    let long = rng.prompt(240);
+    let shape = |c: &mut SyntheticConfig| c.own_rows = 16;
+    let model = model(Some(CHECKPOINT), shape);
+    let measured = Arc::new(AtomicBool::new(false));
+    let gave_up_after = Arc::new(AtomicBool::new(false));
+    let (after, gave) = (measured.clone(), gave_up_after.clone());
+    let e = engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 1000).with_delay(Duration::from_millis(1)).with_observer(move |view| {
+            if after.load(Ordering::SeqCst) && view.gives_up_paused() {
+                gave.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    let handle = start(&e.rt, request(&long, Some(20))).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while e.snapshot().counters.steps_paused < 3 {
+        assert!(Instant::now() < deadline, "the step never paused");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    e.rt.cancel(handle.id);
+    assert_eq!(handle.finish().finish, ares_api::FinishReason::Cancelled);
+    e.rt.measure_prices().expect("the steps that measure run");
+    measured.store(true, Ordering::SeqCst);
+    let again = e.ask(&long, 20);
+    assert_eq!(again.run.text, fresh_run(shape, &long, 20).text);
+    assert!(
+        !gave_up_after.load(Ordering::SeqCst),
+        "a step after the measurement gave up a paused step that the measurement gave up"
+    );
     e.consistent();
 }
 

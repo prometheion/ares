@@ -136,7 +136,9 @@ An image goes from a request to the rows of a step through five places, each wit
 
 - JPEG, PNG, GIF (first frame), WebP and BMP become 8-bit RGB, alpha dropped and no EXIF
   orientation applied, as llama.cpp's `stb_image` does. At most 16384 pixels a side and 64
-  megapixels, read from the header before anything is decoded.
+  megapixels, read from the header before anything is decoded. A request takes at most 64
+  images and 256 MiB of decoded RGB pixels together, including the decoder's own pixels and the
+  RGB copy while it is converted; an image past the budget is refused by name.
 - A remote URL is refused with a 400 that says to send the image itself; fetching is not to be
   built.
 - The Messages and Responses routes turn their images into chat parts, so one parser reads all.

@@ -25,7 +25,7 @@
 //! next step reaches the layer that reads them.
 
 use std::ops::Deref;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
@@ -39,10 +39,10 @@ use ares_runtime::expert_store::{
 
 use super::Error;
 use super::feed::{
-    Feed, Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, places, price_in_ram,
+    Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, places, price_in_ram,
     reader_block,
 };
-use super::flow::{Flow, Routing, Turn, wide_layer};
+use super::flow::{FeedGuard, Flow, Routing, Turn, wide_layer};
 use super::misses::WideStats;
 use super::ngram::NgramFeed;
 use super::open::{self, PartReport};
@@ -267,7 +267,7 @@ fn upload_time<B: MixtureGpu>(device: &B::Device, bytes: u64) -> Result<Duration
 
 /// The expert store of a session, held while it is looked at: no step runs
 /// meanwhile.
-pub struct StoreRef<'a, B: MixtureGpu = Cuda>(MutexGuard<'a, Feed<B>>);
+pub struct StoreRef<'a, B: MixtureGpu = Cuda>(FeedGuard<'a, B>);
 
 impl<B: MixtureGpu> std::fmt::Debug for StoreRef<'_, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

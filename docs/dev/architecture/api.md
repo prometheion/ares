@@ -334,7 +334,9 @@ prompt through the template, with the model's settings and the request's thinkin
 `/v1/chat/completions/input_tokens` counts them). `with_pieces` adds each token's text: a string
 where its bytes are whole characters, else the bytes (llama.cpp's shape).
 
-**`POST /detokenize`** takes `tokens` and gives the text they write in a reply.
+**`POST /detokenize`** takes `tokens` and gives the text they write in a reply. Both routes
+serve at most 1,000,000 tokens and 16 MiB of text or pieces in one request, and refuse more
+with a 400.
 
 - A control token (`<|im_end|>`) writes nothing in either, as in a reply; llama-server writes its
   text.
@@ -390,6 +392,8 @@ reader of the wire.
 
 A chat request may bring `tools`. The template writes them into the prompt, and the model calls
 one by writing the call into its reply in the form the template uses for earlier turns' calls.
+A request holds at most 128 tools and 1 MiB of tool JSON, and tool names are checked for
+duplicates in linear time; a request past either limit or with a repeated name is refused.
 
 **The format is read off the template** (`ToolFormat::detect` in `ares-tokenizer`): it renders an
 assistant message calling made-up tools with made-up arguments, takes the texts between names,

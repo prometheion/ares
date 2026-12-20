@@ -272,6 +272,25 @@ fn values_that_do_not_describe_a_model_are_refused() {
 }
 
 #[test]
+fn a_block_count_or_context_length_that_cannot_be_served_is_refused() {
+    let synth = Synth::new(Spec::default());
+    let refused = |key: &'static str, value: u64| {
+        let dir = TempDir::new("bounds");
+        let b = synth.metadata(Some(key)).u64(&format!("qwen35.{key}"), value);
+        let gguf = Gguf::open(dir.file("m.gguf", &b.build())).unwrap();
+        Config::from_gguf(&gguf).unwrap_err()
+    };
+    // 4097 is one past the architectural bound of 4096.
+    for (key, value) in [("block_count", 4097u64), ("context_length", 1u64 << 32)] {
+        let e = refused(key, value);
+        assert!(
+            matches!(&e, Error::File(FileError::BadKey { key: k, .. }) if *k == format!("qwen35.{key}")),
+            "{key}: {e}"
+        );
+    }
+}
+
+#[test]
 fn a_tensor_with_other_dimensions_is_named() {
     let mut synth = Synth::new(Spec::default());
     let t = synth.tensors.iter_mut().find(|t| t.name == "blk.2.ffn_up.weight").unwrap();

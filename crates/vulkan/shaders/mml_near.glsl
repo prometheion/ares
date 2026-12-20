@@ -83,7 +83,11 @@ shared float part[KS * 32 * 8 * NB];
 void main() {
     const uint n_wt = (pc.n_out + MT - 1) / MT;
     const uint n_bt = (pc.n_rows + NT - 1) / NT;
-    const uint id = uint(ares_group());
+    const uint64_t group = ares_group();
+    if (group >= uint64_t(n_wt) * uint64_t(n_bt)) {
+        return;
+    }
+    const uint id = uint(group);
     const uint g_all = pc.group * n_wt;
     const uint gi = id / g_all;
     const uint g_eff = min(pc.group, n_bt - gi * pc.group);

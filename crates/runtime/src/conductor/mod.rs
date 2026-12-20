@@ -145,6 +145,8 @@ mod images;
 mod lifecycle;
 mod measure;
 mod progress;
+#[cfg(test)]
+mod regression;
 mod room;
 mod step_record;
 mod worth;
@@ -1339,10 +1341,15 @@ impl Conductor {
             if a.ran {
                 // It gave way and comes back: the rows the cache does not hold.
                 let rows = probe.resume.compute.end.saturating_sub(probe.resume.compute.start);
-                self.admission.set_recompute(a.seq, rows as u32, probe.idle);
+                self.admission.set_recompute(a.seq, rows as u32, probe.idle_full, probe.idle_tail);
                 continue;
             }
-            self.admission.refresh(a.seq, probe.resume.cached_cells as u32, probe.idle);
+            self.admission.refresh(
+                a.seq,
+                probe.resume.cached_cells as u32,
+                probe.idle_full,
+                probe.idle_tail,
+            );
             a.waits_for = probe.found.computing.map(|(hash, _)| hash);
             if a.waits_for.is_some() {
                 self.admission.hold(a.seq);
@@ -1533,6 +1540,7 @@ impl Conductor {
     /// into a page others read writes into a copy.
     fn grow_parts(&mut self, outcome: &Outcome) {
         let mut kept = 0;
+        let mut retired = false;
         for i in 0..self.parts.len() {
             let mut part = self.parts[i];
             // A sequence that gave way or ended has no part in the step, and
@@ -1580,10 +1588,17 @@ impl Conductor {
                         "the page pool ran out under a granted claim: {error}"
                     ))));
                     self.retire(part.slot, FinishReason::Cancelled);
+                    retired = true;
                 }
             }
         }
         self.parts.truncate(kept);
+        // Retiring a decision's part ends the decision and retires its
+        // siblings, which may include parts kept above; drop them before
+        // reserving places for a step that will not run them.
+        if retired {
+            self.prune_retired_parts();
+        }
     }
 
     /// The limits of the step's plan for `turn`, with a step paused or not, a piece of

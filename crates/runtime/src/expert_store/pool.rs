@@ -215,6 +215,25 @@ pub struct Held {
     pub floor: u64,
 }
 
+impl Held {
+    /// The allowance has fallen to the floor, or it holds more than it may: a line about it
+    /// says why.
+    fn pressed(&self) -> bool {
+        self.allowed <= self.floor || self.held > self.allowed
+    }
+}
+
+/// Who holds the RAM limit of a model's tier ([`PoolSeat::name_ram_holders`]), asked only for
+/// a line of the log.
+#[derive(Clone)]
+struct RamHolders(Arc<dyn Fn() -> Option<String> + Send + Sync>);
+
+impl std::fmt::Debug for RamHolders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RamHolders")
+    }
+}
+
 #[derive(Debug)]
 struct Member {
     id: u64,
@@ -227,6 +246,7 @@ struct Member {
     held: Vec<(Place, Held)>,
     /// When the log last named it, and what it was allowed then.
     logged: Option<(Instant, Vec<(Place, u64)>)>,
+    ram_holders: Option<RamHolders>,
 }
 
 impl Member {
@@ -301,6 +321,7 @@ impl ExpertPool {
                 worth: Vec::new(),
                 held: Vec::new(),
                 logged: None,
+                ram_holders: None,
             });
             id
         };
@@ -443,6 +464,16 @@ impl PoolSeat {
         self.with(|m, _| m.classes = classes);
     }
 
+    /// `who` says who holds the RAM limit of the model's tier ([`PinnedRam::who_holds`]): a
+    /// line of the log asks it, outside the pool's lock, when the tier's allowance in RAM has
+    /// fallen to its floor or the tier holds more than it may (#361). Only a line asks, so a
+    /// look of the machine formats nothing.
+    ///
+    /// [`PinnedRam::who_holds`]: crate::PinnedRam::who_holds
+    pub fn name_ram_holders(&self, who: impl Fn() -> Option<String> + Send + Sync + 'static) {
+        self.with(|m, _| m.ram_holders = Some(RamHolders(Arc::new(who))));
+    }
+
     /// A watch saw what the model holds in `place` and decided what it may hold: the pool
     /// keeps it, and says in the log when a model's allowance moved much since it last did.
     pub fn saw(&self, place: Place, held: Held) {
@@ -489,24 +520,29 @@ impl PoolSeat {
         let shares = self.pool.heat_shares();
         let share = shares.iter().find(|(n, _)| n == name).map_or(0.0, |(_, s)| *s);
         let many = shares.len() > 1;
-        let places = self
-            .with(|m, _| {
-                let mut held = m.held.clone();
-                held.sort_by_key(|(p, _)| *p);
-                held.iter()
-                    .map(|(p, h)| {
-                        format!(
-                            "{p} {} of {} (may hold {}, its hot set {})",
-                            Bytes(h.held),
-                            Bytes(h.most),
-                            Bytes(h.allowed),
-                            Bytes(h.floor)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+        let (mut held, holders) =
+            self.with(|m, _| (m.held.clone(), m.ram_holders.clone())).unwrap_or_default();
+        held.sort_by_key(|(p, _)| *p);
+        // Asked outside the pool's lock: it takes the RAM books' lock.
+        let pressed = held.iter().any(|(p, h)| *p == Place::Ram && h.pressed());
+        let who = holders.filter(|_| pressed).and_then(|holders| (holders.0)());
+        let places = held
+            .iter()
+            .map(|(p, h)| {
+                let why = match &who {
+                    Some(who) if *p == Place::Ram => format!("; {who}"),
+                    _ => String::new(),
+                };
+                format!(
+                    "{p} {} of {} (may hold {}, its hot set {}{why})",
+                    Bytes(h.held),
+                    Bytes(h.most),
+                    Bytes(h.allowed),
+                    Bytes(h.floor)
+                )
             })
-            .unwrap_or_default();
+            .collect::<Vec<_>>()
+            .join(", ");
         if many {
             format!(
                 "expert pool: {name} holds {places}; {:.0} % of the recent steps of the pool's \
@@ -780,5 +816,54 @@ mod tests {
         drop(b);
         let lines = lines.lock().unwrap();
         assert!(lines.iter().any(|l| l.contains("b leaves; 1 model holds the pool")), "{lines:?}");
+    }
+
+    /// #361: when the tier's allowance falls to its floor (or the tier holds more than it
+    /// may), the pool's line names who holds the RAM limit, as [`PinnedRam::who_holds`]
+    /// says, so the log says why the tier is told to give memory back. Only a line asks who
+    /// holds it: a look that writes no line, or a line with room enough, formats nothing.
+    ///
+    /// [`PinnedRam::who_holds`]: crate::PinnedRam::who_holds
+    #[test]
+    fn a_model_at_its_floor_logs_who_holds_the_ram_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = ExpertPool::new();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        pool.on_log(Arc::new(move |line| sink.lock().unwrap().push(line)));
+        let who = "the limit is 100 B; the buffers hold 40 B, the tier of experts 48 B";
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seat = |name: &str| {
+            let seat =
+                pool.join(name, vec![SlotClass { place: Place::Ram, slot_bytes: 4, slots: 10 }]);
+            seat.set_floors(vec![(Place::Ram, 12)]);
+            let asked = asked.clone();
+            seat.name_ram_holders(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Some(who.to_owned())
+            });
+            seat
+        };
+        // Room enough: the line does not ask; then the floor, inside the time between two
+        // lines: no line, and nothing asked.
+        let a = seat("a");
+        a.saw(Place::Ram, Held { held: 40, most: 88, allowed: 40, floor: 12 });
+        a.saw(Place::Ram, Held { held: 48, most: 88, allowed: 12, floor: 12 });
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{:?}", lines.lock().unwrap());
+        // At the floor, a line: it names who holds the limit.
+        let b = seat("b");
+        b.saw(Place::Ram, Held { held: 48, most: 88, allowed: 12, floor: 12 });
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("b holds RAM")
+                && l.contains("may hold 12 B, its hot set 12 B")
+                && l.contains(who)),
+            "the pool line names who holds the limit at the floor: {lines:?}"
+        );
+        assert!(
+            lines.iter().filter(|l| l.contains("a holds RAM")).all(|l| !l.contains(who)),
+            "{lines:?}"
+        );
     }
 }

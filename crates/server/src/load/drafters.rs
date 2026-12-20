@@ -15,15 +15,15 @@
 //! **Whether the MTP block of a mixture pays at all** (#184, #192). A mixture's block takes VRAM
 //! that the experts' tiers would have, and its windows read experts that may be in no tier: on
 //! some devices the model is faster without it. So where the block drafts by default (no
-//! `--drafters`; a mixture by name whose table says so, `Named::mtp_by_default`), the first load
-//! with a setup (the devices, `--vram`, `--ram`, the split, the context, the sequences and the
-//! formats of K and V) measures the model's speed with the block, without it and with it again,
-//! as a server drafts ([`acceptance::speed`]). Each measurement with the block is set against the
-//! one without ([`acceptance::Speed::pays_against`]: answers surely faster, and prompts and short
-//! answers not surely slower, or by at most 5 % where the answers gain at least four times as
-//! much). Where both say it pays it drafts, where neither does it is left
-//! out, and where they disagree the drift of the machine was larger than what the block changes,
-//! and the default stands.
+//! `--drafters`; a model the table knows with `Named::mtp_by_default`, or a file of a model the
+//! table does not know that carries the block), the first load with a setup (the devices,
+//! `--vram`, `--ram`, the split, the context, the sequences and the formats of K and V) measures
+//! the model's speed with the block, without it and with it again, as a server drafts
+//! ([`acceptance::speed`]). Each measurement with the block is set against the one without
+//! ([`acceptance::Speed::pays_against`]: answers surely faster, and prompts and short answers not
+//! surely slower, or by at most 5 % where the answers gain at least four times as much). Where
+//! both say it pays it drafts, where neither does it is left out, and where they disagree the
+//! drift of the machine was larger than what the block changes, and the default stands.
 //! The verdict is kept beside the choice of the block's file, a file per setup and build
 //! (`<model>-mtp-<source>.<hash of the setup>.pays`, which names the setup); a load with another
 //! setup, or another build of Ares, measures once for it. Named, the block is used.
@@ -178,6 +178,12 @@ fn family(gguf: &Gguf) -> Option<&'static Named> {
     ares_hub::table::family(gguf.architecture()?, &data)
 }
 
+/// The table's model of a load: the one named by `--model`, else the one whose family the file
+/// `gguf` matches.
+fn named_of(options: &LoadOptions, gguf: &Gguf) -> Option<&'static Named> {
+    options.named.or_else(|| family(gguf).filter(|_| !gguf.is_hollow()))
+}
+
 /// What the log says where the MTP block that drafts (`wanted`, the model file's own or a file
 /// named) is one the model's makers have since replaced (`Named::older_mtp`): the quants of Qwen4
 /// 35B-A3B fetched before unsloth's block of 2026-12-07 (revision 85a51187, which Ares's table
@@ -187,7 +193,7 @@ fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<St
     if wanted.kind != Kind::Mtp || gguf.is_hollow() {
         return None;
     }
-    let named = options.named.or_else(|| family(gguf))?;
+    let named = named_of(options, gguf)?;
     let named_file;
     let file = match &wanted.origin {
         Origin::InModel => gguf,
@@ -204,15 +210,17 @@ fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<St
     Some(older_said(named, &wanted.title(), options.named.is_some(), false))
 }
 
-/// The model by name whose file carries an older MTP block than the table's
-/// (`Named::carries_older_block`), where its block would draft by default: the model then drafts
-/// with none unless `--drafters` asks, since the older block was measured slower than none where
-/// the new one pays. A header alone says nothing of its block.
+/// The model whose file carries an older MTP block than the table's
+/// (`Named::carries_older_block`), whether loaded by name or by a file of its family, where its
+/// block would draft by default: the model then drafts with none unless `--drafters` asks, since
+/// the older block was measured slower than none where the new one pays. A header alone says
+/// nothing of its block.
 fn older_by_default(options: &LoadOptions, gguf: &Gguf) -> Option<&'static Named> {
-    let named = options.named.filter(|named| named.mtp_by_default)?;
-    if options.drafters.is_some() || gguf.is_hollow() || Full::mtp(gguf).is_none() {
+    let named = named_of(options, gguf)?;
+    if !named.mtp_by_default || options.drafters.is_some() || gguf.is_hollow() {
         return None;
     }
+    Full::mtp(gguf)?;
     let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
     named.carries_older_block(&data).then_some(named)
 }
@@ -253,21 +261,19 @@ fn older_said(named: &Named, title: &str, by_name: bool, by_default: bool) -> St
 /// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that
 /// is no drafter at all is left to the load, which says what it is: it is in the second list.
 fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
-    // A dense model's file that carries its block drafts with it by default; a mixture's block
-    // does by name only, where the table says so, and is weighed then (`weigh_block`).
+    // A model the table knows drafts with its MTP block by default where the table says so, by
+    // name or by a file of its family; a file the table does not know drafts with the block it
+    // carries. A mixture's block by default is weighed then (`weigh_block`), and an older block
+    // is left out unless `--drafters` names it.
     let block = Full::mtp(gguf).is_some();
+    let named = named_of(options, gguf);
+    let wants_block = named.map_or(block, |named| named.mtp_by_default);
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if (options.named.is_some_and(|named| named.mtp_by_default)
-            && older_by_default(options, gguf).is_none())
-            || (block && !mixture(gguf)) =>
-        {
-            vec![Drafter::Mtp]
-        }
+        None if wants_block && older_by_default(options, gguf).is_none() => vec![Drafter::Mtp],
         None => Vec::new(),
     };
     let official = |kind: Kind| {
-        let named = options.named.or_else(|| family(gguf).filter(|_| !gguf.is_hollow()));
         let Some(named) = named else {
             return Err(refuse(match kind {
                 Kind::Mtp => {
@@ -1037,7 +1043,8 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     // options of drafting are dropped, not refused.
     let older = older_by_default(options, &gguf);
     if let Some(named) = older {
-        tracing::warn!("{}", older_said(named, "the model file's MTP block", true, true));
+        let by_name = options.named.is_some();
+        tracing::warn!("{}", older_said(named, "the model file's MTP block", by_name, true));
     }
     let (found, others) = wanted(options, &gguf)?;
     if found.is_empty() && older.is_none() {

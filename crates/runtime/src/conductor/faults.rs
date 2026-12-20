@@ -82,5 +82,7 @@ impl Conductor {
         self.release_inner(left);
         self.inner_due.retain(|(slot, _)| !gone(*slot));
         self.end_faulted(faults);
+        // Ending a decision's part retires every sibling of the decision too.
+        self.prune_retired_parts();
     }
 }

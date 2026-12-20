@@ -55,7 +55,9 @@ fn pdf(line: Option<&str>) -> Vec<u8> {
         None => vec![Operation::new("re", vec![10.into(), 10.into(), 99.into(), 99.into()])],
     };
     let content = Content { operations }.encode().unwrap();
-    let content = document.add_object(Stream::new(dictionary! {}, content));
+    let mut stream = Stream::new(dictionary! {}, content);
+    stream.compress().unwrap();
+    let content = document.add_object(stream);
     let page = document.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "Contents" => content,
     });
@@ -225,6 +227,30 @@ async fn a_pdf_is_read_on_every_route() {
          "file_data": data_url("application/pdf", &bytes)}]}]});
     let request = received(RESPONSES, &responses.to_string()).await;
     assert_eq!(prompt_of(&request), block);
+}
+
+#[tokio::test]
+async fn the_pdfs_of_one_request_share_their_text_budget() {
+    let long = "x".repeat((4 << 20) - 1024);
+    let url = data_url("application/pdf", &pdf(Some(long.as_str())));
+    let chat = json!({"model": "mock", "messages": [{"role": "user", "content":
+        (0..5).map(|_| json!({"type": "file", "file": {
+            "filename": "a.pdf", "file_data": url.clone()}})).collect::<Vec<_>>()}]});
+    let (status, param, message) = refusal(CHAT, chat).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+    assert_eq!(param, "messages[0].content[4].file", "{message}");
+    assert!(message.contains("one request") && message.contains("together"), "{message}");
+
+    // The Messages route reads a document with context while it converts the
+    // request, so its shared budget must cover that read too.
+    let messages = json!({"model": "mock", "max_tokens": 16, "messages": [{"role": "user",
+        "content": (0..5).map(|_| json!({"type": "document", "context": "before",
+            "source": {"type": "base64", "media_type": "application/pdf",
+                "data": url.strip_prefix("data:application/pdf;base64,").unwrap()}}))
+            .collect::<Vec<_>>()}]});
+    let (status, _, message) = refusal(MESSAGES, messages).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+    assert!(message.contains("one request") && message.contains("together"), "{message}");
 }
 
 #[tokio::test]

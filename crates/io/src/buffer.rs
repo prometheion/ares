@@ -77,6 +77,12 @@ impl Buffer {
         self.len == 0
     }
 
+    /// Whether this buffer owns its memory, rather than lending the
+    /// caller's.
+    pub(crate) fn is_owned(&self) -> bool {
+        self.owned.is_some()
+    }
+
     pub fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }

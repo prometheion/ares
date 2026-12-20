@@ -683,3 +683,19 @@ async fn each_completion_of_n_has_calls_with_ids_of_its_own() {
     assert!(id(0).is_string() && id(1).is_string(), "{body}");
     assert_ne!(id(0), id(1));
 }
+
+#[tokio::test]
+async fn tool_count_and_total_schema_size_are_bounded() {
+    let too_many: Vec<Value> = (0..129)
+        .map(|i| json!({"type": "function", "function": {"name": format!("f{i}")}}))
+        .collect();
+    let error = refused(&chat(json!({"tools": too_many})), qwen()).await;
+    assert_eq!(error["param"], "tools", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("at most 128 tools"), "{error}");
+
+    let huge = "x".repeat(1_100_000);
+    let big = json!([{"type": "function", "function": {"name": "f", "description": huge}}]);
+    let error = refused(&chat(json!({"tools": big})), qwen()).await;
+    assert_eq!(error["param"], "tools", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("bytes of JSON"), "{error}");
+}

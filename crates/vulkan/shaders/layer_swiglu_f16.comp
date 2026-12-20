@@ -21,7 +21,11 @@ layout(push_constant, std430) uniform Push {
 shared float peak[8];
 
 void main() {
-    const uint row = uint(ares_group());
+    const uint64_t group = ares_group();
+    if (group >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint row = uint(group);
     const uint chunks = pc.n_in >> 2;
     const uint64_t first = uint64_t(row) * pc.n_in;
     float m = 0.0;

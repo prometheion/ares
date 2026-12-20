@@ -346,6 +346,12 @@ impl Shared {
         self.books.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The limit and who holds it now, for a message ([`PinnedRam::who_holds`]).
+    fn who_holds(&self) -> String {
+        let books = self.books();
+        format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+    }
+
     pub(crate) fn shares(&self) -> bool {
         self.shares.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -710,8 +716,12 @@ impl PinnedRam {
     /// The tier of experts is a model's in the pool of the process's expert tiers: the
     /// machine divides what the tiers of all engines may hold by the pool's rule
     /// ([`crate::expert_store::divide`]), with the hot set `seat` names as the tier's floor
-    /// and its heat.
+    /// and its heat. The pool's line says who holds the limit when the tier's allowance falls
+    /// to its floor ([`PinnedRam::who_holds`], #361).
     pub fn join_pool(&self, seat: Arc<PoolSeat>) {
+        // The books keep the seat: the seat keeps them only weakly.
+        let books = Arc::downgrade(&self.shared);
+        seat.name_ram_holders(move || books.upgrade().map(|books| books.who_holds()));
         *self.shared.seat.lock().unwrap_or_else(|e| e.into_inner()) = Some(seat);
     }
 
@@ -991,8 +1001,7 @@ impl PinnedRam {
 
     /// The limit and who holds it now, for a message.
     pub fn who_holds(&self) -> String {
-        let books = self.books();
-        format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+        self.shared.who_holds()
     }
 
     /// The bytes the limit leaves unbooked now.
@@ -1872,6 +1881,28 @@ mod tests {
         // Nothing more to give at 20 MiB: 16 MiB of slots beside the 4 of staging.
         ram.experts_floor(20 * MIB);
         assert_eq!(&*worth(), &[(54 * MIB, 1.0)]);
+    }
+
+    #[test]
+    fn the_pool_line_names_who_holds_the_limit_when_the_machine_has_the_tier_at_its_floor() {
+        use crate::expert_store::ExpertPool;
+        let (sim, machine) = Sim::new(32 * GIB, 10 * GIB);
+        let pool = ExpertPool::new();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        pool.on_log(Arc::new(move |line| sink.lock().unwrap().push(line)));
+        let seat = pool.join("a", Vec::new());
+        let ram = sim.engine(&machine, 64 * GIB, GIB);
+        ram.join_pool(seat.clone());
+        seat.set_floors(vec![(Place::Ram, 8 * GIB)]);
+        ram.want_experts(8 * GIB, 0);
+        let lines = lines.lock().unwrap();
+        let line = lines.iter().find(|line| line.contains("a holds RAM")).expect("the pool line");
+        assert!(
+            line.contains("its hot set 8.00 GiB; the limit is 64.00 GiB"),
+            "the line names who holds the RAM limit: {line}"
+        );
+        assert!(line.contains("the tier of experts"), "{line}");
     }
 
     #[test]

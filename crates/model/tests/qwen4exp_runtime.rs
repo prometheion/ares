@@ -211,6 +211,7 @@ fn start_following(
     pages: u32,
     machine: &Arc<Machine>,
     piece: usize,
+    cache_ram: u64,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
@@ -219,8 +220,13 @@ fn start_following(
     opts.ram_piece = Some(piece);
     let inner =
         Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
-    let config =
-        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let config = RuntimeConfig {
+        pages,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        cache_ram,
+        ..RuntimeConfig::default()
+    };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
     let mut gpu = GpuConfig::new(&config, &*model);
     gpu.ram_limit += 256 << 20;
@@ -4991,6 +4997,82 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
     assert_eq!(runs[0], runs[1], "the drafter on its own device drafted otherwise");
 }
 
+/// Every 64 steps the tier of experts weighs its RAM slots against what a byte of the prompt
+/// cache spares, and tells the books (the books' set_experts_worth); the books' claim of the
+/// machine follows the tier on the thread that ended the step, whose hook takes the feed lock.
+/// That nested lock of a `std::sync::Mutex` deadlocked the device thread on the first weighing
+/// with a cache worth measured (#361, #374). The prompts fill the pool's pages so that the
+/// prefix cache moves some to RAM and reads them back from there, which is what gives a byte
+/// of the prompt cache its worth, and the steps are enough for two weighings with it.
+#[test]
+fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if !enabled() {
+        return;
+    }
+    const PIECE: usize = 1 << 20;
+    let available = Arc::new(AtomicU64::new(64 << 30));
+    let ms = Arc::new(AtomicU64::new(0));
+    let follows = Arc::new(AtomicU64::new(0));
+    let rule = Rule {
+        reserve: 64 << 20,
+        speed: 0,
+        latency: Duration::ZERO,
+        piece: PIECE as u64,
+        calm: Duration::from_secs(1),
+        most: 64 << 20,
+        ..Rule::default()
+    };
+    let machine = {
+        let (available, ms, follows) = (available.clone(), ms.clone(), follows.clone());
+        Machine::new(
+            rule,
+            move || {
+                follows.fetch_add(1, Ordering::SeqCst);
+                Some(available.load(Ordering::SeqCst))
+            },
+            move || Duration::from_millis(ms.load(Ordering::SeqCst)),
+        )
+    };
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::BF16);
+    let (runtime, model) = start_following(&path, Placement::One, 16, &machine, PIECE, 64 << 20);
+    warm(&model);
+    let followed = follows.load(Ordering::SeqCst);
+    let prompts: Vec<Vec<u32>> = (0..8).map(|i| prompt(300, 30 + i)).collect();
+    let mut first = None;
+    let mut id = 0;
+    for p in &prompts {
+        id += 1;
+        ms.fetch_add(50, Ordering::SeqCst);
+        let said = ask(&runtime, id, p, 8);
+        if first.is_none() {
+            first = Some(said);
+        }
+    }
+    // The first prompt's pages went to RAM when later prompts needed the pool's pages:
+    // reading them back counts, and the steps after give the cache its worth, the tier its
+    // weighing with it, and the machine time to follow.
+    for p in prompts.iter().chain(prompts.iter().take(4)) {
+        id += 1;
+        ms.fetch_add(50, Ordering::SeqCst);
+        let said = ask(&runtime, id, p, 8);
+        if id > 4 && p == &prompts[0] {
+            assert_eq!(Some(said), first, "the prompt from RAM answers as before");
+        }
+    }
+    // A weighing with a changed worth told the books what the tier may hold, and they made
+    // the machine follow; without that the deadlock path was not reached at all.
+    let followed_now = follows.load(Ordering::SeqCst);
+    assert!(
+        followed_now > followed,
+        "the weighing told the books a changed worth and the machine followed: {followed} -> \
+         {followed_now}"
+    );
+    let (_, _, ram) = model.expert_slots().expect("the parts are open");
+    assert!(ram >= PIECE as u64, "the tier still holds its pieces: {ram}");
+    runtime.shutdown();
+}
+
 /// The tier of experts in RAM under the runtime, on a machine whose memory the test sets:
 /// when the machine runs short the tier gives its pieces back, the process's resident memory
 /// falls by what was given (the kernel's count: page-locked memory really went back), the
@@ -5031,7 +5113,7 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
     };
     let prompt = prompt(21, 3);
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::BF16);
-    let (runtime, model) = start_following(&path, Placement::One, 16, &machine, PIECE);
+    let (runtime, model) = start_following(&path, Placement::One, 16, &machine, PIECE, 0);
     ask(&runtime, 1, &prompt, 24);
     warm(&model);
     let want = ask(&runtime, 2, &prompt, 24);

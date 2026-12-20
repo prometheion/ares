@@ -78,11 +78,23 @@ impl Cache {
     }
 
     /// A checkpoint that was due on the drive found no buffer: it is not
-    /// written.
+    /// written, and it is no longer marked as stored so that a later turn
+    /// tries it again.
     pub(in crate::cache) fn state_not_written(&mut self, out: StateOut) {
         if let Some(ssd) = &mut self.ssd {
             ssd.unqueue(Kind::State, out.hash);
             ssd.counters.states_skipped += 1;
+        }
+        if !out.park
+            && let Some(ram) = &mut self.in_ram
+        {
+            ram.update(out.hash, |entry| {
+                if let Some(held) = &mut entry.checkpoint
+                    && held.place == out.place
+                {
+                    held.stored = false;
+                }
+            });
         }
     }
 
@@ -622,10 +634,9 @@ impl Cache {
         let (hash, parent, depth) = job.pages[index];
         let with_state = job.state == Some(index);
         // The page before it can have left the index since the run was started (only the run's
-        // own pages are held): a page that enters under a hash the index does not know counts
-        // as the first of a chain and leaves the page before it a leaf that can go while the
-        // page lives, which cuts the chain (#260). The run ends there: what follows hangs on
-        // nothing.
+        // own pages are held): a page whose parent the index does not know would hang on that
+        // missing parent until it enters (`PrefixIndex::adopt`, #260). The run ends there
+        // instead, and what follows hangs on nothing.
         let follows = parent == self.root || self.index.page(parent).is_some();
         let came = ok && !job.failed && follows;
         if !follows {

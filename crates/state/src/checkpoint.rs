@@ -534,8 +534,11 @@ impl PrefixIndex {
         for (i, above) in above.into_iter().enumerate() {
             let Some(parent) = above.and_then(|hash| by_hash.get(&hash).copied()) else { continue };
             nodes[i].parent = Some(parent);
-            // A page that entered the index before the page it follows counts as the first of a
-            // chain: its position can be less than its parent's (#260).
+            // A page that entered the index before the page it follows is suspected to have kept
+            // the depth of a first page until that page entered (`PrefixIndex::adopt`, #260),
+            // which would make this subtraction underflow; the one-off in a cache test was never
+            // reproduced, and the issue's own suspect was a tail. `adopt` now gives the page the
+            // depth of its parent, and the subtraction saturates still, as a guard.
             nodes[i].rank.rows_saved =
                 nodes[i].rank.position.saturating_sub(nodes[parent].rank.position);
         }
@@ -1236,12 +1239,14 @@ mod tests {
     }
 
     /// #260: the conductor once panicked in `checkpoint_nodes` ("attempt to subtract with
-    /// overflow", a wrap in a release build) at load. A page that enters the index before the
-    /// page it follows is cached counts as the first of a chain, so its checkpoint lies "above"
-    /// one that counts deeper. The rows it saves are none, not a number from a wrapped
-    /// subtraction that makes the ranking keep the wrong checkpoint.
+    /// overflow", a wrap in a release build) at load. The suspected cause was a page that
+    /// entered the index before the page it follows counting as the first of a chain, so the
+    /// checkpoint above it lay deeper than its own (the one-off was never reproduced). The
+    /// page counts from the page it follows once that one enters: the rows it saves are the
+    /// page between the two, not none (until 2026-12-16) and not a number from a wrapped
+    /// subtraction that makes the ranking keep the wrong checkpoint (before #336).
     #[test]
-    fn a_checkpoint_that_counts_less_deep_than_the_one_above_it_saves_no_rows() {
+    fn a_checkpoint_on_a_page_that_entered_before_the_one_above_it_saves_the_rows_between() {
         let p = CheckpointPolicy { prompt_interval: 4, ..CheckpointPolicy::new(4, 100, 1000) };
         let mut pool = PagePool::new(8, 4);
         let mut index = PrefixIndex::new();
@@ -1263,7 +1268,7 @@ mod tests {
         let ranks = index.checkpoint_ranks(&p);
         assert_eq!(ranks.len(), 2);
         let saved = |hash| ranks.iter().find(|rank| rank.hash == hash).map(|r| r.rows_saved);
-        assert_eq!(saved(third), Some(0));
+        assert_eq!(saved(third), Some(4));
         assert_eq!(saved(second), Some(8));
     }
 }

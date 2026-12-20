@@ -13,6 +13,11 @@ pub fn small(causal: bool) -> GgufBuilder {
     shaped(causal, 4, 64)
 }
 
+/// [`small`] with a chosen `block_count`, for tests of the reader's bounds.
+pub fn with_block_count(block_count: u64) -> GgufBuilder {
+    shaped_with_block_count(false, 4, 64, block_count)
+}
+
 /// [`small`] with two heads of 128, the width the device's kernels take.
 #[allow(dead_code)]
 pub fn on_device(causal: bool) -> GgufBuilder {
@@ -20,6 +25,10 @@ pub fn on_device(causal: bool) -> GgufBuilder {
 }
 
 fn shaped(causal: bool, heads: u64, head: u64) -> GgufBuilder {
+    shaped_with_block_count(causal, heads, head, 1)
+}
+
+fn shaped_with_block_count(causal: bool, heads: u64, head: u64, block_count: u64) -> GgufBuilder {
     let (d, ff, rank, vocab) = (256u64, 512u64, 256u64, VOCAB);
     let key = |what: &str| format!("dflash.{what}");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -40,7 +49,7 @@ fn shaped(causal: bool, heads: u64, head: u64) -> GgufBuilder {
     let mut file = GgufBuilder::new()
         .str("general.architecture", "dflash")
         .str("general.license", "apache-2.0")
-        .u32(&key("block_count"), 1)
+        .u64(&key("block_count"), block_count)
         .u32(&key("context_length"), 4096)
         .u32(&key("embedding_length"), d as u32)
         .u32(&key("feed_forward_length"), ff as u32)

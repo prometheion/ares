@@ -359,6 +359,21 @@ impl Pauses {
         Some(done)
     }
 
+    /// The step paused now (its slot, first position and rows) that the step of `view`
+    /// would overrun: one of other rows that the model runs in pieces too, while the record
+    /// does not give the paused one up. The model ends the paused step's sequence then
+    /// (`Flow::lend_pass` of the mixture, #291), so a conductor never asks for it: until
+    /// 2026-12-16 the steps that measure left one paused, and the first request after a
+    /// load ended (#357).
+    pub fn overrun(&self, view: &RecordView<'_>) -> Option<(u32, u32, u32)> {
+        let (paused, _) = self.at.filter(|_| !view.gives_up_paused())?;
+        let key = (!view.drafts_only() && view.segments() == 1)
+            .then(|| view.segment(0))
+            .filter(|s| s.direct && s.n_rows > self.rows)
+            .map(|s| (s.slot, s.pos0 as u32, s.n_rows))?;
+        (key != paused).then_some(paused)
+    }
+
     /// The pieces a paused step runs in.
     pub fn pieces(&self) -> u32 {
         self.pieces
@@ -783,6 +798,17 @@ impl Executor for HostExecutor {
             }
         }
         self.piece = None;
+        if let Some((slot, pos0, rows)) = self.pauses.as_ref().and_then(|p| p.overrun(&view)) {
+            note(
+                &self.problems,
+                format!(
+                    "a step of {} rows for slot {} began while the step of {rows} rows for slot \
+                     {slot} at {pos0} was paused and not given up",
+                    view.rows(),
+                    view.segment(0).slot
+                ),
+            );
+        }
         if let Some(pauses) = &mut self.pauses
             && let Some(done) = pauses.step(&view)
         {

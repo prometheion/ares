@@ -80,6 +80,7 @@ pub(crate) fn to_chat(body: &Json, purpose: Purpose) -> Result<(Json, Asked), Ap
     }
 
     let mut chat = Chat::new();
+    let mut documents = crate::documents::DocumentBudget::new();
     // llama.cpp's `sse_ping_interval` sets the interval of the stream's pings.
     for name in ["model", "temperature", "top_p", "top_k", "sse_ping_interval"] {
         if let Some(value) = fields.get(name) {
@@ -112,7 +113,7 @@ pub(crate) fn to_chat(body: &Json, purpose: Purpose) -> Result<(Json, Asked), Ap
     };
     let edits = context_management(&fields)?;
     // A last message of the assistant is a prefill: the reply continues it.
-    let (turns, prefill, counted) = conversation(&fields, &mut system)?;
+    let (turns, prefill, counted) = conversation(&fields, &mut system, &mut documents)?;
     let mut messages = Vec::new();
     if !system.is_empty() {
         messages.push(object(vec![("role", string("system")), ("content", string(system))]));
@@ -242,7 +243,11 @@ fn image_part(at: &str, value: &Json) -> Result<Json, ApiError> {
 /// type of text, or a PDF) or `content` (text blocks). A document at a URL is
 /// not fetched, and citations are not served. The `title`
 /// is the file's name, and the `context` stands before the text.
-fn document_part(at: &str, value: &Json) -> Result<Json, ApiError> {
+fn document_part(
+    at: &str,
+    value: &Json,
+    documents: &mut crate::documents::DocumentBudget,
+) -> Result<Json, ApiError> {
     let known = ["type", "source", "title", "context", "citations", "cache_control"];
     let fields = block(at, value, &known)?;
     match fields.get("citations") {
@@ -272,7 +277,7 @@ fn document_part(at: &str, value: &Json) -> Result<Json, ApiError> {
             // The base64 goes on as it is; the document is read from it.
             let data = text_member(&at_source, &source, "data")?;
             let url = format!("data:{media};base64,{data}");
-            return document_in(at, &fields, &url);
+            return document_in(at, &fields, &url, documents);
         }
         "content" => {
             let source = block(&at_source, source, &["type", "content"])?;
@@ -324,18 +329,23 @@ fn document_part(at: &str, value: &Json) -> Result<Json, ApiError> {
     };
     let mut url = format!("data:{media};base64,");
     crate::base64::encode(text.as_bytes(), &mut url);
-    document_in(at, &fields, &url)
+    document_in(at, &fields, &url, documents)
 }
 
 /// The chat part of the document whose data is `url`, with the title and
 /// context of the block.
-fn document_in(at: &str, fields: &Fields<'_>, url: &str) -> Result<Json, ApiError> {
+fn document_in(
+    at: &str,
+    fields: &Fields<'_>,
+    url: &str,
+    documents: &mut crate::documents::DocumentBudget,
+) -> Result<Json, ApiError> {
     let url = match optional_text(at, fields, "context")?.filter(|context| !context.is_empty()) {
         None => url.to_owned(),
         Some(context) => {
             // The context stands before the text: read the document, put the
             // context in front of its text and write it as data again.
-            let document = crate::documents::read(&format!("{at}.source"), None, url)?;
+            let document = crate::documents::read(&format!("{at}.source"), None, url, documents)?;
             let mut with = "data:text/plain;base64,".to_owned();
             crate::base64::encode(format!("{context}\n\n{}", document.text).as_bytes(), &mut with);
             with
@@ -423,6 +433,7 @@ fn steady_billing_header(text: &str) -> String {
 fn conversation(
     fields: &Fields<'_>,
     system: &mut String,
+    documents: &mut crate::documents::DocumentBudget,
 ) -> Result<(Vec<Json>, bool, Turns), ApiError> {
     let mut chat = Vec::new();
     let turns = match fields.get("messages") {
@@ -449,7 +460,7 @@ fn conversation(
                     counted.current += usize::from(begun);
                     begun = true;
                 }
-                user(&at, content, &mut chat)?;
+                user(&at, content, &mut chat, documents)?;
             }
             Some(Json::String(role)) if role == "assistant" => {
                 counted.of_assistant.push(counted.current);
@@ -664,7 +675,12 @@ fn content_type(at: &str, other: &Json) -> ApiError {
 /// A turn of the user: its text blocks are one user message, and every
 /// result of a tool is a message of the role `tool`, in the order the blocks
 /// stand in.
-fn user(at: &str, content: &Json, chat: &mut Vec<Json>) -> Result<(), ApiError> {
+fn user(
+    at: &str,
+    content: &Json,
+    chat: &mut Vec<Json>,
+    documents: &mut crate::documents::DocumentBudget,
+) -> Result<(), ApiError> {
     let message = |text: String| object(vec![("role", string("user")), ("content", string(text))]);
     let blocks = match content {
         Json::String(text) => {
@@ -712,7 +728,7 @@ fn user(at: &str, content: &Json, chat: &mut Vec<Json>) -> Result<(), ApiError> 
                 parts.push(if kind(&at, value)? == "image" {
                     image_part(&at, value)?
                 } else {
-                    document_part(&at, value)?
+                    document_part(&at, value, documents)?
                 });
             }
             "tool_result" => {

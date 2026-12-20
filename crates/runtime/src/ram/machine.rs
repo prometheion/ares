@@ -528,7 +528,7 @@ impl Machine {
     fn look_as(&self, claim: bool) -> Option<Look> {
         let available = self.source.available()?;
         let now = (self.clock)();
-        let (look, members) = {
+        let (look, members, noted) = {
             let mut state = self.state();
             state.available = Some(available);
             let members: Vec<Arc<Shared>> =
@@ -570,6 +570,7 @@ impl Machine {
             // every engine times its own, from the look that asked for it to
             // the look that finds it holding that much less.
             let mut owed = 0;
+            let mut noted = Vec::new();
             for (i, member) in members.iter().enumerate() {
                 let over = wants[i].experts_held.saturating_sub(experts[i])
                     + wants[i].cache_held.saturating_sub(caches[i]);
@@ -579,21 +580,25 @@ impl Machine {
                     state.follow.released(took);
                 }
                 if let Some(seat) = &wants[i].seat {
-                    seat.saw(
-                        crate::expert_store::Place::Ram,
+                    noted.push((
+                        seat.clone(),
                         crate::expert_store::Held {
                             held: wants[i].experts_held,
                             most: wants[i].experts_want,
                             allowed: experts[i],
                             floor: wants[i].claim.floor,
                         },
-                    );
+                    ));
                 }
             }
             let look = Look { available, headroom, verdict, held, target: state.target, owed };
-            (look, members)
+            (look, members, noted)
         };
-        // The users act outside the machine's lock: a release takes time.
+        // The pool's watches and the users act outside the machine's lock: a pool line calls its
+        // sink and may ask who holds the books, and a release takes time.
+        for (seat, held) in noted {
+            seat.saw(crate::expert_store::Place::Ram, held);
+        }
         for member in members {
             member.follow();
         }

@@ -11,7 +11,7 @@
 use ares_gguf::Gguf;
 
 use crate::dense::shape::{LayerKind, Shape};
-use crate::files::{FileError, Keys, vocabulary};
+use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
 use crate::qwen35::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -137,6 +137,17 @@ impl Config {
         keys.only_known(KNOWN_KEYS, "the qwen35 architecture")?;
 
         let block_count = keys.uint("block_count")?;
+        if block_count > MAX_BLOCKS {
+            return Err(keys
+                .bad("block_count", format!("is {block_count}, more than {MAX_BLOCKS}"))
+                .into());
+        }
+        let n_ctx = keys.uint("context_length")?;
+        if n_ctx > u32::MAX as usize {
+            return Err(keys
+                .bad("context_length", format!("is {n_ctx}, more than a 32-bit context"))
+                .into());
+        }
         let n_nextn = match keys.get("nextn_predict_layers") {
             None => 0,
             Some(value) => match value.as_u64() {
@@ -151,13 +162,6 @@ impl Config {
                 }
             },
         };
-        if n_nextn >= block_count {
-            return Err(Error::Inconsistent {
-                what: format!(
-                    "{block_count} blocks cannot hold {n_nextn} next-token block(s) and a model"
-                ),
-            });
-        }
         let n_embd = keys.uint("embedding_length")?;
 
         let sections = keys
@@ -177,7 +181,13 @@ impl Config {
         let n_v_heads = keys.uint("ssm.time_step_rank")?;
         let n_head = keys.uint("attention.head_count")?;
         let n_head_kv = keys.uint("attention.head_count_kv")?;
-        let n_layer = block_count - n_nextn;
+        let n_layer = block_count.checked_sub(n_nextn).filter(|&n| n > 0).ok_or_else(|| {
+            Error::Inconsistent {
+                what: format!(
+                    "{block_count} blocks cannot hold {n_nextn} next-token block(s) and a model"
+                ),
+            }
+        })?;
         let attention_layers = attention_layers(&keys, block_count, n_layer)?;
         let conv_kernel = keys.uint("ssm.conv_kernel")?;
 
@@ -186,7 +196,7 @@ impl Config {
             n_embd,
             n_ff: keys.uint("feed_forward_length")?,
             n_vocab: 0,
-            n_ctx: keys.uint("context_length")?,
+            n_ctx,
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
             attention_layers,
             n_nextn,

@@ -203,6 +203,35 @@ pub struct Placement {
     /// (`roles.rs`): the workers' roles, and under [`Spread::Trial`] the split by layers
     /// against every device on every layer; `None` when nothing was timed.
     pub trial: Option<RoleTrial>,
+    /// What the trial at load measured of the bounds of a split by layers, when it chose
+    /// them (`roles.rs`); `None` when the bounds were given or follow the devices' memory.
+    pub layers: Option<roles::LayerTrial>,
+}
+
+/// The bounds of a split by layers that gives each device its `shares` of the `layers` layers:
+/// the first layer of every device and the number of layers, every device with at least one
+/// layer. `None` when the shares are not one positive number per device, or leave a device no
+/// layer.
+pub fn layer_bounds(layers: usize, devices: usize, shares: &[f64]) -> Option<Vec<usize>> {
+    if shares.len() != devices || devices == 0 || layers < devices {
+        return None;
+    }
+    if shares.iter().any(|share| !share.is_finite() || *share <= 0.0) {
+        return None;
+    }
+    let total: f64 = shares.iter().sum();
+    let mut bounds = Vec::with_capacity(devices + 1);
+    bounds.push(0);
+    let mut at = 0.0;
+    for (d, share) in shares.iter().enumerate() {
+        at += share;
+        let last = d + 1 == devices;
+        // The devices after this one keep a layer each.
+        let most = layers - (devices - 1 - d);
+        let end = if last { layers } else { (at / total * layers as f64).round() as usize };
+        bounds.push(end.clamp(d + 1, most).max(bounds[d] + 1));
+    }
+    Some(bounds)
 }
 
 /// Device memory that is set aside next to what the model counts: the
@@ -299,7 +328,7 @@ impl Placement {
             chosen.push(plan);
         }
         chosen.reverse();
-        Ok(Self { devices: chosen, tensor: None, trial: None })
+        Ok(Self { devices: chosen, tensor: None, trial: None, layers: None })
     }
 
     /// A split at given layers: device `d` holds `bounds[d]..bounds[d + 1]`
@@ -342,7 +371,7 @@ impl Placement {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { devices, tensor: None, trial: None })
+        Ok(Self { devices, tensor: None, trial: None, layers: None })
     }
 
     /// Every device on every layer, as `choice` says: the mixer and the others, its workers,
@@ -466,6 +495,7 @@ impl Placement {
                 routes: if routes.is_empty() { vec![route; n] } else { routes.to_vec() },
             }),
             trial: None,
+            layers: None,
         })
     }
 
@@ -911,7 +941,27 @@ pub(super) fn choose<B: MixtureGpu>(
             placement
         }
         (None, Some(bounds)) => Placement::at(c, w, part, &memory, bounds)?,
-        (None, None) => Placement::plan(c, w, part, &memory)?,
+        (None, None) => {
+            // The split by layers: on two or more devices the bounds that read a prompt
+            // fastest are measured at load (`roles::remembered_layer_bounds`), as the roles
+            // of devices that share every layer are. A load pins what this placement kept
+            // (`ModelOptions::bounds`) for its later placements.
+            let mut placement = Placement::plan(c, w, part, &memory)?;
+            if let Some(trial) = roles::remembered_layer_bounds::<B>(
+                gguf,
+                c,
+                w,
+                devices,
+                part,
+                &memory,
+                opts.roles_dir.as_deref(),
+            )? && let Ok(at) = Placement::at(c, w, part, &memory, &trial.bounds)
+            {
+                placement = at;
+                placement.layers = Some(trial);
+            }
+            placement
+        }
     };
     Ok(Chosen { placement, speeds, memory })
 }
@@ -1073,6 +1123,37 @@ pub fn ram_tier_bytes(want: Option<u64>, wanted: u64) -> u64 {
     use ares_runtime::MemorySource;
     let available = || ares_runtime::Meminfo.available();
     want.unwrap_or_else(|| available().map_or(1 << 30, |bytes| bytes / 2)).min(wanted)
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::layer_bounds;
+
+    #[test]
+    fn shares_give_every_device_its_layers() {
+        assert_eq!(layer_bounds(40, 2, &[0.5, 0.5]), Some(vec![0, 20, 40]));
+        assert_eq!(layer_bounds(40, 2, &[0.8, 0.2]), Some(vec![0, 32, 40]));
+        assert_eq!(layer_bounds(40, 2, &[0.2, 0.8]), Some(vec![0, 8, 40]));
+        // Not one a layer: the shares are rounded, then every device keeps one.
+        assert_eq!(layer_bounds(4, 3, &[0.9, 0.05, 0.05]), Some(vec![0, 2, 3, 4]));
+        assert_eq!(layer_bounds(4, 3, &[0.5, 0.49, 0.01]), Some(vec![0, 2, 3, 4]));
+        assert_eq!(layer_bounds(40, 3, &[1.0, 1.0, 1.0]), Some(vec![0, 13, 27, 40]));
+        // Not one share per device, a share that is not positive, fewer layers than devices.
+        assert_eq!(layer_bounds(40, 2, &[0.5]), None);
+        assert_eq!(layer_bounds(40, 2, &[0.5, 0.5, 0.5]), None);
+        assert_eq!(layer_bounds(40, 2, &[0.5, 0.0]), None);
+        assert_eq!(layer_bounds(40, 2, &[0.5, -0.5]), None);
+        assert_eq!(layer_bounds(1, 2, &[0.5, 0.5]), None);
+        // Whatever the shares, the bounds are a split of the layers.
+        for layers in 2..40 {
+            for a in 1..20 {
+                let bounds = layer_bounds(layers, 2, &[a as f64, 1.0]).unwrap();
+                assert_eq!(bounds.first(), Some(&0));
+                assert_eq!(bounds.last(), Some(&layers));
+                assert!(bounds.windows(2).all(|p| p[0] < p[1]), "{bounds:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

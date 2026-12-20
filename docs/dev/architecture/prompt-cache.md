@@ -179,8 +179,9 @@ drive's rate for up to a minute.
 - **Writes give way to prompts.** The writer holds checkpoints back while a prompt waits or is
   computed (`Cache::hold_writes`, set by the conductor before every pump) and writes pages only;
   a probe that waits for one of them releases them. A checkpoint that must leave its place then
-  and finds every buffer with the writer is not written, and nothing waits; the same while the
-  cache gives way to running requests (`Cache::give_way`). Otherwise an agent's second turn
+  and finds every buffer with the writer is not written, and nothing waits; it is not marked
+  stored, so a later turn tries it again; the same while the cache gives way to running requests
+  (`Cache::give_way`). Otherwise an agent's second turn
   wrote two checkpoints (236 MB) inside its prompt, which took up to a second longer on the RTX
   3060.
 - **The last checkpoint stays at hand.** The buffer of the checkpoint written last keeps it until

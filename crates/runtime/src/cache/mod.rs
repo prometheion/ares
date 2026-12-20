@@ -114,9 +114,12 @@ pub(crate) const RESERVE: u64 = 16;
 pub(crate) struct Probe {
     pub found: PrefixMatch,
     pub resume: Resume,
-    /// The matched pages that no sequence holds now: taking them makes them
-    /// unavailable for eviction.
-    pub idle: u32,
+    /// The matched whole pages that no sequence holds now: taking them makes
+    /// them unavailable for eviction.
+    pub idle_full: u32,
+    /// Whether the matched tail page is held by no sequence now: taking it
+    /// makes it unavailable for eviction, but it is not a whole cached page.
+    pub idle_tail: bool,
     /// Pages and tails that came back from RAM for this look.
     pub brought: u32,
 }
@@ -1106,6 +1109,16 @@ impl Cache {
         self.recurrent
     }
 
+    #[cfg(test)]
+    pub(crate) fn restore_count(&self) -> usize {
+        self.restores.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_count(&self) -> usize {
+        self.reserved.len()
+    }
+
     pub(crate) fn chain(&self, tokens: &[u64]) -> Chain {
         let mut chain = Chain::new(self.root, self.cells_per_page);
         chain.name(tokens);
@@ -1205,14 +1218,10 @@ impl Cache {
                 compute: cached..tokens.len() as u64,
             }
         };
-        let idle = found
-            .pages
-            .iter()
-            .copied()
-            .chain(found.tail.map(|tail| tail.page))
-            .filter(|page| pool.refcount(*page) == 1)
-            .count() as u32;
-        Probe { found, resume, idle, brought }
+        let idle_full =
+            found.pages.iter().copied().filter(|page| pool.refcount(*page) == 1).count() as u32;
+        let idle_tail = found.tail.is_some_and(|tail| pool.refcount(tail.page) == 1);
+        Probe { found, resume, idle_full, idle_tail, brought }
     }
 
     /// The first position in `(from, to]` at which a checkpoint is due for a

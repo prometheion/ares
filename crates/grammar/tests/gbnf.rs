@@ -170,6 +170,37 @@ fn a_grammar_that_is_wrong_is_refused_with_the_place() {
 }
 
 #[test]
+fn deeply_nested_grammars_are_refused_without_overflowing_the_stack() {
+    const CHILD: &str = "ARES_TEST_DEEP_GBNF";
+    const NAME: &str = "deeply_nested_grammars_are_refused_without_overflowing_the_stack";
+    if std::env::var_os(CHILD).is_none() {
+        // A regression aborts on stack overflow, so run the deep inputs in a
+        // process of its own and fail this test if it dies.
+        let exe = std::env::current_exe().expect("the test binary");
+        let status = std::process::Command::new(exe)
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .expect("the test binary starts");
+        assert!(status.success(), "the deep grammar test died: {status}");
+        return;
+    }
+    let toy = toy();
+    for depth in [1000, 20000] {
+        let nested = format!("root ::= {}\"a\"{}", "(".repeat(depth), ")".repeat(depth));
+        let message = compile_error(&toy, &nested);
+        assert!(message.contains("nested"), "{message}");
+    }
+    // Repetition chains nest the tree without parentheses; parsing refuses
+    // them at the same limit, before the tree can grow deep enough to drop.
+    for count in [1000, 100_000] {
+        let repeated = format!("root ::= \"a\"{}", "*".repeat(count));
+        let message = compile_error(&toy, &repeated);
+        assert!(message.contains("nested"), "{message}");
+    }
+}
+
+#[test]
 fn a_string_rule_written_character_by_character_reads_quotes_and_escapes() {
     let toy = toy();
     let mut g = toy.grammar(Source::Gbnf(

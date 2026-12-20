@@ -510,14 +510,18 @@ pub const OPTIONS: &[Opt] = &[
          [default: single on one device. For the 27B single if one device holds the model \
          with the context named (8192 tokens without --context), else tensor; for \
          Qwen3.8-Flash-Next tensor on two devices that can write each other's memory, else \
-         layer]",
+         layer, whose bounds a mixture times at load unless --shares names them]",
     )
     .choices(&["single", "tensor", "layer"]),
     Opt::model(
         "--shares",
         "<LIST>",
-        "Each device's share of the weights under a split: 0.625,0.375 [default: by the copy \
-         rate measured at load, as far as their memory allows]",
+        "Each device's share of the weights under a split: 0.625,0.375. For a mixture of \
+         experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B) only with --split layer, where it names \
+         each device's share of the layers [default: by the copy rate measured at load, as far \
+         as their memory allows; for a mixture's layers the fastest of a few splits timed at \
+         load (10 to 15 s at the first load, then remembered for the same model, cards and \
+         binary), or where none fits the split that follows the devices' memory]",
     ),
     Opt::model(
         "--context",
@@ -623,9 +627,10 @@ pub const OPTIONS: &[Opt] = &[
          load, the one that is kept is chosen by the acceptance measured, and kept in \
          --models-dir. The n-gram drafter takes part with them and never alone; with none the \
          server does not speculate. The length of a draft and whose it is are chosen for every \
-         step from the price of a step and the acceptance measured [default: for a model by \
-         name mtp, but none for qwen4-35b-a3b; for a file of the 27B mtp if it has an MTP \
-         block; for a file of Qwen3.8-Flash-Next or Qwen4-35B-A3B none]",
+         step from the price of a step and the acceptance measured [default: mtp where the \
+         table's model drafts with it, or a file the table does not know carries an MTP block; \
+         a mixture's block is weighed at the first load and left out where it does not pay; a \
+         file whose block is older drafts with none; dflash is never a default]",
     )
     .heading("Drafts and steps."),
     Opt::model(

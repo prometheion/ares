@@ -380,6 +380,10 @@ pub struct RowGather {
     miss_rows: Vec<u64>,
     miss_pos: Vec<u32>,
     plan: RowPlan,
+    /// The bytes reserved for each submitted read, indexed like the plan's
+    /// reads. Kept beside the plan because a read the failed reader cannot
+    /// return gets a zero-length placeholder buffer in its completion.
+    read_bytes: Vec<usize>,
     /// The requested rows, packed in request order.
     out: Vec<u8>,
 }
@@ -559,6 +563,7 @@ impl RowReader {
         gather.out.clear();
         gather.out.resize(rows.len() * row_bytes, 0);
         gather.plan.reads.clear();
+        gather.read_bytes.clear();
 
         for (i, &row) in rows.iter().enumerate() {
             let hit = self.cache.as_mut().and_then(|cache| cache.get(row));
@@ -615,6 +620,7 @@ impl RowReader {
                 return Err(rejected.error);
             }
             self.in_flight += bytes;
+            gather.read_bytes.push(bytes);
             gather.next += 1;
             gather.in_flight += 1;
             gather.at_reader += bytes;
@@ -658,10 +664,11 @@ impl RowReader {
             return Some(completion);
         }
         let read = (completion.key - gather.key_base) as usize;
+        let reserved = gather.read_bytes.get(read).copied().unwrap_or(0);
         gather.pending -= 1;
         gather.in_flight -= 1;
-        gather.at_reader = gather.at_reader.saturating_sub(completion.buffer.len());
-        self.in_flight = self.in_flight.saturating_sub(completion.buffer.len());
+        gather.at_reader = gather.at_reader.saturating_sub(reserved);
+        self.in_flight = self.in_flight.saturating_sub(reserved);
         let row_bytes = gather.row_bytes;
         if completion.result.is_ok() && gather.error.is_none() {
             let data = completion.data();
@@ -699,6 +706,11 @@ impl RowReader {
     }
 
     fn give_back(&mut self, buffer: Buffer) {
+        // A zero-length buffer is the placeholder of a read that failed while
+        // at the device, not one of this pool's buffers.
+        if buffer.is_empty() {
+            return;
+        }
         self.pool.entry(buffer.len()).or_default().push(buffer);
     }
 }
@@ -845,6 +857,57 @@ mod tests {
 
     fn row(n: u8) -> [u8; 10] {
         [n; 10]
+    }
+
+    #[test]
+    fn a_placeholder_completion_releases_its_window_but_not_a_pool_slot() {
+        let info = TensorInfo {
+            name: "table".into(),
+            dims: Dims::new(&[45, 1]).unwrap(),
+            ty: GgmlType::F16,
+            part: 0,
+            offset: 0,
+            size: 90,
+        };
+        let empty: [&std::path::Path; 0] = [];
+        let reader = Reader::open(&empty, crate::Config::default()).unwrap();
+        let mut rows = RowReader::new(&reader, RowTable::new(&info, 512).unwrap(), 0);
+        rows.made = 64;
+        rows.in_flight = 64;
+        let mut gather = RowGather {
+            key_base: 0,
+            row_bytes: 90,
+            n_rows: 1,
+            pending: 1,
+            next: 1,
+            class: Some(Class::Demand),
+            in_flight: 1,
+            at_reader: 64,
+            error: None,
+            miss_rows: vec![0],
+            miss_pos: vec![0],
+            plan: RowPlan::default(),
+            read_bytes: vec![64],
+            out: vec![0; 90],
+        };
+        let completion = Completion {
+            key: 0,
+            class: Class::Demand,
+            promoted: false,
+            result: Err(Error::Stopped("the ring failed".into())),
+            buffer: Buffer::aligned(0, 1),
+            skip: 0,
+            len: 0,
+            latency: std::time::Duration::ZERO,
+            order: 0,
+        };
+        assert!(rows.accept(&reader, &mut gather, completion).is_none());
+        assert_eq!(gather.at_reader, 0);
+        assert_eq!(rows.in_flight, 0);
+        assert!(gather.is_done());
+        assert!(matches!(gather.result(), Err(Error::Stopped(_))));
+        assert!(gather.is_done() && rows.bytes_held() == 64);
+        assert!(rows.pool.is_empty(), "the placeholder must not enter the pool");
     }
 
     #[test]

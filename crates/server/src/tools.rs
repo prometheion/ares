@@ -50,7 +50,7 @@
 mod recover;
 mod split;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ares_api::{Engine, Interrupt, Json, Shape, Start, Structure, Tool, ToolFormat};
 use ares_grammar::calls::{CallRule, Callable};
@@ -64,6 +64,30 @@ pub(crate) use split::{CallSplitter, Part};
 
 /// The members of a request body that are about tools.
 pub(crate) const FIELDS: &[&str] = &["tools", "tool_choice", "parallel_tool_calls"];
+
+/// The most tools a request may offer.
+const MAX_TOOLS: usize = 128;
+/// The most JSON bytes the tools of one request may take.
+const MAX_TOOL_BYTES: usize = 1 << 20;
+
+/// An estimate of the JSON text size of a value, used to bound the tool
+/// schemas before they are copied into the prompt.
+fn json_size(value: &Json) -> usize {
+    match value {
+        Json::Null => 4,
+        Json::Bool(true) => 4,
+        Json::Bool(false) => 5,
+        Json::Int(_) | Json::Uint(_) => 20,
+        Json::Float(_) => 24,
+        Json::String(s) => s.len().saturating_add(2),
+        Json::Array(items) => items
+            .iter()
+            .fold(2usize, |size, item| size.saturating_add(1).saturating_add(json_size(item))),
+        Json::Object(members) => members.iter().fold(2usize, |size, (key, value)| {
+            size.saturating_add(key.len()).saturating_add(4).saturating_add(json_size(value))
+        }),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Choice {
@@ -95,13 +119,30 @@ impl Asked {
 pub(crate) fn asked(fields: &Fields<'_>) -> Result<Asked, ApiError> {
     let tools = match fields.get("tools") {
         None => Vec::new(),
-        Some(Json::Array(tools)) => {
-            tools.iter().enumerate().map(|(i, t)| tool(i, t)).collect::<Result<Vec<_>, _>>()?
+        Some(Json::Array(raw)) => {
+            if raw.len() > MAX_TOOLS {
+                return Err(ApiError::invalid_param(
+                    "tools",
+                    format!("a request holds at most {MAX_TOOLS} tools, got {}", raw.len()),
+                ));
+            }
+            let mut bytes = 0usize;
+            for value in raw {
+                bytes = bytes.saturating_add(json_size(value));
+                if bytes > MAX_TOOL_BYTES {
+                    return Err(ApiError::invalid_param(
+                        "tools",
+                        format!("the tools take more than {MAX_TOOL_BYTES} bytes of JSON"),
+                    ));
+                }
+            }
+            raw.iter().enumerate().map(|(i, t)| tool(i, t)).collect::<Result<Vec<_>, _>>()?
         }
         Some(other) => return Err(wrong_type("tools", "an array", other)),
     };
+    let mut seen = HashSet::with_capacity(tools.len());
     for (i, tool) in tools.iter().enumerate() {
-        if tools[..i].iter().any(|earlier| earlier.name == tool.name) {
+        if !seen.insert(tool.name.as_str()) {
             return Err(ApiError::invalid_param(
                 "tools",
                 format!("tools[{i}]: there are two tools named '{}'", tool.name),

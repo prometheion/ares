@@ -778,12 +778,19 @@ async fn an_engine_that_fails_takes_its_model_down_and_no_other() {
     drop(w.models.acquire("d").await.unwrap());
     w.machine.engine("a").set_failure("device 0 failed: Xid 79");
 
-    // It gets no new request, and is unloaded when the ones it failed have ended.
-    let next = w.request("a");
-    eventually("a's next request to wait", || !next.is_finished()).await;
+    // It gets no new request, and is unloaded when the ones it failed have ended. Poll the
+    // request once so it has registered as waiting before the lease is dropped: on the
+    // current_thread runtime a spawned request may not have been polled at all by then, and
+    // the unload would take the model down before it waited (#259).
+    let mut next = Box::pin(w.models.acquire("a"));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        std::future::Future::poll(next.as_mut(), &mut cx).is_pending(),
+        "a's next request waits on the broken model"
+    );
     assert!(w.is("a", "loaded"));
     drop(on_a);
-    let error = next.await.unwrap().unwrap_err();
+    let error = next.await.unwrap_err();
     let AcquireError::Failed { model, reason } = error else { panic!("{error:?}") };
     assert_eq!(model, "a");
     assert_eq!(

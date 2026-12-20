@@ -773,11 +773,15 @@ fn a_stream_runs_its_work_in_order() {
 
 #[test]
 fn copies_and_fills_refuse_what_vulkan_cannot_do() {
-    let Some(gpus) = gpus() else { return };
-    for Gpu { device, .. } in gpus {
+    if gpus().is_none() {
+        return;
+    }
+    // A logical device of its own, and no second buffer yet when past-the-end is checked:
+    // another allocation may be adjacent to `buffer`, and a pointer at its end would then
+    // be inside the other buffer (#155).
+    for Gpu { device, .. } in &isolated() {
         let stream = Stream::new(device).unwrap();
         let buffer = DeviceBuffer::new(device, 1 << 16).unwrap();
-        let other = DeviceBuffer::new(device, 1 << 16).unwrap();
         let staging = StagingBuffer::new(device, 1 << 10).unwrap();
         let outside = DevicePtr::NULL;
         let past_the_end = buffer.ptr().offset(1 << 16);
@@ -789,6 +793,10 @@ fn copies_and_fills_refuse_what_vulkan_cannot_do() {
             assert!(stream.fill(buffer.ptr().offset((1 << 16) - 4), 0, 8).is_err());
             assert!(stream.copy(buffer.ptr(), outside, 16).is_err());
             assert!(stream.copy(outside, buffer.ptr(), 16).is_err());
+        }
+        let other = DeviceBuffer::new(device, 1 << 16).unwrap();
+        // SAFETY: every call is refused before anything is recorded.
+        unsafe {
             // A copy cannot straddle two buffers even if they were adjacent.
             assert!(stream.copy(other.ptr(), buffer.ptr().offset(1 << 15), 1 << 16).is_err());
             // Fills are in whole, aligned 32-bit words.

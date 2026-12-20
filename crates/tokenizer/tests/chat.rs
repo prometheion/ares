@@ -338,6 +338,11 @@ fn reports_a_template_that_is_not_jinja() {
         "{% endif %}",
         "{{ 'a }}",
         "{% for a.b in x %}{% endfor %}",
+        "{%}",
+        "{%",
+        "{%-}",
+        "{%+}",
+        "{%--%}",
     ] {
         let error = ChatTemplate::new(template, "", "").unwrap_err();
         assert!(matches!(error, ChatError::Syntax(_)), "{template:?}: {error}");

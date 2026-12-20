@@ -43,7 +43,9 @@ impl<T> Yielding<T> {
     }
 
     /// The lock for a thread that only helps: `None` while another thread holds it or waits
-    /// for it. Never waits.
+    /// for it. Never waits. A helper guard is not in the flow's thread-local list of feed
+    /// locks, so a caller must not take the same lock with [`Yielding::lock`] while it holds
+    /// one.
     pub(super) fn try_help(&self) -> Result<Option<MutexGuard<'_, T>>, Poisoned> {
         if self.waiting.load(Ordering::SeqCst) > 0 {
             return Ok(None);
@@ -53,6 +55,17 @@ impl<T> Yielding<T> {
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Poisoned(_)) => Err(Poisoned),
         }
+    }
+
+    /// The lock, only if it is free now: for a thread that already holds it, where it can
+    /// only fail. Turns a re-entry into an error instead of a wait for itself ([`Flow`]
+    /// #374), and never waits or counts as a thread waiting for the lock.
+    ///
+    /// [`Flow`]: super::flow::Flow
+    pub(super) fn try_lock_for_reentry(
+        &self,
+    ) -> Result<MutexGuard<'_, T>, TryLockError<MutexGuard<'_, T>>> {
+        self.inner.try_lock()
     }
 }
 
@@ -97,6 +110,17 @@ mod tests {
         release.send(()).unwrap();
         waiter.join().unwrap();
         assert_eq!(*lock.try_help().unwrap().expect("nobody holds or wants it"), 1);
+    }
+
+    /// The re-entry check fails while the thread holds the lock and takes it once it is free:
+    /// `Flow::lock_feed` turns that failure into a clear message instead of a wait for itself.
+    #[test]
+    fn the_reentry_check_fails_while_the_lock_is_held() {
+        let lock = Yielding::new(0u32);
+        let held = lock.lock();
+        assert!(matches!(lock.try_lock_for_reentry(), Err(TryLockError::WouldBlock)));
+        drop(held);
+        assert_eq!(*lock.try_lock_for_reentry().expect("free after the guard"), 0);
     }
 
     /// Flash-Next's pattern (`Flow::pump` in a wait, `Flow::complete` at a layer's missed

@@ -126,7 +126,7 @@ impl Conductor {
             let shape = if rows <= window { Probe::Window } else { Probe::Prompt };
             let mut fastest = f64::INFINITY;
             for _ in 0..reps {
-                fastest = fastest.min(self.probe(rows, shape, pages)?.0);
+                fastest = fastest.min(self.probe(rows, shape, pages)?);
             }
             measured.push((rows, fastest));
         }
@@ -143,7 +143,7 @@ impl Conductor {
             for links in 1..longest {
                 let mut fastest = f64::INFINITY;
                 for _ in 0..2 {
-                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d), pages)?.0);
+                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d), pages)?);
                 }
                 self.drafting.chains[d].set(links, fastest);
             }
@@ -164,13 +164,57 @@ impl Conductor {
     /// One step of `rows` rows of the sequence in slot 0, from position 0, on
     /// `pages`, shaped as `shape` says (a chain is a step that only drafts,
     /// for a window of `rows` rows). Returns the time of the step in
-    /// milliseconds and what the model's own draft chain took of it.
+    /// milliseconds.
     pub(super) fn probe(
         &mut self,
         rows: u32,
         shape: Probe,
         pages: &Sequence,
-    ) -> Result<(f64, f64), ExecError> {
+    ) -> Result<f64, ExecError> {
+        let mut ms = 0.0;
+        let mut first = true;
+        loop {
+            // What was asked while the steps before ran is part of this step: a step
+            // that pauses for a request goes on once its piece is done, and writing
+            // the count it sees keeps a request that arrived meanwhile from pausing
+            // every piece to the end.
+            if let Some(asks) = &self.asks {
+                self.asked = asks.load(std::sync::atomic::Ordering::Acquire) as u32;
+            }
+            let (piece, paused) = self.probe_piece(rows, shape, pages, first)?;
+            ms += piece;
+            // The steps that measure run made-up sequences of the engine's own: a check
+            // that finds one wrong is the engine's failure.
+            if let Some(fault) = self.output.faults.first() {
+                return Err(ExecError::Device {
+                    device: 0,
+                    message: format!("a step that measures found a sequence wrong: {fault}"),
+                });
+            }
+            if !paused {
+                // A window leaves its rows for the next record to commit; a step that
+                // only drafts leaves none.
+                if shape == Probe::Window && rows > 1 {
+                    self.pending_probe = Some(Commit { row0: 0, rows, slot: 0, accepted: 1 });
+                }
+                return Ok(ms);
+            }
+            first = false;
+        }
+    }
+
+    /// One piece of a step of the warm-up: writes its record and runs it on the
+    /// devices. `first` is the probe's first piece: it carries the commit of the
+    /// step before, and gives up a paused pass left in slot 0. A later piece
+    /// resumes the pass this probe paused. Returns the piece's time in
+    /// milliseconds and whether the model paused it.
+    fn probe_piece(
+        &mut self,
+        rows: u32,
+        shape: Probe,
+        pages: &Sequence,
+        first: bool,
+    ) -> Result<(f64, bool), ExecError> {
         let cells = self.config.cells_per_page;
         let mut buffer = std::mem::take(&mut self.record);
         let used = {
@@ -181,6 +225,12 @@ impl Conductor {
                 .collect();
             let mut writer = RecordWriter::new(&mut buffer, self.step_no + 1, 1, rows)
                 .expect("room for the rows");
+            writer.asked(self.asked);
+            if first {
+                // This record says it for a request that ended paused: the next does not.
+                self.give_up = false;
+                writer.give_up_paused();
+            }
             // A window of one row is certain, as it is in a round.
             let deferred = shape != Probe::Prompt && rows > 1;
             writer.segment(0, 0, rows, !deferred).expect("room for a segment");
@@ -209,8 +259,13 @@ impl Conductor {
             // windows the last request's step left (a request that ended with drafts in
             // its last step leaves them for the next record, which is the first probe when
             // the owner measures after it, #231).
-            let mut previous: Vec<Commit> = std::mem::take(&mut self.commits);
-            previous.extend(self.pending_probe.take());
+            let previous: Vec<Commit> = if first {
+                let mut previous = std::mem::take(&mut self.commits);
+                previous.extend(self.pending_probe.take());
+                previous
+            } else {
+                Vec::new()
+            };
             writer.commits(&previous).expect("room for a commit");
             writer
                 .updates(
@@ -221,23 +276,10 @@ impl Conductor {
             writer.finish().expect("room for the header")
         };
         self.hand_over(buffer, used);
-        // A window leaves its rows for the next record to commit; a step that
-        // only drafts leaves none.
-        if shape == Probe::Window && rows > 1 {
-            self.pending_probe = Some(Commit { row0: 0, rows, slot: 0, accepted: 1 });
-        }
         // The devices waited for the warm-up and not for the host between its steps.
         self.after_idle = true;
         let ms = self.run_on_devices(used)?;
-        // The steps that measure run made-up sequences of the engine's own: a check that
-        // finds one wrong is the engine's failure.
-        if let Some(fault) = self.output.faults.first() {
-            return Err(ExecError::Device {
-                device: 0,
-                message: format!("a step that measures found a sequence wrong: {fault}"),
-            });
-        }
-        Ok((ms, self.output.draft_ms))
+        Ok((ms, self.output.paused))
     }
 }
 

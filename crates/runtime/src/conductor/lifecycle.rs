@@ -98,28 +98,38 @@ impl Conductor {
         // What the cache has for the prompt now. A request whose first
         // missing page another sequence is computing is held back. A request
         // that does not use the cache asks it nothing.
-        let (chain, cached, idle, waits_for, brought_back) = match self
-            .cache
-            .as_mut()
-            .filter(|_| uses_cache)
-        {
-            Some(cache) => {
-                let chain = cache.chain(&names);
-                // What RAM has of it comes back now, before the step is
-                // planned, so that the accounting sees the pages it took.
-                let probe = cache.probe(&mut self.pool, Some(&mut *self.exec), &chain, &names);
-                let waits = probe.found.computing.map(|(hash, _)| hash);
-                (chain, probe.resume.cached_cells as u32, probe.idle, waits, probe.brought > 0)
-            }
-            None => {
-                (Chain::new(ChainHash::root(&[]), self.config.cells_per_page), 0, 0, None, false)
-            }
-        };
+        let (chain, cached, idle_full, idle_tail, waits_for, brought_back) =
+            match self.cache.as_mut().filter(|_| uses_cache) {
+                Some(cache) => {
+                    let chain = cache.chain(&names);
+                    // What RAM has of it comes back now, before the step is
+                    // planned, so that the accounting sees the pages it took.
+                    let probe = cache.probe(&mut self.pool, Some(&mut *self.exec), &chain, &names);
+                    let waits = probe.found.computing.map(|(hash, _)| hash);
+                    (
+                        chain,
+                        probe.resume.cached_cells as u32,
+                        probe.idle_full,
+                        probe.idle_tail,
+                        waits,
+                        probe.brought > 0,
+                    )
+                }
+                None => (
+                    Chain::new(ChainHash::root(&[]), self.config.cells_per_page),
+                    0,
+                    0,
+                    false,
+                    None,
+                    false,
+                ),
+            };
         let arrival = Arrival {
             seq,
             prompt_cells: prompt_len,
             cached_cells: cached,
-            idle_cached_pages: idle,
+            idle_cached_pages: idle_full,
+            idle_cached_tail: idle_tail,
             max_new_tokens: max_tokens.map_or(room, |max| max.min(room)),
             priority,
         };
@@ -231,7 +241,8 @@ impl Conductor {
                 seq,
                 prompt_cells: a.prompt_len,
                 cached_cells: probe.resume.cached_cells as u32,
-                idle_cached_pages: probe.idle,
+                idle_cached_pages: probe.idle_full,
+                idle_cached_tail: probe.idle_tail,
                 max_new_tokens: a.max_new_tokens(self.context_length),
                 priority: a.priority,
             };
@@ -365,19 +376,20 @@ impl Conductor {
         a.waited_steps = 0;
         // What it needs to come back: the rows the cache does not hold, which
         // are claimed again step by step, as a prompt's are.
-        let (rows, idle) = match self.cache.as_mut().filter(|_| a.cache) {
+        let (rows, idle_full, idle_tail) = match self.cache.as_mut().filter(|_| a.cache) {
             Some(cache) => {
                 a.looked_at = cache.evictions;
                 let names = &a.names[..a.known as usize];
                 let probe = cache.probe(&mut self.pool, None, &a.chain, names);
                 (
                     probe.resume.compute.end.saturating_sub(probe.resume.compute.start) as u32,
-                    probe.idle,
+                    probe.idle_full,
+                    probe.idle_tail,
                 )
             }
-            None => (a.known, 0),
+            None => (a.known, 0, false),
         };
-        self.admission.set_recompute(seq, rows, idle);
+        self.admission.set_recompute(seq, rows, idle_full, idle_tail);
         self.by_id.insert(a.id, Place::Waiting);
         self.waiting.push(a);
         self.free_slots.push(slot as u32);
@@ -426,6 +438,7 @@ impl Conductor {
         if keep {
             self.keep(&mut a, slot);
         } else if let Some(cache) = &mut self.cache {
+            cache.cancel_restore(slot);
             cache.index.withdraw(a.owner);
         }
         self.stats.report(RequestReport {

@@ -9,7 +9,7 @@
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
-use crate::files::{FileError, Keys, vocabulary};
+use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
 use crate::qwen4exp::error::{Error, Result};
 
 /// The tensor of the n-gram table: the one tensor a table file of its own may carry
@@ -226,9 +226,20 @@ pub struct Ngram {
 }
 
 impl Ngram {
+    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`,
+    /// or `None` when that count overflows.
+    pub fn checked_n_heads(&self) -> Option<usize> {
+        self.ngram_size.checked_sub(1)?.checked_mul(self.heads_per_ngram)
+    }
+
     /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the head count overflows; configurations read from a file
+    /// are checked in [`Config::from_gguf`].
     pub fn n_heads(&self) -> usize {
-        (self.ngram_size - 1) * self.heads_per_ngram
+        self.checked_n_heads().expect("n-gram head count fits")
     }
 
     /// The cells of history the convolution reads besides the cell itself:
@@ -298,6 +309,17 @@ impl Config {
         let inconsistent = |what: String| Err(Error::Inconsistent { what });
 
         let block_count = keys.uint("block_count")?;
+        if block_count > MAX_BLOCKS {
+            return Err(keys
+                .bad("block_count", format!("is {block_count}, more than {MAX_BLOCKS}"))
+                .into());
+        }
+        let n_ctx = keys.uint("context_length")?;
+        if n_ctx > u32::MAX as usize {
+            return Err(keys
+                .bad("context_length", format!("is {n_ctx}, more than a 32-bit context"))
+                .into());
+        }
         let n_nextn = match keys.get("nextn_predict_layers") {
             None => 0,
             Some(value) => match value.as_u64() {
@@ -312,14 +334,15 @@ impl Config {
                 }
             },
         };
-        if n_nextn >= block_count {
-            return inconsistent(format!(
-                "{block_count} blocks cannot hold {n_nextn} MTP block(s) and a model"
-            ));
-        }
         // The arrays of the metadata have an entry for every block, the MTP
         // block's last.
-        let n_layer = block_count - n_nextn;
+        let n_layer = block_count.checked_sub(n_nextn).filter(|&n| n > 0).ok_or_else(|| {
+            Error::Inconsistent {
+                what: format!(
+                    "{block_count} blocks cannot hold {n_nextn} MTP block(s) and a model"
+                ),
+            }
+        })?;
         let n_embd = keys.uint("embedding_length")?;
         let n_stream = keys.uint("hyper_connection.count")?;
         if n_stream < 2 {
@@ -442,7 +465,7 @@ impl Config {
             n_stream,
             mixer_rank: keys.uint("hyper_connection.low_rank")?,
             n_vocab: 0,
-            n_ctx: keys.uint("context_length")?,
+            n_ctx,
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
             attention_layers,
             attention: Attention {
@@ -626,6 +649,14 @@ impl Config {
             Some(_) => token("ple.image_token_id")?,
             None => eos_token,
         };
+        let heads_per_ngram = keys.uint("ple.heads_per_ngram")?;
+        let heads =
+            (ngram_size - 1).checked_mul(heads_per_ngram).ok_or_else(|| Error::Inconsistent {
+                what: format!(
+                    "ple.ngram_size {ngram_size} and ple.heads_per_ngram {heads_per_ngram} \
+                     overflow the head count"
+                ),
+            })?;
         let name = NGRAM_TABLE;
         let table =
             gguf.tensor(name).ok_or_else(|| FileError::MissingTensor { name: name.into() })?;
@@ -634,7 +665,7 @@ impl Config {
         let mut ngram = Ngram {
             layer,
             ngram_size,
-            heads_per_ngram: keys.uint("ple.heads_per_ngram")?,
+            heads_per_ngram,
             conv_kernel: keys.uint("ple.conv_kernel")?,
             eos_token,
             image_token,
@@ -652,8 +683,7 @@ impl Config {
                 table.dims, ngram.row_dim, ngram.row_dim
             ));
         }
-        let heads = ngram.n_heads();
-        if heads * ngram.row_dim != config.n_embd {
+        if heads.checked_mul(ngram.row_dim) != Some(config.n_embd) {
             return inconsistent(format!(
                 "{heads} n-gram heads of {} values do not make one stream of {}",
                 ngram.row_dim, config.n_embd

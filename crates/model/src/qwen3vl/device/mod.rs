@@ -606,9 +606,13 @@ impl DeviceTower {
                 self.matmul(stream, &st.patch, w(st.patch.at), heads, x, pass.patches)?;
                 let (pw, ph) = (2 * pass.nx, 2 * pass.ny);
                 let side = c.table_side;
+                let side_u32 = u32::try_from(side).map_err(|_| Error::Device {
+                    what: "the position table".to_owned(),
+                    problem: format!("side {side} does not fit 32 bits"),
+                })?;
                 let grid = PositionGrid {
                     n: e,
-                    side: side as u32,
+                    side: side_u32,
                     pw,
                     ph,
                     sfx: position_factor(pw as usize, side),

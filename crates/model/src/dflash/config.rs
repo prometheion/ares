@@ -7,7 +7,7 @@ use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
 pub use crate::files::Matrix;
-use crate::files::{FileError, Keys, Table};
+use crate::files::{FileError, Keys, MAX_BLOCKS, Table};
 
 /// The `general.architecture` of a drafter file.
 pub const ARCHITECTURE: &str = "dflash";
@@ -164,6 +164,11 @@ impl Config {
             return Err(Error::Variant { what: "keys and values of different lengths".into() });
         }
         let n_layer = keys.uint("block_count")?;
+        if n_layer > MAX_BLOCKS {
+            return Err(keys
+                .bad("block_count", format!("is {n_layer}, more than {MAX_BLOCKS}"))
+                .into());
+        }
         if let Some(pattern) =
             keys.get("attention.sliding_window_pattern").and_then(|v| v.as_array())
         {

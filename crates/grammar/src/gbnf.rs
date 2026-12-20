@@ -21,6 +21,9 @@ use crate::{Error, Vocabulary};
 /// limit, and a minimum above it is an error.
 const REPEAT_LIMIT: u32 = 2000;
 
+/// How deeply grammar items may nest, in the parser and in the emitter.
+const MAX_NESTING: usize = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     /// Characters, in order.
@@ -43,6 +46,13 @@ enum Node {
     },
 }
 
+/// A node and its nesting depth: a leaf is 0, and a sequence, choice or
+/// repetition is one deeper than its deepest child.
+struct Parsed {
+    node: Node,
+    depth: usize,
+}
+
 struct Parser<'a> {
     text: &'a [char],
     at: usize,
@@ -52,6 +62,8 @@ struct Parser<'a> {
     /// The first place each rule was used, for the error of a rule never defined.
     first_use: Vec<usize>,
     rules: Vec<Option<Node>>,
+    /// The current depth of nested groups.
+    depth: usize,
 }
 
 /// The Lark text for the GBNF grammar in `text`.
@@ -65,6 +77,7 @@ pub(crate) fn to_lark(text: &str, vocab: &Vocabulary) -> Result<String, Error> {
         names: Vec::new(),
         first_use: Vec::new(),
         rules: Vec::new(),
+        depth: 0,
     };
     parser.grammar()?;
     parser.emit()
@@ -176,7 +189,7 @@ impl Parser<'_> {
         if self.rules[id].is_some() {
             return Err(self.error(start, format_args!("the rule '{name}' is defined twice")));
         }
-        self.rules[id] = Some(body);
+        self.rules[id] = Some(body.node);
         match self.peek() {
             Some('\r') => self.at += if self.peek_at(1) == Some('\n') { 2 } else { 1 },
             Some('\n') => self.at += 1,
@@ -189,18 +202,24 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn alternatives(&mut self, nested: bool) -> Result<Node, Error> {
+    fn alternatives(&mut self, nested: bool) -> Result<Parsed, Error> {
         let mut alts = vec![self.sequence(nested)?];
         while self.peek() == Some('|') {
             self.at += 1;
             self.space(true);
             alts.push(self.sequence(nested)?);
         }
-        Ok(if alts.len() == 1 { alts.pop().expect("one") } else { Node::Alt(alts) })
+        if alts.len() == 1 {
+            return Ok(alts.pop().expect("one"));
+        }
+        let depth = 1 + alts.iter().map(|alt| alt.depth).max().expect("an alternative");
+        let depth = self.checked_depth(depth, self.at)?;
+        let nodes = alts.into_iter().map(|alt| alt.node).collect();
+        Ok(Parsed { node: Node::Alt(nodes), depth })
     }
 
-    fn sequence(&mut self, nested: bool) -> Result<Node, Error> {
-        let mut items: Vec<Node> = Vec::new();
+    fn sequence(&mut self, nested: bool) -> Result<Parsed, Error> {
+        let mut items: Vec<Parsed> = Vec::new();
         while let Some(c) = self.peek() {
             let item_start = self.at;
             match c {
@@ -216,7 +235,7 @@ impl Parser<'_> {
                     }
                     self.at += 1;
                     self.space(nested);
-                    items.push(Node::Literal(literal));
+                    items.push(Parsed { node: Node::Literal(literal), depth: 0 });
                 }
                 '[' => {
                     self.at += 1;
@@ -260,7 +279,7 @@ impl Parser<'_> {
                     }
                     self.at += 1;
                     self.space(nested);
-                    items.push(Node::Class { negated, ranges });
+                    items.push(Parsed { node: Node::Class { negated, ranges }, depth: 0 });
                 }
                 '<' | '!' => {
                     let inverse = c == '!';
@@ -269,15 +288,23 @@ impl Parser<'_> {
                     }
                     let token = self.token()?;
                     self.space(nested);
-                    items.push(if inverse { Node::NotToken(token) } else { Node::Token(token) });
+                    let node = if inverse { Node::NotToken(token) } else { Node::Token(token) };
+                    items.push(Parsed { node, depth: 0 });
                 }
                 c if Self::is_word(c) => {
                     let name = self.name()?;
                     self.space(nested);
                     let id = self.rule_id(&name, item_start);
-                    items.push(Node::Rule(id));
+                    items.push(Parsed { node: Node::Rule(id), depth: 0 });
                 }
                 '(' => {
+                    if self.depth >= MAX_NESTING {
+                        return Err(self.error(
+                            item_start,
+                            format_args!("groups are nested more than {MAX_NESTING} deep"),
+                        ));
+                    }
+                    self.depth += 1;
                     self.at += 1;
                     self.space(true);
                     let inner = self.alternatives(true)?;
@@ -286,12 +313,13 @@ impl Parser<'_> {
                     }
                     self.at += 1;
                     self.space(nested);
+                    self.depth -= 1;
                     items.push(inner);
                 }
                 '.' => {
                     self.at += 1;
                     self.space(nested);
-                    items.push(Node::Any);
+                    items.push(Parsed { node: Node::Any, depth: 0 });
                 }
                 '*' | '+' | '?' | '{' => {
                     let (min, max) = self.repetition(c, nested)?;
@@ -300,12 +328,35 @@ impl Parser<'_> {
                             self.error(item_start, "expecting an item before '*', '+', '?' or '{'")
                         );
                     };
-                    items.push(Node::Repeat { item: Box::new(item), min, max });
+                    let depth = self.checked_depth(item.depth + 1, item_start)?;
+                    items.push(Parsed {
+                        node: Node::Repeat { item: Box::new(item.node), min, max },
+                        depth,
+                    });
                 }
                 _ => break,
             }
         }
-        Ok(if items.len() == 1 { items.pop().expect("one") } else { Node::Seq(items) })
+        if items.len() == 1 {
+            return Ok(items.pop().expect("one"));
+        }
+        if items.is_empty() {
+            return Ok(Parsed { node: Node::Seq(Vec::new()), depth: 0 });
+        }
+        let depth = 1 + items.iter().map(|item| item.depth).max().expect("an item");
+        let depth = self.checked_depth(depth, self.at)?;
+        let nodes = items.into_iter().map(|item| item.node).collect();
+        Ok(Parsed { node: Node::Seq(nodes), depth })
+    }
+
+    /// `depth`, refused when it is deeper than [`MAX_NESTING`].
+    fn checked_depth(&self, depth: usize, at: usize) -> Result<usize, Error> {
+        if depth > MAX_NESTING {
+            return Err(
+                self.error(at, format_args!("items are nested more than {MAX_NESTING} deep"))
+            );
+        }
+        Ok(depth)
     }
 
     /// The `*`, `+`, `?` or `{...}` at the cursor.
@@ -455,7 +506,7 @@ impl Parser<'_> {
         let _ = writeln!(out, "start: {}", self.rule_name(root));
         for (id, body) in self.rules.iter().enumerate() {
             let body = body.as_ref().expect("checked: every rule is defined");
-            let text = self.emit_alternatives(body)?;
+            let text = self.emit_alternatives(body, 0)?;
             let _ = writeln!(out, "{}: {}", self.rule_name(id), text);
         }
         Ok(out)
@@ -470,32 +521,45 @@ impl Parser<'_> {
     }
 
     /// `node` as the alternatives of a rule or a group.
-    fn emit_alternatives(&self, node: &Node) -> Result<String, Error> {
+    fn emit_alternatives(&self, node: &Node, depth: usize) -> Result<String, Error> {
+        let depth = self.nesting(depth)?;
         match node {
             Node::Alt(alts) => {
                 let parts: Result<Vec<_>, _> =
-                    alts.iter().map(|alt| self.emit_sequence(alt)).collect();
+                    alts.iter().map(|alt| self.emit_sequence(alt, depth + 1)).collect();
                 Ok(parts?.join(" | "))
             }
-            other => self.emit_sequence(other),
+            other => self.emit_sequence(other, depth),
         }
     }
 
     /// `node` as a sequence of items.
-    fn emit_sequence(&self, node: &Node) -> Result<String, Error> {
+    fn emit_sequence(&self, node: &Node, depth: usize) -> Result<String, Error> {
+        let depth = self.nesting(depth)?;
         match node {
             Node::Seq(items) => {
                 let parts: Result<Vec<_>, _> =
-                    items.iter().map(|item| self.emit_item(item)).collect();
+                    items.iter().map(|item| self.emit_item(item, depth + 1)).collect();
                 Ok(parts?.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "))
             }
-            other => self.emit_item(other),
+            other => self.emit_item(other, depth),
         }
+    }
+
+    /// `depth`, refused when it is deeper than [`MAX_NESTING`].
+    fn nesting(&self, depth: usize) -> Result<usize, Error> {
+        if depth > MAX_NESTING {
+            return Err(Error::Gbnf(format!(
+                "grammar: items are nested more than {MAX_NESTING} deep"
+            )));
+        }
+        Ok(depth)
     }
 
     /// `node` as one item: something a repetition can follow. Empty when it
     /// matches nothing but the empty text.
-    fn emit_item(&self, node: &Node) -> Result<String, Error> {
+    fn emit_item(&self, node: &Node, depth: usize) -> Result<String, Error> {
+        let depth = self.nesting(depth)?;
         Ok(match node {
             Node::Literal(text) => literal(text),
             Node::Class { negated, ranges } => class(*negated, ranges),
@@ -520,11 +584,11 @@ impl Parser<'_> {
                 format!("({})", parts.join(" | "))
             }
             Node::Seq(_) | Node::Alt(_) => {
-                let inner = self.emit_alternatives(node)?;
+                let inner = self.emit_alternatives(node, depth)?;
                 if inner.is_empty() { String::new() } else { format!("({inner})") }
             }
             Node::Repeat { item, min, max } => {
-                let inner = self.emit_item(item)?;
+                let inner = self.emit_item(item, depth + 1)?;
                 if inner.is_empty() || (*min == 0 && *max == Some(0)) {
                     return Ok(String::new());
                 }

@@ -35,7 +35,7 @@ takes one to two milliseconds.
 
 | Field | Rule |
 | --- | --- |
-| `grammar` | GBNF as llama.cpp reads it: `root`, literals and classes, groups, `*`, `+`, `?`, `{m,n}`, `.`, `<[id]>` and `!<[id]>` tokens, comments, the same line rules. Translated to the engine's Lark syntax; a syntax error gives line and column. Left recursion, which llama.cpp refuses, works |
+| `grammar` | GBNF as llama.cpp reads it: `root`, literals and classes, groups, `*`, `+`, `?`, `{m,n}`, `.`, `<[id]>` and `!<[id]>` tokens, comments, the same line rules; groups, sequences, alternatives and repetition chains nest at most 128 levels deep. Translated to the engine's Lark syntax; a syntax error gives line and column. Left recursion, which llama.cpp refuses, works |
 | `json_schema`, `response_format` | the engine's JSON compiler, in llama.cpp's way: unknown keywords are left out (the engine's default would refuse them); white space between parts is llama.cpp's (one space, or line breaks and an indent of up to 20, so a model cannot fill its reply with blanks); `$ref` is followed inside the schema, a remote one is refused (nothing is fetched). An empty schema is any object, as llama-server reads it |
 | Lark (`Shape::Lark`) | the server's own grammar for tool calls; no request field sets it |
 

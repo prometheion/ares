@@ -37,12 +37,14 @@ block) does not speculate, and the plan says so.
 | Model | Default `--drafters` |
 | --- | --- |
 | a dense model whose file carries an MTP block | `mtp` |
-| a mixture by name whose table says so (`Named::mtp_by_default`, [Models by name](models-by-name.md)) | `mtp`, weighed at its first load (below) |
-| a mixture's file | none |
+| a model the table knows, by name or by file (`Named::mtp_by_default`, [Models by name](models-by-name.md)) | `mtp`; a mixture's block is weighed at its first load (below) |
+| a mixture the table does not know whose file carries an MTP block | `mtp`, weighed at its first load (below) |
+| a file whose block is older than the table's (`older_by_default`) | none |
 
-`--drafters` names drafters by kind (`mtp`, `dflash`) or by file. A kind the model file does not
-carry is fetched, and every drafter is written in Q4 and Q2 at its first load and kept by the
-drafts that are right ([Models by name](models-by-name.md#the-drafters)).
+DFlash is never part of the default: it is fetched on first use, and is named with `--drafters
+dflash`. `--drafters` names drafters by kind (`mtp`, `dflash`) or by file. A kind the model file
+does not carry is fetched, and every drafter is written in Q4 and Q2 at its first load and kept
+by the drafts that are right ([Models by name](models-by-name.md#the-drafters)).
 
 **Where the block drafts.** Alone or under a tensor split: on the device that embeds. Under a
 layer split: on the last device, which holds the head, for every model (Flash-Next with its own

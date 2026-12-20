@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use ares_core::GgmlType;
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::files::FileError;
 use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
@@ -33,6 +33,84 @@ fn tokens(shape: &Shape, n: usize, seed: u64) -> Vec<u32> {
 
 fn bits(x: &[f32]) -> Vec<u32> {
     x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Metadata (and the two tensors the configuration reads) of a small
+/// `qwen4exp` file with chosen values for three keys.
+fn metadata_with(block_count: u64, context_length: u64, heads_per_ngram: u64) -> Vec<u8> {
+    let tokens: Vec<String> = (0..96).map(|i| format!("t{i}")).collect();
+    let multipliers = [1u64, 2, 3];
+    GgufBuilder::new()
+        .str("general.architecture", "qwen4exp")
+        .u64("qwen4exp.block_count", block_count)
+        .u64("qwen4exp.context_length", context_length)
+        .u64("qwen4exp.embedding_length", 32)
+        .u64("qwen4exp.attention.head_count", 4)
+        .u64("qwen4exp.attention.head_count_kv", 2)
+        .u64("qwen4exp.attention.key_length", 12)
+        .u64("qwen4exp.attention.value_length", 12)
+        .f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6)
+        .u64("qwen4exp.rope.dimension_count", 8)
+        .u32_array("qwen4exp.rope.dimension_sections", &[2, 1, 1, 0])
+        .f32("qwen4exp.rope.freq_base", 10_000.0)
+        .u64("qwen4exp.full_attention_interval", 4)
+        .bool_array(
+            "qwen4exp.attention.recurrent_layers",
+            &[true, true, true, false, true, true, true, false],
+        )
+        .u32_array("qwen4exp.attention.compress_ratios", &[0, 0, 0, 4, 0, 0, 0, 4])
+        .u64("qwen4exp.attention.indexer.head_count", 3)
+        .u64("qwen4exp.attention.indexer.key_length", 10)
+        .u64("qwen4exp.attention.indexer.top_k", 8)
+        .u64("qwen4exp.ssm.conv_kernel", 4)
+        .u64("qwen4exp.ssm.state_size", 6)
+        .u64("qwen4exp.ssm.group_count", 2)
+        .u64("qwen4exp.ssm.time_step_rank", 6)
+        .u64("qwen4exp.ssm.inner_size", 36)
+        .u64("qwen4exp.hyper_connection.count", 3)
+        .u64("qwen4exp.hyper_connection.low_rank", 5)
+        .u64("qwen4exp.expert_count", 12)
+        .u64("qwen4exp.expert_used_count", 3)
+        .u64("qwen4exp.expert_feed_forward_length", 10)
+        .u64("qwen4exp.expert_shared_feed_forward_length", 14)
+        .u32_array("qwen4exp.ple.layers", &[1])
+        .u64("qwen4exp.ple.ngram_size", 3)
+        .u64("qwen4exp.ple.heads_per_ngram", heads_per_ngram)
+        .u64("qwen4exp.ple.conv_kernel", 4)
+        .u64("qwen4exp.ple.eos_token_id", 7)
+        .u64("qwen4exp.ple.image_token_id", 9)
+        .u64_array("qwen4exp.ple.layer_multipliers", &multipliers)
+        .u64_array("qwen4exp.ple.head_vocab_sizes", &[101, 103, 107, 109])
+        .u64_array("qwen4exp.ple.head_offsets", &[0, 101, 204, 311])
+        .u64("qwen4exp.embedding_length_per_layer_input", 8)
+        .str_array("tokenizer.ggml.tokens", &tokens)
+        .tensor_f32("token_embd.weight", &[32, 96], &vec![0.0; 32 * 96])
+        .tensor_f32("per_layer_token_embd.weight", &[8, 424], &vec![0.0; 8 * 424])
+        .build()
+}
+
+#[test]
+fn malformed_sizes_are_refused_before_allocating() {
+    let refused = |name: &str, block_count, context_length, heads_per_ngram| {
+        let bytes = metadata_with(block_count, context_length, heads_per_ngram);
+        Config::from_gguf(&open(name, &bytes)).unwrap_err()
+    };
+    // 4097 is one past the architectural bound of 4096.
+    let e = refused("blocks", 4097, 4096, 2);
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "qwen4exp.block_count"),
+        "{e}"
+    );
+    let e = refused("context", 8, 1u64 << 32, 2);
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "qwen4exp.context_length"),
+        "{e}"
+    );
+    let e = refused("heads", 8, 4096, (1u64 << 63) + 4);
+    assert!(
+        matches!(&e, Error::Inconsistent { what } if what.contains("overflow the head count")),
+        "{e}"
+    );
 }
 
 #[test]

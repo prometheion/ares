@@ -60,6 +60,7 @@ layout(push_constant, std430) uniform Push {
     uint64_t st_lse;
     uint64_t cfg;
     float scale_log2;
+    uint count;
 } pc;
 
 const uint D = ATTN_D;
@@ -249,6 +250,9 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint warp = tid >> 5, lane = lane32();
     const uint64_t item = ares_group();
+    if (item >= uint64_t(pc.count)) {
+        return;
+    }
     const uvec4 w0 = ld16(pc.items + 48ul * item);
     const uvec4 w1 = ld16(pc.items + 48ul * item + 16ul);
     const uvec4 w2 = ld16(pc.items + 48ul * item + 32ul);

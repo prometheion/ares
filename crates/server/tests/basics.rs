@@ -141,6 +141,57 @@ async fn text_and_conversations_become_the_tokens_a_request_gets() {
 }
 
 #[tokio::test]
+async fn token_and_text_limits_return_400_at_the_route_bounds() {
+    const MAX_TOKENS: usize = 1_000_000;
+    const MAX_TEXT: usize = 16 << 20;
+    let engine = instant();
+    let app = app(&engine).await;
+    let tokenize = |extra: Value| {
+        let mut body = json!({"model": "mock", "content": "x"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body.to_string()
+    };
+
+    engine.set_tokenize(MAX_TOKENS + 1);
+    let (status, body) = json(post(&app, "/tokenize", &tokenize(json!({}))).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("1000001") && message.contains("1000000"), "{message}");
+
+    engine.set_tokenize(MAX_TOKENS);
+    let response = post(&app, "/tokenize", &tokenize(json!({}))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let many = json!({"model": "mock", "tokens": vec![0u32; MAX_TOKENS + 1]});
+    let (status, body) = call(&app, "/detokenize", many).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("1000001") && message.contains("1000000"), "{message}");
+
+    engine.set_pieces(MAX_TEXT + 1);
+    let one = json!({"model": "mock", "tokens": [0]});
+    for (path, body) in
+        [("/tokenize", tokenize(json!({"with_pieces": true}))), ("/detokenize", one.to_string())]
+    {
+        let (status, body) = json(post(&app, path, &body).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("16777217") && message.contains("16777216"), "{message}");
+    }
+
+    engine.set_tokenize(1);
+    engine.set_pieces(MAX_TEXT);
+    let response = post(&app, "/tokenize", &tokenize(json!({"with_pieces": true}))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = post(&app, "/detokenize", &one.to_string()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    engine.set_pieces(MAX_TOKENS);
+    let exact_tokens = json!({"model": "mock", "tokens": vec![0u32; MAX_TOKENS]});
+    let response = post(&app, "/detokenize", &exact_tokens.to_string()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn props_say_what_the_model_is() {
     let app = served(&synthetic(Some("</think>"), None)).await;
     let (status, body) = json(get(&app, "/props").await).await;

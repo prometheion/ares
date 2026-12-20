@@ -274,29 +274,42 @@ impl CpuPool {
             team: std::sync::OnceLock::new(),
         });
         let mut threads = Vec::with_capacity(placement.cpus.len());
-        for (n, cpu) in placement.cpus.iter().copied().enumerate() {
-            let shared = Arc::clone(&shared);
-            let vector = features.vector;
-            let thread = std::thread::Builder::new()
-                .name(format!("ares-expert-{n}"))
-                .spawn(move || shared.worker(cpu, vector))
-                .map_err(|e| CpuError::Job(format!("cannot start a worker: {e}")))?;
-            threads.push(thread);
-        }
-        // Every worker measures its core first (a few milliseconds); the
-        // team is what they found together.
-        let started = Instant::now();
-        loop {
-            let speeds = shared.speeds.lock().unwrap_or_else(PoisonError::into_inner);
-            if speeds.len() == threads.len() {
-                let _ = shared.team.set(Team::of(&speeds));
-                break;
+        let started: Result<(), CpuError> = (|| {
+            for (n, cpu) in placement.cpus.iter().copied().enumerate() {
+                let shared = Arc::clone(&shared);
+                let vector = features.vector;
+                let thread = std::thread::Builder::new()
+                    .name(format!("ares-expert-{n}"))
+                    .spawn(move || shared.worker(cpu, vector))
+                    .map_err(|e| CpuError::Job(format!("cannot start a worker: {e}")))?;
+                threads.push(thread);
             }
-            drop(speeds);
-            if started.elapsed() > Duration::from_secs(10) {
-                return Err(CpuError::Job("the workers did not start".into()));
+            // Every worker measures its core first (a few milliseconds); the
+            // team is what they found together.
+            let started = Instant::now();
+            loop {
+                let speeds = shared.speeds.lock().unwrap_or_else(PoisonError::into_inner);
+                if speeds.len() == threads.len() {
+                    let _ = shared.team.set(Team::of(&speeds));
+                    return Ok(());
+                }
+                drop(speeds);
+                if started.elapsed() > Duration::from_secs(10) {
+                    return Err(CpuError::Job("the workers did not start".into()));
+                }
+                std::thread::sleep(Duration::from_micros(200));
             }
-            std::thread::sleep(Duration::from_micros(200));
+        })();
+        if let Err(error) = started {
+            shared.stop.store(true, Ordering::SeqCst);
+            {
+                let _guard = shared.sleep.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.wake.notify_all();
+            }
+            for thread in threads.drain(..) {
+                let _ = thread.join();
+            }
+            return Err(error);
         }
         Ok(Self { features, shared, threads, free: placement.free.clone() })
     }
