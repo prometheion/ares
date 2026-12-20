@@ -357,7 +357,6 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                         out.ptr(),
                         DevicePtr::NULL,
                         0,
-                        0,
                     )
                     .unwrap()
             });

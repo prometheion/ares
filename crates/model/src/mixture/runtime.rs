@@ -347,23 +347,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         self.text.projector()
     }
 
-    /// Gives the model a static token table for the read ahead of drafts: its
-    /// first MoE layers' usual experts per token. Refused when the table is
-    /// for another shape of experts. Before the runtime opens the parts.
-    pub fn with_token_table(mut self, table: ares_weights::TokenTable) -> Result<Self, OpenError> {
-        let layers = self.config.n_layer;
-        let experts = self.config.experts().count;
-        if table.experts() != experts || table.layers() > layers {
-            return Err(OpenError::Choice(format!(
-                "--token-table: the table is for {} experts in {} layers, the model has {experts}                  experts in {layers} layers",
-                table.experts(),
-                table.layers()
-            )));
-        }
-        self.opts.token_table = Some(Arc::new(table));
-        Ok(self)
-    }
-
     /// Gives every drafter of the model a draft vocabulary (`blocks/head.rs`):
     /// the output head's rows of its tokens come first, the drafters read only
     /// them, and the device of the head keeps the rows of the embedding table
@@ -474,6 +457,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
+        if !B::DFLASH {
+            return choice("the DFlash drafter's kernels are not built on this backend".into());
+        }
         if self.opts.part.window_rows < 2 {
             return choice("the DFlash drafter needs windows of at least two rows".into());
         }
@@ -977,6 +963,10 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 
     fn attention_tree_rows(&self) -> Option<u32> {
         Some(self.config.indexer.dense_limit() as u32)
+    }
+
+    fn draft_trees(&self) -> bool {
+        self.opts.part.trees
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {

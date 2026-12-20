@@ -889,6 +889,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             mtp: self.mtp.as_ref().map(|m| &m.driver),
             dflash: self.dflash.get(),
             away: self.dflash.away_list(),
+            trees: self.opts.trees,
         }
     }
 

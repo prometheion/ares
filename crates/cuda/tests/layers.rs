@@ -923,7 +923,6 @@ impl DeltaStep {
                 out.ptr(),
                 DevicePtr::NULL,
                 0,
-                0,
             )?;
         }
         let out = gpu.read(&out, self.rows * self.shape.value_dim() as usize);

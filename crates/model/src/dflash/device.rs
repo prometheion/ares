@@ -184,6 +184,8 @@ pub struct DrafterSetup {
     pub window_rows: u32,
     /// The rows of the model's draft head, which the logits of a pass hold.
     pub head_rows: u32,
+    /// Whether the drafter fills best-first trees for its passes.
+    pub trees: bool,
 }
 
 /// The sizes of the drafter on a device, before anything is allocated: what a
@@ -222,14 +224,19 @@ fn arena_and_ring(c: &Config, w: &Weights<'_>, setup: &DrafterSetup) -> (u64, u6
 
 fn record_bytes(c: &Config, setup: &DrafterSetup) -> u64 {
     let pass_rows = u64::from(setup.max_slots) * c.block as u64;
-    // Per row of a step its slot and position; per pass row its position and
-    // its input (the embedding); per sequence two small records.
-    (u64::from(setup.max_rows) * 8
-        + pass_rows * 4
-        + pass_rows * c.n_embd as u64 * 4
-        + u64::from(setup.max_slots) * 32
-        + 1024)
-        .next_multiple_of(256)
+    let aligned = |bytes: u64| bytes.next_multiple_of(256);
+    // Per step row a slot and a position for the inject, and their own for an
+    // accepted tree path; per pass row its position and its input (the
+    // embedding); per sequence two small records.
+    let inject_rows = aligned(u64::from(setup.max_rows) * 4);
+    (2 * inject_rows
+        + inject_rows
+        + inject_rows
+        + aligned(pass_rows * 4)
+        + aligned(pass_rows * c.n_embd as u64 * 4)
+        + aligned(u64::from(setup.max_slots) * DflashSeq::BYTES as u64)
+        + aligned(u64::from(setup.max_slots) * DflashSelect::BYTES as u64))
+    .next_multiple_of(256)
 }
 
 fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
@@ -298,6 +305,8 @@ pub struct Drafter<B: Gpu = Cuda> {
     /// Where the records of the inject and of the pass are in `records`.
     inject_slots: u64,
     inject_positions: u64,
+    tree_slots: u64,
+    tree_positions: u64,
     pass_positions: u64,
     pass_x: u64,
     pass_seqs: u64,
@@ -319,6 +328,8 @@ pub struct Drafter<B: Gpu = Cuda> {
     probs_host: B::PinnedBuffer,
     /// The tree nodes of the last pass, one [`ares_cuda::DflashTreeNode`] per place.
     tree_host: B::PinnedBuffer,
+    /// Whether the drafter fills best-first trees for its passes.
+    trees: bool,
     drafted: u32,
     clock: [B::Event; 2],
     clock_pending: bool,
@@ -454,12 +465,14 @@ impl<B: Gpu> Drafter<B> {
         };
         let ring = B::DeviceBuffer::new(device, ring_bytes)?;
         let scratch_buf = B::DeviceBuffer::new(device, s.len)?;
-        // Records: the inject's rows, then the pass's.
+        // Records: the inject's rows, an accepted tree path's rows, then the
+        // pass's.
         let pass_rows = u64::from(setup.max_slots) * c.block as u64;
         let inject_slots = 0;
         let inject_positions = (u64::from(setup.max_rows) * 4).next_multiple_of(256);
-        let pass_positions =
-            inject_positions + (u64::from(setup.max_rows) * 4).next_multiple_of(256);
+        let tree_slots = inject_positions + (u64::from(setup.max_rows) * 4).next_multiple_of(256);
+        let tree_positions = tree_slots + (u64::from(setup.max_rows) * 4).next_multiple_of(256);
+        let pass_positions = tree_positions + (u64::from(setup.max_rows) * 4).next_multiple_of(256);
         let pass_x = pass_positions + (pass_rows * 4).next_multiple_of(256);
         let pass_seqs = pass_x + (pass_rows * c.n_embd as u64 * 4).next_multiple_of(256);
         let pass_select = pass_seqs
@@ -481,6 +494,8 @@ impl<B: Gpu> Drafter<B> {
             records: B::DeviceBuffer::new(device, records)?,
             inject_slots,
             inject_positions,
+            tree_slots,
+            tree_positions,
             pass_positions,
             pass_x,
             pass_seqs,
@@ -494,6 +509,7 @@ impl<B: Gpu> Drafter<B> {
             pass: Vec::new(),
             probs_host: B::PinnedBuffer::new(device, drafted * 4)?,
             tree_host: B::PinnedBuffer::new(device, drafted * 16)?,
+            trees: setup.trees,
             drafted: 0,
             clock: [B::Event::timed(device)?, B::Event::timed(device)?],
             clock_pending: false,
@@ -882,8 +898,10 @@ impl<B: Gpu> Drafter<B> {
                 return Err(invalid(format!("slot {} of {}", c.slot, self.setup.max_slots)));
             }
         }
-        // The inject records of the rows: one slot and one position per row.
-        let (slots_at, positions_at) = (self.inject_slots, self.inject_positions);
+        // The inject records of the rows: one slot and one position per row,
+        // in regions of their own so the next step's `begin_step` does not
+        // overwrite them before these copies have run.
+        let (slots_at, positions_at) = (self.tree_slots, self.tree_positions);
         {
             let host: &mut [u8] = &mut self.host;
             let mut at = slots_at as usize;
@@ -927,12 +945,20 @@ impl<B: Gpu> Drafter<B> {
             if inject.rows.is_empty() {
                 continue;
             }
-            for &row in &inject.rows {
+            let mut at = 0usize;
+            while at < inject.rows.len() {
+                let start = at;
+                at += 1;
+                while at < inject.rows.len() && inject.rows[at] == inject.rows[at - 1] + 1 {
+                    at += 1;
+                }
+                let rows = (at - start) as u32;
+                let row = inject.rows[start];
                 let src = fused.offset(u64::from(row) * u64::from(d) * 4);
                 let slots = self.rec(slots_at).offset(u64::from(off) * 4);
                 let positions = self.rec(positions_at).offset(u64::from(off) * 4);
-                // SAFETY: the scratch holds the row; the records the position and
-                // slot of this row.
+                // SAFETY: the scratch holds the rows; the records the positions
+                // and slot of these rows.
                 unsafe {
                     kernels.rms_norm_f32(
                         stream,
@@ -940,13 +966,13 @@ impl<B: Gpu> Drafter<B> {
                         self.weight(self.w.fc_out_norm),
                         g,
                         d,
-                        1,
+                        rows,
                         c.eps,
                     )?;
                 }
                 for (l, layer) in self.w.layers.iter().enumerate() {
-                    self.product(kernels, stream, &layer.k, g, 1, k)?;
-                    self.product(kernels, stream, &layer.v, g, 1, v)?;
+                    self.product(kernels, stream, &layer.k, g, rows, k)?;
+                    self.product(kernels, stream, &layer.v, g, rows, v)?;
                     // SAFETY: as in `inject`.
                     unsafe {
                         self.kernels.head_norm_rope(
@@ -958,13 +984,13 @@ impl<B: Gpu> Drafter<B> {
                             positions,
                             c.rope_base,
                             c.eps,
-                            1,
+                            rows,
                         )?;
                         self.kernels
-                            .ring_write(stream, k, v, &ring, slots, positions, l as u32, 1)?;
+                            .ring_write(stream, k, v, &ring, slots, positions, l as u32, rows)?;
                     }
                 }
-                off += 1;
+                off += rows;
             }
             let n = inject.rows.len() as u32;
             let ring = &mut self.rings[inject.slot as usize];
@@ -1313,16 +1339,18 @@ impl<B: Gpu> Drafter<B> {
                 self.at(s.probs),
                 n,
             )?;
-            self.kernels.tree(
-                stream,
-                self.at(s.vals),
-                self.at(s.lattice),
-                self.rec(self.pass_select),
-                k,
-                drafted,
-                self.at(s.tree),
-                n,
-            )?;
+            if self.trees {
+                self.kernels.tree(
+                    stream,
+                    self.at(s.vals),
+                    self.at(s.lattice),
+                    self.rec(self.pass_select),
+                    k,
+                    drafted,
+                    self.at(s.tree),
+                    n,
+                )?;
+            }
             // The shares and the best-first trees, to where the host reads them after the step.
             let total = self.pass.iter().map(|p| p.place + p.wanted).max().unwrap_or(0);
             stream.copy_to_host(
@@ -1330,11 +1358,13 @@ impl<B: Gpu> Drafter<B> {
                 self.at(s.probs),
                 total as usize * 4,
             )?;
-            stream.copy_to_host(
-                self.tree_host.as_mut_ptr(),
-                self.at(s.tree),
-                total as usize * 16,
-            )?;
+            if self.trees {
+                stream.copy_to_host(
+                    self.tree_host.as_mut_ptr(),
+                    self.at(s.tree),
+                    total as usize * 16,
+                )?;
+            }
             self.drafted = total;
         }
         self.clock[1].record(stream)?;
@@ -1357,7 +1387,7 @@ impl<B: Gpu> Drafter<B> {
     /// parent node in its window (`None` for a child of the newest token),
     /// its depth and the chance of its path. `None` for an unused place.
     pub fn tree_node(&self, place: u32) -> Option<ares_cuda::DflashTreeNode> {
-        if place >= self.drafted {
+        if !self.trees || place >= self.drafted {
             return None;
         }
         let at = place as usize * ares_cuda::DflashTreeNode::BYTES;
@@ -1440,6 +1470,12 @@ impl<B: Gpu> Drafter<B> {
     /// [`Reference::layers`](super::Reference) does.
     pub fn run_layers(&mut self, n: usize) {
         self.layers_run = n.min(self.c.n_layer);
+    }
+
+    /// For tests: where the unary scores of the last selection pass lie in
+    /// the scratch (`k` f32 per row).
+    pub fn selection_vals(&self) -> u64 {
+        self.s.vals
     }
 
     /// The cells per slot of the ring.

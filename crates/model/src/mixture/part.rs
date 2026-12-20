@@ -210,6 +210,10 @@ pub struct Options {
     /// indexer's picks, and the copies in VRAM that hold it (#327). The model's parts carry it
     /// for the block (`mtp::block_options`) and attend as before.
     pub mtp_window: MtpWindow,
+    /// Whether the drafters offer best-first draft trees and the model
+    /// verifies them. False offers chains only, for alternating measurements;
+    /// tree-only memory is then not allocated.
+    pub trees: bool,
 }
 
 /// The window of the newest cells an MTP block's links attend over past the indexer's dense
@@ -272,6 +276,7 @@ impl Default for Options {
             pass_rows: 0,
             drafter_bytes: 0,
             mtp_window: MtpWindow::default(),
+            trees: true,
         }
     }
 }
@@ -1000,7 +1005,7 @@ impl<B: MixtureGpu> Part<B> {
             opts.max_slots,
         )?;
         let tables = B::DeviceBuffer::new(device, tables_bytes)?;
-        let rec = Recurrent::new(device, ledger, label, &f.rec, opts.max_slots)?;
+        let rec = Recurrent::new(device, ledger, label, &f.rec, opts.trees)?;
         let kept_raw =
             (f.raw_bytes > 0).then(|| B::DeviceBuffer::new(device, f.raw_bytes)).transpose()?;
         // The zeros stay zeros.
@@ -1042,7 +1047,7 @@ impl<B: MixtureGpu> Part<B> {
                     opts.max_slots,
                     opts.table_stride(),
                     false,
-                    opts.window_rows,
+                    if opts.trees { opts.window_rows } else { 0 },
                 )
             })
             .transpose()?
@@ -2003,6 +2008,13 @@ impl<B: MixtureGpu> Part<B> {
         // The links of an MTP block over a window of the newest cells (#327): no lists and no
         // selection, every row its window.
         let window = self.link_window();
+        let any_tree = env.trees.iter().any(|&tree| tree);
+        if last > ix.dense_limit() && any_tree {
+            return Err(invalid(format!(
+                "a draft tree row past the indexer's dense limit ({}) is verified as a chain",
+                ix.dense_limit()
+            )));
+        }
         if window > 0 && last > ix.dense_limit() {
             let mut planner = B::Planner::new(geo, config, n_rows);
             kv.plan_windows(&mut planner, env.segments, &self.entries, stride, window)?;
@@ -3319,6 +3331,13 @@ impl<B: MixtureGpu> Part<B> {
                     has_tree = true;
                     if let Some(o) = outcome {
                         record.set_position(j, o.position as i32)?;
+                        let want = *count as usize;
+                        if o.path.len() != want && !(o.path.is_empty() && *count <= 1) {
+                            return Err(invalid(format!(
+                                "a tree commit of {count} accepted rows has {} path rows",
+                                o.path.len()
+                            )));
+                        }
                         if *count > 0 && !o.path.is_empty() {
                             record.set_commit_path(j, &o.path)?;
                             tree_windows.push(crate::blocks::kv::TreeCommit {
@@ -3327,6 +3346,10 @@ impl<B: MixtureGpu> Part<B> {
                                 rows: o.path.clone(),
                             });
                         }
+                    } else if *count > 1 {
+                        return Err(invalid(format!(
+                            "a tree commit of {count} accepted rows has no path"
+                        )));
                     } else {
                         let pos = record.segment(j)?.pos0;
                         record.set_position(j, pos)?;
@@ -3366,6 +3389,13 @@ impl<B: MixtureGpu> Part<B> {
         }
         let ib = self.f.inbox;
         let bytes = record.as_bytes();
+        if bytes.len() as u64 > ib.record_cap {
+            return Err(invalid(format!(
+                "a commit record of {} bytes; the inbox holds {}",
+                bytes.len(),
+                ib.record_cap
+            )));
+        }
         if !self.holds_state() {
             return Ok(());
         }

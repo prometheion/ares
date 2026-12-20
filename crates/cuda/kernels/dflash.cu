@@ -442,6 +442,7 @@ static __device__ void ares_dflash_tree_children(
     }
     float sum = 0.0f;
     for (uint32_t c = 0; c < k; ++c) sum += __expf(logits[c] - best);
+    if (isnan(best) || isnan(sum)) return;
     sum = fmaxf(sum, FLT_MIN);
     bool used[32];
     for (uint32_t c = 0; c < k; ++c) used[c] = false;

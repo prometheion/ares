@@ -46,6 +46,8 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     /// Whether this part keeps the sequences the n-gram table is read for.
     pub(super) drives_ngram: bool,
     pub(super) routing: Routing,
+    /// Whether the model's drafters offer best-first trees.
+    pub(super) trees: bool,
     pub(super) part: Part<B>,
     pub(super) flow: Arc<Flow<B>>,
     /// The step being enqueued as the record says it, kept to reuse the
@@ -129,6 +131,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             copies_only: false,
             drives_ngram: part.ngram_layer().is_some(),
             routing,
+            trees: o.trees,
             part,
             flow,
             out_rows: Vec::new(),
@@ -148,6 +151,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             mtp: self.mtp.as_ref().map(MtpBlock::driver),
             dflash: self.part.dflash(),
             away: self.part.dflash_away_list(),
+            trees: self.trees,
         }
     }
 }
@@ -361,8 +365,14 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         // the part that embeds.
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.n_embd()));
         let rotary = (!self.inputs.rotary.is_empty()).then_some(self.inputs.rotary.as_slice());
-        let mut host =
-            StepRecord::new(&self.inputs.segments, &self.inputs.tokens, rotary, &self.out_rows)?;
+        let has_trees = self.inputs.trees.iter().any(|&tree| tree);
+        let mut host = StepRecord::new_with_trees(
+            &self.inputs.segments,
+            &self.inputs.tokens,
+            rotary,
+            &self.out_rows,
+            &self.inputs.trees,
+        )?;
         for (i, s) in self.inputs.segments.iter().enumerate() {
             if self.inputs.replay.iter().any(|r| r.contains(&s.row0)) {
                 host.mark_replay(i)?;
@@ -371,7 +381,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 host.mark_tree(i)?;
             }
         }
-        host.set_tree_arrays(&self.inputs.tree_parents, &self.inputs.tree_steps);
+        if has_trees {
+            host.set_tree_arrays(&self.inputs.tree_parents, &self.inputs.tree_steps);
+        }
         let (segments, tokens, replay) =
             (&self.inputs.segments, &self.inputs.tokens, &self.inputs.replay);
 

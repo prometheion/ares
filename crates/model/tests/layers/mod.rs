@@ -398,7 +398,6 @@ fn recurrent_protocol(
                     out_b.ptr(),
                     no_tree.ptr(),
                     0,
-                    0,
                 )
                 .unwrap();
             // Direct segments commit their window right away, while the inputs are there.
@@ -728,7 +727,6 @@ fn run_block(
                 delta_stride,
                 o.ptr(),
                 no_tree.ptr(),
-                0,
                 0,
             )
             .unwrap();

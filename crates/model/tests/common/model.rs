@@ -184,6 +184,10 @@ impl Model for Wrapped {
         self.inner.attention_tree_rows()
     }
 
+    fn draft_trees(&self) -> bool {
+        self.inner.draft_trees()
+    }
+
     fn drafters(&self) -> Vec<Drafter> {
         self.inner.drafters()
     }

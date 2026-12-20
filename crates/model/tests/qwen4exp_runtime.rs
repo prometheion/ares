@@ -35,8 +35,8 @@ use ares_model::qwen4exp::{
 use ares_runtime::expert_store::Serve;
 use ares_runtime::testing::FaultWatch;
 use ares_runtime::{
-    DeviceModel, DeviceTransfer, DrafterKind, EncodedPrompt, GpuConfig, ImageInput, ImageSpan,
-    Logits, Machine, Model, ModelDrafts, ModelError, Pick, RecordView, Rule, Runtime,
+    DeviceModel, DeviceTransfer, DrafterKind, EncodedPrompt, GpuConfig, GraphCounts, ImageInput,
+    ImageSpan, Logits, Machine, Model, ModelDrafts, ModelError, Pick, RecordView, Rule, Runtime,
     RuntimeConfig, SequenceFault, Spans, StepContext, TowerJob, TransferContext, Vision,
 };
 use ares_tokenizer::ChatOptions;
@@ -4684,42 +4684,6 @@ fn start_dflash_window(
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
-/// [`start_dflash_window`] without a drafter on a device of its own, on `devices` of any
-/// backend.
-fn start_dflash_window_on<D: GpuDevice>(
-    devices: Vec<D>,
-    path: &std::path::Path,
-    file: Arc<ares_model::dflash::File>,
-    (rows, cells): (u32, u32),
-    window_rows: u32,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
-where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
-{
-    let gguf = Gguf::open(path).unwrap();
-    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, rows);
-    opts.part.cells = cells;
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells)
-        .unwrap()
-        .with_dflash(file)
-        .expect("the drafter fits the model");
-    let inner = Arc::new(inner);
-    let config = RuntimeConfig {
-        pages: 16,
-        cells_per_page: 128,
-        max_slots: SLOTS,
-        window_rows,
-        warm_up: false,
-        ..RuntimeConfig::default()
-    };
-    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
-    let mut gpu = GpuConfig::new(&config, &*model);
-    gpu.ram_limit += 256 << 20;
-    gpu.vram_headroom = 512 << 20;
-    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
-}
-
 /// The made-up DFlash drafter of the made-up model: its width, layers and tokens.
 fn small_dflash() -> Arc<ares_model::dflash::File> {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-dflash.gguf");
@@ -4755,6 +4719,7 @@ fn dflash_tree_answers_unchanged(runtime: Runtime, what: &str) {
     );
     assert_eq!(drafted, plain, "a DFlash tree changed a greedy answer ({what})");
     assert!(tested[0] >= 100, "the drafter drafted ({what}): {tested:?}");
+    assert!(counters.tree_windows > 0, "no tree segment ran ({what})");
     assert!(accepted[0] > 0, "a tree's path was accepted ({what}): {tested:?} {accepted:?}");
 }
 
@@ -4768,23 +4733,324 @@ fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
     synth.shape.top_k = 128;
     std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
     let file = small_dflash();
+    // DFlash needs CUDA, and a backend that does not build it refuses the
+    // drafter by name.
     let (runtime, _) = start_dflash_window(&path, file, false, (MAX_ROWS, CELLS), 8);
     dflash_tree_answers_unchanged(runtime, "on CUDA");
 }
 
-/// [`a_dflash_tree_in_a_mixture_verifies_like_a_chain`] on one Vulkan device
-/// (`ARES_TEST_VULKAN`), the shared CUDA/Vulkan tree verification and commit parity.
+/// A mixture's draft trees verify on Vulkan through its MTP block (DFlash is
+/// CUDA-only): the drafts change no token of a greedy answer, a tree segment
+/// runs, and its accepted path is carried into the next step.
 #[test]
-fn a_dflash_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash-vk.gguf");
+    let (runtime, model) = start_window_on(
+        vec![device.clone()],
+        1,
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+    );
+    warm(&model);
+    let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    runtime.measure_drafts(Some((DrafterKind::Mtp, 3)));
+    let drafted: Vec<Vec<u32>> =
+        prompts.iter().zip(51..).map(|(p, id)| ask(&runtime, id, p, 18)).collect();
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.measure_drafts(None);
+    let plain: Vec<Vec<u32>> = prompts
+        .iter()
+        .zip(71..)
+        .map(|(p, id)| ask_sampled(&runtime, id, p, 18, greedy.clone(), false).0)
+        .collect();
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
+    eprintln!(
+        "RES MTP tree in a mixture on Vulkan: {} passes, {} tree windows; tested by position {:?}, accepted {:?}",
+        counters.model_draft_steps,
+        counters.tree_windows,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert!(counters.tree_windows > 0, "no MTP tree segment ran on Vulkan");
+    assert_eq!(drafted, plain, "an MTP tree changed a greedy answer on Vulkan");
+    assert!(tested[0] > 0 && accepted[0] > 0, "the MTP tree drafted nothing: {tested:?}");
+}
+
+/// What a test replaces in the model's draft-tree output, and what the last
+/// draft-only step asked of the model's drafters.
+#[derive(Default)]
+struct TreeForce {
+    /// The whole sequence (prompt and greedy answer): when set, every draft
+    /// tree is replaced by one whose second root child and its children spell
+    /// the next tokens of the sequence, ranked after a wrong root child.
+    full: Option<Vec<u32>>,
+    /// Per window of the last draft-only step: the newest token's position.
+    next_positions: Vec<u32>,
+    /// Per window of the last draft-only step: how many draft places it asked.
+    links: Vec<u32>,
+}
+
+/// A device part of the model's that overrides the draft trees of its model
+/// drafter with a branched tree of the test's own, so the mixture's path commit
+/// takes a branch off the best-first spine and accepts more than one draft.
+struct BranchedPart {
+    part: Box<dyn DeviceModel>,
+    force: Arc<Mutex<TreeForce>>,
+    vocab: u32,
+}
+
+impl DeviceModel for BranchedPart {
+    fn logits_per_row(&self) -> u32 {
+        self.part.logits_per_row()
+    }
+    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+        let result = self.part.enqueue(step);
+        if result.is_ok() {
+            let record = &step.record;
+            let mut force = self.force.lock().unwrap();
+            force.next_positions.clear();
+            force.links.clear();
+            if record.drafts_only() {
+                for i in 0..record.segments() {
+                    if record.drafter(i).is_none() {
+                        continue;
+                    }
+                    let segment = record.segment(i);
+                    force.next_positions.push(record.row(segment.row0).position);
+                    force.links.push(segment.n_rows.saturating_sub(1));
+                }
+            }
+        }
+        result
+    }
+    fn wait(&mut self, end: &ares_cuda::Event) -> Result<(), ModelError> {
+        self.part.wait(end)
+    }
+    fn wait_sharing(
+        &mut self,
+        end: &ares_cuda::Event,
+        share: &std::sync::atomic::AtomicU32,
+    ) -> Result<(), ModelError> {
+        self.part.wait_sharing(end, share)
+    }
+    fn picked(&mut self, picks: &[Pick]) {
+        self.part.picked(picks)
+    }
+    fn logit_tokens(&self) -> ares_cuda::DevicePtr {
+        self.part.logit_tokens()
+    }
+    fn model_drafts(&self) -> Option<ModelDrafts> {
+        self.part.model_drafts()
+    }
+    fn transfer(
+        &mut self,
+        cx: &TransferContext<'_>,
+        item: &mut DeviceTransfer,
+    ) -> Result<(), ModelError> {
+        self.part.transfer(cx, item)
+    }
+    fn tower(&mut self, stream: &ares_cuda::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+        self.part.tower(stream, job)
+    }
+    fn graph_counts(&self) -> GraphCounts {
+        self.part.graph_counts()
+    }
+    fn model_draft_ms(&mut self) -> f64 {
+        self.part.model_draft_ms()
+    }
+    fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
+        self.part.model_draft_probs(out)
+    }
+    fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
+        self.part.model_draft_tree(out);
+        let force = self.force.lock().unwrap();
+        let Some(full) = &force.full else { return };
+        let mut base = 0usize;
+        for (&position, &links) in force.next_positions.iter().zip(&force.links) {
+            let links = links as usize;
+            if links == 0 {
+                continue;
+            }
+            if out.len() < base + links {
+                out.resize(base + links, ares_runtime::DraftTreeNode::default());
+            }
+            for slot in &mut out[base..base + links] {
+                *slot = ares_runtime::DraftTreeNode::default();
+            }
+            let next = position as usize + 1;
+            if links >= 3 && next + 1 < full.len() {
+                let true1 = full[next];
+                let true2 = full[next + 1];
+                let true3 = full.get(next + 2).copied();
+                let mut wrong = (true1 + 1) % self.vocab;
+                while wrong == true1 || wrong == true2 || Some(wrong) == true3 {
+                    wrong = (wrong + 1) % self.vocab;
+                }
+                let node = |token, parent, depth, chance| ares_runtime::DraftTreeNode {
+                    token,
+                    parent,
+                    depth,
+                    chance,
+                };
+                out[base] = node(wrong, -1, 1, 0.9);
+                out[base + 1] = node(true1, -1, 1, 0.8);
+                out[base + 2] = node(true2, 1, 2, 0.7);
+                if links >= 4
+                    && let Some(true3) = true3
+                {
+                    out[base + 3] = node(true3, 2, 3, 0.6);
+                }
+            }
+            base += links;
+        }
+    }
+    fn rows_not_exact(&mut self, out: &mut Vec<u32>) {
+        self.part.rows_not_exact(out)
+    }
+    fn sequence_faults(&mut self, out: &mut Vec<SequenceFault>) {
+        self.part.sequence_faults(out)
+    }
+    fn paused(&self) -> bool {
+        self.part.paused()
+    }
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.part.step_failed(stream)
+    }
+}
+
+/// A mixture whose MTP block drafts with the trees replaced by one whose
+/// accepted path leaves the best-first spine, at depth two and three.
+#[test]
+fn an_mtp_tree_in_a_mixture_accepts_a_branched_path_past_one_draft() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-mtp-branched.gguf");
+    let mut synth = model(48);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_mtp(Gguf::open(draft_path(48)).unwrap())
+        .expect("the block fits");
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let force = Arc::new(Mutex::new(TreeForce::default()));
+    let (shared, part, vocab) = (force.clone(), inner.clone(), inner.vocab());
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+        Ok(Box::new(BranchedPart { part: part.open(cx)?, force: shared.clone(), vocab }))
+    }));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 512 << 20;
+    gpu.vram_headroom += 512 << 20;
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+
+    let prompt = prompt(40, 5);
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let plain = ask_sampled(&runtime, 1, &prompt, 18, greedy, false).0;
+    let mut full = prompt.clone();
+    full.extend_from_slice(&plain);
+    force.lock().unwrap().full = Some(full);
+    runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+    let drafted = ask(&runtime, 2, &prompt, 18);
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
+    eprintln!(
+        "RES branched MTP tree in a mixture: {} tree windows, {} branched; tested by position {:?}, accepted {:?}",
+        counters.tree_windows,
+        counters.tree_branches,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert_eq!(drafted, plain, "a branched MTP tree changed a greedy answer");
+    assert!(counters.tree_windows > 0, "no MTP tree segment ran");
+    assert!(counters.tree_branches > 0, "no branch off the spine was accepted");
+    assert!(
+        accepted[0] > 0 && accepted[1] > 0 && accepted[2] > 0,
+        "the branched path accepted fewer than three drafts: {tested:?} {accepted:?}"
+    );
+}
+
+/// A DFlash drafter's tree in a mixture whose accepted path leaves the
+/// best-first spine past one draft: its ring gets the accepted path from the
+/// step's taps and the answer is the undrafted text.
+#[test]
+fn a_dflash_tree_in_a_mixture_commits_a_branched_multi_row_path() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash-branch.gguf");
     let mut synth = model(43);
     synth.shape.top_k = 128;
     std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
-    let file = small_dflash();
-    let (runtime, _) =
-        start_dflash_window_on(vec![device.clone()], &path, file, (MAX_ROWS, CELLS), 8);
-    dflash_tree_answers_unchanged(runtime, "on Vulkan");
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_dflash(small_dflash())
+        .expect("the drafter fits the model");
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let force = Arc::new(Mutex::new(TreeForce::default()));
+    let (shared, part, vocab) = (force.clone(), inner.clone(), inner.vocab());
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+        Ok(Box::new(BranchedPart { part: part.open(cx)?, force: shared.clone(), vocab }))
+    }));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom += 512 << 20;
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+
+    let prompt = prompt(40, 5);
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let plain = ask_sampled(&runtime, 1, &prompt, 18, greedy, false).0;
+    let mut full = prompt.clone();
+    full.extend_from_slice(&plain);
+    force.lock().unwrap().full = Some(full);
+    runtime.measure_drafts(Some((DrafterKind::Dflash, 4)));
+    let drafted = ask(&runtime, 2, &prompt, 18);
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+    eprintln!(
+        "RES branched DFlash tree in a mixture: {} tree windows, {} branched; tested by position \
+         {:?}, accepted {:?}",
+        counters.tree_windows,
+        counters.tree_branches,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert_eq!(drafted, plain, "a branched DFlash tree changed a greedy answer");
+    assert!(counters.tree_windows > 0, "no DFlash tree segment ran");
+    assert!(counters.tree_branches > 0, "no branch off the spine was accepted");
+    assert!(
+        accepted[0] > 0 && accepted[1] > 0,
+        "the branched path accepted fewer than two drafts: {tested:?} {accepted:?}"
+    );
 }
 
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its

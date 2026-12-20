@@ -343,11 +343,6 @@ impl TokenTable {
         self.width
     }
 
-    /// The number of experts of the model the table was built for.
-    pub fn experts(&self) -> usize {
-        self.n_experts
-    }
-
     /// The bytes of one entry, in memory and stored.
     pub fn entry_bytes(&self) -> usize {
         8 + self.layers * self.width * 3

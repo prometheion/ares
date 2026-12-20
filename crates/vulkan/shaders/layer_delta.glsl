@@ -64,7 +64,6 @@ layout(push_constant, std430) uniform Push {
     uint n_k_heads;
     uint n_v_heads;
     uint64_t tree_scratch;
-    uint64_t tree_slot_stride;
     uint64_t tree_branch_stride;
 } pc;
 
@@ -217,8 +216,7 @@ void main() {
                     const uint64_t base =
                         pc.tree_scratch +
                         uint64_t(CHUNK_BYTES / 4) *
-                            (uint64_t(restore - 1u) * pc.tree_branch_stride +
-                             uint64_t(seg.slot) * pc.tree_slot_stride + within);
+                            (uint64_t(restore - 1u) * pc.tree_branch_stride + within);
                     [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
                         s[j] = load_state(base + CHUNK_BYTES * (sub + DELTA_LPR * j));
                     }
@@ -264,8 +262,7 @@ void main() {
                     const uint64_t base =
                         pc.tree_scratch +
                         uint64_t(CHUNK_BYTES / 4) *
-                            (uint64_t(save_slot - 1u) * pc.tree_branch_stride +
-                             uint64_t(seg.slot) * pc.tree_slot_stride + within);
+                            (uint64_t(save_slot - 1u) * pc.tree_branch_stride + within);
                     [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
                         store_state(base + CHUNK_BYTES * (sub + DELTA_LPR * j), s[j]);
                     }

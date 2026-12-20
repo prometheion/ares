@@ -497,6 +497,12 @@ impl DflashKernels {
         if sequences == 0 {
             return Ok(());
         }
+        if k == 0 || k > DFLASH_MAX_TOP_K {
+            return Err(invalid(
+                "dflash tree",
+                format!("{k} candidates; the tree kernel takes 1 to {DFLASH_MAX_TOP_K}"),
+            ));
+        }
         let args = Args::new().ptr(vals).ptr(lattice).ptr(seqs).u32(k).u32(positions).ptr(tree);
         // SAFETY: as documented.
         unsafe { self.tree.launch(stream, [sequences, 1, 1], [32, 1, 1], 0, args) }

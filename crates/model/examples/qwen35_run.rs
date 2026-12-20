@@ -827,6 +827,7 @@ fn main() {
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
+        trees: !args.no_trees,
         ..Options::default()
     };
     let devices: Vec<Device> =
@@ -1199,8 +1200,6 @@ fn pool_pages(
 /// the devices and, when the model has an MTP block, its own drafts.
 fn engine(args: &Args, spread: &Spread, window: u32) {
     use ares_runtime::{DevicePhase, GpuConfig, Model, Phase, Runtime, RuntimeConfig};
-    ares_model::dflash::pause_trees(args.no_trees);
-    ares_runtime::pause_ngram_trees(args.no_trees);
     println!("RES engine trees: {}", if args.no_trees { "chains" } else { "trees" });
     let vocabulary: Option<Arc<[u32]>> = args.draft_vocab.as_ref().map(|path| {
         let path = std::path::Path::new(path);
@@ -1228,6 +1227,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
+        trees: !args.no_trees,
         // A qwen35 model's attention reads every cell: its K and V stay in VRAM.
         pool_pages: 0,
         near_pages: None,
@@ -1619,6 +1619,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
+        trees: !args.no_trees,
         ..Options::default()
     };
     let devices: Vec<Device> =

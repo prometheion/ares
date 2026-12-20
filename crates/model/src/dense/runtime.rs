@@ -442,6 +442,10 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         A::attention_tree_rows(&self.config)
     }
 
+    fn draft_trees(&self) -> bool {
+        self.options.trees
+    }
+
     fn drafters(&self) -> Vec<Drafter> {
         let mtp = self.placement.mtp().is_some();
         step::drafters(mtp, self.dflash_drafts(), self.options.window_rows)
@@ -668,8 +672,11 @@ impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B,
         // recurrent state.
         let commits: Vec<ares_runtime::Commit> =
             (0..record.commits()).map(|i| record.commit(i)).collect();
-        let accepted: Vec<(u32, u32)> =
-            commits.iter().filter(|c| c.accepted > 0).map(|c| (c.slot, c.accepted)).collect();
+        let accepted: Vec<(u32, u32, u32)> = commits
+            .iter()
+            .filter(|c| c.accepted > 0)
+            .map(|c| (c.slot, c.position, c.accepted))
+            .collect();
         self.part.commit_windows(accepted);
         let trees: Vec<crate::blocks::kv::TreeCommit> = commits
             .iter()

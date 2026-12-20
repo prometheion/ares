@@ -889,11 +889,6 @@ mod tests {
         let load = run(&["--model=m", "--kv", "q8,f16", "--draft-vocab", "v.txt"]).model.load;
         assert_eq!(load.kv, Some((CacheFormat::Q8, CacheFormat::F16)));
         assert_eq!(load.draft_vocabulary, Some(PathBuf::from("v.txt")));
-        assert_eq!(run(&["--model=m"]).model.load.token_table, None);
-        assert_eq!(
-            run(&["--model=m", "--token-table", "/t/table.bin"]).model.load.token_table,
-            Some(PathBuf::from("/t/table.bin"))
-        );
         assert_eq!(run(&["--model=m", "--split=layer"]).model.load.split, Some(SplitKind::Layer));
         // The n-gram table of another file or, by a type, of the model by name's list.
         assert_eq!(run(&["--model=m"]).model.load.ngram_table, None);
@@ -921,6 +916,10 @@ mod tests {
             run(&["--model=m", "--expert-prune=skip:1"]).model.load.expert_prune,
             Some(ExpertPrune { rule: PruneRule::Skip, from_rank: 1 })
         );
+        // Draft trees are a trade-off: off unless asked for.
+        assert!(!run(&["--model=m"]).model.load.draft_trees);
+        assert!(run(&["--model=m", "--draft-trees", "on"]).model.load.draft_trees);
+        assert!(!run(&["--model=m", "--draft-trees=off"]).model.load.draft_trees);
         // The MTP links over a window of the newest cells: off unless asked for (#327).
         assert!(!run(&["--model=m"]).model.load.mtp_window);
         assert!(run(&["--model=m", "--mtp-window", "on"]).model.load.mtp_window);

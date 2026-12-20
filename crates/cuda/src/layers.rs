@@ -159,6 +159,18 @@ impl StepRecord {
         positions: Option<&[[i32; 4]]>,
         out_rows: &[u32],
     ) -> Result<Self> {
+        Self::new_with_trees(segments, tokens, positions, out_rows, &[])
+    }
+
+    /// Builds a record whose tree table is written when some segment is a
+    /// draft tree (one flag per segment; empty: none).
+    pub fn new_with_trees(
+        segments: &[Segment],
+        tokens: &[u32],
+        positions: Option<&[[i32; 4]]>,
+        out_rows: &[u32],
+        trees: &[bool],
+    ) -> Result<Self> {
         let n_rows = tokens.len();
         let bad = |detail: String| Error::Invalid { what: "step record", detail };
         if let Some(p) = positions
@@ -181,13 +193,18 @@ impl StepRecord {
         if let Some(&r) = out_rows.iter().find(|&&r| r as usize >= n_rows) {
             return Err(bad(format!("output row {r} of {n_rows}")));
         }
+        if !trees.is_empty() && trees.len() != segments.len() {
+            return Err(bad(format!("{} tree flags for {} segments", trees.len(), segments.len())));
+        }
+        let has_trees = trees.iter().any(|&tree| tree);
         let align = |n: usize| n.next_multiple_of(16);
         let off_segs = HEADER_BYTES;
         let off_tokens = align(off_segs + segments.len() * SEG_BYTES);
         let off_pos = align(off_tokens + n_rows * 4);
         let off_out = align(off_pos + n_rows * 16);
-        let off_tree = align(off_out + out_rows.len() * 4);
-        let total = align(off_tree + n_rows * 8).max(HEADER_BYTES + 16);
+        let off_tree = if has_trees { align(off_out + out_rows.len() * 4) } else { 0 };
+        let end = if has_trees { off_tree + n_rows * 8 } else { off_out + out_rows.len() * 4 };
+        let total = align(end).max(HEADER_BYTES + 16);
         let mut bytes = vec![0u8; total];
         let put = |bytes: &mut [u8], at: usize, v: u32| {
             bytes[at..at + 4].copy_from_slice(&v.to_le_bytes())
@@ -304,16 +321,20 @@ impl StepRecord {
         Ok(())
     }
 
-    /// The byte offset of the `accepted` field of segment `segment` in the
-    /// record, for a kernel that writes it on the device.
-    /// Marks segment `segment` as one path of a draft tree: its rows run as a
-    /// chain from the sequence's state and its cells are temporary.
+    /// Marks segment `segment` as one draft tree: its rows run with their
+    /// branch states saved in the tree scratch and their cells are temporary.
     pub fn mark_tree(&mut self, segment: usize) -> Result<()> {
         let at = HEADER_BYTES + segment * SEG_BYTES + 20;
         if segment >= self.dims.n_segs as usize {
             return Err(Error::Invalid {
                 what: "step record",
                 detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        if u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) == 0 {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: "a tree segment in a record without a tree table".into(),
             });
         }
         let flags = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) | FLAG_TREE;
@@ -349,6 +370,7 @@ impl StepRecord {
         assert_eq!(parents.len(), steps.len(), "a parent and a step per row");
         assert_eq!(parents.len(), self.dims.n_rows as usize, "one tree entry per row");
         let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        assert!(off_tree != 0, "the record has no tree table");
         for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
             let at = off_tree + i * 8;
             self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
@@ -361,6 +383,7 @@ impl StepRecord {
     pub fn set_tree_rows(&mut self, first_row: u32, parents: &[i32], steps: &[u32]) {
         assert_eq!(parents.len(), steps.len(), "a parent and a step per tree row");
         let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        assert!(off_tree != 0, "the record has no tree table");
         for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
             let at = off_tree + (first_row as usize + i) * 8;
             self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
@@ -368,7 +391,7 @@ impl StepRecord {
         }
     }
 
-    /// The parent row of tree row `i` (`-1` for the root).
+    /// The parent row of tree row `i` (`-1` for the root of a segment).
     pub fn tree_parent(&self, i: u32) -> i32 {
         let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
         let at = off_tree + i as usize * 8;
@@ -437,6 +460,8 @@ impl StepRecord {
         })
     }
 
+    /// The byte offset of the `accepted` field of segment `segment` in the
+    /// record, for a kernel that writes it on the device.
     pub fn accepted_offset(segment: usize) -> u64 {
         (HEADER_BYTES + segment * SEG_BYTES + 12) as u64
     }
@@ -1116,7 +1141,6 @@ impl LayerKernels {
         state_slot_stride: u64,
         out: DevicePtr,
         tree_scratch: DevicePtr,
-        tree_slot_stride: u64,
         tree_branch_stride: u64,
     ) -> Result<()> {
         let path = self.delta_path(shape, dims);
@@ -1139,7 +1163,6 @@ impl LayerKernels {
                 state_slot_stride,
                 out,
                 tree_scratch,
-                tree_slot_stride,
                 tree_branch_stride,
             )
         }
@@ -1193,7 +1216,6 @@ impl LayerKernels {
         state_slot_stride: u64,
         out: DevicePtr,
         tree_scratch: DevicePtr,
-        tree_slot_stride: u64,
         tree_branch_stride: u64,
     ) -> Result<()> {
         shape.check()?;
@@ -1294,7 +1316,6 @@ impl LayerKernels {
             .u32(shape.n_v_heads)
             .u32(chunk_min)
             .ptr(tree_scratch)
-            .u64(tree_slot_stride)
             .u64(tree_branch_stride);
         let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
         // SAFETY: the argument list matches ares_delta_window_*.

@@ -22,7 +22,7 @@ use ares_runtime::expert_store::{
     ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, Slots, StoreConfig, StorePlan,
     TransitSizing, ram_matrix_bytes,
 };
-use ares_weights::{Lookahead, LookaheadRule, TokenTable};
+use ares_weights::{Lookahead, LookaheadRule};
 
 use super::Error;
 use super::board::Board;
@@ -487,7 +487,6 @@ pub struct Fill {
     pub time: Duration,
 }
 
-/// The expert store and the route records that feed it.
 /// The first MoE layers whose experts a token remembers from its last route,
 /// for reading ahead the experts of drafted tokens: router predictions reach
 /// only layers after a routed layer, not the first ones.
@@ -523,17 +522,15 @@ impl TokenRoutes {
     }
 }
 
-/// The experts to guess for the drafted nodes in `layer`: the static token
-/// table's usual experts where it has them, and the online route memory for
-/// the first [`AHEAD_LAYERS`] where it does not, by path chance times the
-/// table's share.
+/// The experts to guess for the drafted nodes in `layer` from the online
+/// route memory of the first [`AHEAD_LAYERS`], by path chance.
 fn ahead_experts(
     nodes: &[(u32, u32, f32)],
     layer: usize,
-    table: Option<&TokenTable>,
     routes: Option<&TokenRoutes>,
     cap: usize,
 ) -> Vec<u32> {
+    let _ = layer;
     let mut want: Vec<(f32, u32)> = Vec::new();
     let add = |expert: u32, chance: f32, want: &mut Vec<(f32, u32)>| match want
         .iter_mut()
@@ -542,22 +539,8 @@ fn ahead_experts(
         Some((best, _)) => *best = best.max(chance),
         None => want.push((chance, expert)),
     };
-    for &(before, token, chance) in nodes {
-        let mut from_table = false;
-        if let Some(table) = table
-            && layer < table.layers()
-            && let Some(entry) = table.lookup(Some(before), token)
-            && layer < entry.layers()
-        {
-            for (expert, share) in entry.layer(layer) {
-                add(expert, chance * share, &mut want);
-                from_table = true;
-            }
-        }
-        if !from_table
-            && layer < AHEAD_LAYERS
-            && let Some(experts) = routes.and_then(|r| r.lookup(token))
-        {
+    for &(_, token, chance) in nodes {
+        if let Some(experts) = routes.and_then(|r| r.lookup(token)) {
             for &expert in experts {
                 add(expert, chance, &mut want);
             }
@@ -567,6 +550,7 @@ fn ahead_experts(
     want.into_iter().take(cap).map(|(_, expert)| expert).collect()
 }
 
+/// The expert store and the route records that feed it.
 pub(super) struct Feed<B: MixtureGpu = Cuda> {
     pub store: ExpertStore<Slots<B>>,
     boards: Vec<Arc<Board<B>>>,
@@ -623,9 +607,8 @@ pub(super) struct Feed<B: MixtureGpu = Cuda> {
     /// The drafted nodes of the next round's tree, to guess their experts at
     /// the start of the step ([`Feed::queue_draft_ahead`]).
     draft_nodes: Vec<(u32, u32, f32)>,
-    /// The static token table of the model, when one was given: the experts
-    /// a drafted token usually picks in the first MoE layers.
-    token_table: Option<Arc<TokenTable>>,
+    /// Whether the model offers draft trees; false keeps no route memory.
+    trees: bool,
     /// The pruning of the routers, when the model prunes (`prune.rs`).
     prune: Option<FeedPrune<B>>,
 }
@@ -665,8 +648,9 @@ impl<B: MixtureGpu> Feed<B> {
         firsts: Vec<usize>,
         layout: Layout,
         used: u32,
+        trees: bool,
     ) -> Self {
-        let route_layers = layout.specs.len();
+        let route_layers = if trees { layout.specs.len() } else { 0 };
         Self {
             followed: vec![0; boards.len()],
             ahead_followed: vec![0; boards.len()],
@@ -692,14 +676,9 @@ impl<B: MixtureGpu> Feed<B> {
             row_tokens: Vec::new(),
             routes: (0..route_layers).map(|_| TokenRoutes::default()).collect(),
             draft_nodes: Vec::new(),
-            token_table: None,
+            trees,
             prune: None,
         }
-    }
-
-    /// Gives the feed a static [`TokenTable`] for the read ahead of drafts.
-    pub(super) fn set_token_table(&mut self, table: Arc<TokenTable>) {
-        self.token_table = Some(table);
     }
 
     /// The model prunes: `mask` is the one its parts copy at the start of a
@@ -924,6 +903,9 @@ impl<B: MixtureGpu> Feed<B> {
     /// token, the experts its row picked, from the route records the parts
     /// left.
     fn remember_routes(&mut self, at: usize) {
+        if !self.trees {
+            return;
+        }
         let base = self.layout.base;
         if self.rows > MAX_BATCH || at < base {
             return;
@@ -955,20 +937,17 @@ impl<B: MixtureGpu> Feed<B> {
     /// guesses of the store, and starts the reads that can start now.
     fn queue_draft_ahead(&mut self) -> Result<(), Error> {
         let nodes = std::mem::take(&mut self.draft_nodes);
-        if nodes.is_empty() {
+        if !self.trees || nodes.is_empty() {
             return Ok(());
         }
         let model_layers =
             self.layout.specs.len().saturating_sub(self.layout.base) / self.layout.per_layer.max(1);
-        let table_layers = self.token_table.as_ref().map_or(0, |t| t.layers()).min(model_layers);
-        let layers = AHEAD_LAYERS.max(table_layers).min(model_layers);
+        let layers = AHEAD_LAYERS.min(model_layers);
         let cap = (self.used as usize).saturating_mul(2).max(1);
         for layer in 0..layers {
             for part in 0..self.layout.per_layer {
                 let at = self.layout.store_layer(part, layer);
-                let routes = (layer < AHEAD_LAYERS).then(|| &self.routes[at]);
-                let experts =
-                    ahead_experts(&nodes, layer, self.token_table.as_deref(), routes, cap);
+                let experts = ahead_experts(&nodes, layer, Some(&self.routes[at]), cap);
                 if !experts.is_empty() {
                     self.store.guess_experts(at, &experts);
                 }
@@ -982,14 +961,18 @@ impl<B: MixtureGpu> Feed<B> {
     /// path chance): remembered until its step begins.
     pub(super) fn draft_ahead(&mut self, nodes: &[(u32, u32, f32)]) {
         self.draft_nodes.clear();
-        self.draft_nodes.extend_from_slice(nodes);
+        if self.trees {
+            self.draft_nodes.extend_from_slice(nodes);
+        }
     }
 
     /// A step of `rows` rows begins: its routers have not run.
     pub(super) fn begin_step(&mut self, rows: u32, tokens: &[u32]) -> Result<(), Error> {
         self.rows = rows;
         self.row_tokens.clear();
-        self.row_tokens.extend_from_slice(tokens);
+        if self.trees {
+            self.row_tokens.extend_from_slice(tokens);
+        }
         self.followed.fill(0);
         self.ahead_followed.fill(0);
         self.store.begin_step()?;
@@ -1752,22 +1735,5 @@ mod route_tests {
         assert_eq!(routes.lookup(0), None);
         assert!(routes.lookup(1).is_some());
         assert_eq!(routes.order.len(), AHEAD_TOKENS);
-    }
-
-    #[test]
-    fn a_static_token_table_names_the_experts_beyond_the_route_memory() {
-        let mut builder = ares_weights::TableBuilder::new(ares_weights::TableConfig::new(2, 1), 8);
-        let routed = [[3u32], [5u32]];
-        builder.record(Some(1), 2, &routed);
-        builder.record(Some(1), 2, &routed);
-        let table = builder.build();
-        let mut routes = TokenRoutes::default();
-        routes.remember(2, vec![0]);
-        let nodes = [(1u32, 2u32, 0.5f32)];
-        assert_eq!(ahead_experts(&nodes, 0, Some(&table), Some(&routes), 8), vec![3]);
-        assert_eq!(ahead_experts(&nodes, 1, Some(&table), Some(&routes), 8), vec![5]);
-        // Without a table the route memory is used for the first layers.
-        assert_eq!(ahead_experts(&nodes, 0, None, Some(&routes), 8), vec![0]);
-        assert!(ahead_experts(&nodes, 2, Some(&table), Some(&routes), 8).is_empty());
     }
 }

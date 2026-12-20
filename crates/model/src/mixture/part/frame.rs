@@ -931,8 +931,21 @@ impl Frame {
     /// Bytes of everything a step needs besides weights, state and pools:
     /// scratch, kept window inputs, route records, the step's inputs, tables.
     pub(crate) fn step_bytes(&self, opts: &Options) -> u64 {
+        let attention_layers = self.attention.iter().flatten().count() as u64;
+        let tree_kv = if opts.trees {
+            2 * attention_layers
+                * u64::from(self.geo.kv_total)
+                * u64::from(self.geo.head_dim)
+                * 4
+                * u64::from(opts.window_rows)
+        } else {
+            0
+        };
+        let tree_state = if opts.trees { self.rec.tree_bytes() } else { 0 };
         self.own.len
             + self.rec.kept_bytes()
+            + tree_state
+            + tree_kv
             + self.raw_bytes
             + (self.record_stride + self.act_stride) * self.recurrent.len() as u64
             + self.inbox.len

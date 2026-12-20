@@ -303,9 +303,14 @@ impl Ord for HeapItem {
     }
 }
 
-/// The probabilities of a row of logits after a softmax.
+/// The probabilities of a row of logits after a softmax. A value that is
+/// not finite makes the row no probabilities at all, as the device kernel
+/// returns no children for it.
 fn softmax(values: impl Iterator<Item = f64>) -> Vec<f64> {
     let values: Vec<f64> = values.collect();
+    if values.iter().any(|v| !v.is_finite()) {
+        return vec![0.0; values.len()];
+    }
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let exps: Vec<f64> = values.iter().map(|v| (v - max).exp()).collect();
     let sum: f64 = exps.iter().sum::<f64>().max(f64::MIN_POSITIVE);
@@ -376,8 +381,7 @@ pub fn mtp_tree(links: &[MtpLink<'_>], nodes: usize) -> DraftTree {
 }
 
 /// Grows a best-first tree of at most `policy.nodes` nodes from a DFlash
-/// lattice, MTP links, or both. This is `grow` of the tree study
-/// (`crates/model/tools/trees/trees.py`): at each node its children are the
+/// lattice, MTP links, or both: at each node its children are the
 /// candidates of the next depth, ranked by their probability; the spine holds
 /// the MTP chain's picks, and its first `policy.spine_links` links mix the
 /// MTP candidates into the DFlash children with weight `policy.alpha`.
@@ -441,13 +445,13 @@ pub fn grow_tree(
                 }
             }
         }
+        // A value that is not a number is no probability; dropping it keeps
+        // it from sorting first and crowding out real candidates.
+        mixed.retain(|(_, probability, _)| probability.is_finite() && *probability > 0.0);
         // Stable: equal probabilities keep DFlash's order, then MTP's.
         mixed.sort_by(|a, b| b.1.total_cmp(&a.1));
         mixed.truncate(policy.branch);
         for (token, probability, candidate) in mixed {
-            if probability <= 0.0 {
-                continue;
-            }
             let path = log_chance + probability.ln();
             let on_spine = spine
                 && links.is_some_and(|links| depth < links.len() && token == links[depth].pick);
@@ -831,5 +835,19 @@ mod tests {
         // A mixed tree without links is the DFlash tree there.
         let complete = l.mixed_tree(&links, 8, 2);
         assert!(complete.nodes.iter().any(|n| n.token == 50));
+    }
+
+    #[test]
+    fn a_lattice_with_a_value_that_is_not_a_number_grows_no_bad_tree() {
+        let l = lattice(vec![vec![10, 11]], vec![vec![f32::NAN, 1.0]], vec![vec![vec![0.0, 0.0]]]);
+        let tree = l.tree(4);
+        assert!(tree.nodes.is_empty(), "a NaN candidate made a node: {:?}", tree.nodes);
+        // A NaN chance that reaches the heap is dropped, not sorted first.
+        let mut links = MtpLink { tokens: &[1, 2], logits: &[f32::NAN, f32::NAN], pick: 1 };
+        let tree = mtp_tree(&[links], 4);
+        assert!(tree.nodes.is_empty(), "{:?}", tree.nodes);
+        links.logits = &[1.0, 0.5];
+        let tree = mtp_tree(&[links], 4);
+        assert!(tree.nodes.iter().all(|n| n.chance.is_finite() && n.chance > 0.0));
     }
 }

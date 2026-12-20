@@ -268,6 +268,10 @@ pub struct LoadOptions {
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
+    /// Whether drafters offer best-first draft trees instead of greedy chains
+    /// (`--draft-trees`). Off by default: trees pay on some prompts and cost on
+    /// others (`docs/dev/experiments/draft-trees.md`).
+    pub draft_trees: bool,
     /// Whether a mixture's MTP links attend over a window of the newest cells past the
     /// indexer's dense limit, where the load measures that it costs a link no more than the
     /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
@@ -284,9 +288,6 @@ pub struct LoadOptions {
     /// The n-gram table of the model (`--ngram-table`), in place of the table its own files
     /// hold. `None`: the model's own.
     pub ngram_table: Option<NgramTable>,
-    /// A static token table (`--token-table`) for reading ahead the first MoE
-    /// layers' experts of drafted tokens. `None`: only online route memory.
-    pub token_table: Option<PathBuf>,
 }
 
 /// Where the n-gram table of a model comes from when it is not the model's own
@@ -354,12 +355,12 @@ impl LoadOptions {
             max_request_context: None,
             step_profile: None,
             expert_prune: None,
+            draft_trees: false,
             mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
             image_max_tokens: IMAGE_MAX_TOKENS,
             ngram_table: None,
-            token_table: None,
         }
     }
 

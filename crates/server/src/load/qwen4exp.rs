@@ -249,6 +249,7 @@ impl Pipeline for MixtureLoad<'_> {
                     logit_rows: asked.logit_rows(),
                     window_rows: asked.window_rows(),
                     max_slots: parallel,
+                    trees: options.draft_trees,
                     ..Options::default()
                 },
             )
@@ -676,16 +677,6 @@ impl Asked {
         }
         // The tier of experts in RAM giving memory back to the machine.
         model = model.with_log(Arc::new(|line| tracing::info!("{line}")));
-        if let Some(path) = &options.token_table {
-            let bytes = std::fs::read(path)
-                .map_err(|e| LoadError::Model(format!("--token-table {}: {e}", path.display())))?;
-            let table = ares_model::mixture::TokenTable::from_bytes(&bytes)
-                .map_err(|e| LoadError::Model(format!("--token-table {}: {e}", path.display())))?;
-            model = model.with_token_table(table).map_err(|e| match e {
-                OpenError::Choice(_) => LoadError::Model(e.to_string()),
-                other => LoadError::Model(format!("--token-table {}: {other}", path.display())),
-            })?;
-        }
         if let Some(tokens) = &self.vocabulary {
             model = model
                 .with_draft_vocabulary(tokens)
@@ -963,6 +954,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
                 mtp_window,
+                trees: self.options.draft_trees,
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
@@ -1795,6 +1787,7 @@ pub(super) fn outlook(
         window_rows,
         max_slots: parallel,
         drafter_bytes,
+        trees: options.draft_trees,
         ..Options::default()
     };
     let total: Vec<(u64, u64)> = devices

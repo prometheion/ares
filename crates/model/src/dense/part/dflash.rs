@@ -49,6 +49,7 @@ pub(super) fn open<B: Gpu>(
         max_rows: opts.max_rows,
         window_rows: opts.window_rows,
         head_rows: plan.head_rows,
+        trees: opts.trees,
     };
     let (n_embd, n_layer, n_vocab) = (c.n_embd, c.n_layer(), c.n_vocab);
     Ok(Some(file.open_drafter(n_embd, n_layer, n_vocab, device, ledger, setup, mask_row)?))
@@ -87,9 +88,6 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.dflash.begin(env.stream, env.segments, env.trees)
     }
 
-    /// Before block `i` (of the model, this part holds every block on the
-    /// drafter's device): the residual stream of the step's rows (of the
-    /// group being enqueued) when block `i` is a target layer.
     /// Puts the accepted paths of a draft tree from the last step into the
     /// drafter's ring at their canonical cells.
     pub fn dflash_tree_commit(
@@ -101,6 +99,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.dflash.inject_tree(kernels, stream, commits)
     }
 
+    /// Before block `i` (of the model, this part holds every block on the
+    /// drafter's device): the residual stream of the step's rows (of the
+    /// group being enqueued) when block `i` is a target layer.
     pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         let x =
             self.scratch.ptr().offset(self.s.x + u64::from(self.row_base) * u64::from(self.d) * 4);

@@ -149,6 +149,10 @@ pub struct Options {
     /// A DFlash drafter from a file of its own: it drafts when windows may
     /// carry drafts, on the device that embeds (not under a layer split).
     pub dflash: Option<Arc<crate::dflash::File>>,
+    /// Whether the drafters offer best-first draft trees and the model
+    /// verifies them. False offers chains only, for alternating measurements;
+    /// tree-only memory is then not allocated.
+    pub trees: bool,
     /// Under a layer split, the rows a device hands to the next at a time: a
     /// step of at least twice as many certain rows is cut into groups of this
     /// size, and the devices work on different groups of the step at once.
@@ -207,6 +211,7 @@ impl Default for Options {
             mtp: true,
             mtp_file: None,
             dflash: None,
+            trees: true,
             pipeline_rows: 256,
             profile: None,
             graphs: true,
@@ -836,7 +841,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // page by its far slot (`kv::converted_entry`), the step's by its page, and without
             // exact entries nothing else would write the far slots (Q9).
             block.is_some_and(|b| b.main_exact || exact_slots > 0) || opts.near_of(pages).is_some(),
-            opts.window_rows,
+            if opts.trees { opts.window_rows } else { 0 },
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
@@ -897,7 +902,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let state_label = format!("{name} recurrent state");
         let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, max_slots)?;
+        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, opts.trees)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
@@ -1277,6 +1282,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // A group with a row past the indexer's dense limit reads device-made lists.
             let last = group.segments.iter().map(|s| s.pos0 as u32 + s.n_rows).max().unwrap_or(0);
             if self.indexer.is_some() && self.dense_limit.is_some_and(|limit| last > limit) {
+                if env.trees.iter().any(|&tree| tree) {
+                    return Err(invalid(
+                        "a draft tree row past the indexer's dense limit is verified as a chain",
+                    ));
+                }
                 self.plan_lists(env.stream, g, group, last, &mut planned)?;
                 continue;
             }
@@ -1502,16 +1512,19 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// Tells the part how the draft windows of the last step ended: for each,
-    /// the slot and the rows of its window that count. The cells of its
-    /// sequence up to them are settled, and the MTP block follows those rows.
-    pub fn commit_windows(&mut self, accepted: impl IntoIterator<Item = (u32, u32)>) {
-        let accepted: Vec<(u32, u32)> = accepted.into_iter().collect();
-        self.kv.commit_windows(&accepted, &self.page_tab);
+    /// the slot, the first cell of its window and the rows of it that count.
+    /// The cells of its sequence up to them are settled, and the MTP block
+    /// follows those rows.
+    pub fn commit_windows(&mut self, accepted: impl IntoIterator<Item = (u32, u32, u32)>) {
+        let accepted: Vec<(u32, u32, u32)> = accepted.into_iter().collect();
+        let settled: Vec<(u32, u32)> =
+            accepted.iter().map(|&(slot, _, rows)| (slot, rows)).collect();
+        self.kv.commit_windows(&settled, &self.page_tab);
         if let Some(m) = &mut self.mtp {
             let (kv, page_tab) = m.kv_mut(&self.page_tab);
-            kv.commit_windows(&accepted, page_tab);
+            kv.commit_windows(&settled, page_tab);
         }
-        self.outcomes = accepted.into_iter().map(|(s, a)| (s, 0, a, 0, Vec::new())).collect();
+        self.outcomes = accepted.into_iter().map(|(s, p, a)| (s, p, a, p, Vec::new())).collect();
     }
 
     /// The tree windows of the step before: their accepted paths commit their

@@ -261,6 +261,8 @@ pub(crate) struct Drafters<'a, B: Gpu = Cuda> {
     /// Where the drafts of a drafter on a device of its own came back to on this part's
     /// (`pipeline::away`).
     pub away: Option<DevicePtr>,
+    /// Whether the drafters offer best-first trees, not chains only.
+    pub trees: bool,
 }
 
 impl<B: Gpu> Drafters<'_, B> {
@@ -292,7 +294,7 @@ impl<B: Gpu> Drafters<'_, B> {
         out.clear();
         let Some(drafted) = self.drafted() else { return };
         out.resize(drafted.tokens as usize, ares_runtime::DraftTreeNode::default());
-        if crate::dflash::trees_paused() {
+        if !self.trees {
             return;
         }
         if let Some(mtp) = self.mtp.filter(|m| m.drafted() > 0) {

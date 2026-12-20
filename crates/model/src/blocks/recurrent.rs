@@ -91,9 +91,20 @@ impl Layout {
         self.kept
     }
 
-    /// Branch state slots the deepest tree of a window this size can need.
+    /// Branch state slots all the trees of a step can need: every row of the
+    /// step's windows belongs to at most one tree, and a forest of `rows`
+    /// rows has at most `(rows - 1) / 2` branching nodes.
     fn branch_slots(&self) -> u32 {
-        if self.window <= 1 { 0 } else { (((self.window - 1) / 2).clamp(1, 8)) as u32 }
+        if self.window <= 1 {
+            0
+        } else {
+            ((self.window - 1) / 2).min(u64::from(ares_runtime::MAX_TREE_BRANCH_SLOTS)) as u32
+        }
+    }
+
+    /// Bytes of the branch state slots ([`Layout::branch_slots`]).
+    pub(crate) fn tree_bytes(&self) -> u64 {
+        self.max_delta * u64::from(self.branch_slots())
     }
 }
 
@@ -114,10 +125,10 @@ pub(crate) struct Inputs {
 pub(crate) struct Recurrent<B: Gpu = Cuda> {
     format: StateFormat,
     kept: Option<B::DeviceBuffer>,
-    /// Branch states of tree rows, one layer's delta matrices per slot and
-    /// branch slot, reused by every layer in turn.
+    /// Branch states of tree rows, one layer's delta matrices per branch
+    /// slot, reused by every layer in turn. Every tree of a step uses a
+    /// branch slot range of its own (assigned when the record is written).
     tree: Option<B::DeviceBuffer>,
-    tree_slot_stride: u64,
     tree_branch_stride: u64,
 }
 
@@ -130,7 +141,7 @@ impl<B: Gpu> Recurrent<B> {
         ledger: &mut Ledger,
         label: &str,
         layout: &Layout,
-        max_slots: u32,
+        trees: bool,
     ) -> Result<Self, ModelError> {
         let bytes = layout.kept_bytes();
         if bytes > 0 {
@@ -141,17 +152,16 @@ impl<B: Gpu> Recurrent<B> {
         let branch_slots = layout.branch_slots();
         let format = layout.format;
         let elements = layout.max_delta / format.bytes();
-        let (tree, tree_slot_stride, tree_branch_stride) = if branch_slots > 0 && elements > 0 {
-            let slot_stride = elements;
-            let branch_stride = slot_stride * u64::from(max_slots.max(1));
+        let (tree, tree_branch_stride) = if trees && branch_slots > 0 && elements > 0 {
+            let branch_stride = elements;
             let bytes = branch_stride * u64::from(branch_slots) * format.bytes();
             ledger.reserve(format!("{label} tree branch state"), bytes)?;
             let buffer = B::DeviceBuffer::new(device, bytes)?;
-            (Some(buffer), slot_stride, branch_stride)
+            (Some(buffer), branch_stride)
         } else {
-            (None, 0, 0)
+            (None, 0)
         };
-        Ok(Self { format, kept, tree, tree_slot_stride, tree_branch_stride })
+        Ok(Self { format, kept, tree, tree_branch_stride })
     }
 
     /// Bytes a draft window's kept inputs take.
@@ -242,7 +252,6 @@ impl<B: Gpu> Recurrent<B> {
                 delta_stride,
                 out,
                 self.tree.as_ref().map_or(DevicePtr::NULL, |b| b.ptr()),
-                self.tree_slot_stride,
                 self.tree_branch_stride,
             )?;
             kernels.conv_commit(

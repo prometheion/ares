@@ -634,6 +634,15 @@ pub const OPTIONS: &[Opt] = &[
     )
     .heading("Drafts and steps."),
     Opt::model(
+        "--draft-trees",
+        "<on|off>",
+        "Whether drafters offer best-first draft trees, each node a verification row, and the \
+         scheduler chooses between a tree and the greedy chain of the same pass by their path \
+         chances. On the 27B with DFlash2 trees cut the German prompt's steps but chains were \
+         faster on English, code and code-heavy rewriting; the choice is a trade-off measured \
+         per prompt [default: off]",
+    ),
+    Opt::model(
         "--batch-size",
         "<ROWS>",
         "Most rows of prompt in one step while a prompt is read alone. Above --ubatch-size \
@@ -678,15 +687,6 @@ pub const OPTIONS: &[Opt] = &[
          buffers lie there; the rows it reads go there and its drafts come back. head: beside \
          the model's output head [default: measured at the first load where --devices leaves a \
          device unused, else beside the head]",
-    ),
-    Opt::model(
-        "--token-table",
-        "<FILE>",
-        "For a mixture of experts: a saved token table (the format of \
-         `ares_weights::TokenTable`) naming the usual experts of the first MoE layers per \
-         token, read ahead when a draft is about to be verified. The file is checked against \
-         the model's experts and layers [default: none; the store's online route memory is \
-         used for the first two layers]",
     ),
     Opt::model(
         "--ngram-table",
@@ -1550,12 +1550,6 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             }
             load.ngram_table = Some(ngram_table(value));
         }
-        "--token-table" => {
-            if value.trim().is_empty() {
-                return Err(invalid("--token-table", value, "a token table file"));
-            }
-            load.token_table = Some(PathBuf::from(value));
-        }
         "--mmproj-weights" => {
             load.mmproj_weights = match value {
                 "ram" => plan::ProjectorWeights::Ram,
@@ -1608,6 +1602,13 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.step_profile = Some(steps);
         }
         "--expert-prune" => load.expert_prune = expert_prune(value)?,
+        "--draft-trees" => {
+            load.draft_trees = match value {
+                "on" => true,
+                "off" => false,
+                _ => return Err(invalid("--draft-trees", value, "on or off")),
+            }
+        }
         "--mtp-window" => {
             load.mtp_window = match value {
                 "on" => true,

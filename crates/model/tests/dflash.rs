@@ -273,6 +273,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
         max_rows: 64,
         window_rows: WINDOW as u32,
         head_rows: HEAD as u32,
+        trees: true,
     };
     let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask.clone()).unwrap();
     for (from, rows) in [(0, PROMPT), (PROMPT, WINDOW)] {
@@ -399,6 +400,37 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
         if i > 0 {
             assert!(node.chance <= tree[i - 1].chance * 1.0001, "node {i}: not best first");
         }
+    }
+    // The CPU reference grows the same tree from the device's own lattice
+    // (f64 against the device's f32): same nodes, parents, depths and
+    // chances within a tolerance.
+    let vals = read_f32(scratch, drafter.selection_vals(), c.drafts() * k);
+    let mut dev_lattice = ares_model::dflash::Lattice {
+        tokens: Vec::new(),
+        unary: Vec::new(),
+        scores: Vec::new(),
+        hidden: h.clone(),
+    };
+    for j in 0..c.drafts() {
+        let row = &got[j * stride..(j + 1) * stride];
+        dev_lattice.tokens.push((0..k).map(|c| row[c] as u32).collect());
+        dev_lattice.unary.push(vals[j * k..(j + 1) * k].to_vec());
+        dev_lattice
+            .scores
+            .push((0..k).map(|pred| row[k + pred * k..k + (pred + 1) * k].to_vec()).collect());
+    }
+    let cpu = dev_lattice.tree(c.drafts());
+    assert_eq!(cpu.nodes.len(), tree.len(), "the CPU tree has another node count");
+    for (i, (cpu, dev)) in cpu.nodes.iter().zip(&tree).enumerate() {
+        assert_eq!(cpu.token, dev.token, "node {i}: token");
+        assert_eq!(cpu.parent.map_or(-1, |p| p as i32), dev.parent, "node {i}: parent");
+        assert_eq!(cpu.depth, dev.depth, "node {i}: depth");
+        let want = cpu.chance as f32;
+        assert!(
+            (want - dev.chance).abs() <= 1e-4 + 1e-3 * want,
+            "node {i}: chance {want} against {}",
+            dev.chance
+        );
     }
     for j in 0..c.drafts() {
         let tokens: Vec<u32> = got[j * stride..j * stride + k].iter().map(|t| *t as u32).collect();
@@ -559,7 +591,8 @@ fn drafts_of(
     let stream = Stream::new(device, 0).unwrap();
     let mut ledger = Ledger::new("test", device.mem_info().unwrap().free);
     let head_rows = common::dflash::VOCAB as u32;
-    let setup = DrafterSetup { max_slots: n as u32, max_rows: 256, window_rows: 4, head_rows };
+    let setup =
+        DrafterSetup { max_slots: n as u32, max_rows: 256, window_rows: 4, head_rows, trees: true };
     let mut rng = Normal(0x0dd5_eed5);
     let mask = rng.vec(d, 0.02);
     let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask).unwrap();

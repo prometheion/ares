@@ -827,19 +827,13 @@ fn a_window_across_a_tiles_leaving_point_reads_the_converted_entry_from_there_on
 }
 
 #[test]
-fn a_tree_rows_ranges_clip_ancestors_by_their_logical_position() {
+fn a_tree_rows_ranges_are_the_canonical_prefix_and_its_ancestor_rows() {
     use super::tree_row_cells;
-    let cells = |base: u32, ancestors: &[u32], window: Option<u32>| -> Vec<(u32, u32)> {
-        tree_row_cells(base, ancestors, window).into_iter().map(|r| (r.start, r.end)).collect()
+    let cells = |base: u32, ancestors: &[u32]| -> Vec<(u32, u32)> {
+        tree_row_cells(base, ancestors).into_iter().map(|r| (r.start, r.end)).collect()
     };
     // Rows 0 root, 1 child, 2 its child: cells base+row.
-    assert_eq!(cells(3, &[0, 2], None), [(0, 4), (5, 6)]);
-    assert_eq!(cells(3, &[0, 1, 2], None), [(0, 6)]);
-    // Window 2 at logical 5 sees logical 4..=5: depths 1 and 2.
-    assert_eq!(cells(3, &[0, 1, 2], Some(2)), [(4, 6)]);
-    // Window 4 sees logical 2..=5: canonical 2..3 and depths 0..2.
-    assert_eq!(cells(3, &[0, 1, 2], Some(4)), [(2, 6)]);
-    assert_eq!(cells(3, &[0, 1, 2], Some(8)), [(0, 6)]);
-    assert_eq!(cells(3, &[0], Some(2)), [(2, 4)]);
-    assert_eq!(cells(3, &[0], Some(1)), [(3, 4)]);
+    assert_eq!(cells(3, &[0, 2]), [(0, 4), (5, 6)]);
+    assert_eq!(cells(3, &[0, 1, 2]), [(0, 6)]);
+    assert_eq!(cells(0, &[0]), [(0, 1)]);
 }

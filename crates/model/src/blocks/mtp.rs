@@ -985,7 +985,7 @@ impl<B: Gpu> Driver<B> {
                         token,
                         hidden: tail.row0 + parent,
                         // The cell `lag` before the pair's, a row of this tail.
-                        rotary: tail.rotary.get(parent as usize).copied(),
+                        rotary: tail.rotary.get(local(r.saturating_sub(lag)) as usize).copied(),
                     });
                 }
             }

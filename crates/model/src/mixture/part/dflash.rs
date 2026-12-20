@@ -66,6 +66,7 @@ impl<B: MixtureGpu> Part<B> {
             max_rows: self.opts.max_rows,
             window_rows: self.opts.window_rows,
             head_rows,
+            trees: self.opts.trees,
         };
         let n = self.n as usize;
         self.dflash = match away {

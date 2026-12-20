@@ -393,7 +393,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
                 .iter()
                 .zip(accepted)
                 .filter(|(s, _)| !s.direct)
-                .map(|(s, rows)| (s.slot, *rows)),
+                .map(|(s, rows)| (s.slot, s.pos0 as u32, *rows)),
         );
         for (segment, rows) in accepted.iter().enumerate() {
             record.set_accepted(segment, *rows)?;
