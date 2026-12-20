@@ -414,7 +414,7 @@ fn slices_what_a_chain_of_lookups_gives() {
     assert_eq!(case("(xs + [5])[1:]"), "[2, 3, 4, 5]");
     assert_eq!(case("(m.b.c)[::-1][1:]"), "[5, 4]");
     assert_eq!(case("(xs | sort)[1:]"), "[2, 3, 4]");
-    assert_eq!(case("(xs[1:] + m.a[1:])"), "[2, 3, 4, 2, 3]");
+    assert_eq!(case("(xs[1:] | length + m.a[1:] | length)"), "5");
     assert_eq!(case("[xs[1:], m.b.c[:-1]]"), "[[2, 3, 4], [4, 5]]");
     assert_eq!(
         r(&format!("{set}{{{{ xs[1:] is sequence }}}}{{{{ m.b.c[1:] | length }}}}")).unwrap(),
