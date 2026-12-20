@@ -17,7 +17,7 @@
 //!
 //! `--shape` is the indexer's query heads and key values (the 35B's 4 x 128 by default;
 //! transformers' default for a dense Qwen4 is 16 x 256). The rows are the last cells of the
-//! sequence. `--keys` is the format of the pooled keys (f32, as the engine keeps them, unless
+//! sequence. `--keys` is the format of the pooled keys (f16, as the server serves them, unless
 //! given).
 
 use ares_cuda::{
@@ -35,7 +35,7 @@ fn main() -> Result<()> {
     let mut shape = (4u32, 128u32);
     let mut top_k = 2048u32;
     let mut layers = 10usize;
-    let mut keys = KeyFormat::F32;
+    let mut keys = KeyFormat::F16;
     let mut args = std::env::args().skip(1);
     let list = |value: String| -> Vec<u32> {
         value.split(',').map(|v| v.parse().expect("a list of numbers")).collect()

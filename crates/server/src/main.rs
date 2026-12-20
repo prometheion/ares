@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use ares_server::load::DeviceLoader;
 use ares_server::models::{AcquireError, Models, SystemClock};
+use ares_server::options;
 use ares_server::preset::Presets;
 use ares_server::{Config, serve_models};
 use tokio::net::TcpListener;
@@ -89,6 +90,11 @@ async fn main() -> ExitCode {
     }
     // The first line of the log names the binary.
     tracing::info!("{}", ares_server::BUILD_INFO);
+    for place in options::take_ignored() {
+        tracing::warn!(
+            "{place}: the option 'keys' is ignored; the indexer's pooled keys are always f16"
+        );
+    }
     log_panics();
     if let Err(error) = test_switches() {
         tracing::error!(event = "exit", code = 2, reason = %error, "{error}");

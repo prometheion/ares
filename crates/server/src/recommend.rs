@@ -623,7 +623,8 @@ mod tests {
         let dense = of(MODEL, &machine);
         assert_eq!(dense.quant, Some("UD-IQ3_S"), "{}", dense.why);
         // Beside the K and V of its context in RAM (and the f16 pooled keys), UD-IQ4_XS is held
-        // to more than nine tenths; the larger UD-Q3_K_XL is not.
+        // to more than nine tenths. It is the larger of the two (93.67 GB, UD-Q3_K_XL 89.46 GB): the
+        // pick moves up because the VRAM that f16 keys free brings it above nine tenths.
         let mixture = of(MIXTURE, &machine);
         assert_eq!(mixture.quant, Some("UD-IQ4_XS"), "{}", mixture.why);
         // The 35B: up to UD-Q8_K_XL, which VRAM and RAM hold beside the K and V of its own
@@ -800,15 +801,6 @@ mod tests {
         assert!((15.9..16.1).contains(&bits("BF16")), "{}", bits("BF16"));
         assert_eq!(thousands(161_792), "161 792");
         assert_eq!(thousands(512), "512");
-    }
-
-    /// The outlook plans the pooled keys a load serves: f16 (#333).
-    #[test]
-    fn the_outlook_plans_the_keys_a_load_serves() {
-        assert_eq!(crate::plan::SERVED_KEYS, ares_cuda::KeyFormat::F16);
-        let machine = machine(vec![rtx_4070(0, 11.3)], false, 31);
-        let found = of(QWEN4, &machine);
-        assert!(view(&found, "UD-Q4_K_XL").vram_share.is_some());
     }
 
     /// The outlook of a mixture under `--split layer --shares` places the layers at the bounds

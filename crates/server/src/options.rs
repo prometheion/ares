@@ -1162,6 +1162,26 @@ pub fn lookup(name: &str) -> Option<(&'static str, Kind)> {
     find(name).filter(|(opt, _)| opt.scope == Scope::Model).map(|(opt, kind)| (opt.flag, kind))
 }
 
+/// The name of the option `--keys`, removed: the indexer's pooled keys are always f16. A
+/// deliberate exception to "an unknown option is an error": a command line, an environment, a
+/// configuration file or a preset of the time the option existed still starts. It is neither
+/// listed nor parsed; each place that names it is noted, and the server logs one line for it.
+pub const RETIRED_KEYS: &str = "keys";
+
+thread_local! {
+    static IGNORED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that `place` (`--keys`, `ARES_KEYS`, `file.ini:3`) named the removed option.
+pub fn ignore_retired(place: impl Into<String>) {
+    IGNORED.with(|list| list.borrow_mut().push(place.into()));
+}
+
+/// The places noted since the last call, for the log.
+pub fn take_ignored() -> Vec<String> {
+    IGNORED.with(|list| std::mem::take(&mut *list.borrow_mut()))
+}
+
 /// The option a key of a file names (`context`). `unknown` says, for a key
 /// that is no option and no name of llama-server's, where the keys are
 /// listed.
