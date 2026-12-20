@@ -842,8 +842,7 @@ pub trait Model: Send + Sync + 'static {
     /// branching nodes a forest of all the step's windows, whose rows are at
     /// most `draft_rows`, can have.
     fn tree_branch_slots(&self) -> u32 {
-        let rows = self.draft_rows();
-        if rows <= 1 { 0 } else { ((rows - 1) / 2).min(crate::MAX_TREE_BRANCH_SLOTS) }
+        branch_slots_for(self.draft_rows())
     }
 
     /// How a request's tokens are picked where the request does not say: the
@@ -1065,6 +1064,13 @@ impl Backend for Vulkan {
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
         model.open_vulkan(cx)
     }
+}
+
+/// The branch state slots of a step whose draft trees have at most `rows` rows: the most
+/// branching nodes they can have, up to what the step words number
+/// ([`MAX_TREE_BRANCH_SLOTS`](crate::MAX_TREE_BRANCH_SLOTS)).
+pub(crate) fn branch_slots_for(rows: u32) -> u32 {
+    if rows <= 1 { 0 } else { ((rows - 1) / 2).min(crate::MAX_TREE_BRANCH_SLOTS) }
 }
 
 #[cfg(test)]

@@ -558,7 +558,11 @@ the result to the rows the round grants.
 A verified tree is a single record segment: row 0 is the newest token and rows 1.. are the
 selected nodes best first (`conductor::tree`, `RecordWriter::tree_rows`). The record carries a
 parent row per row and a depth-first traversal step word (`node | restore << 16 | save << 24`);
-the step's trees share at most `(rows - 1) / 2` branch states, indexed across the trees of the step.
+the step's trees share at most `(rows - 1) / 2` branch states (at most 255, the 8 bits the step
+word has), indexed across the trees of the step; the conductor fits each tree of a step against what
+the trees before it left (`parts_of` for the n-gram's trees, `verify_lengths` for a model drafter's),
+so a step of many bushy trees verifies the last ones as chains and never writes a record that needs
+more.
 Attention plans each row over the canonical cells
 before the window and its ancestor rows only (`kv::tree_row_cells`); the recurrent delta rule
 walks the DFS schedule and saves/restores a branch state in a device scratch buffer; conv, n-gram

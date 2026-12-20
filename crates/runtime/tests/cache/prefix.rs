@@ -2036,6 +2036,37 @@ fn a_branched_tree_commit_settles_its_path_like_a_chain() {
     e.rt.shutdown();
 }
 
+/// Several sequences whose draft trees all branch share the branch state slots of their step:
+/// a model with fewer slots than the trees want together has the last of them verify a tree
+/// that needs none (a chain) and no step is written that needs more slots than the model has.
+/// Each tree alone fits the slots; their sum, written as bases of one step, did not (the
+/// engine failed with "a step's draft trees need N branch slots").
+#[test]
+fn the_draft_trees_of_one_step_share_the_branch_slots_the_model_has() {
+    fn shape(c: &mut SyntheticConfig) {
+        repeating(c);
+        c.mtp_accuracy = vec![1.0; 7];
+        c.tree_slots = Some(1);
+    }
+    let model = model(Some(CHECKPOINT), shape);
+    let cfg = RuntimeConfig { window_rows: 8, warm_up: false, ..config(1024, 64) };
+    let e = engine_with(&model, cfg, |host| host.with_pool(1024, PAGE).with_branch_trees());
+    e.rt.measure_drafts(Some((ares_runtime::DrafterKind::Mtp, 3)));
+    let mut rng = Rng(53);
+    let prompts: Vec<String> = (0..4).map(|i| rng.prompt(40 + i * 7)).collect();
+    let runs: Vec<_> =
+        prompts.iter().map(|p| start(&e.rt, request(p, Some(24))).unwrap()).collect();
+    for (i, run) in runs.into_iter().enumerate() {
+        assert_eq!(run.finish().text, fresh_run(shape, &prompts[i], 24).text, "prompt {i}");
+    }
+    let counters = e.snapshot().counters;
+    e.rt.measure_drafts(None);
+    assert!(counters.tree_windows > 0, "no tree ran: {counters:?}");
+    assert_eq!(counters.requests_faulted, 0, "{counters:?}");
+    e.consistent();
+    e.rt.shutdown();
+}
+
 /// A tree window whose model left a row without what it would have waited
 /// for: no child at or below the first inexact row is accepted, the window is
 /// counted as left, and the answer is the undrafted text.

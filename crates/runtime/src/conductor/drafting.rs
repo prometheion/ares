@@ -596,6 +596,22 @@ impl Conductor {
         let choices = self.drafting.shorten(&wishes, &step, spare_rows);
         drop(wishes);
         drop(offers);
+        // The branch state slots the step's trees share: the trees no model drafter made (the
+        // n-gram's) hold theirs from `parts_of`, and each tree of a model drafter is fitted
+        // against what the trees before it left, so that together they need no more than the
+        // model has.
+        let mut slots_left = tree_capacity.saturating_sub(
+            self.parts
+                .iter()
+                .filter_map(|part| {
+                    let a = self.slots[part.slot as usize].as_ref()?;
+                    if part.model_drafter(a).is_some() {
+                        return None;
+                    }
+                    a.tree_layout.as_ref().map(|layout| layout.slots)
+                })
+                .sum::<u32>(),
+        );
         for (ask, choice) in asks.into_iter().zip(choices) {
             let part = &mut self.parts[ask.index];
             let old_rows = part.rows as usize;
@@ -625,7 +641,7 @@ impl Conductor {
                 let fitted = if requested == 0 {
                     None
                 } else {
-                    TreeLayout::fit(&a.tree_nodes[..requested], requested as u32 + 1, tree_capacity)
+                    TreeLayout::fit(&a.tree_nodes[..requested], requested as u32 + 1, slots_left)
                 };
                 let Some((layout, taken)) = fitted else {
                     self.stats.counters.model_drafts_unverified += a.tree_nodes.len() as u64;
@@ -637,6 +653,7 @@ impl Conductor {
                     a.cells.truncate(&mut self.pool, keep);
                     continue;
                 };
+                slots_left -= layout.slots;
                 self.stats.counters.model_drafts_unverified +=
                     a.tree_nodes.len().saturating_sub(taken) as u64;
                 a.model_chances.clear();

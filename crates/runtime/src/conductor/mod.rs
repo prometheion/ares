@@ -1476,25 +1476,34 @@ impl Conductor {
     /// rows, the checkpoints there are taken and the step goes on).
     fn parts_of(&mut self, planned: &Plan) {
         let mut stage_room = self.stage_rows;
-        let tree_capacity = self.model.tree_branch_slots();
-        // A tree window the plan granted fewer rows than its layout needs is
-        // cut to the largest tree that fits those rows, and a model-drafted
-        // window's links are clipped to the rows the plan granted.
+        // The branch state slots the step's trees share: each tree is fitted against what the
+        // trees before it in the step left, so that together they never need more than the
+        // model has (a model that caps its slots, as the 8-bit slot numbers of the step words
+        // do, has fewer than the rows of a bushy forest could need).
+        let mut slots_left = self.model.tree_branch_slots();
+        // A tree window the plan granted fewer rows than its layout needs, or that needs more
+        // branch slots than the trees before it left, is cut to the largest tree that fits
+        // those rows and slots, and a model-drafted window's links are clipped to the rows the
+        // plan granted.
         for part in &planned.parts {
             if !matches!(part.kind, PartKind::Window) {
                 continue;
             }
             let Some(a) = self.slots[part.seq.0 as usize].as_mut() else { continue };
-            if a.tree_layout.as_ref().is_some_and(|layout| layout.total_rows > part.rows) {
-                if let Some((layout, fit)) =
-                    TreeLayout::fit(&a.tree_nodes, part.rows, tree_capacity)
-                {
+            if a.tree_layout
+                .as_ref()
+                .is_some_and(|layout| layout.total_rows > part.rows || layout.slots > slots_left)
+            {
+                if let Some((layout, fit)) = TreeLayout::fit(&a.tree_nodes, part.rows, slots_left) {
                     a.tree_nodes.truncate(fit);
                     a.tree_layout = Some(layout);
                 } else {
                     a.tree_nodes.clear();
                     a.tree_layout = None;
                 }
+            }
+            if let Some(layout) = &a.tree_layout {
+                slots_left -= layout.slots;
             }
             if a.model_drafter.is_some() {
                 let cap = part.rows.saturating_sub(1);
