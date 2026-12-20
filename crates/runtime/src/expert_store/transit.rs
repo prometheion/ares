@@ -716,13 +716,11 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// `layer`: the start of its read buffer.
     fn stage_part(&self, layer: usize, stage: u32, part: usize) -> *mut u8 {
         let plan = &self.transit.plan;
-        let at = plan.stage_base
-            + stage as usize * plan.stage_bytes
-            + self.layers[layer].ram_bases[part];
-        debug_assert!(at < self.region.len());
-        // SAFETY: the offset is inside the region: the plan put staging behind
-        // the RAM tier and `new` checked the region against both.
-        unsafe { self.region.ptr().as_ptr().add(at) }
+        let g = &self.layers[layer];
+        let at = plan.stage_base + stage as usize * plan.stage_bytes + g.ram_bases[part];
+        // The offset is inside the region: the plan put staging behind the RAM tier and `new`
+        // checked the region against both.
+        self.region.at(at, super::ram_matrix_bytes(g.lens[part], self.block))
     }
 
     /// Starts the read of an expert from the file into a staging slot, if one

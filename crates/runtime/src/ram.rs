@@ -54,7 +54,6 @@
 mod cgroup;
 mod machine;
 
-use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
@@ -67,7 +66,7 @@ pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::FLOOR_PLACES;
 use crate::error::RuntimeError;
-use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError, worth_past};
+use crate::expert_store::{Claim, Locked, Locker, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
 
 /// The conversation whose K and V beyond VRAM rank above the tier of experts (#246), as the
@@ -1381,7 +1380,7 @@ struct ExpertPieces {
 }
 
 impl Locker for ExpertPieces {
-    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
+    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
         self.ram.book_experts(len as u64).map_err(StoreError::NoRoom)?;
         // Given back as it is dropped when the registration fails.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Experts, bytes: len as u64 };
@@ -1389,7 +1388,7 @@ impl Locker for ExpertPieces {
         // the tier at its host addresses (`expert_store/far.rs`, #219).
         // SAFETY: the caller's contract is that of the registration.
         let registration = unsafe { lock_for_device(&self.device, ptr, len, "tier of experts")? };
-        Ok(Box::new(ExpertPiece(Some((registration, booking)))))
+        Ok(Locked::here(Box::new(ExpertPiece(Some((registration, booking))))))
     }
 }
 
