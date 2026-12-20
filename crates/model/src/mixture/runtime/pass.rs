@@ -73,6 +73,9 @@ pub(in super::super) struct PassLoan {
     /// micro-batches wider than the parts' own, at the end of each piece's slots.
     top: Vec<Vec<u64>>,
     at: Vec<PassAt>,
+    /// The width of the pass's micro-batches, as the loan was laid out for it: the lent
+    /// width, or the own rows where the slots could not lend the scratch for the pass now.
+    width: u32,
     /// The pass has read its rows: the loan may serve the next pass or go back.
     done: bool,
 }
@@ -90,11 +93,14 @@ impl PassLoan {
     }
 
     /// The loan of a pass that is done serves the pass `key`, numbered `generation`, whose
-    /// rows lie at `at` and whose loan holds `top` for the scratch of wider micro-batches.
-    fn lend_to(&mut self, key: &PassKey, at: Vec<PassAt>, top: Vec<Vec<u64>>, generation: u64) {
+    /// rows lie where `placed` says (its loan holds `top` for the scratch of wider
+    /// micro-batches, and its micro-batches have the width it names).
+    fn lend_to(&mut self, key: &PassKey, placed: PassPlaced, generation: u64) {
+        let PassPlaced { at, top, width, .. } = placed;
         self.key = key.clone();
         self.at = at;
         self.top = top;
+        self.width = width;
         self.done = false;
         self.generation = generation;
     }
@@ -112,6 +118,8 @@ struct PassPlaced {
     at: Vec<PassAt>,
     held: Vec<Vec<u64>>,
     top: Vec<Vec<u64>>,
+    /// The width of the pass's micro-batches that the loan was laid out for.
+    width: u32,
 }
 
 /// The parcels a split by layers hands the residual over in (`Model::links`).
@@ -166,6 +174,15 @@ pub(super) fn micro_width(own: u32, lent: u32, rows: u32) -> u32 {
     if lent > own && rows > lent { lent } else { own }
 }
 
+/// The widths a pass of `rows` rows may be laid out at, the one the model chose at load
+/// first, then, where that is wider than the own rows, the own rows (#409).
+pub(super) fn widths_to_try(own: u32, lent: u32, rows: u32) -> Vec<u32> {
+    match micro_width(own, lent, rows) {
+        width if width > own => vec![width, own],
+        width => vec![width],
+    }
+}
+
 /// What each piece of a loan of `device` keeps for the scratch of micro-batches wider than
 /// the parts' own: the whole slots at the end of the piece's pool that the scratch's bytes
 /// take (`scratch`, per piece, as the frame laid it out when the parts were opened). The
@@ -214,12 +231,6 @@ pub(super) fn pass_span(own: u32, asked: u32, fits: impl Fn(u32) -> bool) -> u32
 }
 
 impl<B: MixtureGpu> Flow<B> {
-    /// The width of the micro-batches of a pass of `rows` rows: the own rows, or the rows the
-    /// expert slots lend the scratch for where the pass is longer than they are.
-    fn pass_width(&self, rows: u32) -> u32 {
-        micro_width(self.own_rows, self.pass_micro, rows)
-    }
-
     /// Before a step begins (by the first part to begin it): the loan of the pass the step
     /// is (`pass`), or of none. A pass that is not done keeps its loan against a step that
     /// is no pass; a new pass takes the loan of the one before when its rows fit in it, else
@@ -269,10 +280,9 @@ impl<B: MixtureGpu> Flow<B> {
         if let (Some(loan), Some(key)) = (current.as_mut(), pass)
             && loan.done
             && let Some(placed) =
-                self.place_pass(feed, key, &loan.held, Some(&loan.top), far_slots)?
+                self.place_pass_at_a_width(feed, key, &loan.held, Some(&loan.top), far_slots)?
         {
-            let PassPlaced { at, top, .. } = placed;
-            loan.lend_to(key, at, top, self.pass_count.fetch_add(1, Ordering::AcqRel) + 1);
+            loan.lend_to(key, placed, self.pass_count.fetch_add(1, Ordering::AcqRel) + 1);
             self.pass_sent.store(0, Ordering::Release);
             self.pass_released.store(0, Ordering::Release);
             self.pass_go.store(0, Ordering::Release);
@@ -290,13 +300,35 @@ impl<B: MixtureGpu> Flow<B> {
         self.pass_go.store(0, Ordering::Release);
         let lendable: Vec<Vec<u64>> =
             (0..self.pass_sizes.len()).map(|d| feed.store.lendable_pieces(d)).collect();
-        let PassPlaced { at, held, top } =
-            self.place_pass(feed, key, &lendable, None, far_slots)?.ok_or_else(|| {
+        let PassPlaced { at, held, top, width } = self
+            .place_pass_at_a_width(feed, key, &lendable, None, far_slots)?
+            .ok_or_else(|| {
                 invalid(format!("the expert slots cannot lend for a prompt of {} rows", key.rows))
             })?;
         let generation = self.pass_count.fetch_add(1, Ordering::AcqRel) + 1;
-        *current = Some(PassLoan { key: key.clone(), generation, held, top, at, done: false });
+        *current =
+            Some(PassLoan { key: key.clone(), generation, held, top, at, width, done: false });
         Ok(fault)
+    }
+
+    /// `place_pass` at the width the model chose for the pass at load; where the slots lend
+    /// less now than they did then (the tier gave slots back to other programs, #409) and
+    /// cannot lend the scratch of that width beside the pass's rows, at the own rows, which
+    /// needs no scratch beside the parts' own.
+    fn place_pass_at_a_width(
+        &self,
+        feed: &mut Feed<B>,
+        key: &PassKey,
+        pieces: &[Vec<u64>],
+        before: Option<&[Vec<u64>]>,
+        far_slots: u32,
+    ) -> Result<Option<PassPlaced>, ModelError> {
+        for width in widths_to_try(self.own_rows, self.pass_micro, key.rows) {
+            if let Some(placed) = self.place_pass(feed, key, width, pieces, before, far_slots)? {
+                return Ok(Some(placed));
+            }
+        }
+        Ok(None)
     }
 
     /// Lays the rows of the pass `key` out in `pieces` (per device, the bytes of each piece
@@ -312,11 +344,11 @@ impl<B: MixtureGpu> Flow<B> {
         &self,
         feed: &mut Feed<B>,
         key: &PassKey,
+        width: u32,
         pieces: &[Vec<u64>],
         before: Option<&[Vec<u64>]>,
         far_slots: u32,
     ) -> Result<Option<PassPlaced>, ModelError> {
-        let width = self.pass_width(key.rows);
         let (_, chunks) = shape_of(key.rows, width, self.own_rows, &key.cuts);
         let lend = before.is_none();
         let mut layouts = Vec::with_capacity(self.pass_sizes.len());
@@ -407,20 +439,23 @@ impl<B: MixtureGpu> Flow<B> {
             // that.
             held.push(if lend { asked } else { taken });
         }
-        Ok(Some(PassPlaced { at: placed, held, top: tops }))
+        Ok(Some(PassPlaced { at: placed, held, top: tops, width }))
     }
 
-    /// Where part `index` keeps the rows of the pass of the step being begun.
-    fn pass_at(&self, index: usize, key: &PassKey) -> Result<PassAt, ModelError> {
+    /// Where part `index` keeps the rows of the pass of the step being begun, and the width
+    /// of its micro-batches the loan was laid out for.
+    fn pass_at(&self, index: usize, key: &PassKey) -> Result<(PassAt, u32), ModelError> {
         let current = self.pass.lock().unwrap_or_else(|e| e.into_inner());
         let loan = current
             .as_ref()
             .filter(|l| l.key.same(key))
             .ok_or_else(|| invalid("no loan for the pass"))?;
-        loan.at
+        let at = loan
+            .at
             .get(index)
             .cloned()
-            .ok_or_else(|| invalid(format!("no rows of the pass on part {index}")))
+            .ok_or_else(|| invalid(format!("no rows of the pass on part {index}")))?;
+        Ok((at, loan.width))
     }
 
     /// The next layer of a pass of `rows` rows (`layer` of the model, on part `index`): the
@@ -835,8 +870,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 run
             }
             None => {
-                let at = self.flow.pass_at(self.index, &key)?;
-                self.open_pass(step, key.clone(), at)?
+                let (at, width) = self.flow.pass_at(self.index, &key)?;
+                self.open_pass(step, key.clone(), at, width)?
             }
         };
         // By layers: the residual of every micro-batch comes from the device before, once it
@@ -1096,9 +1131,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         step: &StepContext<'_, B>,
         key: PassKey,
         at: PassAt,
+        width: u32,
     ) -> Result<PassRun<B>, ModelError> {
         let stream = step.stream;
-        let width = self.flow.pass_width(key.rows);
         let micro = micro_batches_at(key.rows, width, self.flow.own_rows, &key.cuts);
         self.part.pass_open(
             stream,
@@ -1274,24 +1309,38 @@ mod tests {
             held: Vec::new(),
             top: Vec::new(),
             at: Vec::new(),
+            width: 512,
             done: false,
         };
+        let placed =
+            || PassPlaced { at: Vec::new(), held: Vec::new(), top: Vec::new(), width: 512 };
         // The second part gives up after the first has begun the step and lent.
         let mut loan = paused();
         loan.end(1);
         assert!(loan.done && !loan.live(&old, 1));
-        loan.lend_to(&new, Vec::new(), Vec::new(), 2);
+        loan.lend_to(&new, placed(), 2);
         loan.end(1);
         assert!(loan.live(&new, 2));
         // Both give up before the step begins.
         let mut loan = paused();
         loan.end(1);
         loan.end(1);
-        loan.lend_to(&new, Vec::new(), Vec::new(), 2);
+        loan.lend_to(&new, placed(), 2);
         assert!(loan.live(&new, 2));
         // The new pass, once it has read its rows, lets its loan go.
         loan.end(2);
         assert!(!loan.live(&new, 2));
+    }
+
+    /// A pass longer than the lent scratch is tried at the lent width and then at the own
+    /// rows (the slots may lend less than they did at load); a shorter one, or a model
+    /// without lent micro-batches, has the own rows alone.
+    #[test]
+    fn a_wide_pass_falls_back_to_the_own_rows() {
+        assert_eq!(widths_to_try(512, 8192, 20000), vec![8192, 512]);
+        assert_eq!(widths_to_try(512, 8192, 8192), vec![512]);
+        assert_eq!(widths_to_try(512, 8192, 600), vec![512]);
+        assert_eq!(widths_to_try(512, 512, 20000), vec![512]);
     }
 
     #[test]
