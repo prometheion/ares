@@ -1035,7 +1035,7 @@ fn setup(options: &LoadOptions) -> String {
 /// The plan of a load with `options`, whose model file is there; `None` where nothing drafts.
 fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<Plan>, LoadError> {
     let gguf = super::open(options)?;
-    let implemented = gguf.architecture().is_some_and(|a| super::IMPLEMENTED.contains(&a));
+    let implemented = gguf.architecture().is_some_and(super::is_implemented);
     if !implemented || options.drafters.as_ref().is_some_and(Vec::is_empty) {
         return Ok(None);
     }

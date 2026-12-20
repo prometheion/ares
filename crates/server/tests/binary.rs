@@ -109,6 +109,18 @@ fn help_json_gives_every_option_as_data() {
     assert!(output.stderr.is_empty(), "no log noise for --help-json");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["ares"], ares_server::BUILD_INFO);
+    let architectures: Vec<&str> = document["architectures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(architectures, ["qwen35", "qwen4exp"]);
+    assert_eq!(
+        architectures,
+        ares_server::load::architectures().collect::<Vec<_>>(),
+        "the loader's order"
+    );
     let options = document["options"].as_array().unwrap();
     assert_eq!(options.len(), ares_server::options::OPTIONS.len(), "the help's options, all");
     let of = |flag: &str| {

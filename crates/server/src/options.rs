@@ -268,7 +268,9 @@ impl Opt {
 
 /// Every option as data, for `ares --help-json`: what a program that supervises Ares reads
 /// instead of the help text. One JSON object: `ares` (what the build is, as `--version` says
-/// it) and `options`, in the order of the help, each with
+/// it), `architectures` (the `general.architecture` names of the models this build loads as a
+/// main model, in the loader's stable order; drafter files are not among them) and `options`, in
+/// the order of the help, each with
 /// - `flag` (`--context`), `short` (`-rea`) and `off` (the spelling of a switch that switches
 ///   it off) where it has them, else null;
 /// - `key`, the name in a configuration or preset file (`context`), and `env`, its variable of
@@ -332,8 +334,10 @@ pub fn help_json() -> String {
             ])
         })
         .collect();
+    let architectures: Vec<Json> = crate::load::architectures().map(Json::from).collect();
     let document = Json::object([
         ("ares", Json::from(crate::BUILD_INFO)),
+        ("architectures", Json::Array(architectures)),
         ("options", Json::Array(options)),
         ("preset_keys", Json::Array(preset_keys)),
     ]);
@@ -397,7 +401,8 @@ pub const OPTIONS: &[Opt] = &[
         "--help-json",
         "",
         "Print every option as JSON and exit: its flag, its key in a file, its variable of the \
-         environment, the kind of its value, its choices, its default, its scope and its help",
+         environment, the kind of its value, its choices, its default, its scope and its help, \
+         and the model architectures the build loads",
     )
     .switch(None),
     Opt::command(
@@ -1808,6 +1813,23 @@ mod tests {
             let key = opt["key"].as_str().unwrap();
             assert_eq!(opt["flag"], format!("--{key}"));
             assert_eq!(opt["env"], format!("ARES_{}", key.replace('-', "_").to_uppercase()));
+        }
+    }
+
+    /// The list `--help-json` gives is the one the loader dispatches through, so a build that
+    /// runs another architecture cannot leave it out.
+    #[test]
+    fn help_json_lists_the_loaders_architectures() {
+        let document: serde_json::Value = serde_json::from_str(&help_json()).unwrap();
+        let architectures: Vec<&str> = document["architectures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert_eq!(architectures, crate::load::architectures().collect::<Vec<_>>());
+        for architecture in &architectures {
+            assert!(crate::load::is_implemented(architecture), "{architecture}");
         }
     }
 }
