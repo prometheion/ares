@@ -660,7 +660,7 @@ impl Config {
         let name = NGRAM_TABLE;
         let table =
             gguf.tensor(name).ok_or_else(|| FileError::MissingTensor { name: name.into() })?;
-        let dims = ares_gguf::trimmed_dims(table.dims.as_slice());
+        let dims = ares_gguf::trimmed_dims_keeping(table.dims.as_slice(), 2);
         // Where the table lies, for the messages: it may be a file of its own (`--ngram-table`).
         let file = gguf.path(table.part).display();
         let mut ngram = Ngram {
