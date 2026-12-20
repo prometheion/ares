@@ -19,7 +19,7 @@
 //! the tests compare with llama.cpp itself.
 
 use crate::unicode::{Classes, cpt_at};
-use crate::unicode_table::{LETTER, MARK, NUMBER, OTHER, SPACE};
+use crate::unicode_table::{LETTER, LOWER, MARK, NUMBER, OTHER, SPACE, TITLE, UPPER};
 
 /// Cuts `text` into words and calls `emit` with each, in order. The words
 /// cover the text without gaps. `text` must be valid UTF-8 by llama.cpp's
@@ -147,19 +147,23 @@ fn word_end(text: &[u8], p: usize, classes: &Classes) -> usize {
 /// Cuts `text` into words as the `inkling2` pre-tokenizer of llama.cpp's GPT-4o family does.
 ///
 /// Ported from llama.cpp (`https://github.com/ggml-org/llama.cpp`), `src/llama-vocab.cpp`
-/// (`tekken_words_c` and the `inkling2` pre-tokenizer), at commit
-/// `5c008e00085f4d3e394f9a1be649284999de1326`:
+/// (`o200k_words` and the `inkling2` pre-tokenizer) at commit
+/// `517de4be6d22b2a9d6612a384d8d4520ba519cd5` (#35163, which gave the words the Unicode case
+/// of the model's own `tokenizer.json` regex; `inkling2` was ASCII-case only before it, as
+/// at `5c008e00085f4d3e394f9a1be649284999de1326` and `075e6c7`, the build that produced
+/// `inkling2_ids.txt`'s first goldens):
 ///
 /// ```text
-/// ([^\r\n\p{L}\p{N}]? (upper* lower+ | upper+ lower*) (contraction)?)
+/// ([^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+ (contraction)?)
+/// | ([^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+ [\p{Ll}\p{Lm}\p{Lo}\p{M}]* (contraction)?)
 /// | \p{N}{1,3}
 /// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
 /// | \s*[\r\n]+ | \s+(?!\S) | \s+
 /// ```
 ///
-/// with only the ASCII letters having a case (`upper` is letters and marks without `a-z`,
-/// `lower` without `A-Z`), and the contractions `'s 't 're 've 'm 'll 'd` case-insensitive at
-/// the end of a word.
+/// with the contractions `'s 't 're 've 'm 'll 'd` case-insensitive at the end of a word. The
+/// case of a letter comes from llama.cpp's own table (`unicode_table.rs`, with `Lm` and `Lo`
+/// letters, which have none, and marks in both sets).
 pub(crate) fn split_inkling2<'a>(
     text: &'a [u8],
     classes: &Classes,
@@ -177,12 +181,15 @@ fn is_alpha_class(k: u8) -> bool {
     k == LETTER || k == MARK
 }
 
-fn is_upper_ascii(c: u32, k: u8) -> bool {
-    is_alpha_class(k) && !(u32::from(b'a')..=u32::from(b'z')).contains(&c)
+/// Whether a letter or mark is in `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`: anything but a lowercase letter.
+fn is_upper(c: u32, k: u8, classes: &Classes) -> bool {
+    is_alpha_class(k) && classes.case(c) != LOWER
 }
 
-fn is_lower_ascii(c: u32, k: u8) -> bool {
-    is_alpha_class(k) && !(u32::from(b'A')..=u32::from(b'Z')).contains(&c)
+/// Whether a letter or mark is in `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`: anything but an uppercase or
+/// titlecase letter.
+fn is_lower(c: u32, k: u8, classes: &Classes) -> bool {
+    is_alpha_class(k) && !matches!(classes.case(c), UPPER | TITLE)
 }
 
 /// A letter as llama.cpp's simple case folding sees it for the ASCII contractions
@@ -235,32 +242,32 @@ fn body_end_inkling2(text: &[u8], s: usize, classes: &Classes) -> Option<usize> 
     if !is_alpha_class(k0) {
         return None;
     }
-    // Alternative A: upper* lower+. The greedy upper run stops at ASCII lowercase
-    // (lower+ takes from there), at the end or at a non-letter. A non-ASCII letter
-    // or mark is in both sets, so if the run reaches the end without ASCII
-    // lowercase, the last one backtracks to is where upper* ends.
+    // Alternative A: upper* lower+. The greedy upper run stops at a lowercase letter
+    // (lower+ takes from there), at the end or at a non-letter. A letter without a case
+    // and a mark are in both sets, so if the run stops at a non-letter or the end, the last
+    // one in it is where backtracking leaves upper* and lower+ begins.
     let mut q = s;
-    let mut last_non_ascii_end = None;
+    let mut last_both_end = None;
     while q < n {
         let (c, l) = cpt_at(text, q);
         let k = classes.class(c);
-        if !is_alpha_class(k) || !is_upper_ascii(c, k) {
+        if !is_upper(c, k, classes) {
             break;
         }
-        if is_lower_ascii(c, k) {
-            last_non_ascii_end = Some(q + l);
+        if is_lower(c, k, classes) {
+            last_both_end = Some(q + l);
         }
         q += l;
     }
     if q < n {
         let (c, l) = cpt_at(text, q);
         let k = classes.class(c);
-        if is_alpha_class(k) && is_lower_ascii(c, k) {
+        if is_lower(c, k, classes) {
             let mut end = q + l;
             while end < n {
                 let (c, l) = cpt_at(text, end);
                 let k = classes.class(c);
-                if !is_alpha_class(k) || !is_lower_ascii(c, k) {
+                if !is_lower(c, k, classes) {
                     break;
                 }
                 end += l;
@@ -268,7 +275,7 @@ fn body_end_inkling2(text: &[u8], s: usize, classes: &Classes) -> Option<usize> 
             return Some(end);
         }
     }
-    if let Some(end) = last_non_ascii_end {
+    if let Some(end) = last_both_end {
         return Some(end);
     }
     // Alternative B: upper+ lower* (with no lowercase left to take, this is the
@@ -485,12 +492,11 @@ mod tests {
         assert_eq!(inkling_words("Hello world"), ["Hello", " world"]);
         assert_eq!(inkling_words("don't I'LL"), ["don't", " I'LL"]);
         assert_eq!(inkling_words("it'ſ"), ["it'ſ"], "long s folds like an s");
-        // A long mixed run is one linear scan, not one allocation per word.
+        // A long mixed run is one linear scan: a scan that looked back over the run at every
+        // word would not finish this one (a count of steps is no better than that, and a
+        // clock fails on a loaded machine).
         let mixed = "aB".repeat(200_000);
-        let started = std::time::Instant::now();
-        let words = inkling_words(&mixed);
-        assert_eq!(words.concat(), mixed);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(inkling_words(&mixed).concat(), mixed);
         assert_eq!(inkling_words("camelCaseWord"), ["camel", "Case", "Word"]);
         assert_eq!(inkling_words("2024 12345"), ["202", "4", " ", "123", "45"]);
         assert_eq!(inkling_words("x = (y);\n"), ["x", " =", " (", "y", ");\n"]);
@@ -503,6 +509,30 @@ fooBar",
         )
         .concat();
         assert_eq!(joined, "it's 12:30!  \nfooBar");
+    }
+
+    /// The case of a letter is Unicode's, not ASCII's (llama.cpp#35163): a lowercase letter
+    /// followed by a capital of any script starts a word, as the model's `tokenizer.json` regex
+    /// does.
+    #[test]
+    fn splits_inkling2_words_on_the_case_of_any_script() {
+        assert_eq!(inkling_words("getЗначение"), ["get", "Значение"]);
+        assert_eq!(inkling_words("aÉ"), ["a", "É"]);
+        assert_eq!(inkling_words("PhoneÄrger"), ["Phone", "Ärger"]);
+        assert_eq!(inkling_words("ÖlÄrger"), ["Öl", "Ärger"]);
+        assert_eq!(inkling_words("straßeÜber"), ["straße", "Über"]);
+        assert_eq!(inkling_words("ÉcoleÀla"), ["École", "Àla"]);
+        assert_eq!(inkling_words(" éÉ"), [" é", "É"]);
+        assert_eq!(inkling_words("ΣίσυφοςΟδυσσέας"), ["Σίσυφος", "Οδυσσέας"]);
+        // A titlecase letter is upper: it starts a word and a lowercase letter follows it.
+        assert_eq!(inkling_words("a\u{01C5}b"), ["a", "\u{01C5}b"]);
+        // A letter without case and a mark are both: they join what is on either side.
+        assert_eq!(inkling_words("aこ"), ["aこ"]);
+        assert_eq!(inkling_words("日本語Abc"), ["日本語Abc"]);
+        assert_eq!(inkling_words("こA"), ["こ", "A"]);
+        assert_eq!(inkling_words("e\u{0301}E"), ["e\u{0301}", "E"]);
+        // The ASCII text is as it was.
+        assert_eq!(inkling_words("getValueXML"), ["get", "Value", "XML"]);
     }
 
     #[test]

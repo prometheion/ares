@@ -64,15 +64,22 @@ a head (the GGUF has Q and K un-permuted for that layout); global layers (every 
 
 ## Tokenizer and template
 
-`tokenizer.ggml.pre = "inkling2"` uses the GPT-4o pre-tokenization with only ASCII letters
-split on case (`tekken_words_c` in llama.cpp), numbers in runs of up to three, punctuation with
+`tokenizer.ggml.pre = "inkling2"` uses the GPT-4o pre-tokenization with letters split on
+Unicode case (upper is anything but a lowercase letter, lower anything but an uppercase or title
+case one, as `o200k_words` of llama.cpp since ggml-org/llama.cpp#35163; the earlier ASCII-only
+rule of `tekken_words_c` is gone), numbers in runs of up to three, punctuation with
 one leading space and trailing `\r\n/`, and llama.cpp's `ignore_merges`: a pre-tokenized word
 that is a token is that token. The chat template writes ATEM turns: assistant replies are named
 channels (`<|start|>assistant to=self<|message|>...<|eom|>`, then commentary/user content or one
 channel per tool call) and tool calls are `<atem:function_calls>` bodies. The channel framing is
 read off the template: `self` goes to reasoning, other recipients to content (where the tool
 format reads each call), and the channel control tokens are preserved in generated text so
-streaming and non-streaming replies split alike.
+streaming and non-streaming replies split alike. A tool marker the model writes at the end of a
+commentary or answer channel (`...<atem:function_calls><|eom|>`, with no call after it) is not
+text of the answer and is dropped there (`ChannelSplitter::dropping`); in the reasoning channel
+it stays, and a marker in the middle of an answer is the answer's text. A grammar cannot match
+the control tokens, so a channeled template has no rule: `tool_choice: auto` reads the calls
+unconstrained, and forced calls and structured output are refused (`docs/dev/architecture/api.md`).
 
 ## Reference comparison
 

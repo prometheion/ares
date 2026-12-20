@@ -238,7 +238,7 @@ pub(crate) enum Pre {
     /// is a token of the vocabulary is that token, whatever the merges would
     /// build (llama.cpp's `ignore_merges`, as its tiktoken encoder does).
     Qwen4,
-    /// Muse Glimmer's `inkling2`: GPT-4o's words with only the ASCII letters split on case,
+    /// Muse Glimmer's `inkling2`: GPT-4o's words with letters split on their Unicode case,
     /// `\p{N}{1,3}`, and a word that is a token of the vocabulary is that token
     /// (llama.cpp's `ignore_merges`).
     Inkling2,
