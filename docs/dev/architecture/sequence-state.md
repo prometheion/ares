@@ -429,8 +429,13 @@ from the record's segments.
 
 A sliding-window layer whose K/V formats have no tile mean (and whose attention has no indexer)
 keeps its newest `window` cells in a per-sequence ring outside the engine's pages. The ring has
-`ceil(window / 128) + ceil(max_rows / 128) + 1` pages: the window's tiles, the tiles a full step
-can span and one guard tile. Each slot's static page table maps logical tile `t` to
+`ceil(window / 128) + ceil(max_rows / 128)` pages: the window's tiles and the tiles a full step
+can span. A step writes the cells of all its rows before any row reads, and its first row reads
+back to `window - 1` cells before itself, so the step's live span is `window + max_rows - 1`
+cells; the cell of position `p` is `p % (128 * pages)`, and that many cells hold the span. A
+step that starts one cell past a tile boundary touches one tile more than it has pages, and
+its first and last tiles share a page but not a cell (a ring layer's formats have no tile
+mean, so a page holds nothing but its cells). Each slot's static page table maps logical tile `t` to
 `slot * ring_pages + t % ring_pages`; the ring group keeps no conductor entries and its table
 is fixed for the life of the part. Ring bytes count as per-sequence state, are written to a
 checkpoint and restored with it (`Part::ring_bytes_per_slot`, `checkpoint_bytes`), and replay

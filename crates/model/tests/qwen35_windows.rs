@@ -161,8 +161,9 @@ fn windows_equal_single_rows(
     assert_eq!(bits(&a), bits(&b), "{what}: the row after the windows");
     for i in 0..h.part().n_blocks() {
         if h.part().kv_place(i, 0, 0).is_some() {
-            // A ring of a sliding layer holds only its newest window, not the full context.
-            if window.is_none() {
+            // A ring of a sliding layer holds only its newest window, not the full context, and
+            // the cells ahead of the sequences' ends differ by what rejected drafts wrote.
+            if h.part().ringed_layers() == 0 {
                 let cells = tokens.len() as u32 + 1;
                 assert!(
                     h.read_kv(i, 0, cells).unwrap() == h.read_kv(i, 1, cells).unwrap(),
@@ -410,8 +411,8 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
         window_rows: 16,
         ..Options::default()
     };
-    // A window of 512 cells and a step of up to 128 rows: four window pages, one
-    // step page and one guard page, 768 cells (six pages).
+    // A window of 512 cells and a step of up to 128 rows: four window pages and one step
+    // page, 640 cells (five pages).
     let windows = vec![Some(512); c.shape().n_layer()];
     let run = |n_ctx: usize| -> (Vec<Vec<u32>>, u64) {
         let mut shape = c.shape();
@@ -438,7 +439,7 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
         }
         (out, h.part().state_bytes_per_slot())
     };
-    let (pages, pages_state) = run(768);
+    let (pages, pages_state) = run(640);
     let (ring, ring_state) = run(4096);
     assert_eq!(pages_state, 0, "a model without recurrent state keeps no per-slot state");
     assert!(ring_state > 0, "the ring pages are per-slot state");
@@ -448,15 +449,15 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
     }
 }
 
-/// A full `max_rows` step that starts one cell past a tile boundary beyond the window uses
-/// the ring's guard tile (W=512, n=128 at pos 513 spans all 6 ring pages), and a checkpoint
-/// saves and restores the ring: a restored slot that replays the prefix and continues gives
-/// the fresh run's logits and state, bit for bit.
+/// A full `max_rows` step that starts one cell past a tile boundary touches one tile more than
+/// the ring has pages (W=512, n=128 at position 513: tiles 0 to 5 on a ring of 5 pages), and its
+/// first and last tiles share a page without sharing a cell. At every such alignment, before and
+/// after the ring wraps, the ringed layers give the logits of the same layers in full pages.
 #[test]
-fn a_ring_holds_the_guard_tile_and_a_checkpoint_replays_into_another_slot() {
+fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_pages_read() {
     let Some(device) = gpu() else { return };
     let file = model(Blocks::Attention, GgmlType::F32);
-    let dir = TempDir::new("ring-guard");
+    let dir = TempDir::new("ring-span");
     let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -474,47 +475,75 @@ fn a_ring_holds_the_guard_tile_and_a_checkpoint_replays_into_another_slot() {
         shape.n_ctx = n_ctx;
         shape
     };
-    let cells = 1024;
-    let ids = tokens(900, 0x000A_11BB);
-    // 6 ring pages (4 window, 1 step, 1 guard) against 8 context pages; the pages model has
-    // exactly 6 context pages, so its rings are off.
-    let (ring_shape, pages_shape) = (shape_with(1024), shape_with(768));
+    let cells = 1280;
+    let ids = tokens(1200, 0x000A_11BB);
+    // 5 ring pages (4 window, 1 step) against 10 context pages; the pages model has exactly 5
+    // context pages, so its rings are off.
+    let (ring_shape, pages_shape) = (shape_with(1280), shape_with(640));
     let mut ring = Harness::open(device, &ring_shape, &w.tensors(), &opts, 2, cells).unwrap();
     let mut pages = Harness::open(device, &pages_shape, &w.tensors(), &opts, 2, cells).unwrap();
-    for (pos, len) in [(0usize, 128usize), (128, 128), (256, 128), (384, 128), (512, 1), (513, 128)]
-    {
-        let seg =
-            [Segment { row0: 0, n_rows: len as u32, slot: 0, pos0: pos as i32, direct: true }];
-        let outs: Vec<u32> = if len > 1 { vec![0, len as u32 - 1] } else { vec![0] };
-        let a = ring.step(&seg, &ids[pos..pos + len], &outs).unwrap();
-        let b = pages.step(&seg, &ids[pos..pos + len], &outs).unwrap();
-        assert_eq!(bits(&a), bits(&b), "step at {pos} of {len} rows: ring vs pages");
+    assert!(ring.part().ringed_layers() > 0 && pages.part().ringed_layers() == 0);
+    assert_eq!(ring.part().ring_pages(), 5);
+    // Two sequences run steps of 128 rows after a first step of 1 or of 127 rows: their steps
+    // begin one cell past a tile boundary (at 1, 129, ..., 513, 641, ...) or one cell before
+    // one (at 127, 255, ...). The ring wraps from 640. Both end with rows alone.
+    for (slot, first) in [(0u32, 1usize), (1, 127)] {
+        let mut steps = vec![(0usize, first)];
+        let mut pos = first;
+        while pos + 128 <= 1152 {
+            steps.push((pos, 128));
+            pos += 128;
+        }
+        steps.extend((pos..pos + 12).map(|p| (p, 1)));
+        for (pos, len) in steps {
+            let seg =
+                [Segment { row0: 0, n_rows: len as u32, slot, pos0: pos as i32, direct: true }];
+            let outs: Vec<u32> =
+                if len > 1 { vec![0, len as u32 / 2, len as u32 - 1] } else { vec![0] };
+            let (a, b) = (
+                ring.step(&seg, &ids[pos..pos + len], &outs).unwrap(),
+                pages.step(&seg, &ids[pos..pos + len], &outs).unwrap(),
+            );
+            assert_eq!(
+                bits(&a),
+                bits(&b),
+                "slot {slot}: step at {pos} of {len} rows: ring vs pages"
+            );
+        }
     }
+}
 
-    // Checkpoint: save slot 0 at 200, restore it into slot 1, replay the prefix there and
-    // continue; compare with a fresh run of the whole sequence.
-    let mut fresh = Harness::open_with_checkpoints(
-        device,
-        &ring_shape,
-        &w.tensors(),
-        &opts,
-        2,
-        cells,
-        2,
-        1 << 20,
-    )
-    .unwrap();
-    let mut copy = Harness::open_with_checkpoints(
-        device,
-        &ring_shape,
-        &w.tensors(),
-        &opts,
-        2,
-        cells,
-        2,
-        1 << 20,
-    )
-    .unwrap();
+/// A checkpoint saves and restores the ring: a slot that restores the checkpoint, replays the
+/// rows after it and continues gives the logits of the sequence that ran on, bit for bit, and
+/// ends with the same ring. The checkpoint is saved after the ring has wrapped, and only the
+/// rows after it are replayed, as a resumed prefix does ("5232 cached, 76 replayed"): a restore
+/// that copied no ring bytes leaves the cells of the window before the checkpoint empty.
+#[test]
+fn a_checkpoint_of_a_wrapped_ring_replays_into_another_slot() {
+    let Some(device) = gpu() else { return };
+    let file = model(Blocks::Attention, GgmlType::F32);
+    let dir = TempDir::new("ring-checkpoint");
+    let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = Options {
+        precision: Precision::Fast,
+        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        max_rows: 128,
+        logit_rows: 16,
+        window_rows: 16,
+        ..Options::default()
+    };
+    let mut shape = c.shape();
+    shape.windows = vec![Some(512); shape.n_layer()];
+    shape.n_ctx = 1280;
+    let cells = 1280;
+    let ids = tokens(1200, 0x000A_11CC);
+    let mut h =
+        Harness::open_with_checkpoints(device, &shape, &w.tensors(), &opts, 2, cells, 2, 64 << 20)
+            .unwrap();
+    assert_eq!(h.part().ring_pages(), 5, "640 cells: the ring wraps from position 640");
+    assert!(h.part().checkpoint_bytes() > 0, "a checkpoint holds the rings");
     let run = |h: &mut Harness, slot: u32, from: usize, to: usize, replay: bool| -> Vec<Vec<u32>> {
         let mut out = Vec::new();
         let mut pos = from;
@@ -539,17 +568,29 @@ fn a_ring_holds_the_guard_tile_and_a_checkpoint_replays_into_another_slot() {
         }
         out
     };
-    run(&mut fresh, 0, 0, 200, false);
-    let want = run(&mut fresh, 0, 200, 400, false);
-    run(&mut copy, 0, 0, 200, false);
-    copy.save_state(0, 0).unwrap();
-    copy.restore_state(1, 0).unwrap();
-    run(&mut copy, 1, 0, 200, true);
-    let got = run(&mut copy, 1, 200, 400, false);
-    assert_eq!(got, want, "a restored, replayed slot continues like the fresh run");
+    // Slot 0 runs to the checkpoint at 800 (past the wrap at 640), saves it, and runs on to 900
+    // (the prefix that was cached) and to 1100.
+    run(&mut h, 0, 0, 800, false);
+    h.save_state(0, 0).unwrap();
+    // The RAM limit had room for the place (a place it has none for is refused, and nothing
+    // is copied, silently as far as this harness goes).
+    assert!(h.part().checkpoint_ram() >= h.part().checkpoint_bytes(), "the place is locked");
+    let saved = h.read_state(0).unwrap();
+    run(&mut h, 0, 800, 900, false);
+    let at_900 = h.read_state(0).unwrap();
+    let want = run(&mut h, 0, 900, 1100, false);
+    // Slot 1 restores the checkpoint: its ring is the slot's at the save, ...
+    h.restore_state(1, 0).unwrap();
+    assert_eq!(h.read_state(1).unwrap(), saved, "a restored slot holds the ring that was saved");
+    // ... replays the 100 rows after it, which gives the ring slot 0 had at 900, ...
+    run(&mut h, 1, 800, 900, true);
+    assert_eq!(h.read_state(1).unwrap(), at_900, "a replayed slot holds the ring of the run");
+    // ... and continues as the sequence that ran on.
+    let got = run(&mut h, 1, 900, 1100, false);
+    assert_eq!(got, want, "a restored, replayed slot continues like the sequence that ran on");
     assert_eq!(
-        copy.read_state(1).unwrap(),
-        fresh.read_state(0).unwrap(),
-        "the restored slot's state and ring equal the fresh run's"
+        h.read_state(1).unwrap(),
+        h.read_state(0).unwrap(),
+        "the restored slot's ring equals the one that ran on"
     );
 }

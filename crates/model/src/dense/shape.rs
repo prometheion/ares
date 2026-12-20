@@ -271,12 +271,16 @@ impl Shape {
             && self.indexer(layer).is_none()
     }
 
-    /// The pages of one sequence's ring for the sliding layers: the window's
-    /// tiles plus the tiles a step of `max_rows` rows can span, plus one, so
-    /// that a prompt step does not overwrite a tile an earlier row of the step
-    /// reads (the earliest row's window may start partway into a tile, and the
-    /// last row may end partway into another). 0 when the model has no ring
-    /// layer or a full context is no larger.
+    /// The pages of one sequence's ring for the sliding layers: the window's tiles plus the
+    /// tiles a step of `max_rows` rows can span. A step writes the cells of all its rows before
+    /// any row reads, and its first row reads back to `window - 1` cells before itself, so the
+    /// step's live span is `window + max_rows - 1` cells. The cell of position `p` is
+    /// `p % (128 * pages)`, so a step overwrites a cell a row of it still reads only when the
+    /// span is longer than the ring; `ceil(window / 128) + ceil(max_rows / 128)` pages hold
+    /// `window + max_rows` cells. A tile is only the unit of the page table here: a ring layer's
+    /// formats have no tile mean, so a page holds nothing but its cells and a step that begins
+    /// and ends partway into tiles needs no page beyond that. 0 when the model has no ring layer
+    /// or a full context is no larger.
     pub(crate) fn ring_pages(&self, formats: (CacheFormat, CacheFormat), max_rows: u32) -> u32 {
         let has_ring = (0..self.n_layer()).any(|layer| self.ring_layer(layer, formats));
         if !has_ring {
@@ -286,7 +290,7 @@ impl Shape {
         let cells = ENTRY_CELLS as usize;
         let window_pages = window.div_ceil(cells) as u32;
         let step_pages = max_rows.max(1).div_ceil(ENTRY_CELLS);
-        let pages = window_pages + step_pages + 1;
+        let pages = window_pages + step_pages;
         let context_pages = (self.n_ctx as u64).div_ceil(u64::from(ENTRY_CELLS)) as u32;
         if pages < context_pages { pages } else { 0 }
     }
@@ -359,7 +363,7 @@ mod tests {
         let q8 = (CacheFormat::Q8, CacheFormat::Q8);
         let q4 = (CacheFormat::Q4, CacheFormat::Q4);
         let shape = sliding_shape(1 << 20);
-        assert_eq!(shape.ring_pages(q8, 512), 21, "16 window tiles, 4 step tiles and one guard");
+        assert_eq!(shape.ring_pages(q8, 512), 20, "16 window tiles and 4 step tiles");
         assert!(shape.ringed(0, q8, 512));
         assert!(shape.ringed(2, q8, 512));
         assert!(!shape.ringed(3, q8, 512), "a global layer stays in the pages");
@@ -368,5 +372,27 @@ mod tests {
         assert!(!shape.ringed(0, q4, 512));
         // A context no larger than the ring keeps the pages.
         assert_eq!(sliding_shape(2048).ring_pages(q8, 512), 0);
+    }
+
+    /// The ring holds the live span of a full step in cells, whatever the window and the step:
+    /// a step that starts one cell past a tile boundary and ends on the next one needs the most
+    /// tiles, and its first and last tiles share a page without sharing a cell.
+    #[test]
+    fn a_ring_holds_the_cells_a_step_reads_and_writes() {
+        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
+        for window in [1usize, 127, 128, 129, 255, 256, 512, 2047, 2048, 4096] {
+            for max_rows in [1u32, 16, 127, 128, 129, 512, 1024] {
+                let mut shape = sliding_shape(1 << 20);
+                shape.windows = vec![Some(window); 4];
+                let pages = u64::from(shape.ring_pages(q8, max_rows));
+                let span = window as u64 + u64::from(max_rows) - 1;
+                assert!(128 * pages >= span, "window {window}, {max_rows} rows: {pages} pages");
+                assert_eq!(
+                    pages,
+                    (window as u64).div_ceil(128) + u64::from(max_rows).div_ceil(128),
+                    "window {window}, {max_rows} rows"
+                );
+            }
+        }
     }
 }
