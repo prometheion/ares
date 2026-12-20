@@ -239,9 +239,10 @@ pub struct LoadOptions {
     /// The most rows of a step in the memory the model keeps for good
     /// (llama.cpp's physical batch), and of a piece of prompt while another
     /// request waits. Above what the devices' memory allows, a mixture of
-    /// experts takes it as the width of the micro-batches of a prompt read
-    /// alone, whose scratch the expert slots lend for the prompt. `None`: what
-    /// the devices' memory allows.
+    /// experts keeps the devices' rows for both and takes it as the width of
+    /// the micro-batches of a prompt read alone (no wider than `batch`), whose
+    /// scratch the expert slots lend for the prompt. `None`: what the devices'
+    /// memory allows.
     pub ubatch: Option<u32>,
     /// A file with the token ids the model's MTP block may propose.
     pub draft_vocabulary: Option<PathBuf>,

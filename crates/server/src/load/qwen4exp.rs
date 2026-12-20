@@ -99,6 +99,13 @@ const TRIAL_CONTEXT: u32 = 8192;
 /// 0.2 s on a slow one.
 const NEAR_DRIVE_READ: u64 = 32 << 20;
 
+/// The rows of the micro-batches a prompt read alone runs in (#409): `asked` (the own rows, or
+/// what `--ubatch-size` asks above them), never more than `--batch-size` `batch` where it is
+/// given, and never fewer than the `own` rows.
+fn micro_rows(asked: u32, own: u32, batch: Option<u32>) -> u32 {
+    batch.map_or(asked, |batch| asked.min(batch.max(own)))
+}
+
 /// The configuration of a `qwen4exp` file this load runs: one whose layers have experts. A
 /// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is the dense
 /// pipeline's (`super::dense_qwen4`), which the dispatch sends there; here it is refused by name.
@@ -263,6 +270,15 @@ impl Pipeline for MixtureLoad<'_> {
             Some(rows) => (rows, rows),
             None => (default_rows, default_rows),
         };
+        let asked_rows = prompt_rows;
+        let prompt_rows = micro_rows(prompt_rows, own_rows, options.batch);
+        if prompt_rows < asked_rows {
+            tracing::info!(
+                "--ubatch-size {asked_rows}: micro-batches are no wider than --batch-size {}: \
+                 they take {prompt_rows} rows",
+                options.batch.unwrap_or(0)
+            );
+        }
         let bounds = shares_bounds(options, config.n_layer, devices.len())?;
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
@@ -1667,11 +1683,15 @@ impl<B: MixtureGpu> Planning<'_, B> {
             // The parts are opened for micro-batches of up to `prompt_rows` rows: the own
             // rows, or what --ubatch-size asks above them (never more than a pass's rows),
             // whose scratch the expert slots lend for a pass. The plan sizes it by what the
-            // slots would lend for such a step (`batch_rows`); the model narrows it to what
-            // they lend beside the rows of the pass.
+            // slots would lend for such a step (`batch_rows`); the model takes the rows the
+            // slots lend beside the rows of the pass, or else the own rows.
             let pass_rows = planned_pass_rows;
             let asked = self.prompt_rows.max(own_rows).min(pass_rows);
-            let max_rows = match asked > own_rows {
+            // Only a pass longer than the micro-batches takes them wider than the own rows
+            // (`micro_width`): where `--batch-size` is not wider than the width asked, no
+            // pass would run on the scratch, and nothing is laid out for it.
+            let wide = asked > own_rows && asked < pass_rows;
+            let max_rows = match wide {
                 true => batch_rows::<B>(
                     &self.options.open_model()?,
                     self.devices,
@@ -1684,7 +1704,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 .map_err(model_error)?,
                 false => own_rows,
             };
-            if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
+            if self.prompt_rows > own_rows && !wide {
+                tracing::info!(
+                    "--ubatch-size {}: not taken, a prompt read layer by layer is read in passes \
+                     of up to {pass_rows} rows (--batch-size), which the micro-batches would not \
+                     be narrower than: they take {own_rows} rows",
+                    self.prompt_rows
+                );
+            } else if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
                 if max_rows > own_rows {
                     tracing::info!(
                         "--ubatch-size {}: the expert slots can lend the scratch of micro-batches \
@@ -1727,21 +1754,23 @@ impl<B: MixtureGpu> Planning<'_, B> {
                     )
                 }));
             }
+            // A prompt read alone takes the rows the slots lend, as the passes' micro-batches
+            // do, where that is fewer than `--ubatch-size` asked: the load goes on.
             if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
-                return Err(refuse(if max_rows > own_rows {
-                    format!(
+                if max_rows > own_rows {
+                    tracing::info!(
                         "--ubatch-size {}: the expert slots can lend the scratch of a step of \
-                         {max_rows} rows at most, beside steps of {own_rows} rows in the parts' own \
-                         memory",
+                         {max_rows} rows at most, beside steps of {own_rows} rows in the parts' \
+                         own memory",
                         self.prompt_rows
-                    )
+                    );
                 } else {
-                    format!(
+                    tracing::info!(
                         "--ubatch-size {}: no wider scratch fits beside steps of {own_rows} rows \
                          in the parts' own memory",
                         self.prompt_rows
-                    )
-                }));
+                    );
+                }
             }
             (max_rows, 0)
         };
@@ -2556,5 +2585,22 @@ impl SavedSpread {
                 worker_shares: Some(choice.worker_shares.clone()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::micro_rows;
+
+    /// `--ubatch-size` above the device default is the width of the micro-batches of a prompt
+    /// read alone, which `--batch-size` bounds, and never below the parts' own rows (#409).
+    #[test]
+    fn micro_batches_are_no_wider_than_the_batch_size() {
+        assert_eq!(micro_rows(8192, 512, None), 8192);
+        assert_eq!(micro_rows(8192, 512, Some(32768)), 8192);
+        assert_eq!(micro_rows(8192, 512, Some(4096)), 4096);
+        assert_eq!(micro_rows(8192, 512, Some(512)), 512);
+        assert_eq!(micro_rows(8192, 512, Some(64)), 512);
+        assert_eq!(micro_rows(512, 512, Some(64)), 512);
     }
 }

@@ -140,9 +140,17 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
     micro-batches, not for a scratch the model keeps (#409): the parts are opened for steps of
     that many rows with `own_rows` at the default, and a pass runs its micro-batches on the
     scratch the expert slots lend for it, beside the rows it keeps there. The slots lend that
-    only where it costs the pass no rows; else the micro-batches stay at the own rows. The log
-    says which. What the widest step needs besides its scratch (inputs and plans, the two-card
-    exchange) is sized for it for good, as for a lent step.
+    only where it costs the pass no rows, and only to a pass longer than the width (`micro_width`);
+    else the micro-batches stay at the own rows, and nothing is laid out or kept for the wider
+    scratch (`Flow::lend`: `--batch-size` no wider than the width asked is not taken, and the
+    log says so). A width is never wider than `--batch-size`. A pass whose lent scratch the
+    slots cannot lend any more when it begins (they gave slots back to other programs since the
+    load) is laid out in micro-batches of the own rows (`place_pass_at_a_width`), and every part
+    opens it at the width its loan was laid out for. What the widest step needs besides its
+    scratch (inputs and plans, the two-card exchange) is sized for it for good, as for a lent
+    step. Where a prompt is not read layer by layer (K and V in exact tiles, or a DFlash
+    drafter), `--ubatch-size` above the default is the width of the lent step, which takes the
+    rows the slots lend, the log says how many.
   - The plan sizes it by what each device's slot pools would lend (`batch_rows`). Once the store is
     built, the parts take the most rows up to it, in multiples of 256 (`widest_rows`; of the own
     rows where those are fewer), whose scratch every device's slots lend in pieces
