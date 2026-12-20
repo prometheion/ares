@@ -16,6 +16,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use ares_gpu::{DevicePtr, Gpu, HostDevice, Stream, Vulkan};
 use ares_runtime::PinnedRam;
 
 mod expert_rig;
@@ -113,4 +114,89 @@ fn a_limit_with_no_room_for_a_piece_leaves_the_tier_as_it_is_on_the_device() {
     rig.store.set_ram_target(u64::MAX);
     assert_eq!(rig.store.grow_ram(usize::MAX).unwrap(), 0, "the limit has no room: no error");
     assert_eq!(rig.store.ram_bytes().0, held);
+}
+
+/// The K/V beyond VRAM: a piece over the layers of a far pool is locked the way the device takes
+/// it, one lock per layer (a lock each where it takes host pages, a share of one allocation of
+/// the driver's where it takes none, #438). The device reads and writes each lock's bytes at the
+/// address it names, the locks do not overlap, the books hold the piece until its last lock is
+/// dropped, and a refused piece is `ContextShort`, not an error.
+#[test]
+fn a_piece_of_k_and_v_over_all_layers_is_locked_written_and_given_back_on_the_device() {
+    let Some(device) = vulkan() else { return };
+    let ram = PinnedRam::new(1 << 30);
+    const PAGE: usize = 4096;
+    // Three layers, each with its own bytes of a piece, at the places a far pool puts them.
+    let spans = [(0, 5 * PAGE), (64 * PAGE, 3 * PAGE), (128 * PAGE, 7 * PAGE)];
+    let total: usize = spans.iter().map(|(_, len)| len).sum();
+    let region = ram.context_region(device, 256 * PAGE).unwrap();
+    let in_place = region.in_place();
+    assert_eq!(in_place, device.imports_host_pages());
+    let locks: Vec<_> = if in_place {
+        spans
+            .iter()
+            .map(|(at, len)| region.lock(*at, *len).unwrap_or_else(|e| panic!("{e:?}")))
+            .collect()
+    } else {
+        region.lock_piece(&spans).unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    assert_eq!(ram.context(), total as u64, "the books hold the piece");
+    let ptrs: Vec<DevicePtr> = locks.iter().map(|lock| lock.device_ptr()).collect();
+    assert!(ptrs.iter().all(|p| *p != DevicePtr::NULL), "{ptrs:?}");
+
+    let stream = <Vulkan as Gpu>::Stream::new(device).unwrap();
+    let host = HostDevice::from(device);
+    let mut staging = host.pinned_for_device(7 * PAGE).unwrap();
+    // New memory reads as zeros, the layers' bytes lie apart, and each is read where it was
+    // written.
+    for (layer, (lock, (_, len))) in locks.iter().zip(&spans).enumerate() {
+        staging.fill(0xEE);
+        // SAFETY: `len` bytes of the staging memory and of the lock's memory; the stream is
+        // synchronized before either is read.
+        unsafe {
+            Stream::<Vulkan>::copy_to_host(&stream, staging.as_mut_ptr(), lock.device_ptr(), *len)
+                .unwrap();
+            Stream::<Vulkan>::synchronize(&stream).unwrap();
+        }
+        assert!(staging[..*len].iter().all(|b| *b == 0), "layer {layer} was not zero");
+        staging[..*len].fill(0x10 + layer as u8);
+        // SAFETY: as above.
+        unsafe {
+            Stream::<Vulkan>::copy_from_host(&stream, lock.device_ptr(), staging.as_ptr(), *len)
+                .unwrap();
+            Stream::<Vulkan>::synchronize(&stream).unwrap();
+        }
+    }
+    for (layer, (lock, (_, len))) in locks.iter().zip(&spans).enumerate() {
+        staging.fill(0);
+        // SAFETY: as above.
+        unsafe {
+            Stream::<Vulkan>::copy_to_host(&stream, staging.as_mut_ptr(), lock.device_ptr(), *len)
+                .unwrap();
+            Stream::<Vulkan>::synchronize(&stream).unwrap();
+        }
+        assert!(
+            staging[..*len].iter().all(|b| *b == 0x10 + layer as u8),
+            "layer {layer} was overwritten by another"
+        );
+    }
+    // Pages locked in place are unbooked one lock at a time; the driver's memory of a piece is
+    // held until the last of its locks is dropped.
+    let mut locks = locks;
+    drop(locks.pop());
+    let after_one = if in_place { total - spans[2].1 } else { total };
+    assert_eq!(ram.context(), after_one as u64);
+    drop(locks);
+    assert_eq!(ram.context(), 0, "the books are free once the locks are");
+
+    // A limit with no room for the piece says so as a shortfall.
+    let small = PinnedRam::new(PAGE as u64);
+    let region = small.context_region(device, 256 * PAGE).unwrap();
+    let refused = if region.in_place() {
+        region.lock(spans[2].0, spans[2].1).map(|_| ())
+    } else {
+        region.lock_piece(&spans).map(|_| ())
+    };
+    assert!(matches!(refused, Err(Ok(_))), "{refused:?}");
+    assert_eq!(small.context(), 0);
 }
