@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
 use ash::vk;
 
-use crate::error::{Check, Error, HeapState, Result};
+use crate::error::{Check, CheckLost, Error, HeapState, Result};
 use crate::fault::FaultReport;
 use crate::instance::{Instance, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance};
 use crate::memory::DevicePtr;
@@ -702,7 +702,9 @@ impl Device {
         self.0.submit_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.0.submits.fetch_add(1, Ordering::Relaxed);
         submitted.map_err(|result| {
-            crate::error::submission_error("vkQueueSubmit", result, &self.heaps())
+            // The driver is asked about the fault of a lost device, and of no other failure.
+            let report = (result == vk::Result::ERROR_DEVICE_LOST).then(|| self.lost_report());
+            crate::error::submission_error("vkQueueSubmit", result, &self.heaps(), report)
         })
     }
 
@@ -781,7 +783,8 @@ impl Device {
                 let values = [value];
                 let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
                 // SAFETY: the semaphore is alive; the caller holds it.
-                unsafe { self.0.raw.wait_semaphores(&info, u64::MAX) }.check("vkWaitSemaphores")
+                unsafe { self.0.raw.wait_semaphores(&info, u64::MAX) }
+                    .check_lost(self, "vkWaitSemaphores")
             }
             Wait::Spin | Wait::Yield => {
                 while self.timeline_value(semaphore)? < value {
@@ -800,7 +803,7 @@ impl Device {
     pub(crate) fn timeline_value(&self, semaphore: vk::Semaphore) -> Result<u64> {
         // SAFETY: the semaphore is alive; the caller holds it.
         unsafe { self.0.raw.get_semaphore_counter_value(semaphore) }
-            .check("vkGetSemaphoreCounterValue")
+            .check_lost(self, "vkGetSemaphoreCounterValue")
     }
 
     /// Waits until everything enqueued on the device has finished: every

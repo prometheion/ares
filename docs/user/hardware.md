@@ -80,6 +80,10 @@ checks them against the host, and the line of products says what it found. Some 
 used for them (AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line
 of products says which.
 
+**Lost devices.** When a driver loses a device (a crash or a reset), the error names what the
+driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access
+it was, and the vendor's code.
+
 **Integrated GPUs.** A step of many rows of a large model can take longer than the driver lets
 one piece of work run (Intel's i915: 20 s). The driver then ends it, its results are lost, and
 the replies come out garbled. The load measures the price of a step and warns when one takes 5 s

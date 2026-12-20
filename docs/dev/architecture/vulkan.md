@@ -367,6 +367,16 @@ MiB at 0x7f0000000000 (offset 0x101000)`), which says whether the kernel ran pas
 ours or elsewhere. A lost device is asked once (`Device::lost_report`), however many streams see
 the loss.
 
+**The error.** A submission or a wait that finds the device lost returns `Error::DeviceLost`,
+which carries the report: `vkQueueSubmit failed: ERROR_DEVICE_LOST (-4); the driver's fault
+report: ...`. The text starts as the plain code's did, so a search of the log finds it as before;
+`code()` and `is_device_lost()` see it as before; the server's log has the full text (the engine's
+failure is the error's `Display`). A submission put on a full host heap (#346) stays `HeapFull`,
+with the report at the end of its detail. The calls that can see a loss take the report
+(`CheckLost`): `vkQueueSubmit`, `vkWaitSemaphores`, `vkGetSemaphoreCounterValue`,
+`vkWaitForFences` and the waiting `vkGetQueryPoolResults`. A device without the extension says
+`no fault report (the device does not report faults)`.
+
 The report is never provoked on the local cards (an out-of-bounds kernel or an endless loop
 would take the owner's production down with it): the text is tested with synthetic driver
 structures, and a healthy device is asked to show that it reports nothing.
