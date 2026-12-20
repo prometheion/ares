@@ -379,7 +379,11 @@ with the report at the end of its detail. The calls that can see a loss take the
 
 The report is never provoked on the local cards (an out-of-bounds kernel or an endless loop
 would take the owner's production down with it): the text is tested with synthetic driver
-structures, and a healthy device is asked to show that it reports nothing.
+structures, and a healthy device is asked to show that it reports nothing. NVIDIA's driver
+refuses the question on a device that is not lost (`ERROR_UNKNOWN`, shown as "could not be
+read"), which changes nothing in the device. Numbers of the gate, the check and the fault
+extension on the RTX cards:
+[vulkan-kernels.md, "The cooperative-matrix gate and device faults"](../experiments/vulkan-kernels.md#the-cooperative-matrix-gate-and-device-faults-440-441-2026-12-20).
 
 ## Kernels
 
