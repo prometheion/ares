@@ -729,7 +729,8 @@ impl Planner {
     }
 
     /// As [`Planner::sparse`], for a row whose results must not depend on what else the step
-    /// holds (a decode row, a row of a draft window, a generated link): it gets the pieces and
+    /// holds (a decode row, a row of a draft window; the rows of a link of an MTP block are not, a
+    /// draft that differs by a bit costs no more than its acceptance): it gets the pieces and
     /// the kernel it has as the only row of a step, so the same bits. `swap` names one tile and
     /// the entry the row reads it from instead of the table's, as in [`Planner::window`].
     pub fn sparse_alone(

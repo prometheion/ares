@@ -1,8 +1,11 @@
 //! Times one attention layer of a short sliding-window prompt step, planned with
-//! `Planner::sliding` (prompt tiles with the sliding mask) against the per-row sparse plan
-//! it replaces, at Muse Glimmer's geometry: head size 128, 2 KV heads, 16 query heads a KV
-//! head, window 2048, Q8 K and V, 8 layer pools so that reads come from memory and not the
-//! L2. Events time `AttentionKernels::attend` after a 350 ms warm-up.
+//! `Planner::sliding` (prompt tiles with the sliding mask) against the per-row sparse plan it
+//! replaces and the per-row plan of rows that must have the bits of the row alone
+//! (`Planner::sparse_alone`: decode rows and the rows of a draft window), at Muse Glimmer's
+//! geometry: head size 128, 2 KV heads, 16 query heads a KV head, window 2048, Q8 K and V, as
+//! many layer pools (8 at least) as make the reads of a run pass twice the card's L2, so that
+//! they come from memory and not the cache. Events time `AttentionKernels::attend` after a
+//! 350 ms warm-up.
 //!
 //! ```sh
 //! cargo run --release -p ares-cuda --example sliding_bench -- \
@@ -72,11 +75,19 @@ fn main() -> Result<()> {
         let out_dev = zeroed(&device, values as u64 * 4)?;
         let exact = zeroed(&device, 16)?;
         let entry_bytes = geo.converted_entry_bytes();
-        let layers: Vec<DeviceBuffer> = (0..8)
-            .map(|_| zeroed(&device, u64::from(need as u32 + 2) * entry_bytes))
-            .collect::<Result<_>>()?;
-        println!("device {} {} ({} SMs)", info.ordinal, info.name, info.multiprocessors);
-        for mode in ["sliding", "sparse"] {
+        let layer_bytes = u64::from(need as u32 + 2) * entry_bytes;
+        let pools = (2 * u64::from(info.l2_cache_bytes)).div_ceil(layer_bytes).max(8) as usize;
+        let layers: Vec<DeviceBuffer> =
+            (0..pools).map(|_| zeroed(&device, layer_bytes)).collect::<Result<_>>()?;
+        println!(
+            "device {} {} ({} SMs, L2 {} MiB, {pools} layer pools of {} KiB)",
+            info.ordinal,
+            info.name,
+            info.multiprocessors,
+            info.l2_cache_bytes >> 20,
+            layer_bytes >> 10
+        );
+        for mode in ["sliding", "sparse", "sparse alone"] {
             let mut planner = Planner::new(geo, kernels.plan_config(), rows);
             if mode == "sliding" {
                 planner.sliding(0, &entries, 0, rows, pos0, window);
@@ -84,7 +95,14 @@ fn main() -> Result<()> {
                 for i in 0..rows {
                     let pos = pos0 + i;
                     let range = (pos + 1).saturating_sub(window)..pos + 1;
-                    planner.sparse(0, &entries, i, pos, std::slice::from_ref(&range));
+                    let ranges = std::slice::from_ref(&range);
+                    if mode == "sparse" {
+                        planner.sparse(0, &entries, i, pos, ranges);
+                    } else {
+                        // The rows of a draft window and a decode row: the pieces and the kernel
+                        // of the row alone, whatever else the step holds.
+                        planner.sparse_alone(0, &entries, i, pos, ranges, None);
+                    }
                 }
             }
             let plan = planner.finish();
