@@ -2204,6 +2204,138 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
     }
 }
 
+/// A request that comes while a long prompt is read layer by layer in micro-batches on lent
+/// scratch (#409): the pass pauses between two micro-batches, whose lent scratch is laid out
+/// anew (`Part::pass_pause`, `pass_resume`), the short request's step runs on the own scratch,
+/// and the pass goes on where it stopped and finds its loan. Both answer as they do alone, and
+/// the loan is back at the end.
+#[test]
+fn a_request_cuts_in_between_the_lent_micro_batches_of_a_long_prompt() {
+    if !enabled() {
+        return;
+    }
+    let long = prompt(480, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
+        let long_alone = ask(&runtime, 1, &long, 8);
+        let short_alone = ask(&runtime, 2, &short, 8);
+        runtime.shutdown();
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        let begun = std::time::Instant::now();
+        let (long_rx, long_first) = submit_timed(&runtime, 3, &long, 8);
+        std::thread::sleep(Duration::from_millis(5));
+        let (short_rx, short_first) = submit_timed(&runtime, 4, &short, 8);
+        let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+        // The loan goes back when the engine idles.
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        let (short_at, long_at) =
+            (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
+        eprintln!(
+            "CUT LENT {placement:?}: short's first token after {:?}, the long prompt's after \
+             {:?}; {paused} steps paused; short {short_got:?} (alone {short_alone:?}); long \
+             {long_got:?} (alone {long_alone:?})",
+            short_at.duration_since(begun),
+            long_at.duration_since(begun),
+        );
+        assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
+        assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
+        assert!(!held, "{placement:?}: the loan did not go back");
+        assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
+        assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
+    }
+}
+
+/// Three passes one after the other on a model that lends the scratch of wider micro-batches
+/// (#409): one longer than the lent width (which takes the scratch), one shorter (which runs
+/// in micro-batches of the own rows and borrows none), one longer again (which lends anew).
+/// Each is a pass of its own, answers as the reference does, and the loan is back at the end.
+#[test]
+fn passes_of_lent_and_own_width_follow_one_another() {
+    if !enabled() {
+        return;
+    }
+    let (wide_a, narrow, wide_b) = (prompt(480, 11), prompt(40, 12), prompt(470, 13));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
+        let before = model.passes().expect("the parts are open");
+        let answers: Vec<Vec<u32>> = [&wide_a, &narrow, &wide_b]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ask(&runtime, 1 + i as u64, p, 8))
+            .collect();
+        let passes = model.passes().expect("the parts are open") - before;
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!("LENT THEN OWN {placement:?}: {passes} passes; {answers:?}");
+        assert_eq!(passes, 3, "{placement:?}: each prompt is a pass of its own");
+        assert!(!held, "{placement:?}: the loan did not go back");
+        for (i, (p, got)) in [&wide_a, &narrow, &wide_b].iter().zip(&answers).enumerate() {
+            assert_near_the_reference(&format!("{placement:?}, prompt {i}"), &path, p, got);
+        }
+    }
+}
+
+/// A pass no longer than the width the slots could lend for the scratch of wider micro-batches
+/// runs in micro-batches of the own rows, and nothing is laid out or kept for the wider scratch:
+/// its micro-batches are the own rows, the loan is of its rows alone, and it answers as the
+/// reference does (#409 review).
+#[test]
+fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        // The pass's rows are the lent width: no pass is longer than it.
+        let (runtime, model) = start_passing_wide(&path, placement, 16, wide, own, wide);
+        assert_eq!(model.pass_micro(), Some(own), "{placement:?}: the width kept for a pass");
+        assert_eq!(runtime_rows(&model).0, own, "{placement:?}: steps wider than the own rows");
+        let got = ask(&runtime, 1, &prompt, 8);
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert!(!held, "{placement:?}: the loan did not go back");
+        assert_near_the_reference(&format!("{placement:?}"), &path, &prompt, &got);
+    }
+}
+
+/// A DFlash drafter reads the residual of a step's rows, so a model placed for prompts read
+/// layer by layer (its slot plan sized for passes) refuses it by name, instead of opening
+/// frames larger than the placement counted (#409 review).
+#[test]
+fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(41);
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, 64);
+    opts.part.own_rows = 16;
+    opts.pass_rows = 512;
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let Err(refused) = inner.with_dflash(small_dflash()) else {
+        panic!("a model placed for passes took the DFlash drafter");
+    };
+    let said = refused.to_string();
+    assert!(said.contains("layer by layer") && said.contains("512"), "{said}");
+}
+
 /// A request that cuts in between the pieces of a long prompt whose K and V lie in host
 /// memory: its prompt step of the own rows is a pass of one micro-batch with a copy of the far
 /// slots on a loan ([`a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy`]), and it

@@ -813,9 +813,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         build.pass_rows = if pass_rows > own { pass_rows } else { 0 };
         build.pass_micro = micro;
         // A part opened for prompts read layer by layer has a frame without the wide step's
-        // far copy or max-row predictions on lent VRAM. Where no pass fits the loan, no
-        // step wider than the own rows runs on lent VRAM either.
-        if o.pass_rows > 0 && build.pass_rows == 0 {
+        // far copy or max-row predictions on lent VRAM. Where no pass fits the loan, or no
+        // pass takes the wide micro-batches, no step wider than the own rows runs on lent VRAM
+        // either: nothing is laid out or kept for the scratch of one.
+        if o.pass_rows > 0 && (build.pass_rows == 0 || micro == own) {
             rows = own;
             build.pass_micro = own;
             free = build.lendable.clone();

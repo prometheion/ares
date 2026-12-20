@@ -760,9 +760,8 @@ impl Frame {
         // parts are opened for one (a pass wider than the own rows, and the model can read
         // them layer by layer), the predictions of wide steps stay sized for the own rows,
         // whose scratch they would run on.
-        let pass_mode = opts.pass_rows > opts.own_rows()
-            && opts.own_rows() >= 2 * MAX_BATCH
-            && kv::Group::window_limit(opts.kv.0, opts.kv.1).is_none();
+        let pass_mode =
+            opts.pass_rows > opts.own_rows() && super::super::reads_layer_by_layer(opts, false);
         let wide_ahead = u64::from(ahead_layers > 0 && opts.max_rows > MAX_BATCH);
         let wide_rows = match pass_mode {
             true => opts.own_rows(),

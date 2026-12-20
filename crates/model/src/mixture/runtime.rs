@@ -474,6 +474,18 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Err(e) = file.config.fits(c.n_embd, c.n_layer, c.n_vocab) {
             return choice(e.to_string());
         }
+        // A DFlash drafter reads the residual of a step's rows, so a model placed for prompts
+        // read layer by layer (its frames and its slot plan sized for passes) cannot take it:
+        // the parts would open with the larger frames of a lent step, which the placement did
+        // not count.
+        if self.opts.part.pass_rows > 0 {
+            return choice(format!(
+                "the DFlash drafter reads the residual of a step's rows, which a prompt read layer \
+                 by layer does not give: the model was placed for passes of {} rows, open it \
+                 with no pass rows",
+                self.opts.part.pass_rows
+            ));
+        }
         if self.placement.tensor.is_none() && self.placement.n_devices() > 1 {
             return choice(
                 "the DFlash drafter is not built for a split by layers: its taps would have to \
@@ -482,13 +494,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             );
         }
         self.dflash = Some(file);
-        // A DFlash drafter reads the residual of a step's rows, so the model cannot read a
-        // prompt layer by layer: clear the pass rows its frames were sized for, making them
-        // again the wide step's layout at the parts open.
-        if self.opts.part.pass_rows > 0 {
-            self.opts.pass_rows = 0;
-            self.opts.part.pass_rows = 0;
-        }
         Ok(self)
     }
 
