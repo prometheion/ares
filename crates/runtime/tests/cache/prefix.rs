@@ -2023,6 +2023,15 @@ fn a_branched_tree_commit_settles_its_path_like_a_chain() {
     assert!(counters.tree_windows > 0, "no tree ran: {counters:?}");
     assert!(counters.tree_branches > 0, "no branch off the spine was accepted: {counters:?}");
     assert!(counters.drafts_accepted_at[1][1] > 0, "no second draft was accepted: {counters:?}");
+    // The trees are two deep: a path that reached the second depth tested no third one, and a
+    // path that stopped at a node with no child tested no deeper one (the account of the
+    // drafter's positions counted a rejection one depth beyond the path wherever the tree had
+    // nodes at all).
+    assert_eq!(
+        counters.drafts_tested_at[1][2..].iter().sum::<u64>(),
+        0,
+        "a depth no tree has was tested: {counters:?}"
+    );
     e.consistent();
     e.rt.shutdown();
 }

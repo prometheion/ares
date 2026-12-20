@@ -218,10 +218,13 @@ impl Conductor {
                             tree: true,
                             path,
                         });
+                        // The depths the window tested, as the account of the drafter's
+                        // positions counts them: no rejection where no draft was tested.
+                        let tested = layout.tested_depths(accepted_path, exact);
                         if let Some(d) = a.model_drafter {
-                            let proposed = n.min(self.config.window_rows as usize);
-                            a.model_acceptance[d].observe(proposed, prefix_len.min(proposed));
-                            self.drafting.engines[d].observe(proposed, prefix_len.min(proposed));
+                            let tested = tested.min(self.config.window_rows as usize);
+                            a.model_acceptance[d].observe(tested, prefix_len.min(tested));
+                            self.drafting.engines[d].observe(tested, prefix_len.min(tested));
                             // Each verified child of an accepted path node is
                             // a draft tested at its conditional probability,
                             // as a chain's link is: count it and teach the
@@ -269,8 +272,8 @@ impl Conductor {
                         counters.draft_lengths[source][n.min(DRAFT_POSITIONS)] += 1;
                         counters.drafts_accepted += prefix_len as u64;
                         counters.drafts_rejected += (n.saturating_sub(prefix_len)) as u64;
-                        a.drafts.count_window(source, n.min(prefix_len + 1), prefix_len);
-                        for i in 0..n.min(prefix_len + 1) {
+                        a.drafts.count_window(source, tested, prefix_len);
+                        for i in 0..tested {
                             let at = i.min(counters.drafts_tested_at[source].len() - 1);
                             counters.drafts_tested_at[source][at] += 1;
                             counters.drafts_accepted_at[source][at] += u64::from(i < prefix_len);

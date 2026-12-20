@@ -73,6 +73,23 @@ impl TreeLayout {
         self.total_rows.saturating_sub(1)
     }
 
+    /// The depths of the tree that the model's picks tested when they led down the nodes
+    /// `accepted` (indexes into the tree's nodes, each the child of the one before, the first
+    /// a child of the newest token's row): the depths of the accepted path, and one more where
+    /// its last node (the newest token's row for an empty path) has a child on a row before
+    /// `exact` for the model's pick to match or miss. A path that ends at a node with no such
+    /// child tested nothing deeper, so the account of the drafter's positions counts no
+    /// rejection there (counting the tree's rows instead would, for a tree wider than deep).
+    pub(super) fn tested_depths(&self, accepted: &[usize], exact: usize) -> usize {
+        let last = accepted.last().map_or(0, |&node| node + 1);
+        let child_tested = self
+            .parents
+            .iter()
+            .enumerate()
+            .any(|(row, &parent)| row > 0 && row < exact && parent == last as i32);
+        accepted.len() + usize::from(child_tested)
+    }
+
     /// The accepted path as the rows of this layout: the newest token's row
     /// first, then each accepted node's row.
     pub(super) fn path_rows(&self, accepted: &[usize], first_row: u32) -> Vec<u32> {
@@ -196,6 +213,30 @@ mod tests {
         // root's other children restore slot 1.
         assert_eq!(restore, vec![0, 0, 0, 2, 1, 0, 1]);
         assert_eq!(save, vec![1, 2, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_path_tests_the_depths_it_reached_and_one_more_only_below_a_node_with_children() {
+        // Four depth-1 siblings A, B, C, D (rows 1 to 4); only A has a child (row 5).
+        let nodes = [node(1, -1, 1), node(2, -1, 1), node(3, -1, 1), node(4, -1, 1), node(5, 0, 2)];
+        let layout = TreeLayout::build(&nodes, 8).expect("a tree");
+        assert_eq!(layout.total_rows, 6);
+        let all = layout.total_rows as usize;
+        // The model picks none of the siblings: depth 1 was tested and missed.
+        assert_eq!(layout.tested_depths(&[], all), 1);
+        // It picks A, which has a child: depth 2 was tested too.
+        assert_eq!(layout.tested_depths(&[0], all), 2);
+        // It picks B, which has none: nothing at depth 2 was drafted, so none was tested
+        // (counting the five nodes of the tree would say two).
+        assert_eq!(layout.tested_depths(&[1], all), 1);
+        // A and then its child: the path is the whole depth of the tree.
+        assert_eq!(layout.tested_depths(&[0, 4], all), 2);
+        // Rows from `exact` on carry no pick that counts: A's child sits on row 5, so a path
+        // that ends at A tested nothing below it, and the siblings (rows 1 to 4) tested depth 1.
+        assert_eq!(layout.tested_depths(&[0], 5), 1);
+        assert_eq!(layout.tested_depths(&[], 5), 1);
+        // No row after the newest token's is exact: nothing was tested.
+        assert_eq!(layout.tested_depths(&[], 1), 0);
     }
 
     #[test]
