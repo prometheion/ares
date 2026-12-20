@@ -468,21 +468,6 @@ impl Mesh {
             ));
         }
         for route in [Route::Peer, Route::Host, Route::Staged] {
-            // The host route imports pages into every device; one that takes no host pages
-            // (AMD's drivers, #438) leaves it out, and the route is not tried.
-            if route == Route::Host
-                && let Some(refuses) = devices.iter().find(|d| !d.imports_host_pages())
-            {
-                rejected.push((
-                    route,
-                    format!(
-                        "{} takes no host pages in place: {}",
-                        refuses.info().name,
-                        refuses.host_rule()
-                    ),
-                ));
-                continue;
-            }
             match Self::build(devices, max_values, route) {
                 Ok(mut mesh) => {
                     mesh.rejected.splice(0..0, rejected);
@@ -559,6 +544,16 @@ impl Mesh {
         };
         if count == 1 {
             return Ok(mesh);
+        }
+        // The host route imports the ring's pages into every device; one that takes no host
+        // pages (AMD's drivers, #438) leaves it out, whoever asks for the route.
+        if route == Route::Host
+            && let Some(refuses) = devices.iter().find(|d| !d.imports_host_pages())
+        {
+            return Err(Error::Unsupported {
+                device: refuses.info().name.clone(),
+                reason: format!("it takes no host pages in place: {}", refuses.host_rule()),
+            });
         }
         match route {
             Route::Staged => {
