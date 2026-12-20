@@ -395,6 +395,21 @@ struct Group {
     record: u64,
 }
 
+/// How a draft window of the last step ended, for the MTP block to follow it.
+#[derive(Clone, Debug)]
+struct WindowEnd {
+    slot: u32,
+    /// The window's first row in its step, where the commit names it; `None` where the caller
+    /// knows only its cells.
+    row0: Option<u32>,
+    /// The rows of the window that count.
+    rows: u32,
+    /// The window's first cell.
+    position: u32,
+    /// The step rows of a tree's accepted path; empty for a chain.
+    path: Vec<u32>,
+}
+
 /// One device's part of the model, which runs the layer graph of architecture `A`.
 pub struct Part<B: Gpu, A: DenseArchitecture> {
     index: usize,
@@ -440,10 +455,9 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     rec: Recurrent<B>,
     /// The step whose deferred segments wait for their commit.
     has_deferred: bool,
-    /// The outcome of the last step's draft windows, as (slot, row0, rows
-    /// that count, first cell, accepted path rows), until the MTP block has
+    /// The outcome of the last step's draft windows, until the MTP block has
     /// followed that step.
-    outcomes: Vec<(u32, u32, u32, u32, Vec<u32>)>,
+    outcomes: Vec<WindowEnd>,
     /// Whether every row of the step being enqueued is generated: a single
     /// row or a row of a draft window, none of a prompt.
     generating: bool,
@@ -1524,16 +1538,38 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let (kv, page_tab) = m.kv_mut(&self.page_tab);
             kv.commit_windows(&settled, page_tab);
         }
-        self.outcomes = accepted.into_iter().map(|(s, p, a)| (s, p, a, p, Vec::new())).collect();
+        // The caller names the cells of a window, not its rows in the step: the block finds
+        // the outcome of a slot by the slot alone.
+        self.outcomes = accepted
+            .into_iter()
+            .map(|(slot, position, rows)| WindowEnd {
+                slot,
+                row0: None,
+                rows,
+                position,
+                path: Vec::new(),
+            })
+            .collect();
     }
 
-    /// The tree windows of the step before: their accepted paths commit their
-    /// K and V at the canonical cells, and the MTP block follows them.
+    /// The windows of the step before as the runtime's commit names them, each as (slot, its
+    /// first row in that step, rows that count, its first cell, the rows of its accepted path
+    /// for a tree, none for a chain): their accepted paths commit their K and V at the
+    /// canonical cells, and the MTP block follows them.
     pub fn commit_tree_windows(
         &mut self,
         commits: impl IntoIterator<Item = (u32, u32, u32, u32, Vec<u32>)>,
     ) {
-        self.outcomes = commits.into_iter().collect();
+        self.outcomes = commits
+            .into_iter()
+            .map(|(slot, row0, rows, position, path)| WindowEnd {
+                slot,
+                row0: Some(row0),
+                rows,
+                position,
+                path,
+            })
+            .collect();
     }
 
     /// Appends the accepted paths of trees at their canonical K and V cells.

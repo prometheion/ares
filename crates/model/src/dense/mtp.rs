@@ -1004,8 +1004,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let accepted = |slot: u32, row0: u32| {
             outcomes
                 .iter()
-                .find(|(s, r, _, _, _)| *s == slot && (*r == row0 || *r == 0))
-                .map(|(_, _, accepted, position, path)| (*accepted, *position, path.clone()))
+                .find(|o| o.slot == slot && o.row0.is_none_or(|first| first == row0))
+                .map(|o| (o.rows, o.position, o.path.clone()))
         };
         self.with_mtp(|(driver, layer, layers)| {
             driver.follow(layer, layers, stream, &accepted, tap, tables, pages)
