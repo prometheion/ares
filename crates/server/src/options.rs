@@ -638,9 +638,9 @@ pub const OPTIONS: &[Opt] = &[
         "<on|off>",
         "Whether drafters offer best-first draft trees, each node a verification row, and the \
          scheduler chooses between a tree and the greedy chain of the same pass by their path \
-         chances. On the 27B with DFlash2 trees cut the German prompt's steps but chains were \
-         faster on English, code and code-heavy rewriting; the choice is a trade-off measured \
-         per prompt [default: off]",
+         chances. On the 27B with DFlash2 trees cut the steps of the German prompt and of code \
+         and added a step to English and to a rewrite; the choice is a trade-off measured per \
+         prompt [default: off]",
     ),
     Opt::model(
         "--batch-size",
