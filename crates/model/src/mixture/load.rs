@@ -421,22 +421,28 @@ impl<'g> Layout<'g> {
     }
 }
 
-/// Bytes of what a part of `role` holds of layer `layer` in an arena.
+/// Bytes of what a part of `role` holds of layer `layer` in an arena, with the `lora` adapters'
+/// pairs of its matrices (and, in layer 0 of a part that is not a worker, the embedding's).
 pub(crate) fn layer_bytes(
     c: &Config,
     w: &Weights<'_>,
+    lora: Option<&Arc<LoraSet>>,
     layer: usize,
     role: Role,
     share: &LayerShare,
 ) -> Result<u64, ModelError> {
-    let mut layout = Layout::default();
+    let mut layout = Layout { arena: Arena::sizing(lora.cloned()) };
     layout.layer(c, layer, &w.layers[layer], role, share)?;
+    if layer == 0 && role != Role::Worker {
+        layout.arena.lora_embedding();
+    }
     Ok(layout.arena.len.next_multiple_of(ALIGN))
 }
 
-/// Bytes of the final mixer and the output head in an arena.
-pub(crate) fn head_bytes(w: &Weights<'_>) -> u64 {
-    let mut layout = Layout::default();
+/// Bytes of the final mixer and the output head in an arena, with the `lora` adapters' pairs of
+/// the head.
+pub(crate) fn head_bytes(w: &Weights<'_>, lora: Option<&Arc<LoraSet>>) -> u64 {
+    let mut layout = Layout { arena: Arena::sizing(lora.cloned()) };
     layout.head(w, None);
     layout.arena.len.next_multiple_of(ALIGN)
 }

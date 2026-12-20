@@ -1100,9 +1100,10 @@ impl<B: MixtureGpu> Part<B> {
         let mut f = f;
         let lent_s = f.s;
         f.s = f.own;
-        // The arena holds the adapter slices; the part no longer needs the host's copies.
+        // The arena holds the adapter slices; the part no longer needs the host's copies, only
+        // the rank that sizes the LoRA temporary of a frame on lent VRAM (`lend_rows`).
         let mut stored_opts = opts.clone();
-        stored_opts.lora = None;
+        stored_opts.lora = opts.lora.as_ref().map(|set| Arc::new(set.rank_only()));
         Ok(Self {
             index,
             role,

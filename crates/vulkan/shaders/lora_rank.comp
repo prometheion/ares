@@ -14,34 +14,34 @@ layout(push_constant, std430) uniform Push {
 
 shared float partial[32];
 
-// tmp[row][r] = sum_i a[r][i] * x[row][i]. One workgroup per row; it loops rank by rank.
+// tmp[row][r] = sum_i a[r][i] * x[row][i]. One workgroup per (row, rank), the rank fastest, so that
+// the few rows of a decode step still read the whole of `a` on many compute units.
 void main() {
-    const uint64_t row = ares_group();
+    const uint64_t group = ares_group();
+    const uint64_t row = group / uint64_t(pc.rank);
+    const uint r = uint(group % uint64_t(pc.rank));
     if (row >= pc.rows) {
         return;
     }
     const uint tid = gl_LocalInvocationID.x;
     FloatRefRO xr = FloatRefRO(uint64_t(pc.x) + row * uint64_t(pc.n_in) * 4);
     FloatRef tr = FloatRef(uint64_t(pc.tmp) + row * uint64_t(pc.rank) * 4);
-    for (uint r = 0; r < pc.rank; r++) {
-        FloatRefRO ar = FloatRefRO(uint64_t(pc.a) + uint64_t(r) * uint64_t(pc.n_in) * 4);
-        float sum = 0.0;
-        for (uint i = tid; i < pc.n_in; i += 256) {
-            sum += xr.v[i] * ar.v[i];
+    FloatRefRO ar = FloatRefRO(uint64_t(pc.a) + uint64_t(r) * uint64_t(pc.n_in) * 4);
+    float sum = 0.0;
+    for (uint i = tid; i < pc.n_in; i += 256) {
+        sum += xr.v[i] * ar.v[i];
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = sum;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (tid == 0) {
+        float total = 0.0;
+        for (uint s = 0; s < gl_NumSubgroups; s++) {
+            total += partial[s];
         }
-        sum = subgroupAdd(sum);
-        if (subgroupElect()) {
-            partial[gl_SubgroupID] = sum;
-        }
-        memoryBarrierShared();
-        barrier();
-        if (tid == 0) {
-            float total = 0.0;
-            for (uint s = 0; s < gl_NumSubgroups; s++) {
-                total += partial[s];
-            }
-            tr.v[r] = total;
-        }
-        barrier();
+        tr.v[r] = total;
     }
 }

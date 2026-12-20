@@ -409,17 +409,21 @@ pub fn place_for<C: ares_gpu::PlanConfig>(
     if let Some(bounds) = bounds {
         return Ok(Placement::at(config, &weights, opts, memory, bounds)?);
     }
-    Ok(if let Some(route) = shared.filter(|_| memory.len() >= 2 && reads_fused(config, &weights)) {
-        let choice = TensorChoice {
-            mixer: faster.min(memory.len() - 1),
-            core_share: 1.0 / memory.len() as f64,
-            shared_on_mixer: false,
-            worker_shares: Vec::new(),
-        };
-        Placement::tensor(config, &weights, opts, memory, &choice, route, &[])?
-    } else {
-        Placement::plan(config, &weights, opts, memory)?
-    })
+    Ok(
+        if let Some(route) = shared
+            .filter(|_| memory.len() >= 2 && reads_fused(config, &weights, opts.lora.as_ref()))
+        {
+            let choice = TensorChoice {
+                mixer: faster.min(memory.len() - 1),
+                core_share: 1.0 / memory.len() as f64,
+                shared_on_mixer: false,
+                worker_shares: Vec::new(),
+            };
+            Placement::tensor(config, &weights, opts, memory, &choice, route, &[])?
+        } else {
+            Placement::plan(config, &weights, opts, memory)?
+        },
+    )
 }
 
 pub(super) fn place_in<B: MixtureGpu>(

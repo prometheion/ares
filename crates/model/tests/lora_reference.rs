@@ -301,6 +301,25 @@ fn dense_qwen4_lora_on<D: TestDevice>() {
 /// model with the deltas merged into its weights.
 #[test]
 fn mixture_lora_matches_its_merged_weights() {
+    mixture_lora(false, Precision::Exact);
+}
+
+/// The same on a file that stores the recurrent in-projections and the mixers' down and
+/// inject matrices as merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`),
+/// as the real model files do: an adapter's pair on a merged tensor covers both halves, and
+/// each half takes its own rows of it (finding 1 of the review of #443).
+#[test]
+fn mixture_lora_on_merged_tensors_matches_its_merged_weights() {
+    mixture_lora(true, Precision::Exact);
+}
+
+/// The merged-tensor model again with the default fast precision of the kernels.
+#[test]
+fn mixture_lora_on_merged_tensors_matches_its_merged_weights_in_fast_precision() {
+    mixture_lora(true, Precision::Fast);
+}
+
+fn mixture_lora(merged_tensors: bool, precision: Precision) {
     if !common::gpu::enabled() {
         eprintln!("skipped on CUDA: set ARES_TEST_CUDA=1");
         return;
@@ -328,21 +347,32 @@ fn mixture_lora_matches_its_merged_weights() {
     };
     let synthetic = Synthetic { shape, seed: 13, types: Types::F32, lazy_type: None };
     let base_path = dir.join("base.gguf");
-    std::fs::write(&base_path, synthetic.bytes()).unwrap();
+    let bytes =
+        if merged_tensors { synthetic.bytes_merged(None, false) } else { synthetic.bytes() };
+    std::fs::write(&base_path, bytes).unwrap();
     let base = Gguf::open(&base_path).unwrap();
-    let targets = [
+    let mut targets = vec![
         "blk.0.ssm_out.weight",
         "blk.3.attn_output.weight",
         "blk.0.ffn_gate_shexp.weight",
         "blk.0.ffn_up_shexp.weight",
         "blk.0.ffn_down_shexp.weight",
-        "blk.0.hc_attn_down.weight",
         "blk.0.hc_attn_up.weight",
-        "blk.0.hc_ffn_down.weight",
         "blk.0.hc_ffn_up.weight",
         "output.weight",
         "token_embd.weight",
     ];
+    if merged_tensors {
+        targets.extend([
+            "blk.0.attn_qkv_gate.weight",
+            "blk.0.ssm_beta_alpha.weight",
+            "blk.0.hc_attn_down_inject.weight",
+            "blk.0.hc_ffn_down_inject.weight",
+            "blk.1.attn_qkv_gate.weight",
+        ]);
+    } else {
+        targets.extend(["blk.0.hc_attn_down.weight", "blk.0.hc_ffn_down.weight"]);
+    }
     let adapter_path = dir.join("adapter.gguf");
     write_adapter(&base, "qwen4exp", &targets, &adapter_path);
     let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 1.0)]).unwrap());
@@ -356,7 +386,7 @@ fn mixture_lora_matches_its_merged_weights() {
         let weights = Weights::load(gguf, &config).unwrap();
         let opts = ModelOptions {
             part: MixOptions {
-                precision: Precision::Exact,
+                precision,
                 max_rows: 8,
                 logit_rows: 8,
                 window_rows: 0,
@@ -409,5 +439,8 @@ fn mixture_lora_matches_its_merged_weights() {
         };
         check_logits(&label, g, w, &mut worst);
     }
-    eprintln!("RES mixture LoRA: logits within {worst:.2e} rel RMS of merged weights");
+    eprintln!(
+        "RES mixture LoRA (merged tensors {merged_tensors}, {precision:?}): logits within \
+         {worst:.2e} rel RMS of merged weights"
+    );
 }

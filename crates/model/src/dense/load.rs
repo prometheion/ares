@@ -502,22 +502,19 @@ fn lay_out<'g, B: Gpu>(
     // The tensors are laid out twice: once for the chooser to see every
     // matrix and what the weights take in all, and, when it has probed
     // and decided, once more with the layouts it chose.
-    let arena = Arena::with_ranges(Ranges::default(), opts.lora.clone());
+    // The adapters' values are not built in this pass, only their room counted, and nothing of
+    // the pass is kept past the chooser's decision but the ranges and the length.
+    let arena = Arena { ranges: Some(Ranges::default()), ..Arena::sizing(opts.lora.clone()) };
     let mut layout = Layout { arena, chooser, model, normed };
     let (sizing_tables, _) = tables(&mut layout, c, w, plan, draft, index)?;
     if sizing_tables.embedding.is_some() {
         layout.arena.lora_embedding();
     }
     let Layout { arena, mut chooser, .. } = layout;
-    chooser.decide(arena.len, balance.map(|b| (b, index)))?;
-    let arena = Arena {
-        items: Vec::new(),
-        len: 0,
-        ranges: arena.ranges,
-        lora: opts.lora.clone(),
-        lora_groups: Vec::new(),
-        lora_bound: std::collections::HashSet::new(),
-    };
+    let Arena { items, len: sizing_len, ranges, .. } = arena;
+    drop(items);
+    chooser.decide(sizing_len, balance.map(|b| (b, index)))?;
+    let arena = Arena { ranges, ..Arena::with_lora(opts.lora.clone()) };
     let mut layout = Layout { arena, chooser, model, normed };
     let (tables, streams) = tables(&mut layout, c, w, plan, draft, index)?;
     let lora_embed =

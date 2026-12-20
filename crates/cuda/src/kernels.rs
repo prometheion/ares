@@ -546,8 +546,10 @@ impl Kernels {
         check_align("lora a", a, 4)?;
         check_align("lora tmp", tmp, 4)?;
         let args = Args::new().ptr(x).ptr(a).ptr(tmp).u32(rows).u32(n_in).u32(rank);
+        // A warp for each rank, eight to a block.
+        let grid = [rows, rank.div_ceil(8), 1];
         // SAFETY: the argument list matches ares_lora_rank; the ranges are the caller's.
-        unsafe { self.lora_rank.launch(stream, [rows, 1, 1], [256, 1, 1], 0, args) }
+        unsafe { self.lora_rank.launch(stream, grid, [256, 1, 1], 0, args) }
     }
 
     /// `y[row][j] += scales[row * scale_stride] * sum_r B[r][j] * tmp[row][r]`.

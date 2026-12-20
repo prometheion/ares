@@ -6,28 +6,26 @@
 #include "common.cuh"
 #include "layer_step.cuh"
 
-// tmp[row][r] = sum_i a[r][i] * x[row][i]. One block per row; its warps take the ranks.
+// tmp[row][r] = sum_i a[r][i] * x[row][i]. One block per (row, 8 ranks): row on grid.x, the rank
+// block on grid.y, a warp for each rank, so that a few rows of a decode step still read the whole
+// of `a` on many multiprocessors.
 ARES_KERNEL ares_lora_rank(const float* x, const float* a, float* tmp, uint32_t rows, uint32_t n_in,
                            uint32_t rank) {
     const uint32_t row = blockIdx.x;
-    if (row >= rows) {
+    const uint32_t r = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows || r >= rank) {
         return;
     }
     const uint32_t lane = threadIdx.x & 31;
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t warps = blockDim.x >> 5;
     const float* xr = x + static_cast<size_t>(row) * n_in;
-    float* tr = tmp + static_cast<size_t>(row) * rank;
-    for (uint32_t r = warp; r < rank; r += warps) {
-        const float* ar = a + static_cast<size_t>(r) * n_in;
-        float sum = 0.0f;
-        for (uint32_t i = lane; i < n_in; i += 32) {
-            sum += xr[i] * ar[i];
-        }
-        sum = ares_warp_sum(sum);
-        if (lane == 0) {
-            tr[r] = sum;
-        }
+    const float* ar = a + static_cast<size_t>(r) * n_in;
+    float sum = 0.0f;
+    for (uint32_t i = lane; i < n_in; i += 32) {
+        sum += xr[i] * ar[i];
+    }
+    sum = ares_warp_sum(sum);
+    if (lane == 0) {
+        tmp[static_cast<size_t>(row) * rank + r] = sum;
     }
 }
 

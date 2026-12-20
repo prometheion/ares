@@ -20,8 +20,9 @@ pub struct Matrix<'g> {
     rows: usize,
     cols: usize,
     data: &'g [u8],
-    /// The tensor's name in the model file, for LoRA adapters.
-    name: Option<&'g str>,
+    /// The tensor's name in the model file and the row of that tensor this matrix starts at
+    /// (nonzero for a half of a merged tensor), for LoRA adapters.
+    name: Option<(&'g str, usize)>,
 }
 
 impl<'g> Matrix<'g> {
@@ -32,11 +33,13 @@ impl<'g> Matrix<'g> {
     }
 
     pub(crate) fn named(mut self, name: &'g str) -> Self {
-        self.name = Some(name);
+        self.name = Some((name, 0));
         self
     }
 
-    pub(crate) fn name(&self) -> Option<&'g str> {
+    /// The name of the file's tensor this matrix is (a part of), and the row of that tensor
+    /// its first row is.
+    pub(crate) fn name(&self) -> Option<(&'g str, usize)> {
         self.name
     }
 
@@ -48,7 +51,7 @@ impl<'g> Matrix<'g> {
             rows: rows.len(),
             cols: self.cols,
             data: &self.data[rows.start * size..rows.end * size],
-            name: self.name,
+            name: self.name.map(|(name, at)| (name, at + rows.start)),
         }
     }
 

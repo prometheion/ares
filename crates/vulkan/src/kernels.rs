@@ -600,8 +600,12 @@ impl Kernels {
         weights::check_alignment("lora a", a, 4)?;
         weights::check_alignment("lora tmp", tmp, 4)?;
         let args = Args::new().ptr(x).ptr(a).ptr(tmp).u32(rows).u32(n_in).u32(rank);
+        let groups = rows.checked_mul(rank).ok_or_else(|| Error::Invalid {
+            what: "lora rank",
+            detail: format!("{rows} rows of rank {rank} are more workgroups than a launch has"),
+        })?;
         // SAFETY: the argument list matches lora_rank.comp.
-        unsafe { self.0.lora_rank.launch(stream, self.grid(rows), args) }
+        unsafe { self.0.lora_rank.launch(stream, self.grid(groups), args) }
     }
 
     /// `y[row][j] += scales[row * scale_stride] * sum_r B[r][j] * tmp[row][r]`.

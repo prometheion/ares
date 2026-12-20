@@ -71,6 +71,27 @@ pub struct LoraSet {
 }
 
 impl LoraSet {
+    /// What a frame's sizing needs of the set, without the adapters' values: no adapter, the
+    /// same `max_rank`. Kept in the options of a part (and of the runtime) after the host's
+    /// copies are dropped, so that every frame planned later has the LoRA temporary the part's
+    /// own one has.
+    pub fn rank_only(&self) -> Self {
+        Self { adapters: Vec::new(), max_rank: self.max_rank }
+    }
+
+    /// Every pair of every adapter as `(base tensor name, bytes of its two matrices as f32)`:
+    /// what the pair takes of a device that holds the whole tensor.
+    pub fn pair_bytes(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.adapters.iter().flat_map(|adapter| {
+            adapter.pairs.iter().map(|(name, pair)| {
+                (
+                    name.as_str(),
+                    u64::from(pair.rank) * (u64::from(pair.n_in) + u64::from(pair.n_out)) * 4,
+                )
+            })
+        })
+    }
+
     /// Number of loaded adapters.
     pub fn len(&self) -> u32 {
         self.adapters.len() as u32

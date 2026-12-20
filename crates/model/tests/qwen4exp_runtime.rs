@@ -5709,6 +5709,89 @@ fn start_lora(
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
+/// [`start_lending`] with LoRA adapters loaded.
+fn start_lending_lora(
+    path: &std::path::Path,
+    placement: Placement,
+    rows: u32,
+    own: u32,
+    lora: Arc<LoraSet>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let pages = 16;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
+    opts.part.own_rows = own;
+    opts.part.lora = Some(lora);
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
+/// slots lend, answers with the tokens it gives with every step on the own scratch, with an
+/// adapter active: the LoRA temporary of a lent step is its own and not the residual
+/// stream's (finding 2 of the review of #443).
+#[test]
+fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let adapter_path = write_mixture_lora(&path);
+    let base = Gguf::open(&path).unwrap();
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 1.0)]).unwrap());
+    let prompt = prompt(100, 7);
+    // The adapter has pairs on mixer matrices, which two devices on every layer refuse
+    // (`two_devices_on_every_layer_refuse_an_adapter_on_a_mixer`).
+    for placement in placements().into_iter().filter(|p| *p != Placement::Shared) {
+        let (runtime, model) =
+            start_lending_lora(&path, placement, LENT_ROWS, LENT_ROWS, set.clone());
+        let own = ask_lora(&runtime, 1, &prompt, 16, None);
+        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+        runtime.shutdown();
+        assert_eq!(loans, 0, "{placement:?}: the steps are on the own scratch");
+        let (runtime, model) =
+            start_lending_lora(&path, placement, LENT_ROWS, MAX_ROWS, set.clone());
+        let lent = ask_lora(&runtime, 2, &prompt, 16, None);
+        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+        runtime.shutdown();
+        assert!(loans > 0, "{placement:?}: the prompt ran on no loan");
+        assert_eq!(lent, own, "{placement:?}: lent VRAM changed the reply");
+    }
+}
+
+/// Two devices on every layer read the stream mixers fused, which an adapter on a mixer
+/// matrix rules out: the load refuses that spread by name before it allocates anything
+/// (finding 5 of the review of #443), and the split by layers takes the adapter.
+#[test]
+fn two_devices_on_every_layer_refuse_an_adapter_on_a_mixer() {
+    if !enabled() || device_count().expect("the CUDA driver") < 2 {
+        return;
+    }
+    let seed = 11;
+    let path = gguf_path(seed);
+    let adapter_path = write_mixture_lora(&path);
+    let set = Arc::new(LoraSet::load(&Gguf::open(&path).unwrap(), &[(adapter_path, 1.0)]).unwrap());
+    let devices = open_devices(Placement::Shared);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    opts.part.lora = Some(set);
+    let refused = match Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS) {
+        Ok(_) => panic!("a split of every layer with an adapter on a mixer is refused"),
+        Err(refused) => refused,
+    };
+    assert!(refused.to_string().contains("LoRA"), "{refused}");
+}
+
 /// A mixture model with a LoRA adapter: scale 0 gives the model without it, a per-request
 /// scale changes the reply, the global scale of `/lora-adapters` gives the same reply for the
 /// same effective configuration, and setting it back to 0 gives the plain reply again.

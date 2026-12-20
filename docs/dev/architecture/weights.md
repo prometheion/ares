@@ -43,7 +43,14 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   sides for the matrix product; an embedding adapter therefore also applies to the tied head, as
   merged weights would, rather than as an unmerged PEFT adapter would. The down projection of SwiGLU reads a plain
   `f32` activation (`silu_mul_f32`) when it is adapted, and a mixture's fused stream mixer gives
-  way to the chain of products when one of its matrices is adapted.
+  way to the chain of products when one of its matrices is adapted: two devices that share
+  every layer need the fused read, so with an adapter on a mixer matrix the auto spread keeps
+  the layers apart and `--spread tensor` is refused by name at the plan.
+- **Merged tensors.** The real files of the mixture store some pairs of matrices as one tensor
+  (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), which the loader cuts into two
+  `Matrix` halves. A half remembers its name and the row of the tensor it starts at
+  (`Matrix::name`), and the adapter's pair, which covers the whole tensor, is cut to the rows of
+  the half before any split of the half's own (`Arena::lora_group`).
 - **Scales per row.** The conductor resolves each request's `lora` field (or the model's global
   scales when the field is absent or empty) against the adapters, resets omitted adapters to
   zero, and writes one `f32` per adapter per row of a step into the step record (header words 46
@@ -65,7 +72,10 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   accessors) and the SwiGLU multiplication. Rows are on grid.x (folded over x and y on Vulkan)
   and the output blocks on grid.y/z, so no row count caps at 65535, and the transposed `B` is
   read coalesced along the output. `lora_rank` writes a `rows * rank` scratch buffer sized for
-  the largest rank the model loaded; `lora_add` and `silu_mul_f32` read and write the product's
+  the largest rank the model loaded (in the frames of lent VRAM too: a part keeps the rank in its
+  options, `LoraSet::rank_only`); `lora_rank` runs a block per row and eight ranks, a warp each
+  (a workgroup per row and rank on Vulkan), so the few rows of a decode step spread `A` over the
+  device; `lora_add` and `silu_mul_f32` read and write the product's
   output in place. A gated norm whose output projection is adapted writes the post-norm f32
   values as well (to the same buffer the delta reads), in both dense and mixture pipelines.
 - **Memory.** Every device part places the sliced `A` and `B` matrices of its own weights as
@@ -74,7 +84,14 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   rank 4 and 1024 rows a part, and 512 KiB at 32768 rows. The step record grows by 4 bytes per
   adapter per row of the step, plus any alignment padding. Keeping the matrices as `f32` trades
   VRAM for kernels that need no type decoding and a scale that changes without re-uploading
-  them. Measurements on the 27B are in [`experiments/lora.md`](../experiments/lora.md).
+  them. The planners count them: `Estimate::footprint` adds the pairs of the blocks a device
+  holds (a pair counts whole on every device with a share of its block, an upper bound under a
+  tensor split) and the temporary to the weights and the step, and the mixture's `layer_bytes`
+  and `head_bytes` measure the same arena (a sizing arena, which counts the pairs without
+  building them) so the experts' slots and the pages are planned after the adapters. The step
+  prices the conductor measures (`measure_prices`) carry the adapters' starting scales on every
+  row, so they include the deltas as the model serves with them. Measurements on the 27B are in
+  [`experiments/lora.md`](../experiments/lora.md).
 - **What is refused by name.** aLoRA files (`adapter.alora.*`), routed experts
   (`*_exps.weight`) and their router (`ffn_gate_inp.weight`), non-2D tensors, the convolution
   taps (`*.ssm_conv1d.weight`), the n-gram table (`per_layer_token_embd.weight`), and the MTP

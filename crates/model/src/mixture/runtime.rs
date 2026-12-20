@@ -292,7 +292,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 })
                 .collect(),
         });
+        // The runtime keeps only the rank in its options, so that the frames of lent VRAM it
+        // plans after the parts opened (`lend`) carry the temporary the parts' own do.
         let lora_set = opts.part.lora.take();
+        opts.part.lora = lora_set.as_ref().map(|set| Arc::new(set.rank_only()));
         let n = placement.n_devices();
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         let gguf = Arc::new(gguf);

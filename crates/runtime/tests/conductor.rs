@@ -1555,6 +1555,46 @@ fn the_calibration_finds_the_edge_of_a_launch_and_the_cost_of_a_link() {
     assert!(calibration.steps > 30 && calibration.seconds > 0.0, "{calibration:?}");
 }
 
+/// The steps that measure a price carry the adapters' starting scales on every row (finding 6
+/// of the review of #443): a probe without them would price the model without its deltas.
+#[test]
+fn the_steps_that_measure_carry_the_scales_of_the_adapters() {
+    let mut synthetic = SyntheticConfig::small(Split::Single, 1);
+    synthetic.context_length = 512;
+    synthetic.max_rows = 64;
+    let model = Arc::new(SyntheticModel::new(synthetic).unwrap().with_lora(&[1.0, 0.5]));
+    let measuring = Arc::new(AtomicBool::new(false));
+    // The rows of each step that ran, with the scales of its rows, row after row.
+    type Seen = Arc<Mutex<Vec<(u32, Vec<f32>)>>>;
+    let seen: Seen = Arc::default();
+    let rt = runtime_with(
+        &model,
+        RuntimeConfig { warm_up: false, warm_up_prices: false, ..config(true, 4096) },
+        |e| {
+            let (measuring, seen) = (measuring.clone(), seen.clone());
+            e.with_step_cost(launches).without_sleeping().with_observer(move |view| {
+                if measuring.load(Ordering::Relaxed) {
+                    let scales = (0..view.rows())
+                        .flat_map(|row| (0..2).map(move |a| (row, a)))
+                        .map(|(row, a)| view.lora_scale(row, a).unwrap_or(f32::NAN))
+                        .collect();
+                    seen.lock().unwrap().push((view.rows(), scales));
+                }
+            })
+        },
+    );
+    measuring.store(true, Ordering::Relaxed);
+    rt.measure_prices().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the measurement ran steps");
+    for (rows, scales) in seen.iter() {
+        assert_eq!(scales.len(), *rows as usize * 2, "{rows} rows");
+        for pair in scales.chunks(2) {
+            assert_eq!(pair, [1.0, 0.5], "a row of a probe of {rows} rows");
+        }
+    }
+}
+
 /// An engine whose owner measures the price of a step later (#70): the warm-up runs its first
 /// steps only, and [`Runtime::measure_prices`] measures what a step costs then, on what the
 /// owner has made of the devices meanwhile (here a device that was slow at the start, as the
