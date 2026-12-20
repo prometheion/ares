@@ -182,20 +182,27 @@ fn groups_of(
     Ok(groups)
 }
 
-/// How far a pass has got, for the progress of its prompt: the groups before `group` done on
-/// all the model's layers, then `layer_no` layers of this group for all its micro-batches,
-/// then `done_in_layer` micro-batches of the layer. Counted out of the pass's micro-batches
-/// times the model's layers, so every device reports the same progress whichever layers it
-/// holds.
+/// How far a pass has got, as this part knows it, for the progress of its prompt: the
+/// micro-batches' work of the layers of the parts before it (`before`, in micro-batch times
+/// layers: the micro-batches this part has received times the layers ahead of it), then the
+/// groups before `group` done on this part's `own_layers`, `layer` layers of this group for
+/// all its micro-batches, and `done_in_layer` micro-batches of the layer. Counted out of the
+/// pass's micro-batches times the model's layers. Each part counts only what it has seen done
+/// (the device before may be a group ahead of the next one, which has not run that group's
+/// layers), so the largest count of the parts, which the step's share keeps, never runs
+/// ahead of the work.
 fn pass_share(
     group: &PassGroup,
-    layer_no: usize,
+    own_layers: usize,
+    layer: usize,
     done_in_layer: usize,
+    before: u64,
     micro_n: usize,
     model_layers: usize,
 ) -> u32 {
-    let done = group.micro.start as u64 * model_layers as u64
-        + layer_no as u64 * group.micro.len() as u64
+    let done = before
+        + group.micro.start as u64 * own_layers as u64
+        + layer as u64 * group.micro.len() as u64
         + done_in_layer as u64;
     ares_runtime::share_of(done, (micro_n * model_layers) as u64)
 }
@@ -993,10 +1000,13 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             // The pass says how far it has got from its start (from where it stopped,
             // when it goes on), before its first micro-batch, which may wait long for
             // the drive.
+            let before = run.received as u64 * self.part.layer_range().start as u64;
             let at = pass_share(
                 &group,
-                self.part.layer_range().start + run.layer,
+                n_layers,
+                run.layer,
                 run.next - group.micro.start,
+                before,
                 micro_count,
                 model_layers,
             );
@@ -1090,13 +1100,16 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                         let layer = self.part.layer_range().start + i;
                         self.flow.guess_layer(self.index, layer, group.rows, &self.routing)?;
                     }
-                    // How far the pass has got, for the progress of its prompt: the
-                    // group's micro-batches through the layers of the model done, on every
-                    // part.
+                    // How far the pass has got, for the progress of its prompt: what this part
+                    // has seen done, the layers of the parts before for the micro-batches it
+                    // has received and its own.
+                    let before = run.received as u64 * self.part.layer_range().start as u64;
                     let done = pass_share(
                         &group,
-                        layer_no,
+                        n_layers,
+                        i,
                         m - group.micro.start + 1,
+                        before,
                         micro_count,
                         model_layers,
                     );
@@ -1563,18 +1576,30 @@ mod tests {
     }
 
     #[test]
-    fn a_passes_progress_counts_group_by_group() {
+    fn a_passes_progress_counts_what_each_part_has_seen_done() {
         let micro: Vec<(u32, u32)> = (0..64).map(|i| (i * 512, 512)).collect();
         let at = pass_at(&[8192, 8192, 8192, 8192]);
         let groups = groups_of(&at, &micro, true, 2).unwrap();
         assert_eq!(groups.len(), 4);
-        // The first device's 36 layers on the first 16 micro-batches are 22.5 %, not 88 %.
-        let done = pass_share(&groups[0], 35, 16, 64, 40);
-        assert_eq!(done, ares_runtime::share_of(576, 2560));
-        // The same group done on all the model's layers is a quarter.
-        let done = pass_share(&groups[0], 40, 0, 64, 40);
+        // The first device (36 of 40 layers) has run 16 micro-batches through 35 layers and
+        // one more: it has seen 36 * 16 + 16 = 592 of 2560 done, not 88 %.
+        let first = pass_share(&groups[0], 36, 35, 16, 0, 64, 40);
+        assert_eq!(first, ares_runtime::share_of(576, 2560));
+        // In its second group it counts its own layers of the group before, not all the
+        // model's: 16 * 36 + 20 * 16 = 896 of 2560 (35 %), where the model's layers would
+        // give 16 * 40 + 20 * 16 = 960.
+        let ahead = pass_share(&groups[1], 36, 20, 0, 0, 64, 40);
+        assert_eq!(ahead, ares_runtime::share_of(896, 2560));
+        // The next device (4 layers) has received the first group's 16 micro-batches, which
+        // the 36 layers before it have run: 576 done before it runs a layer. The device
+        // ahead's second group does not count for it.
+        let behind = pass_share(&groups[0], 4, 0, 0, 16 * 36, 64, 40);
+        assert_eq!(behind, ares_runtime::share_of(576, 2560));
+        assert!(ahead > behind);
+        // The first group done on all the model's layers is a quarter, and the next group
+        // starts where it ended.
+        let done = pass_share(&groups[0], 4, 4, 0, 16 * 36, 64, 40);
         assert_eq!(done, ares_runtime::share_of(640, 2560));
-        // The next group starts where the one before ended.
-        assert_eq!(pass_share(&groups[1], 0, 0, 64, 40), done);
+        assert_eq!(pass_share(&groups[1], 4, 0, 0, 16 * 36, 64, 40), done);
     }
 }

@@ -254,8 +254,10 @@ every other request waiting for seconds.
   already sent into its micro-batch's chunk buffer (until the sender says it has stopped) and a
   part with a device after waits until that device has taken everything it sent, so no parcel is
   left in a link for the steps between the pieces. Each device goes on where it stopped. Prompt
-  progress counts groups, layers and micro-batches (`pass_share`), not layers over all the pass's
-  micro-batches, so the first group does not read as nearly complete.
+  progress counts what each part has seen done (`pass_share`): the layers of the parts before it
+  for the micro-batches it has received, then its own groups, layers and micro-batches. The step's
+  share keeps the largest count, so the device ahead, which may run a group before the next device
+  has run it, never reports more than the work done.
 - *What a row keeps* between layers lies in VRAM the slots lend for the pass, in **chunks** of up to
   sixteen micro-batches or 8192 rows (`chunk_rows`), each buffer of a chunk in one range and one
   piece of the loan: the residual streams (40 KiB a row on Flash-Next), the layer's MoE output (the

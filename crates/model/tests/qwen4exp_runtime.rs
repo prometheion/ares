@@ -8,7 +8,8 @@
 //! Every placement is run: the layers
 //! on one device, a range of layers on each of two, and both devices on every
 //! layer. The model's vocabulary is a placeholder, so the tests give prompts
-//! as the text `t5 t9 ...` and read the answers back the same way.
+//! as the text `t5 t9 ...` and read the answers back the same way. `ARES_TEST_DEVICES` (two or
+//! more numbers, `0,1,0` for three parts on two cards) names the cards of the split by layers.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -126,9 +127,25 @@ fn placements() -> Vec<Placement> {
     all
 }
 
+/// The cards a split by layers runs on: the ones `ARES_TEST_DEVICES` names when it names two or
+/// more (`0,1,0` for three parts on two cards, one of them twice), else `0,1`.
+fn layer_cards() -> Vec<u32> {
+    let named: Vec<u32> = std::env::var("ARES_TEST_DEVICES")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| d.trim().parse().expect("ARES_TEST_DEVICES: a list of numbers"))
+        .collect();
+    if named.len() >= 2 { named } else { vec![0, 1] }
+}
+
 fn open_devices(placement: Placement) -> Vec<Device> {
-    let count = if placement == Placement::One { 1 } else { 2 };
-    (0..count).map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
+    let cards = match placement {
+        Placement::One => vec![0],
+        Placement::Layers => layer_cards(),
+        Placement::Shared => vec![0, 1],
+    };
+    cards.into_iter().map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
 }
 
 fn options(
@@ -160,7 +177,10 @@ fn options(
             },
             _ => Spread::Layers,
         },
-        bounds: (placement == Placement::Layers).then(|| vec![0, n_layer / 2, n_layer]),
+        bounds: (placement == Placement::Layers).then(|| {
+            let parts = layer_cards().len();
+            (0..=parts).map(|p| p * n_layer / parts).collect()
+        }),
         // Every expert has a slot: none is to be evicted between steps.
         reserve: Some(0),
         cpu_workers: Some(2),
