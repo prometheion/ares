@@ -318,6 +318,9 @@ pub(crate) struct Physical {
     pub(crate) sharing: Sharing,
     /// How the device takes memory the host uses too ([`host_rule`], #438).
     pub(crate) host_rule: HostRule,
+    /// Whether the driver can import host pages at all (`VK_EXT_external_memory_host`), whatever
+    /// the rule says of whether it should.
+    pub(crate) can_import_host: bool,
     /// `maxMemoryAllocationCount`: the most allocations the device has live at once.
     pub(crate) max_allocations: u32,
 }
@@ -885,6 +888,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             std::env::var("ARES_TEST_VULKAN_HOST_PAGES").ok().as_deref(),
         ),
         max_allocations: props.limits.max_memory_allocation_count,
+        can_import_host: sharing.host_pointer,
         sharing,
         required_subgroup,
         width_fixed,

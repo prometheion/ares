@@ -25,10 +25,12 @@
 //! several devices, are imports.
 //!
 //! On AMD's drivers that cost is the rule, not a case (#438): such a device takes no host pages
-//! at all ([`Device::host_rule`]). A [`HostRegistration`] for it is refused by name, a pinned
-//! buffer for several devices leaves it out of the import, and the callers that would have
-//! locked their own pages take [`PinnedBuffer::allocated`] instead: memory the driver
-//! allocates, cached for the CPU, which the caller uses at the address the driver mapped it at.
+//! of the caller's at all ([`Device::host_rule`]). A [`HostRegistration`] for it is refused by
+//! name, and the callers that would have locked their own pages take
+//! [`PinnedBuffer::allocated`] instead: memory the driver allocates, cached for the CPU, which
+//! the caller uses at the address the driver mapped it at. A pinned buffer for several devices
+//! (a step's record, small) is still an import into each device that can import at all
+//! ([`Device::can_import_host`]), so that every device reaches it.
 
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -79,16 +81,22 @@ impl Imports {
     }
 
     /// Imports `len` bytes at `ptr` (the memory of `pages`, or the caller's) into every open
-    /// device that takes host pages and enters them in the table. A device that takes none
-    /// ([`Device::host_rule`]) is left out: it reaches the range only where the caller made it
-    /// the driver's memory for it ([`PinnedBuffer::allocated`]).
+    /// device that `takes` and enters them in the table: [`Device::imports_host_pages`] for the
+    /// caller's own pages (a device that takes none ([`Device::host_rule`]) is left out, and
+    /// reaches the range only where the caller made it the driver's memory for it,
+    /// [`PinnedBuffer::allocated`]), [`Device::can_import_host`] for a buffer that several
+    /// devices share.
     ///
     /// # Safety
     ///
     /// The range must stay mapped while the value lives and be aligned for imports.
-    unsafe fn new(ptr: *mut u8, len: usize, pages: Option<&Arc<HostPages>>) -> Result<Self> {
-        let devices: Vec<Device> =
-            Device::open_devices().into_iter().filter(|d| d.imports_host_pages()).collect();
+    unsafe fn new(
+        ptr: *mut u8,
+        len: usize,
+        pages: Option<&Arc<HostPages>>,
+        takes: fn(&Device) -> bool,
+    ) -> Result<Self> {
+        let devices: Vec<Device> = Device::open_devices().into_iter().filter(takes).collect();
         if devices.is_empty() {
             return Err(Error::invalid("page-locked memory", "no device is open"));
         }
@@ -152,7 +160,8 @@ pub fn reaches(device: &Device, ptr: *const u8, len: usize) -> bool {
 /// memory counts against VRAM.
 ///
 /// Where one device uses it, it is memory the driver allocates and the host maps; where
-/// several do, host pages that each imports (the module's documentation says why).
+/// several do, host pages that each imports (the module's documentation says why), the device
+/// of AMD's drivers among them.
 pub struct PinnedBuffer {
     ptr: NonNull<u8>,
     len: usize,
@@ -177,26 +186,31 @@ impl std::fmt::Debug for PinnedBuffer {
 
 impl PinnedBuffer {
     /// Allocates `len` zeroed, page-locked bytes for the open devices, `device` among them.
-    /// Where `device` is the only one open, they are its own ([`PinnedBuffer::for_device`]).
+    /// Where `device` is the only one open, they are its own ([`PinnedBuffer::for_device`]);
+    /// else each device that can import host pages at all imports them.
     pub fn new(device: &Device, len: usize) -> Result<Self> {
         if len == 0 {
             return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
         }
         let devices = Device::open_devices();
         let open: Vec<usize> = devices.iter().map(key).collect();
-        if only(&open, key(device)) || !device.imports_host_pages() {
+        if only(&open, key(device)) || !device.can_import_host() {
             return Self::for_device(device, len);
         }
-        // The devices that take host pages import the buffer; one that takes none (AMD's
-        // drivers) leaves it out and reaches it by no address (`reaches`).
-        let mut refs: Vec<&Device> = devices.iter().filter(|d| d.imports_host_pages()).collect();
+        // Every device that can import imports the buffer, also one of AMD's drivers (whose
+        // rule is to take no host pages of the caller's, #438): the buffers that several
+        // devices share are small (a step's record), and a device left out would copy from them
+        // by no address.
+        let mut refs: Vec<&Device> = devices.iter().filter(|d| d.can_import_host()).collect();
         if !open.contains(&key(device)) {
             refs.push(device);
         }
         let pages = Arc::new(HostPages::new(&refs, len)?);
         // SAFETY: the pages live as long as the imports (both are fields of the value), and
         // are aligned for every device's imports.
-        let imports = unsafe { Imports::new(pages.as_ptr(), pages.len(), Some(&pages))? };
+        let imports = unsafe {
+            Imports::new(pages.as_ptr(), pages.len(), Some(&pages), Device::can_import_host)?
+        };
         let ptr = NonNull::new(pages.as_ptr()).expect("allocated pages");
         Ok(Self { ptr, len, imported: true, _imports: imports, _pages: Some(pages) })
     }
@@ -321,7 +335,8 @@ impl HostRegistration {
             });
         }
         // SAFETY: the caller's guarantee.
-        let imports = unsafe { Imports::new(ptr.cast_mut(), len, None)? };
+        let imports =
+            unsafe { Imports::new(ptr.cast_mut(), len, None, Device::imports_host_pages)? };
         Ok(Self { _imports: imports })
     }
 

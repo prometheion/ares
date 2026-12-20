@@ -573,10 +573,37 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
     }
 }
 
+/// #438: a pinned buffer that several devices share (a step's record, an image stage) is an
+/// import into each device that can import, whatever the rule says of the caller's own pages:
+/// every device reaches it, as on main. Where only one device is open it is that device's own
+/// memory, never an import.
+#[test]
+fn a_pinned_buffer_for_several_devices_reaches_each_of_them_whatever_the_rule() {
+    let Some(gpus) = gpus() else { return };
+    let first = &gpus[0].device;
+    if gpus.len() < 2 {
+        let alone = PinnedBuffer::new(first, 1 << 20).unwrap();
+        assert!(!alone.is_import(), "the only device open has memory of its own");
+        eprintln!("skipped the rest: one device");
+        return;
+    }
+    let shared = PinnedBuffer::new(first, 1 << 20).unwrap();
+    assert!(shared.is_import(), "several devices share it");
+    for Gpu { device, .. } in gpus {
+        assert!(
+            shared.device_ptr(device).is_ok(),
+            "{} ({}) does not reach the shared buffer",
+            device.info().name,
+            device.host_rule()
+        );
+        assert!(ares_vulkan::reaches(device, shared.as_ptr(), 1 << 20));
+    }
+}
+
 /// #438: a device that takes no host pages (AMD's drivers, or any device under
 /// `ARES_TEST_VULKAN_HOST_PAGES=allocated`) refuses imports by name, as `Unsupported`, never as
-/// `Invalid` (the mesh stops at once on that), and a pinned buffer for several devices is its
-/// own memory.
+/// `Invalid` (the mesh stops at once on that); a pinned buffer is its own memory where the device
+/// is the only one open.
 #[test]
 fn a_device_that_takes_no_host_pages_refuses_imports_by_name() {
     let Some(gpus) = gpus() else { return };
@@ -595,7 +622,6 @@ fn a_device_that_takes_no_host_pages_refuses_imports_by_name() {
             other => panic!("{name}: {what} gave {other:?}, not Unsupported"),
         };
         let pages = std::sync::Arc::new(HostPages::new(&[device], 4096).unwrap());
-        named(DeviceBuffer::import_host(device, &pages).map(drop), "DeviceBuffer::import_host");
         // SAFETY: the pages are a page long and stay allocated through the calls.
         unsafe {
             named(
@@ -607,9 +633,10 @@ fn a_device_that_takes_no_host_pages_refuses_imports_by_name() {
                 "HostRegistration::mapped",
             );
         }
-        // A pinned buffer is the device's own memory, not an import.
+        // A pinned buffer is the device's own memory where it is the only one open, not an
+        // import (several share one: `a_pinned_buffer_for_several_devices_reaches_each_of_them`).
         let pinned = PinnedBuffer::new(device, 4096).unwrap();
-        assert!(!pinned.is_import(), "{name}: PinnedBuffer::new");
+        assert_eq!(pinned.is_import(), gpus.len() > 1, "{name}: PinnedBuffer::new");
         assert!(pinned.device_ptr(device).is_ok(), "{name}: its own address");
     }
 }

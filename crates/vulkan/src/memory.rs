@@ -76,7 +76,14 @@ pub(crate) fn check_imports_host(device: &Device) -> Result<()> {
             reason: format!("it takes no host pages in place: {}", device.host_rule()),
         });
     }
-    if !device.physical().sharing.host_pointer || device.0.host_memory.is_none() {
+    check_can_import_host(device)
+}
+
+/// Refuses an import of host pages on a device whose driver cannot import them at all. The
+/// buffers that several devices share are imports wherever this holds, whatever the rule says
+/// (`PinnedBuffer::new`).
+fn check_can_import_host(device: &Device) -> Result<()> {
+    if !device.can_import_host() || device.0.host_memory.is_none() {
         return Err(Error::Unsupported {
             device: device.info().name.clone(),
             reason: "it cannot import host memory (VK_EXT_external_memory_host)".into(),
@@ -398,7 +405,7 @@ impl DeviceBuffer {
     /// valid in kernels of `device` (the device reads and writes host memory
     /// over the bus through it).
     pub fn import_host(device: &Device, pages: &Arc<HostPages>) -> Result<Self> {
-        check_imports_host(device)?;
+        check_can_import_host(device)?;
         let source = Source::ImportHost {
             ptr: pages.as_ptr(),
             len: pages.len(),
@@ -420,7 +427,7 @@ impl DeviceBuffer {
         ptr: *mut u8,
         len: usize,
     ) -> Result<Self> {
-        check_imports_host(device)?;
+        check_can_import_host(device)?;
         Self::allocate(device, len as u64, Source::ImportHost { ptr, len, pages: None })
     }
 

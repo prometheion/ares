@@ -585,6 +585,13 @@ impl Device {
         !crate::instance::is_amd_driver(self.info().driver_id)
     }
 
+    /// Whether the driver can import host pages at all, whatever [`Device::host_rule`] says of
+    /// whether it should: the buffers that several devices share (a step's record) are imports
+    /// into every device that can, as the cost of an import is the more the larger it is.
+    pub fn can_import_host(&self) -> bool {
+        self.physical().can_import_host
+    }
+
     /// `maxMemoryAllocationCount`: the most allocations the device has live at once (the
     /// driver's memory for the host takes one per piece).
     pub fn max_allocations(&self) -> u32 {
