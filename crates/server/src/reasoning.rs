@@ -214,6 +214,9 @@ pub(crate) struct Applied {
     pub splitter: Splitter,
     /// Where the answer of the reply starts: where a rule for it binds.
     pub start: Start,
+    /// Whether the chat template frames the reply in named channels (`ChannelFormat`), whatever
+    /// the format the reasoning is returned in (`reasoning_format: none` sorts nothing).
+    pub channels: bool,
 }
 
 /// Applies what `parsed` asks about thinking to its request and returns the
@@ -229,12 +232,13 @@ pub(crate) fn apply(
 ) -> Result<Applied, ApiError> {
     let GenerateRequest { model, prompt, structure, .. } = &mut parsed.request;
     let Prompt::Chat { variables, messages, continue_final, .. } = prompt else {
-        return Ok(Applied { splitter: Splitter::plain(), start: Start::Reply });
+        return Ok(Applied { splitter: Splitter::plain(), start: Start::Reply, channels: false });
     };
     let asked = std::mem::take(&mut parsed.reasoning);
     let format = engine.chat_format(model);
     let thinking = format.as_ref().and_then(|format| format.thinking.as_ref());
-    if thinking.is_some_and(|thinking| thinking.channels.is_some()) && structure.is_some() {
+    let channels = thinking.is_some_and(|thinking| thinking.channels.is_some());
+    if channels && structure.is_some() {
         return Err(ApiError::invalid_param(
             "json_schema",
             "structured output (grammar, json_schema or response_format) is not supported with \
@@ -271,7 +275,7 @@ pub(crate) fn apply(
     if let Some(structure) = structure {
         structure.start = plan.start.clone();
     }
-    Ok(Applied { splitter: plan.splitter, start: plan.start })
+    Ok(Applied { splitter: plan.splitter, start: plan.start, channels })
 }
 
 /// The level of effort that is the template's default when the template
@@ -586,11 +590,6 @@ struct Layout {
 }
 
 impl Splitter {
-    /// Whether the reply is framed in named channels (`ChannelFormat`).
-    pub(crate) fn in_channels(&self) -> bool {
-        self.channels.is_some()
-    }
-
     /// Everything is content: a request without thinking.
     pub fn plain() -> Self {
         Self::new(State::Plain, Layout::default())
@@ -669,8 +668,11 @@ impl Splitter {
     /// the reasoning, less the white space between the two, and the content
     /// starts with the marker. An empty marker ends nothing.
     pub fn ends_at(mut self, marker: &str) -> Self {
-        if self.channels.is_none() {
-            self.marker = (!marker.is_empty()).then(|| marker.to_owned());
+        match self.channels.take() {
+            // A channel names the recipient of each message, so the marker does not end the
+            // reasoning; only one that ends a message of content is dropped.
+            Some(channels) => self.channels = Some(channels.dropping(marker)),
+            None => self.marker = (!marker.is_empty()).then(|| marker.to_owned()),
         }
         self
     }
