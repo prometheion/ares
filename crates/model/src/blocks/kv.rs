@@ -304,7 +304,7 @@ impl<B: Gpu> Group<B> {
             None
         };
         let synced = slots > 0 || own_table;
-        let stage = (slots > 0)
+        let stage = synced
             .then(|| B::PinnedBuffer::new(device, (entries * 4).max(16)))
             .transpose()
             .map_err(ModelError::from)?;
@@ -351,6 +351,11 @@ impl<B: Gpu> Group<B> {
         if ring_pages == 0 || self.mirror.is_empty() {
             return Err(invalid("a ring group has no ring pages"));
         }
+        // The table is written once, below, and `prepare` never runs for a ring group: the
+        // pinned stage that `prepare_table` would fill has no use. (A group with a table of
+        // its own and no exact slots elsewhere needs it, for it is the only writer of that
+        // table.)
+        self.stage = None;
         let stride = self.stride as usize;
         let mut bytes = Vec::with_capacity(self.mirror.len() * 4);
         for slot in 0..max_slots {
