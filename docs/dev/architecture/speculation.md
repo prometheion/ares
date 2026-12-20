@@ -562,7 +562,11 @@ the step's trees share at most `(rows - 1) / 2` branch states, indexed across th
 Attention plans each row over the canonical cells
 before the window and its ancestor rows only (`kv::tree_row_cells`); the recurrent delta rule
 walks the DFS schedule and saves/restores a branch state in a device scratch buffer; conv, n-gram
-and indexer rows walk their parent rows directly. The accepted path commits its kept K/V rows at
+and indexer rows walk their parent rows directly. The tree walk keeps more values alive than the
+row walk (on an RTX 4070 213 and 198 registers a thread against 167 and 168), so the delta rule
+has its own window kernel for it (`ares_delta_tree_*`, `layer_delta_tree_*.comp`), launched only for
+a step that has a tree segment; every other step runs the window kernel without it, with the
+registers it had before trees. The accepted path commits its kept K/V rows at
 canonical cells (`commit_tree_kv`), its recurrent/conv/ngram/indexer inputs through the path-row
 table (`Commit::path` in the record and the host commit record), its MTP follow keys and carry,
 and its DFlash ring taps at canonical positions (`TreeInject`); mixture n-gram table reads use

@@ -73,7 +73,12 @@ static __device__ __forceinline__ float4 ares_delta_held(const __half*, float4 v
 // RB: rows of S per block, TC: rows of the segment staged at a time.
 // WINDOW: true for the window kernel (outputs, state written only if direct),
 // false for the commit (no outputs, deferred segments only).
-template <int DK, int LPR, int RB, int TC, typename ST, bool WINDOW>
+// TREE: true for the window kernel that also walks the segments of draft trees
+// (ARES_SEG_TREE), with branch states saved in the tree scratch. The tree walk
+// keeps more values alive than the row walk: it is its own kernel, launched only
+// for a step that has a tree segment, so that the kernels every chain step and
+// every decode step runs keep their registers (and the blocks an SM holds).
+template <int DK, int LPR, int RB, int TC, typename ST, bool WINDOW, bool TREE>
 static __device__ __forceinline__ void ares_delta_body(const AresStep* step, const float* q, const float* kv,
                                                        const float* alpha, const float* beta_in,
                                                        const float* dt_bias, const float* ssm_a, ST* state,
@@ -85,13 +90,14 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
     constexpr int PER_LANE = CHUNKS / LPR;  // chunks held by one lane
     static_assert(CHUNKS % LPR == 0, "a row of S must split evenly over its lanes");
     static_assert(32 % LPR == 0, "the lanes of a row must lie in one warp");
+    static_assert(!TREE || WINDOW, "only the window kernel walks trees");
 
     __shared__ __align__(16) float ks[TC][DK];
     __shared__ __align__(16) float qs[WINDOW ? TC : 1][DK];
     __shared__ float vs[TC][RB];
     __shared__ float os[WINDOW ? TC : 1][RB];
     __shared__ float decays[TC], betas[TC];
-    __shared__ uint32_t tree_nodes[TC], tree_restore[TC], tree_save[TC];
+    __shared__ uint32_t tree_nodes[TREE ? TC : 1], tree_restore[TREE ? TC : 1], tree_save[TREE ? TC : 1];
 
     const AresSeg seg = ares_step_segs(step)[blockIdx.y];
     const bool direct = (seg.flags & ARES_SEG_DIRECT) != 0;
@@ -140,7 +146,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
 
     const float scale = rsqrtf(static_cast<float>(DK));
     const float dt = dt_bias[h], a = ssm_a[h];
-    if (WINDOW && (seg.flags & ARES_SEG_TREE) != 0) {
+    if (TREE && (seg.flags & ARES_SEG_TREE) != 0) {
         // A tree: walk the DFS schedule; the state follows the current path and
         // branch saves live in the tree scratch.
         const uint64_t within = (static_cast<uint64_t>(h) * DK +
@@ -353,42 +359,63 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
     }
 }
 
-// One extern "C" kernel per (state type, window or commit); the shape template
-// arguments are chosen here, the sizes of the model are arguments.
+// One extern "C" kernel per (state type, window, tree window or commit); the shape
+// template arguments are chosen here, the sizes of the model are arguments. The window
+// kernel runs the segments that are chains; the tree window kernel runs those and the
+// segments of draft trees, and is launched only for a step that has one.
 #define ARES_DELTA_KERNELS(SUFFIX, DK, LPR, RB, TC)                                                            \
     ARES_KERNEL ares_delta_window_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
-                                               uint32_t chunk_min, float* tree_scratch,                       \
-                                               uint64_t tree_branch_stride) {                                 \
-        ares_delta_body<DK, LPR, RB, TC, float, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a, state,   \
-                                                      slot_stride, out, n_k_heads, n_v_heads, chunk_min,     \
-                                                      tree_scratch, tree_branch_stride);                     \
+                                               uint32_t chunk_min) {                                         \
+        ares_delta_body<DK, LPR, RB, TC, float, true, false>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,   \
+                                                             state, slot_stride, out, n_k_heads, n_v_heads,  \
+                                                             chunk_min, nullptr, 0);                         \
     }                                                                                                        \
     ARES_KERNEL ares_delta_window_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
-                                               uint32_t chunk_min, __half* tree_scratch,                      \
-                                               uint64_t tree_branch_stride) {                                 \
-        ares_delta_body<DK, LPR, RB, TC, __half, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a, state,  \
-                                                       slot_stride, out, n_k_heads, n_v_heads, chunk_min,    \
-                                                       tree_scratch, tree_branch_stride);                    \
+                                               uint32_t chunk_min) {                                         \
+        ares_delta_body<DK, LPR, RB, TC, __half, true, false>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,  \
+                                                              state, slot_stride, out, n_k_heads, n_v_heads, \
+                                                              chunk_min, nullptr, 0);                        \
+    }                                                                                                        \
+    ARES_KERNEL ares_delta_tree_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
+                                             const float* alpha, const float* beta_in, const float* dt_bias, \
+                                             const float* ssm_a, float* state, uint64_t slot_stride,         \
+                                             float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
+                                             uint32_t chunk_min, float* tree_scratch,                        \
+                                             uint64_t tree_branch_stride) {                                  \
+        ares_delta_body<DK, LPR, RB, TC, float, true, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,    \
+                                                            state, slot_stride, out, n_k_heads, n_v_heads,   \
+                                                            chunk_min, tree_scratch, tree_branch_stride);    \
+    }                                                                                                        \
+    ARES_KERNEL ares_delta_tree_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
+                                             const float* alpha, const float* beta_in, const float* dt_bias, \
+                                             const float* ssm_a, __half* state, uint64_t slot_stride,        \
+                                             float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
+                                             uint32_t chunk_min, __half* tree_scratch,                       \
+                                             uint64_t tree_branch_stride) {                                  \
+        ares_delta_body<DK, LPR, RB, TC, __half, true, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,   \
+                                                             state, slot_stride, out, n_k_heads, n_v_heads,  \
+                                                             chunk_min, tree_scratch, tree_branch_stride);   \
     }                                                                                                        \
     ARES_KERNEL ares_delta_commit_f32_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
-        ares_delta_body<DK, LPR, RB, TC, float, false>(step, nullptr, kv, alpha, beta_in, dt_bias, ssm_a,   \
-                                                       state, slot_stride, nullptr, n_k_heads, n_v_heads,     \
-                                                       0xffffffffu, nullptr, 0);                          \
+        ares_delta_body<DK, LPR, RB, TC, float, false, false>(step, nullptr, kv, alpha, beta_in, dt_bias,   \
+                                                              ssm_a, state, slot_stride, nullptr, n_k_heads, \
+                                                              n_v_heads, 0xffffffffu, nullptr, 0);           \
     }                                                                                                        \
     ARES_KERNEL ares_delta_commit_f16_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
-        ares_delta_body<DK, LPR, RB, TC, __half, false>(step, nullptr, kv, alpha, beta_in, dt_bias, ssm_a,  \
-                                                        state, slot_stride, nullptr, n_k_heads, n_v_heads,    \
-                                                        0xffffffffu, nullptr, 0);                          \
+        ares_delta_body<DK, LPR, RB, TC, __half, false, false>(step, nullptr, kv, alpha, beta_in, dt_bias,  \
+                                                               ssm_a, state, slot_stride, nullptr,           \
+                                                               n_k_heads, n_v_heads, 0xffffffffu, nullptr,   \
+                                                               0);                                           \
     }

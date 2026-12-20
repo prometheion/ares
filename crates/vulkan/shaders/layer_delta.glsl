@@ -3,7 +3,10 @@
 //   DELTA_WINDOW  1 for the window kernel (outputs; the state is written only for direct
 //                 segments), 0 for the commit (no outputs, deferred segments only)
 //   DELTA_F16     1 when the state is stored as f16 (the arithmetic is f32 either way)
-// and may define the shape: DELTA_LPR (invocations per row of the matrix: 1, 2, 4 or 8),
+// and may define DELTA_TREE (1: the window kernel that also walks the segments of draft
+// trees, with branch states saved in a scratch; it is launched only for a step that has
+// one, as the tree walk keeps more values alive than the row walk; default 0) and the
+// shape: DELTA_LPR (invocations per row of the matrix: 1, 2, 4 or 8),
 // DELTA_RB (rows of the matrix per workgroup), DELTA_TC (rows of the segment staged at a
 // time).
 //
@@ -42,6 +45,9 @@
 #ifndef DELTA_TC
 #define DELTA_TC 8
 #endif
+#ifndef DELTA_TREE
+#define DELTA_TREE 0
+#endif
 
 const uint DK = 128;          // head width
 const uint CHUNKS = DK / 4;   // chunks of 4 values per row of S
@@ -63,17 +69,21 @@ layout(push_constant, std430) uniform Push {
     uint64_t out_;     // null for the commit
     uint n_k_heads;
     uint n_v_heads;
+#if DELTA_TREE
     uint64_t tree_scratch;
     uint64_t tree_branch_stride;
+#endif
 } pc;
 
 shared vec4 ks[DELTA_TC][CHUNKS];
 shared float vs[DELTA_TC][DELTA_RB];
 shared float decays[DELTA_TC];
 shared float betas[DELTA_TC];
+#if DELTA_TREE
 shared uint tree_nodes[DELTA_TC];
 shared uint tree_restore[DELTA_TC];
 shared uint tree_save[DELTA_TC];
+#endif
 #if DELTA_WINDOW
 shared vec4 qs[DELTA_TC][CHUNKS];
 shared float os[DELTA_TC][DELTA_RB];
@@ -179,7 +189,7 @@ void main() {
     const float dt = ldf(pc.dt_bias + 4 * uint64_t(h));
     const float a = ldf(pc.ssm_a + 4 * uint64_t(h));
 
-#if DELTA_WINDOW
+#if DELTA_WINDOW && DELTA_TREE
     if ((seg.flags & SEG_TREE) != 0u) {
         const uint64_t within = (uint64_t(h) * DK + uint64_t(slice) * DELTA_RB + r) * DK;
         for (uint t0 = 0; t0 < n_rows; t0 += DELTA_TC) {

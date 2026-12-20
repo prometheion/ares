@@ -128,6 +128,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.w.at(r.ssm_a),
                 self.state.ptr(),
                 self.state.slot_bytes(),
+                env.trees.iter().any(|&tree| tree),
             )
         }
     }

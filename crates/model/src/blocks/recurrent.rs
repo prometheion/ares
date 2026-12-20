@@ -194,6 +194,8 @@ impl<B: Gpu> Recurrent<B> {
     /// the layer's `dt_bias` and `ssm_a`), and the commit of the convolution
     /// windows of the direct rows. Window rows leave the state as it is.
     /// `arena` is the state arena, `slot_bytes` the bytes of one of its slots.
+    /// `trees`: some segment of the step is a draft tree; only then does the delta rule run
+    /// the kernel that walks trees, the one every other step runs has no tree walk.
     ///
     /// # Safety
     ///
@@ -217,9 +219,15 @@ impl<B: Gpu> Recurrent<B> {
         ssm_a: DevicePtr,
         arena: DevicePtr,
         slot_bytes: u64,
+        trees: bool,
     ) -> Result<(), ModelError> {
         let shape = layer.shape;
         let (conv, delta) = (arena.offset(layer.conv), arena.offset(layer.delta));
+        let tree_scratch = match (&self.tree, trees) {
+            (_, false) => DevicePtr::NULL,
+            (Some(scratch), true) => scratch.ptr(),
+            (None, true) => return Err(invalid("a draft tree in a step, but no tree scratch")),
+        };
         let (conv_stride, delta_stride) = (slot_bytes / 4, slot_bytes / self.format.bytes());
         // SAFETY: the caller's contract.
         unsafe {
@@ -251,7 +259,7 @@ impl<B: Gpu> Recurrent<B> {
                 delta,
                 delta_stride,
                 out,
-                self.tree.as_ref().map_or(DevicePtr::NULL, |b| b.ptr()),
+                tree_scratch,
                 self.tree_branch_stride,
             )?;
             kernels.conv_commit(

@@ -888,6 +888,17 @@ impl DeltaStep {
         path: DeltaPath,
         format: StateFormat,
     ) -> ares_cuda::Result<(Vec<f32>, Vec<f32>)> {
+        self.run_with_trees(gpu, path, format, DevicePtr::NULL)
+    }
+
+    /// [`DeltaStep::run`] with a tree scratch: the step then runs the kernel that walks trees.
+    fn run_with_trees(
+        &self,
+        gpu: &Gpu,
+        path: DeltaPath,
+        format: StateFormat,
+        tree_scratch: DevicePtr,
+    ) -> ares_cuda::Result<(Vec<f32>, Vec<f32>)> {
         let record = StepRecord::new(&self.segments, &vec![0; self.rows], None, &[]).unwrap();
         let step = gpu.step(&record);
         let (q, kv) = (gpu.floats(&self.q), gpu.floats(&self.kv));
@@ -921,7 +932,7 @@ impl DeltaStep {
                 state.ptr(),
                 self.slot_stride as u64,
                 out.ptr(),
-                DevicePtr::NULL,
+                tree_scratch,
                 0,
             )?;
         }
@@ -1026,6 +1037,46 @@ fn the_chunked_delta_rule_holds_to_the_row_walk() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A step with no tree segment runs the window kernel that has no tree walk: it keeps the
+/// registers and the shared memory of the row walk, which the kernel that walks draft trees does
+/// not (the review of #437 measured 167 and 168 registers against 213 and 198 on an RTX 4070,
+/// where the blocks an SM holds fall from three to two). The tree kernel, launched by a step
+/// that names a tree scratch, runs the chains beside the trees as the chain kernel does.
+#[test]
+fn a_step_without_trees_runs_the_window_kernel_without_the_tree_walk() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for format in [StateFormat::F32, StateFormat::F16] {
+            let [(chain_registers, chain_shared), (tree_registers, tree_shared)] =
+                gpu.layers.delta_window_resources(format).unwrap();
+            assert!(
+                chain_registers < tree_registers,
+                "{format:?}: the chain window kernel has {chain_registers} registers, the tree \
+                 kernel {tree_registers}: the tree walk is back in the chain kernel"
+            );
+            assert!(
+                chain_shared < tree_shared,
+                "{format:?}: {chain_shared} bytes of shared memory against {tree_shared}"
+            );
+            let mut rng = Rng(0x7EE_C0DE);
+            let case = DeltaStep::new(
+                &mut rng,
+                2,
+                4,
+                &[(1, false), (5, false), (8, true), (16, false), (23, false)],
+            );
+            let scratch = gpu.empty(4096);
+            let chain = case.run(&gpu, DeltaPath::Rows, format).unwrap();
+            let tree = case.run_with_trees(&gpu, DeltaPath::Rows, format, scratch.ptr()).unwrap();
+            assert_eq!(
+                chain, tree,
+                "{format:?}: the tree kernel's chains differ from the chain kernel's"
+            );
         }
     }
 }

@@ -637,6 +637,10 @@ const DELTA_VARIANTS: [(&str, &str, u32); 6] = [
     ("lpr2_rb64_tc16", "_lpr2_rb64_tc16", 64),
 ];
 
+/// Rows of the matrix per workgroup of the delta rule's tree window shaders
+/// (`layer_delta_tree_*.comp`), which are built in the default shape only.
+const DELTA_TREE_ROWS_PER_GROUP: u32 = 64;
+
 /// The layer kernels on one device.
 #[derive(Clone, Debug)]
 pub struct LayerKernels {
@@ -659,6 +663,12 @@ pub struct LayerKernels {
     conv_commit: Arc<Lazy>,
     delta: Vec<(&'static str, DeltaKernels)>,
     delta_selected: usize,
+    /// The delta rule's window shaders that also walk the segments of draft trees
+    /// (`DELTA_TREE`), in the default shape: used only for a step that has a tree segment,
+    /// because the tree walk keeps more values alive than the row walk. Their pipelines are
+    /// made when a step first has a tree.
+    delta_tree_f32: Arc<Lazy>,
+    delta_tree_f16: Arc<Lazy>,
 }
 
 /// Refuses a kernel that computes in f16 (`layer_f16.glsl`) on a device opened without f16
@@ -734,6 +744,8 @@ impl LayerKernels {
             conv_commit: lazy("layer_conv_commit")?,
             delta,
             delta_selected: 0,
+            delta_tree_f32: lazy("layer_delta_tree_f32")?,
+            delta_tree_f16: lazy("layer_delta_tree_f16")?,
         })
     }
 
@@ -743,8 +755,9 @@ impl LayerKernels {
     }
 
     /// Makes the pipelines of every kernel now, on all cores (the delta rule in its selected
-    /// shape): the runtime calls this when it loads a model, so that no step pays for a
-    /// compilation.
+    /// shape, without the window that walks draft trees, whose pipeline is made when a step
+    /// first has a tree): the runtime calls this when it loads a model, so that no step pays
+    /// for a compilation.
     pub fn prepare(&self) -> Result<()> {
         let d = &self.delta[self.delta_selected].1;
         let all = [
@@ -1141,6 +1154,16 @@ impl LayerKernels {
         Ok((lazy.get()?, k.rows_per_group))
     }
 
+    /// The pipeline of the delta rule's window that also walks draft trees, and its rows per
+    /// workgroup.
+    fn delta_tree_kernel(&self, format: StateFormat) -> Result<(&Function, u32)> {
+        let lazy = match format {
+            StateFormat::F32 => &self.delta_tree_f32,
+            StateFormat::F16 => &self.delta_tree_f16,
+        };
+        Ok((lazy.get()?, DELTA_TREE_ROWS_PER_GROUP))
+    }
+
     /// The state must be 16-byte aligned and a slot a whole number of 16-byte units from
     /// the next, so that every row of a matrix is.
     fn check_state(format: StateFormat, state: DevicePtr, slot_stride: u64) -> Result<()> {
@@ -1168,10 +1191,17 @@ impl LayerKernels {
     /// `ssm_a` (`[n_v_heads]`). The decay `exp(softplus(alpha + dt_bias) * a)`
     /// and `sigmoid(beta_in)` are computed inside.
     ///
+    /// `tree_scratch` is the branch-state memory of the draft trees (`tree_branch_stride`
+    /// values of `format` between two branch slots) and is null for a step with no tree
+    /// segment: that step runs the shader that has no tree walk, which keeps the registers of
+    /// the row walk. A step with a tree segment passes the scratch and runs the shader that
+    /// walks its trees and the chains beside them.
+    ///
     /// # Safety
     ///
     /// All buffers on the stream's device and big enough; `state` addresses
-    /// `n_slots * state_slot_stride` values of `format`.
+    /// `n_slots * state_slot_stride` values of `format`; a step with a tree segment has a
+    /// `tree_scratch`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn delta_window(
         &self,
@@ -1200,7 +1230,11 @@ impl LayerKernels {
         if dims.n_segs == 0 || dims.max_seg_rows == 0 {
             return Ok(());
         }
-        let (function, rows_per_group) = self.delta_kernel(true, format)?;
+        // A step with a tree segment runs the shader that walks trees (and the chains beside
+        // them); every other step runs the shader without the tree walk.
+        let trees = tree_scratch != DevicePtr::NULL;
+        let (function, rows_per_group) =
+            if trees { self.delta_tree_kernel(format)? } else { self.delta_kernel(true, format)? };
         let args = Args::new()
             .ptr(step)
             .ptr(q)
@@ -1213,9 +1247,8 @@ impl LayerKernels {
             .u64(state_slot_stride)
             .ptr(out)
             .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads)
-            .ptr(tree_scratch)
-            .u64(tree_branch_stride);
+            .u32(shape.n_v_heads);
+        let args = if trees { args.ptr(tree_scratch).u64(tree_branch_stride) } else { args };
         let grid = [shape.n_v_heads * (shape.head_dim / rows_per_group), dims.n_segs, 1];
         // SAFETY: the argument list matches layer_delta.glsl.
         unsafe { self.launch_3d("delta rule", function, stream, grid, args) }
@@ -1264,10 +1297,7 @@ impl LayerKernels {
             .u64(state_slot_stride)
             .ptr(DevicePtr::NULL)
             .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads)
-            .ptr(DevicePtr::NULL)
-            .u64(0)
-            .u64(0);
+            .u32(shape.n_v_heads);
         let grid = [shape.n_v_heads * (shape.head_dim / rows_per_group), dims.n_segs, 1];
         // SAFETY: the argument list matches layer_delta.glsl.
         unsafe { self.launch_3d("delta commit", function, stream, grid, args) }

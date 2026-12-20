@@ -198,6 +198,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 self.w.at(r.ssm_a),
                 self.state.ptr(),
                 self.f.slot_bytes,
+                env.trees.iter().any(|&tree| tree),
             )
         }
     }

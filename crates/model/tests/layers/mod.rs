@@ -16,8 +16,8 @@ use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, StateStora
 use ares_quant::act;
 
 use super::backend::{
-    CommitSet, DeviceBuffer, LayerKernels, OutputGate, RecurrentShape, Segment, StateFormat,
-    StepRecord,
+    CommitSet, DeviceBuffer, DevicePtr, LayerKernels, OutputGate, RecurrentShape, Segment,
+    StateFormat, StepRecord,
 };
 use super::{
     CHUNK_LIMIT, Chain, F16_OUTPUT_LIMIT, Gpu, Mode, ROUNDED_EVERY_ROW, add_residual, chunked_from,
@@ -359,7 +359,6 @@ fn recurrent_protocol(
         let q_b = gpu.empty((n * kd * 4) as u64);
         let kv_b = gpu.empty((n * (kd + vd) * 4) as u64);
         let out_b = gpu.empty((n * vd * 4) as u64);
-        let no_tree = gpu.bytes(&[]);
         unsafe {
             layers
                 .conv_window(
@@ -396,7 +395,7 @@ fn recurrent_protocol(
                     delta_b.ptr(),
                     delta_stride as u64,
                     out_b.ptr(),
-                    no_tree.ptr(),
+                    DevicePtr::NULL,
                     0,
                 )
                 .unwrap();
@@ -675,7 +674,6 @@ fn run_block(
     let dims = record.dims();
     let step = gpu.bytes(record.as_bytes());
     let stream = &gpu.stream;
-    let no_tree = gpu.bytes(&[]);
     let n32 = n as u32;
 
     // Mixer.
@@ -726,7 +724,7 @@ fn run_block(
                 delta_state.ptr(),
                 delta_stride,
                 o.ptr(),
-                no_tree.ptr(),
+                DevicePtr::NULL,
                 0,
             )
             .unwrap();

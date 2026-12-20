@@ -583,6 +583,11 @@ pub struct AttentionShape {
 struct DeltaKernels {
     window_f32: Function,
     window_f16: Function,
+    /// The window kernels that also walk the segments of draft trees: launched only for a step
+    /// that has one, because the tree walk costs registers that the chain kernels above do not
+    /// pay.
+    tree_f32: Function,
+    tree_f16: Function,
     commit_f32: Function,
     commit_f16: Function,
     prepare: Function,
@@ -723,6 +728,8 @@ impl LayerKernels {
         let delta = DeltaKernels {
             window_f32: module.function("ares_delta_window_f32_d128")?,
             window_f16: module.function("ares_delta_window_f16_d128")?,
+            tree_f32: module.function("ares_delta_tree_f32_d128")?,
+            tree_f16: module.function("ares_delta_tree_f16_d128")?,
             commit_f32: module.function("ares_delta_commit_f32_d128")?,
             commit_f16: module.function("ares_delta_commit_f16_d128")?,
             prepare: module.function("ares_delta_chunk_prepare_d128")?,
@@ -1119,10 +1126,17 @@ impl LayerKernels {
     /// Nothing reads those after the window: a commit replays only segments that were not
     /// direct.
     ///
+    /// `tree_scratch` is the branch-state memory of the draft trees (`tree_branch_stride`
+    /// values of `format` between two branch slots) and is null for a step with no tree
+    /// segment: that step runs the window kernel that has no tree walk, which keeps the
+    /// registers of the row walk. A step with a tree segment passes the scratch and runs the
+    /// kernel that walks its trees and the chains beside them.
+    ///
     /// # Safety
     ///
     /// All buffers on the stream's device and big enough; `state` addresses
-    /// `n_slots * state_slot_stride` values of `format`.
+    /// `n_slots * state_slot_stride` values of `format`; a step with a tree segment has a
+    /// `tree_scratch`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn delta_window(
         &self,
@@ -1166,6 +1180,20 @@ impl LayerKernels {
                 tree_branch_stride,
             )
         }
+    }
+
+    /// What the compiler made of the delta rule's two window kernels for `format`, each as
+    /// registers per thread and static shared bytes per block: first the kernel every step
+    /// without a tree segment runs, then the one that also walks draft trees. The first keeps
+    /// the registers of the row walk (the blocks an SM holds); the tree walk costs the second
+    /// more, which is why a step pays for it only when it has a tree.
+    pub fn delta_window_resources(&self, format: StateFormat) -> Result<[(u32, u32); 2]> {
+        let k = &self.delta;
+        let (chain, tree) = match format {
+            StateFormat::F32 => (&k.window_f32, &k.tree_f32),
+            StateFormat::F16 => (&k.window_f16, &k.tree_f16),
+        };
+        Ok([chain.resources()?, tree.resources()?])
     }
 
     /// How [`LayerKernels::delta_window`] runs the rows of a step of `dims` with the heads of
@@ -1297,9 +1325,14 @@ impl LayerKernels {
                 min_rows
             }
         };
-        let function = match format {
-            StateFormat::F32 => &k.window_f32,
-            StateFormat::F16 => &k.window_f16,
+        // A step with a tree segment runs the kernel that walks trees (and the chains beside
+        // them); every other step runs the kernel without the tree walk.
+        let trees = tree_scratch != DevicePtr::NULL;
+        let function = match (trees, format) {
+            (false, StateFormat::F32) => &k.window_f32,
+            (false, StateFormat::F16) => &k.window_f16,
+            (true, StateFormat::F32) => &k.tree_f32,
+            (true, StateFormat::F16) => &k.tree_f16,
         };
         let args = Args::new()
             .ptr(step)
@@ -1314,11 +1347,10 @@ impl LayerKernels {
             .ptr(out)
             .u32(shape.n_k_heads)
             .u32(shape.n_v_heads)
-            .u32(chunk_min)
-            .ptr(tree_scratch)
-            .u64(tree_branch_stride);
+            .u32(chunk_min);
+        let args = if trees { args.ptr(tree_scratch).u64(tree_branch_stride) } else { args };
         let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
-        // SAFETY: the argument list matches ares_delta_window_*.
+        // SAFETY: the argument list matches ares_delta_window_* or ares_delta_tree_*.
         unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [DELTA_THREADS, 1, 1], 0, args) }
     }
 
