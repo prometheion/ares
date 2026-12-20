@@ -66,7 +66,7 @@ These were found in llama.cpp in equivalent form and are not findings:
   (`ggml-vulkan.cpp:18559-18593`, `:18584-18586`). Ares's cap is the stronger one; llama.cpp
   has no equivalent of its load-time host-heap cut.
 - **An f16 denormal-preserve execution mode.** Ares emits `DenormPreserve 16` and the
-  `SPV_KHR_float_controls` capability in `shaders/mm_tile_head.glsl:24-34` where the device
+  `SPV_KHR_float_controls` capability in `crates/vulkan/shaders/mm_tile_head.glsl:24-34` where the device
   reports `shaderDenormPreserveFloat16`; llama.cpp patches the same execution mode, extension
   and capability into every SPIR-V module at pipeline creation
   (`ggml-vulkan.cpp:668-741`).
@@ -103,8 +103,8 @@ These were found in llama.cpp in equivalent form and are not findings:
   peer, host and staged routes and picks the first that works; on the development machine the
   mesh takes the host route. What is missing is avoiding the imported host route on AMD: see
   #438.
-- **No copies of llama.cpp's `GGML_VK_*` switches.** Ares's rules are a pure improvement on,
-  with no options, decided from device facts or measured at load. llama.cpp has dozens of
+- **No copies of llama.cpp's `GGML_VK_*` switches.** Ares takes no options for pure improvements:
+  its rules are decided from device facts or measured at load. llama.cpp has dozens of
   environment switches for workarounds and tuning (`GGML_VK_DISABLE_COOPMAT`,
   `GGML_VK_PREFER_HOST_MEMORY`, `GGML_VK_DISABLE_ASYNC`, ...). Port the underlying decision,
   not the switch, and only where Ares's rule allows an option.
@@ -186,7 +186,7 @@ only capability bits. The findings below use those fields.
   (`:5441-5444`, issue #17302); Intel Windows proprietary skips MMVQ for everything but
   Q2/Q3/Q6 (`:8482-8489`, issues #17628/#23056).
 - **Ares today** avoids the Xe FA path (Vulkan attention has no tensor-core instruction) and
-  has no Intel architecture classification. Its `x86`/Linux target means the Windows-only
+  has no Intel architecture classification. Its Linux-only target means the Windows-only
   workarounds matter only if Windows support is added; the subgroup and warptile facts matter
   now (#256).
 
@@ -380,7 +380,7 @@ llama.cpp's memory rules are in `ggml-vulkan-buffers.cpp` and the device setup i
   `SPV_NV_cooperative_matrix_decode_vector` and its capability/operand when a coopmat2 device
   lacks the extension (`:420-515`, `:743-751`), and rolling the `mul_mm` BK loop on Honeykrisp
   (`:540-600`, `:753-766`). Ares already spells `DenormPreserve` in its tile shader
-  (`shaders/mm_tile_head.glsl:24-34`); it has no coopmat2 path, so the decode-vector strip and
+  (`crates/vulkan/shaders/mm_tile_head.glsl:24-34`); it has no coopmat2 path, so the decode-vector strip and
   the Asahi loop patch have no target. The BK-loop patch shows that a driver bug can be fixed
   in SPIR-V post-processing if a shader cannot be changed; keep that in mind, not a finding.
 - **Pipeline creation:** `ggml_vk_create_pipeline` uses a null `VkPipelineCache`
@@ -579,7 +579,7 @@ Issue #441.*
 - **What llama.cpp does.** Enables `VK_EXT_device_fault` where listed and prints the fault
   description, address faults and vendor fault code/data on device loss.
 - **Ares today.** `submission_error` reports the Vulkan result or `HeapFull` and the heaps
-  (`crates/vulkan/src/error.rs:35-48`, `:160-220`); no fault extension.
+  (`crates/vulkan/src/error.rs:54-84`); no fault extension.
 - **What to do.** Enable the extension and feature where listed; on `ERROR_DEVICE_LOST`
   query and include the fault info in the log/error; keep `HeapFull`. Host-test the formatting
   and test enabling on a GPU. Small effort, diagnostic gain for AMD/Intel failures.
