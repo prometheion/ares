@@ -12,7 +12,7 @@
 
 use ash::vk;
 
-use crate::device::{Device, lock};
+use crate::device::{Device, Role, lock};
 use crate::error::{Check, CheckLost, Result};
 use crate::memory::HostMemory;
 
@@ -220,7 +220,7 @@ impl Transfer {
             );
             raw.end_command_buffer(cb).check("vkEndCommandBuffer")?;
         }
-        device.submit(&[cb], &[], &[], self.fences[slot])?;
+        device.submit(Role::Compute, &[cb], &[], &[], self.fences[slot])?;
         self.slots[slot] = Slot::Busy((!is_write).then_some((host_start, len)));
         Ok(())
     }

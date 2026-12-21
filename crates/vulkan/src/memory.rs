@@ -17,7 +17,7 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::error::{Check, Error, Result};
-use crate::instance::{BUFFER_USAGE, Physical};
+use crate::instance::{BUFFER_USAGE, Physical, shared_by};
 use crate::placement::{LARGE_ALLOCATION, Watch};
 use crate::transfer;
 
@@ -535,7 +535,9 @@ impl DeviceBuffer {
             Source::ImportHost { .. } => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
         };
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
-        let mut info = vk::BufferCreateInfo::default().size(len).usage(BUFFER_USAGE);
+        let families = device.physical().sharing_families();
+        let mut info =
+            shared_by(vk::BufferCreateInfo::default().size(len).usage(BUFFER_USAGE), &families);
         if !handle_type.is_empty() {
             info = info.push_next(&mut external);
         }
@@ -833,9 +835,13 @@ impl HostMemory {
     /// Allocates `len` zeroed bytes of host-visible, coherent memory and maps
     /// it.
     pub(crate) fn create(raw: &ash::Device, physical: &Physical, len: usize) -> Result<Self> {
-        let info = vk::BufferCreateInfo::default()
-            .size(len as u64)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
+        let families = physical.sharing_families();
+        let info = shared_by(
+            vk::BufferCreateInfo::default()
+                .size(len as u64)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
+            &families,
+        );
         // SAFETY: the device is alive and `info` is a valid description.
         let buffer = unsafe { raw.create_buffer(&info, None) }.check("vkCreateBuffer")?;
         let fail = |error: Error| {

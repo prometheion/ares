@@ -179,6 +179,37 @@ fn the_devices_name_the_queue_they_copy_on() {
     }
 }
 
+/// What opening a device with its copy queue costs in video memory (#439): the driver's own state
+/// for a second queue, a ring and a channel of it. A second logical device is opened on each
+/// card, which makes its queues and takes one empty submission on the copy queue, and the
+/// process's usage of the card's heap is read before and after. Reported, and held to a bound
+/// far above what a driver takes for a queue.
+#[test]
+fn opening_a_device_with_its_copy_queue_takes_little_video_memory() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in gpus {
+        let name = &device.info().name;
+        let Some(before) = device.own_usage() else {
+            eprintln!("skipped on {name}: no VK_EXT_memory_budget");
+            continue;
+        };
+        let (compute, copy) = device.queue_families();
+        let mut deltas = Vec::new();
+        for _ in 0..3 {
+            let second = Device::open(device.ordinal()).unwrap();
+            let after = device.own_usage().unwrap();
+            deltas.push(after as i64 - before as i64);
+            drop(second);
+        }
+        eprintln!(
+            "{name}: opening a device (compute queue of family {compute}, copy queue {copy:?}) \
+             took {deltas:?} bytes of the heap; {}",
+            device.locks_note()
+        );
+        assert!(deltas.iter().all(|d| *d < 256 << 20), "{name}: {deltas:?}");
+    }
+}
+
 #[test]
 fn buffers_round_trip_and_check_their_bounds() {
     let Some(gpus) = gpus() else { return };

@@ -121,7 +121,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 
-use crate::device::{Counts, Device, lock};
+use crate::device::{Counts, Device, Role, lock};
 use crate::error::{Check, CheckLost, Error, Result};
 use crate::memory::{DevicePtr, StagingBuffer};
 use crate::module::{Args, Function};
@@ -748,7 +748,9 @@ impl StreamInner {
         let mut signals = vec![(self.timeline, value)];
         signals.extend_from_slice(&state.signals);
         let buffers = cb.as_slice();
-        if let Err(error) = self.device.submit(buffers, &waits, &signals, vk::Fence::null()) {
+        if let Err(error) =
+            self.device.submit(Role::Compute, buffers, &waits, &signals, vk::Fence::null())
+        {
             state.free.extend(cb);
             return Err(error);
         }

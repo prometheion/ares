@@ -96,8 +96,10 @@ Results are the same either way.
 
 ### Queues and devices
 
-A device has one queue, so its streams do not run concurrently. Separate devices have no events
-between them: data between devices goes through the host.
+A device has a compute queue, which runs every kernel, and where the loader reports a family or a
+second queue for it, a copy queue beside it (#439). Streams on the compute queue do not run
+concurrently. Separate devices have no events between them: data between devices goes through the
+host.
 
 What the loader reports of the queues is read at start (`pick_queues` in `instance.rs`, ported
 from llama.cpp's `ggml_vk_find_queue_family_index`), and shown as `DeviceInfo::transfer_queue`
@@ -122,6 +124,15 @@ handles): the host holds, in this order, a lock for the device and a lock for th
 | Implements the extension | none for the queue: it is opened with the extension, its queue made and fetched with the flag (`vkGetDeviceQueue2`), and threads submit to it at once |
 | Does not | one lock for each queue |
 | NVIDIA, with two queues | one lock for the device across both, a driver bug llama.cpp works around (a rule by vendor; relax it only after a measurement) |
+
+Opening a device makes both queues (the copy queue with a family of its own, or as the second
+queue of the compute family) and takes one empty submission on the copy queue, so a driver that
+lists a queue it cannot run is found at open, by name. Where the two queues are in different
+families, every buffer of the crate (and the probe of its memory types, the staging memory of the
+synchronous copies) is made `SHARING_MODE_CONCURRENT` over both: for a buffer that costs nothing
+and needs no hand-over of ownership between the queues. Opening a device costs about 128 KiB of
+the driver's heap on the RTX 4070 and the RTX 3060 (`opening_a_device_with_its_copy_queue_takes_little_video_memory`).
+Nothing runs on the copy queue yet.
 
 `Device::locks_note` says which applies. `ARES_TEST_VULKAN_QUEUE_LOCKS=host` opens a device
 without the extension, to run the locked path on a card that has it and to compare. `ash` 0.38

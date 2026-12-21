@@ -360,6 +360,14 @@ pub(crate) struct Physical {
 }
 
 impl Physical {
+    /// The queue families that use a buffer, where they are two: the compute family and a family
+    /// of its own for copies. Every buffer of the engine is then shared by both
+    /// (`SHARING_MODE_CONCURRENT`), which for a buffer costs nothing and needs no hand-over of
+    /// ownership between the queues. `None` where one family uses them all.
+    pub(crate) fn sharing_families(&self) -> Option<[u32; 2]> {
+        shared_families(self.queue_family, self.info.transfer_queue)
+    }
+
     /// Whether the tile kernels (exactly 32) must require 32: wherever the kernels do not run at
     /// a fixed 32. `Module::function_with` requires it then, and `Device::open` enables the
     /// extension for it; one condition, so the two cannot disagree.
@@ -587,6 +595,28 @@ pub(crate) struct Sharing {
     /// `VkPhysicalDeviceIDProperties::driverUUID`: memory and semaphores can only
     /// be shared between devices of one driver.
     pub(crate) driver_uuid: [u8; 16],
+}
+
+/// The families a buffer is shared by, for the compute family `compute` and the copy queue
+/// `transfer` ([`Physical::sharing_families`]).
+fn shared_families(compute: u32, transfer: Option<TransferQueueInfo>) -> Option<[u32; 2]> {
+    let transfer = transfer?;
+    (transfer.family != compute).then_some([compute, transfer.family])
+}
+
+/// `info` for a buffer that more than one family of queues uses (`Physical::sharing_families`):
+/// shared by them all. One helper for every buffer of the crate and the probe of its memory
+/// types, which must ask about the same buffer.
+pub(crate) fn shared_by<'a>(
+    info: vk::BufferCreateInfo<'a>,
+    families: &'a Option<[u32; 2]>,
+) -> vk::BufferCreateInfo<'a> {
+    match families {
+        Some(families) => {
+            info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families)
+        }
+        None => info,
+    }
 }
 
 /// The usage every buffer of this crate is made with.
@@ -1463,6 +1493,28 @@ mod tests {
         assert_eq!(types.len(), 2);
         assert_eq!(types[1].as_raw(), 1_000_504_000);
         assert_eq!(INTERNALLY_SYNCHRONIZED_QUEUE.as_raw(), 4);
+    }
+
+    #[test]
+    fn buffers_are_shared_by_the_families_of_both_queues_where_they_differ() {
+        // A copy family of its own: both are named, once each.
+        let own = transfer(1, 0, true);
+        assert_eq!(shared_families(2, own), Some([2, 1]));
+        // The second queue of the compute family, or none: one family uses every buffer.
+        assert_eq!(shared_families(0, transfer(0, 1, false)), None);
+        assert_eq!(shared_families(0, None), None);
+        // The create info says so, and is left as it was where one family has them all.
+        let shared = Some([2, 1]);
+        let info = shared_by(vk::BufferCreateInfo::default().size(16), &shared);
+        assert_eq!(info.sharing_mode, vk::SharingMode::CONCURRENT);
+        assert_eq!(info.queue_family_index_count, 2);
+        // SAFETY: the pointer is to the two families in `shared`, alive here.
+        let named = unsafe { std::slice::from_raw_parts(info.p_queue_family_indices, 2) };
+        assert_eq!(named, [2, 1]);
+        let one = None;
+        let info = shared_by(vk::BufferCreateInfo::default().size(16), &one);
+        assert_eq!(info.sharing_mode, vk::SharingMode::EXCLUSIVE);
+        assert_eq!(info.queue_family_index_count, 0);
     }
 
     #[test]

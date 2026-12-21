@@ -294,9 +294,21 @@ impl LockPolicy {
     }
 }
 
+/// What a queue of a device is for. Kernels always run on the compute queue; the copy queue
+/// takes copies and fills only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The queue the kernels run on, which copies too.
+    Compute,
+    /// The queue beside it that only copies ([`DeviceInfo::transfer_queue`]).
+    Transfer,
+}
+
 /// A queue of a device, and the lock around its submissions where it needs one.
-struct Queue {
+pub(crate) struct Queue {
     raw: vk::Queue,
+    /// The queue's family.
+    pub(crate) family: u32,
     /// Held while a batch is submitted to the queue, when the queue is not internally
     /// synchronized ([`LockPolicy::per_queue`]).
     lock: Option<Mutex<()>>,
@@ -306,9 +318,10 @@ pub(crate) struct Inner {
     instance: &'static Instance,
     physical: &'static Physical,
     pub(crate) raw: ash::Device,
-    /// The queue every submission goes to, and the locks around a submission to it
-    /// ([`LockPolicy`]).
+    /// The queue the kernels run on, and the locks around a submission to it ([`LockPolicy`]).
     queue: Queue,
+    /// The queue the copies run on, where the device has one ([`DeviceInfo::transfer_queue`]).
+    copy_queue: Option<Queue>,
     /// The lock across the device's queues, where the driver needs one ([`LockPolicy`]).
     device_lock: Option<Mutex<()>>,
     wait: Wait,
@@ -380,8 +393,9 @@ impl Drop for Inner {
     }
 }
 
-/// An opened device: a logical device with one compute queue, shared by clones
-/// of this handle.
+/// An opened device: a logical device with a compute queue and, where the device has one, a
+/// queue beside it that copies (see the `stream` module for how work is ordered between them),
+/// shared by clones of this handle.
 ///
 /// Opening a device creates no allocation of note (a few MiB of driver state,
 /// where CUDA's context takes a few hundred); buffers, streams and pipelines
@@ -425,11 +439,35 @@ impl Device {
         let sync = physical.internally_synchronized;
         let queue_flags =
             if sync { INTERNALLY_SYNCHRONIZED_QUEUE } else { vk::DeviceQueueCreateFlags::empty() };
-        let priorities = [1.0f32];
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .flags(queue_flags)
-            .queue_family_index(physical.queue_family)
-            .queue_priorities(&priorities)];
+        //
+        // The compute queue, and beside it the copy queue where the device has one: a queue of
+        // a family of its own, or the second queue of the compute family.
+        let priorities = [1.0f32, 1.0];
+        let transfer = physical.info.transfer_queue;
+        let queue_infos: Vec<vk::DeviceQueueCreateInfo> = match transfer {
+            Some(t) if t.dedicated => vec![
+                vk::DeviceQueueCreateInfo::default()
+                    .flags(queue_flags)
+                    .queue_family_index(physical.queue_family)
+                    .queue_priorities(&priorities[..1]),
+                vk::DeviceQueueCreateInfo::default()
+                    .flags(queue_flags)
+                    .queue_family_index(t.family)
+                    .queue_priorities(&priorities[1..]),
+            ],
+            Some(_) => vec![
+                vk::DeviceQueueCreateInfo::default()
+                    .flags(queue_flags)
+                    .queue_family_index(physical.queue_family)
+                    .queue_priorities(&priorities),
+            ],
+            None => vec![
+                vk::DeviceQueueCreateInfo::default()
+                    .flags(queue_flags)
+                    .queue_family_index(physical.queue_family)
+                    .queue_priorities(&priorities[..1]),
+            ],
+        };
         // The quantized weight kernels' needs are switched on where the device has
         // them; a device without them still runs everything else.
         let quantized = physical.quantized_unsupported.is_none();
@@ -514,7 +552,7 @@ impl Device {
             extensions.push(name.as_ptr());
         }
         let info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queues)
+            .queue_create_infos(&queue_infos)
             .enabled_extension_names(&extensions)
             .push_next(&mut features);
         // SAFETY: the physical device belongs to the live instance, and every
@@ -535,13 +573,23 @@ impl Device {
                 return Err(Error::vk("vkCreatePipelineLayout", code));
             }
         };
-        let queue_info = vk::DeviceQueueInfo2::default()
-            .flags(queue_flags)
-            .queue_family_index(physical.queue_family)
-            .queue_index(0);
-        // SAFETY: the family was requested with one queue, and these flags, just above.
-        let queue = unsafe { raw.get_device_queue2(&queue_info) };
-        let locks = LockPolicy::of(physical.info.vendor_id, sync, 1);
+        let fetch = |family: u32, index: u32| {
+            let info = vk::DeviceQueueInfo2::default()
+                .flags(queue_flags)
+                .queue_family_index(family)
+                .queue_index(index);
+            // SAFETY: the family was requested with this index and these flags just above.
+            unsafe { raw.get_device_queue2(&info) }
+        };
+        let queue_count = 1 + usize::from(transfer.is_some());
+        let locks = LockPolicy::of(physical.info.vendor_id, sync, queue_count);
+        let make = |family: u32, index: u32| Queue {
+            raw: fetch(family, index),
+            family,
+            lock: locks.per_queue.then(|| Mutex::new(())),
+        };
+        let queue = make(physical.queue_family, 0);
+        let transfer = transfer.map(|t| make(t.family, t.index));
         let pipeline_stats = pipeline_stats
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance.raw, &raw));
         let memory_fd = listed(ash::khr::external_memory_fd::NAME)
@@ -557,7 +605,8 @@ impl Device {
             instance,
             physical,
             raw,
-            queue: Queue { raw: queue, lock: locks.per_queue.then(|| Mutex::new(())) },
+            queue,
+            copy_queue: transfer,
             device_lock: locks.device_wide.then(|| Mutex::new(())),
             wait,
             layout,
@@ -581,10 +630,32 @@ impl Device {
             pipeline_ns: AtomicU64::new(0),
             slowest: Mutex::new(Vec::new()),
         }));
+        // The copy queue takes one empty submission, so that a driver that lists a queue it
+        // cannot run is found now and by name, not by a hang in the first copy.
+        device.check_copy_queue()?;
         let mut open = lock(&OPEN);
         open.retain(|d| d.strong_count() > 0);
         open.push(Arc::downgrade(&device.0));
         Ok(device)
+    }
+
+    /// Submits an empty batch to the copy queue, where the device has one, and waits for it.
+    fn check_copy_queue(&self) -> Result<()> {
+        if self.0.copy_queue.is_none() {
+            return Ok(());
+        }
+        let raw = self.raw();
+        // SAFETY: the device is alive.
+        let fence = unsafe { raw.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .check("vkCreateFence")?;
+        let waited = self.submit(Role::Transfer, &[], &[], &[], fence).and_then(|()| {
+            // SAFETY: the fence was submitted just above and is alive.
+            unsafe { raw.wait_for_fences(&[fence], true, u64::MAX) }
+                .check_lost(self, "vkWaitForFences")
+        });
+        // SAFETY: the fence has signalled, or its submission failed: nothing waits on it.
+        unsafe { raw.destroy_fence(fence, None) };
+        waited
     }
 
     /// The devices of the process that are open now: page-locked host memory
@@ -658,6 +729,12 @@ impl Device {
     /// opened with the extension, and its submissions take no lock of the queue's.
     pub fn internally_synchronized(&self) -> bool {
         self.0.physical.internally_synchronized
+    }
+
+    /// The family of the compute queue and of the copy queue, where the device has one: the same
+    /// family where the copy queue is the compute family's second queue.
+    pub fn queue_families(&self) -> (u32, Option<u32>) {
+        (self.0.queue.family, self.0.copy_queue.as_ref().map(|queue| queue.family))
     }
 
     /// How submissions to the device's queues are locked, in words, for the log: whether the host
@@ -820,12 +897,24 @@ impl Device {
         self.0.allocated.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    /// Submits one batch to the device's queue. `waits` are timeline
+    /// The queue of `role`; an error where the device has no such queue.
+    pub(crate) fn queue(&self, role: Role) -> Result<&Queue> {
+        match role {
+            Role::Compute => Ok(&self.0.queue),
+            Role::Transfer => self.0.copy_queue.as_ref().ok_or_else(|| Error::Unsupported {
+                device: self.info().name.clone(),
+                reason: "it has no queue to copy on beside its compute queue".into(),
+            }),
+        }
+    }
+
+    /// Submits one batch to the queue of `role`. `waits` are timeline
     /// semaphore values the batch waits for before it starts; `signals` are
     /// timeline values the batch sets when it has finished (the stream's own
     /// first); `fence` is signalled too when it is not null.
     pub(crate) fn submit(
         &self,
+        role: Role,
         command_buffers: &[vk::CommandBuffer],
         waits: &[(vk::Semaphore, u64)],
         signals: &[(vk::Semaphore, u64)],
@@ -845,7 +934,7 @@ impl Device {
             .command_buffers(command_buffers)
             .signal_semaphores(&signal_semaphores)
             .push_next(&mut timeline);
-        let queue = &self.0.queue;
+        let queue = self.queue(role)?;
         let _device = self.0.device_lock.as_ref().map(lock);
         let _queue = queue.lock.as_ref().map(lock);
         // The host's time in the driver's submission, for the step profile: on RADV it grows

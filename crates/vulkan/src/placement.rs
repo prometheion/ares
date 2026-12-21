@@ -429,7 +429,11 @@ impl Device {
     /// destroyed for the question.
     fn memory_type_bits(&self, usage: vk::BufferUsageFlags) -> Option<u32> {
         let raw = self.raw();
-        let info = vk::BufferCreateInfo::default().size(4096).usage(usage);
+        let families = self.physical().sharing_families();
+        let info = crate::instance::shared_by(
+            vk::BufferCreateInfo::default().size(4096).usage(usage),
+            &families,
+        );
         // SAFETY: the device is alive and `info` is a valid description.
         let buffer = unsafe { raw.create_buffer(&info, None) }.ok()?;
         // SAFETY: the buffer was created just above, and is destroyed once, unused.
