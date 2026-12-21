@@ -3362,6 +3362,22 @@ fn start_window_files_on<D: GpuDevice>(
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
+    start_window_files_sized(devices, files, placement, (near, pass), window, None)
+}
+
+/// [`start_window_files_on`] with `slot_bytes` bytes of expert slots in VRAM per device when
+/// given: the experts that have no slot are in the RAM tier, and every miss is uploaded.
+fn start_window_files_sized<D: GpuDevice>(
+    devices: Vec<D>,
+    files: (&std::path::Path, &std::path::Path),
+    placement: Placement,
+    (near, pass): (Option<u32>, bool),
+    window: MtpWindow,
+    slot_bytes: Option<u64>,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(files.0).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
@@ -3369,6 +3385,11 @@ where
     if pass {
         opts.pass_rows = 512;
         // Every miss uploaded: the CPU's 8-bit rows move a made-up model's near ties.
+        opts.serve = Serve::Stream;
+    }
+    if slot_bytes.is_some() {
+        opts.slot_bytes = slot_bytes;
+        opts.reserve = None;
         opts.serve = Serve::Stream;
     }
     opts.part.near_pages = near;
@@ -4409,14 +4430,15 @@ fn flash_next_writes_with_drafts_what_it_writes_without() {
         let stats = model.take_store_stats().expect("the parts are open");
         runtime.shutdown();
         eprintln!(
-            "RES Flash-Next, {view}: {} and {} tokens; draft rows {}, accepted {}, rejected {}; the \
-         block made {} links in {} steps, {:.2} ms a link ({:.2} ms a step that drafts); \
-         verified per link {:?}, accepted {:?}; prefix cache: {} hits, {} rows replayed",
+            "RES Flash-Next, {view}: {} and {} tokens; draft rows {}, accepted {}, rejected {}, {} \
+         tree windows; the block made {} links in {} steps, {:.2} ms a link ({:.2} ms a step that \
+         drafts); verified per link {:?}, accepted {:?}; prefix cache: {} hits, {} rows replayed",
             plain.len(),
             plain_seeded.len(),
             counters.draft_rows,
             counters.drafts_accepted,
             counters.drafts_rejected,
+            counters.tree_windows,
             times.links,
             times.steps,
             times.chain_ms / times.links.max(1) as f64,
@@ -4425,6 +4447,16 @@ fn flash_next_writes_with_drafts_what_it_writes_without() {
             times.accepted,
             counters.prefix_hits,
             counters.replay_rows,
+        );
+        eprintln!(
+            "RES Flash-Next, {view}: the store counted {} picks, {} hits, {} misses from RAM and \
+             {} from the file, {} guesses read, {} uploads",
+            stats.picks,
+            stats.hits,
+            stats.miss_from_ram,
+            stats.miss_from_disk,
+            stats.guess_reads,
+            stats.uploads,
         );
         assert_eq!(stats.cpu_experts, 0, "the CPU computed experts: {stats:?}");
         assert_eq!(plain[..4], FLASH_CONTINUATION, "the reference's first tokens");
@@ -4777,17 +4809,33 @@ fn tree_files(seed: u64) -> (PathBuf, PathBuf) {
     (gguf, draft)
 }
 
+/// The bytes of expert slots per device of the model of [`tree_files`] that leave some of its
+/// experts without a slot in VRAM: a step of 8 rows needs at least 32 slots in a layer of 48
+/// experts (a miss is uploaded into a slot), which is 4 MiB of this model's.
+const TREE_SLOT_BYTES: u64 = 5 << 20;
+
 /// A mixture's own MTP block drafts best-first trees from the sampler's candidates (no tree of
 /// the test's): they change no token of a greedy answer, a tree segment runs, and its accepted
 /// path is carried into the next step. `runtime` is over [`tree_files`]; shuts it down.
 fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<B>, what: &str) {
     warm(model);
+    mtp_tree_answers(runtime, model, what);
+}
+
+/// [`mtp_tree_answers_unchanged`] for a model whose tiers are filled as they are (its experts
+/// may lack a slot in VRAM): what the store counted over the answers with trees.
+fn mtp_tree_answers<B: MixtureGpu>(
+    runtime: Runtime,
+    model: &Qwen4Exp<B>,
+    what: &str,
+) -> ares_runtime::expert_store::StoreStats {
     let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
     runtime.measure_drafts(Some((DrafterKind::Mtp, 3)));
     let drafted: Vec<Vec<u32>> =
         prompts.iter().zip(51..).map(|(p, id)| ask(&runtime, id, p, 18)).collect();
     let counters = runtime.snapshot().expect("the runtime is running").counters;
+    let stats = model.take_store_stats().expect("the parts are open");
     runtime.measure_drafts(None);
     let plain: Vec<Vec<u32>> = prompts
         .iter()
@@ -4806,6 +4854,7 @@ fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<
     assert!(counters.tree_windows > 0, "no MTP tree segment ran ({what})");
     assert_eq!(drafted, plain, "an MTP tree changed a greedy answer ({what})");
     assert!(tested[0] > 0 && accepted[0] > 0, "the MTP tree drafted nothing ({what}): {tested:?}");
+    stats
 }
 
 /// A mixture's draft trees verify on CUDA through its MTP block, with no tree of the test's.
@@ -4840,6 +4889,43 @@ fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
         MtpWindow::default(),
     );
     mtp_tree_answers_unchanged(runtime, &model, "on Vulkan");
+}
+
+/// A mixture's draft trees verify with experts that have no slot in VRAM, as a Flash-Next
+/// server serves (its experts live in the tiers of VRAM, RAM and the SSD): some experts have no
+/// slot, a tree's rows pick experts that only the RAM tier or the file holds, every miss is
+/// uploaded (the CPU's arithmetic is not the device's), and the drafts change no token of a
+/// greedy answer. The trees' read ahead (`draft_ahead`) runs with them.
+#[test]
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_with_experts_beyond_vram() {
+    if !enabled() {
+        return;
+    }
+    let (gguf, draft) = tree_files(45);
+    let (runtime, model) = start_window_files_sized(
+        open_devices(Placement::One),
+        (&gguf, &draft),
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+        Some(TREE_SLOT_BYTES),
+    );
+    assert!(!fill_every_slot(&model), "every expert has a slot: the test would prove nothing");
+    let (vram_slots, ram_slots, _) = model.expert_slots().expect("the parts are open");
+    let stats = mtp_tree_answers(runtime, &model, "with experts beyond VRAM");
+    eprintln!(
+        "RES experts beyond VRAM: {vram_slots} slots in VRAM and {ram_slots} in RAM; {} picks, {} \
+         hits, {} misses from RAM and {} from the file, {} guesses read, {} uploads",
+        stats.picks,
+        stats.hits,
+        stats.miss_from_ram,
+        stats.miss_from_disk,
+        stats.guess_reads,
+        stats.uploads,
+    );
+    assert!(stats.picks > stats.hits, "no expert was missed: {stats:?}");
+    assert!(stats.uploads > 0, "no miss was uploaded: {stats:?}");
+    assert_eq!(stats.cpu_experts, 0, "the CPU computed experts: {stats:?}");
 }
 
 /// What a test replaces in the model's draft-tree output, and what the last
