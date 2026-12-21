@@ -419,6 +419,9 @@ impl<B: MixtureGpu> std::fmt::Debug for MicroPlan<B> {
 /// A pass on a part, between its first micro-batch and its end.
 pub(super) struct State<B: MixtureGpu = Cuda> {
     at: PassAt,
+    /// The chunks of the group the pass runs now (by layers, the chunks handed over as one
+    /// piece; all chunks otherwise).
+    group: Range<usize>,
     /// The most rows of a micro-batch of the pass: what its scratch is laid out for.
     rows: u32,
     /// Per micro-batch: its chunk, its first row in the chunk and its rows.
@@ -532,8 +535,10 @@ impl<B: MixtureGpu> Part<B> {
             None => return Err(invalid("a pass on a part that was not prepared for passes")),
         };
         let tiles = vec![0; at.chunks.len()];
+        let group = 0..at.chunks.len();
         self.pass = Some(State {
             at,
+            group,
             rows: widest,
             pending: vec![None; placed.len()],
             starts: micro.iter().map(|&(first, _)| first).collect(),
@@ -562,6 +567,7 @@ impl<B: MixtureGpu> Part<B> {
             state.pending.fill(None);
             state.micro.clear();
             state.at.chunks.clear();
+            state.group = 0..0;
             state.at.far_stage = None;
             state.active = false;
             state.staged = None;
@@ -644,6 +650,24 @@ impl<B: MixtureGpu> Part<B> {
             state.active = true;
         }
         self.pending = None;
+        Ok(())
+    }
+
+    /// Sets the group of chunks this part runs now (`pass_round`, `pass_outputs`,
+    /// `pass_rows` and `pass_record_to_host` work on its chunks and rows). A new group starts
+    /// the copy of the far slots from its first micro-batch again.
+    pub fn pass_group(&mut self, group: Range<usize>) -> Result<(), ModelError> {
+        let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
+        if group.is_empty() || group.end > state.at.chunks.len() {
+            return Err(invalid(format!(
+                "a group of chunks {group:?} of a pass of {}",
+                state.at.chunks.len()
+            )));
+        }
+        if state.group != group {
+            state.group = group;
+            state.staged = None;
+        }
         Ok(())
     }
 
@@ -959,20 +983,32 @@ impl<B: MixtureGpu> Part<B> {
         Some((c.record, row0, c.rows))
     }
 
-    /// In a pass, while a micro-batch runs: its first row among the pass's rows, and the
-    /// pass's rows.
-    pub(super) fn pass_rows(&self) -> Option<(u32, u32)> {
+    /// In a pass, while a micro-batch runs: its first row among the running group's rows,
+    /// the group's rows, and the rows of the whole pass.
+    pub(super) fn pass_rows(&self) -> Option<(u32, u32, u32)> {
         let state = self.pass.as_ref()?;
         let (chunk, row0, _) = state.micro[state.running?];
-        let all = state.at.chunks.iter().map(|c| c.rows).sum();
-        Some((state.at.chunks[chunk].first + row0, all))
+        let chunks = &state.at.chunks[state.group.clone()];
+        let group_first = state.at.chunks[state.group.start].first;
+        let all = chunks.iter().map(|c| c.rows).sum();
+        let pass_rows = state.at.chunks.iter().map(|c| c.rows).sum();
+        Some((state.at.chunks[chunk].first + row0 - group_first, all, pass_rows))
     }
 
-    /// While a pass runs: where the outputs of its rows lie, per chunk its first row among
-    /// the pass's, its rows and its output.
+    /// While a pass runs: where the outputs of the running group's rows lie, per chunk its
+    /// first row among the group's, its rows and its output.
     pub(super) fn pass_outputs(&self) -> Option<Vec<(u32, u32, DevicePtr)>> {
         let state = self.pass.as_ref().filter(|p| p.active)?;
-        Some(state.at.chunks.iter().map(|c| (c.first, c.rows, c.out)).collect())
+        if state.group.is_empty() || state.group.end > state.at.chunks.len() {
+            return None;
+        }
+        let group_first = state.at.chunks[state.group.start].first;
+        Some(
+            state.at.chunks[state.group.clone()]
+                .iter()
+                .map(|c| (c.first - group_first, c.rows, c.out))
+                .collect(),
+        )
     }
 
     /// In a pass: copies the experts' f16 input of the running micro-batch's `rows` rows,
@@ -1024,14 +1060,20 @@ impl<B: MixtureGpu> Part<B> {
         let shape = self.w.layers[i].moe.shape;
         let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
+        if state.group.is_empty() || state.group.end > state.at.chunks.len() {
+            return Err(invalid("a pass has no group of chunks to run"));
+        }
         let k_picks = shape.top_k as usize;
-        let rows: usize = state.at.chunks.iter().map(|c| c.rows as usize).sum();
+        let group_first = state.at.chunks[state.group.start].first;
+        let rows: usize =
+            state.at.chunks[state.group.clone()].iter().map(|c| c.rows as usize).sum();
         if let Some(record) = record.filter(|_| first) {
             if record.len() < 16 + 8 * k_picks * rows {
                 return Err(invalid("the picks of a pass are short"));
             }
-            for c in &state.at.chunks {
-                let (at, n) = (c.first as usize * k_picks * 4, c.rows as usize * k_picks * 4);
+            for c in &state.at.chunks[state.group.clone()] {
+                let first = (c.first - group_first) as usize;
+                let (at, n) = (first * k_picks * 4, c.rows as usize * k_picks * 4);
                 // SAFETY: the chunk's record holds its rows' ids and weights after its header;
                 // the host's record stays unchanged until this layer is done.
                 unsafe {
@@ -1044,7 +1086,9 @@ impl<B: MixtureGpu> Part<B> {
                 }
             }
         }
-        for (k, c) in state.at.chunks.iter().enumerate() {
+        for (k, c) in
+            state.at.chunks.iter().enumerate().skip(state.group.start).take(state.group.len())
+        {
             if first {
                 state.tiles[k] = B::ExpertRowKernels::tile_for(&shape, c.rows);
             }
@@ -1099,12 +1143,17 @@ impl<B: MixtureGpu> Part<B> {
         copied: &B::Event,
     ) -> Result<(), ModelError> {
         let state = self.pass.as_ref().ok_or_else(|| invalid("no pass is open"))?;
+        if state.group.is_empty() || state.group.end > state.at.chunks.len() {
+            return Err(invalid("a pass has no group of chunks to copy"));
+        }
         let k = self.w.layers[i].moe.shape.top_k as u64;
-        let rows: u64 = state.at.chunks.iter().map(|c| u64::from(c.rows)).sum();
+        let group_first = state.at.chunks[state.group.start].first;
+        let rows: u64 =
+            state.at.chunks[state.group.clone()].iter().map(|c| u64::from(c.rows)).sum();
         let side = &self.side;
         side.wait_event(&self.routed[i])?;
-        for c in &state.at.chunks {
-            let (first, n) = (u64::from(c.first), u64::from(c.rows));
+        for c in &state.at.chunks[state.group.clone()] {
+            let (first, n) = (u64::from(c.first - group_first), u64::from(c.rows));
             // SAFETY: the caller's guarantee; the chunk's record holds its ids after its
             // header and their weights after them.
             unsafe {

@@ -8,7 +8,8 @@
 //! Every placement is run: the layers
 //! on one device, a range of layers on each of two, and both devices on every
 //! layer. The model's vocabulary is a placeholder, so the tests give prompts
-//! as the text `t5 t9 ...` and read the answers back the same way.
+//! as the text `t5 t9 ...` and read the answers back the same way. `ARES_TEST_DEVICES` (two or
+//! more numbers, `0,1,0` for three parts on two cards) names the cards of the split by layers.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -24,6 +25,7 @@ use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
+use ares_model::qwen4exp::device::{HandOver, StageReport};
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -127,9 +129,43 @@ fn placements() -> Vec<Placement> {
     all
 }
 
+/// The cards a split by layers runs on: the ones `ARES_TEST_DEVICES` names when it names two or
+/// more (`0,1,0` for three parts on two cards, one of them twice), else `0,1`.
+fn layer_cards() -> Vec<u32> {
+    let named: Vec<u32> = std::env::var("ARES_TEST_DEVICES")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| d.trim().parse().expect("ARES_TEST_DEVICES: a list of numbers"))
+        .collect();
+    if named.len() >= 2 { named } else { vec![0, 1] }
+}
+
 fn open_devices(placement: Placement) -> Vec<Device> {
-    let count = if placement == Placement::One { 1 } else { 2 };
-    (0..count).map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
+    let cards = match placement {
+        Placement::One => vec![0],
+        Placement::Layers => layer_cards(),
+        Placement::Shared => vec![0, 1],
+    };
+    cards.into_iter().map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
+}
+
+thread_local! {
+    /// How the passes of the models this test thread opens are handed over from device to device
+    /// ([`handing_as`]).
+    static HANDING: std::cell::Cell<HandOver> = const { std::cell::Cell::new(HandOver::Groups) };
+}
+
+/// Sets how the passes of the models this thread opens are handed over until the guard drops: the
+/// tests of a pass on a split by layers run in groups and read whole.
+fn handing_as(handing: HandOver) -> impl Drop {
+    struct Restore(HandOver);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HANDING.set(self.0);
+        }
+    }
+    Restore(HANDING.replace(handing))
 }
 
 fn options(
@@ -161,10 +197,17 @@ fn options(
             },
             _ => Spread::Layers,
         },
-        bounds: (placement == Placement::Layers).then(|| vec![0, n_layer / 2, n_layer]),
+        bounds: (placement == Placement::Layers).then(|| {
+            let parts = layer_cards().len();
+            (0..=parts).map(|p| p * n_layer / parts).collect()
+        }),
         // Every expert has a slot: none is to be evicted between steps.
         reserve: Some(0),
         cpu_workers: Some(2),
+        // The tests of a pass are of the pass in groups unless they say otherwise
+        // ([`handing_as`]): the choice of the hand-over would not take it for the first pass of
+        // a model. The tests of the choice itself ask for it ([`start_serving_handing`]).
+        hand_over: HANDING.get(),
         ..ModelOptions::default()
     }
 }
@@ -1623,6 +1666,206 @@ fn a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block() {
     }
 }
 
+/// A prompt read layer by layer on a split by layers is handed from device to device group by
+/// group or read whole as the costs say, and as the options say where they say. The first pass
+/// has measured nothing and reads whole, and says so; the next is decided by what the parts
+/// measured of it (what their layers take, and what they waited for their experts). The options
+/// force either way. Each way answers as the reference does, and the choice says what it rests
+/// on.
+#[test]
+fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let (prompt, other) = (prompt(400, 5), prompt(400, 7));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let start = |handing, slot_bytes| {
+        let config = RuntimeConfig::default();
+        start_serving_handing(
+            &path,
+            Placement::Layers,
+            16,
+            512,
+            16,
+            Serve::Measured,
+            slot_bytes,
+            config,
+            None,
+            handing,
+        )
+    };
+    // With slots for every expert and with small slots (most experts beyond VRAM).
+    for slot_bytes in [None, Some(16 << 20)] {
+        let (runtime, model) = start(HandOver::Measured, slot_bytes);
+        assert_eq!(model.pass_hand_over(), None, "{slot_bytes:?}: chosen before a pass");
+        let first = ask(&runtime, 1, &prompt, 16);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER {slot_bytes:?}, first pass: groups {groups}: {why}");
+        assert!(!groups && why.contains("has not run a pass read whole yet"), "{groups} {why}");
+        // What the layers took and waited for is measured now: the next pass is decided by the
+        // numbers.
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+        let _ = ask(&runtime, 2, &other, 4);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER {slot_bytes:?}, second pass: groups {groups}: {why}");
+        runtime.shutdown();
+        assert!(
+            why.contains("device 0") && why.contains("wait"),
+            "{slot_bytes:?}: the second pass is decided by the parts' numbers: {why}"
+        );
+        assert_near_the_reference_after_drift(&format!("{slot_bytes:?}"), &path, &prompt, &first);
+    }
+
+    // The options force either way.
+    for (handing, want) in [(HandOver::Groups, true), (HandOver::Whole, false)] {
+        let (runtime, model) = start(handing, Some(16 << 20));
+        let passed = ask(&runtime, 1, &prompt, 16);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!((groups, why.as_str()), (want, "set by the options"));
+        // What a part waited for experts is kept for the pass read whole and for the groups of a
+        // pass handed over apart: the groups bring the experts again.
+        assert!(
+            costs.iter().all(|c| {
+                c.own.is_some() && c.whole_wait.is_some() == !want && c.group_wait.is_some() == want
+            }),
+            "{costs:?}"
+        );
+        assert_near_the_reference_after_drift(&format!("{handing:?}"), &path, &prompt, &passed);
+    }
+}
+
+/// A pass in micro-batches wider than the parts' own scratch (#409) has chunks of sixteen of
+/// them, so a prompt of 480 rows in micro-batches of 24 is two chunks (384 and 96 rows) and a
+/// pass of two groups, as one of the own rows' micro-batches is. The first pass of the model
+/// is read whole and measured, the next is decided by what the parts measured of it, and the
+/// options force either way; each answers as the reference does, and the loan is back at the
+/// end. The measurement counts the groups of a quarter of that chunk or more, not of the own
+/// rows'.
+#[test]
+fn a_pass_in_lent_micro_batches_is_handed_over_as_the_costs_and_the_options_say() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let one_chunk = prompt(340, 5);
+    let (prompt, other) = (prompt(480, 7), prompt(480, 9));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 24);
+    {
+        // 340 rows are two chunks of micro-batches of the own 16 rows (256 and 84) but one of
+        // the lent 24 (up to 384): no group to hand over, so no choice; the layers are measured.
+        let _mode = handing_as(HandOver::Measured);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        let _ = ask(&runtime, 1, &one_chunk, 4);
+        let chose = model.pass_hand_over();
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!(chose, None, "a pass of one chunk at the lent width chose a hand-over");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+    }
+    {
+        let _mode = handing_as(HandOver::Measured);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "no lent micro-batches");
+        let first = ask(&runtime, 1, &prompt, 8);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER LENT, first pass: groups {groups}: {why}");
+        assert!(!groups && why.contains("has not run a pass read whole yet"), "{groups} {why}");
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+        let _ = ask(&runtime, 2, &other, 4);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER LENT, second pass: groups {groups}: {why}");
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert!(
+            why.contains("device 0") && why.contains("wait"),
+            "the second pass is decided by the parts' numbers: {why}"
+        );
+        assert!(!held, "the loan did not go back");
+        assert_near_the_reference_after_drift("lent, measured", &path, &prompt, &first);
+    }
+    for (handing, want) in [(HandOver::Groups, true), (HandOver::Whole, false)] {
+        let _mode = handing_as(handing);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        let passed = ask(&runtime, 1, &prompt, 8);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!((groups, why.as_str()), (want, "set by the options"));
+        assert!(
+            costs.iter().all(|c| {
+                c.own.is_some() && c.whole_wait.is_some() == !want && c.group_wait.is_some() == want
+            }),
+            "{costs:?}"
+        );
+        assert!(!held, "{handing:?}: the loan did not go back");
+        assert_near_the_reference_after_drift(
+            &format!("lent, {handing:?}"),
+            &path,
+            &prompt,
+            &passed,
+        );
+    }
+}
+
+/// A prompt read layer by layer measures what the layers of each part take (`hand_over.rs`), per
+/// row, without a wait for experts, and what its layers waited for their experts in a pass read
+/// whole: the numbers the choice of the hand-over from one part to the next rests on. Nothing is
+/// measured before a pass, and a tensor split (both devices on every layer, which hands nothing
+/// over) measures nothing.
+#[test]
+fn a_pass_measures_what_the_layers_of_each_part_take() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    for placement in placements() {
+        let measured = HandOver::Measured;
+        let (runtime, model) = start_serving_handing(
+            &path,
+            placement,
+            16,
+            512,
+            16,
+            Serve::Measured,
+            None,
+            RuntimeConfig::default(),
+            None,
+            measured,
+        );
+        let before = model.pass_stage_costs().expect("the parts are open");
+        assert!(
+            before.iter().all(|c| *c == StageReport::default()),
+            "{placement:?}: measured before a pass"
+        );
+        let _ = ask(&runtime, 1, &prompt, 4);
+        let after = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!("STAGE {placement:?}: {after:?}");
+        for (part, report) in after.iter().enumerate() {
+            let StageReport { own, whole_wait: wait, group_wait: group } = report;
+            match placement {
+                Placement::Shared => {
+                    assert_eq!((*own, *wait), (None, None), "part {part} hands nothing over");
+                    assert_eq!(*group, None, "part {part} hands nothing over");
+                }
+                _ => {
+                    assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}");
+                    assert!(wait.is_some(), "{placement:?}: part {part} read whole: {wait:?}");
+                    assert!(group.is_none(), "{placement:?}: part {part} read whole: {group:?}");
+                }
+            }
+        }
+    }
+}
+
 /// A prompt read layer by layer (a pass) with the K and V of the pages beyond the first in
 /// page-locked host memory (`blocks/far.rs`): every micro-batch's attention reads a copy of
 /// the layer's far slots in the pass's loan, which it brings up to date behind its own append
@@ -1630,8 +1873,7 @@ fn a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block() {
 /// every page in VRAM does, in micro-batches of one chunk and of several, in every placement;
 /// asked again, the prompt comes from the cache and its last rows, a step of their own, read
 /// the far pool in place.
-#[test]
-fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
+fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy_as_set() {
     if !enabled() {
         return;
     }
@@ -1670,6 +1912,17 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
                 again,
             );
         }
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy_as_set();
     }
 }
 
@@ -2157,8 +2410,7 @@ fn a_prompt_with_an_image_read_layer_by_layer_gives_the_reference_answer() {
 /// before that prompt's: the pass pauses between two micro-batches when the engine is asked
 /// something, the new request's prompt runs, and the pass goes on where it stopped. Both
 /// answer as they do alone.
-#[test]
-fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt_as_set() {
     if !enabled() {
         return;
     }
@@ -2204,6 +2456,17 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
         assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_request_cuts_in_between_the_pieces_of_a_long_prompt_as_set();
     }
 }
 
@@ -2338,6 +2601,61 @@ fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
     };
     let said = refused.to_string();
     assert!(said.contains("layer by layer") && said.contains("512"), "{said}");
+}
+
+/// A pause of a pass split by layers while the device before waits in `await_room` leaves
+/// no parcel of the pass in the link: the last part takes the parcels already sent into its
+/// chunks before it pauses, the short request that cuts in reads its own rows, and the pass
+/// goes on from where it stopped. Both answers are as they are alone. (Before the parcels
+/// were drained, the short request's first step on the last part read the pass's parcel as
+/// its residual and answered with wrong tokens.)
+#[test]
+fn a_pause_with_parcels_in_the_link_keeps_them_for_the_pass() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let long = prompt(480, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let short_reference = reference_answer_at(&path, &short, 8);
+    let long_reference = reference_answer_at(&path, &long, 8);
+    let (runtime, _) = start_passing(&path, Placement::Layers, 16, 512, 16);
+    let long_alone = ask(&runtime, 1, &long, 8);
+    let short_alone = ask(&runtime, 2, &short, 8);
+    runtime.shutdown();
+    let (runtime, model) = start_serving_with_lag(
+        &path,
+        Placement::Layers,
+        16,
+        512,
+        16,
+        Serve::Measured,
+        None,
+        RuntimeConfig { warm_up: false, ..RuntimeConfig::default() },
+        Some(WorkerLag::LayersAwaitAsk),
+    );
+    let long_rx = submit(&runtime, 3, &long, 8);
+    // The long prompt's pass has begun and the last part is held after its first
+    // micro-batch; the short request then asks the pass to pause while the device before
+    // fills the link with the next group's parcels.
+    let waited = std::time::Instant::now();
+    while model.layers_lag_at() != Some(true) {
+        assert!(waited.elapsed() < Duration::from_secs(60), "the last part never reached its hold");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let short_rx = submit(&runtime, 4, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+    runtime.shutdown();
+    eprintln!(
+        "PAUSE LINK Layers: {paused} steps paused; short {short_got:?} (alone {short_alone:?}, \
+         reference {short_reference:?}); long {long_got:?} (alone {long_alone:?}, reference \
+         {long_reference:?})"
+    );
+    assert!(paused >= 1, "the long prompt's pass never paused");
+    assert_near_the_reference("Layers, short", &path, &short, &short_got);
+    assert_near_the_reference("Layers, long", &path, &long, &long_got);
 }
 
 /// A request that cuts in between the pieces of a long prompt whose K and V lie in host
@@ -2883,8 +3201,7 @@ fn start_passing(
 /// inside it, layer by layer as it goes past them, and is not cut there: a later prompt that
 /// shares the first part resumes from such a checkpoint and answers as the reference does, in
 /// every placement.
-#[test]
-fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
+fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it_as_set() {
     if !enabled() {
         return;
     }
@@ -2927,6 +3244,17 @@ fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
         assert!(saved.checkpoints_saved >= 2, "{placement:?}: no checkpoint inside the pass");
         assert!(counters.checkpoints_restored >= 1, "{placement:?}: nothing was restored");
         assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &later, &again);
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it_as_set();
     }
 }
 
@@ -3073,12 +3401,51 @@ fn start_serving_with(
     slot_bytes: Option<u64>,
     config: RuntimeConfig,
 ) -> (Runtime, Arc<Qwen4Exp>) {
+    start_serving_with_lag(path, placement, pages, pass_rows, own, serve, slot_bytes, config, None)
+}
+
+/// [`start_serving_with`] whose test holds a part back with `lag` ([`WorkerLag`]).
+#[allow(clippy::too_many_arguments)]
+fn start_serving_with_lag(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let handing = HANDING.get();
+    start_serving_handing(
+        path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
+    )
+}
+
+/// [`start_serving_with_lag`] whose passes are handed over from device to device as `handing`
+/// says.
+#[allow(clippy::too_many_arguments)]
+fn start_serving_handing(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+    handing: HandOver,
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, own);
     opts.pass_rows = pass_rows;
     opts.serve = serve;
+    opts.worker_lag = lag;
+    opts.hand_over = handing;
     if slot_bytes.is_some() {
         opts.slot_bytes = slot_bytes;
         opts.reserve = None;

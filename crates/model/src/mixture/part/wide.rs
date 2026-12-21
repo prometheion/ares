@@ -573,12 +573,12 @@ impl<B: MixtureGpu> Part<B> {
     unsafe fn copy_cpu_act(&mut self, stream: &B::Stream, rows: u32) -> Result<(), ModelError> {
         let m = self.at(self.f.s.m);
         let n = self.n as usize;
-        // A micro-batch of a pass copies its rows where they are among the pass's, whose
-        // experts the CPU takes part in when the pass has few enough rows.
-        let (first, all) = self.pass_rows().unwrap_or((0, rows));
+        // A micro-batch of a pass copies its rows where they are among the running group's,
+        // whose experts the CPU takes part in when the whole pass has few enough rows.
+        let (first, all, pass_rows) = self.pass_rows().unwrap_or((0, rows, rows));
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         wide.act_pending = false;
-        if all > wide.cpu_rows {
+        if pass_rows > wide.cpu_rows {
             return Ok(());
         }
         wide.act_ready.record(stream)?;

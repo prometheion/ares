@@ -824,6 +824,17 @@ impl<B: MixtureGpu> Feed<B> {
         &self.layout
     }
 
+    /// The layers of the model that part `index` runs, when each part holds a range of
+    /// layers.
+    pub(super) fn part_layers(&self, index: usize) -> std::ops::Range<usize> {
+        let end = self
+            .firsts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.layout.model_layers().len() / self.layout.per_layer.max(1));
+        self.firsts[index]..end
+    }
+
     /// The layers of every part whose route records the store has.
     pub(super) fn followed(&self) -> &[usize] {
         &self.followed

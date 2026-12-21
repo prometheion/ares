@@ -469,3 +469,170 @@ least), prompts +23.2 %, short answers +29.0 %". It kept the verdict (`CUDA1`) b
 files; the next load read it and put the drafter on the 3060 at once (ready in 25 s). The first
 measurement beside the head is the load's first, with the drive's cache cold, which is why both
 are asked of the drafter there.
+
+## A layer split's pass hands chunks over group by group (#412, measured 2026-12-19)
+
+*Measured* on Qwen4-35B-A3B (Swift Q6_K, MTP Q8_0, q8 K/V, f16 keys, context 524288, parallel 4,
+a fresh prompt cache a session), production preset settings, with the RTX 4070 (PCIe 4.0 x16)
+and the RTX 3060 (PCIe 3.0 x4), release builds of `main` `3e13d762` (base) and
+`model/pass-overlap` (this branch), two rounds alternating, load average 1 to 7. Each long
+prompt session reads fresh 8K, 16K and 32K prompts and then six requests of 300 tokens; prompt
+times are tokens a second of the 8K, 16K and 32K prompts, decode is the mean of the three first
+and three second asks.
+
+| Layer split | Bounds | Slots | Prompt 8K | 16K | 32K (tok/s) | Decode, first / second (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| main, measured at load | 0/36/40 | 4300 | 1605-1630 | 2197-2203 | 2182-2189 | 60-65 / 87-94 |
+| branch, measured at load | 0/36/40 | 4300 | 1631-1657 | 2346-2351 | 2380-2384 | 61-64 / 83-88 |
+| main, `--shares 0.5,0.5` | 0/20/40 | 7380-7400 | 1275-1283 | 1538-1539 | 1534-1541 | 62-64 / 82-84 |
+| branch, `--shares 0.5,0.5` | 0/20/40 | 7400 | 1278-1299 | 1692-1696 | 1718-1726 | 62-65 / 80-88 |
+
+- Decode varies with the drafts accepted from run to run (58.5-66.9 % across these sessions): over
+  all six decode requests of a 0/36/40 session main averaged 75.8-77.7 tok/s (65.0 % accepted over
+  four rounds) and the branch 71.6 and 76.0 tok/s (58.5 and 66.0 % accepted); on 0/20/40 main
+  averaged 72.1-73.7 and the branch 71.2-76.3. First asks match (61.9 against 62.2 tok/s on
+  0/36/40); the table's lower second-ask column is the branch run with 58.5 % accepted.
+- The 8K prompt is 8075 tokens, one 8192-row chunk, so it has one group and does not overlap;
+  its time is unchanged (the spread is the cold first prompt). Splitting its single chunk in two
+  was slower in every split tried (1150-1217 against 1342-1630 tok/s), because every layer's
+  experts are brought twice for its two groups; one chunk stays one group.
+- On the 0/36/40 split the overlap reads 16K and 32K 7 and 9 % faster, with 8K and decode within
+  the spread. On the fixed 0/20/40 split it reads 16K and 32K 10 and 12 % faster.
+- The extra expert reads of the hand-over, per prompt on 0/36/40 (uploads, and the wait summed
+  over both device threads, whose waits overlap): 16K 6.44-6.50k to 10.15-10.26k uploads (+56 %),
+  wait 1.66 to 1.67-1.73 s; 32K 7.36-7.37k to 19.42-19.48k (+164 %), wait 3.05-3.07 to
+  3.56-3.59 s; 8K one chunk unchanged. On 0/20/40: 16K 2.87k to 4.32k (+50 %), wait 2.64 to
+  3.07 s; 32K 3.95k to 9.06k (+129 %), wait 4.86 to 6.66 s.
+- Hand-off group size, measured on the 0/26/40 split before the bounds trial was put back to
+  main's: with one 8192-row chunk a group, 16K read at 2216-2224 and 32K at 2521-2528 tok/s;
+  grouping two chunks (16384 rows a group) read 16K at 1771 (one group, no overlap) and 32K at
+  2202 tok/s, with 2.8k and 5.6k uploads against 4.0k and 7.8k. Halving the extra uploads does
+  not pay for the lost overlap; 8192 rows, one chunk a group, is kept.
+- *Agent turns, parallel calls.* `tools/parallel.py --scenarios agents` (two agent sessions at
+  once, a 16.6K-token system prompt and 16 tools, five turns each: a cold pair, each alone, a
+  warm pair, then prefix-cache probes) and `bench.py --suites agent` (three turns, four tools).
+  The first cold turn is 16.7K tokens (two chunks and overlaps); the following turns add only
+  5.8-6.2K tokens, one 8192-row chunk, and do not overlap.
+
+| Agents session | Cold pair wall / mean ttft / turn2 ttft (s) | Alone wall / turn2 ttft (s) | Warm pair wall / turn2 ttft (s) |
+| --- | --- | --- | --- |
+| main 0/36/40, two rounds | 35.4-41.1 / 3.77-3.79 / 6.65-6.89 | 21.0-27.2 / 3.08-5.71 | 16.1-18.9 / 5.24-5.34 |
+| branch 0/36/40, two runs | 32.5-34.2 / 3.60-3.65 / 6.41-6.42 | 20.1-22.6 / 3.07-3.10 | 17.7-21.0 / 5.05-5.22 |
+
+  `bench.py agent`'s 6179-new-token second turn read at 1983 tok/s (3.12 s) on main in the quiet
+  round and 1974-1815 tok/s (3.13-3.41 s) on the branch; the warm second ask 0.30-0.32 s. The
+  prefix-cache probes kept 138.4-138.9k of 140.4-141.3k tokens on both.
+- *Why the bounds trial was left as main's.* Plan item 6 of #412 changed the trial of the layer
+  bounds to keep the split whose longest device stage is shortest, which on this rig kept
+  0/26/40: 0/20/40 stages 383.9/164.5 ms, 0/26/40 108.1/118.6, 0/32/40 127.3/69.5, 0/36/40
+  144.1/36.2. With 0/26/40 the 16.7K and long prompts were faster, but the 6.2K agent turns,
+  which are one chunk and take the sum of the stages, fell to 1374-1403 tok/s (4.4-4.5 s), 29
+  to 42 % slower than 0/36/40, and the concurrent pair's mean ttft rose from 3.8 to 4.4 s. The
+  agent turns matter more, so the trial keeps main's whole wide step (0/36/40) and its timed
+  stage events and log line were removed.
+
+## The hand-over is chosen for each pass (#412, measured 2026-12-21)
+
+The group-by-group hand-over above was on for every pass. The review of #427 measured it on
+the same rig and model with `--ram 12G`, where the RAM tier cannot hold the experts that VRAM
+does not and the drive delivers the rest: there it was **8.9 % (16K) and 12.5 % (32K)
+slower** than `main` (1770 and 1756 tok/s against 1936 and 1932 at 16K; 1839 and 1825 against
+2095 and 2097 at 32K), with 60 % and 156 % more uploads, 1.7k and 3.6k drive misses against
+1.1k and 1.3k, and the expert wait summed over both devices 2.6 to 3.9 s at 16K and 3.8 to
+7.6 s at 32K. With `--ram 26G` (every expert in VRAM or RAM) it stayed 6.7 % and 9.5 % faster.
+A speed path on the default path that loses anywhere is against the rules, and the RAM tier
+is elastic, so the choice cannot be a constant of this rig.
+
+**What was built** (`runtime/hand_over.rs`, architecture: `flash-next-prompts.md`, "Overlap by
+layers"). Each pass decides when it takes its loan, for all parts at once. Each part keeps a
+decayed mean of what its layers take per row without their wait for experts, and, per layer, the
+last value of what the layer waited for experts with nothing else to run: in the last pass read
+whole, and in a group of the last pass in groups (not a mean: the tiers change from pass to
+pass, and the first pass after a load is the coldest). A pass in groups brings the layer's
+experts again for each group, so a group is taken to wait as the last pass in groups measured
+it, or, where a pass read whole came after it, as long as that whole pass did. The pass is timed
+both ways (each part's stage of all the rows in turn, against the parts' stages of the groups as
+a pipeline) and goes in groups only where that is shorter, so a RAM tier that shrinks turns the
+next pass to whole whichever way the last pass went. What is not measured (the first pass after
+a load) is read whole. The log says the choice and its numbers for every pass of two or more groups, for example at
+`--ram 12G`:
+
+```
+a pass of 32135 rows (4 groups) is read whole by each device in turn: 18.73 s in groups against
+15.03 s whole; device 0: 4569 ms a group of 8192 rows (8.9 us a row and layer), of which its
+layers wait 1944 ms for experts; device 1: 710 ms a group of 8192 rows (21.7 us a row and
+layer), of which its layers wait 0 ms for experts
+```
+
+**A first model, not kept.** The wait of a layer was first predicted from what the tiers hold:
+the experts a layer's rows missed, uploaded at the time the store timed and read at the
+drive's measured rate where no RAM slot held them, against the rounds that hide them. At
+`--ram 12G` it read whole as it should (13.3 against 9.7 s for the 32K pass), but at `--ram
+26G` it read whole too, where the groups are 9.5 % faster: it put the bring of a layer at 62
+to 68 ms against about 25 ms exposed. Experts in no RAM slot are not all stalling reads (many
+are read ahead or already on their way), and the experts outside the tiers are the coldest, so
+counts and rates overstate the wait. The measured wait of the last whole pass has none of
+these gaps, and the first model's code (the drive's rate and the store's residency counts
+that fed it) was dropped with it.
+
+**A B A B** (`main` `3e13d762` and this branch, release builds, the same sessions as above:
+fresh 8K, 16K and 32K prompts, then six requests of 300 tokens; one exclusive hold for each RAM
+size, so nothing else used the GPUs; the load average a session started at is given; tok/s of
+the prompt). The first round kept the waits as a decayed mean over about 33 passes and let a
+pass in groups measure nothing; the review of it found that the cold first pass then dragged the
+choice for many passes and that a machine that only got long prompts could never turn back to
+whole. The second round is the code above.
+
+| `--ram` | Round | Session | Load | 8K | 16K | 32K | Uploads 16K / 32K | Drive misses 16K / 32K | Wait 16K / 32K (s) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 26G | 1 | main | 1.5 | 1583 | 2206 | 2174 | 6480 / 7610 | 157 / 362 | 1.65 / 3.12 |
+| 26G | 1 | branch | 4.4 | 1672 | 2209 | **2382** | 6468 / 19569 | 191 / 860 | 1.66 / 3.58 |
+| 26G | 1 | main | 4.8 | 1661 | 2207 | 2177 | 6566 / 7675 | 178 / 364 | 1.66 / 3.12 |
+| 26G | 1 | branch | 6.2 | 1664 | 2209 | **2396** | 6511 / 19532 | 184 / 794 | 1.69 / 3.55 |
+| 26G | 2 | main | 6.6 | 1654 | 2210 | 2183 | 6477 / 7617 | 199 / 367 | 1.67 / 3.07 |
+| 26G | 2 | branch | 4.7 | 1546 | 2206 | **2366** | 6590 / 19467 | 196 / 802 | 1.68 / 3.71 |
+| 26G | 2 | main | 6.3 | 1550 | 2207 | 2180 | 6436 / 7613 | 190 / 377 | 1.64 / 3.15 |
+| 26G | 2 | branch | 5.9 | 1540 | 2203 | **2348** | 6395 / 19539 | 178 / 812 | 1.65 / 3.75 |
+| 12G | 1 | main | 1.5 | 1119 | 1915 | 2088 | 5970 / 7025 | 1093 / 1283 | 2.76 / 3.80 |
+| 12G | 1 | branch | 6.6 | 1142 | 1908 | 2093 | 5885 / 7151 | 1029 / 1305 | 2.74 / 3.83 |
+| 12G | 1 | main | 7.1 | 1084 | 1925 | 2068 | 6101 / 7059 | 1117 / 1310 | 2.77 / 3.92 |
+| 12G | 1 | branch | 8.2 | 1200 | 1990 | 2110 | 5649 / 6843 | 1045 / 1273 | 2.48 / 3.69 |
+| 12G | 2 | main | 2.0 | 1126 | 1784 | 2084 | 6014 / 7155 | 1049 / 1307 | 3.27 / 3.83 |
+| 12G | 2 | branch | 8.1 | 1213 | 1238 | 1831 | 5996 / 7045 | 1087 / 1319 | 7.72 / 6.05 |
+| 12G | 2 | main | 7.8 | 1199 | 1906 | 2089 | 5998 / 7070 | 1067 / 1311 | 2.76 / 3.80 |
+| 12G | 2 | branch | 7.8 | 1154 | 1947 | 2096 | 6024 / 6986 | 1106 / 1308 | 2.60 / 3.73 |
+| 12G | 3 | main | 3.9 | 1178 | 1898 | 1985 | 6014 / 7035 | 1071 / 1325 | 2.73 / 4.85 |
+| 12G | 3 | branch | 8.4 | 1170 | 1820 | 2001 | 5862 / 7018 | 1029 / 1301 | 3.00 / 4.51 |
+| 12G | 3 | main | 8.3 | 1087 | 1817 | 1969 | 5996 / 7097 | 1053 / 1349 | 3.02 / 4.75 |
+| 12G | 3 | branch | 9.0 | 1080 | 1770 | 1981 | 5964 / 7104 | 1062 / 1308 | 3.36 / 4.68 |
+
+- At `--ram 12G` the branch reads every pass whole (in all twelve choices of the three rounds:
+  16K 10.6 to 12.0 s in groups against 8.9 to 9.6 s whole by the model, 32K 14.4 to 33.4 s
+  against 14.0 to 18.7 s) and matches `main`: the means of the 16K prompt over the sessions
+  are 1874 (`main`, six) and 1887 tok/s (branch, five), of the 32K prompt 2047 and 2056. The
+  default-on hand-over read 1770 and 1756 tok/s at 16K and 1839 and 1825 at 32K. Uploads and
+  drive misses are `main`'s. One session of round 2 (branch, 16K 1238 and 32K 1831 tok/s) is
+  left out of those means: its expert wait was 7.7 and 6.1 s against 2.5 to 3.4 and 3.7 to 4.9
+  s in the others, at the drive misses of the others, so the drive was slow at that moment (the
+  host's other users); it read every pass whole as the others did. Round 3 repeated the hold
+  because of it. In round 3 the branch reads 16K 1820 and 1770 (`main` 1898 and 1817, the
+  spread of `main` is as wide) and 32K 2001 and 1981 (`main` 1985 and 1969).
+- At `--ram 26G` the 32K prompt is **7.6 to 10.1 % faster** than `main` in both rounds (round 2:
+  2366 and 2348 against 2183 and 2180 tok/s, +8.5 and +7.6 %) with the decode unchanged. The
+  choice for it rests on the 16K pass alone (device 0's layers waited 203 ms a stage; the
+  first round's mean made it 627 to 650 ms, half of it the cold 8K pass) and the model now
+  times the 32K pass at 11.8 s in groups against 13.3 s whole, 11 % apart, as the groups
+  measured. The 16K prompt reads whole and equals `main` (-0.1 and -0.2 %): the choice for it
+  rests on the 8K prompt before it, the first pass after the load, whose layers waited 1261 to
+  1315 ms for their experts while the tiers were still filling (8.5 to 8.6 s in groups against
+  7.9 to 8.0 s whole), so it gives up the 6.7 % the default-on version gained there. The
+  first pass after a load being the coldest is the cost of measuring instead of guessing; a
+  later long prompt chooses by the pass before it.
+- The waits of a pass in groups are kept, so a RAM tier that shrinks turns the next pass to
+  whole even where no pass has been read whole for a long time (unit test
+  `the_waits_of_a_pass_in_groups_turn_the_next_pass_to_whole`), and a rise of the wait after
+  many low ones does it at the next pass (`a_high_wait_after_many_low_ones_flips_the_choice_to_whole`).
+  Not measured on a machine whose RAM tier shrinks in the middle of a session.
+- The choice adds a few means a layer and nothing at load or unload, and no VRAM: the servers
+  were ready after 34.0 to 47.2 s at 26G and 33.0 to 43.1 s at 12G (62.1 s once), `main` and branch
+  alike.

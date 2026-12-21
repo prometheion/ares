@@ -61,6 +61,7 @@ use crate::qwen4exp::weights::{MtpWeights, Weights};
 use crate::qwen4exp::{Config, Error as FileError};
 
 mod device;
+mod hand_over;
 mod near;
 mod parts;
 mod pass;
@@ -71,6 +72,7 @@ use crate::pipeline::away::AwayReport;
 use crate::pipeline::meeting::Meeting;
 use ares_gpu::GpuDevice;
 use ares_gpu::{Cuda, Vulkan};
+pub(super) use hand_over::{Choice, StageCost};
 pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
@@ -194,6 +196,17 @@ impl<B: MixtureGpu> std::fmt::Debug for Qwen4Exp<B> {
             .field("shared", &self.placement.tensor.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// What a part measured of its layers ([`Qwen4Exp::pass_stage_costs`]), in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageReport {
+    /// A row of a layer, without the wait for experts, in the passes read so far.
+    pub own: Option<f64>,
+    /// What its first layer waited for experts in the last pass read whole.
+    pub whole_wait: Option<f64>,
+    /// What its first layer waited in a group of the last pass handed over in groups.
+    pub group_wait: Option<f64>,
 }
 
 impl<B: MixtureGpu> Qwen4Exp<B> {
@@ -686,6 +699,36 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// open.
     pub fn passes(&self) -> Option<u64> {
         Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// For tests with the layers lag: whether the last part of a split by layers has
+    /// reached its hold; `None` before the parts are open.
+    pub fn layers_lag_at(&self) -> Option<bool> {
+        Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Per part, what its layers took and waited in the passes read so far (what the choice of
+    /// the hand-over from one part to the next rests on); `None` before the parts are open.
+    pub fn pass_stage_costs(&self) -> Option<Vec<StageReport>> {
+        let costs = self.flow.get()?.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(
+            costs
+                .iter()
+                .map(|c| StageReport {
+                    own: c.own_per_row(),
+                    whole_wait: c.wait(0),
+                    group_wait: c.group_wait(0),
+                })
+                .collect(),
+        )
+    }
+
+    /// How the last pass of several groups on a split by layers was handed over, and what decided
+    /// it: `true` for group by group, `false` for each device reading all its rows in turn;
+    /// `None` before such a pass.
+    pub fn pass_hand_over(&self) -> Option<(bool, String)> {
+        let choice = self.flow.get()?.pass_choice.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        choice.map(|choice| (choice.groups, choice.why))
     }
 
     /// Whether a device has VRAM of its expert slots lent now (for wide steps or a pass);

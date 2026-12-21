@@ -259,6 +259,46 @@ every other request waiting for seconds.
   are written before the next micro-batch's of that layer and after its own of the layer before, so
   every row sees what a step of all rows would. Only the `red.add` order of the experts' outputs and
   the attention plan's pieces differ, as between any two step widths.
+- *Overlap by layers.* On a split by layers the pass's chunks can be **groups** of one chunk each
+  (`PassGroup`): a device runs its layers for a group, writes the group's last layer into its
+  residuals, sends them to the next device and goes on with the next group while the next device
+  receives and computes the group before. Every group keeps its chunk's buffers in the loan, so a
+  group handed over is not overwritten; a layer's experts are brought once for each group's rows. A
+  last chunk under a quarter of the group before is merged into that group, so its few rows do not
+  bring the layer's experts once more. A pass of one chunk (8K rows at most) is one group and does
+  not overlap. **Whether a pass goes in groups is chosen for each pass** when it takes its loan
+  (`runtime/hand_over.rs`, `Flow::choose_hand_over`), from what the machine measured, and stored in
+  the loan so that every part reads the pass the same way: the groups overlap the next device's
+  stage but bring the layer's experts again for each group, which costs little where the RAM tier
+  holds them and an exposed read where the drive must deliver them (`--ram` too small for the
+  experts VRAM does not hold: 9 to 13 % slower than read whole, measured 2026-12-21). Each part
+  keeps a decayed mean, per row of a layer, of what its layers took without their wait for experts,
+  and per layer, as the last value (not a mean: the tiers change from pass to pass, the first pass
+  after a load is the coldest and the RAM tier is elastic), the time it waited for experts with
+  nothing else to run in the last pass read whole and in a group of the last pass in groups
+  (`StageCost`; the wait is what the tiers and the drive cost as they deliver now). A group waits as
+  the last pass in groups measured it, or, where a pass read whole came after, as long as that
+  whole pass (it brings the experts again). A group's stage is its compute plus the part's summed
+  waits, and `choose` times the pass both ways: each part's stage of all the rows one after the
+  other against the parts' stages of the groups as a pipeline. The pass goes in groups only when
+  that is shorter, so a RAM tier that shrinks turns the next pass to whole whichever way the last
+  pass went. What is not measured yet (the first pass) is read whole, as before the hand-over. The
+  log says the choice and its numbers for every pass of two or more groups
+  (`ModelOptions::hand_over` forces either way for tests and measurements). A pass in micro-batches
+  wider than the parts' own scratch (the lent width, #409) has chunks of up to sixteen of those,
+  so its groups, and the quarter of a chunk below which a group is not measured, follow its width
+  (`PassRun::chunk`). The counters of parcels
+  sent and released are kept per hop (`Flow::pass_sent`, `pass_released`, `pass_stopped`), so a
+  split over three or more devices checks each link. A pause stops all devices: the waiting loops
+  (`await_parcel`, `await_room`) and the layer loop stop when another part paused
+  (`Flow::pass_paused`); a part with a device before takes every parcel already sent into its
+  micro-batch's chunk buffer (until the sender says it has stopped) and a part with a device after
+  waits until that device has taken everything it sent, so no parcel is left in a link for the
+  steps between the pieces. Each device goes on where it
+  stopped. Prompt progress counts what each part has seen done (`pass_share`): the layers of the
+  parts before it for the micro-batches it has received, then its own groups, layers and
+  micro-batches. The step's share keeps the largest count, so the device ahead, which may run a
+  group before the next device has run it, never reports more than the work done.
 - *What a row keeps* between layers lies in VRAM the slots lend for the pass, in **chunks** of up to
   sixteen micro-batches or 8192 rows (`chunk_rows`), each buffer of a chunk in one range and one
   piece of the loan: the residual streams (40 KiB a row on Flash-Next), the layer's MoE output (the
