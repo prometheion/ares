@@ -781,7 +781,9 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
     if one_device_for_ram_tier(options, &takes) {
         held.truncate(1);
         tracing::info!(
-            "one device: {}, the main device. A device of the load takes no host pages, so the              RAM tier of experts could not be shared between the devices (#438);              --devices names the one to use",
+            "one device: {}, the main device. A device of the load takes no host pages, so the \
+             RAM tier of experts could not be shared between the devices (#438); --devices \
+             names the one to use",
             held[0].name()
         );
     }
