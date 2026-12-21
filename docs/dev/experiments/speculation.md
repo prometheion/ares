@@ -500,3 +500,69 @@ with the chains in brackets:
 - The choice (`drafters.rs`): Q4 and Q2 write the special matrices in at most Q8_0 (source type if
   it is narrower); the encoder number of a DFlash drafter (`Kind::encoder`) is 2, so its files and
   choices written before are made again; an MTP block's stays 1, as its copies did not change.
+
+## The DFlash drafter's pass: top in two stages, device layout, split attention (2026-12-21, #14)
+
+The 27B (`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, draft vocabulary of the English and German list)
+and Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) on the RTX 4070 and RTX 3060, tensor
+split, `--context 16384 --parallel 1`, the release server built from main `e2268083` (base) and
+from each commit of `dflash/drafter` in turn: D1 the top of 16 in two stages, D4 the drafter's
+matrices in the device layout, D2 the attention split over the ring's cells. Each pair ran A B A B
+in one exclusive hold of the cards (the load of the first of each four sessions is 2 to 11 on a host
+that other builds share; the sessions of a pair ran within 3 minutes). Greedy requests of 250
+tokens (German, English, code) with drafts, and an English request of 400 tokens after a prompt of
+3 900 tokens (the drafter's ring window of 2 048 cells full). "Price of a pass" is the log line
+"the price of a step was measured ... dflash by drafts" at load, per drafted row count.
+
+| Drafter pass, ms (rows 1 to 7) | base | D1 | D4 | D2 (short ring) |
+| --- | ---: | ---: | ---: | ---: |
+| 27B | 4.2 | 3.6 to 3.7 | 3.4 | 3.4 |
+| Muse Glimmer | 10.7 to 10.8 | 9.7 to 9.8 | 6.8 to 6.9 | 6.8 to 6.9 |
+
+D1 took 0.55 ms off the 27B's pass and 1.05 ms off Glimmer's (plan: 0.55 to 0.6 and about 1.0). D4
+took 0.25 ms off the 27B's (plan 0.4 to 0.5) and 2.95 ms off Glimmer's (plan 3.3: the BF16
+convolution projections and selector, 0.8 ms, stay in the file's layout).
+
+Tokens a second, per A B A B, the two runs of each side (the notes of each request: the fast and
+slow modes of the 27B's code request, 105 to 108 and 86 to 89, belong to the drafts the policy
+picked, not to the build):
+
+| 27B | German | English | code (slow mode) |
+| --- | ---: | ---: | ---: |
+| base | 81.4, 80.1 | 114.1, 116.9 | 86.0 |
+| D1 | 82.9, 82.1 | 121.3, 121.4 | 89.4 |
+| D1 | 82.6, 84.5 | 116.2, 115.0 | 88.2 |
+| D4 | 85.1, 84.4 | 121.3, 122.5 | 88.1, 88.5 |
+
+| Muse Glimmer | German | English | code |
+| --- | ---: | ---: | ---: |
+| base | 61.9, 56.5 | 53.5, 51.2 | 63.4, 64.8 |
+| D1 | 58.2, 57.6 | 52.9, 52.4 | 66.6, 68.1 |
+| D1 | 58.2, 58.9 | 53.1, 51.7 | 68.0, 67.2 |
+| D4 | 61.2, 64.5 | 57.7, 58.5 | 72.7, 69.5 |
+
+D1 is a gain of 0 to 5 % on the 27B and within the spread on Glimmer; D4 is 1 to 5 % on the 27B and 5
+to 11 % on Glimmer.
+
+The kernels of one pass at the full window (nsys, 81 and 16 passes, 400 tokens after the prompt of
+3 900): the old `ares_dflash_attend` took 3.15 ms of the 27B's pass and 0.52 ms of Glimmer's; the
+split kernels take 0.41 and 0.15 ms (`ares_dflash_attend_part` and `_merge`). Glimmer's old kernel
+was 5 times faster than the plan had it (3.5 ms): the plan's figure was not a full window of the
+Glimmer. The 27B with the prompt of 3 900 tokens: 75.1, 77.3, 74.9, 75.3 tokens a second before D2
+and 83.7, 79.2 after (the other requests of this kind did not finish: see below); Glimmer 225.0,
+227.5, 229.5, 228.9, 220.2, 226.8, 226.9 before and 230.2, 230.3, 227.8, 227.2, 222.9 after, which is
+1 %. With short context the split changes nothing (the table above).
+
+The first-load measurement of the form of the drafter (an empty `--models-dir`; the right drafts of
+three of the drafter as it is, with the Q2 form beside it, ± 0.05): the 27B 2.08 (Q2 2.08) on main,
+2.10 (2.05) with D1, 2.08 (2.04) with D4, 2.10 (2.05) with D2; Muse Glimmer 1.81 (Q2 1.70, Q4 1.84) on main, 1.81 (1.69, 1.86) with D1, 1.83
+(1.68, 1.88) with D4, 1.82 (1.70, 1.83) with D2. The drafts of the CPU reference and
+the drafter test's bounds are in [the architecture notes](../architecture/speculation.md).
+
+**A failure on main, found on the way.** On main `e2268083` the 27B with the DFlash drafter ends a
+request of a 3 900-token prompt with drafts in an engine error in about 4 runs of 10, with every
+build of this branch alike: `row N: the sampler reported status 0x3 (a logit that is not finite)`
+or `CUDA_ERROR_ILLEGAL_ADDRESS`, and the model is taken down. Without drafts the request runs; the
+short prompts (74 tokens) run with drafts. The replies of one prompt with drafts also differ from
+run to run in their token hash (the same on the base build). It is not in the drafter's pass: the
+base build fails as often as the builds of this branch.
