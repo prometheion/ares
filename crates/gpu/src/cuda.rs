@@ -37,6 +37,7 @@ impl Gpu for Cuda {
     type DflashKernels = ares_cuda::DflashKernels;
     type IndexerKernels = ares_cuda::Q4Kernels;
     type NgramKernels = ares_cuda::Q4Kernels;
+    type TowerKernels = ares_cuda::TowerKernels;
     type ExpertKernels = ares_cuda::ExpertKernels;
     type ExpertRowKernels = ares_cuda::ExpertRowKernels;
     type MixerKernels = ares_cuda::Q4Kernels;
@@ -44,14 +45,6 @@ impl Gpu for Cuda {
 
     fn cuda_stream(stream: &ares_cuda::Stream) -> Option<&ares_cuda::Stream> {
         Some(stream)
-    }
-
-    fn cuda_device(device: &ares_cuda::Device) -> Option<&ares_cuda::Device> {
-        Some(device)
-    }
-
-    fn cuda_kernels(kernels: &ares_cuda::Kernels) -> Option<&ares_cuda::Kernels> {
-        Some(kernels)
     }
 }
 
@@ -361,6 +354,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
 
     fn prefill_activation_bytes(path: PrefillPath, n_in: u32, n_rows: u32) -> u64 {
         ares_cuda::Kernels::prefill_activation_bytes(path, n_in, n_rows)
+    }
+
+    fn matmul_input_multiple(ty: GgmlType) -> u32 {
+        ty.block_values().max(32)
     }
 
     unsafe fn prepare_prefill_activations(
@@ -1776,6 +1773,134 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         Ok(unsafe {
             ares_cuda::Q4Kernels::hand_over(self, stream, hands, counts, ranges, items, n_rows)
         }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
+    fn load(device: &ares_cuda::Device, _kernels: &ares_cuda::Kernels) -> Result<Self> {
+        Ok(ares_cuda::TowerKernels::load(device)?)
+    }
+
+    fn has_attention(head_dim: u32) -> bool {
+        ares_cuda::TowerKernels::has_attention(head_dim)
+    }
+
+    fn prepare(&self) -> Result<()> {
+        // The module was loaded with the kernels.
+        Ok(())
+    }
+
+    unsafe fn norm_f16(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        group: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f16`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::norm_f16(
+                self, stream, x, weight, bias, out, n, group, n_rows, eps,
+            )
+        }?)
+    }
+
+    unsafe fn gelu_f16(
+        &self,
+        stream: &Stream,
+        y: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::gelu_f16`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::gelu_f16(self, stream, y, bias, out, n, n_pad, n_rows)
+        }?)
+    }
+
+    unsafe fn residual(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        y: DevicePtr,
+        bias: DevicePtr,
+        n: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::residual`.
+        Ok(unsafe { ares_cuda::TowerKernels::residual(self, stream, x, y, bias, n, n_rows) }?)
+    }
+
+    unsafe fn place(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        bias: DevicePtr,
+        n_rows: u32,
+        width: u32,
+        dst_width: u32,
+        at: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::place`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::place(
+                self, stream, src, dst, bias, n_rows, width, dst_width, at,
+            )
+        }?)
+    }
+
+    unsafe fn positions(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        bias: DevicePtr,
+        table: DevicePtr,
+        grid: crate::PositionGrid,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::positions`.
+        Ok(unsafe { ares_cuda::TowerKernels::positions(self, stream, x, bias, table, grid) }?)
+    }
+
+    unsafe fn rotate_heads(
+        &self,
+        stream: &Stream,
+        qkv: DevicePtr,
+        bias: DevicePtr,
+        heads: DevicePtr,
+        shape: crate::HeadShape,
+        p0: u32,
+        n_rows: u32,
+        nx: u32,
+        step: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::rotate_heads`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::rotate_heads(
+                self, stream, qkv, bias, heads, shape, p0, n_rows, nx, step,
+            )
+        }?)
+    }
+
+    unsafe fn attention(
+        &self,
+        stream: &Stream,
+        heads: DevicePtr,
+        out: DevicePtr,
+        shape: crate::HeadShape,
+        scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::attention`.
+        Ok(unsafe { ares_cuda::TowerKernels::attention(self, stream, heads, out, shape, scale) }?)
     }
 }
 
