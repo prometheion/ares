@@ -29,7 +29,8 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Bugs:**
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed;
   - #455: the next turn of a drafted reply replays rows from the prompt cache;
-  - #378: a panic in the PDF reader aborts a release build.
+  - #378: a panic in the PDF reader aborts a release build;
+  - `ares setup` calls Muse Glimmer a mixture of experts, and a test runs Glimmer from the prompt cache past its attention window.
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
   - #210: K and V streamed from the SSD beyond RAM, with the drive's writes cut to the least;
@@ -68,7 +69,12 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - dense Qwen4: #355, #365;
   - CPU and GPU classes: #26 (Turing runs; its speed), #340, #435, #444;
   - Vulkan: #367.
-- **New models:** #411 Mistral 5 Nano, #320 DeepSeek-V4.1-Flash.
+- **New models made simple**, before the next one is added:
+  - the server asks one table of architectures instead of comparing names;
+  - the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
+  - tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
+  - one set of tests that every dense model runs.
+- **New models:** #411 Mistral 5 Nano, #320 DeepSeek-V4.1-Flash. With #411 the mixture pipeline learns layers with experts, dense or without a feed-forward, and other kinds of experts and routers.
 
 ## Tests
 
