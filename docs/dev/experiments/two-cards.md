@@ -545,13 +545,16 @@ is elastic, so the choice cannot be a constant of this rig.
 
 **What was built** (`runtime/hand_over.rs`, architecture: `flash-next-prompts.md`, "Overlap by
 layers"). Each pass decides when it takes its loan, for all parts at once. Each part keeps a
-decayed mean of what its layers take per row without their wait for experts, and, per layer,
-what the layer waited for experts with nothing else to run in the last pass that was read
-whole. A pass in groups brings the layer's experts again for each group, so each group is
-taken to wait as long as the whole pass did. The pass is timed both ways (each part's stage of
-all the rows in turn, against the parts' stages of the groups as a pipeline) and goes in groups
-only where that is shorter. What is not measured (the first pass after a load) is read whole.
-The log says the choice and its numbers for every pass of two or more groups, for example at
+decayed mean of what its layers take per row without their wait for experts, and, per layer, the
+last value of what the layer waited for experts with nothing else to run: in the last pass read
+whole, and in a group of the last pass in groups (not a mean: the tiers change from pass to
+pass, and the first pass after a load is the coldest). A pass in groups brings the layer's
+experts again for each group, so a group is taken to wait as the last pass in groups measured
+it, or, where a pass read whole came after it, as long as that whole pass did. The pass is timed
+both ways (each part's stage of all the rows in turn, against the parts' stages of the groups as
+a pipeline) and goes in groups only where that is shorter, so a RAM tier that shrinks turns the
+next pass to whole whichever way the last pass went. What is not measured (the first pass after
+a load) is read whole. The log says the choice and its numbers for every pass of two or more groups, for example at
 `--ram 12G`:
 
 ```
@@ -572,43 +575,64 @@ counts and rates overstate the wait. The measured wait of the last whole pass ha
 these gaps, and the first model's code (the drive's rate and the store's residency counts
 that fed it) was dropped with it.
 
-**A B A B** (`main` `3e13d762` and this branch, the same release builds and the same sessions
-as above: fresh 8K, 16K and 32K prompts, then six requests of 300 tokens; one exclusive hold
-for each RAM size, so nothing else used the GPUs; the load average a session started at is
-given; tok/s of the prompt):
+**A B A B** (`main` `3e13d762` and this branch, release builds, the same sessions as above:
+fresh 8K, 16K and 32K prompts, then six requests of 300 tokens; one exclusive hold for each RAM
+size, so nothing else used the GPUs; the load average a session started at is given; tok/s of
+the prompt). The first round kept the waits as a decayed mean over about 33 passes and let a
+pass in groups measure nothing; the review of it found that the cold first pass then dragged the
+choice for many passes and that a machine that only got long prompts could never turn back to
+whole. The second round is the code above.
 
-| `--ram` | Session | Load | 8K | 16K | 32K | Uploads 16K / 32K | Drive misses 16K / 32K | Wait 16K / 32K (s) | Decode first / second |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26G | main | 1.5 | 1583 | 2206 | 2174 | 6480 / 7610 | 157 / 362 | 1.65 / 3.12 | 61.7 / 86.3 |
-| 26G | branch | 4.4 | 1672 | 2209 | **2382** | 6468 / 19569 | 191 / 860 | 1.66 / 3.58 | 62.3 / 84.9 |
-| 26G | main | 4.8 | 1661 | 2207 | 2177 | 6566 / 7675 | 178 / 364 | 1.66 / 3.12 | 62.6 / 85.4 |
-| 26G | branch | 6.2 | 1664 | 2209 | **2396** | 6511 / 19532 | 184 / 794 | 1.69 / 3.55 | 63.1 / 81.0 |
-| 12G | main | 1.5 | 1119 | 1915 | 2088 | 5970 / 7025 | 1093 / 1283 | 2.76 / 3.80 | 34.1 / 53.4 |
-| 12G | branch | 6.6 | 1142 | 1908 | 2093 | 5885 / 7151 | 1029 / 1305 | 2.74 / 3.83 | 34.2 / 56.3 |
-| 12G | main | 7.1 | 1084 | 1925 | 2068 | 6101 / 7059 | 1117 / 1310 | 2.77 / 3.92 | 26.8 / 46.8 |
-| 12G | branch | 8.2 | 1200 | 1990 | 2110 | 5649 / 6843 | 1045 / 1273 | 2.48 / 3.69 | 34.6 / 53.0 |
+| `--ram` | Round | Session | Load | 8K | 16K | 32K | Uploads 16K / 32K | Drive misses 16K / 32K | Wait 16K / 32K (s) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 26G | 1 | main | 1.5 | 1583 | 2206 | 2174 | 6480 / 7610 | 157 / 362 | 1.65 / 3.12 |
+| 26G | 1 | branch | 4.4 | 1672 | 2209 | **2382** | 6468 / 19569 | 191 / 860 | 1.66 / 3.58 |
+| 26G | 1 | main | 4.8 | 1661 | 2207 | 2177 | 6566 / 7675 | 178 / 364 | 1.66 / 3.12 |
+| 26G | 1 | branch | 6.2 | 1664 | 2209 | **2396** | 6511 / 19532 | 184 / 794 | 1.69 / 3.55 |
+| 26G | 2 | main | 6.6 | 1654 | 2210 | 2183 | 6477 / 7617 | 199 / 367 | 1.67 / 3.07 |
+| 26G | 2 | branch | 4.7 | 1546 | 2206 | **2366** | 6590 / 19467 | 196 / 802 | 1.68 / 3.71 |
+| 26G | 2 | main | 6.3 | 1550 | 2207 | 2180 | 6436 / 7613 | 190 / 377 | 1.64 / 3.15 |
+| 26G | 2 | branch | 5.9 | 1540 | 2203 | **2348** | 6395 / 19539 | 178 / 812 | 1.65 / 3.75 |
+| 12G | 1 | main | 1.5 | 1119 | 1915 | 2088 | 5970 / 7025 | 1093 / 1283 | 2.76 / 3.80 |
+| 12G | 1 | branch | 6.6 | 1142 | 1908 | 2093 | 5885 / 7151 | 1029 / 1305 | 2.74 / 3.83 |
+| 12G | 1 | main | 7.1 | 1084 | 1925 | 2068 | 6101 / 7059 | 1117 / 1310 | 2.77 / 3.92 |
+| 12G | 1 | branch | 8.2 | 1200 | 1990 | 2110 | 5649 / 6843 | 1045 / 1273 | 2.48 / 3.69 |
+| 12G | 2 | main | 2.0 | 1126 | 1784 | 2084 | 6014 / 7155 | 1049 / 1307 | 3.27 / 3.83 |
+| 12G | 2 | branch | 8.1 | 1213 | 1238 | 1831 | 5996 / 7045 | 1087 / 1319 | 7.72 / 6.05 |
+| 12G | 2 | main | 7.8 | 1199 | 1906 | 2089 | 5998 / 7070 | 1067 / 1311 | 2.76 / 3.80 |
+| 12G | 2 | branch | 7.8 | 1154 | 1947 | 2096 | 6024 / 6986 | 1106 / 1308 | 2.60 / 3.73 |
+| 12G | 3 | main | 3.9 | 1178 | 1898 | 1985 | 6014 / 7035 | 1071 / 1325 | 2.73 / 4.85 |
+| 12G | 3 | branch | 8.4 | 1170 | 1820 | 2001 | 5862 / 7018 | 1029 / 1301 | 3.00 / 4.51 |
+| 12G | 3 | main | 8.3 | 1087 | 1817 | 1969 | 5996 / 7097 | 1053 / 1349 | 3.02 / 4.75 |
+| 12G | 3 | branch | 9.0 | 1080 | 1770 | 1981 | 5964 / 7104 | 1062 / 1308 | 3.36 / 4.68 |
 
-- At `--ram 12G` the branch now reads every pass whole and matches `main` (16K
-  -0.6 and +3.6 %, 32K +0.7 and +1.6 % against the mean of the two `main` sessions, within their
-  spread; the last branch session loaded in 62 s and planned 4480 slots against 4444, and is the
-  high one). The default-on hand-over
-  read 1770 and 1756 tok/s at 16K and 1839 and 1825 at 32K. Uploads and drive misses are
-  `main`'s.
-- At `--ram 26G` the 32K prompt is **9.5 and 10.1 % faster** than `main` (2382 and 2396 against
-  2174 and 2177 tok/s) with the decode unchanged. The 16K prompt reads whole and equals `main`:
-  the choice for it rests on the 8K prompt before it, the first pass after the load, whose
-  layers waited 1063 to 1115 ms for their experts while the tiers were still filling (the
-  32K choice rests on the 16K pass, 627 to 650 ms), so it read 16K whole where the default-on
-  version was 6.7 % faster. The first pass after a load being the coldest is the cost of
-  measuring instead of guessing; a warmer pass (a second long prompt) chooses by its own
-  numbers.
-- The choice is conservative at 26G: it timed the 32K pass at 13.4 to 13.5 s in groups against
-  13.6 to 13.7 s whole, 1.2 % apart, where the groups measured 9.5 to 10.1 % faster, because
-  it takes each group to wait as long as the whole pass did. It decides right on both sides
-  of the line on this rig; nearer the line (where the groups would gain 1 or 2 %) it may read
-  whole and give that up.
-- A pass in groups measures no whole pass's wait, so a machine that stays in groups keeps the
-  last whole pass's wait as its mark; it follows the tiers again at the next pass read whole
-  (a prompt of one chunk, or the first pass after a load).
+- At `--ram 12G` the branch reads every pass whole (in all twelve choices of the three rounds:
+  16K 10.6 to 12.0 s in groups against 8.9 to 9.6 s whole by the model, 32K 14.4 to 33.4 s
+  against 14.0 to 18.7 s) and matches `main`: the means of the 16K prompt over the sessions
+  are 1874 (`main`, six) and 1887 tok/s (branch, five), of the 32K prompt 2047 and 2056. The
+  default-on hand-over read 1770 and 1756 tok/s at 16K and 1839 and 1825 at 32K. Uploads and
+  drive misses are `main`'s. One session of round 2 (branch, 16K 1238 and 32K 1831 tok/s) is
+  left out of those means: its expert wait was 7.7 and 6.1 s against 2.5 to 3.4 and 3.7 to 4.9
+  s in the others, at the drive misses of the others, so the drive was slow at that moment (the
+  host's other users); it read every pass whole as the others did. Round 3 repeated the hold
+  because of it. In round 3 the branch reads 16K 1820 and 1770 (`main` 1898 and 1817, the
+  spread of `main` is as wide) and 32K 2001 and 1981 (`main` 1985 and 1969).
+- At `--ram 26G` the 32K prompt is **7.6 to 10.1 % faster** than `main` in both rounds (round 2:
+  2366 and 2348 against 2183 and 2180 tok/s, +8.5 and +7.6 %) with the decode unchanged. The
+  choice for it rests on the 16K pass alone (device 0's layers waited 203 ms a stage; the
+  first round's mean made it 627 to 650 ms, half of it the cold 8K pass) and the model now
+  times the 32K pass at 11.8 s in groups against 13.3 s whole, 11 % apart, as the groups
+  measured. The 16K prompt reads whole and equals `main` (-0.1 and -0.2 %): the choice for it
+  rests on the 8K prompt before it, the first pass after the load, whose layers waited 1261 to
+  1315 ms for their experts while the tiers were still filling (8.5 to 8.6 s in groups against
+  7.9 to 8.0 s whole), so it gives up the 6.7 % the default-on version gained there. The
+  first pass after a load being the coldest is the cost of measuring instead of guessing; a
+  later long prompt chooses by the pass before it.
+- The waits of a pass in groups are kept, so a RAM tier that shrinks turns the next pass to
+  whole even where no pass has been read whole for a long time (unit test
+  `the_waits_of_a_pass_in_groups_turn_the_next_pass_to_whole`), and a rise of the wait after
+  many low ones does it at the next pass (`a_high_wait_after_many_low_ones_flips_the_choice_to_whole`).
+  Not measured on a machine whose RAM tier shrinks in the middle of a session.
 - The choice adds a few means a layer and nothing at load or unload, and no VRAM: the servers
-  were ready after 34.0 to 47.2 s at 26G and 34.7 to 62.1 s at 12G, `main` and branch alike.
+  were ready after 34.0 to 47.2 s at 26G and 33.0 to 43.1 s at 12G (62.1 s once), `main` and branch
+  alike.
