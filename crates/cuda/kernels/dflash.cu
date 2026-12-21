@@ -13,7 +13,9 @@
 //   `window` positions before it and over the rows of the block (every row,
 //   or with `causal` the rows up to its own);
 // - ares_dflash_swiglu: silu(gate) * up;
-// - ares_dflash_top: the best k columns of each row of logits;
+// - ares_dflash_top_part and ares_dflash_top_merge: the best k columns of each
+//   row of logits, in two stages (the best k of each chunk of 2048 columns, then
+//   the best k of the chunks' candidates);
 // - ares_dflash_select: the selector's scores between the candidates of
 //   neighbouring positions and the greedy walk through them: the drafts.
 //
@@ -243,70 +245,161 @@ extern "C" __global__ void ares_dflash_swiglu(const float* gate, const float* up
 }
 
 // Whether (v, c) comes before (bv, bc): the larger value first, equal values
-// by the smaller column.
+// by the smaller column. A strict total order on columns, so the best k of a
+// row under it is one set in one order, however the row is cut.
 static __device__ __forceinline__ bool ares_dflash_before(float v, uint32_t c, float bv,
                                                           uint32_t bc) {
     return v > bv || (v == bv && c < bc);
 }
 
-// The best k columns of each row of logits (n columns, rows `stride` apart),
-// the best first, and their values. Round by round, the best of what comes
-// after the pick of the round before. Grid (rows), 256 threads.
-extern "C" __global__ void ares_dflash_top(const float* logits, uint32_t n, uint32_t stride,
-                                           uint32_t k, uint32_t* cols, float* vals) {
-    __shared__ float bv[8];
-    __shared__ uint32_t bc[8];
-    __shared__ float last_v;
-    __shared__ uint32_t last_c;
-    const float* row = logits + uint64_t(blockIdx.x) * stride;
+// No column: a lane or a place that holds no candidate.
+#define ARES_DFLASH_NONE 0xffffffffu
+
+// The columns of one chunk of the top (a block of 8 warps, 256 columns each).
+// `DFLASH_TOP_CHUNK` in src/dflash.rs is this number.
+#define ARES_DFLASH_TOP_CHUNK 2048
+#define ARES_DFLASH_TOP_WARPS 8
+
+// The first by `before` of what the 32 lanes of a warp hold, in every lane:
+// each lane gives a value and its column (ARES_DFLASH_NONE for none).
+static __device__ __forceinline__ void ares_dflash_warp_best(float& v, uint32_t& c) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const uint32_t oc = __shfl_xor_sync(0xffffffffu, c, o);
+        if (oc != ARES_DFLASH_NONE && (c == ARES_DFLASH_NONE || ares_dflash_before(ov, oc, v, c))) {
+            v = ov;
+            c = oc;
+        }
+    }
+}
+
+// First stage of the best k columns of each row of logits (n columns, rows
+// `stride` apart): chunk y of row x is columns [y * 2048, y * 2048 + 2048). Each
+// warp holds 256 columns in its lanes' registers and takes its best k round
+// by round (a lane's column is the one that wins, so only its lane marks it
+// taken); warp 0 then takes the best k of the 8 warps' picks. The chunk's k
+// candidates, the best first, go to `cols` and `vals` at (x * gridDim.y + y) * k
+// (the column ~0 and -FLT_MAX where the chunk has fewer than k columns). Grid
+// (rows, chunks), 256 threads.
+extern "C" __global__ void ares_dflash_top_part(const float* logits, uint32_t n, uint32_t stride,
+                                                uint32_t k, uint32_t* cols, float* vals) {
+    __shared__ float sv[ARES_DFLASH_TOP_WARPS * 16];
+    __shared__ uint32_t sc[ARES_DFLASH_TOP_WARPS * 16];
     const uint32_t warp = threadIdx.x / ARES_DFLASH_WARP, lane = threadIdx.x % ARES_DFLASH_WARP;
-    if (threadIdx.x == 0) {
-        last_v = FLT_MAX;
-        last_c = 0;
+    const float* row = logits + uint64_t(blockIdx.x) * stride;
+    // Lane l of the warp holds the columns first + 32 j + l, j < 8.
+    const uint32_t first = blockIdx.y * ARES_DFLASH_TOP_CHUNK + warp * 256;
+    float x[8];
+    uint32_t live = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < 8; ++j) {
+        const uint32_t col = first + j * ARES_DFLASH_WARP + lane;
+        x[j] = col < n ? row[col] : 0.0f;
+        live |= (col < n ? 1u : 0u) << j;
+    }
+    for (uint32_t round = 0; round < k; ++round) {
+        float v = 0.0f;
+        uint32_t c = ARES_DFLASH_NONE;
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t col = first + j * ARES_DFLASH_WARP + lane;
+            if (((live >> j) & 1u) && (c == ARES_DFLASH_NONE || ares_dflash_before(x[j], col, v, c))) {
+                v = x[j];
+                c = col;
+            }
+        }
+        ares_dflash_warp_best(v, c);
+        // `first` is a multiple of 32: the winner's lane is its column's low bits.
+        if (c != ARES_DFLASH_NONE && (c & 31u) == lane) live &= ~(1u << ((c - first) >> 5));
+        if (lane == 0) {
+            sv[warp * 16 + round] = v;
+            sc[warp * 16 + round] = c;
+        }
     }
     __syncthreads();
+    if (warp != 0) return;
+    // The 128 places of the 8 warps' picks, four to a lane.
+    float y[4];
+    uint32_t cy[4];
+    uint32_t held = 0;
+#pragma unroll
+    for (uint32_t t = 0; t < 4; ++t) {
+        const uint32_t at = lane + ARES_DFLASH_WARP * t;
+        const bool real = (at & 15u) < k && sc[at] != ARES_DFLASH_NONE;
+        y[t] = real ? sv[at] : 0.0f;
+        cy[t] = real ? sc[at] : ARES_DFLASH_NONE;
+        held |= (real ? 1u : 0u) << t;
+    }
+    const uint64_t out = (uint64_t(blockIdx.x) * gridDim.y + blockIdx.y) * k;
     for (uint32_t round = 0; round < k; ++round) {
-        const float lv = last_v;
-        const uint32_t lc = last_c;
-        const bool first = round == 0;
-        float v = -FLT_MAX;
-        uint32_t c = 0xffffffffu;
-        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float x = row[i];
-            // Only what comes after the last pick.
-            if (!first && !ares_dflash_before(lv, lc, x, i)) continue;
-            if (c == 0xffffffffu || ares_dflash_before(x, i, v, c)) {
-                v = x;
-                c = i;
+        float v = 0.0f;
+        uint32_t c = ARES_DFLASH_NONE;
+#pragma unroll
+        for (uint32_t t = 0; t < 4; ++t) {
+            if (((held >> t) & 1u) && (c == ARES_DFLASH_NONE || ares_dflash_before(y[t], cy[t], v, c))) {
+                v = y[t];
+                c = cy[t];
             }
         }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-            const uint32_t oc = __shfl_xor_sync(0xffffffffu, c, o);
-            if (oc != 0xffffffffu && (c == 0xffffffffu || ares_dflash_before(ov, oc, v, c))) {
-                v = ov;
-                c = oc;
-            }
+        ares_dflash_warp_best(v, c);
+#pragma unroll
+        for (uint32_t t = 0; t < 4; ++t) {
+            if (((held >> t) & 1u) && cy[t] == c) held &= ~(1u << t);
         }
         if (lane == 0) {
-            bv[warp] = v;
-            bc[warp] = c;
+            cols[out + round] = c;
+            vals[out + round] = c == ARES_DFLASH_NONE ? -FLT_MAX : v;
         }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (uint32_t w = 1; w < blockDim.x / ARES_DFLASH_WARP; ++w) {
-                if (bc[w] != 0xffffffffu && (c == 0xffffffffu || ares_dflash_before(bv[w], bc[w], v, c))) {
-                    v = bv[w];
-                    c = bc[w];
-                }
+    }
+}
+
+// Second stage: the best k columns of each row from its chunks' candidates
+// (`count` of them per row, in `part_cols` and `part_vals`), the best first,
+// into `cols` and `vals` (k per row). Round by round, the best of what comes
+// after the pick of the round before, as the row itself would be scanned; a
+// row that has no such column gets column 0 and -FLT_MAX. Grid (rows), one
+// warp, count * 8 bytes of shared memory.
+extern "C" __global__ void ares_dflash_top_merge(const uint32_t* part_cols, const float* part_vals,
+                                                 uint32_t count, uint32_t k, uint32_t* cols,
+                                                 float* vals) {
+    extern __shared__ uint32_t shared[];
+    uint32_t* sc = shared;
+    float* sv = reinterpret_cast<float*>(shared + count);
+    const uint32_t lane = threadIdx.x;
+    const uint64_t from = uint64_t(blockIdx.x) * count;
+    for (uint32_t i = lane; i < count; i += ARES_DFLASH_WARP) {
+        sc[i] = part_cols[from + i];
+        sv[i] = part_vals[from + i];
+    }
+    __syncwarp();
+    float last_v = FLT_MAX;
+    uint32_t last_c = 0;
+    for (uint32_t round = 0; round < k; ++round) {
+        float v = -FLT_MAX;
+        uint32_t c = ARES_DFLASH_NONE;
+        for (uint32_t i = lane; i < count; i += ARES_DFLASH_WARP) {
+            const uint32_t ci = sc[i];
+            if (ci == ARES_DFLASH_NONE) continue;
+            const float xi = sv[i];
+            // Only what comes after the last pick.
+            if (round > 0 && !ares_dflash_before(last_v, last_c, xi, ci)) continue;
+            if (c == ARES_DFLASH_NONE || ares_dflash_before(xi, ci, v, c)) {
+                v = xi;
+                c = ci;
             }
-            if (c == 0xffffffffu) c = 0;
-            cols[blockIdx.x * k + round] = c;
-            vals[blockIdx.x * k + round] = v;
-            last_v = v;
-            last_c = c;
         }
-        __syncthreads();
+        ares_dflash_warp_best(v, c);
+        if (c == ARES_DFLASH_NONE) {
+            c = 0;
+            v = -FLT_MAX;
+        }
+        if (lane == 0) {
+            cols[uint64_t(blockIdx.x) * k + round] = c;
+            vals[uint64_t(blockIdx.x) * k + round] = v;
+        }
+        last_v = v;
+        last_c = c;
     }
 }
 

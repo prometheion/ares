@@ -1760,11 +1760,14 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         k: u32,
         cols: DevicePtr,
         vals: DevicePtr,
+        scratch: DevicePtr,
         rows: u32,
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe {
-            ares_cuda::DflashKernels::top(self, stream, logits, n, stride, k, cols, vals, rows)
+            ares_cuda::DflashKernels::top(
+                self, stream, logits, n, stride, k, cols, vals, scratch, rows,
+            )
         }?)
     }
 

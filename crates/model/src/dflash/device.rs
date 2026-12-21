@@ -32,7 +32,7 @@ use ares_core::{GgmlType, Ledger};
 use ares_cuda::{Kernels, MAX_BATCH, WeightRange};
 use ares_gpu::{
     Cuda, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr,
-    DflashSelect, DflashSeq, Gpu, GpuDevice, PrefillPath, Ring, Selector,
+    DflashSelect, DflashSeq, Gpu, GpuDevice, PrefillPath, Ring, Selector, dflash_top_scratch_bytes,
 };
 use ares_gpu::{
     DeviceBuffer as _, DflashKernels as _, Event as _, Kernels as _, PinnedBuffer as _, Stream as _,
@@ -107,6 +107,8 @@ struct Scratch {
     logits: u64,
     cols: u64,
     vals: u64,
+    /// The candidates of the chunks of the top's first stage.
+    top: u64,
     gate: u64,
     lattice: u64,
     drafts: u64,
@@ -269,6 +271,7 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.logits = take(drafted * u64::from(setup.head_rows) * 4);
     s.cols = take(drafted * k * 4);
     s.vals = take(drafted * k * 4);
+    s.top = take(dflash_top_scratch_bytes(drafted as u32, setup.head_rows, k as u32));
     s.gate = take(drafted * c.selector_rank as u64 * 4);
     s.lattice = take(drafted * (k + k * k) * 4);
     s.drafts = take(drafted * 4);
@@ -1303,6 +1306,7 @@ impl<B: Gpu> Drafter<B> {
                 k,
                 self.at(s.cols),
                 self.at(s.vals),
+                self.at(s.top),
                 rows,
             )?;
         }

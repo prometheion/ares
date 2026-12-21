@@ -96,6 +96,7 @@ pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         k: u32,
         cols: DevicePtr,
         vals: DevicePtr,
+        scratch: DevicePtr,
         rows: u32,
     ) -> Result<()>;
     unsafe fn select(

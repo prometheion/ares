@@ -2890,6 +2890,7 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
         _: u32,
         _: DevicePtr,
         _: DevicePtr,
+        _: DevicePtr,
         _: u32,
     ) -> Result<()> {
         match *self {}

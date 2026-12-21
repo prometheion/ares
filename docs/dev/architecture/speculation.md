@@ -518,14 +518,21 @@ row's sequence.
 **Pass.** In the step that only drafts: the newest token's row and the mask token's row (decoded once
 at load) are uploaded with the pass's records. The layers run on the decode kernels (8 rows a
 sequence) with 8-bit activations like the model's own decode products; the head is the model's. The
-best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`
-(one block per sequence for the selector, which decodes the table rows it needs). The drafts go into
-the step record's token array and the step's list at the window's place.
+best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`.
+The best 16 are found in two stages: a block per chunk of 2048 columns of a row keeps its best 16
+(`ares_dflash_top_part`: each warp takes 256 columns in its lanes' registers), and a warp per row
+takes the best 16 of the chunks' candidates (`ares_dflash_top_merge`). Under the strict order of
+value, then column, the best 16 of a row are one list however the row is cut, so the result is exact
+(`the_top_is_the_exact_top_with_ties` in `crates/cuda/tests/dflash.rs`, against a sort on the host,
+with ties, infinities and chunk edges). The selector is one block per sequence, which decodes the
+table rows it needs. The drafts go into the step record's token array and the step's list at the
+window's place.
 
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights as the kept
 file stores them; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
-sequence slot); the scratch (the pass of every slot at once, the head's logits for 7 rows per slot,
-the fusion of the widest step). The plan counts all of it; a start that cannot fit is refused by the
+sequence slot); the scratch (the pass of every slot at once, the head's logits for 7 rows per slot and the
+candidates of the top's chunks, 8 bytes each, 16 per chunk of 2048 columns of a row, the fusion of the
+widest step). The plan counts all of it; a start that cannot fit is refused by the
 ledger with what holds the device.
 
 **Several sequences at once.** A step's rows of every sequence go into their rings in one inject

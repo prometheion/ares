@@ -60,8 +60,9 @@ pub use device::{
     Wait, device_count, devices, peer_access,
 };
 pub use dflash::{
-    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,
-    DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DFLASH_TOP_CHUNK,
+    DflashKernels, DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
+    dflash_top_scratch_bytes,
 };
 pub use driver::{LIBRARY_ENV, devices_lost, driver_version};
 pub use error::{Error, Result};

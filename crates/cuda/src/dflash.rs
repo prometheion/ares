@@ -23,6 +23,18 @@ pub const DFLASH_MAX_BLOCK: u32 = 16;
 /// The most candidates per position and the largest rank of the selector.
 pub const DFLASH_MAX_TOP_K: u32 = 16;
 pub const DFLASH_MAX_RANK: u32 = 256;
+/// The columns of one chunk of [`DflashKernels::top`]'s first stage
+/// (`ARES_DFLASH_TOP_CHUNK` in the kernel).
+pub const DFLASH_TOP_CHUNK: u32 = 2048;
+/// The most chunks of a row that the second stage of the top merges: its candidates go through
+/// 48 KiB of shared memory (`chunks * k * 8` bytes).
+const TOP_MAX_CHUNKS: u32 = 384;
+
+/// The scratch bytes [`DflashKernels::top`] needs for `rows` rows of `n` columns and the best
+/// `k`: the candidates of every chunk, a column and a value each.
+pub fn dflash_top_scratch_bytes(rows: u32, n: u32, k: u32) -> u64 {
+    u64::from(rows) * u64::from(n.div_ceil(DFLASH_TOP_CHUNK)) * u64::from(k) * 8
+}
 
 /// One sequence of a pass, as [`DflashKernels::attend`] reads it: its slot,
 /// the position of its block's first row, and the first position its ring
@@ -133,7 +145,8 @@ pub struct DflashKernels {
     ring_write: Function,
     attend: Function,
     swiglu: Function,
-    top: Function,
+    top_part: Function,
+    top_merge: Function,
     select: Function,
     tree: Function,
 }
@@ -152,7 +165,8 @@ impl DflashKernels {
             ring_write: module.function("ares_dflash_ring_write")?,
             attend: module.function("ares_dflash_attend")?,
             swiglu: module.function("ares_dflash_swiglu")?,
-            top: module.function("ares_dflash_top")?,
+            top_part: module.function("ares_dflash_top_part")?,
+            top_merge: module.function("ares_dflash_top_merge")?,
             select: module.function("ares_dflash_select")?,
             tree: module.function("ares_dflash_tree")?,
         })
@@ -389,11 +403,16 @@ impl DflashKernels {
 
     /// The best `k` of the first `n` columns of each of `rows` rows of
     /// logits (`stride` apart), the best first (equal values by column), into
-    /// `cols` and `vals` (`k` per row).
+    /// `cols` and `vals` (`k` per row). Two stages: the best `k` of each chunk of
+    /// [`DFLASH_TOP_CHUNK`] columns, then the best `k` of the chunks' candidates. Under the
+    /// strict order of value, then column, the best `k` of a row is one list however the row
+    /// is cut, so the result is that of a scan of the whole row. The logits are numbers,
+    /// infinities included, never NaN.
     ///
     /// # Safety
     ///
-    /// `logits` holds the rows, `cols` and `vals` `rows * k` entries.
+    /// `logits` holds the rows, `cols` and `vals` `rows * k` entries, `scratch`
+    /// [`dflash_top_scratch_bytes`] bytes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn top(
         &self,
@@ -404,17 +423,31 @@ impl DflashKernels {
         k: u32,
         cols: DevicePtr,
         vals: DevicePtr,
+        scratch: DevicePtr,
         rows: u32,
     ) -> Result<()> {
-        if k == 0 || k > n {
+        if k == 0 || k > n || k > DFLASH_MAX_TOP_K {
             return Err(invalid("dflash candidates", format!("the best {k} of {n} columns")));
+        }
+        let chunks = n.div_ceil(DFLASH_TOP_CHUNK);
+        if chunks > TOP_MAX_CHUNKS {
+            return Err(invalid(
+                "dflash candidates",
+                format!("{n} columns; the top takes at most {}", TOP_MAX_CHUNKS * DFLASH_TOP_CHUNK),
+            ));
         }
         if rows == 0 {
             return Ok(());
         }
-        let args = Args::new().ptr(logits).u32(n).u32(stride).u32(k).ptr(cols).ptr(vals);
+        let count = chunks * k;
+        let part_cols = scratch;
+        let part_vals = scratch.offset(u64::from(rows) * u64::from(count) * 4);
+        let args = Args::new().ptr(logits).u32(n).u32(stride).u32(k).ptr(part_cols).ptr(part_vals);
         // SAFETY: as documented.
-        unsafe { self.top.launch(stream, [rows, 1, 1], [THREADS, 1, 1], 0, args) }
+        unsafe { self.top_part.launch(stream, [rows, chunks, 1], [THREADS, 1, 1], 0, args)? };
+        let args = Args::new().ptr(part_cols).ptr(part_vals).u32(count).u32(k).ptr(cols).ptr(vals);
+        // SAFETY: as documented; the second stage reads what the first wrote.
+        unsafe { self.top_merge.launch(stream, [rows, 1, 1], [32, 1, 1], count * 8, args) }
     }
 
     /// The selector and the walk for `sequences` passes of `positions` draft
