@@ -140,7 +140,7 @@ pub struct Report {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Build {
-    /// `ares <version> (<commit>, <date>)`, as `ares --version` prints it.
+    /// The line `ares --version` prints ([`crate::BUILD_INFO`]).
     pub info: &'static str,
     pub version: &'static str,
     pub commit: Option<String>,
@@ -407,10 +407,14 @@ pub fn default_out(now: SystemTime) -> PathBuf {
     PathBuf::from(format!("ares-self-check-{}-{}.json", &stamp[..8], &stamp[8..14]))
 }
 
-/// The commit in `ares <version> (<commit>, <date>)`.
+/// The commit in `ares <tag> (<commit>, <date>)` (a release) or `ares <commit> (<date>)`.
 fn commit_of(info: &str) -> Option<String> {
-    let inside = info.split_once('(')?.1;
-    let commit = inside.split_once(',')?.0.trim();
+    let (name, inside) = info.split_once(" (")?;
+    let commit = match inside.split_once(',') {
+        Some((commit, _)) => commit,
+        None => name.strip_prefix("ares ")?,
+    }
+    .trim();
     (!commit.is_empty() && commit != "unknown").then(|| commit.to_owned())
 }
 
@@ -1007,8 +1011,10 @@ mod tests {
         assert_eq!(utc(time), "2026-11-30T09:15:07Z");
         assert_eq!(default_out(time), PathBuf::from("ares-self-check-20261130-091507.json"));
         assert_eq!(summary_path(Path::new("a/b.json")), PathBuf::from("a/b.md"));
-        assert_eq!(commit_of("ares 0.1.0 (607c3a8f, 2026-11-30)").as_deref(), Some("607c3a8f"));
-        assert_eq!(commit_of("ares 0.1.0 (unknown, 2026-11-30)"), None);
+        assert_eq!(commit_of("ares v0.1.0 (607c3a8f, 2026-11-30)").as_deref(), Some("607c3a8f"));
+        assert_eq!(commit_of("ares 607c3a8f (2026-11-30)").as_deref(), Some("607c3a8f"));
+        assert_eq!(commit_of("ares unknown (2026-11-30)"), None);
+        assert_eq!(commit_of(crate::BUILD_INFO).is_some(), !crate::BUILD_INFO.contains("unknown"));
     }
 
     #[test]

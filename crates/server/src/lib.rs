@@ -54,7 +54,11 @@ mod base64;
 mod bridge;
 mod chat_body;
 pub mod check;
+// The naming of the build by `build.rs`, here for its tests.
 pub mod defaults;
+#[cfg(test)]
+#[path = "../build/describe.rs"]
+mod describe;
 mod documents;
 mod error;
 mod generate;
@@ -102,10 +106,10 @@ use crate::error::ApiError;
 use crate::models::Models;
 pub use crate::reasoning::ReasoningFormat;
 
-/// What the binary is: `ares <version> (<commit>, <date of the build>)`, as
-/// `ares --version` prints it, the log's first line and `/props`
-/// (`build_info`) say it. `build.rs` says where the commit and the date come
-/// from.
+/// What the binary is: `ares <tag> (<commit>, <date of the build>)` for a release, `ares
+/// <commit> (<date of the build>)` for any other build, as `ares --version` prints it, the log's
+/// first line and `/props` (`build_info`) say it. `build.rs` says where the tag, the commit and
+/// the date come from.
 pub const BUILD_INFO: &str = env!("ARES_BUILD_INFO");
 
 /// Limits of the server. [`Config::default`] suits production; tests shrink

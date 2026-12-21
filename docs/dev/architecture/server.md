@@ -116,11 +116,15 @@ error that names it.
 
 ## What the binary is
 
-`ares --version` prints `ares_server::BUILD_INFO`: `ares <version> (<commit>, <date>)`. The first
-log line and `build_info` of `/props` say the same. `build.rs` takes the commit from
+`ares --version` prints `ares_server::BUILD_INFO`: `ares v0.1.0 (<commit>, <date>)` for a
+release, `ares <commit> (<date>)` for any other build. The first log line and `build_info` of
+`/props` say the same. A release is a commit that carries the tag `v<version>` of the version in
+`Cargo.toml` (the release workflow sets both); a tag of another name or version does not name
+the build. `build.rs` takes the commit from
 `git rev-parse --short HEAD` at the top of a checkout, else from `ARES_BUILD_COMMIT` (for a
 `git archive` snapshot), else `unknown`. The date is the UTC day of the build, or
-`SOURCE_DATE_EPOCH`. The script runs again when HEAD moves, not on every edit.
+`SOURCE_DATE_EPOCH`. The script runs again when HEAD moves or a tag is made, not on every edit;
+`crates/server/build/describe.rs` holds the calls of git, with their tests.
 
 ## Who may use the server
 
