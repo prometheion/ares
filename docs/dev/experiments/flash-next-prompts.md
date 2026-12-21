@@ -440,3 +440,39 @@ Load average 6.0 to 9.9.
   takes slots from the pass's own rounds for its time. The default stays at 512 rows.
 - The first prompt of a session (2K) is the cold one, 342 to 478 tokens a second with the
   experts read from the drive; its spread says nothing.
+
+## The same with a small RAM tier: decode slower than the default (2026-12-21, #409)
+
+The review's A/B of the branch, Qwen4-35B-A3B Swift Q6_K with MTP, both cards with a tensor
+split, q8 K/V, f16 keys, `--parallel 4`, context 524288, but `--ram 12G` (the tier holds less of
+the file than at 26G), a fresh prompt cache per session, fresh prompts of 2K (cold, not
+counted), 8K, 16K and 32K tokens, then six 300-token requests. Two rounds of four arms in
+exclusive holds, load 1.9 to 6.8. Prompt tok/s; decode is the mean of the six requests (the
+last five in brackets); slots are `ares_expert_vram_experts` at the end.
+
+| Arm, round | Slots | 8K | 16K | 32K | Decode (last 5) | Picks without a slot | Disk misses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| main default r1 | 7560 | 1620 | 1593 | 1595 | 81.2 (85.4) | 5.8 % | 87 |
+| main default r2 | 6960 | 1493 | 1518 | 1558 | 79.4 (84.1) | 6.7 % | 124 |
+| branch default r1 | 7560 | 1597 | 1574 | 1588 | 89.0 (92.1) | 3.7 % | 63 |
+| branch default r2 | 7240 | 1527 | 1547 | 1571 | 84.5 (88.4) | 5.1 % | 95 |
+| main `-ub 8192` r1 | 5200 | 1198 | 1429 | 1429 | 54.4 (56.1) | 8.0 % | 3719 |
+| main `-ub 8192` r2 | 5200 | 1204 | 1438 | 1401 | 53.0 (55.1) | 8.5 % | 4075 |
+| branch `-ub 8192` r1 | 6920 | 1233 | 1429 | 1686 | 61.0 (64.7) | 6.7 % | 3087 |
+| branch `-ub 8192` r2 | 6920 | 1447 | 1493 | 1540 | 63.5 (65.6) | 6.0 % | 118 |
+
+- Without the flag the branch equals main within the spread.
+- With `-ub 8192` the branch keeps about 1700 slots more than main (6920 against 5200), and its
+  decode is 61 to 64 tok/s against main's 53 to 54.
+- **Against the default, the flag still costs decode here: 25 to 31 % after the long prompts,
+  and 20 % with no long prompt at all** (2K then six requests: 97.8 and 94.5 against 76.0 and
+  76.7 tok/s). The slot count is not the cause: main's default at 6960 slots decodes 79.4. The
+  wide width sizes route records (17.5 MiB), step inputs (181 MiB) and the exchange (58 MiB)
+  against 1.3, 13 and 4 MiB at the default, and the CPU computes more misses (4492 against
+  1957 expert computations, 2.0 s against 1.2 s of wait). Which of these costs the decode is
+  not found yet.
+- Prompts are no faster than the default: 8K −23 % and −5 %, 16K −9 % and −3 %, 32K +6 % and −2 %.
+- So a large `--ubatch-size` stays slower than the default on these cards; this change makes it
+  less slow than on main, and the default is untouched. The width is kept as the base for a
+  wider micro-batch once its decode cost is found (#409).
+

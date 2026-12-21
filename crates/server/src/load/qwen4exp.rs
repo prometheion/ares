@@ -1768,8 +1768,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
                      its rows kept on VRAM the expert slots lend for the step{}",
                     match max_rows > own_rows {
                         true => format!(
-                            ", in micro-batches of up to {max_rows} rows whose scratch the slots \
-                             lend for the step as well"
+                            ", in micro-batches of up to {max_rows} rows where the slots can lend \
+                             their scratch as well (the parts' own line says what they lent)"
                         ),
                         false => String::new(),
                     }
