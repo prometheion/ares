@@ -466,8 +466,8 @@ fn a_glimmer_plan_keeps_no_tree_memory() {
     use ares_model::dense::{DenseArchitecture, Estimate, Options, Spread};
     use ares_model::muse_glimmer::Architecture;
 
-    assert!(!Architecture::DRAFT_TREES);
-    assert!(ares_model::qwen35::Architecture::DRAFT_TREES);
+    const { assert!(!Architecture::DRAFT_TREES) };
+    const { assert!(ares_model::qwen35::Architecture::DRAFT_TREES) };
     let dir = TempDir::new("trees");
     let bytes = builder(4, &[true, true, false, true], 4).build();
     let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
