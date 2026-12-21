@@ -86,6 +86,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: other engines' code, a design under the drive's budget, predictors measured offline, a ranked plan |
 | [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels, with ranked levers |
 | [`hyperflare-maya-mflashkv.md`](studies/hyperflare-maya-mflashkv.md) | 2026-12-15 | What Ares can take from Hyperflare, Project Maya and MFlashKV: 34 levers ranked, each checked against Ares and the licences |
+| [`llama-cpp-vulkan.md`](studies/llama-cpp-vulkan.md) | 2026-12-19 | What Ares can take from llama.cpp's Vulkan backend: driver workarounds, vendor paths, memory and host imports, submissions, subgroups and cooperative matrices, the per-driver issues filed |
 | [`llama-webui-routes.md`](studies/llama-webui-routes.md) | 2026-11-29 | The routes llama.cpp's web UI calls, and what Ares does with each |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |
 | [`codacus-notes.md`](studies/codacus-notes.md) | 2026-11-09 | Notes from reading TheCodacus' llama.cpp fork |
@@ -176,6 +177,7 @@ variable, the same in every crate:
 | `ARES_TEST_VULKAN_DEVICE` | only the Vulkan devices whose name holds this text (any case); lists processor devices too, such as `llvmpipe` | all |
 | `ARES_TEST_VULKAN_SUBGROUP` | every Vulkan pipeline requires subgroups of this width; a device that cannot is skipped by name | the device's own |
 | `ARES_TEST_VULKAN_PLAIN` | `1` hides cooperative matrices, so the tiled prompt kernels run on a card that has them | off |
+| `ARES_TEST_VULKAN_CHECK_MATRICES` | `1` checks the cooperative matrices against the host at load on every device, also where the driver is trusted (the check of #440 runs on the RTX cards); read by `ares` itself too | off |
 | `ARES_TEST_VULKAN_STEP` | read by `ares` itself: records the Vulkan steps without the levers named (`barriers`, `batches`, `independent`, `all`), to time each one | off |
 | `ARES_TEST_VULKAN_MAX_BUFFER` | read by `ares` itself: every Vulkan device makes no buffer larger than these bytes, as a driver with a small `maxBufferSize` says (AMD's RADV and Intel's ANV: `4294967292`), so the paths that cut buffers under it run on any card (#322) | the driver's |
 | `ARES_TEST_SPREAD` | `tensor`: both devices on every layer in `qwen4exp_device` | split by layers |

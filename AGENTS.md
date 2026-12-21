@@ -29,6 +29,30 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
   There is no CPU-only inference, and no layers of a dense model on the CPU.
 - What one supported model can do, the others must do too. What CUDA has, Vulkan gets.
 
+## Design decisions
+
+- **Two pipelines**, one for mixtures and one for dense models, each for every model of its
+  kind, like llama.cpp's shared graph with a builder per architecture. A model brings only its
+  own parts: the layer graph, tensors, tokenizer and template. K and V placement, tier
+  priorities, the MTP block in the tiers, SSD streaming and draft pricing belong to the
+  pipeline. They are decided by the file's metadata and the devices, never by a model's name.
+  Model-specific code that is really pipeline logic is moved into the pipeline.
+- **Sparse attention keeps K and V in RAM.** A model whose attention reads a fixed set of blocks
+  a step keeps K and V in RAM, so VRAM goes to the experts. Test a mixture on one card and on a
+  small machine (16 GB RAM, about 4 GB VRAM) before two cards.
+- **Experts.** The CPU computes the misses beside the GPU. Pruning or stand-in experts are opt-in
+  only, and only where a read would hold the step.
+- **Drafters.** Draft policies are measured and configurable, never hard-coded. A user names only
+  `mtp` or `dflash`; Ares fetches the official file (pinned, checked by sha256) and quantizes it.
+  Lists shipped in the repository cover English, code and tool calls.
+- **Precision.** All GGUF weight types; K and V in f16, q8 (the default) down to q4, in every
+  combination. There is no precision option: the faster path runs, measured per weight type and
+  device.
+- **Quality of a model's own output** (for example a weak language) is the model's and its
+  quant's. Check against the CPU reference before looking for it in Ares.
+- **Release bar:** feature-complete against the other engines on CUDA and on Vulkan. CUDA first;
+  Vulkan is tuned on testers' AMD and Intel cards.
+
 ## Rules for every change
 
 - **No compatibility.** No legacy formats, no options kept for compatibility, no options that
@@ -101,6 +125,13 @@ GPU tests:
 
 - **A speed claim needs alternating runs.** Run the old and the new build in turn (A, B, A, B), on
   the same machine in the same state, and note the load (`cut -d' ' -f1-3 /proc/loadavg`).
+- **What counts most is agent runs.** Rank speed work by what it does for an agent turn: decode at
+  64K to 512K depth, then the short prefill of each turn on top of the prompt cache. Cold long
+  prefills come last. `tools/agent-replay.py` is the standard A/B beside runs at depth.
+- **More than English.** Every decode benchmark and A/B includes a German task beside English and
+  code. A token-frequency corpus (a draft vocabulary) includes German and shell text.
+- **A speed path goes on the default path** only if its A B A B gains, or a measurement at load
+  picks it. Otherwise it stays off the default path.
 - **Where the numbers go.** Dated measurements go into `docs/dev/experiments/`.
 
 ## Code and documents
@@ -118,6 +149,14 @@ GPU tests:
 - What is open is in the GitHub issues; the order of work is in the roadmap (`ROADMAP.md` on the
   branch `docs/roadmap`).
 
+## Issues
+
+- **Issues are for features, bugs and concrete speed changes.** Measurements, goals and reports go
+  into `docs/dev/experiments/` or a pull request, not an issue. Tests owed on hardware are not
+  issues.
+- **Comment before you file.** If an open issue already holds the matter, add to it. Fewer,
+  broader issues beat many small ones.
+
 ## Commits and pull requests
 
 - **Commits.** Make small commits, one per item, each with its test and its line of docs.
@@ -132,6 +171,13 @@ GPU tests:
   - It says what ran (host checks, GPU tests, the A/B with numbers) and what did not.
 - **Merging.** Pull requests are squash-merged: the title and description become the commit on
   `main`, so write them for the history. `docs/dev/history.md` cites pull requests, not commits.
+- **Before a merge,** a pull request gets a review and its fixes, GPU tests of every crate it
+  touches, runs on real models, and for speed an A B A B that shows a gain worth its code. A
+  speed change that does not show one is closed, and its issue says what was learned.
+- **A base that moved.** When `main` has moved past a pull request's base, merge `main` into the
+  branch and rerun the checks of the crates both touched.
+- **Updates are normal commits.** Do not rewrite a pull request's history; force-push only for a
+  real rebase. Never delete a branch another pull request is based on.
 - **Language.** Everything on GitHub is in English.
 - **Never commit** model files, captures or other large data, and never secrets.
 
@@ -140,7 +186,9 @@ GPU tests:
 - **Your own space.** Work only in your own worktree and branch, with your own
   `CARGO_TARGET_DIR`. Never commit to `main`, never push, and never change remotes or the git
   configuration: the person who runs you does that.
-- **Size.** One brief is one deliverable.
+- **Size.** One brief is one deliverable, of an hour or two.
+- **Bugs you find.** A bug within reach of your change you fix in your branch, as its own commit
+  with a test that failed first. Write an issue text only for what is out of reach, and say why.
 - **Commit early.** A limit or a crash can stop you mid-work.
 - **Notes.** Keep a notes file current: the design, the state, what ran, and numbers with the
   load. Someone else must be able to finish from your notes and commits.

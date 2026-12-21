@@ -99,6 +99,8 @@ mod device;
 mod division;
 mod error;
 mod experts;
+mod fault;
+mod gate;
 mod host;
 mod instance;
 mod kernels;
@@ -133,8 +135,13 @@ pub use experts::{
     ExpertKernels, ExpertSample, ExpertShape, HostShare, NearEntry, PredictedList, Prune,
     PruneLayer, PruneRule, PruneWeights, RouteGroup, RouteRecord,
 };
+pub use fault::{DeviceFault, FaultAddress, FaultReport, VendorFault};
+pub use gate::{Architecture, MatrixGate};
 pub use host::{HostRegistration, PinnedBuffer};
-pub use instance::{require_subgroup_size, with_processor_devices, without_cooperative_matrices};
+pub use instance::{
+    check_cooperative_matrices, require_subgroup_size, with_processor_devices,
+    without_cooperative_matrices,
+};
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };
@@ -151,7 +158,8 @@ pub use placement::{
     on_large_allocation,
 };
 pub use prefill::{
-    PROBE_IN, PROBE_OUT, PROBE_ROWS, Precision, PrefillFamily, PrefillKernels, PrefillPath,
+    MatrixCheck, Outcome, PROBE_IN, PROBE_OUT, PROBE_ROWS, Precision, PrefillFamily,
+    PrefillKernels, PrefillPath,
 };
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
