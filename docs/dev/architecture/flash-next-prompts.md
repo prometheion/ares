@@ -7,7 +7,7 @@ verify) runs as described in [`flash-next.md`](flash-next.md). A prompt is read 
 | --- | --- | --- | --- |
 | [Wide step](#wide-steps) | A piece of a prompt between rounds of generation | Up to the parts' own rows (`step_rows`, `--ubatch-size`) | The parts' own |
 | [Lent step](#large-prompt-steps-on-lent-vram) | A prompt read alone, where the model does not read layer by layer | Up to `--batch-size` (8192 by default) | VRAM the expert slots lend |
-| [Pass](#long-prompts-layer-by-layer) | A prompt wider than the own rows, where the model reads layer by layer | Up to `--batch-size` (32 768 by default) | The own scratch per micro-batch, plus a small loan per row |
+| [Pass](#long-prompts-layer-by-layer) | A prompt wider than the own rows, where the model reads layer by layer | Up to `--batch-size` (32 768 by default) | The own scratch per micro-batch (or VRAM the expert slots lend for micro-batches wider than the own rows), plus a small loan per row |
 
 The expert store's side (tiers, promotions, guesses) is in [`experts.md`](experts.md).
 
@@ -118,10 +118,11 @@ newest token of every generating sequence riding along), runs every layer at tha
   of the input rows the CPU reads, and the store's reserve (`StoreConfig::max_rows`). Only a step's
   scratch scales with its rows.
 
-**`step_rows`** decides the rows a model keeps scratch for, unless `--ubatch-size` says otherwise:
-the largest power of two up to 4096 whose scratch (`Frame::step_bytes`) is at most a thirty-second
-of the smaller device's memory. The scratch is about 0.7 MiB a row for Flash-Next, and every byte
-of it is a byte less for expert slots.
+**`step_rows`** decides the rows a model keeps scratch for: the largest power of two up to 4096
+whose scratch (`Frame::step_bytes`) is at most a thirty-second of the smaller device's memory. The
+scratch is about 0.7 MiB a row for Flash-Next, and every byte of it is a byte less for expert
+slots. `--ubatch-size` takes a smaller number; a larger one is not a scratch the model keeps (see
+"Two sizes of a step").
 
 ## Large prompt steps on lent VRAM
 
@@ -135,6 +136,21 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
   `step_rows`, 512 on two 12 GiB cards) is what the parts keep scratch for. `--batch-size`
   (`Options::max_rows`, `Model::max_rows`; 8192 by default) is the widest step, which only a prompt
   read alone takes.
+  - Above what the devices would give, `--ubatch-size` asks for the width of a prompt's
+    micro-batches, not for a scratch the model keeps (#409): the parts are opened for steps of
+    that many rows with `own_rows` at the default, and a pass runs its micro-batches on the
+    scratch the expert slots lend for it, beside the rows it keeps there. The slots lend that
+    only where it costs the pass no rows, and only to a pass longer than the width (`micro_width`);
+    else the micro-batches stay at the own rows, and nothing is laid out or kept for the wider
+    scratch (`Flow::lend`: `--batch-size` no wider than the width asked is not taken, and the
+    log says so). A width is never wider than `--batch-size`. A pass whose lent scratch the
+    slots cannot lend any more when it begins (they gave slots back to other programs since the
+    load) is laid out in micro-batches of the own rows (`place_pass_at_a_width`), and every part
+    opens it at the width its loan was laid out for. What the widest step needs besides its
+    scratch (inputs and plans, the two-card exchange) is sized for it for good, as for a lent
+    step. Where a prompt is not read layer by layer (K and V in exact tiles, or a DFlash
+    drafter), `--ubatch-size` above the default is the width of the lent step, which takes the
+    rows the slots lend, the log says how many.
   - The plan sizes it by what each device's slot pools would lend (`batch_rows`). Once the store is
     built, the parts take the most rows up to it, in multiples of 256 (`widest_rows`; of the own
     rows where those are fewer), whose scratch every device's slots lend in pieces
@@ -232,7 +248,10 @@ Why it pauses instead of running as one step: a step is what an arriving request
 every other request waiting for seconds.
 
 - *The order.* The step's rows are cut into **micro-batches** of the own rows (512 here; the last two
-  share the rest when the last would be narrower than 16 rows). For each layer, every micro-batch
+  share the rest when the last would be narrower than 16 rows), or of as many rows as
+  `--ubatch-size` asks above them where the slots lend the scratch for that beside the pass's
+  rows. The last micro-batch holds at most the own rows whatever the width: its residual is copied
+  to the own scratch for the step after the pass. For each layer, every micro-batch
   runs the layer up to its router and shared expert, as a step of its own rows would (its record
   and attention plan, made when the pass starts, go to the inbox from a ring of four page-locked
   buffers, `PASS_RING`); then the layer's routed experts run once for every row (`Misses` over all rows, rounds
@@ -249,7 +268,10 @@ every other request waiting for seconds.
   a row; it keeps no streams), against 486 to 725 KiB a row of a lent step. While a micro-batch runs,
   `Part::at` maps the scratch's residual, MoE output and inject values to its rows of the chunk.
 - *The loan* is sized for the step's rows (`Flow::lend_pass`): a 17 000-row prompt lends about
-  0.9 GiB where a lent step of 4096 rows took 2 GiB.
+  0.9 GiB where a lent step of 4096 rows took 2 GiB. With micro-batches wider than the own rows
+  the loan holds their scratch as well: it takes the last slots of each pool, where the parts
+  found it when they were opened (so the mixer knows where its worker takes the mixed input),
+  and the rows of the pass lie in the slots below.
   - A pass that follows one that has read its rows takes its loan over when its rows fit; any other
     step gives it back before it begins.
   - A pass that has not read its rows keeps its loan against everything: a pass of other rows is
