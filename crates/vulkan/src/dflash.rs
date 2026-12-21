@@ -1,0 +1,335 @@
+//! The kernels of the DFlash drafter (`shaders/dflash_*.comp`): its taps of the model's
+//! residual stream, the dynamic convolution, the per-head norm and rotary turn, the ring of keys
+//! and values per sequence, the attention of a block over its ring and itself, SwiGLU, the best
+//! candidates of each row, the selector with the walk that makes the drafts, and the draft tree.
+//! The counterpart of `ares_cuda::DflashKernels` with the same entry points and arguments; the
+//! products are the weight kernels of [`Kernels`](crate::Kernels).
+//!
+//! The family's load refuses a device without the layer kernels' features (subgroups that are a
+//! multiple of 32 wide), without `shaderFloat64` (the rotary angles are exact in double), or
+//! whose workgroups cannot hold 256 invocations.
+
+use std::sync::Arc;
+
+use crate::device::Device;
+use crate::error::{Error, Result};
+use crate::kernels::grid_1d;
+use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::module::{Args, Function, Module};
+use crate::stream::Stream;
+use crate::weights::upload_tables;
+
+macro_rules! spv {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8]
+    };
+}
+
+static TAP: &[u8] = spv!("dflash_tap");
+static CONV: &[u8] = spv!("dflash_conv");
+static SWIGLU: &[u8] = spv!("dflash_swiglu");
+static RING_WRITE: &[u8] = spv!("dflash_ring_write");
+
+/// Threads of the kernels with one thread per value.
+const THREADS: u32 = 256;
+
+/// The head size the attention takes.
+pub const DFLASH_HEAD_DIM: u32 = 128;
+/// The longest block the attention takes.
+pub const DFLASH_MAX_BLOCK: u32 = 16;
+/// The most candidates per position and the largest rank of the selector.
+pub const DFLASH_MAX_TOP_K: u32 = 16;
+pub const DFLASH_MAX_RANK: u32 = 256;
+
+/// One sequence of a pass, as [`DflashKernels::attend`] reads it: its slot, the position of its
+/// block's first row, and the first position its ring holds a cell of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DflashSeq {
+    pub slot: u32,
+    pub position: u32,
+    pub from: u32,
+}
+
+impl DflashSeq {
+    pub const BYTES: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in [self.slot, self.position, self.from, 0].into_iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// One sequence for [`DflashKernels::select`]: its newest token, the row of the step record that
+/// takes its first draft (`u32::MAX` for none), how many drafts its window takes, and where they
+/// go in the host's list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DflashSelect {
+    pub newest: u32,
+    pub record_row: u32,
+    pub wanted: u32,
+    pub place: u32,
+}
+
+impl DflashSelect {
+    pub const BYTES: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let words = [self.newest, self.record_row, self.wanted, self.place];
+        for (i, v) in words.into_iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// The shape of the ring of keys and values: per slot and layer the keys of `cells` cells, then
+/// their values, `kv` f16 values per cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring {
+    pub ptr: DevicePtr,
+    pub layers: u32,
+    pub cells: u32,
+    pub kv: u32,
+}
+
+impl Ring {
+    /// The bytes of one slot's ring.
+    pub fn slot_bytes(layers: u32, cells: u32, kv: u32) -> u64 {
+        u64::from(layers) * 2 * u64::from(cells) * u64::from(kv) * 2
+    }
+}
+
+/// The selector's tables and sizes, for [`DflashKernels::select`].
+#[derive(Clone, Copy, Debug)]
+pub struct Selector {
+    pub successor: DevicePtr,
+    pub predecessor: DevicePtr,
+    /// The ggml type id of the tables and the bytes of one row.
+    pub ty: u32,
+    pub row_bytes: u32,
+    pub rank: u32,
+    pub top_k: u32,
+}
+
+/// Why the DFlash drafter's kernels cannot run on a device that reports these, if they cannot:
+/// what the attention kernels need (the layer kernels' features, shuffled clusters a multiple of
+/// 32 wide), `shaderFloat64`, and the invocations of the largest workgroup.
+fn dflash_requirements(
+    attention_unsupported: Option<&str>,
+    shader_float64: bool,
+    workgroup: u32,
+) -> Option<String> {
+    if let Some(reason) = attention_unsupported {
+        Some(format!("the DFlash drafter's kernels need what the attention kernels need: {reason}"))
+    } else if !shader_float64 {
+        Some(
+            "it lacks shaderFloat64: the DFlash drafter's rotary angles are double-precision \
+             arithmetic that the host repeats for the reference"
+                .to_owned(),
+        )
+    } else if workgroup < THREADS {
+        Some(format!("its workgroups have {workgroup} invocations, at least {THREADS} are needed"))
+    } else {
+        None
+    }
+}
+
+/// The drafter's kernels on one device.
+#[derive(Clone, Debug)]
+pub struct DflashKernels {
+    device: Device,
+    tap: Function,
+    conv: Function,
+    swiglu: Function,
+    ring_write: Function,
+    /// The codebooks of the i-quants (`weights::upload_tables`), for the selector.
+    #[allow(dead_code)]
+    tables: Arc<DeviceBuffer>,
+}
+
+fn blocks(values: u32) -> u32 {
+    values.div_ceil(THREADS)
+}
+
+impl DflashKernels {
+    pub fn load(device: &Device) -> Result<Self> {
+        let physical = device.physical();
+        if let Some(reason) = dflash_requirements(
+            physical.attention_unsupported.as_deref(),
+            physical.shader_float64,
+            physical.max_workgroup_size,
+        ) {
+            return Err(Error::Unsupported { device: device.info().name.clone(), reason });
+        }
+        let main = |image: &[u8]| Module::load(device, image)?.function("main");
+        Ok(Self {
+            device: device.clone(),
+            tap: main(TAP)?,
+            conv: main(CONV)?,
+            swiglu: main(SWIGLU)?,
+            ring_write: main(RING_WRITE)?,
+            tables: upload_tables(device)?,
+        })
+    }
+
+    /// The device these kernels are on.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// `dst` row `r` (rows `dst_pitch` values apart) = the mean over `n` streams of `src` row `r`:
+    /// stream `s` starts `stream_pitch` values after stream `s - 1`, its rows are `row_pitch`
+    /// values apart. One stream is a copy.
+    ///
+    /// # Safety
+    ///
+    /// The ranges named must be f32 memory of the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tap(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        n: u32,
+        stream_pitch: u64,
+        row_pitch: u32,
+        dst: DevicePtr,
+        dst_pitch: u32,
+        d: u32,
+        rows: u32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(src)
+            .u32(n)
+            .u64(stream_pitch)
+            .u32(row_pitch)
+            .ptr(dst)
+            .u32(dst_pitch)
+            .u32(d);
+        // SAFETY: the arguments match the kernel; the ranges are the caller's.
+        unsafe { self.tap.launch(stream, [blocks(d), rows, 1], args) }
+    }
+
+    /// The dynamic convolution of `side` (0 before, 1 after) over `rows` rows of `d` values in
+    /// blocks of `block`, into `y`: see `shaders/dflash_conv.comp`.
+    ///
+    /// # Safety
+    ///
+    /// `x` and `y` hold `rows * d` f32, `dynamic` `rows` rows of `d / group * kernel * 2`, `base`
+    /// `d * kernel * 2`; `y` overlaps nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn conv(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        dynamic: DevicePtr,
+        base: DevicePtr,
+        y: DevicePtr,
+        d: u32,
+        group: u32,
+        kernel: u32,
+        side: u32,
+        block: u32,
+        rows: u32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(x)
+            .ptr(dynamic)
+            .ptr(base)
+            .ptr(y)
+            .u32(d)
+            .u32(group)
+            .u32(kernel)
+            .u32(side)
+            .u32(block);
+        // SAFETY: as documented.
+        unsafe { self.conv.launch(stream, [blocks(d), rows, 1], args) }
+    }
+
+    /// `out = silu(gate) * up` over `n` values.
+    ///
+    /// # Safety
+    ///
+    /// Each buffer holds `n` f32.
+    pub unsafe fn swiglu(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n);
+        let grid = grid_1d(blocks(n), self.device.physical().max_work_group_count[0]);
+        // SAFETY: as documented.
+        unsafe { self.swiglu.launch(stream, grid, args) }
+    }
+
+    /// Writes rows of keys and values (`kv` f32 each) into `ring` at layer `layer`, the slot and
+    /// position of each row read from `slots` and `positions` (a slot `u32::MAX` is skipped).
+    ///
+    /// # Safety
+    ///
+    /// The arrays hold `rows` entries; every slot named has its ring.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ring_write(
+        &self,
+        stream: &Stream,
+        k: DevicePtr,
+        v: DevicePtr,
+        ring: &Ring,
+        slots: DevicePtr,
+        positions: DevicePtr,
+        layer: u32,
+        rows: u32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(k)
+            .ptr(v)
+            .ptr(ring.ptr)
+            .ptr(slots)
+            .ptr(positions)
+            .u32(layer)
+            .u32(ring.layers)
+            .u32(ring.cells)
+            .u32(ring.kv);
+        // SAFETY: as documented.
+        unsafe { self.ring_write.launch(stream, [rows, 1, 1], args) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_load_refuses_by_name_and_only_what_it_needs() {
+        let reason = dflash_requirements(Some("no shuffles"), true, 1024).expect("refused");
+        assert!(
+            reason.starts_with("the DFlash drafter's kernels need what the attention kernels need"),
+            "{reason}"
+        );
+        assert!(reason.contains("no shuffles"));
+        let reason = dflash_requirements(None, false, 1024).expect("refused");
+        assert!(reason.contains("shaderFloat64"), "{reason}");
+        let reason = dflash_requirements(None, true, 128).expect("refused");
+        assert!(reason.contains("128") && reason.contains("256"), "{reason}");
+        assert_eq!(dflash_requirements(None, true, THREADS), None);
+        assert_eq!(dflash_requirements(None, true, 1024), None);
+    }
+}
