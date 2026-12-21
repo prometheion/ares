@@ -203,6 +203,11 @@ impl<B: Gpu> TowerAt<B> {
         self.tower.pinned_bytes()
     }
 
+    /// What the tower's attention runs on, for the load log of the device.
+    pub fn attention_note(&self) -> String {
+        self.tower.attention_note()
+    }
+
     /// Runs a job of the conductor on `stream` and waits for it: the units it
     /// names, after the image's patch rows went into the scratch when it is the
     /// first of its pass, and the rows read back when it is the last.

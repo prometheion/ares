@@ -108,6 +108,9 @@ pub struct PartReport {
     /// Every reservation in the device's ledger once the part was built: the
     /// runtime's (step record, page tables, pool of pages) and the part's own.
     pub ledger: Vec<(String, u64)>,
+    /// What the attention of the image tower runs on, on the part that runs
+    /// the tower (`None` on the others and without a projector): for the log.
+    pub tower_attention: Option<String>,
 }
 
 /// Why a model could not be set up.
@@ -586,6 +589,7 @@ impl<A: DenseArchitecture> Dense<A> {
             layouts: part.layouts().clone(),
             mixer_reads: part.mixer_read_choices(),
             ledger: cx.ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
+            tower_attention: tower.as_ref().map(TowerAt::attention_note),
         });
         // The ids of the drafters in the record, in the order of `drafters`.
         let ids = DrafterIds::new(self.placement.mtp().is_some(), self.dflash_drafts().is_some());

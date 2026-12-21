@@ -136,6 +136,21 @@ fn the_27b_reads_an_image_on_cuda_and_on_vulkan() {
         let tower = log.lines().find(|l| l.contains("the projector's tower on")).unwrap_or("");
         eprintln!("RES {name}: {tower}");
         assert!(tower.contains(&name.replace("cuda", "CUDA").replace("vulkan", "Vulkan")), "{log}");
+        // The kernel the attention runs on, which on Vulkan the load measured, is in the log of
+        // the device that runs the tower.
+        let attention = log
+            .lines()
+            .find(|l| l.contains("the image tower: the attention runs on"))
+            .unwrap_or("");
+        eprintln!("RES {name}: {attention}");
+        let kernels: &[&str] = match name {
+            "vulkan" => &["on cooperative matrices (measured at load", "on tiles in shared memory"],
+            _ => &["on tensor cores"],
+        };
+        assert!(
+            kernels.iter().any(|kernel| attention.contains(kernel)),
+            "the log names the attention's kernel: {log}"
+        );
         text
     };
     let on_cuda = cuda.then(|| run(None, "ram"));

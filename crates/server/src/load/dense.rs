@@ -1585,6 +1585,9 @@ fn log_taken<A: DenseArchitecture>(
         if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
+        if let Some(note) = &report.tower_attention {
+            tracing::info!("device {}: the image tower: {note}", h.device.ordinal());
+        }
     }
     Ok(())
 }

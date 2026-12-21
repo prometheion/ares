@@ -1791,6 +1791,10 @@ impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
         Ok(())
     }
 
+    fn attention_note(&self) -> String {
+        "the attention runs on tensor cores (the one kernel CUDA has)".to_owned()
+    }
+
     unsafe fn norm_f16(
         &self,
         stream: &Stream,

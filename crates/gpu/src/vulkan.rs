@@ -2415,6 +2415,10 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
         Ok(ares_vulkan::TowerKernels::prepare(self)?)
     }
 
+    fn attention_note(&self) -> String {
+        self.attention_kind().to_string()
+    }
+
     unsafe fn norm_f16(
         &self,
         stream: &Stream,

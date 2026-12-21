@@ -25,6 +25,11 @@ pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// that no pass pays for it.
     fn prepare(&self) -> Result<()>;
 
+    /// What the attention runs on on this device, for the load log: on Vulkan which kernel the
+    /// check at load picked and what it measured (cooperative matrices or tiles in shared
+    /// memory, and why), on CUDA the one kernel it has.
+    fn attention_note(&self) -> String;
+
     unsafe fn norm_f16(
         &self,
         stream: &B::Stream,

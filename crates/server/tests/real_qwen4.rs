@@ -679,6 +679,10 @@ fn reads_an_image(model: &Path, projector: &Path, on: &[&str], port: u16) {
     let mut server = serve_model(model, port, &flags, SLOW);
     let log = server.logged().join("\n");
     assert!(log.contains("the projector's tower on"), "{log}");
+    assert!(
+        log.contains("the image tower: the attention runs on"),
+        "the attention's kernel: {log}"
+    );
     let url = data_url("image/png", &shapes());
     let ask = |question: &str| {
         let body = json!({

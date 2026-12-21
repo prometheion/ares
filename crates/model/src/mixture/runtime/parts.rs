@@ -294,7 +294,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Some(peers) = peers {
             open::connect(&mut part, &self.placement, c, index, &peers)?;
         }
-        let report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
+        let mut report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
+        report.tower_attention = tower.as_ref().map(TowerAt::attention_note);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
         // The checkpoints of this device: what the model said it keeps of a
         // sequence here is what it copies.

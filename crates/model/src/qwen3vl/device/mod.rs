@@ -311,6 +311,12 @@ impl<B: Gpu> DeviceTower<B> {
         }
     }
 
+    /// What the attention of this tower runs on, for the load log
+    /// ([`ares_gpu::TowerKernels::attention_note`]).
+    pub fn attention_note(&self) -> String {
+        self.tower.attention_note()
+    }
+
     /// The page-locked RAM the weights hold: the whole image in RAM, nothing in
     /// VRAM. The model that carries the tower adds it to what it books as
     /// required (`ares_runtime::Model::pinned_ram`), so that it counts in the

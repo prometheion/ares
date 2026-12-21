@@ -2115,6 +2115,9 @@ fn log_taken<B: MixtureGpu>(
         if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
+        if let Some(note) = &report.tower_attention {
+            tracing::info!("device {}: the image tower: {note}", h.device.ordinal());
+        }
         tracing::info!(
             "device {}: the ledger holds {} in {} reservations when the part is open: {}",
             h.device.ordinal(),
