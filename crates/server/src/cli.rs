@@ -931,10 +931,6 @@ mod tests {
             run(&["--model=m", "--expert-prune=skip:1"]).model.load.expert_prune,
             Some(ExpertPrune { rule: PruneRule::Skip, from_rank: 1 })
         );
-        // Draft trees are a trade-off: off unless asked for.
-        assert!(!run(&["--model=m"]).model.load.draft_trees);
-        assert!(run(&["--model=m", "--draft-trees", "on"]).model.load.draft_trees);
-        assert!(!run(&["--model=m", "--draft-trees=off"]).model.load.draft_trees);
         // The MTP links over a window of the newest cells: off unless asked for (#327).
         assert!(!run(&["--model=m"]).model.load.mtp_window);
         assert!(run(&["--model=m", "--mtp-window", "on"]).model.load.mtp_window);
@@ -1074,6 +1070,20 @@ mod tests {
         // The names of llama-server are not options of Ares.
         for name in ["--temp", "--n-predict", "-n", "--typical", "-s"] {
             assert_eq!(parse_strs(&["--model=m", name, "1"]), Err(unknown(name)));
+        }
+    }
+
+    #[test]
+    fn draft_trees_are_always_on_and_have_no_option() {
+        // Every load offers trees: there is no switch, so the name is an unknown option like any
+        // other, in each of its spellings.
+        assert!(options::find("--draft-trees").is_none());
+        for (args, name) in [
+            (&["--model=m", "--draft-trees", "on"][..], "--draft-trees"),
+            (&["--model=m", "--draft-trees=off"], "--draft-trees=off"),
+            (&["--draft-trees", "--model=m"], "--draft-trees"),
+        ] {
+            assert_eq!(parse_strs(args), Err(unknown(name)), "{args:?}");
         }
     }
 
@@ -1477,6 +1487,7 @@ mod tests {
             ("[m]\nmodel = /m.gguf\n", ":1: a configuration file has no sections"),
             ("model /m.gguf\n", ":1: 'model /m.gguf' is not a key"),
             ("model = /m.gguf\nctx-size = 1\n", ":2: Ares has no option 'ctx-size': the context"),
+            ("model = /m.gguf\ndraft-trees = on\n", ":2: Ares has no option 'draft-trees'"),
             ("model = /m.gguf\nhelp = true\n", ":2: 'help' is not an option to keep in a file"),
             (
                 "model = /m.gguf\nno-reasoning-preserve = true\n",

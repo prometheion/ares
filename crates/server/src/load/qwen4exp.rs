@@ -249,7 +249,7 @@ impl Pipeline for MixtureLoad<'_> {
                     logit_rows: asked.logit_rows(),
                     window_rows: asked.window_rows(),
                     max_slots: parallel,
-                    trees: options.draft_trees,
+                    trees: plan::SERVED_TREES,
                     ..Options::default()
                 },
             )
@@ -940,7 +940,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
                 mtp_window,
-                trees: self.options.draft_trees,
+                trees: plan::SERVED_TREES,
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
@@ -1773,7 +1773,7 @@ pub(super) fn outlook(
         window_rows,
         max_slots: parallel,
         drafter_bytes,
-        trees: options.draft_trees,
+        trees: plan::SERVED_TREES,
         ..Options::default()
     };
     let total: Vec<(u64, u64)> = devices

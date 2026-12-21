@@ -579,7 +579,7 @@ sparse attention's dense limit stay chains. On mixtures the store keeps, per tok
 the first two MoE layers its route records saw, and the conductor tells it the tree's drafted
 nodes before the verifying step begins.
 
-Trees are requested with `--draft-trees on` (`Options::trees`); off, every drafter offers its chain and no tree-only memory is allocated. Alternating tree/chain runs and their numbers are in
+The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::trees`): every step chooses between a tree and the greedy chain of the same pass in one currency, so a tree is taken only where it pays, and the trees cost a few MiB of branch state and K/V. The model crates keep `Options::trees` so that a measurement can switch them off (`qwen35_run --no-trees`): every drafter then offers its chain and no tree-only memory is allocated. Alternating tree/chain runs and their numbers are in
 [`../experiments/draft-trees.md`](../experiments/draft-trees.md).
 
 **Not built:**

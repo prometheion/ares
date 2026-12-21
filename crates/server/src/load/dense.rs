@@ -622,7 +622,7 @@ impl Asked {
             mtp: self.mtp,
             mtp_file: self.mtp_file.clone(),
             dflash: self.dflash.clone(),
-            trees: options.draft_trees,
+            trees: plan::SERVED_TREES,
             ..defaults
         };
         if let Some(batch) = options.batch.filter(|b| *b > part.max_rows) {

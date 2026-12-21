@@ -265,10 +265,6 @@ pub struct LoadOptions {
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
-    /// Whether drafters offer best-first draft trees instead of greedy chains
-    /// (`--draft-trees`). Off by default: trees pay on some prompts and cost on
-    /// others (`docs/dev/experiments/draft-trees.md`).
-    pub draft_trees: bool,
     /// Whether a mixture's MTP links attend over a window of the newest cells past the
     /// indexer's dense limit, where the load measures that it costs a link no more than the
     /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
@@ -351,7 +347,6 @@ impl LoadOptions {
             max_request_context: None,
             step_profile: None,
             expert_prune: None,
-            draft_trees: false,
             mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
@@ -1092,6 +1087,15 @@ pub fn cache_format(name: &str) -> Option<CacheFormat> {
 /// outlook (what `recommend` reports) both take it from here, so the outlook plans the keys' VRAM
 /// the load will hold.
 pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
+
+/// Whether the drafters offer best-first draft trees: always. Every step chooses between a tree
+/// and the greedy chain of the same pass by their path chances, in one currency, so it takes a
+/// tree only where it pays. On the 27B with DFlash2 and with the MTP block, and on the 35B
+/// mixture, trees measured within noise or faster than chains on every prompt
+/// (`docs/dev/experiments/draft-trees.md`), and they cost a few MiB of branch state and K/V. A
+/// load and its outlook (what `recommend` reports) both take it from here, so the outlook plans
+/// the tree memory the load will hold.
+pub const SERVED_TREES: bool = true;
 
 /// The name of a format of an indexer's pooled keys in the log.
 pub fn key_format_name(format: KeyFormat) -> &'static str {

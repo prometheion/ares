@@ -630,15 +630,6 @@ pub const OPTIONS: &[Opt] = &[
     )
     .heading("Drafts and steps."),
     Opt::model(
-        "--draft-trees",
-        "<on|off>",
-        "Whether drafters offer best-first draft trees, each node a verification row, and the \
-         scheduler chooses between a tree and the greedy chain of the same pass by their path \
-         chances. On the 27B with DFlash2 trees cut the steps of the German prompt and of code \
-         and added a step to English and to a rewrite; the choice is a trade-off measured per \
-         prompt [default: off]",
-    ),
-    Opt::model(
         "--batch-size",
         "<ROWS>",
         "Most rows of prompt in one step while a prompt is read alone. Above --ubatch-size \
@@ -1611,13 +1602,6 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.step_profile = Some(steps);
         }
         "--expert-prune" => load.expert_prune = expert_prune(value)?,
-        "--draft-trees" => {
-            load.draft_trees = match value {
-                "on" => true,
-                "off" => false,
-                _ => return Err(invalid("--draft-trees", value, "on or off")),
-            }
-        }
         "--mtp-window" => {
             load.mtp_window = match value {
                 "on" => true,

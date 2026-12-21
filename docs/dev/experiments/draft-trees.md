@@ -1,7 +1,8 @@
 # Experiments: draft trees
 
 Dated measurements, kept as they were taken. Not kept current: each names its date, build and
-machine.
+machine. The entries of 2026-12-19 and 2026-12-20 name the option `--draft-trees`, which existed
+then; the last entry (2026-12-21) is why it was removed and trees are always on.
 
 ## Draft trees against chains on Qwen3.8-27B (2026-12-19)
 
@@ -43,8 +44,8 @@ Trees win on the German prompt and on code here, and lose on English and the rew
 earlier tree run under higher host load took 16, 14, 15 and 13 steps on the same prompts
 (89.7, 109.1, 100.4 and 110.5 tokens/s), while chains took 18, 11, 14 and 11 (80.8, 140.7,
 108.6 and 134.9). The scheduler's choice depends on the measured step prices, so trees are a
-trade-off rather than a pure improvement on the 27B; the server keeps them off unless
-`--draft-trees on` is given.
+trade-off rather than a pure improvement on the 27B; the server kept them off unless
+`--draft-trees on` was given (until the entry of 2026-12-21 below).
 
 Load, unload and VRAM at the same settings (`RES engine: loaded in` and `RES unload` lines):
 chains loaded in 9.1 s and unloaded in 0.24 s, with device 0 (RTX 4070) taking 11040 MiB and
@@ -72,3 +73,55 @@ The server loaded the 35B in 3.3 s with the saved role split (11.0 s on the firs
 RTX 3060, and stopped in 0.65 s. With trees on, the RTX 4070's ledger added `qwen4exp tree
 branch state` 6.0 MiB and `qwen4exp attention layers: K/V of draft trees` 320.0 KiB; with
 `--draft-trees off` neither reservation is made.
+
+## Trees on against off after the fixes of the review: trees are always on (2026-12-21)
+
+Measured on the head `bf7cc238` plus the example's `--engine` output (`8a81a16d`), release build of
+the same binary for both modes, exclusive on the GPUs, machine load 2.6 to 7.0 at the start of
+each run. The earlier entries had losing prompts (English and rewrite) at the time of the
+review's findings 1 and 4 (the register growth of the chain kernels, the acceptance counts of a
+tree); after those fixes the losses are gone.
+
+**Qwen3.8-27B `UD-Q4_K_S`** (production's split 0.625 / 0.375, `--kv q5`, the German/English
+draft vocabulary), `qwen35_run --engine 8`, fast products, 384 tokens, seven prompts (German,
+English, code, a rewrite, and a second German, English and code prompt), each pair is trees on
+then `--no-trees`, 9 pairs per cell for MTP and DFlash2 and 3 for both together. Mean decode
+tokens a second, trees against chains:
+
+| Drafter | german | english | code | rewrite | german2 | english2 | code2 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| MTP block | +0.5 % | +1.1 % | +2.7 % | -7.9 % (median pair -0.5 %) | +2.7 % | +1.5 % | +14.9 % |
+| DFlash2 Q4_K_M | +3.0 % | +3.5 % | -0.1 % | -4.2 % (median pair +0.1 %) | +1.8 % | +4.7 % | -0.7 % |
+| both | -0.1 % | +3.4 % | +7.5 % | +12.6 % | +4.1 % | +4.8 % | +14.1 % |
+
+- Within noise or faster in every cell except the two means of the copy-heavy rewrite for MTP and
+  DFlash2. That prompt runs in two modes with chains alone as well (88 to 93 tokens a second, or
+  130 to 149, depending on whether the engine takes the n-gram drafter's 7-token chains from the
+  start): the medians of the pairs are -0.5 % and +0.1 %, and the share of low-mode runs does not
+  differ between trees and chains at 9 runs a cell (Fisher p about 0.6). In the low mode trees took
+  fewer steps (DFlash2 92 to 96 against 101 to 102).
+- With exact products (`--precision exact`, 128 tokens, four prompts) the text with trees is token
+  for token the text of `--no-trees`, for MTP and for DFlash2; branched paths ran (4 to 17 of 9
+  to 36 tree windows).
+- Four sequences at once (`--concurrent 4`, exact products, 384 tokens): some answers differ from
+  the text of the same prompt alone, with trees, without them and with no model drafter at all,
+  and on main as well, so batch composition changes the exact products and trees are not the cause.
+
+**Qwen4-35B-A3B-Uncensored-AD-IQ4_XS with its MTP block** (tensor split, `--parallel 1 --kv q8
+--ram 14G --context 8192`), the server, 128 tokens, aggregate decode tokens a second over two sets
+of four prompts, three rounds each:
+
+| | set A | set B |
+| --- | --- | --- |
+| main | 112.1 | 124.0 |
+| this branch, `--draft-trees off` | 112.8 | 126.4 |
+| this branch, `--draft-trees on` | 111.7 | 123.1 |
+
+Trees on against off: -1 % and -3 %, within noise. The chain path of the branch against main:
++1 % and +2 %. Trees add 6.0 MiB of branch state and 320 KiB of K/V on the RTX 4070 and nothing
+on the RTX 3060's ledger; VRAM after warm-up 11 668 MiB with trees against 11 662 without.
+
+The scheduler prices a tree and the greedy chain of the same pass in one currency and takes the
+tree only where it is worth more, so on these measurements trees never lose; by the rule of
+`AGENTS.md` (a pure improvement is on, with no option) `--draft-trees` is removed and the server
+always offers trees. `qwen35_run --no-trees` stays as a measurement switch of the example.
