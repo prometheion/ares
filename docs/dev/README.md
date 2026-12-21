@@ -111,8 +111,8 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 ```
 
 - **Synthetic models.** `ares-model`'s `synthetic` module (`crates/model/src/synthetic.rs`,
-  re-exporting the generators) writes deterministic made-up GGUF files for every supported
-  architecture, so the core suite and the server's behavior suites need no real model:
+  re-exporting the generators) writes deterministic made-up GGUF files for the architectures
+  below, so the core suite and the server's behavior suites need no real model:
   - `qwen35` (`crates/testing/src/synthetic/qwen35`, `Shape::default`, `Shape::byte_vocab`,
     `Shape::served`, `Shape::served_printable`, `Synthetic::draft_bytes`): dense recurrent and
     attention models, in memory, with optional MTP block, tied or untied head, and a byte-level
@@ -133,6 +133,10 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
     shapes, small and of realistic widths written streamed (`q4synth`).
   - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
+  - `muse-glimmer` has no generator in the module: `crates/model/tests/muse_glimmer.rs` writes its
+    own small made-up files (sliding and full layers) for the reference and the pipeline on one
+    device and on a tensor split, and `ARES_TEST_MUSE` names the real file for the tokenizer and
+    draft-vocabulary checks.
   `cargo run -p ares-model --example synthetic -- OUT_DIR [kind]` writes the `qwen35` and `qwen3vl`
   files (`f32|q8_0`, `qwen35-bytes`, `qwen35-served`, `qwen35-mtp`, `qwen3vl`); `q4synth` writes
   the `qwen4exp` ones. `ares --self-check` generates the synthetic `qwen35` model for its

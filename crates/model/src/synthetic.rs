@@ -1,9 +1,10 @@
-//! Made-up GGUF models for every supported architecture, so that the
+//! Made-up GGUF models for the architectures below, so that the
 //! configuration, the references, the pipelines, the drafters, the tokenizer,
 //! the grammar engine and the server can all be tested without downloading a
-//! real model.
+//! real model. (`muse-glimmer` writes its own small files in
+//! `crates/model/tests/muse_glimmer.rs`.)
 //!
-//! Each architecture has its generator under its own module:
+//! Each of these architectures has its generator under its own module:
 //!
 //! - [`qwen35`] (`crates/testing/src/synthetic/qwen35`, re-exported here): dense recurrent and
 //!   attention models, in memory, with optional next-token-prediction block,
