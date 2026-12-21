@@ -374,7 +374,7 @@ that row alone gives after the `k` rows before it were committed, bit for bit:
 | Test | What |
 | --- | --- |
 | `crates/model/tests/qwen35_windows.rs` | every kind of block, every K/V format, windows with rejected drafts, made-up models: every logit, the recurrent state, the stored K and V |
-| `a_row_of_a_draft_window_picks_what_it_picks_alone_on_every_placement` in `tests/qwen35_device_runtime.rs` | the 0.8B on one card, in a tensor split and in a layer split, every format |
+| `a_row_of_a_draft_window_picks_what_it_picks_alone_on_every_placement` in `tests/qwen35_device_runtime.rs` | the synthetic served model on one card, in a tensor split and in a layer split, every format |
 | `a_row_of_a_window_has_the_bits_it_has_alone` in `ares-cuda` | the kernels and the plan |
 | `tests/real_drafts.rs` in `ares-server` | the 27B over HTTP, by the hash of a reply's tokens |
 

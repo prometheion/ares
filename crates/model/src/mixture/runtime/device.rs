@@ -181,6 +181,16 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         let rows = record.rows();
         self.copies_only = rows == 0;
         self.faults.clear();
+        self.part.set_lora_step(
+            (rows > 0)
+                .then(|| {
+                    record
+                        .lora_section()
+                        .map(|(at, count)| (step.record_on_device.offset(at as u64), count))
+                })
+                .flatten(),
+            record.lora_active(),
+        );
         if rows == 0 {
             return self.enqueue_copies_alone(step);
         }

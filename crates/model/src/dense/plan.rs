@@ -24,8 +24,8 @@ use super::part::{
     page_parts,
 };
 use super::placement::{
-    Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes, stream_mixer_bytes,
-    streams_block_bytes,
+    DevicePlan, Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes,
+    stream_mixer_bytes, streams_block_bytes,
 };
 use super::runtime::Spread;
 use crate::blocks::indexer::SCORE_ROWS;
@@ -61,6 +61,27 @@ impl Footprint {
     pub fn total(&self, parallel: u32, pages: u32) -> u64 {
         self.fixed(parallel) + self.per_page * u64::from(pages)
     }
+}
+
+/// The bytes the pairs of `set` take on a device that holds what `plan` says (and the MTP block
+/// when `mtp`): a pair of a block is counted whole on every device that holds a share of the
+/// block, an upper bound under a tensor split (one side is cut, the other whole), the pair of
+/// the embedding on the device that embeds, the head's on the device with rows of it.
+fn lora_bytes(set: &crate::lora::LoraSet, plan: &DevicePlan, mtp: bool) -> u64 {
+    set.pair_bytes()
+        .filter(|(name, _)| match block_of(name) {
+            Some(layer) if layer < plan.blocks.len() => plan.blocks[layer].is_some(),
+            Some(_) => mtp,
+            None if *name == "token_embd.weight" => plan.embedding,
+            None => !plan.head.is_empty(),
+        })
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
+/// The block `blk.<n>.` a tensor name is in.
+fn block_of(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
 /// The bytes of the indexer's scores a page of context adds on device `index` (Q7): a part
@@ -271,6 +292,13 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                     weights += w.head_mixer.as_ref().map_or(0, stream_mixer_bytes);
                 }
                 let mut step_extra = 0u64;
+                // The adapters' pairs (f32, `pipeline/weights.rs`) of what the device holds, and
+                // the low-rank temporary of a step.
+                if let Some(set) = options.lora.as_ref() {
+                    weights +=
+                        lora_bytes(set, plan, placement.mtp().map(|m| m.device) == Some(index));
+                    step_extra += rows * u64::from(set.max_rank) * 4;
+                }
                 match (placement.mtp().filter(|draft| draft.device == index), &w.mtp) {
                     (Some(_), Some(DraftBlock::Layer(mtp))) => {
                         let at = &mtp.attention;
@@ -534,6 +562,51 @@ pub fn heads_for_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The adapters' pairs a device holds, by the blocks it has, the embedding and the head
+    /// (finding 3 of the review of #443).
+    #[test]
+    fn lora_bytes_follow_the_blocks_the_embedding_and_the_head_of_a_device() {
+        use crate::dense::placement::BlockSlice;
+        use crate::lora::{Adapter, LoraSet, Pair, PairKind};
+        let pair = |rank: u32, n_in: u32, n_out: u32| Pair {
+            kind: PairKind::Matrix,
+            rank,
+            n_in,
+            n_out,
+            a: Vec::new(),
+            b: Vec::new(),
+        };
+        let adapter = Adapter {
+            path: "a.gguf".into(),
+            initial_scale: 1.0,
+            fingerprint: String::new(),
+            pairs: [
+                ("blk.0.ffn_down.weight", pair(2, 8, 4)),
+                ("blk.1.ffn_down.weight", pair(2, 8, 4)),
+                ("blk.2.nextn.eh_proj.weight", pair(2, 8, 4)),
+                ("output.weight", pair(2, 4, 16)),
+                ("token_embd.weight", pair(2, 4, 16)),
+            ]
+            .into_iter()
+            .map(|(name, pair)| (name.to_owned(), pair))
+            .collect(),
+        };
+        let set = LoraSet { adapters: vec![adapter], max_rank: 2 };
+        let slice = || Some(BlockSlice { heads: 0..1, ffn: 0..1 });
+        let (block, head, embed) = (2 * (8 + 4) * 4, 2 * (4 + 16) * 4, 2 * (4 + 16) * 4);
+        let first = DevicePlan { blocks: vec![slice(), None], embedding: true, head: 0..0 };
+        assert_eq!(lora_bytes(&set, &first, false), block + embed);
+        let second = DevicePlan { blocks: vec![None, slice()], embedding: false, head: 0..16 };
+        assert_eq!(lora_bytes(&set, &second, false), block + head);
+        // The MTP block (`blk.<n_layer>`) is on the device that drafts.
+        assert_eq!(lora_bytes(&set, &second, true), 2 * block + head);
+        // A tensor split gives every device a share of a block: the whole pair counts on each.
+        let both = DevicePlan { blocks: vec![slice(), slice()], embedding: false, head: 0..0 };
+        assert_eq!(lora_bytes(&set, &both, false), 2 * block);
+        assert_eq!(block_of("blk.12.attn_q.weight"), Some(12));
+        assert_eq!(block_of("output.weight"), None);
+    }
     use ares_cuda::CacheFormat;
     use std::path::Path;
 

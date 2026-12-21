@@ -170,6 +170,8 @@ pub struct Options {
     /// tool of the tests and of `qwen35_run --launches`, which hold the graphs to the bits of
     /// the launches.
     pub graphs: bool,
+    /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
+    pub lora: Option<Arc<crate::lora::LoraSet>>,
     /// Pages of the pool of K/V and keys as the runtime lays it out (`DeviceContext::pages`):
     /// what the bytes of a page in VRAM are counted over where some pages are far
     /// ([`Options::near_pages`]); 0 where every page is in VRAM.
@@ -210,6 +212,7 @@ impl Default for Options {
             pipeline_rows: 256,
             profile: None,
             graphs: true,
+            lora: None,
             pool_pages: 0,
             near_pages: None,
         }
@@ -473,6 +476,11 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// Whether the last [`Part::prepare`] or fused kernel prepared for the
     /// decode kernels in several launches ([`Part::in_batches`]).
     batched: std::cell::Cell<bool>,
+    /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
+    /// count), or `None` for a step without adapters.
+    lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
+    /// The adapters with a non-zero scale on some row of the step.
+    lora_active: Vec<bool>,
     page_bytes: u64,
     /// The model's MTP block, on the device that holds it.
     mtp: Option<mtp::Mtp<B, A>>,
@@ -773,6 +781,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             index,
             LoadOptions {
                 layouts: opts.layouts,
+                lora: opts.lora.clone(),
                 precision: opts.precision,
                 decode_rows,
                 prompt_rows,
@@ -983,11 +992,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let places =
             Places::new(device, ram, checkpoint.bytes(), checkpoints, opts.profile.is_some())?;
         let rope = &c.attention.rope;
+        // The device weights hold the adapter slices; the part does not need the host's
+        // dequantized copies after this point.
+        let mut stored_opts = opts.clone();
+        stored_opts.lora = None;
         Ok(Self {
             index,
             n_devices: placement.n_devices(),
             split: placement.split,
-            opts: opts.clone(),
+            opts: stored_opts,
             device: device.clone(),
             kernels: kernels.clone(),
             layers,
@@ -1037,6 +1050,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             parcels: Vec::new(),
             normed: Normed::No,
             batched: std::cell::Cell::new(false),
+            lora_step: std::cell::Cell::new(None),
+            lora_active: Vec::new(),
             page_bytes,
             mtp,
             inbound: None,
@@ -1813,6 +1828,27 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.rotary = rotary;
     }
 
+    /// The LoRA scales of the next step: the device pointer to the per-row scales and the
+    /// number of adapters each row has, or `None` for no LoRA on this step.
+    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>, active: Vec<bool>) {
+        self.lora_step.set(lora);
+        self.lora_active = if lora.is_some() { active } else { Vec::new() };
+    }
+
+    /// Which `(adapter, tensor)` pairs the part's device bound.
+    pub(crate) fn lora_bound_pairs(&self) -> &[(u32, String)] {
+        &self.w.lora_bound
+    }
+
+    /// Whether the adapter group `id` has any adapter active on this step.
+    pub(crate) fn lora_group_active(&self, id: u32) -> bool {
+        let Some(group) = self.w.lora_groups.get(id as usize) else { return false };
+        group
+            .entries
+            .iter()
+            .any(|e| self.lora_active.get(e.adapter as usize).copied().unwrap_or(false))
+    }
+
     /// The rotary positions of the step's rows, as [`Part::set_rotary`] gave them.
     pub(super) fn rotary_of_step(&self) -> Vec<[i32; 4]> {
         self.rotary.clone()
@@ -1847,6 +1883,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // caller's.
             unsafe {
                 self.layers.embed_gather(stream, env.step, dims, &source, x)?;
+                self.lora_embed(stream, env.step, x, dims.n_rows)?;
                 rows::splice(stream, x, self.d, &std::mem::take(&mut self.spliced))?;
             }
             if self.streams.is_some() {
@@ -1896,12 +1933,19 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         unsafe {
             self.prepare(stream, picked, self.d, dims.n_out, &parts, Prepared::default())?;
             match (parts.as_slice(), dims.n_out) {
-                ([whole], n) => self.product(stream, whole, n, logits)?,
+                ([whole], n) => self.product_picked(stream, whole, picked, n, logits, env.step)?,
                 // One row: every part writes its columns where they belong.
                 (parts, 1) => {
                     let mut at = 0u64;
                     for part in parts {
-                        self.product(stream, part, 1, logits.offset(at * 4))?;
+                        self.product_picked(
+                            stream,
+                            part,
+                            picked,
+                            1,
+                            logits.offset(at * 4),
+                            env.step,
+                        )?;
                         at += u64::from(part.n_out);
                     }
                 }
@@ -1910,7 +1954,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 (parts, n) => {
                     let (mut aside, mut at) = (self.at(self.s.logit_parts), 0u32);
                     for part in parts {
-                        self.product(stream, part, n, aside)?;
+                        self.product_picked(stream, part, picked, n, aside, env.step)?;
                         self.layers
                             .place_rows(stream, aside, logits, n, part.n_out, head.n_out, at)?;
                         aside = aside.offset(u64::from(n) * u64::from(part.n_out) * 4);
@@ -2109,9 +2153,15 @@ fn streams_of<B: Gpu>(
         .flat_map(|m| [Some(m.down.ty), Some(m.up.ty), m.inject.map(|i| i.ty)])
         .flatten()
         .collect();
-    // A device without the fused read for these mixers reads through the chain of separate
+    // A device without the fused read for these mixers, or a mixer matrix adapted by LoRA
+    // (whose delta the chain of separate products adds), reads through the chain of separate
     // kernels (`part/streams.rs`).
-    let fused = kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
+    let lora_mixers = streams.blocks.iter().flatten().chain(&streams.head).any(|m| {
+        m.down.lora != crate::pipeline::weights::NO_LORA
+            || m.up.lora != crate::pipeline::weights::NO_LORA
+            || m.inject.is_some_and(|i| i.lora != crate::pipeline::weights::NO_LORA)
+    });
+    let fused = !lora_mixers && kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
     if fused {
         // Whether each shape's fused read is faster in one launch or in two, on this device; a
         // probe that fails leaves the shape on the two launches.

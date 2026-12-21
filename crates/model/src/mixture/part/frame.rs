@@ -94,6 +94,8 @@ pub(super) struct Scratch {
     pub(super) act: u64,
     pub(super) attn_state: u64,
     pub(super) status: u64,
+    /// The low-rank temporary of the LoRA kernels: `max_rows * max_rank` f32 values.
+    pub(super) lora: u64,
     // Mixture of experts.
     pub(super) logits: u64,
     pub(super) hidden: u64,
@@ -735,6 +737,8 @@ impl Frame {
         s.nrm = take!(gram * rows * wide * 4);
         carve.len = carve.len.max(shared_end);
         s.status = take!(16);
+        let lora_rank = opts.lora.as_ref().map_or(0, |l| l.max_rank);
+        s.lora = if lora_rank > 0 { take!(rows * u64::from(lora_rank) * 4) } else { 0 };
         let expert_shape = ares_gpu::ExpertShape {
             n_embd: n as u32,
             n_ff: c.experts().ff as u32,

@@ -210,6 +210,8 @@ pub struct Options {
     /// indexer's picks, and the copies in VRAM that hold it (#327). The model's parts carry it
     /// for the block (`mtp::block_options`) and attend as before.
     pub mtp_window: MtpWindow,
+    /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
+    pub lora: Option<Arc<crate::lora::LoraSet>>,
 }
 
 /// The window of the newest cells an MTP block's links attend over past the indexer's dense
@@ -272,6 +274,7 @@ impl Default for Options {
             pass_rows: 0,
             drafter_bytes: 0,
             mtp_window: MtpWindow::default(),
+            lora: None,
         }
     }
 }
@@ -656,6 +659,14 @@ pub struct Part<B: MixtureGpu = Cuda> {
     graphs: StepGraphs<usize>,
     /// Whether decode steps record their layers ([`Part::set_graphs`]).
     use_graphs: bool,
+    /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
+    /// count), or `None` for a step without adapters.
+    lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
+    /// The adapters with a non-zero scale on some row of the step.
+    lora_active: Vec<bool>,
+    /// The first row of the step being enqueued in its record: 0 for a whole step, and the
+    /// micro-batch's first row during a pass.
+    lora_row: std::cell::Cell<u32>,
     /// A piece of layers is being recorded: what follows each router waits for its launch.
     recording: bool,
     /// What follows the routers of the piece being recorded ([`Part::after_router`]).
@@ -774,6 +785,7 @@ impl<B: MixtureGpu> Part<B> {
             &shape.shares,
             head,
             order,
+            opts.lora.clone(),
         )?;
         let starts = first == 0 && role != Role::Worker;
         let layers = first..first + shape.shares.len();
@@ -934,16 +946,29 @@ impl<B: MixtureGpu> Part<B> {
             mixer_types.extend(mixer.inject.map(|m| m.ty));
         }
         let q4 = B::q4(device)?;
-        let fused = q4.mixer.reads_fused(
-            c.n_stream as u32,
-            c.n_embd as u32,
-            c.mixer_rank as u32,
-            &mixer_types,
-        );
+        let lora_mixers = w
+            .layers
+            .iter()
+            .filter_map(|l| l.mixers)
+            .flat_map(|(a, b)| [a, b])
+            .chain(w.head.map(|h| h.mixer))
+            .any(|m| {
+                m.down.lora != crate::pipeline::weights::NO_LORA
+                    || m.up.lora != crate::pipeline::weights::NO_LORA
+                    || m.inject.is_some_and(|m| m.lora != crate::pipeline::weights::NO_LORA)
+            });
+        let fused = !lora_mixers
+            && q4.mixer.reads_fused(
+                c.n_stream as u32,
+                c.n_embd as u32,
+                c.mixer_rank as u32,
+                &mixer_types,
+            );
         if role != Role::Whole && !fused {
             return Err(invalid(
                 "two devices share layers only when the mixers run as fused reads (float \
-                 matrices, a rank that is a multiple of 4 and at most 1024)",
+                 matrices, a rank that is a multiple of 4 and at most 1024, and no LoRA \
+                 adapter on a mixer matrix)",
             ));
         }
         ledger.reserve(format!("{label} step scratch"), f.own.len)?;
@@ -1075,13 +1100,17 @@ impl<B: MixtureGpu> Part<B> {
         let mut f = f;
         let lent_s = f.s;
         f.s = f.own;
+        // The arena holds the adapter slices; the part no longer needs the host's copies, only
+        // the rank that sizes the LoRA temporary of a frame on lent VRAM (`lend_rows`).
+        let mut stored_opts = opts.clone();
+        stored_opts.lora = opts.lora.as_ref().map(|set| Arc::new(set.rank_only()));
         Ok(Self {
             index,
             role,
             first: starts,
             fused,
             flipped: false,
-            opts: opts.clone(),
+            opts: stored_opts,
             device: device.clone(),
             layers: B::LayerKernels::load(&kernels)?,
             kernels,
@@ -1154,6 +1183,9 @@ impl<B: MixtureGpu> Part<B> {
             held: None,
             graphs: StepGraphs::default(),
             use_graphs: true,
+            lora_step: std::cell::Cell::new(None),
+            lora_active: Vec::new(),
+            lora_row: std::cell::Cell::new(0),
             recording: false,
             behind: Vec::new(),
             keys_step: false,
@@ -2325,6 +2357,7 @@ impl<B: MixtureGpu> Part<B> {
                 stream.copy_from_host(at, from, bytes)?;
                 let source = rows::source(&table.shape(), KeptRows::NONE, at);
                 self.layers.embed_gather(stream, self.inbox_at(ib.record), dims, &source, x)?;
+                self.lora_embed(stream, self.inbox_at(ib.record), x, dims.n_rows)?;
                 rows::splice(stream, x, self.n, &std::mem::take(&mut self.spliced))?;
             }
             if self.first {
@@ -2373,16 +2406,268 @@ impl<B: MixtureGpu> Part<B> {
         stream: &B::Stream,
         m: &Mat,
         act: DevicePtr,
+        x: DevicePtr,
         y: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
-        // SAFETY: the matrix is in the arena as the file stores it; the rest
-        // is the caller's guarantee.
+        // SAFETY: the caller's.
+        unsafe { self.product_weight(stream, m, act, y, rows)? };
+        // SAFETY: the caller's.
+        unsafe { self.lora_add(stream, m, x, y, rows) }
+    }
+
+    /// [`Part::product`] for the wanted rows of the output head, whose scales are those of
+    /// the record rows `record`'s list of picked rows names (plus the pass's row offset).
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::product`], with `record` addressing the step record on the device and `rows`
+    /// the number of its picked rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn product_picked(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        act: DevicePtr,
+        x: DevicePtr,
+        y: DevicePtr,
+        rows: u32,
+        record: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { self.product_weight(stream, m, act, y, rows)? };
+        // SAFETY: the caller's.
+        unsafe { self.lora_add_picked(stream, m, x, y, rows, record) }
+    }
+
+    /// The weight product of [`Part::product`], without its LoRA delta.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::product`] for the weight product alone.
+    unsafe fn product_weight(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        act: DevicePtr,
+        y: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the matrix is in the arena as the file stores it; the rest is the caller's
+        // guarantee.
         unsafe {
             if Self::is_wide(rows) {
-                return self.wide_product(stream, m, act, y, rows);
+                self.wide_product(stream, m, act, y, rows)
+            } else {
+                Ok(self.kernels.matvec(
+                    stream,
+                    m.ty,
+                    self.w.mat(m),
+                    act,
+                    y,
+                    m.n_in,
+                    m.n_out,
+                    rows,
+                )?)
             }
-            self.kernels.matvec(stream, m.ty, self.w.mat(m), act, y, m.n_in, m.n_out, rows)?;
+        }
+    }
+
+    /// Adds the LoRA delta of `m` to the product `y` from the plain f32 rows `x`.
+    ///
+    /// # Safety
+    ///
+    /// `x` must address `rows * m.n_in` f32 values, `y` `rows * m.n_out` f32 values, and the
+    /// scratch holds the low-rank temporary.
+    pub(super) unsafe fn lora_add(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        y: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        if m.lora == crate::pipeline::weights::NO_LORA || rows == 0 {
+            return Ok(());
+        }
+        let Some((scales, count)) = self.lora_step.get() else { return Ok(()) };
+        if count != self.w.lora_adapters {
+            return Err(invalid(format!(
+                "a step names {count} LoRA adapters and the model holds {}",
+                self.w.lora_adapters
+            )));
+        }
+        if scales == DevicePtr::NULL {
+            return Ok(());
+        }
+        let Some(group) = self.w.lora_groups.get(m.lora as usize) else {
+            return Err(invalid("a LoRA group past the model's groups"));
+        };
+        let scales = scales.offset(u64::from(self.lora_row.get()) * u64::from(count) * 4);
+        let tmp = self.at(self.f.s.lora);
+        for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
+            // entry; the scales address `rows * count` f32 values.
+            unsafe {
+                self.kernels.lora_rank(
+                    stream,
+                    x,
+                    self.w.at(entry.a),
+                    tmp,
+                    rows,
+                    entry.n_in,
+                    entry.rank,
+                )?;
+                self.kernels.lora_add(
+                    stream,
+                    tmp,
+                    self.w.at(entry.b),
+                    y,
+                    scales.offset(u64::from(entry.adapter) * 4),
+                    rows,
+                    entry.rank,
+                    entry.n_out,
+                    count,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The plain f32 values in an activation layout at `act` for `n` values a row.
+    pub(super) fn act_f32(&self, act: DevicePtr, n: u32, rows: u32) -> DevicePtr {
+        act.offset(act::Layout::of(u64::from(n) * u64::from(rows)).values_at)
+    }
+
+    /// The LoRA scales of the next step.
+    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>, active: Vec<bool>) {
+        self.lora_step.set(lora);
+        self.lora_active = if lora.is_some() { active } else { Vec::new() };
+        self.lora_row.set(0);
+    }
+
+    /// Which `(adapter, tensor)` pairs the part's device bound.
+    pub(crate) fn lora_bound_pairs(&self) -> &[(u32, String)] {
+        &self.w.lora_bound
+    }
+
+    /// Whether the adapter group `id` has any adapter active on this step.
+    pub(super) fn lora_group_active(&self, id: u32) -> bool {
+        let Some(group) = self.w.lora_groups.get(id as usize) else { return false };
+        group
+            .entries
+            .iter()
+            .any(|e| self.lora_active.get(e.adapter as usize).copied().unwrap_or(false))
+    }
+
+    /// [`Part::lora_add`] for the wanted rows of the output head: the scale of row `row` is
+    /// that of record row `lora_row + picked[row]` in the record's list of picked rows.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::lora_add`], with `record` addressing the step record on the device.
+    unsafe fn lora_add_picked(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        y: DevicePtr,
+        rows: u32,
+        record: DevicePtr,
+    ) -> Result<(), ModelError> {
+        if m.lora == crate::pipeline::weights::NO_LORA || rows == 0 {
+            return Ok(());
+        }
+        let Some((scales, count)) = self.lora_step.get() else { return Ok(()) };
+        if count != self.w.lora_adapters {
+            return Err(invalid(format!(
+                "a step names {count} LoRA adapters and the model holds {}",
+                self.w.lora_adapters
+            )));
+        }
+        if scales == DevicePtr::NULL {
+            return Ok(());
+        }
+        let Some(group) = self.w.lora_groups.get(m.lora as usize) else {
+            return Err(invalid("a LoRA group past the model's groups"));
+        };
+        let tmp = self.at(self.f.s.lora);
+        for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
+            // entry; `record` is the step record whose picked rows name the scales.
+            unsafe {
+                self.kernels.lora_rank(
+                    stream,
+                    x,
+                    self.w.at(entry.a),
+                    tmp,
+                    rows,
+                    entry.n_in,
+                    entry.rank,
+                )?;
+                self.kernels.lora_add_picked(
+                    stream,
+                    record,
+                    tmp,
+                    self.w.at(entry.b),
+                    y,
+                    scales.offset(u64::from(entry.adapter) * 4),
+                    rows,
+                    entry.rank,
+                    entry.n_out,
+                    count,
+                    self.lora_row.get(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the embedding table's LoRA delta to the gathered rows at `x`.
+    pub(super) unsafe fn lora_embed(
+        &self,
+        stream: &B::Stream,
+        record: DevicePtr,
+        x: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some((scales, count)) = self.lora_step.get() else { return Ok(()) };
+        if count != self.w.lora_adapters {
+            return Err(invalid(format!(
+                "a step names {count} LoRA adapters and the model holds {}",
+                self.w.lora_adapters
+            )));
+        }
+        if scales == DevicePtr::NULL || self.w.lora_embed.is_empty() {
+            return Ok(());
+        }
+        let scales = scales.offset(u64::from(self.lora_row.get()) * u64::from(count) * 4);
+        for e in &self.w.lora_embed {
+            if !self.lora_active.get(e.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            // SAFETY: the adapter table and the rows are on the device.
+            unsafe {
+                self.kernels.lora_embed_add(
+                    stream,
+                    record,
+                    self.w.at(e.a),
+                    self.w.at(e.b),
+                    x,
+                    scales.offset(u64::from(e.adapter) * 4),
+                    rows,
+                    e.rank,
+                    self.n,
+                    self.n_vocab,
+                    count,
+                )?;
+            }
         }
         Ok(())
     }
@@ -2400,19 +2685,39 @@ impl<B: MixtureGpu> Part<B> {
         stream: &B::Stream,
         m: &Mat,
         act: DevicePtr,
+        x: DevicePtr,
         y: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
-        // SAFETY: the matrix is in the arena as the file stores it; the rest is the
-        // caller's guarantee.
+        // SAFETY: the caller's.
+        unsafe { self.exact_weight(stream, m, act, y, rows)? };
+        // SAFETY: the caller's.
+        unsafe { self.lora_add(stream, m, x, y, rows) }
+    }
+
+    /// The weight product of [`Part::exact_product`], without its LoRA delta.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::exact_product`] for the weight product alone.
+    unsafe fn exact_weight(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        act: DevicePtr,
+        y: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the matrix is in the arena as the file stores it; the rest is the caller's
+        // guarantee.
         unsafe {
             if Self::is_wide(rows) {
-                return self.wide_float(stream, m, act, y, rows);
+                self.wide_float(stream, m, act, y, rows)
+            } else {
+                let w = self.w.mat(m);
+                Ok(self.kernels.matvec_exact(stream, m.ty, w, act, y, m.n_in, m.n_out, rows)?)
             }
-            let w = self.w.mat(m);
-            self.kernels.matvec_exact(stream, m.ty, w, act, y, m.n_in, m.n_out, rows)?;
         }
-        Ok(())
     }
 
     /// The read of a stream mixer, after the write `write` of the half block
@@ -2485,8 +2790,12 @@ impl<B: MixtureGpu> Part<B> {
                 Product::Up => &mixer.up,
                 Product::Inject => mixer.inject.as_ref().ok_or_else(|| invalid("no inject"))?,
             };
+            let src = match which {
+                Product::Up => self.act_values(s.lo, rank, rows),
+                Product::Down | Product::Inject => self.act_values(s.xn, wide, rows),
+            };
             // SAFETY: as the read's.
-            unsafe { self.exact_product(stream, m, input, output, rows) }
+            unsafe { self.exact_product(stream, m, input, src, output, rows) }
         };
         // SAFETY: scratch of this part sized for the most rows; weights in
         // the arena; a peer's memory as `set_peers` was told.
@@ -2917,8 +3226,8 @@ impl<B: MixtureGpu> Part<B> {
             self.mark(stream, Phase::Exchange)?;
             self.q4.ngram.ngram_decode(stream, shape, self.inbox_at(ib.ngram), emb, rows)?;
             self.mark(stream, Phase::Other)?;
-            self.exact_product(stream, &g.key, self.at(s.emb), self.at(s.key), rows)?;
-            self.exact_product(stream, &g.value, self.at(s.emb), self.at(s.value), rows)?;
+            self.exact_product(stream, &g.key, self.at(s.emb), emb, self.at(s.key), rows)?;
+            self.exact_product(stream, &g.value, self.at(s.emb), emb, self.at(s.value), rows)?;
             self.mark(stream, Phase::Dense)?;
             self.q4.ngram.ngram_gate(
                 stream,
@@ -3126,7 +3435,21 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
             self.shared_up(stream, shared, m, rows, None)?;
-            self.product(stream, &shared.down, self.at(s.act), self.at(s.ysh), rows)?;
+            let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA
+                && self.lora_group_active(shared.down.lora);
+            let down_act = if down_lora {
+                self.kernels.silu_mul_f32(
+                    stream,
+                    self.at(s.sg),
+                    self.at(s.su),
+                    self.at(s.sg),
+                    rows * shared.gate.n_out,
+                )?;
+                self.at(s.sg)
+            } else {
+                self.act_f32(self.at(s.act), shared.down.n_in, rows)
+            };
+            self.product(stream, &shared.down, self.at(s.act), down_act, self.at(s.ysh), rows)?;
         }
         Ok(())
     }
@@ -3185,7 +3508,15 @@ impl<B: MixtureGpu> Part<B> {
                 dims.n_out,
             )?;
             self.mark(stream, Phase::Other)?;
-            self.product(stream, &head.output, self.at(s.act_p), self.at(s.head), dims.n_out)?;
+            self.product_picked(
+                stream,
+                &head.output,
+                self.at(s.act_p),
+                self.at(s.picked),
+                self.at(s.head),
+                dims.n_out,
+                self.inbox_at(self.f.inbox.record),
+            )?;
             self.mark(stream, Phase::Dense)?;
             if self.opts.host_logits {
                 stream.copy_to_host(self.logits_host.as_mut_ptr(), self.at(s.head), bytes)?;

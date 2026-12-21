@@ -53,6 +53,13 @@ pub enum Prompt {
     Text(String),
 }
 
+/// One LoRA adapter a request selects and the scale it applies (llama.cpp's `lora` field).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoraSelection {
+    pub id: u32,
+    pub scale: f32,
+}
+
 /// One request to generate text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateRequest {
@@ -66,6 +73,10 @@ pub struct GenerateRequest {
     /// Generation ends before any of these strings would be emitted; the
     /// matched string itself is not part of the output.
     pub stop: Vec<String>,
+    /// The LoRA adapters this request uses and their scales; `None` or empty takes the
+    /// model's current global adapters.
+    #[serde(default)]
+    pub lora: Option<Vec<LoraSelection>>,
     /// Whether the engine may verify drafts for this request. `false` makes
     /// the request a plain one-token-per-step generation, to compare with.
     pub draft: bool,
@@ -118,6 +129,7 @@ mod tests {
             sampling: Sampling { seed: Some(7), ..Sampling::default() },
             max_tokens: Some(16),
             stop: vec!["\n\n".into()],
+            lora: Some(vec![LoraSelection { id: 1, scale: 0.5 }]),
             draft: true,
             cache: false,
             structure: Some(Structure {

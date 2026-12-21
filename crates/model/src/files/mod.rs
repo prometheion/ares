@@ -178,12 +178,11 @@ mod tests {
     }
 
     /// The ready lists of `docs/user/draft-vocab/` name the tokenizer of the
-    /// Qwen3.5 file (the 0.8B shares it with the 27B and Flash-Next): they
-    /// read for it.
+    /// Qwen3.5/Qwen3.8 family: they read for the 27B file.
     #[test]
     fn the_ready_lists_read_for_the_tokenizer_they_were_made_for() {
-        let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") else {
-            eprintln!("skipped: set ARES_TEST_QWEN35_0_8B");
+        let Some(path) = std::env::var_os("ARES_TEST_QWEN38_27B") else {
+            eprintln!("skipped: set ARES_TEST_QWEN38_27B");
             return;
         };
         let model = ares_gguf::Gguf::open(&path).unwrap();

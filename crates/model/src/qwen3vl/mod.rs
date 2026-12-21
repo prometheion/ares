@@ -30,6 +30,7 @@ mod error;
 pub mod image;
 pub mod projector;
 pub mod reference;
+pub mod synthetic;
 pub mod weights;
 
 pub use config::Config;

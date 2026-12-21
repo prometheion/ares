@@ -35,6 +35,7 @@ const SERVED: &[&str] = &[
     "cache_control",
     "context_management",
     "sse_ping_interval",
+    "lora",
 ];
 
 /// Bookkeeping of the client or of Anthropic's service: accepted, and by
@@ -82,7 +83,7 @@ pub(crate) fn to_chat(body: &Json, purpose: Purpose) -> Result<(Json, Asked), Ap
     let mut chat = Chat::new();
     let mut documents = crate::documents::DocumentBudget::new();
     // llama.cpp's `sse_ping_interval` sets the interval of the stream's pings.
-    for name in ["model", "temperature", "top_p", "top_k", "sse_ping_interval"] {
+    for name in ["model", "temperature", "top_p", "top_k", "sse_ping_interval", "lora"] {
         if let Some(value) = fields.get(name) {
             chat.push((name, value.clone()));
         }

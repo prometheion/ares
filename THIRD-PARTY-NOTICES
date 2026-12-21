@@ -257,6 +257,18 @@ By Neroued and the ninfer contributors.
 Licensed under the Apache License, Version 2.0 (the same text as Ares's
 LICENSE).
 
+Qwen3.5
+--------
+https://huggingface.co/Qwen/Qwen3.5-0.8B (commit 2fc06364715b967f1860aea9cf38778875588b17)
+
+Used in: crates/testing/src/synthetic/qwen35/chat_template.jinja (the chat
+template of Qwen3.5, kept as test data for the synthetic byte-level models; the
+loop over a tool call's argument mapping is the one in unsloth/Qwen3.5-0.8B-GGUF's
+Qwen3.5-0.8B-Q4_K_M.gguf). The file's LICENSE is the Apache License 2.0.
+
+Licensed under the Apache License, Version 2.0 (the same text as Ares's
+LICENSE).
+
 Crates of the download
 ----------------------
 crates/hub fetches models over HTTPS with ureq and rustls (crates.io, not copied). They bring,

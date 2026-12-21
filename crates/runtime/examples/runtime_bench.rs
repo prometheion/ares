@@ -340,6 +340,7 @@ fn run_once(rt: &Runtime, o: &Options, n: usize, round: usize) -> Run {
             .map(|k| char::from(b'a' + ((i * 7 + k * 3 + round) % 26) as u8))
             .collect();
         let request = GenerateRequest {
+            lora: None,
             model: "synthetic".into(),
             prompt: Prompt::Text(prompt),
             sampling: Sampling::default(),

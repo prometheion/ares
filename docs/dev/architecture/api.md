@@ -203,8 +203,8 @@ thinking that quotes itself on purpose, which is why it is opt-in.
 Tests: `guard.rs` (cycles of 100 and 200 tokens, a cycle with a word changed each round, text that
 does not repeat, the same answers with drafts) and `sampling.rs` in `ares-api`. Real model:
 `real_messages`, `a_budget_ends_the_thinking_and_the_answer_follows` (chat and Messages, the budget
-and `display: "omitted"`). With the 0.8B a budget of 24 gave 26 thinking tokens (the budget, a
-newline, the closing tag) and then the answer; the omitted thinking sent back counted the same
+and `display: "omitted"`). In a measured run a budget of 24 gave 26 thinking tokens (the budget,
+a newline, the closing tag) and then the answer; the omitted thinking sent back counted the same
 prompt as the thinking shown.
 
 ## The stop string and the thinking of a reply
@@ -297,13 +297,13 @@ tokens the next prompt does not repeat:
   of 1500 tokens wrote `...` and `"?` where the tokenizer makes `..."` and `?`; the next prompt
   parted there (token 1128 of 1867, so the engine cached the 1024 of whole pages before it). Greedy
   replies did not do it; `tokens_that_are_not_the_tokenizers_own...` holds the arithmetic.
-- **Qwen3.5-0.8B's own template** writes a turn's thinking only after the last user message,
+- **Qwen3.5's own template** writes a turn's thinking only after the last user message,
   whatever `preserve_reasoning` says, so no reply is repeated: the new prompt parts 2 tokens before
   the old one's end (4 with thinking off).
 
-Through the server (`tests/real_reasoning_cache.rs`, the 0.8B on a GPU with the 27B's template,
-greedy), a client that sends `reasoning_content` back gets, from `Snapshot::requests` and
-`/metrics`:
+Through the server (`tests/real_reasoning_cache.rs`, the synthetic small `qwen35` model on a GPU
+with the 27B's template, greedy), a client that sends `reasoning_content` back gets, from
+`Snapshot::requests` and `/metrics`:
 
 | Conversation | Turn | Prompt | Cached | Computed | Replayed |
 | --- | --- | --- | --- | --- | --- |
@@ -399,7 +399,7 @@ duplicates in linear time; a request past either limit or with a repeated name i
 assistant message calling made-up tools with made-up arguments, takes the texts between names,
 keys and values as the format's pieces, and accepts them only if they reproduce the rendered calls
 exactly. Two forms are understood. The first is the one Qwen3.8-27B, Qwen3.8-Flash-Next and
-Qwen3.5-0.8B write (llama.cpp's Qwen3-Coder format):
+the Qwen3.5 models write (llama.cpp's Qwen3-Coder format):
 
 ```text
 <tool_call>
@@ -484,7 +484,7 @@ the rule (or the wait for the trigger) starts after its closing tag, or at a cal
 With `required` or a named function the end tokens are banned while the reply thinks, so it cannot
 end as reasoning alone: it ends with a call or at the limit.
 
-**Cost** (`mask_cost` of `ares-grammar`, the 0.8B's 248,320 tokens, one core under load): a tool's
+**Cost** (`mask_cost` of `ares-grammar`, the Qwen3.5 family's 248,320 tokens, one core under load): a tool's
 grammar compiles in about a millisecond. A step's mask along random walks takes a median of 2 µs
 inside a string argument (3 µs at the 90th percentile, 1.8 ms at most) and 3 µs inside JSON
 arguments (5 µs, 53 µs at most).
@@ -509,7 +509,8 @@ llama-server does for these templates (`thinking_end_tags`). The marker is the d
 - **The next turn.** `</think>` cannot follow such a call (the rule allows white space, another
   call, the end). When the turn comes back the template writes `<think>`, the reasoning,
   `</think>`, an empty line and the call: the same prompt as for a reply that closed its thinking
-  (`tools/templates.rs` with the 0.8B's, the 27B's and Flash-Next's templates). The cached sequence
+  (`tools/templates.rs` with the synthetic `qwen35`'s, the 27B's, Flash-Next's and Qwen4's
+  templates). The cached sequence
   is repeated up to the end of the reasoning and the call is computed again (41 of 56 generated
   tokens in the test).
 - **`tool_choice: none` or no tools.** Nothing binds and nothing reads calls: the marker is
@@ -617,12 +618,13 @@ The legacy `functions` and `function_call` are refused.
 
 <details><summary>Tests with real models</summary>
 
-`crates/server/tests/real_tools.rs` (the 0.8B on one card, the 27B on two). Whether a model opens a
-call inside its thinking is the model's business, so that test forces it: it bans the token of
-`</think>` with `logit_bias` and biases the marker's token by the least step of a ladder with
-which the reply has a call, with tools that take no free-text argument (a string could hold the
-marker). Under the ban alone the 0.8B thinks to the limit and never writes the marker. With a bias
-of 6 (8 sampled) it opens the call inside its thinking, and the call comes back with the reasoning
+`crates/server/tests/real_tools.rs` (the synthetic small model on one card, the 27B on two, or a
+real model named by `ARES_TEST_API_MODEL`). Whether a model opens a call inside its thinking is
+the model's business, so that test forces it: it bans the token of `</think>` with `logit_bias`
+and biases the marker's token by the least step of a ladder with which the reply has a call, with
+tools that take no free-text argument (a string could hold the marker). Under the ban alone the
+synthetic model writes one letter on to the limit and never writes the marker. With a bias of 6
+(8 sampled) a real model opens the call inside its thinking, and the call comes back with the reasoning
 before it, the same raw, streamed and without drafts. The ladder's last step is more than two
 logits apart, so a model that follows no smaller one has the marker as its first token.
 
@@ -753,7 +755,8 @@ drops `thinking: disabled`, `is_error`, `disable_parallel_tool_use` and every un
 passes images on, enforces `budget_tokens` in its sampler, and answers `end_turn` for a stop string
 (naming it in `stop_sequence`); here it is `stop_sequence`, as at Anthropic.
 
-Tests with a real model: `crates/server/tests/real_messages.rs` (the 0.8B on one card).
+Tests on the synthetic small model: `crates/server/tests/real_messages.rs`; real models run
+through `ARES_TEST_API_MODEL` (the 27B on one card, or Flash-Next or Qwen4 35B-A3B).
 
 ## The Responses API
 
@@ -883,7 +886,8 @@ kinds it has seen, and calls every response `completed`, even one the limit cut.
 not read `reasoning_effort` (the route has `effort` alone; `--reasoning` decides for the server);
 token probabilities; custom tools (free-text input); `text.format` beside tools that may be called
 (one rule per reply). What Codex sends was read in its source, not tried against a running Codex.
-Tests with a real model: `crates/server/tests/real_responses.rs` (the 0.8B on one card).
+Tests on the synthetic small model: `crates/server/tests/real_responses.rs`; real models run
+through `ARES_TEST_API_MODEL` (the 27B on one card, or Flash-Next or Qwen4 35B-A3B).
 
 ## Images
 

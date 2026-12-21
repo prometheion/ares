@@ -1,9 +1,9 @@
 //! The conductor's bookkeeping on the real models: which drafter is worth
 //! what, and requests that wait in line.
 //!
-//! Needs GPUs (`ARES_TEST_CUDA=1`) and the models (`ARES_TEST_QWEN35_0_8B`
-//! for the small one on one device, `ARES_TEST_QWEN38_27B` for the large one
-//! on two).
+//! Needs GPUs (`ARES_TEST_CUDA=1`). The small model on one device is the
+//! synthetic served `qwen35`; the large one on two needs
+//! `ARES_TEST_QWEN38_27B`.
 //!
 //! The measurement of the drafters runs only when `ARES_WIRE_CASE` names
 //! one of its cases (`none`, `w4`, `w8`, `w16`): each
@@ -25,6 +25,8 @@ use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
 use common::helpers::env_path;
 
+use common::helpers::{TokenPick, pick_of, pick_request};
+
 mod common;
 
 /// What a request came to.
@@ -35,16 +37,32 @@ struct Answer {
     first: f64,
     /// Seconds from the first text to the end.
     rest: f64,
+    /// `(token, log-probability)` of the emitted tokens, in order.
+    logprobs: Vec<TokenPick>,
 }
 
-fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_tokens: u32) -> Answer {
+fn ask(
+    runtime: &Runtime,
+    id: u64,
+    question: &str,
+    mut sampling: Sampling,
+    max_tokens: u32,
+) -> Answer {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Mutex::new((String::new(), None::<Instant>)));
+    let logprobs = Arc::new(Mutex::new(Vec::<TokenPick>::new()));
+    if sampling.logprobs.is_none() {
+        sampling.logprobs = Some(pick_request());
+    }
     let sink = {
         let state = state.clone();
+        let logprobs = logprobs.clone();
         EventSink::new(move |event| {
             match event {
-                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+                Event::Logprobs(probs) => {
+                    logprobs.lock().unwrap().extend(probs.iter().map(pick_of));
+                }
+                Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => {
                     let mut state = state.lock().unwrap();
                     state.0.push_str(&piece);
@@ -64,6 +82,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "q".into(),
                 prompt: Prompt::Chat {
                     messages: vec![Message::new(Role::User, question)],
@@ -116,8 +135,15 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
     });
     let (usage, done) = result.unwrap().unwrap();
     let (text, first) = std::mem::take(&mut *state.lock().unwrap());
+    let logprobs = std::mem::take(&mut *logprobs.lock().unwrap());
     let first = first.unwrap_or(done);
-    Answer { text, usage, first: (first - begun).as_secs_f64(), rest: (done - first).as_secs_f64() }
+    Answer {
+        text,
+        usage,
+        first: (first - begun).as_secs_f64(),
+        rest: (done - first).as_secs_f64(),
+        logprobs,
+    }
 }
 
 /// A German text of everyday prose, for a request that writes its prompt
@@ -320,12 +346,14 @@ fn what_each_drafter_is_worth_on_the_27b() {
 /// More requests than the pool holds, on the small model: none is refused,
 /// the ones that do not fit wait in line, and each answers as it does alone
 /// (as far as a sequence does next to others: the kernels of a step of
-/// several sequences round differently from those of one).
+/// several sequences round differently from those of one). The small model is
+/// the synthetic served `qwen35`.
 #[test]
 fn more_requests_than_fit_wait_in_line_and_all_answer() {
-    let (true, Some(path)) = (enabled(), env_path("ARES_TEST_QWEN35_0_8B")) else {
+    if !enabled() {
         return;
-    };
+    }
+    let path = common::synthetic_qwen35_path();
     let options = Options {
         precision: Precision::Exact,
         max_rows: 64,
@@ -356,11 +384,13 @@ fn more_requests_than_fit_wait_in_line_and_all_answer() {
         "Schreibe drei kurze S\u{e4}tze \u{fc}ber den Herbst.",
         "Spell the word 'engine' letter by letter, then spell it backwards.",
     ];
-    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
-    let alone: Vec<String> = questions
+    // The synthetic model writes an end token by chance; where two runs part
+    // at a near tie one of them may write it, so every answer runs on.
+    let greedy = Sampling { temperature: Some(0.0), ignore_eos: true, ..Sampling::default() };
+    let alone: Vec<Answer> = questions
         .iter()
         .enumerate()
-        .map(|(i, question)| ask(&runtime, 1 + i as u64, question, greedy.clone(), 120).text)
+        .map(|(i, question)| ask(&runtime, 1 + i as u64, question, greedy.clone(), 120))
         .collect();
     let before = runtime.take_snapshot().expect("the engine runs").counters;
     let together: Vec<Answer> = std::thread::scope(|scope| {
@@ -395,17 +425,17 @@ fn more_requests_than_fit_wait_in_line_and_all_answer() {
         "every page is back: free, or held by the prefix cache"
     );
     for (i, (alone, shared)) in alone.iter().zip(&together).enumerate() {
-        let same = alone.chars().zip(shared.text.chars()).take_while(|(a, b)| a == b).count();
         eprintln!(
-            "RES request {i}: {} tokens, {same} of {} characters equal its text alone",
+            "RES request {i}: {} tokens and {} log-probabilities next to the others",
             shared.usage.completion_tokens,
-            alone.chars().count()
+            shared.logprobs.len()
         );
         assert!(shared.usage.completion_tokens > 0, "request {i} wrote nothing");
-        assert!(
-            same >= 40.min(alone.chars().count()),
-            "request {i} says something else next to the others: {:?}",
-            shared.text
+        crate::common::helpers::assert_logprobs_close(
+            &format!("request {i} next to the others"),
+            &shared.logprobs,
+            &alone.logprobs,
+            5e-2,
         );
     }
     runtime.shutdown();

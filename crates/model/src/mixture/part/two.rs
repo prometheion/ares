@@ -37,6 +37,7 @@ impl<B: MixtureGpu> Part<B> {
         yb: DevicePtr,
         side: Option<(&Mat, DevicePtr)>,
         act: DevicePtr,
+        src: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
         let one_launch = !Self::is_wide(rows)
@@ -49,10 +50,10 @@ impl<B: MixtureGpu> Part<B> {
         unsafe {
             if !one_launch {
                 if let Some((m, y)) = side {
-                    self.product(stream, m, act, y, rows)?;
+                    self.product(stream, m, act, src, y, rows)?;
                 }
-                self.product(stream, a, act, ya, rows)?;
-                return self.product(stream, b, act, yb, rows);
+                self.product(stream, a, act, src, ya, rows)?;
+                return self.product(stream, b, act, src, yb, rows);
             }
             let part = |m: &Mat, y: DevicePtr| MatvecPart { w: self.w.mat(m), y, n_out: m.n_out };
             let two = MatvecTwo {
@@ -63,6 +64,15 @@ impl<B: MixtureGpu> Part<B> {
                 scale: None,
             };
             self.kernels.matvec_two(stream, &two, act, a.n_in, rows)?;
+            self.lora_add(stream, a, src, ya, rows)?;
+            if b.lora != crate::pipeline::weights::NO_LORA {
+                self.lora_add(stream, b, src, yb, rows)?;
+            }
+            if let Some((m, y)) = side
+                && m.lora != crate::pipeline::weights::NO_LORA
+            {
+                self.lora_add(stream, m, src, y, rows)?;
+            }
         }
         Ok(())
     }
@@ -86,7 +96,8 @@ impl<B: MixtureGpu> Part<B> {
         let (sg, su) = (self.at(s.sg), self.at(s.su));
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
-            self.product_two(stream, &shared.gate, sg, &shared.up, su, side, m, rows)?;
+            let src = self.act_f32(m, self.n, rows);
+            self.product_two(stream, &shared.gate, sg, &shared.up, su, side, m, src, rows)?;
             // The forms the product reads: both where the types differ.
             if self.wide_f16(rows) {
                 let out = self.at(s.out_f16);
@@ -117,10 +128,13 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let s = self.f.s;
         let (gate, out, ysh) = (self.at(s.s), self.at(s.out), self.at(s.ysh));
+        let src = self.act_f32(m, self.n, rows);
+        let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA
+            && self.lora_group_active(shared.down.lora);
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
-            if Self::is_wide(rows) || !self.kernels.has_matvec_two() {
-                self.product(stream, &shared.inp, m, gate, rows)?;
+            if Self::is_wide(rows) || !self.kernels.has_matvec_two() || down_lora {
+                self.product(stream, &shared.inp, m, src, gate, rows)?;
                 self.shared(stream, shared, m, rows)?;
                 return Ok(self.q4.mixer.gate_scale(stream, ysh, gate, out, rows, self.n)?);
             }

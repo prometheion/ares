@@ -123,8 +123,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             return Err(invalid("no DFlash drafter"));
         }
         // The draft head is the part's own products, which need the part while the drafter
-        // runs: the hooks are out of it for the pass.
+        // runs: the hooks are out of it for the pass. Its rows are the drafter's own records,
+        // not the step's rows whose scales `lora_step` names: it drafts without adapter deltas.
         let mut hooks = std::mem::take(&mut self.dflash);
+        let lora = self.lora_step.take();
+        self.lora_step.set(None);
+        let active = std::mem::take(&mut self.lora_active);
         let result = (|| {
             let embed = self.embed.as_ref().ok_or_else(|| {
                 invalid("the DFlash drafter needs the embedding table in host memory")
@@ -146,10 +150,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // scratch holds a step of `max_rows` rows, more than `rows`.
             unsafe {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
-                self.product(stream, &head, rows, hooks.logits())?;
+                self.product(stream, &head, h, rows, hooks.logits())?;
             }
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
+        self.lora_step.set(lora);
+        self.lora_active = active;
         self.dflash = hooks;
         result
     }

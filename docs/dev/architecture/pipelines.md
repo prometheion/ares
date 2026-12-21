@@ -137,11 +137,15 @@ placement rule, which both pipelines call with what competes for their VRAM. The
 policy keyed on the pipeline. Whether a dense model's near pages are the first or the newest is
 measured, not assumed.
 
-**Test models** (`qwen4exp/synthetic.rs`): T1 (`small_dense`, also at the kernels' sizes), the
-small dense model of the tests once `qwen35` retires; T2 (`dense_35b`, the 35B's widths with a
-dense feed-forward); T3 (`dense_h`, shape H). A file of a real model's size is written a piece
-at a time (`Synthetic::write_streamed`; `q4synth OUT dense-35b|dense-h TYPE`). llama.cpp's build
-of #33626 reads the small one (`tests/qwen4_dense.rs`).
+**Test models** (`ares_model::synthetic`): `qwen35` (the dense `qwen35` model, byte-level
+vocabulary with Qwen3.5's template, `Shape::served` for the numerical tests and the self-check,
+`Shape::served_printable` for the server suites, and `Synthetic::draft_bytes` for a standalone
+`qwen35-mtp` file), `qwen3vl` (the `clip` projector), and `qwen4exp`: T1 (`small_dense`, also at the kernels' sizes); T2
+(`dense_35b`, the 35B's widths with a dense feed-forward); T3 (`dense_h`, shape H). A file of a
+real model's size is written a piece at a time (`Synthetic::write_streamed`;
+`q4synth OUT dense-35b|dense-h TYPE`). `examples/synthetic` writes the `qwen35` and `qwen3vl`
+files (`f32`, `q8_0`, `qwen35-bytes`, `qwen35-served`, `qwen35-mtp`, `qwen3vl`). llama.cpp's
+build of #33626 reads the small dense Qwen4 (`tests/qwen4_dense.rs`).
 
 ## The steps
 

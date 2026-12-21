@@ -1,7 +1,8 @@
-//! What the prefix cache needs of the model's MTP block, on the real
-//! Qwen3.8-27B's block: only the block, the embedding rows it keeps and the
-//! output head go to the device (two gigabytes), and the hidden states the model
-//! would compute are made up by the test.
+//! What the prefix cache needs of the model's MTP block: only the block, the
+//! embedding rows it keeps and the output head go to the device, and the hidden
+//! states the model would compute are made up by the test. The block is the
+//! synthetic next-token model's unless `ARES_TEST_QWEN38_27B` names the real
+//! 27B (which brings the block with it).
 //!
 //! The block keeps state per sequence: its keys and values in the same pages
 //! as the model's attention blocks (one more array of entries), and the final
@@ -15,8 +16,7 @@
 //! - **a replay writes none of the block's cells** and still leaves the carry
 //!   the next row starts from.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN38_27B`; `ARES_TEST_DEVICE`
-//! names the device (default 0).
+//! Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE` names the device (default 0).
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -242,7 +242,8 @@ impl Noise {
     }
 
     fn tokens(&mut self, rows: usize) -> Vec<u32> {
-        (0..rows).map(|_| (self.next() % 1000) as u32 + 10).collect()
+        // Inside the synthetic model's 288-token vocabulary and the real ones.
+        (0..rows).map(|_| (self.next() % 256) as u32 + 10).collect()
     }
 }
 
@@ -258,20 +259,25 @@ struct Setup {
     device: Device,
     config: Config,
     gguf: Gguf,
+    _file: Option<common::ModelFile>,
 }
 
 fn setup() -> Option<Setup> {
     if !common::gpu::enabled() {
         return None;
     }
-    let Some(path) = std::env::var_os("ARES_TEST_QWEN38_27B").map(PathBuf::from) else {
-        eprintln!("skipped: set ARES_TEST_QWEN38_27B to run this test");
-        return None;
+    let (path, file) = match std::env::var_os("ARES_TEST_QWEN38_27B") {
+        Some(path) => (PathBuf::from(path), None),
+        None => {
+            let file = common::synthetic_qwen35_nextn_path();
+            let path = file.path().to_owned();
+            (path, Some(file))
+        }
     };
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let gguf = Gguf::open(&path).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
-    Some(Setup { device: Device::open(ordinal, Wait::Block).unwrap(), config, gguf })
+    Some(Setup { device: Device::open(ordinal, Wait::Block).unwrap(), config, gguf, _file: file })
 }
 
 /// Only the MTP block, the embedding rows it keeps and the head on the device.

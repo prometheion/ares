@@ -43,6 +43,7 @@ fn answer(engine: &Arc<dyn Engine>, model: &str, text: &str, max_tokens: u32) ->
         })
     };
     let request = GenerateRequest {
+        lora: None,
         model: model.to_owned(),
         prompt: Prompt::Text(text.to_owned()),
         sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },

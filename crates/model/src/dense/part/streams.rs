@@ -340,7 +340,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                         None,
                     )?;
                 } else {
-                    self.chain_read(env, mixer, &weights, src.offset(at * width), read)?;
+                    self.chain_read(env, mixer, &weights, src.offset(at * width), read, row0)?;
                 }
                 // The mixed input's values, which the read leaves behind its activations.
                 let values = sm.offset(ares_quant::act::Layout::of(d * u64::from(rows)).values_at);
@@ -371,6 +371,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         weights: &MixerWeights,
         residual: DevicePtr,
         mut rd: Read,
+        row0: u32,
     ) -> Result<(), ModelError> {
         let st = self.streams()?;
         let (mix, stream, rows) = (st.mixer, env.stream, rd.rows);
@@ -392,9 +393,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 Product::Up => &mixer.up,
                 Product::Inject => mixer.inject.as_ref().ok_or_else(|| invalid("no inject"))?,
             };
+            let src = match which {
+                Product::Up => values(self.s.lo, mix.rank),
+                Product::Down | Product::Inject => values(self.s.sxn, mix.hc * self.d),
+            };
             // SAFETY: the read's; the matrix is in the arena as the file stores it.
             unsafe {
-                Ok(self.kernels.matvec_exact(
+                self.kernels.matvec_exact(
                     stream,
                     m.ty,
                     self.w.mat(m),
@@ -403,7 +408,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     m.n_in,
                     m.n_out,
                     rows,
-                )?)
+                )?;
+                self.lora_add_rows(stream, m, src, output, rows, row0)
             }
         };
         // SAFETY: the caller's.

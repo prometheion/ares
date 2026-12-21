@@ -1,16 +1,21 @@
 //! An image's rows in `qwen35` on one GPU against the CPU reference: rows that
 //! are not token embeddings, copied over the gathered ones as the runtime's
 //! image stage is, at the rotary positions llama.cpp's `mtmd` gives an image
-//! and the text after it, on the real Qwen3.5-0.8B with made-up rows.
+//! and the text after it, on the synthetic byte-level `qwen35` file with
+//! made-up rows.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (the 0.8B file), and
-//! says so when it skips. `ARES_TEST_DEVICE` picks the GPU (default 0).
+//! Needs `ARES_TEST_CUDA=1` (or `ARES_TEST_VULKAN=1`), and says so when it
+//! skips. `ARES_TEST_DEVICE` picks the GPU (default 0).
 
 use std::sync::Arc;
+
+use ares_core::GgmlType;
+use ares_tokenizer::Tokenizer;
 
 use ares_cuda::{CacheFormat, Precision, Segment};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Harness, Options};
+use ares_model::qwen35::synthetic::{Shape, Synthetic};
 use ares_model::qwen35::{Config, Inputs, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{ImageInput, ImageSpan, Spans};
 use common::gpu::gpu;
@@ -23,11 +28,9 @@ mod common;
 #[test]
 fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     let Some(device) = gpu() else { return };
-    let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") else {
-        eprintln!("skipped: set ARES_TEST_QWEN35_0_8B to run this test");
-        return;
-    };
-    let gguf = Gguf::open(path).unwrap();
+    let path = qwen35_path();
+    let gguf = Gguf::open(&path).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
@@ -36,9 +39,13 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     // marker; the image's rows are made of two token embeddings each, so their
     // size is a token's.
     let (nx, ny, first) = (3u32, 2u32, 5u32);
-    let mut tokens: Vec<u32> = vec![1000, 2000, 3000, 4000, 248_053];
-    tokens.extend(std::iter::repeat_n(248_056, (nx * ny) as usize));
-    tokens.push(248_054);
+    let id = |name: &str| tokenizer.special_token_id(name).unwrap();
+    let vocab = c.n_vocab as u32;
+    let small = |at: u32| at % vocab.min(256);
+    let mut tokens: Vec<u32> =
+        vec![small(65), small(66), small(67), small(68), id("<|vision_start|>")];
+    tokens.extend(std::iter::repeat_n(id("<|image_pad|>"), (nx * ny) as usize));
+    tokens.push(id("<|vision_end|>"));
     let n = tokens.len();
     let embedding = |t: u32| {
         let mut row = vec![0.0f32; c.n_embd];
@@ -47,7 +54,7 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     };
     let image_rows: Vec<(u32, Vec<f32>)> = (0..nx * ny)
         .map(|j| {
-            let (a, b) = (embedding(500 + 37 * j), embedding(7000 + 11 * j));
+            let (a, b) = (embedding(small(100 + 7 * j)), embedding(small(150 + 5 * j)));
             (first + j, a.iter().zip(&b).map(|(x, y)| 0.7 * x + 0.9 * y).collect())
         })
         .collect();
@@ -79,7 +86,7 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     reference.commit(&mut state, &window, n).unwrap();
     let mut ref_logits: Vec<Vec<f32>> =
         (0..n).map(|r| window.logits_of(r).unwrap().to_vec()).collect();
-    let after: Vec<u32> = (0..8).map(|i| 900 + 13 * i).collect();
+    let after: Vec<u32> = (0..8).map(|i| small(180 + 3 * i)).collect();
     for (i, token) in after.iter().enumerate() {
         let cell = n + i;
         let one = Inputs { rows: Vec::new(), rotary: Some(vec![rotary3[cell]]) };
@@ -127,4 +134,10 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     );
     assert!(worst < 2e-2, "{worst}");
     assert!(moved > 3.0 * worst, "the positions should matter: {moved} against {worst}");
+}
+
+/// The synthetic byte-level model in a file removed when the guard is dropped.
+fn qwen35_path() -> common::ModelFile {
+    let shape = Shape { matrix_type: GgmlType::F32, printable_output: false, ..Shape::served() };
+    common::ModelFile::new("qwen35-images", "synthetic-qwen35.gguf", &Synthetic::new(shape).bytes())
 }

@@ -506,15 +506,15 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
         unsafe {
             part.kernels.rms_norm_f32(stream, p, part.w.at(w.enorm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&w.proj_e], Prepared::default())?;
-            part.product(stream, &w.proj_e, n, p)?;
+            part.product(stream, &w.proj_e, xn, n, p)?;
             part.kernels.rms_norm_f32(stream, x, part.w.at(w.hnorm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&w.proj_h], Prepared::default())?;
-            part.product(stream, &w.proj_h, n, x)?;
+            part.product(stream, &w.proj_h, xn, n, x)?;
             part.kernels.add_f32(stream, x, p, n * d)?;
             part.kernels.rms_norm_f32(stream, x, part.w.at(w.block.attn_norm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&a.k, &a.v], Prepared::default())?;
-            part.product(stream, &a.k, n, k_raw)?;
-            part.product(stream, &a.v, n, v)?;
+            part.product(stream, &a.k, xn, n, k_raw)?;
+            part.product(stream, &a.v, xn, n, v)?;
             part.layers.rope_table(stream, rows.step, dims, part.at(s.rope), part.rope)?;
             part.layers.attn_prep(
                 stream,
@@ -580,17 +580,17 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
             // x = proj_e e' + proj_h h'
             part.kernels.rms_norm_f32(stream, e, part.w.at(w.enorm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&w.proj_e], Prepared::default())?;
-            part.product(stream, &w.proj_e, n, x)?;
+            part.product(stream, &w.proj_e, xn, n, x)?;
             part.kernels.rms_norm_f32(stream, h, part.w.at(w.hnorm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&w.proj_h], Prepared::default())?;
-            part.product(stream, &w.proj_h, n, p)?;
+            part.product(stream, &w.proj_h, xn, n, p)?;
             part.kernels.add_f32(stream, x, p, n * d)?;
             // Attention over the block's own keys and values.
             part.kernels.rms_norm_f32(stream, x, part.w.at(w.block.attn_norm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&a.q, &a.k, &a.v], Prepared::default())?;
-            part.product(stream, &a.q, n, layer.at(s.qg))?;
-            part.product(stream, &a.k, n, layer.at(s.k_raw))?;
-            part.product(stream, &a.v, n, layer.at(s.v))?;
+            part.product(stream, &a.q, xn, n, layer.at(s.qg))?;
+            part.product(stream, &a.k, xn, n, layer.at(s.k_raw))?;
+            part.product(stream, &a.v, xn, n, layer.at(s.v))?;
             part.layers.rope_table(stream, rows.step, dims, layer.at(s.rope), part.rope)?;
             part.layers.attn_prep(
                 stream,
@@ -641,20 +641,23 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
                 1.0 / (part.attn_head_dim as f32).sqrt(),
             )?;
             part.prepare(stream, layer.at(s.o), a.out.n_in, n, &[&a.out], Prepared::default())?;
-            part.product(stream, &a.out, n, p)?;
+            part.product(stream, &a.out, layer.at(s.o), n, p)?;
             part.kernels.add_f32(stream, x, p, n * d)?;
             // The feed-forward part.
             part.kernels.rms_norm_f32(stream, x, part.w.at(w.block.post_norm), xn, d, n, eps)?;
             part.prepare(stream, xn, d, n, &[&ffn.gate, &ffn.up], Prepared::default())?;
-            part.product(stream, &ffn.gate, n, layer.at(s.g1))?;
-            part.product(stream, &ffn.up, n, layer.at(s.g2))?;
+            part.product(stream, &ffn.gate, xn, n, layer.at(s.g1))?;
+            part.product(stream, &ffn.up, xn, n, layer.at(s.g2))?;
             part.swiglu(stream, layer.at(s.g1), layer.at(s.g2), inner, n, &ffn.down)?;
-            part.product(stream, &ffn.down, n, p)?;
+            if ffn.down.lora != crate::pipeline::weights::NO_LORA {
+                part.silu_mul_f32(stream, layer.at(s.g1), layer.at(s.g2), n * inner)?;
+            }
+            part.product(stream, &ffn.down, layer.at(s.g1), n, p)?;
             part.kernels.add_f32(stream, x, p, n * d)?;
             // The output and the draft head.
             part.kernels.rms_norm_f32(stream, x, part.w.at(w.head_norm), out, d, n, eps)?;
             part.prepare(stream, out, d, n, &[&w.head], Prepared::default())?;
-            part.product(stream, &w.head, n, logits)?;
+            part.product(stream, &w.head, out, n, logits)?;
         }
         Ok(LinkLogits { ptr: logits, stride: w.head.n_out })
     }
@@ -758,7 +761,7 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for BlockLayer<'_, B, A> {
             let bytes = u64::from(n) * u64::from(self.block.residual_width()) * 4;
             stream.copy(out, residual, bytes as usize)?;
             self.part.prepare(stream, mixed, d, n, &[&head], Prepared::default())?;
-            self.part.product(stream, &head, n, logits)?;
+            self.part.product(stream, &head, mixed, n, logits)?;
         }
         Ok(LinkLogits { ptr: logits, stride: head.n_out })
     }
@@ -797,6 +800,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     ) -> Result<Option<T>, ModelError> {
         let Some(mut m) = self.mtp.take() else { return Ok(None) };
         let layers = self.layers.clone();
+        // The MTP block's rows are its own records, not the step's rows whose scales
+        // `lora_step` names: it drafts without adapter deltas, and the step's products read
+        // their scales again before they run.
+        let lora = self.lora_step.take();
+        self.lora_step.set(None);
+        let active = std::mem::take(&mut self.lora_active);
         let result = match &mut m.layer {
             Draft::Layer(layer) => {
                 f((&mut m.driver, &mut PartLayer { part: self, layer }, &layers))
@@ -805,6 +814,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 f((&mut m.driver, &mut BlockLayer { part: self, block }, &layers))
             }
         };
+        self.lora_step.set(lora);
+        self.lora_active = active;
         self.mtp = Some(m);
         result.map(Some)
     }

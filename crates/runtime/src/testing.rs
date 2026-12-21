@@ -425,8 +425,13 @@ impl HostExecutor {
     /// An executor for `model`, which sizes the record for `max_rows` rows and
     /// `max_slots` sequences.
     pub fn new(model: Arc<SyntheticModel>, max_rows: u32, max_slots: u32) -> Self {
-        let record_bytes =
-            crate::record::max_bytes(max_rows, max_slots, model.logit_rows(), model.vocab());
+        let record_bytes = crate::record::max_bytes(
+            max_rows,
+            max_slots,
+            model.logit_rows(),
+            model.vocab(),
+            model.lora_count(),
+        );
         Self {
             model,
             devices: 1,

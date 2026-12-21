@@ -313,6 +313,11 @@ pub struct Session<'g, B: MixtureGpu = Cuda> {
     begin_time: Duration,
     /// What each device measured and decided about reading the misses in RAM.
     in_ram: Vec<String>,
+    /// The LoRA scales the session's steps use (the adapters' initial scales).
+    lora_scales: Vec<f32>,
+    /// Per device, the mapped pinned buffer that carries the step's per-row LoRA scales and
+    /// the device address of it.
+    lora_scales_at: Vec<(B::PinnedBuffer, DevicePtr)>,
 }
 
 impl<B: MixtureGpu> std::fmt::Debug for Session<'_, B> {
@@ -519,6 +524,13 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             devices.iter().map(|d| B::Event::new(d).map_err(Error::from)).collect()
         };
         let routing = (0..parts.len()).map(|index| Routing::of(&placement, c, index)).collect();
+        let lora_scales = model.part.lora.as_ref().map_or_else(Vec::new, |l| l.initial_scales());
+        let lora_scales_at = if lora_scales.is_empty() {
+            Vec::new()
+        } else {
+            let bytes = model.part.max_rows.max(1) as usize * lora_scales.len() * 4;
+            devices.iter().map(|d| B::mapped_pinned(d, bytes)).collect::<Result<Vec<_>, _>>()?
+        };
         Ok(Self {
             c: c.clone(),
             _weights: w,
@@ -542,6 +554,8 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             last: StepTime::default(),
             begin_time: Duration::ZERO,
             in_ram,
+            lora_scales,
+            lora_scales_at,
         })
     }
 
@@ -554,6 +568,13 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
     /// The placement of the model.
     pub fn placement(&self) -> &Placement {
         &self.placement
+    }
+
+    /// Sets the LoRA scales applied to every row of the steps that follow, in the adapters'
+    /// order (their initial scales by default).
+    pub fn set_lora_scales(&mut self, scales: &[f32]) {
+        assert_eq!(scales.len(), self.lora_scales.len(), "one scale per adapter");
+        self.lora_scales = scales.to_vec();
     }
 
     /// The parts, in the order of the layers.
@@ -728,6 +749,27 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         }
         let record = StepRecord::new(&segments, &tokens, None, &out_rows)?;
         let dims = record.dims();
+        if !self.lora_scales.is_empty() {
+            let count = self.lora_scales.len();
+            let rows = tokens.len();
+            let mut bytes = Vec::with_capacity(rows * count * 4);
+            for _ in 0..rows {
+                for scale in &self.lora_scales {
+                    bytes.extend_from_slice(&scale.to_le_bytes());
+                }
+            }
+            let active: Vec<bool> = self.lora_scales.iter().map(|s| *s != 0.0).collect();
+            for ((buffer, at), part) in self.lora_scales_at.iter_mut().zip(&mut self.parts) {
+                if bytes.len() > buffer.len() {
+                    return Err(Error::invalid(format!(
+                        "{rows} rows of LoRA scales exceed the session's {} bytes",
+                        buffer.len()
+                    )));
+                }
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                part.set_lora_step(Some((*at, count as u32)), active.clone());
+            }
+        }
         // The rows of the table: those asked for when the tokens were first
         // known, when these are the tokens; otherwise they are read now.
         let asked: Vec<(u32, &[u32])> = rows.iter().map(|p| (p.slot, p.tokens)).collect();

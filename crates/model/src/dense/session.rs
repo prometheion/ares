@@ -89,6 +89,10 @@ pub struct Session<A: DenseArchitecture> {
     /// The draft windows of the last step: first row, rows, slot.
     windows: Vec<(u32, u32, u32)>,
     last: StepTime,
+    /// The LoRA scales the session's steps use (the adapters' initial scales).
+    lora_scales: Vec<f32>,
+    /// Per-row scales for the next step, `rows * adapters` in row-major order, when set.
+    lora_row_scales: Option<Vec<f32>>,
 }
 
 impl<A: DenseArchitecture> std::fmt::Debug for Session<A> {
@@ -130,6 +134,9 @@ impl<A: DenseArchitecture> Session<A> {
             checkpoints: 0,
             profile: None,
         };
+        let lora_scales = model
+            .lora()
+            .map_or_else(Vec::new, |l| l.files.iter().map(|f| f.initial_scale).collect());
         let exec = Box::new(GpuExecutor::<D::Gpu>::start(model.clone(), devices, config)?);
         Ok(Self {
             model,
@@ -141,12 +148,26 @@ impl<A: DenseArchitecture> Session<A> {
             commits: Vec::new(),
             windows: Vec::new(),
             last: StepTime::default(),
+            lora_scales,
+            lora_row_scales: None,
         })
     }
 
     /// The model.
     pub fn model(&self) -> &Arc<Dense<A>> {
         &self.model
+    }
+
+    /// Sets the LoRA scales applied to every row of the steps that follow, in the adapters'
+    /// order (their initial scales by default).
+    pub fn set_lora_scales(&mut self, scales: &[f32]) {
+        self.lora_scales = scales.to_vec();
+    }
+
+    /// Sets the per-row LoRA scales of the next step only, `rows * adapters` in row-major
+    /// order (one row's adapters after another); `None` returns to [`Session::set_lora_scales`].
+    pub fn set_lora_row_scales(&mut self, scales: Option<Vec<f32>>) {
+        self.lora_row_scales = scales;
     }
 
     /// Runs one step with the rows of `parts` and returns the picks of the
@@ -256,6 +277,20 @@ impl<A: DenseArchitecture> Session<A> {
                 )
                 .map_err(full)?;
             writer.freed(&freed).map_err(full)?;
+            let lora = self.model.lora_count();
+            if lora > 0 {
+                let scales = match self.lora_row_scales.take() {
+                    Some(scales) => scales,
+                    None => {
+                        let mut scales = Vec::with_capacity(n_rows * lora as usize);
+                        for _ in 0..n_rows {
+                            scales.extend_from_slice(&self.lora_scales);
+                        }
+                        scales
+                    }
+                };
+                writer.lora_scales(lora, &scales).map_err(full)?;
+            }
             writer.finish().map_err(full)?
         };
         self.commits.clear();

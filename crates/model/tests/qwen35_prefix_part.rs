@@ -1,5 +1,6 @@
 //! What a device part does for the prefix cache, one duty at a time, on the
-//! real Qwen3.5-0.8B on one card: no conductor, no sampling, bit for bit.
+//! synthetic served `qwen35` model on one card: no conductor, no sampling,
+//! bit for bit.
 //!
 //! Every comparison is between runs that read the rows in steps of the same
 //! sizes, so that rounding (which depends on the size of a step) cannot
@@ -16,11 +17,9 @@
 //! - **A page copy carries every block's cells.** A sequence that reads the
 //!   copy of a page where the first one reads the page gets the same logits.
 //!
-//! Needs `ARES_TEST_CUDA=1` (CUDA) or `ARES_TEST_VULKAN=1` (Vulkan) and
-//! `ARES_TEST_QWEN35_0_8B`.
+//! Needs `ARES_TEST_CUDA=1` (CUDA) or `ARES_TEST_VULKAN=1` (Vulkan).
 
 use std::ops::Range;
-use std::path::PathBuf;
 
 use ares_core::Ledger;
 use ares_cuda::{ENTRY_CELLS, Precision, Segment, StepRecord};
@@ -39,14 +38,8 @@ mod common;
 
 const PAGE: u32 = ENTRY_CELLS;
 
-fn model_path() -> Option<PathBuf> {
-    match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        Some(path) => Some(path.into()),
-        None => {
-            eprintln!("skipped: set ARES_TEST_QWEN35_0_8B to run this test");
-            None
-        }
-    }
+fn model_path() -> Option<common::ModelFile> {
+    Some(common::synthetic_qwen35_path())
 }
 
 /// The part with its buffers, as the runtime would own them: two slots, a pool

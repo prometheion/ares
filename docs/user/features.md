@@ -21,6 +21,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Images | with `--mmproj` | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (`--backend vulkan`) | one card; no image tower, no DFlash2 | one card or split by layers, K and V in RAM, steps of up to eight rows, the MTP block; no tensor split, DFlash2 or image tower ([hardware.md](hardware.md#vulkan)) |
+| LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
 
 ## Speed
 
@@ -64,7 +65,8 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 
 | Feature | In one line |
 | --- | --- |
-| Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize` ([api.md](api.md#routes)) |
+| Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize`, `/lora-adapters` ([api.md](api.md#routes)) |
+| LoRA scales | per request with `lora` (all three APIs) or globally with `POST /lora-adapters` ([api.md](api.md#other-routes)) |
 | Sampling | temperature, dynamic temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, penalties, DRY, logit bias, mirostat, seed, `n`, logprobs; on the device |
 | Defaults per model | every sampling field has an option; without one a reply is greedy |
 | Thinking | `reasoning_content` in and out, efforts, a token budget, ending it while it runs, a loop guard ([api.md](api.md#thinking)) |

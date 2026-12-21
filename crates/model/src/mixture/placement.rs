@@ -33,6 +33,7 @@
 //! report (free memory, multiprocessors) and the model's sizes.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
@@ -46,6 +47,7 @@ use super::options::{ModelOptions, Spread};
 use super::part::{Frame, Options, PartShape};
 use super::roles::{self, RoleTrial};
 use crate::blocks::invalid;
+use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Mixer, Weights};
@@ -252,8 +254,14 @@ pub(super) fn inbox_bytes(c: &Config, opts: &Options) -> u64 {
 }
 
 /// Bytes of the dense weights of every layer held whole.
-fn whole_layers(c: &Config, w: &Weights<'_>) -> Result<Vec<u64>, ModelError> {
-    (0..c.n_layer).map(|l| layer_bytes(c, w, l, Role::Whole, &LayerShare::whole(c, l))).collect()
+fn whole_layers(
+    c: &Config,
+    w: &Weights<'_>,
+    lora: Option<&Arc<LoraSet>>,
+) -> Result<Vec<u64>, ModelError> {
+    (0..c.n_layer)
+        .map(|l| layer_bytes(c, w, lora, l, Role::Whole, &LayerShare::whole(c, l)))
+        .collect()
 }
 
 /// Bytes of one routed expert of `layer` in the file.
@@ -280,8 +288,8 @@ impl Placement {
         if n_dev == 0 || n_dev > n_layer {
             return Err(invalid(format!("{n_dev} devices for {n_layer} layers")));
         }
-        let weights = whole_layers(c, w)?;
-        let head = head_bytes(w);
+        let weights = whole_layers(c, w, opts.lora.as_ref())?;
+        let head = head_bytes(w, opts.lora.as_ref());
         // best[d][b]: the best worst share when devices 0..=d hold the layers
         // 0..b, and the first layer of device d in that split.
         let mut best = vec![vec![(f64::NEG_INFINITY, 0usize); n_layer + 1]; n_dev];
@@ -356,8 +364,8 @@ impl Placement {
                 c.n_layer
             )));
         }
-        let weights = whole_layers(c, w)?;
-        let head = head_bytes(w);
+        let weights = whole_layers(c, w, opts.lora.as_ref())?;
+        let head = head_bytes(w, opts.lora.as_ref());
         let devices = devices
             .iter()
             .zip(bounds.windows(2))
@@ -408,7 +416,7 @@ impl Placement {
             )));
         }
         let shares = core_shares(c, w, choice, n);
-        let head = head_bytes(w);
+        let head = head_bytes(w, opts.lora.as_ref());
         let all_experts: u64 =
             (0..c.n_layer).map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
         let mut plans = Vec::with_capacity(n);
@@ -426,7 +434,7 @@ impl Placement {
             let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
             let mut dense = if shape.head { head } else { 0 };
             for (layer, share) in shape.shares.iter().enumerate() {
-                dense += layer_bytes(c, w, layer, role, share)?;
+                dense += layer_bytes(c, w, opts.lora.as_ref(), layer, role, share)?;
             }
             let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
             let step = frame.step_bytes(opts);
@@ -818,7 +826,11 @@ pub fn read_time<B: MixtureGpu>(
 
 /// Whether the stream mixers of the model run as fused reads, which two devices that share every
 /// layer need.
-pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
+pub(super) fn reads_fused(c: &Config, w: &Weights<'_>, lora: Option<&Arc<LoraSet>>) -> bool {
+    // An adapter on a mixer matrix runs the mixers as separate launches (`Part::open`).
+    if lora.is_some_and(|set| targets_mixer(set)) {
+        return false;
+    }
     let mixer = &w.layers[0].attn_mixer;
     // The rule of CUDA's kernels, which alone have the exchange between devices.
     ares_cuda::Q4Kernels::reads_fused(
@@ -827,6 +839,11 @@ pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
         c.mixer_rank as u32,
         &[mixer.down.ty(), mixer.up.ty()],
     )
+}
+
+/// Whether an adapter of `set` has a pair on a stream mixer's matrix.
+fn targets_mixer(set: &LoraSet) -> bool {
+    set.pair_bytes().any(|(name, _)| name.contains("hc_"))
 }
 
 /// What [`choose`] decided and measured.
@@ -864,7 +881,17 @@ pub(super) fn choose<B: MixtureGpu>(
             share_basis: Some(device.room_of_whole()?.saturating_sub(opts.headroom)),
         });
     }
-    let fused = || reads_fused(c, w);
+    // A part that shares layers reads the stream mixers fused, which an adapter on a mixer
+    // matrix rules out (`Part::open`): such an adapter keeps the devices on layers of their own
+    // and refuses a split every layer by name, before anything is allocated.
+    let lora_mixers = part.lora.as_ref().is_some_and(|set| targets_mixer(set));
+    if lora_mixers && matches!(opts.spread, Spread::Tensor { .. }) && devices.len() >= 2 {
+        return Err(Error::Invalid(
+            "--spread tensor shares every layer between devices, which runs the stream mixers              as fused reads, and a LoRA adapter has a pair on a mixer matrix (hc_*): use the              split by layers"
+                .to_owned(),
+        ));
+    }
+    let fused = || reads_fused(c, w, part.lora.as_ref());
     let route = || B::route_between(devices).map_err(Error::from);
     let shared = sharing(&opts.spread, B::EXCHANGE, bounds.is_some(), devices.len(), fused, route)?;
     // What is measured of devices that share the layers: the time of a read of a stream

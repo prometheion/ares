@@ -128,10 +128,10 @@ impl<B: MixtureGpu> Part<B> {
         // The block's K and V are in 4 bits, whatever the model's, and lie where
         // the model's lie: those of the pages from `opts.near_pages` on in host
         // memory ([`Part::open_far`]), so that the VRAM is the experts'.
-        let opts = &Options { kv: MTP_KV, prune: None, ..opts.clone() };
+        let opts = &Options { kv: MTP_KV, prune: None, lora: None, ..opts.clone() };
         let shape = PartShape::whole(c, 0..1, true);
         let f = Self::frame(c, opts, &shape, device)?;
-        let weights = DeviceWeights::load_block(device, ledger, c, w, output)?;
+        let weights = DeviceWeights::load_block(device, ledger, c, w, output, opts.lora.clone())?;
         let mut part = Self::assemble(
             c,
             opts,
@@ -331,6 +331,7 @@ impl<B: MixtureGpu> Part<B> {
                         rows,
                     )?;
                 }
+                self.lora_add(stream, m, x, y, rows)?;
             }
             done += rows;
         }

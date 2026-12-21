@@ -167,6 +167,7 @@ dependencies = [
  "ares-runtime",
  "ares-sampler",
  "ares-state",
+ "ares-testing",
  "ares-tokenizer",
  "ares-vulkan",
  "ares-weights",
@@ -236,6 +237,7 @@ dependencies = [
  "ares-runtime",
  "ares-sampler",
  "ares-state",
+ "ares-testing",
  "ares-tokenizer",
  "ares-vulkan",
  "axum",
@@ -286,6 +288,7 @@ version = "0.0.1"
 dependencies = [
  "ares-api",
  "ares-gguf",
+ "ares-testing",
  "minijinja",
  "serde_json",
  "sha2 0.10.9",

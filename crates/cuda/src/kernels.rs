@@ -46,6 +46,9 @@ static PREFILL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill.
 /// kernels of the types the first has none for, in the two f16 variants.
 static PREFILL_MORE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_more.fatbin"));
 
+/// The LoRA kernels, from `kernels/lora.cu`.
+static LORA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora.fatbin"));
+
 /// The most activation rows one launch of a weight kernel handles
 /// (`ARES_MAX_BATCH` in `kernels/common.cuh`).
 pub const MAX_BATCH: u32 = 8;
@@ -366,6 +369,12 @@ pub struct Kernels {
     exact: Vec<Option<Function>>,
     /// The tensor-core weight kernels.
     prefill: Prefill,
+    /// The LoRA kernels.
+    lora_rank: Function,
+    lora_add: Function,
+    lora_add_picked: Function,
+    lora_embed_add: Function,
+    silu_mul_f32: Function,
 }
 
 impl Prefill {
@@ -487,6 +496,7 @@ impl Kernels {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
+        let lora_module = Module::load(device, LORA_IMAGE)?;
         Ok(Self {
             device: device.clone(),
             add_f32: module.function("ares_add_f32")?,
@@ -499,11 +509,195 @@ impl Kernels {
             decode,
             exact,
             prefill,
+            lora_rank: lora_module.function("ares_lora_rank")?,
+            lora_add: lora_module.function("ares_lora_add")?,
+            lora_add_picked: lora_module.function("ares_lora_add_picked")?,
+            lora_embed_add: lora_module.function("ares_lora_embed_add")?,
+            silu_mul_f32: lora_module.function("ares_silu_mul_f32")?,
         })
     }
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// `tmp = A x` for a low-rank adapter: `x` has `rows` rows of `n_in` f32 values, `a` is
+    /// `rank` rows of `n_in` f32 values, and `tmp` receives `rows * rank` f32 values.
+    ///
+    /// # Safety
+    ///
+    /// The buffers must be on the stream's device and alive until the launch has run; `x`, `a`
+    /// and `tmp` must not overlap.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_rank(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        a: DevicePtr,
+        tmp: DevicePtr,
+        rows: u32,
+        n_in: u32,
+        rank: u32,
+    ) -> Result<()> {
+        if rows == 0 || rank == 0 || n_in == 0 {
+            return Ok(());
+        }
+        check_align("lora input", x, 4)?;
+        check_align("lora a", a, 4)?;
+        check_align("lora tmp", tmp, 4)?;
+        let args = Args::new().ptr(x).ptr(a).ptr(tmp).u32(rows).u32(n_in).u32(rank);
+        // A warp for each rank, eight to a block.
+        let grid = [rows, rank.div_ceil(8), 1];
+        // SAFETY: the argument list matches ares_lora_rank; the ranges are the caller's.
+        unsafe { self.lora_rank.launch(stream, grid, [256, 1, 1], 0, args) }
+    }
+
+    /// `y[row][j] += scales[row * scale_stride] * sum_r B[r][j] * tmp[row][r]`.
+    ///
+    /// # Safety
+    ///
+    /// The buffers must be on the stream's device and alive until the launch has run.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_add(
+        &self,
+        stream: &Stream,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+    ) -> Result<()> {
+        if rows == 0 || rank == 0 || n_out == 0 {
+            return Ok(());
+        }
+        check_align("lora tmp", tmp, 4)?;
+        check_align("lora b", b, 4)?;
+        check_align("lora output", y, 4)?;
+        check_align("lora scales", scales, 4)?;
+        let args = Args::new()
+            .ptr(tmp)
+            .ptr(b)
+            .ptr(y)
+            .ptr(scales)
+            .u32(rows)
+            .u32(rank)
+            .u32(n_out)
+            .u32(scale_stride);
+        let grid = [rows, n_out.div_ceil(256), 1];
+        // SAFETY: the argument list matches ares_lora_add; the ranges are the caller's.
+        unsafe { self.lora_add.launch(stream, grid, [256, 1, 1], 0, args) }
+    }
+
+    /// As [`Kernels::lora_add`], for wanted rows: the scale of row `row` is that of record
+    /// row `row_offset + picked[row]` from the record's list of picked rows, and `record` is
+    /// the step record on the device.
+    ///
+    /// # Safety
+    ///
+    /// As [`Kernels::lora_add`], with `record` addressing the step record whose picked rows
+    /// the rows name.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_add_picked(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+        row_offset: u32,
+    ) -> Result<()> {
+        if rows == 0 || rank == 0 || n_out == 0 {
+            return Ok(());
+        }
+        check_align("lora record", record, 4)?;
+        check_align("lora tmp", tmp, 4)?;
+        check_align("lora b", b, 4)?;
+        check_align("lora output", y, 4)?;
+        check_align("lora scales", scales, 4)?;
+        let args = Args::new()
+            .ptr(record)
+            .ptr(tmp)
+            .ptr(b)
+            .ptr(y)
+            .ptr(scales)
+            .u32(rows)
+            .u32(rank)
+            .u32(n_out)
+            .u32(scale_stride)
+            .u32(row_offset);
+        let grid = [rows, n_out.div_ceil(256), 1];
+        // SAFETY: the argument list matches ares_lora_add_picked; the ranges are the caller's.
+        unsafe { self.lora_add_picked.launch(stream, grid, [256, 1, 1], 0, args) }
+    }
+
+    /// `x[row][j] += scales[row * scale_stride] * sum_r B[r][j] * A[token][r]` for the token of
+    /// each row in the step record `record`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Kernels::lora_add`], with `x` `rows * n_embd` f32 values and `record` the step record on
+    /// the device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_embed_add(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        x: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_embd: u32,
+        n_vocab: u32,
+        scale_stride: u32,
+    ) -> Result<()> {
+        if rows == 0 || rank == 0 || n_embd == 0 || n_vocab == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(record)
+            .ptr(a)
+            .ptr(b)
+            .ptr(x)
+            .ptr(scales)
+            .u32(rows)
+            .u32(rank)
+            .u32(n_embd)
+            .u32(n_vocab)
+            .u32(scale_stride);
+        let grid = [rows, n_embd.div_ceil(256), 1];
+        // SAFETY: the argument list matches ares_lora_embed_add; the ranges are the caller's.
+        unsafe { self.lora_embed_add.launch(stream, grid, [256, 1, 1], 0, args) }
+    }
+
+    /// `out[i] = silu(gate[i]) * up[i]` for `n` f32 values; `out` may be `gate`.
+    ///
+    /// # Safety
+    ///
+    /// `gate`, `up` and `out` must address `n` f32 values on the stream's device.
+    pub unsafe fn silu_mul_f32(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(gate).ptr(up).ptr(out).u32(n);
+        // SAFETY: the argument list matches ares_silu_mul_f32; the ranges are the caller's.
+        unsafe { self.silu_mul_f32.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
     }
 
     /// `y[i] += x[i]` for `n` f32 values.

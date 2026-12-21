@@ -337,24 +337,6 @@ pub struct Synthetic {
     pub lazy_type: Option<GgmlType>,
 }
 
-/// A byte-level vocabulary of `n_vocab` tokens ([`Shape::byte_vocab`]): the 256 bytes in
-/// GPT-2's byte-level alphabet (a printable byte is its own character, the others the
-/// characters from U+0100 on, in order), then control tokens (type 3); and the token types.
-fn byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
-    let printable = |b: u8| matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
-    let mut tokens: Vec<String> = (0..=255u8)
-        .take(n_vocab)
-        .map(|byte| {
-            let moved = (0..byte).filter(|&b| !printable(b)).count() as u32;
-            let at = if printable(byte) { u32::from(byte) } else { 0x100 + moved };
-            char::from_u32(at).expect("a character of the byte-level alphabet").to_string()
-        })
-        .collect();
-    tokens.extend((256..n_vocab).map(|i| format!("<made {i}>")));
-    let types = (0..n_vocab).map(|i| if i < 256 { 1 } else { 3 }).collect();
-    (tokens, types)
-}
-
 impl Synthetic {
     /// The model of [`Shape::small`] with `seed`, all `f32`.
     pub fn small(seed: u64) -> Self {
@@ -910,7 +892,7 @@ impl Synthetic {
             file.put(|f| f.u64_array("qwen4exp.ple.head_offsets", &offsets));
         }
         let (tokens, types) = match s.byte_vocab {
-            true => byte_vocabulary(s.n_vocab),
+            true => crate::synthetic::vocab::byte_vocabulary(s.n_vocab),
             false => ((0..s.n_vocab).map(|i| format!("t{i}")).collect(), vec![1; s.n_vocab]),
         };
         file.put(|f| f.str("tokenizer.ggml.model", "gpt2"));

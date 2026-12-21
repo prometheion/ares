@@ -94,7 +94,8 @@ pub struct GpuConfig {
 /// record, the image stage and the read-back buffers of every device.
 pub fn required_ram(model: &dyn Model, max_slots: u32) -> u64 {
     let max_rows = model.max_rows();
-    record::max_bytes(max_rows, max_slots, model.logit_rows(), model.vocab()) as u64
+    record::max_bytes(max_rows, max_slots, model.logit_rows(), model.vocab(), model.lora_count())
+        as u64
         + image_stage_values(model) as u64 * 4
         + model.devices() as u64 * read_back_bytes(model.logit_rows(), max_rows) as u64
         + model.pinned_ram()
@@ -349,8 +350,13 @@ impl<B: Backend> GpuExecutor<B> {
             )));
         }
         let max_rows = model.max_rows();
-        let record_bytes =
-            record::max_bytes(max_rows, config.max_slots, model.logit_rows(), model.vocab());
+        let record_bytes = record::max_bytes(
+            max_rows,
+            config.max_slots,
+            model.logit_rows(),
+            model.vocab(),
+            model.lora_count(),
+        );
 
         // Page-locked memory is the host's scarcest kind; it is reserved
         // before it is taken.
@@ -1080,8 +1086,13 @@ impl<B: Backend> Worker<B> {
             free.saturating_sub(config.vram_headroom),
         );
         let vocab = model.vocab();
-        let record_len =
-            record::max_bytes(max_rows, config.max_slots, model.logit_rows(), vocab) as u64;
+        let record_len = record::max_bytes(
+            max_rows,
+            config.max_slots,
+            model.logit_rows(),
+            vocab,
+            model.lora_count(),
+        ) as u64;
         let tables_len = u64::from(config.max_slots) * u64::from(config.table_stride) * 4;
         ledger.reserve("step record (device copy)", record_len)?;
         ledger.reserve("page tables", tables_len)?;
