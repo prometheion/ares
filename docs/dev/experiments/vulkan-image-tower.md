@@ -38,8 +38,15 @@ that (two implementations of the same roundings in another order).
 | 35B, 640 x 480 | 300 | 8.16e-3 (once, see below) | 6.65e-3 | 3.94e-3 |
 | 35B, 1024 x 1024 | 1024 | | | 1.66e-3 |
 | 35B, 2048 x 2048 | 4096 | | | 1.42e-3 |
+| Flash-Next (BF16 projector), 128 x 96 | 12 | 0.97e-3 | 0.98e-3 | 6.1e-4 |
+| Flash-Next, 256 x 192 | 48 | 1.89e-3 | 1.89e-3 | 6.6e-4 |
+| Flash-Next, 640 x 480 | 300 | | | 1.25e-3 |
+| Flash-Next, 1024 x 1024 | 1024 | | | 1.27e-3 |
+| Flash-Next, 2048 x 2048 | 4096 | | | 1.34e-3 |
 
-(Relative root of the summed squares; the tolerance is on it. The numbers are those of the tree
+(Relative root of the summed squares; the tolerance is on it. Flash-Next's projector is BF16
+where the 27B's and the 35B's are F16; its rows are the same on both cards and in both homes, and
+from CUDA's rows it is allowed 6.9e-3 to 1.23e-2. The numbers are those of the tree
 after the review's fixes, below; the first version of the kernels gave 1.2e-3 to 1.6e-3 from the
 exact rows and 0.9e-3 to 2.5e-3 from CUDA's.) The two homes of the weights gave the same rows
 bit for bit, and so did the two cards. After the stem and the first two blocks the
@@ -117,28 +124,81 @@ the chat template's thinking off; the image counts 181 tokens of the prompt.
   token: the text model of another placement rounding in another order, as the one card's
   answers below show, not the tower. On one card (the RTX 4070, device 0) the same
   question gives the same answer on CUDA and on Vulkan, token for token ("It is a red circle and a
-  blue square."). A description ("Describe this image in detail.", 64 tokens, with the five
-  likeliest tokens' log-probabilities) is the same on both for six tokens and parts at the
-  seventh: "a simple, clean graphic" on CUDA, "a simple, minimalist graphic" on Vulkan. CUDA
-  ranks its token 0.258 nats above Vulkan's, Vulkan ranks its own 0.218 nats above CUDA's: a near
-  tie of two backends that round in another order, which the test (`real_qwen4`,
-  `the_35b_answers_a_picture_on_vulkan_as_on_cuda_up_to_a_near_tie`) accepts up to 0.5 nats for
-  the two gaps together (`NEAR_TIE_NATS`, twice).
+  blue square."). Free-running, the 35B's descriptions of the picture ("Describe this image in detail.", 64
+  tokens, with the five likeliest tokens' log-probabilities) part between Vulkan and CUDA at a
+  token from the 2nd to the 22nd, and CUDA's own descriptions part from one run to the next the
+  same way ([below](#why-the-35bs-answers-differ-from-run-to-run-on-cuda)). Two texts that part
+  at a near tie have nothing left to compare, so the test (`real_qwen4`,
+  `the_35b_scores_the_answer_to_a_picture_on_vulkan_as_on_cuda`) scores one text on both
+  backends. Vulkan answers "Which shapes are in this image, where are they and which colours do
+  they have? Answer in two sentences." with "There is a red circle on the left side of the image
+  and a blue square on the right side." (21 tokens, the same text in all five runs); both backends
+  then score those words one token at a time, each after the picture and the words before it (the
+  words as the start of the assistant's message that the reply continues, the prompt cache off),
+  and the same words after the picture with the colours of its shapes swapped. One card (the
+  RTX 4070), no drafters, `--ram 8G`, five runs, nats:
 
-  **This test does not give the same answer twice on this machine.** On the tree before the
-  review's fixes it passed twice (parting at token 6, 0.258 and 0.218 nats). After them, with the
-  same binary, the first parting token and the gaps change from run to run, and it fails more
-  often than it passes: on the first version's shaders in the final tree 1 pass in 4 runs
-  (partings at tokens 6, 22, 6), on the kept shaders 1 in 5 (tokens 2, 2, 6, 6, 22; Vulkan says
-  "This image displays two simple ..." where CUDA says "This image is a simple ..." at token 2,
-  and "is" and "displays" are 0.16 to 0.72 nats apart in CUDA's own probabilities from one run to
-  the next, so CUDA's side moves too), and on the rounding on the bits 0 in 2 (token 2 twice). The
-  runs under the exclusive lock, with no other GPU job or build beside them, move as much as the
-  ones beside others, so the load of the machine does not explain it. Which of the loads' measured
-  choices or placements moves is not found; the rows of the tower are the same run to run (the
-  model test's bit-equal homes and cards). The test is therefore not evidence for or against the
-  fix; it needs the runs of the text models pinned (a fixed placement and kernel families) before
-  it can judge the tower to 0.25 nats.
+  | Run | Vulkan, picture | CUDA, picture | Apart | A word moves (mean, largest) | CUDA ranks first | Vulkan, swapped | CUDA, swapped |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | -2.974 | -3.326 | -0.352 | 0.030, 0.328 | 20 of 21 | -16.150 | -14.424 |
+  | 2 | -3.252 | -2.872 | +0.380 | 0.029, 0.201 | 21 | -16.146 | -13.963 |
+  | 3 | -3.143 | -3.022 | +0.121 | 0.019, 0.128 | 21 | -16.152 | -14.633 |
+  | 4 | -3.232 | -3.257 | -0.025 | 0.049, 0.311 | 21 | -16.143 | -14.930 |
+  | 5 | -3.443 | -3.243 | +0.201 | 0.032, 0.218 | 21 | -16.148 | -13.272 |
+
+  The test holds the mean change of a word to 0.15 nats, the largest to 1.0, the sums to 1.0, CUDA
+  to ranking four in five of the words first, and the real picture to scoring 6 nats above the
+  swapped one on each backend (the measured 10.0 to 13.2; the word " red" goes from about -0.3 to
+  -12 under the swapped picture). The bounds are three times the noise or more: CUDA's own two
+  runs of the same words differ by 0.04 on average and 0.24 at most a word (the
+  calibration run: CUDA -3.337, -3.183, -3.215 against Vulkan -3.159). A fault of the tower changes
+  the rows both text models read and moves the words that name what the picture shows by many
+  nats; the swapped colours are what such a fault looks like to the test. The servers run with
+  `--drafters none`, so which drafts a step verifies (#437) is not what is scored. The test
+  before it compared two free-running texts and passed 2 of 11 runs (the first version's shaders
+  1 of 4, the rounding on the bits 0 of 2, the kept shaders 1 of 5).
+
+## Why the 35B's answers differ from run to run on CUDA
+
+Measured on 2026-12-21 on the RTX 4070 and the RTX 3060, the tree after the merge of main
+(`e2268083`), the 35B (IQ3_XXS, `--ram 8G`), the picture above or a text. "Fresh servers" is a
+new `ares` for each request; "repeats" is the same request three times to one running server with
+`cache_prompt` false. The change is the largest change of a chosen token's log-probability before
+the answers part.
+
+| Setup | What was asked | Result |
+| --- | --- | --- |
+| CUDA, one card, default drafters | picture, 64 tokens, 3 fresh servers | the three pairs part at tokens 6, 6 and 22; a chosen token moves up to 0.22, 0.26 and 0.33 before |
+| CUDA, one card, `--drafters none` | the same | the pairs part at 2, 22 and 2; up to 0.46: the drafters (#437, #457) are not the cause |
+| CUDA, both cards by the default split, `--drafters none` (8908 of 10240 experts have a slot in VRAM) | the same | the pairs part at 22, 22 and 34; up to 0.42 |
+| Vulkan, both cards, `--drafters none` (10240 of 10240 slots) | the same | the same 64 tokens, change 0.0000 |
+| CUDA, both cards by layers half and half (`--split layer --shares 0.5,0.5`), `--drafters none`: every expert has a slot (10240 of 10240), nothing is computed by the CPU | 3 repeats of the picture (171 prompt tokens) | other tokens, up to 0.12 |
+| the same server | 3 repeats of a text of 528 prompt tokens | the same tokens, up to 0.47 |
+| the same server | 3 repeats of a text of 27 prompt tokens | the same tokens, up to 0.11 and 0.32 (two servers) |
+| the same server | 3 repeats of a prompt of 5 tokens, 24 tokens written | the same tokens, **0.0000** |
+| Vulkan, both cards, 10240 slots | 3 repeats of the picture, of the 528-token text, of the 27-token text | 0.0000, 0.036 and 0.0000 |
+
+What the load logs say: the load's choices are not the same twice, but they do not decide it. Each
+load rewrites the usage profile of the experts (10112 to 10131 experts with heat in successive loads of one cache
+directory; the first load in a directory warms up with a text and writes it), so the tiers a fresh server fills differ by a few experts; the price of a step that the load
+measures moves by 1 to 3 % (16 rows: 42.5 to 45.8 ms in five loads); and on one card 30 % of the
+experts have no slot in VRAM, which the CPU computes or the device uploads by the measured cost
+(`Serve::Measured`). But with every expert in a slot, and so with nothing computed by the CPU, one
+running server still gives other log-probabilities for the same request, and only for a prompt of
+more than eight rows: a prompt of five tokens and the decode steps after it repeat to the bit.
+
+**The cause.** The many-row expert kernels (`ExpertRowKernels::rows_down`) add each row's experts
+into the row with `red.add`, "the order in which a row's picks are added depends on the
+schedule, so the sum can differ in its last bit from run to run"
+([kernels.md](../architecture/kernels.md), "Invariants and limits"). A prompt step of more than eight
+rows runs them; the 35B's rounding to f16 and to 8-bit activations in the layers after it
+carries a last bit to 0.1 to 0.5 nats in a log-probability. Vulkan takes steps of eight rows at
+most for a mixture (its many-row expert kernels are not built), so with every expert in a slot it
+repeats to the bit, and its other runs differ only where experts without a slot are computed by
+the CPU. This is the documented behaviour ([overview.md](../architecture/overview.md), "Greedy
+output need not repeat bit for bit from run to run"), and not #457's choice of draft trees. Its
+size on this model is the reason no test of the tower may rest on where two CUDA texts part, or
+on a bound under 0.5 nats for one word of CUDA's answer.
 
 ## VRAM
 

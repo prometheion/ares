@@ -147,7 +147,8 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   GPU tests need `--test-threads=1`.
 - **`ares-model` on Vulkan.** With `ARES_TEST_VULKAN=1` the `qwen35` device tests
   (`qwen35_device`, `qwen35_device_runtime`) run on one Vulkan device, and the image tower's
-  tests (`qwen3vl_device`, with `ARES_TEST_QWEN3VL_27B` and `ARES_TEST_QWEN4_35B_MMPROJ`) run the
+  tests (`qwen3vl_device`, with `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN4_35B_MMPROJ` and
+  `ARES_TEST_QWEN3VL_FLASH`, the projectors of the 27B, the 35B and Flash-Next) run the
   tower on every Vulkan device against the exact reference and, with `ARES_TEST_CUDA=1` too,
   against the CUDA tower of the same card. Splits and CUDA graphs are CUDA's only.
 - **One standard for both backends.** The crate `ares-testing` (`crates/testing`, never
