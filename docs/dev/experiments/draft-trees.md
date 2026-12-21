@@ -2,7 +2,11 @@
 
 Dated measurements, kept as they were taken. Not kept current: each names its date, build and
 machine. The entries of 2026-12-19 and 2026-12-20 name the option `--draft-trees`, which existed
-then; the last entry (2026-12-21) is why it was removed and trees are always on.
+then; the last entry (2026-12-21) is why it was removed and trees are always on, and the 35B
+table in it names the option too: its rows were taken on the build `bf7cc238`, the last one that
+has it. A later build gives `unknown option '--draft-trees'` and has no switch for chains in the
+server (it falls back to chains by itself where a step has no room for a tree); to repeat those
+rows, build `bf7cc238`. `qwen35_run --no-trees` is still the switch of the example.
 
 ## Draft trees against chains on Qwen3.8-27B (2026-12-19)
 
@@ -114,8 +118,8 @@ of four prompts, three rounds each:
 | | set A | set B |
 | --- | --- | --- |
 | main | 112.1 | 124.0 |
-| this branch, `--draft-trees off` | 112.8 | 126.4 |
-| this branch, `--draft-trees on` | 111.7 | 123.1 |
+| `bf7cc238`, `--draft-trees off` (chains) | 112.8 | 126.4 |
+| `bf7cc238`, `--draft-trees on` (trees) | 111.7 | 123.1 |
 
 Trees on against off: -1 % and -3 %, within noise. The chain path of the branch against main:
 +1 % and +2 %. Trees add 6.0 MiB of branch state and 320 KiB of K/V on the RTX 4070 and nothing
