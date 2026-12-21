@@ -803,6 +803,45 @@ pub fn small_model_file() -> Option<ares_testing::temp::ModelFile> {
     ))
 }
 
+/// The synthetic model for a suite that compares two runs of a request (a
+/// restored cache against a computed prompt, a batch against a request alone,
+/// a checkpoint against a replay): [`Shape::served`] with its unbiased head, so
+/// that the model's output depends on the whole context and a wrong state
+/// shows. [`small_model_file`]'s printable head hardly depends on it. `None`,
+/// and a note, unless `ARES_TEST_CUDA` enables those tests.
+///
+/// [`Shape::served`]: ares_model::qwen35::synthetic::Shape::served
+pub fn compared_model_file() -> Option<ares_testing::temp::ModelFile> {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+        return None;
+    }
+    Some(ares_testing::synthetic::qwen35_file(ares_model::qwen35::synthetic::Shape::served()))
+}
+
+/// How many of the most probable tokens a request asks for with each token
+/// when its picks are compared (`n_probs`).
+pub const PICK_TOP: u32 = 8;
+
+/// The picks (`choices[].logprobs.content[]`) of a reply or of the chunks of a
+/// stream, asked for with `n_probs`.
+pub fn picks_of(content: &[serde_json::Value]) -> Vec<ares_testing::picks::TokenPick> {
+    let lp = |v: &serde_json::Value| v["logprob"].as_f64().expect("a log-probability") as f32;
+    content
+        .iter()
+        .map(|token| ares_testing::picks::TokenPick {
+            token: token["id"].as_u64().expect("a token id") as u32,
+            logprob: lp(token),
+            top: token["top_logprobs"]
+                .as_array()
+                .expect("the most probable tokens")
+                .iter()
+                .map(|t| (t["id"].as_u64().expect("a token id") as u32, lp(t)))
+                .collect(),
+        })
+        .collect()
+}
+
 /// The model file `variable` names, for a test that opens GPUs: `None`, and
 /// a note of what to set, unless `ARES_TEST_CUDA` enables those tests and
 /// the variable is set.

@@ -255,8 +255,10 @@ mod tests {
     }
 
     /// The self-check's judge catches a model whose blocks do nothing, and one
-    /// that computes from another prompt: with unbiased served weights, a
-    /// zeroed path or a changed context moves the answer past the limits.
+    /// that computes from another prompt. As `reference` does in the real
+    /// check, each faulty reply is held to the good model's rows read along
+    /// that reply's own tokens, so a faulty model is judged in the contexts it
+    /// wrote and not in the good model's.
     #[test]
     fn a_faulty_model_fails_the_correctness_judge() {
         use ares_model::qwen35::synthetic::{Shape, Synthetic};
@@ -267,14 +269,19 @@ mod tests {
         let gguf = ares_gguf::Gguf::open(&good_path).unwrap();
         let tokenizer = ares_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
         let prompt = tokenizer.encode(PROMPT, ares_tokenizer::EncodeOptions::default());
-        let reply = greedy(&good_path, &prompt, 6);
-        let rows = rows_for(&good_path, &prompt, &reply.tokens);
-        let judged = judge(&rows, &reply);
+        let judged_in_own_context = |reply: &Reply| {
+            let rows = rows_for(&good_path, &prompt, &reply.tokens);
+            judge(&rows, reply)
+        };
+        let reply = greedy(&good_path, &prompt, TOKENS);
+        let judged = judged_in_own_context(&reply);
         assert!(judged.failure.is_none(), "the good model passes: {judged:?}");
 
         type Fault = (&'static str, fn(&str) -> bool);
-        let faults: [Fault; 4] = [
+        let faults: [Fault; 6] = [
             ("attention output zeroed", |name| name.ends_with("attn_output.weight")),
+            ("attention keys zeroed", |name| name.ends_with("attn_k.weight")),
+            ("attention values zeroed", |name| name.ends_with("attn_v.weight")),
             ("recurrent output zeroed", |name| name.ends_with("ssm_out.weight")),
             ("feed-forward output zeroed", |name| name.ends_with("ffn_down.weight")),
             ("every block output zeroed", |name| {
@@ -287,17 +294,18 @@ mod tests {
             let mut faulty = good.clone();
             for tensor in &mut faulty.tensors {
                 if pick(&tensor.name) {
-                    tensor.values.fill(0.0);
+                    tensor.set_values(vec![0.0; tensor.values.len()]);
                 }
             }
             let path = dir.file(&format!("{}.gguf", what.replace(' ', "-")), &faulty.bytes());
-            let reply = greedy(&path, &prompt, 6);
-            let judged = judge(&rows, &reply);
+            let reply = greedy(&path, &prompt, TOKENS);
+            let judged = judged_in_own_context(&reply);
+            eprintln!("{what}: {judged:?}");
             assert!(judged.failure.is_some(), "{what}: the judge passed {judged:?}");
         }
         let reversed: Vec<u32> = prompt.iter().rev().copied().collect();
-        let reply = greedy(&good_path, &reversed, 6);
-        let judged = judge(&rows, &reply);
+        let reply = greedy(&good_path, &reversed, TOKENS);
+        let judged = judged_in_own_context(&reply);
         assert!(judged.failure.is_some(), "a prompt reversed: the judge passed {judged:?}");
     }
 

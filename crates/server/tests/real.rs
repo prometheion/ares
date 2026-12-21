@@ -27,11 +27,12 @@ use std::process::ExitStatus;
 use std::thread;
 use std::time::Duration;
 
+use ares_testing::picks::{TokenPick, assert_close};
 use common::process::{
     Client, ENGLISH, GERMAN, LIMIT, Server, ares, eventually, same_up_to_a_near_tie, serve,
 };
 use common::socket::{Reply, read_events, streamed_text};
-use common::{content_model_file, small_model_file};
+use common::{PICK_TOP, compared_model_file, content_model_file, picks_of, small_model_file};
 use serde_json::{Value, json};
 
 mod common;
@@ -40,6 +41,12 @@ mod common;
 /// when the tests do not run on GPUs.
 fn model() -> Option<common::ModelFile> {
     small_model_file()
+}
+
+/// The synthetic model with the unbiased head, for the tests that compare two
+/// runs of a request: its output depends on the whole context.
+fn compared() -> Option<common::ModelFile> {
+    compared_model_file()
 }
 
 fn port(offset: u16) -> u16 {
@@ -323,22 +330,17 @@ fn a_client_that_leaves_frees_its_sequence() {
 
 #[test]
 fn two_requests_run_at_once_and_each_gets_its_own_text() {
-    let Some(model) = model() else { return };
+    let Some(model) = compared() else { return };
     let process = serve(&model, port(3), &["--parallel", "2"]);
     let server: &Client = &process;
-    let logprobs = |chunks: &[Value]| -> Vec<(u32, f64)> {
-        chunks
+    let logprobs = |chunks: &[Value]| -> Vec<TokenPick> {
+        let content: Vec<Value> = chunks
             .iter()
             .flat_map(|chunk| {
                 chunk["choices"][0]["logprobs"]["content"].as_array().cloned().unwrap_or_default()
             })
-            .map(|token| {
-                (
-                    token["id"].as_u64().expect("a token id") as u32,
-                    token["logprob"].as_f64().expect("a log-probability"),
-                )
-            })
-            .collect()
+            .collect();
+        picks_of(&content)
     };
     let ask = |question: &str, seed: u64| {
         let extra = json!({
@@ -347,6 +349,8 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
             "seed": seed,
             "stream": true,
             "logprobs": true,
+            "top_logprobs": PICK_TOP,
+            "ignore_eos": true,
         });
         let reply = server.post("/v1/chat/completions", &server.chat(question, extra));
         assert_eq!(reply.status, 200, "{}", reply.body);
@@ -376,16 +380,8 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
     // Alone, a request read all of its prompt but the template's start; next to
     // the other one it reads the last token, the rest from the cache. The
     // log-probabilities say the same, not only the (flattened) text.
-    let check = |what: &str, got: &[(u32, f64)], want: &[(u32, f64)]| {
-        assert_eq!(got.len(), want.len(), "{what}: token counts");
-        for (i, ((_, gl), (_, wl))) in got.iter().zip(want).enumerate() {
-            // A near tie may pick another token, with the same log-probability.
-            assert!(
-                (gl - wl).abs() <= 1e-1,
-                "{what}: token {i}: log-probability {gl} against {wl}"
-            );
-        }
-    };
+    let check =
+        |what: &str, got: &[TokenPick], want: &[TokenPick]| assert_close(what, got, want, 1e-1);
     check("German next to another request", &german_together.3, &german_logprobs);
     check("English next to another request", &english_together.3, &english_logprobs);
     same_up_to_a_near_tie("German next to another request", &german_together.0, &german, 24);
@@ -653,25 +649,25 @@ fn passage(sentences: usize) -> String {
 }
 
 /// Two turns of a conversation on `server`: the first message to copy a text,
-/// then its answer and a second message. Returns the usage, the timings and
-/// the answer of each turn.
-fn two_turns(server: &Client) -> [(Value, Value, String, Vec<f64>); 2] {
+/// then its answer and a second message. Returns the usage, the timings, the
+/// answer and the picks of each turn. `ignore_eos` keeps a model whose output
+/// is arbitrary bytes from ending an answer early.
+fn two_turns(server: &Client, ignore_eos: bool) -> [(Value, Value, String, Vec<TokenPick>); 2] {
     let first = format!("{}\n\nCopy the text above word for word.", passage(60));
     let ask = |messages: Value| {
         let body = json!({
             "model": server.model, "messages": messages, "max_tokens": 48, "temperature": 0,
-            "logprobs": true,
+            "logprobs": true, "top_logprobs": PICK_TOP, "ignore_eos": ignore_eos,
         });
         let reply = server.post("/v1/chat/completions", &body);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let reply = reply.json();
         let text = reply["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
-        let logprobs: Vec<f64> = reply["choices"][0]["logprobs"]["content"]
-            .as_array()
-            .expect("the token log-probabilities")
-            .iter()
-            .map(|token| token["logprob"].as_f64().expect("a log-probability"))
-            .collect();
+        let logprobs = picks_of(
+            reply["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .expect("the token log-probabilities"),
+        );
         (reply["usage"].clone(), reply["timings"].clone(), text, logprobs)
     };
     let one = ask(json!([{"role": "user", "content": first}]));
@@ -688,7 +684,7 @@ fn a_second_turn_starts_from_what_the_first_turn_computed_and_says_so() {
     let Some(model) = content_model_file() else { return };
     let real = model.is_real();
     let mut server = serve(&model, port(7), &["--chat-var", "enable_thinking=false"]);
-    let [(usage, timings, answer, _), (usage2, timings2, answer2, _)] = two_turns(&server);
+    let [(usage, timings, answer, _), (usage2, timings2, answer2, _)] = two_turns(&server, false);
 
     // The first turn computes its whole prompt.
     let prompt = usage["prompt_tokens"].as_u64().unwrap();
@@ -756,10 +752,10 @@ fn refused_ram(model: &Path, port: u16, flags: &[&str], ram: &str) -> (ExitStatu
 /// from the first before that end and replays the cached rows.)
 #[test]
 fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with() {
-    let Some(model) = model() else { return };
+    let Some(model) = compared() else { return };
     let flags = ["--chat-var", "enable_thinking=false"];
     let with = serve(&model, port(7), &flags);
-    let [_, with_second] = two_turns(&with);
+    let [_, with_second] = two_turns(&with, true);
     with.stop();
 
     // To run at all the engine page-locks its step buffers and the token
@@ -803,7 +799,7 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
         "{:#?}",
         without.logged()
     );
-    let [_, without_second] = two_turns(&without);
+    let [_, without_second] = two_turns(&without, true);
     let cached = without_second.0["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
     assert!(cached >= 5 * 128, "the pages are cached all the same: {}", without_second.0);
     eprintln!(
@@ -821,12 +817,12 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
         with_second.3.len(),
         "the second answer's token count, with and without checkpoints"
     );
-    for (i, (a, b)) in without_second.3.iter().zip(&with_second.3).enumerate() {
-        assert!(
-            (a - b).abs() <= 5e-2,
-            "the second answer's log-probabilities, token {i}: {a} against {b}"
-        );
-    }
+    assert_close(
+        "the second answer, with and without checkpoints",
+        &without_second.3,
+        &with_second.3,
+        5e-2,
+    );
     without.stop();
 }
 
