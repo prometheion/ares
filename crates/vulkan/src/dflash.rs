@@ -29,6 +29,7 @@ static TAP: &[u8] = spv!("dflash_tap");
 static CONV: &[u8] = spv!("dflash_conv");
 static HEAD_NORM_ROPE: &[u8] = spv!("dflash_head_norm_rope");
 static RING_WRITE: &[u8] = spv!("dflash_ring_write");
+static ATTEND: &[u8] = spv!("dflash_attend");
 static SWIGLU: &[u8] = spv!("dflash_swiglu");
 
 /// Threads of the kernels with one thread per value.
@@ -147,6 +148,7 @@ pub struct DflashKernels {
     conv: Function,
     head_norm_rope: Function,
     ring_write: Function,
+    attend: Function,
     swiglu: Function,
     /// The codebooks of the i-quants (`weights::upload_tables`), for the selector.
     #[allow(dead_code)]
@@ -174,6 +176,7 @@ impl DflashKernels {
             conv: main(CONV)?,
             head_norm_rope: main(HEAD_NORM_ROPE)?,
             ring_write: main(RING_WRITE)?,
+            attend: main(ATTEND)?,
             swiglu: main(SWIGLU)?,
             tables: upload_tables(device)?,
         })
@@ -358,5 +361,84 @@ impl DflashKernels {
             .u32(ring.kv);
         // SAFETY: as documented.
         unsafe { self.ring_write.launch(stream, [rows, 1, 1], args) }
+    }
+
+    /// Attention of `sequences` blocks of `block` rows: row `r` of each block at position
+    /// `position + r` reads the ring cells of positions `[max(from, position + r - window + 1,
+    /// 0), position)` and the block's rows (all of them, or with `causal` rows up to its own),
+    /// into `out`. Head `h` reads KV head `h / (heads / kv_heads)`; head size 128.
+    ///
+    /// # Safety
+    ///
+    /// `q` and `out` hold `sequences * block * heads * 128` f32, `k` and `v`
+    /// `sequences * block * kv_heads * 128` f32, `seqs` holds a [`DflashSeq`] per sequence, and
+    /// `ring` holds `ring.kv == kv_heads * 128` f16 values per cell of `sequences` slots.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attend(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        k: DevicePtr,
+        v: DevicePtr,
+        ring: &Ring,
+        out: DevicePtr,
+        seqs: DevicePtr,
+        layer: u32,
+        window: u32,
+        block: u32,
+        causal: bool,
+        heads: u32,
+        kv_heads: u32,
+        sequences: u32,
+    ) -> Result<()> {
+        if ring.kv != kv_heads * DFLASH_HEAD_DIM || block > DFLASH_MAX_BLOCK || block > 32 {
+            return Err(Error::invalid(
+                "dflash attention",
+                format!("{kv_heads} K/V heads in rows of {}, blocks of {block}", ring.kv),
+            ));
+        }
+        if sequences == 0 {
+            return Ok(());
+        }
+        let scale = 1.0 / (DFLASH_HEAD_DIM as f32).sqrt();
+        let args = Args::new()
+            .ptr(q)
+            .ptr(k)
+            .ptr(v)
+            .ptr(ring.ptr)
+            .ptr(out)
+            .ptr(seqs)
+            .u32(layer)
+            .u32(ring.layers)
+            .u32(ring.cells)
+            .u32(window)
+            .u32(block)
+            .u32(heads)
+            .u32(kv_heads)
+            .u32(causal.into())
+            .f32(scale);
+        // SAFETY: as documented.
+        unsafe { self.attend.launch(stream, [sequences, heads, block.div_ceil(4)], args) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_load_refuses_by_name_and_only_what_it_needs() {
+        let reason = dflash_requirements(Some("no shuffles"), true, 1024).expect("refused");
+        assert!(
+            reason.starts_with("the DFlash drafter's kernels need what the attention kernels need"),
+            "{reason}"
+        );
+        assert!(reason.contains("no shuffles"));
+        let reason = dflash_requirements(None, false, 1024).expect("refused");
+        assert!(reason.contains("shaderFloat64"), "{reason}");
+        let reason = dflash_requirements(None, true, 128).expect("refused");
+        assert!(reason.contains("128") && reason.contains("256"), "{reason}");
+        assert_eq!(dflash_requirements(None, true, THREADS), None);
+        assert_eq!(dflash_requirements(None, true, 1024), None);
     }
 }

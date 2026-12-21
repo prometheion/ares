@@ -657,3 +657,389 @@ fn the_double_angle_constants_come_from_pi() {
         "the three terms stay within pi/2"
     );
 }
+
+/// The f32 nearest to the f16 with these bits (exact: f16 is a subset of f32).
+fn f16_to_f32(bits: u16) -> f32 {
+    let u = u32::from(bits);
+    let sign = (u & 0x8000) << 16;
+    let e = (u >> 10) & 0x1f;
+    let m = u & 0x3ff;
+    let word = if e == 0 {
+        if m == 0 {
+            sign
+        } else {
+            let mut m = m;
+            let mut exp = -14i32;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                exp -= 1;
+            }
+            sign | (((exp + 127) as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if e == 0x1f {
+        sign | 0x7f80_0000 | (m << 13)
+    } else {
+        sign | ((e + 112) << 23) | (m << 13)
+    };
+    f32::from_bits(word)
+}
+
+/// The CUDA formula of `attend` (`crates/cuda/kernels/dflash.cu:129-234`) in the same order of
+/// sums, on the decoded ring halves.
+#[allow(clippy::too_many_arguments)]
+fn cpu_attend(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    ring: &[u16],
+    layers: u32,
+    cells: u32,
+    kv_heads: u32,
+    layer: u32,
+    seqs: &[DflashSeq],
+    window: u32,
+    block: u32,
+    causal: bool,
+    heads: u32,
+    scale: f32,
+) -> Vec<f32> {
+    let kv = (kv_heads * DFLASH_HEAD_DIM) as usize;
+    let mut out = vec![0.0f32; seqs.len() * block as usize * heads as usize * 128];
+    let half = |slot: u32, part: u32, cell: u32, kh: u32, dim: u32| -> f32 {
+        let index = (((slot as usize * layers as usize + layer as usize) * 2 + part as usize)
+            * cells as usize
+            + cell as usize)
+            * kv
+            + kh as usize * 128
+            + dim as usize;
+        f16_to_f32(ring[index])
+    };
+    let block_len = block as usize;
+    let heads_len = heads as usize;
+    let kv_heads_len = kv_heads as usize;
+    let ratio = heads / kv_heads;
+    for (qs, seq) in seqs.iter().enumerate() {
+        for h in 0..heads_len {
+            let kh = h / ratio as usize;
+            for r in 0..block_len {
+                let row = qs * block_len + r;
+                let q_base = (row * heads_len + h) * 128;
+                let qrow: Vec<f32> = (0..128).map(|i| q[q_base + i] * scale).collect();
+                let at = i64::from(seq.position) + r as i64;
+                let mut lo = at - i64::from(window) + 1;
+                lo = lo.max(i64::from(seq.from)).max(0);
+                let hi = i64::from(seq.position);
+                let mut m = -f32::MAX;
+                let mut sum = 0.0f32;
+                let mut acc = [0.0f32; 128];
+                let mut first = lo;
+                while first < hi {
+                    let mut s = [-f32::MAX; 32];
+                    for (lane, slot) in s.iter_mut().enumerate() {
+                        let mine = first + lane as i64;
+                        if mine < hi {
+                            let cell = (mine % i64::from(cells)) as u32;
+                            let mut dot = 0.0f32;
+                            let mut i = 0usize;
+                            while i < 128 {
+                                for e in 0..4 {
+                                    let k0 = half(seq.slot, 0, cell, kh as u32, (i + 2 * e) as u32);
+                                    let k1 =
+                                        half(seq.slot, 0, cell, kh as u32, (i + 2 * e + 1) as u32);
+                                    dot += k0 * qrow[i + 2 * e] + k1 * qrow[i + 2 * e + 1];
+                                }
+                                i += 8;
+                            }
+                            *slot = dot;
+                        }
+                    }
+                    let cl = s.iter().copied().fold(-f32::MAX, f32::max);
+                    let mn = m.max(cl);
+                    let mut p = [0.0f32; 32];
+                    for lane in 0..32 {
+                        let mine = first + lane as i64;
+                        if mine < hi {
+                            p[lane] = (s[lane] - mn).exp();
+                        }
+                    }
+                    let fix = (m - mn).exp();
+                    sum = sum * fix + sum32(p);
+                    for a in &mut acc {
+                        *a *= fix;
+                    }
+                    m = mn;
+                    let count = (hi - first).min(32) as usize;
+                    for j in 0..count {
+                        let wj = p[j];
+                        let cell = ((first + j as i64) % i64::from(cells)) as u32;
+                        for d in 0..128 {
+                            acc[d] += wj * half(seq.slot, 1, cell, kh as u32, d as u32);
+                        }
+                    }
+                    first += 32;
+                }
+                {
+                    let seen = if causal { r + 1 } else { block_len };
+                    let mut s = [-f32::MAX; 32];
+                    for (lane, slot) in s.iter_mut().enumerate() {
+                        if lane < seen {
+                            let k_base = ((qs * block_len + lane) * kv_heads_len + kh) * 128;
+                            let mut dot = 0.0f32;
+                            for i in 0..128 {
+                                dot += k[k_base + i] * qrow[i];
+                            }
+                            *slot = dot;
+                        }
+                    }
+                    let cl = s.iter().copied().fold(-f32::MAX, f32::max);
+                    let mn = m.max(cl);
+                    let mut p = [0.0f32; 32];
+                    for lane in 0..32 {
+                        if lane < seen {
+                            p[lane] = (s[lane] - mn).exp();
+                        }
+                    }
+                    let fix = (m - mn).exp();
+                    sum = sum * fix + sum32(p);
+                    for a in &mut acc {
+                        *a *= fix;
+                    }
+                    for j in 0..seen {
+                        let wj = p[j];
+                        let v_base = ((qs * block_len + j) * kv_heads_len + kh) * 128;
+                        for d in 0..128 {
+                            acc[d] += wj * v[v_base + d];
+                        }
+                    }
+                }
+                let out_base = q_base;
+                for d in 0..128 {
+                    out[out_base + d] = acc[d] / sum;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Puts the random keys and values of cell `cell` of `slot`'s ring at `layer` into `ring`.
+#[allow(clippy::too_many_arguments)]
+fn fill_ring_cell(
+    ring: &mut [u16],
+    rng: &mut Rng,
+    slot: u32,
+    layers: u32,
+    layer: u32,
+    cells: u32,
+    kv: u32,
+    cell: u32,
+) {
+    for part in 0..2u32 {
+        for d in 0..kv {
+            let index = ((slot * layers + layer) * 2 + part) * cells * kv + cell * kv + d;
+            ring[index as usize] = f16_bits(rng.unit());
+        }
+    }
+}
+
+/// The shared checks of an attention launch: uploads, runs, and compares every output value
+/// with the CPU formula within 1e-5 (all readings are finite, so no poisoned cell was read).
+#[allow(clippy::too_many_arguments)]
+fn check_attend(
+    gpus: &[Gpu],
+    label: &str,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    ring: &[u16],
+    layers: u32,
+    cells: u32,
+    layer: u32,
+    seqs: &[DflashSeq],
+    window: u32,
+    block: u32,
+    causal: bool,
+    heads: u32,
+    kv_heads: u32,
+) {
+    let kv = kv_heads * DFLASH_HEAD_DIM;
+    let scale = 1.0 / (DFLASH_HEAD_DIM as f32).sqrt();
+    let want = cpu_attend(
+        q, k, v, ring, layers, cells, kv_heads, layer, seqs, window, block, causal, heads, scale,
+    );
+    let ring_bytes: Vec<u8> = ring.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let seq_bytes: Vec<u8> = seqs.iter().flat_map(|s| s.to_bytes()).collect();
+    for gpu in gpus {
+        let q_b = upload_f32(&gpu.device, q);
+        let k_b = upload_f32(&gpu.device, k);
+        let v_b = upload_f32(&gpu.device, v);
+        let ring_b = upload(&gpu.device, &ring_bytes);
+        let seqs_b = upload(&gpu.device, &seq_bytes);
+        let out_b = DeviceBuffer::new(&gpu.device, 4 * want.len() as u64).unwrap();
+        let ring_d = Ring { ptr: ring_b.ptr(), layers, cells, kv };
+        // SAFETY: the buffers hold the shapes the launch reads and writes.
+        unsafe {
+            gpu.kernels
+                .attend(
+                    &gpu.stream,
+                    q_b.ptr(),
+                    k_b.ptr(),
+                    v_b.ptr(),
+                    &ring_d,
+                    out_b.ptr(),
+                    seqs_b.ptr(),
+                    layer,
+                    window,
+                    block,
+                    causal,
+                    heads,
+                    kv_heads,
+                    seqs.len() as u32,
+                )
+                .unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let got = read_f32(&out_b, want.len());
+        for (at, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(w.is_finite() && g.is_finite(), "{label}, at {at}: got {g}, want {w}");
+            let diff = (*g - *w).abs();
+            assert!(diff <= 1e-5, "{label}, at {at}: {g} against {w}, differs by {diff}");
+        }
+    }
+}
+
+#[test]
+fn the_attention_reads_the_window_and_the_block() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(53);
+    let window = 64u32;
+    let layers = 2u32;
+    let layer = 1u32;
+    let heads = 4u32;
+    let kv_heads = 1u32;
+    let kv = kv_heads * DFLASH_HEAD_DIM;
+    for block in [4u32, 8, 16] {
+        let cells = window + block;
+        for causal in [false, true] {
+            // From below the window, at it, far past it with the ring wrapped, and far past
+            // it with `from` inside the window.
+            let scenarios = [
+                (40u32, 0u32),
+                (window, 0u32),
+                (3 * cells + 17, 3 * cells + 17 - 20),
+                (3 * cells + 17, 0u32),
+            ];
+            for &(position, from) in &scenarios {
+                let seq = DflashSeq { slot: 0, position, from };
+                let q: Vec<f32> =
+                    (0..(block * heads * DFLASH_HEAD_DIM) as usize).map(|_| rng.unit()).collect();
+                let k: Vec<f32> = (0..(block * kv_heads * DFLASH_HEAD_DIM) as usize)
+                    .map(|_| rng.unit())
+                    .collect();
+                let v: Vec<f32> = (0..(block * kv_heads * DFLASH_HEAD_DIM) as usize)
+                    .map(|_| rng.unit())
+                    .collect();
+                // Every ring cell starts as a quiet NaN; only the cells of positions the rows
+                // must read are filled.
+                let mut ring = vec![0x7e00u16; (layers * 2 * cells * kv) as usize];
+                let first_at = i64::from(position);
+                let lo = (first_at - i64::from(window) + 1).max(i64::from(from)).max(0);
+                for p in lo..first_at {
+                    fill_ring_cell(
+                        &mut ring,
+                        &mut rng,
+                        0,
+                        layers,
+                        layer,
+                        cells,
+                        kv,
+                        (p % i64::from(cells)) as u32,
+                    );
+                }
+                let label =
+                    format!("block {block}, causal {causal}, position {position}, from {from}");
+                check_attend(
+                    gpus,
+                    &label,
+                    &q,
+                    &k,
+                    &v,
+                    &ring,
+                    layers,
+                    cells,
+                    layer,
+                    &[seq],
+                    window,
+                    block,
+                    causal,
+                    heads,
+                    kv_heads,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_attention_serves_two_sequences_and_several_kv_heads() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(59);
+    let window = 64u32;
+    let block = 8u32;
+    let cells = window + block;
+    let layers = 2u32;
+    let layer = 0u32;
+    let heads = 8u32;
+    let kv_heads = 2u32;
+    let kv = kv_heads * DFLASH_HEAD_DIM;
+    let far = 2 * cells + 9;
+    let seqs = [
+        DflashSeq { slot: 0, position: far, from: far - 25 },
+        DflashSeq { slot: 1, position: window + 3, from: 0 },
+    ];
+    for causal in [false, true] {
+        let q: Vec<f32> = (0..(seqs.len() as u32 * block * heads * DFLASH_HEAD_DIM) as usize)
+            .map(|_| rng.unit())
+            .collect();
+        let k: Vec<f32> = (0..(seqs.len() as u32 * block * kv_heads * DFLASH_HEAD_DIM) as usize)
+            .map(|_| rng.unit())
+            .collect();
+        let v: Vec<f32> = (0..(seqs.len() as u32 * block * kv_heads * DFLASH_HEAD_DIM) as usize)
+            .map(|_| rng.unit())
+            .collect();
+        let mut ring = vec![0x7e00u16; (2 * layers * 2 * cells * kv) as usize];
+        for seq in &seqs {
+            let first_at = i64::from(seq.position);
+            let lo = (first_at - i64::from(window) + 1).max(i64::from(seq.from)).max(0);
+            for p in lo..first_at {
+                fill_ring_cell(
+                    &mut ring,
+                    &mut rng,
+                    seq.slot,
+                    layers,
+                    layer,
+                    cells,
+                    kv,
+                    (p % i64::from(cells)) as u32,
+                );
+            }
+        }
+        check_attend(
+            gpus,
+            &format!("two sequences, causal {causal}"),
+            &q,
+            &k,
+            &v,
+            &ring,
+            layers,
+            cells,
+            layer,
+            &seqs,
+            window,
+            block,
+            causal,
+            heads,
+            kv_heads,
+        );
+    }
+}
