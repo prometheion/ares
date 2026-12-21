@@ -263,6 +263,10 @@ pub(crate) struct Prefill {
     /// Why the cooperative matrices were not used, when the load's check found them wrong
     /// ([`MatrixCheck`]); `None` where they were not checked or passed.
     matrix_failure: Option<String>,
+    /// Whether the device has cooperative matrices of f16 that the load trusts (their shapes
+    /// are there and the check, where the device is one that is checked, passed), whichever
+    /// family serves the f16 paths.
+    f16_matrices: bool,
 }
 
 /// Whether the device has a cooperative matrix of the given shape and types.
@@ -491,7 +495,14 @@ impl Prefill {
             full_rate,
             register_operand,
             matrix_failure,
+            f16_matrices: f16_product,
         })
+    }
+
+    /// Whether the device has cooperative matrices of f16 that the load trusts, whichever
+    /// family serves the f16 paths ([`Kernels::f16_matrices`]).
+    pub(crate) fn f16_matrices(&self) -> bool {
+        self.f16_matrices
     }
 
     /// Which kernels serve the f16 paths, and how they were chosen.

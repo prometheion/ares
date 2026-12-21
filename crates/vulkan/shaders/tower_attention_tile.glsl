@@ -14,9 +14,9 @@
 // of 16 staged in shared memory as f32 (converted once per workgroup, not once per query):
 // S = Q K^T with f32 sums of products of f16 operands (exact in f32, so only the order of the
 // sum differs from the tensor cores'), the softmax online in f32 in base 2 (the scores scaled by
-// scale * log2 e), the probabilities rounded to f16 and summed as rounded, O += P V in f32,
-// and O / l at the end. Queries past the last patch are computed on zeros and not written; keys
-// past it are left out of the chunk.
+// scale * log2 e), the probabilities rounded to f16 (on the bits, `tower_round_f16`) and summed
+// as rounded, O += P V in f32, and O / l at the end. Queries past the last patch are computed
+// on zeros and not written; keys past it are left out of the chunk.
 //
 // Queries, keys and values are f16 rows of PITCH values (the head's values, then zeros up to a
 // multiple of 16), `heads[part][head][patch]` as `tower_rotate_heads.comp` writes them. `out_`
@@ -56,10 +56,6 @@ shared vec4 value_rows[KEYS * D4];
 vec4 load_quad(uint64_t at) {
     const uvec2 w = HalfQuad(at).v[0];
     return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-}
-
-float to_half_and_back(float x) {
-    return float(float16_t(x));
 }
 
 void main() {
@@ -113,7 +109,7 @@ void main() {
         const float alpha = exp2(m - next);
         float sum = 0.0;
         [[unroll]] for (uint j = 0; j < KEYS; j++) {
-            const float p = j < valid ? to_half_and_back(exp2(s[j] - next)) : 0.0;
+            const float p = j < valid ? tower_round_f16(exp2(s[j] - next)) : 0.0;
             s[j] = p;
             sum += p;
         }

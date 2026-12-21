@@ -10,8 +10,8 @@
 // - forms S = Q K^T as two matrices of 16 x 16 (f32 sums of products of f16 operands, the same
 //   products the tile kernel sums, only in the order of the tensor cores),
 // - stores S in shared memory, where its 32 lanes take two to a row: the online softmax in f32 in
-//   base 2 (the scores scaled by scale * log2 e), the probabilities rounded to f16 and summed as
-//   rounded, as CUDA's kernel does,
+//   base 2 (the scores scaled by scale * log2 e), the probabilities rounded to f16 (on the bits,
+//   `tower_round_f16`) and summed as rounded, as CUDA's kernel does,
 // - rescales the accumulators when a row's maximum rose (they are stored, scaled and loaded
 //   again; a row's maximum rises rarely after the first chunks, so most chunks skip this), and
 // - adds P V: the probabilities as matrices of A, the values as matrices of B, into five
@@ -89,10 +89,6 @@ void put_octa(uint at, uvec4 w) {
     tiles[at + 5] = c.y;
     tiles[at + 6] = d.x;
     tiles[at + 7] = d.y;
-}
-
-float to_half_and_back(float x) {
-    return float(float16_t(x));
 }
 
 void main() {
@@ -187,7 +183,7 @@ void main() {
         float sum = 0.0;
         [[unroll]] for (uint t = 0; t < 16; t++) {
             const bool valid = c * KEYS + first + t < n;
-            const float p = valid ? to_half_and_back(exp2(sv[t] - next)) : 0.0;
+            const float p = valid ? tower_round_f16(exp2(sv[t] - next)) : 0.0;
             probs[sg][row * PROB_ROW + first + t] = float16_t(p);
             sum += p;
         }

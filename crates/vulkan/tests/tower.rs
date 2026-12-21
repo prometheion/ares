@@ -24,8 +24,8 @@ use std::sync::OnceLock;
 use ares_quant::{f16_to_f32, f32_to_f16};
 use ares_testing::Rng;
 use ares_vulkan::{
-    AttentionKind, Device, DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid,
-    PrefillKernels, PrefillPath, Stream, TowerKernels, test_devices,
+    AttentionKind, Device, DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid, PrefillPath,
+    Stream, TowerKernels, test_devices,
 };
 
 /// The devices every test shares, opened once and never closed: the process leaves through
@@ -674,26 +674,137 @@ fn the_attention_matches_the_host() {
     });
 }
 
-/// The attention runs on cooperative matrices wherever the device runs its prefill kernels on
-/// them (the check at load, which holds it to the kernel on tiles, passes there), and on tiles
-/// elsewhere, with its reason.
+/// The probabilities are rounded to f16 before they are summed and multiplied with the values,
+/// as CUDA's kernel does (`__float2half_rn`), and rounded to nearest, not cut: `float(float16_t(x))`
+/// is the identity on some drivers (the NVIDIA one folds the pair away) and the rounding of a
+/// conversion is open in Vulkan, so the shaders round on the bits. One query, whose first key
+/// scores 0 (the largest) and whose other keys score `-x` for the f16 values `x` in [0.5, 1): the
+/// probabilities `2^-x` lie in [0.5, 0.71), where the f16 values are 2^-11 apart, and the keys
+/// taken are those whose probability lies a fifth to two fifths of a step above an f16 value
+/// (rounding cuts) or below the next (rounding raises), far from a tie and from the f32
+/// roundings of `exp2`. The attention is the host's with the rounded probabilities, and far
+/// from the one that rounds nothing or cuts.
 #[test]
-fn the_attention_kind_follows_the_prefill_kernels() {
+fn the_attention_rounds_the_probabilities_to_f16() {
+    const STEP: f64 = 1.0 / 2048.0;
+    let d = 72usize;
+    // The keys: their scores, and the probabilities as the kernel's f16 sees them.
+    let mut scores = vec![0f32];
+    for bits in 0x3800u16..0x3c00 {
+        let x = f64::from(f16_to_f32(bits));
+        let position = (2f64.powf(-x) / STEP).fract();
+        if (0.2..0.4).contains(&position) || (0.6..0.8).contains(&position) {
+            scores.push(-(x as f32));
+        }
+    }
+    let patches = scores.len();
+    assert!(patches > 400, "{patches} keys");
+    let host_probability = |score: f32, how: fn(f64) -> f64| how(2f64.powf(f64::from(score)));
+    let rounded = |p: f64| (p / STEP).round() * STEP;
+    let cut = |p: f64| (p / STEP).floor() * STEP;
+    let exact = |p: f64| p;
+    let shape = HeadShape { n_head: 1, head_dim: d as u32, n_patches: patches as u32 };
+    let pitch = shape.pitch() as usize;
+    let mut rng = Rng(71);
+    let values: Vec<f32> =
+        (0..patches * d).map(|_| f16_to_f32(f32_to_f16(rng.unit() * 2.0))).collect();
+    let mut raw = vec![0u8; shape.bytes() as usize];
+    let mut put = |part: usize, patch: usize, k: usize, v: f32| {
+        let at = 2 * ((part * patches + patch) * pitch + k);
+        raw[at..at + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+    };
+    for patch in 0..patches {
+        put(0, patch, 0, 1.0);
+        put(1, patch, 0, scores[patch]);
+        for k in 0..d {
+            put(2, patch, k, values[patch * d + k]);
+        }
+    }
+    let expected = |how: fn(f64) -> f64| -> Vec<f64> {
+        let p: Vec<f64> = scores.iter().map(|s| host_probability(*s, how)).collect();
+        let total: f64 = p.iter().sum();
+        (0..d)
+            .map(|k| (0..patches).map(|j| p[j] * f64::from(values[j * d + k])).sum::<f64>() / total)
+            .collect()
+    };
+    let (want, uncut, cuts) = (expected(rounded), expected(exact), expected(cut));
+    let distance = |a: &[f64], b: &[f64]| {
+        let diff: f64 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
+        (diff / b.iter().map(|y| y * y).sum::<f64>()).sqrt()
+    };
+    eprintln!(
+        "{patches} keys: the host's rounded probabilities are {:.2e} from the unrounded and \
+         {:.2e} from the cut ones",
+        distance(&want, &uncut),
+        distance(&want, &cuts)
+    );
+    // The scale makes the scores' base-2 form the scores themselves.
+    let scale = std::f32::consts::LN_2;
+    each_gpu(|gpu| {
+        let heads = gpu.bytes(&raw);
+        for on_tiles in [false, true] {
+            let out = gpu.poisoned((patches * d * 4) as u64);
+            unsafe {
+                if on_tiles {
+                    gpu.tower
+                        .attention_on_tiles(&gpu.stream, heads.ptr(), out.ptr(), shape, scale)
+                        .unwrap()
+                } else {
+                    gpu.tower.attention(&gpu.stream, heads.ptr(), out.ptr(), shape, scale).unwrap()
+                }
+            };
+            let ours = gpu.read_f32(&out, patches * d);
+            // Every query is the same, so every row is.
+            let (mut worst_rounded, mut worst_uncut, mut worst_cut) = (0f64, f64::MAX, f64::MAX);
+            for row in ours.chunks(d) {
+                let row: Vec<f64> = row.iter().map(|v| f64::from(*v)).collect();
+                worst_rounded = worst_rounded.max(distance(&row, &want));
+                worst_uncut = worst_uncut.min(distance(&row, &uncut));
+                worst_cut = worst_cut.min(distance(&row, &cuts));
+            }
+            eprintln!(
+                "{}{}: {worst_rounded:.2e} from the rounded, at least {worst_uncut:.2e} from the \
+                 unrounded and {worst_cut:.2e} from the cut",
+                gpu.name(),
+                if on_tiles { " on tiles" } else { "" }
+            );
+            assert!(worst_rounded < 3e-6, "on tiles {on_tiles}: {worst_rounded:.2e}");
+            assert!(worst_uncut > 1e-4, "on tiles {on_tiles}: unrounded probabilities");
+            assert!(worst_cut > 1e-4, "on tiles {on_tiles}: cut probabilities");
+        }
+    });
+}
+
+/// The attention runs on cooperative matrices wherever the device trusts them and the check at
+/// load finds them within tolerance of the kernel on tiles and faster than it, on the
+/// attention's own problem and whichever family the prefill's quantized products take; on tiles
+/// elsewhere, with its reason, and with what the check measured where it got that far.
+#[test]
+fn the_attention_kind_is_what_the_check_at_load_measured() {
     each_gpu(|gpu| {
         let kind = gpu.tower.attention_kind();
         eprintln!("{}: {kind}", gpu.name());
-        let cooperative =
-            gpu.kernels.prefill_family().is_some_and(|f| f.kernels == PrefillKernels::Cooperative);
+        let trusted = gpu.kernels.f16_matrices();
         match kind {
-            AttentionKind::Matrices { distance } => {
-                assert!(cooperative, "matrices without cooperative prefill kernels");
-                assert!(*distance < 5e-3, "{distance}");
+            AttentionKind::Matrices(check) => {
+                assert!(trusted, "matrices on a device that does not trust them");
+                assert!(check.distance < 5e-3, "{check:?}");
+                assert!(check.matrices_ms < check.tiles_ms, "{check:?}");
             }
-            AttentionKind::Tiles { why } => {
+            AttentionKind::Tiles { why, check: Some(check) } => {
+                assert!(trusted);
+                assert!(check.matrices_ms >= check.tiles_ms, "{check:?}: {why}");
+                assert!(why.contains("not faster"), "{why}");
+            }
+            AttentionKind::Tiles { why, check: None } => {
                 assert!(!why.is_empty());
                 assert!(
-                    !cooperative || why.contains("shared memory") || why.contains("subgroups"),
-                    "the cooperative device fell back to tiles: {why}"
+                    !trusted
+                        || why.contains("shared memory")
+                        || why.contains("subgroups")
+                        || why.contains("check of the matrices")
+                        || why.contains("cooperative matrices of this driver"),
+                    "the device that trusts its matrices fell back to tiles: {why}"
                 );
             }
         }

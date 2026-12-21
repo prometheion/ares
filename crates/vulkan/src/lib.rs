@@ -181,4 +181,4 @@ pub use stream::{
 };
 pub use testing::test_devices;
 pub use timeline::{Handoff, HostGate, SharedTimeline};
-pub use tower::{AttentionKind, HeadShape, PositionGrid, TowerKernels};
+pub use tower::{AttentionCheck, AttentionKind, HeadShape, PositionGrid, TowerKernels};

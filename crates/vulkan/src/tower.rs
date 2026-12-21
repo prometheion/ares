@@ -25,10 +25,12 @@
 //!   zero columns to it, which is the caller's (`n_pad` of [`TowerKernels::gelu_f16`]).
 //! - The rotation's angles reach hundreds of radians, where GLSL's sine is not defined; they
 //!   come from `shaders/trig.glsl`, the integer sine and cosine of the rotary table.
-//! - The attention is a kernel on cooperative matrices where the device has them (the kernel
-//!   the prefill uses their tensor cores for), checked against the kernel on tiles in shared
-//!   memory at load; the tiles, which need nothing of the device but f16 values, run where it
-//!   has none or the check fails ([`TowerKernels::attention_kind`]).
+//! - The attention is a kernel on cooperative matrices where the device has them and trusts
+//!   them ([`Kernels::f16_matrices`]), checked against the kernel on tiles in shared memory at
+//!   load and timed against it on the same problem (the attention is not the prefill's product,
+//!   so the prefill's choice of family does not decide it); the tiles, which need nothing of
+//!   the device but f16 values, run where it has no matrices, the check fails, or they are not
+//!   faster ([`TowerKernels::attention_kind`], which the load log names).
 //!
 //! All launches are `unsafe`: the device trusts the addresses it is given.
 
@@ -39,7 +41,7 @@ use crate::error::{Error, Result};
 use crate::kernels::{Kernels, grid_1d};
 use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Lazy};
-use crate::prefill::{PrefillKernels, has_shape};
+use crate::prefill::has_shape;
 use crate::stream::Stream;
 use crate::weights::{check_alignment, image};
 
@@ -66,15 +68,23 @@ const ATTENTION_HEADS: [(u32, &str, &str); 1] =
 /// The shared memory the attention on cooperative matrices takes
 /// (`shaders/tower_attention_cm.glsl`: keys and values of 32 rows and the queries' staging in
 /// rows of 88 halves, the probabilities of 4 subgroups in rows of 40 halves, their scores in
-/// rows of 36 floats, and the rows' factors).
-const MATRIX_ATTENTION_SHARED_BYTES: u32 = 2 * (2 * 32 * 88 + 4 * 16 * 40) + 4 * (4 * 16 * 36 + 16);
+/// rows of 36 floats, and the 16 factors of each subgroup's rows). A test holds it to the
+/// workgroup variables of the compiled shader.
+const MATRIX_ATTENTION_SHARED_BYTES: u32 =
+    2 * (2 * 32 * 88 + 4 * 16 * 40) + 4 * (4 * 16 * 36 + 4 * 16);
 /// How far the attention on cooperative matrices may be from the one on tiles in the check at
 /// load (relative root of the summed squares): both sum the same f16 products in f32, so they
 /// part by the order of the sums and by probabilities that round to another f16 (about 1e-4).
 const MATRIX_ATTENTION_TOLERANCE: f64 = 5e-3;
-/// The check's problem: patches (not a multiple of the kernels' tiles) and heads.
-const CHECK_PATCHES: u32 = 100;
-const CHECK_HEADS: u32 = 2;
+/// The check's problem: patches (not a multiple of the kernels' tiles, of 16 keys and 64 queries
+/// or of 32 keys) and heads (the 27B's projector has 16). It is also what the two kernels are
+/// timed on, so it is large enough that a launch takes milliseconds (2 ms on the matrices of an
+/// RTX 4070, 4 ms on its tiles) and fills a device, and small enough to cost the load little
+/// where the kernels are slow.
+const CHECK_PATCHES: u32 = 2001;
+const CHECK_HEADS: u32 = 16;
+/// How many times each kernel is timed in the check, the best of them counting.
+const CHECK_RUNS: usize = 3;
 
 /// The shape of the tower's attention over one image: `n_head` heads of `head_dim` values for
 /// each of `n_patches` patches (`ares_cuda::HeadShape`).
@@ -123,25 +133,41 @@ pub struct PositionGrid {
     pub sfy: f32,
 }
 
+/// What the check at load found of the attention on cooperative matrices, on a made-up problem
+/// of [`CHECK_HEADS`] heads of 72 values over [`CHECK_PATCHES`] patches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttentionCheck {
+    /// How far the kernel on matrices was from the one on tiles (relative root of the summed
+    /// squares).
+    pub distance: f64,
+    /// The time of one launch of the kernel on matrices, in ms (the best of a few).
+    pub matrices_ms: f32,
+    /// The same of the kernel on tiles.
+    pub tiles_ms: f32,
+}
+
 /// Which kernel runs the attention on a device, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttentionKind {
-    /// Cooperative matrices, which the check at load found `distance` from the tiles' kernel
-    /// (relative root of the summed squares).
-    Matrices { distance: f64 },
-    /// Tiles in shared memory, because the device or the check says no to the matrices.
-    Tiles { why: String },
+    /// Cooperative matrices, which the check at load found within tolerance of the tiles'
+    /// kernel and faster than it.
+    Matrices(AttentionCheck),
+    /// Tiles in shared memory, because the device says no to the matrices or the check at load
+    /// does (`why`); `check` is what it measured, where it ran.
+    Tiles { why: String, check: Option<AttentionCheck> },
 }
 
 impl std::fmt::Display for AttentionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AttentionKind::Matrices { distance } => write!(
+            AttentionKind::Matrices(check) => write!(
                 f,
-                "the attention runs on cooperative matrices (checked at load: {distance:.1e} \
-                 from the kernel on tiles)"
+                "the attention runs on cooperative matrices (measured at load on {CHECK_PATCHES} \
+                 patches of {CHECK_HEADS} heads: {:.2} ms on matrices, {:.2} ms on tiles, \
+                 {:.1e} apart)",
+                check.matrices_ms, check.tiles_ms, check.distance
             ),
-            AttentionKind::Tiles { why } => {
+            AttentionKind::Tiles { why, .. } => {
                 write!(f, "the attention runs on tiles in shared memory ({why})")
             }
         }
@@ -202,14 +228,11 @@ impl TowerKernels {
                 .iter()
                 .map(|(d, _, matrices)| Ok((*d, Lazy::new_32(device, image(matrices)?))))
                 .collect::<Result<_>>()?,
-            kind: AttentionKind::Tiles { why: String::new() },
+            kind: AttentionKind::Tiles { why: String::new(), check: None },
         };
         tower.kind = match matrices_unsupported(kernels) {
-            Some(why) => AttentionKind::Tiles { why },
-            None => match tower.check_matrices() {
-                Ok(distance) => AttentionKind::Matrices { distance },
-                Err(why) => AttentionKind::Tiles { why },
-            },
+            Some(why) => AttentionKind::Tiles { why, check: None },
+            None => kind_after_check(tower.check_matrices()),
         };
         Ok(tower)
     }
@@ -223,10 +246,13 @@ impl TowerKernels {
         &self.kind
     }
 
-    /// Runs the attention of both kernels on a small made-up problem and measures how far apart
-    /// they are: the kernel on cooperative matrices is used only where it is the tiles' within
-    /// [`MATRIX_ATTENTION_TOLERANCE`], whatever the driver's matrices do.
-    fn check_matrices(&self) -> std::result::Result<f64, String> {
+    /// Runs the attention of both kernels on a made-up problem and measures how far apart they
+    /// are and how long each takes: the kernel on cooperative matrices is used only where it is
+    /// the tiles' within [`MATRIX_ATTENTION_TOLERANCE`], whatever the driver's matrices do, and
+    /// where it is faster. The attention is a product of f16 values with no weights, not the
+    /// quantized product the prefill kernels' family is chosen by, so the kernels are timed on
+    /// their own problem. The error is why the matrices are not to be used.
+    fn check_matrices(&self) -> std::result::Result<AttentionCheck, String> {
         let failed =
             |what: &str, e: Error| format!("the check of the matrices failed at {what}: {e}");
         let shape = HeadShape { n_head: CHECK_HEADS, head_dim: 72, n_patches: CHECK_PATCHES };
@@ -243,20 +269,32 @@ impl TowerKernels {
                 *half = ares_quant::f32_to_f16(value).to_le_bytes();
             }
         }
-        let run = |tiles: bool| -> Result<Vec<f32>> {
-            let stream = Stream::new(&self.device)?;
-            let heads = DeviceBuffer::new(&self.device, heads_bytes)?;
-            heads.write(0, &raw)?;
-            let out = DeviceBuffer::new(&self.device, out_bytes)?;
+        let stream = Stream::new(&self.device).map_err(|e| failed("the stream", e))?;
+        let heads =
+            DeviceBuffer::new(&self.device, heads_bytes).map_err(|e| failed("memory", e))?;
+        heads.write(0, &raw).map_err(|e| failed("memory", e))?;
+        let out_tiles =
+            DeviceBuffer::new(&self.device, out_bytes).map_err(|e| failed("memory", e))?;
+        let out_matrices =
+            DeviceBuffer::new(&self.device, out_bytes).map_err(|e| failed("memory", e))?;
+        let run = |tiles: bool| -> Result<f32> {
+            let out = if tiles { &out_tiles } else { &out_matrices };
+            let started = std::time::Instant::now();
             // SAFETY: both buffers have the sizes of `shape`, and the stream is waited for below.
             unsafe { self.launch_attention(&stream, heads.ptr(), out.ptr(), shape, 0.12, tiles)? };
             stream.synchronize()?;
+            Ok(started.elapsed().as_secs_f32() * 1000.0)
+        };
+        let read = |buffer: &DeviceBuffer| -> Result<Vec<f32>> {
             let mut bytes = vec![0u8; out_bytes as usize];
-            out.read(0, &mut bytes)?;
+            buffer.read(0, &mut bytes)?;
             Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
         };
-        let tiles = run(true).map_err(|e| failed("the kernel on tiles", e))?;
-        let matrices = run(false).map_err(|e| failed("the kernel on matrices", e))?;
+        // The first launch of each also makes its pipeline, which the timings leave out.
+        run(true).map_err(|e| failed("the kernel on tiles", e))?;
+        run(false).map_err(|e| failed("the kernel on matrices", e))?;
+        let tiles = read(&out_tiles).map_err(|e| failed("the kernel on tiles", e))?;
+        let matrices = read(&out_matrices).map_err(|e| failed("the kernel on matrices", e))?;
         let (mut diff, mut norm) = (0.0f64, 0.0f64);
         for (m, t) in matrices.iter().zip(&tiles) {
             diff += (f64::from(*m) - f64::from(*t)).powi(2);
@@ -269,7 +307,13 @@ impl TowerKernels {
                  the tiles' (allowed {MATRIX_ATTENTION_TOLERANCE:.0e})"
             ));
         }
-        Ok(distance)
+        let (mut matrices_ms, mut tiles_ms) = (f32::MAX, f32::MAX);
+        for _ in 0..CHECK_RUNS {
+            tiles_ms = tiles_ms.min(run(true).map_err(|e| failed("timing the tiles", e))?);
+            matrices_ms =
+                matrices_ms.min(run(false).map_err(|e| failed("timing the matrices", e))?);
+        }
+        Ok(AttentionCheck { distance, matrices_ms, tiles_ms })
     }
 
     /// Whether [`TowerKernels::attention`] has a kernel for heads of `head_dim` values.
@@ -706,16 +750,38 @@ impl TowerKernels {
     }
 }
 
+/// The kernel the check at load picks: the one on matrices where it passed the check and is
+/// faster than the one on tiles (a tie is the tiles', which need less of the device), else the
+/// tiles, with the reason.
+fn kind_after_check(check: std::result::Result<AttentionCheck, String>) -> AttentionKind {
+    match check {
+        Ok(check) if check.matrices_ms < check.tiles_ms => AttentionKind::Matrices(check),
+        Ok(check) => AttentionKind::Tiles {
+            why: format!(
+                "the cooperative matrices are not faster here: {:.2} ms against {:.2} ms on tiles \
+                 for {CHECK_PATCHES} patches of {CHECK_HEADS} heads, measured at load",
+                check.matrices_ms, check.tiles_ms
+            ),
+            check: Some(check),
+        },
+        Err(why) => AttentionKind::Tiles { why, check: None },
+    }
+}
+
 /// Why the attention cannot run on cooperative matrices on the device of `kernels`, if it
-/// cannot: the prefill kernels must run on them (which the load's own check of the matrices
-/// decided), with the shape of 16 x 16 x 16 of f16 into f32, subgroups of 32 and shared memory
-/// for the tiles.
+/// cannot: the load must trust the device's matrices of f16 ([`Kernels::f16_matrices`]: the
+/// shapes are there and, where the driver is not a known one, the load's check of them against
+/// the host passed), with the shape of 16 x 16 x 16 of f16 into f32, subgroups of 32 and shared
+/// memory for the tiles. Which family serves the prefill's quantized products does not matter:
+/// the attention is timed against its own kernel on tiles.
 fn matrices_unsupported(kernels: &Kernels) -> Option<String> {
     let device = kernels.device();
     let physical = device.physical();
-    if kernels.prefill_family().is_none_or(|f| f.kernels != PrefillKernels::Cooperative) {
+    if !kernels.f16_matrices() {
         return Some(
-            "the prefill kernels run on tiles here: no cooperative matrices to use".into(),
+            "no cooperative matrices of f16 that the load trusts (none, or its check of them \
+             failed)"
+                .into(),
         );
     }
     if !physical.runs_32 {
@@ -733,4 +799,97 @@ fn matrices_unsupported(kernels: &Kernels) -> Option<String> {
         return Some("no cooperative matrices of f16 with f32 sums".into());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::module::spirv_words;
+
+    fn check(matrices_ms: f32, tiles_ms: f32) -> AttentionCheck {
+        AttentionCheck { distance: 3e-5, matrices_ms, tiles_ms }
+    }
+
+    /// The matrices are the attention's kernel where the check passed and they are faster than
+    /// the tiles on the attention's own problem; where they are as fast or slower, or the check
+    /// failed, the tiles are, and the kind says why (the load log prints it).
+    #[test]
+    fn the_attention_takes_the_matrices_where_the_check_finds_them_faster() {
+        let faster = kind_after_check(Ok(check(4.0, 10.0)));
+        assert_eq!(faster, AttentionKind::Matrices(check(4.0, 10.0)));
+        assert!(faster.to_string().contains("4.00 ms on matrices, 10.00 ms on tiles"), "{faster}");
+        for (matrices_ms, tiles_ms) in [(10.0, 4.0), (5.0, 5.0)] {
+            let kind = kind_after_check(Ok(check(matrices_ms, tiles_ms)));
+            let AttentionKind::Tiles { why, check: Some(found) } = &kind else {
+                panic!("{kind:?}");
+            };
+            assert_eq!((found.matrices_ms, found.tiles_ms), (matrices_ms, tiles_ms));
+            assert!(why.contains("not faster") && why.contains("measured at load"), "{why}");
+        }
+        let failed = kind_after_check(Err("the matrices gave 1e-1 from the tiles'".into()));
+        assert_eq!(
+            failed,
+            AttentionKind::Tiles {
+                why: "the matrices gave 1e-1 from the tiles'".into(),
+                check: None
+            }
+        );
+        assert!(failed.to_string().contains("on tiles in shared memory (the matrices gave"));
+    }
+
+    /// The bytes of the workgroup variables (`shared` in the shader) of a SPIR-V module: the
+    /// shared memory a device must have for it.
+    fn workgroup_bytes(words: &[u32]) -> u64 {
+        const OP_TYPE_INT: u32 = 21;
+        const OP_TYPE_FLOAT: u32 = 22;
+        const OP_TYPE_VECTOR: u32 = 23;
+        const OP_TYPE_ARRAY: u32 = 28;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_CONSTANT: u32 = 43;
+        const OP_VARIABLE: u32 = 59;
+        const WORKGROUP: u32 = 4;
+        // Result id to its size in bytes (types), to its value (constants), pointer type to the
+        // type it points at, and the pointer types of the workgroup variables.
+        let (mut size, mut value, mut pointee) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut variables = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let (count, opcode) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+            let operands = &words[at + 1..at + count];
+            match opcode {
+                OP_TYPE_INT | OP_TYPE_FLOAT => {
+                    size.insert(operands[0], u64::from(operands[1] / 8));
+                }
+                OP_TYPE_VECTOR => {
+                    size.insert(operands[0], u64::from(operands[2]) * size[&operands[1]]);
+                }
+                OP_TYPE_ARRAY => {
+                    size.insert(operands[0], u64::from(value[&operands[2]]) * size[&operands[1]]);
+                }
+                OP_TYPE_POINTER => {
+                    pointee.insert(operands[0], operands[2]);
+                }
+                OP_CONSTANT => {
+                    value.insert(operands[1], operands[2]);
+                }
+                OP_VARIABLE if operands[2] == WORKGROUP => variables.push(operands[0]),
+                _ => {}
+            }
+            at += count;
+        }
+        variables.iter().map(|pointer| size[&pointee[pointer]]).sum()
+    }
+
+    /// The constant that gates the attention on cooperative matrices by the device's shared
+    /// memory is what the compiled shader declares: one that is too small passes a device the
+    /// pipeline then cannot be made on.
+    #[test]
+    fn the_shared_memory_the_matrices_attention_needs_is_what_its_shader_declares() {
+        for (_, _, name) in ATTENTION_HEADS {
+            let words = spirv_words(image(name).unwrap()).unwrap();
+            assert_eq!(u64::from(MATRIX_ATTENTION_SHARED_BYTES), workgroup_bytes(&words), "{name}");
+        }
+    }
 }
