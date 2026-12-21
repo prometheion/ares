@@ -143,6 +143,87 @@ tokens the plan on Vulkan keeps the first 913 of 1028 pages in VRAM. A prompt of
 at 128k with 711 pages near (a load before the untimed launch was added) read its far pages and
 answered (131 tokens a second for the prompt, 36.7 for 64 tokens after it).
 
+## The cooperative-matrix gate and device faults (#440, #441, 2026-12-20)
+
+Measured on the RTX 4070 and the RTX 3060 (driver 620.85.02, `VkDriverId` 4) with the gate of
+[`architecture/vulkan.md`](../architecture/vulkan.md#cooperative-matrices-which-drivers)
+and `VK_EXT_device_fault` on. No AMD or Intel device was at hand, so the table's other rows are
+checked by host tests only.
+
+**The check at load** (`ARES_TEST_VULKAN_CHECK_MATRICES=1` makes the trusted NVIDIA cards run it;
+`crates/vulkan/tests/matrices.rs`). One problem of 160 outputs, 1024 inputs and 80 rows, the
+same numbers on every device, run on each path and compared with a host sum in f64. The result
+is the largest share of the limit any value or the rms of a path used (1.0 is the limit):
+
+| path | worst, RTX 4070 | worst, RTX 3060 | limit (element, rms) |
+| --- | --- | --- | --- |
+| f16 products (`mm_f`, f32 sums, and `mm_h`, f16 sums flushed every 64) | 0.289 | 0.289 | 1/64 and 1/512 (exact), 1/16 and 1/128 (flushed) |
+| int8 (`mm_q4_K`) | 0.0007 | 0.0007 | 1/1024 and 1/4096 |
+
+Both cards give the same number to the last digit, so it is the rounding of the operands to f16,
+not noise of the device. The plan wanted at most 0.25 for a trusted card; 0.289 left a margin of
+3.5 against the limit, which stays as written, and the test's bound is 0.5. A wrong path (a
+matrix element order, a lost accumulator) is many times its limit. The probe that picks the
+family ran as before: the matrices won it on both cards (RTX 4070 0.074 ms against 0.270 ms
+for the tiles, RTX 3060 1.30 against 3.78 ms).
+
+**A real load** of the 27B (UD-IQ2_XXS, `--backend vulkan --devices 0 --kv q6`, no drafters) with
+the check on prints "cooperative matrices checked at load against the host: f16 at 29 % of the
+limit, int8 at 0 % of the limit" and gives the same temperature-0 answer as without it, with
+the same kernels and the same family.
+
+**A B A B** (A is d17d7940, B is this branch; one server a session on the RTX 4070 alone, `--ram
+10G`, a fresh cache, nothing else of ours on the card; the prompt a single request of the size):
+
+| session | 2048 rows (rows/s) | 8192 rows (rows/s) | 32768 rows (rows/s) | loaded after | unload |
+| --- | --- | --- | --- | --- | --- |
+| A1 | 624.4 | 645.6 | 356.2 | 22.6 s | 5.7 s |
+| B1 | 637.9 | 648.5 | 367.2 | 15.1 s | 16.5 s |
+| A2 | 720.0 | 411.6 | 291.1 | 12.2 s | 12.0 s |
+| B2 | 676.9 | 400.7 | 293.1 | 4.7 s | 13.2 s |
+| B with the check on (C1) | 725.0 | 393.5 | 293.7 | 12.5 s | 11.8 s |
+
+The second pair ran slower than the first at 8192 and 32768 rows on the same binary (A: 645.6
+and 356.2 against 411.6 and 291.1), so the pairs differ by more than the two binaries do. A
+second run of eight sessions in one hold (A B B A A B B A, so that each binary is first and
+second equally often; per session one warm request of 2048 rows, then three of 2048 and 8192,
+and one of 32768; rows a second, the load at 1 and the host idle):
+
+| session | warm 2048 | 2048 (best of 3) | 8192 (best of 3) | 32768 |
+| --- | --- | --- | --- | --- |
+| A R1 | 691 | 716 | 637 | 283 |
+| B R2 | 701 | 488 | 471 | 303 |
+| B R3 | 708 | 677 | 624 | 354 |
+| A R4 | 709 | 741 | 654 | 366 |
+| A R5 | 665 | 667 | 621 | 351 |
+| B R6 | 653 | 733 | 649 | 280 |
+| B R7 | 686 | 666 | 649 | 331 |
+| mean A, mean B | 688, 687 | 708, 641 | 637, 598 | 334, 317 |
+
+The cards run at their power cap (`clocks_event_reasons` 0x4 on the RTX 4070 at 199 W), and a
+session's speed moves with it: A alone parts from 283 to 366 at 32768 rows, a whole session
+(B R2) ran at two thirds of the others, and the first request of 2048 rows after the warm one
+ran at half speed in every session. That is more than the 2 % this comparison was to resolve, so
+it does not show B equal to A within 2 %, and it shows no step to B's disadvantage: the warm
+request (the same condition in every session) is 688 and 687 rows a second, the load's probe of
+the matrix kernel (1024 x 4096 by 256 rows) is 0.064 ms on the tensor cores and 0.238 ms in
+shared memory in every session of A and B (0.068 and 0.252 in B1 only), and without B R2 the
+means of B are 692 (2048), 641 (8192) and 322 (32768) against A's 708, 637 and 334. The device
+and the products lines of the log differ only in the version, the gate text and "device faults
+reported (VK_EXT_device_fault)"; the temperature-0 answers of all sessions are identical.
+Decode with `--drafters none` and short prompts, which the gate does not touch, ran at 44.2 and
+47.0 tokens a second in A1 and A2 and 49.3 and 49.0 in B1 and B2 (the second session of a hold
+is the faster, in every pair). The VRAM in use after the load: 8750 and 8754 MiB (A1, B1), 8682
+and 8669 MiB (A2, B2).
+
+**What a healthy device says to `vkGetDeviceFaultInfoEXT`:** the first version of this lane asked
+both cards, and NVIDIA's driver answered `ERROR_UNKNOWN`. That call is invalid on a device that
+is not lost (VUID-vkGetDeviceFaultInfoEXT-device-07336), so the answer is the driver refusing a
+bad call, not a "no fault" reply, and what another driver does is undefined. The question is now
+private to the device and asked only after `ERROR_DEVICE_LOST`; the GPU test no longer asks it.
+No device was lost on purpose: the cards also run the production, so the text a lost device
+gives is checked by host tests of the report's fields only.
+
 ## Other numbers from the architecture page
 
 - Sums between two cards through host pages that both import run at the speed of CUDA's host

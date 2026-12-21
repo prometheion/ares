@@ -1859,12 +1859,11 @@ microseconds of the block scores per layer:
   the card. A decode step of the 35B pays 1.5 ms for them at 512K, and no kernel of the same
   bytes can spare much of it.
 - f16 keys halve the bytes and the time of one row (0.7 ms a step at 512K) and the VRAM the keys
-  take (1.22 MiB per 1000 cells as f32, 640 MiB at 512K). The engine keeps f32 (the reference's
-  definition; the fork keeps the pooled keys in the cache's type, and either format can flip
-  near-equal scores). f16 becomes the default only after a measurement of what it changes:
-  the picks, the logits and the greedy tokens at 128K to 512K (the owner's plan on #333). Until
-  then it is an option (`mixture::Options::keys`, `qwen4exp_run --keys f16`). Measured in "f16
-  pooled keys" below; the server serves f16 since.
+  take (1.22 MiB per 1000 cells as f32, 640 MiB at 512K). The reference defines f32 (the fork keeps the
+  pooled keys in the cache's type, and either format can flip near-equal scores), so f16 had to
+  be measured first: the picks, the logits and the greedy tokens at 128K to 512K (the owner's
+  plan on #333). Measured in "f16 pooled keys" below; decided 2026-12-19 (#436): the server
+  serves f16 and has no option for it, and the model crate's `mixture::Options` default to f16.
 - The scores of a group of rows (a window of drafts) now read two keys a turn of the warp
   (`q4_block_scores` in `q4_indexer.cuh`): 6 to 12 % faster at four rows with f32 keys, the bits
   of every score the same (`windows_score_and_select_as_one_row_at_a_time`). One row keeps one
@@ -2376,12 +2375,11 @@ of the edge, gaps up to 3.2e-4) and the drafts were accepted alike; but "no larg
 against f16 K and V" is not shown: at 128K the two are equal within the measurement (ratios 1.03,
 0.78, 0.74; 0.91 over the texts), at 64K on code 1.5 with an interval of 0.6 to 3.3, and deeper
 only the noisy wide runs exist. A first version of this section read the wide runs as meeting the
-rule; the review asked for the comparison without run noise, above. The server therefore keeps
-f32 where `--keys` names none (`plan::SERVED_KEYS`), `--keys f16` serves the faster format (3 to
-5 % at 128K, 10 to 13 % at 512K, 325 MiB of VRAM at 532 480 cells, 160 expert slots on the RTX
-4070), and the default is the owner's call on these numbers; switching it is that one constant.
-The engine's own `mixture::Options` keep f32, and the dense pipeline keeps f32. Flash-Next was
-not measured.
+rule; the review asked for the comparison without run noise, above. The server first kept f32
+behind a `--keys` option, and the owner decided on these numbers (2026-12-19, #436) to serve the
+faster format (3 to 5 % at 128K, 10 to 13 % at 512K, 325 MiB of VRAM at 532 480 cells, 160
+expert slots on the RTX 4070) with no option: `plan::SERVED_KEYS`, one constant. The dense
+pipeline keeps f32. Flash-Next was not measured.
 
 **The coarse index** (#333's plan: a run of 16 blocks keeps the per-dimension minimum and maximum
 of its keys; a run whose bound, the sum over heads of relu(sum over d of max(q_d min_d, q_d

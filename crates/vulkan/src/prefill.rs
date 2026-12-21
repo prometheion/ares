@@ -26,11 +26,16 @@ use std::sync::Arc;
 
 use crate::device::{ComponentType, Device};
 use crate::error::{Error, Result};
+use crate::gate::MatrixGate;
 use crate::instance::Physical;
 use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::stream::{Event, Stream};
 use crate::weights::{check_alignment, image, quantized_activation_bytes};
+
+mod check;
+
+pub use check::Outcome;
 
 macro_rules! spv {
     ($name:literal) => {
@@ -97,7 +102,7 @@ pub enum PrefillKernels {
 }
 
 /// Which kernels serve the f16 paths of a device and how they were chosen, for the load log.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PrefillFamily {
     pub kernels: PrefillKernels,
     /// On a device that has both families: the probe product of each with f32 accumulation (a
@@ -118,6 +123,32 @@ pub struct PrefillFamily {
     /// fast as into f16 (`coop_rate_*.comp`, measured at load whichever family serves the f16
     /// paths). The kernels over the device layouts run on them and take their shapes by it.
     pub matrix_full_rate: Option<bool>,
+    /// Whether the cooperative matrices were checked against the host at load, and what the
+    /// check found.
+    pub matrix_check: MatrixCheck,
+}
+
+/// The load's check of a device's cooperative matrices against the host
+/// ([`MatrixGate::Checked`]): a known problem on each path the device has, which a path that
+/// is wrong on is not used for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MatrixCheck {
+    /// No check ran: the device has no matrices the prefill kernels use, or its driver and
+    /// architecture are ones the kernels were tested on.
+    NotChecked,
+    /// The check ran: each path's outcome, where the device has the path.
+    Checked {
+        /// The f16 kernels with f32 and with f16 sums, together.
+        f16: Option<Outcome>,
+        /// The int8 kernel.
+        int8: Option<Outcome>,
+        /// Whether the device can run the tiles in shared memory, which serve a path whose
+        /// matrices failed.
+        tiles: bool,
+        /// Why a check could not run (a launch or a read failed), where one did not: that
+        /// path counts as failed, and the log says why.
+        error: Option<String>,
+    },
 }
 
 /// The shape of the probe that chooses between the two families: about the matrices of a small
@@ -229,6 +260,9 @@ pub(crate) struct Prefill {
     /// `mma` fragment (checked when the kernels are loaded), so that a kernel can build the
     /// operand from the weights in registers.
     register_operand: bool,
+    /// Why the cooperative matrices were not used, when the load's check found them wrong
+    /// ([`MatrixCheck`]); `None` where they were not checked or passed.
+    matrix_failure: Option<String>,
 }
 
 /// Whether the device has a cooperative matrix of the given shape and types.
@@ -257,7 +291,7 @@ impl Prefill {
         let cooperative = has_cooperative(device);
         let main = |image: &[u8]| Module::load_32(device, image)?.function("main");
         // The int8 kernel multiplies int8 matrices of 16 x 32 by 32 x 16 into int32.
-        let int8_product = cooperative
+        let int8_shape = cooperative
             && has_shape(
                 device,
                 (16, 16, 32),
@@ -265,9 +299,8 @@ impl Prefill {
                 ComponentType::I8,
                 ComponentType::I32,
             );
-        let int8 = if int8_product { vec![(GgmlType::Q4_K, main(MM_Q4_K)?)] } else { Vec::new() };
         // The f16 kernels multiply f16 matrices of 16 x 16 by 16 x 16 into f16 or f32.
-        let f16_product = cooperative
+        let f16_shape = cooperative
             && has_shape(
                 device,
                 (16, 16, 16),
@@ -283,12 +316,6 @@ impl Prefill {
                 ComponentType::F32,
             );
         let tiles = tiles_unsupported(device.physical()).is_none();
-        // The conversion takes any width of 32 or more, which the quantized kernels ensure.
-        let convert_f16 = match (f16_product, tiles) {
-            (true, _) => Some(main(CONVERT_F16)?),
-            (false, true) => Some(Module::load(device, CONVERT_F16)?.function("main")?),
-            (false, false) => None,
-        };
         // The kernels of the probes are made first, and kept for the model: a pipeline is made
         // once, when it first runs.
         let mut made: Vec<(String, Arc<Lazy>)> = Vec::new();
@@ -310,6 +337,64 @@ impl Prefill {
             made.push((name, made_now.clone()));
             Ok(made_now)
         };
+        // Where the driver and architecture are not known to compute the matrices right, one
+        // known problem runs on each path first, and a path that is wrong is not used
+        // (`check.rs`). A check that cannot run counts as wrong.
+        let checked = matches!(device.physical().matrix_gate, MatrixGate::Checked(_));
+        let (mut int8_product, mut f16_product) = (int8_shape, f16_shape);
+        let mut int8 = Vec::new();
+        let mut convert_32 = None;
+        let mut outcomes = (None, None);
+        let mut error = None;
+        if checked {
+            let run = check::Run { device, tables };
+            // A check that cannot run counts as failed, and its error is kept for the log. A
+            // lost device is no such failure: the matrix kernel may be what lost it, and the
+            // load ends with that error, not later at an unrelated call.
+            let mut failed = |what: &str, e: crate::error::Error| -> Result<Outcome> {
+                if e.is_device_lost() {
+                    return Err(e);
+                }
+                error.get_or_insert(format!("{what}: {e}"));
+                Ok(Outcome::FAILED)
+            };
+            if f16_shape {
+                let convert = main(CONVERT_F16)?;
+                let (exact, flush) = (lazy("mm_f_q4_K".into())?, lazy("mm_h_q4_K".into())?);
+                let outcome = check::check_f16(&run, &convert, &exact, &flush)
+                    .or_else(|e| failed("the f16 check", e))?;
+                f16_product = outcome.passed;
+                convert_32 = f16_product.then_some(convert);
+                outcomes.0 = Some(outcome);
+            }
+            if int8_shape {
+                let function = main(MM_Q4_K)?;
+                let outcome =
+                    check::check_int8(&run, &function).or_else(|e| failed("the int8 check", e))?;
+                int8_product = outcome.passed;
+                if int8_product {
+                    int8 = vec![(GgmlType::Q4_K, function)];
+                }
+                outcomes.1 = Some(outcome);
+            }
+        } else if int8_product {
+            int8 = vec![(GgmlType::Q4_K, main(MM_Q4_K)?)];
+        }
+        let matrix_check = if checked {
+            MatrixCheck::Checked { f16: outcomes.0, int8: outcomes.1, tiles, error: error.clone() }
+        } else {
+            MatrixCheck::NotChecked
+        };
+        let matrix_failure = check::failure_text(outcomes.0, outcomes.1, error.as_deref());
+        // The conversion takes any width of 32 or more, which the quantized kernels ensure.
+        let convert_f16 = match (f16_product, tiles) {
+            (true, _) => Some(match convert_32 {
+                Some(convert) => convert,
+                None => main(CONVERT_F16)?,
+            }),
+            (false, true) => Some(Module::load(device, CONVERT_F16)?.function("main")?),
+            (false, false) => None,
+        };
         // Where the device has both families, the faster at f32 accumulation serves.
         let mut family = match (f16_product, tiles) {
             (true, true) => {
@@ -325,13 +410,21 @@ impl Prefill {
                         accumulation_ms: None,
                         matrix_units: true,
                         matrix_full_rate: None,
+                        matrix_check,
                     },
+                    // A probe that cannot run keeps the matrices where they are trusted; where
+                    // they were only checked, the tiles serve: speed was not shown for them.
                     Err(_) => PrefillFamily {
-                        kernels: PrefillKernels::Cooperative,
+                        kernels: if checked {
+                            PrefillKernels::Tiles
+                        } else {
+                            PrefillKernels::Cooperative
+                        },
                         probe_ms: None,
                         accumulation_ms: None,
                         matrix_units: true,
                         matrix_full_rate: None,
+                        matrix_check,
                     },
                 }
             }
@@ -341,6 +434,7 @@ impl Prefill {
                 accumulation_ms: None,
                 matrix_units: true,
                 matrix_full_rate: None,
+                matrix_check,
             },
             _ => PrefillFamily {
                 kernels: PrefillKernels::Tiles,
@@ -348,6 +442,7 @@ impl Prefill {
                 accumulation_ms: None,
                 matrix_units: int8_product,
                 matrix_full_rate: None,
+                matrix_check,
             },
         };
         // The tiles sum in f16 only where small products are kept (`mm_tile_head.glsl`).
@@ -387,12 +482,21 @@ impl Prefill {
             Vec::new()
         };
         let register_operand = f16_product && check_register_operand(device).unwrap_or(false);
-        Ok(Self { int8, convert_f16, generic, family, tables, full_rate, register_operand })
+        Ok(Self {
+            int8,
+            convert_f16,
+            generic,
+            family,
+            tables,
+            full_rate,
+            register_operand,
+            matrix_failure,
+        })
     }
 
     /// Which kernels serve the f16 paths, and how they were chosen.
     pub(crate) fn family(&self) -> PrefillFamily {
-        self.family
+        self.family.clone()
     }
 
     /// Makes the f16 prefill kernels of `types` now, on all cores.
@@ -483,9 +587,16 @@ impl Prefill {
         let Some(function) = &self.convert_f16 else {
             return Err(Error::Unsupported {
                 device: stream.device().info().name.clone(),
-                reason: "the f16 prefill kernels need cooperative matrices of f16, or f16 \
-                         arithmetic and shared memory for their tiles"
-                    .into(),
+                reason: match &self.matrix_failure {
+                    Some(why) => format!(
+                        "its cooperative matrices failed the load's check against the host \
+                         ({why}), and the tile kernels cannot run: they need f16 arithmetic \
+                         and shared memory"
+                    ),
+                    None => "the f16 prefill kernels need cooperative matrices of f16, or f16 \
+                             arithmetic and shared memory for their tiles"
+                        .into(),
+                },
             });
         };
         if n_in == 0 || !n_in.is_multiple_of(32) || n_rows == 0 {

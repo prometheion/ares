@@ -15,6 +15,9 @@
 //!   subgroups then runs there); a device that cannot run them in every pipeline is skipped by
 //!   name.
 //! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
+//! - `ARES_TEST_VULKAN_CHECK_MATRICES=1`: the cooperative matrices of every device are checked
+//!   against the host at load ([`crate::check_cooperative_matrices`]), also where the driver
+//!   and the architecture are ones the kernels were tested on.
 
 use crate::error::{Error, Result};
 
@@ -40,6 +43,9 @@ pub fn test_devices() -> Result<Vec<u32>> {
             }
             if std::env::var_os("ARES_TEST_VULKAN_PLAIN").is_some() {
                 crate::without_cooperative_matrices()?;
+            }
+            if std::env::var_os("ARES_TEST_VULKAN_CHECK_MATRICES").is_some() {
+                crate::check_cooperative_matrices()?;
             }
             if std::env::var_os("ARES_TEST_VULKAN_DEVICE").is_some() {
                 crate::with_processor_devices()?;

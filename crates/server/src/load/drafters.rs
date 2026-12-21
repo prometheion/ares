@@ -1025,7 +1025,9 @@ fn setup(options: &LoadOptions) -> String {
         options.context,
         options.parallel,
         options.kv,
-        crate::plan::served_keys(options.keys),
+        // The mixture's served format: the switch from f32 made the verdicts of f32 loads
+        // stale, so they are measured again once (a dense load serves f32 and shares the key).
+        crate::plan::SERVED_KEYS,
         options.window,
         options.draft_vocabulary,
         if options.mtp_window { " mtp-window on" } else { "" },
@@ -1035,7 +1037,7 @@ fn setup(options: &LoadOptions) -> String {
 /// The plan of a load with `options`, whose model file is there; `None` where nothing drafts.
 fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<Plan>, LoadError> {
     let gguf = super::open(options)?;
-    let implemented = gguf.architecture().is_some_and(|a| super::IMPLEMENTED.contains(&a));
+    let implemented = gguf.architecture().is_some_and(super::is_implemented);
     if !implemented || options.drafters.as_ref().is_some_and(Vec::is_empty) {
         return Ok(None);
     }
