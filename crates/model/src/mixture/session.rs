@@ -246,12 +246,13 @@ fn picks_of(record: &[u8], used: usize, rows: u32) -> Result<Vec<Vec<u32>>, Erro
 }
 
 /// How long the upload of `bytes` bytes from page-locked memory to `device`
-/// takes: what an expert that is in host memory costs when a step misses it.
+/// takes: what an expert that is in host memory costs when a step misses it. On the stream the
+/// store uploads on ([`Stream::for_copies`](ares_gpu::Stream::for_copies)).
 fn upload_time<B: MixtureGpu>(device: &B::Device, bytes: u64) -> Result<Duration, Error> {
     let len = bytes.max(4096) as usize;
     let host = B::PinnedBuffer::new(device, len)?;
     let target = B::DeviceBuffer::new(device, len as u64)?;
-    let stream = B::Stream::new(device)?;
+    let stream = B::Stream::for_copies(device)?;
     let run = |count: u32| -> Result<(), Error> {
         for _ in 0..count {
             // SAFETY: both buffers hold `len` bytes and outlive the copies,

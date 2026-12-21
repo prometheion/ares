@@ -140,6 +140,10 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
         Ok(ares_vulkan::Stream::copies(device)?)
     }
 
+    fn on_copy_queue(&self) -> bool {
+        self.is_on_transfer_queue()
+    }
+
     fn device(&self) -> &ares_vulkan::Device {
         ares_vulkan::Stream::device(self)
     }

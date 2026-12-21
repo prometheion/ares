@@ -278,12 +278,21 @@ pub type CudaSlots = Slots<Cuda>;
 ///
 /// It owns the pools (one buffer per slot size), the slot tables of all
 /// layers (`n_experts` i32 per layer, -1 where an expert has no slot) and
-/// two streams of its own: one for uploads and table entries, so that
+/// streams of its own: one for uploads and table entries, so that
 /// bringing an expert in never waits behind the model's kernels and never
 /// holds them up, and one for the copies down to RAM of what was evicted, so
 /// that an upload a step waits for never queues behind them. An upload into
 /// a slot whose old content is still on its way down waits for that copy,
 /// on the device.
+///
+/// Those two are streams for copies ([`Stream::for_copies`]): on Vulkan, on the device's copy
+/// queue where the load found that overlap pays there (#439), so that an upload runs beside the
+/// kernels of the step. A stream of the copy queue is ordered against the model's streams by
+/// events alone, as CUDA's are, and the store already orders them so: the kernels of a layer wait
+/// for its uploads, entries and replies ([`Slots::hand_over`]) and for the removals of the step
+/// before ([`Slots::fence`]), and a slot is reused only after the host has seen, through an event
+/// ([`SlotDevice::mark`], the route record's copy), that no kernel can read it. The claims and
+/// sums of the replies are a few kilobytes a step waits for and stay on the model's queue.
 #[derive(Debug)]
 pub struct Slots<B: SlotMemory = Cuda> {
     stream: B::Stream,
@@ -384,7 +393,7 @@ impl<B: SlotMemory> Slots<B> {
         n_experts: u32,
         now: u64,
     ) -> Result<Self, StoreError> {
-        let stream = B::Stream::new(device)?;
+        let stream = B::Stream::for_copies(device)?;
         let table_bytes = 4 * n_layers as u64 * u64::from(n_experts);
         vram.reserve("expert slot tables", table_bytes)?;
         pinned.reserve(
@@ -428,7 +437,7 @@ impl<B: SlotMemory> Slots<B> {
         }
         stream.synchronize()?;
         Self {
-            down: B::Stream::new(device)?,
+            down: B::Stream::for_copies(device)?,
             going_down: HashMap::new(),
             stream,
             pools: buffers,
@@ -554,6 +563,12 @@ impl<B: SlotMemory> Slots<B> {
     /// The slot table of `layer`: what the expert kernels take.
     pub fn table(&self, layer: usize) -> DevicePtr {
         self.tables.ptr().offset(4 * layer as u64 * u64::from(self.n_experts))
+    }
+
+    /// Whether the uploads and the copies down run on the device's copy queue
+    /// ([`Stream::for_copies`]).
+    pub fn copies_on_the_copy_queue(&self) -> bool {
+        self.stream.on_copy_queue() && self.down.on_copy_queue()
     }
 
     /// Makes work enqueued on `stream` after this call wait until the device

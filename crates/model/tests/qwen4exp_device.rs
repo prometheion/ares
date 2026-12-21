@@ -1471,6 +1471,17 @@ where
     opts.model.serve = serve;
     tune(&c, &mut opts);
     let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+    // The store's uploads are on the device's copy queue where the test switch
+    // `ARES_TEST_VULKAN_COPIES=transfer` asks for it (#439), and on the compute queue's streams
+    // otherwise, as CUDA's always are.
+    let on_copies = session.store().device(0).copies_on_the_copy_queue();
+    let asked = std::env::var("ARES_TEST_VULKAN_COPIES").as_deref() == Ok("transfer");
+    eprintln!("  the store's uploads and copies down on the copy queue: {on_copies}");
+    if <D::Gpu as ares_gpu::Gpu>::NAME == "Vulkan" {
+        assert_eq!(on_copies, asked, "the store's streams follow ARES_TEST_VULKAN_COPIES");
+    } else {
+        assert!(!on_copies);
+    }
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     session.take_store_stats();

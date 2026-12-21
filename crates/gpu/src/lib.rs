@@ -356,6 +356,11 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     fn for_copies(device: &B::Device) -> Result<Self> {
         Self::new(device)
     }
+    /// Whether the stream is on a device's copy queue ([`Stream::for_copies`] on Vulkan where
+    /// the load chose it); a CUDA stream never is.
+    fn on_copy_queue(&self) -> bool {
+        false
+    }
     fn device(&self) -> &B::Device;
     /// Waits for everything enqueued so far.
     fn synchronize(&self) -> Result<()>;

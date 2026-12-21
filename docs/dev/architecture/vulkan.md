@@ -786,6 +786,17 @@ session run on Vulkan devices with the kernels above.
   on the CPU and its sums sent). The part's stream then waits for the store's upload and reply
   streams (`Slots::hand_over`) and the experts are enqueued (`Flow::enqueue_layer`), so the one
   poll finds every pick in a slot or claimed. The CPU's share works as on CUDA.
+- **The store's uploads on the copy queue (#439).** The store's upload stream and its stream of
+  copies down are streams for copies (`Stream::for_copies`): on the device's copy queue where the
+  load found that overlap pays (`Device::choose_copy_queue`), so an upload runs beside the kernels
+  of the step, and on the compute queue otherwise. The order between the queues is the store's own
+  already, because it was written for CUDA's concurrent streams: the experts of a layer wait for
+  the layer's uploads, entries and replies by an event (`Slots::hand_over`), the first expert
+  kernel of a step waits for the removals of the step before (`Slots::fence`), and a slot is
+  reused only after the host has seen through an event (a mark, the route record's copy) that no
+  kernel can read it. The claims and sums of the replies stay on the compute queue: they are a few
+  kilobytes a step waits for. `ARES_TEST_VULKAN_COPIES=compute|transfer` sets the queue (the
+  tests of the store run under both).
 - Held to a run with every expert in a slot by
   `experts_uploaded_for_a_step_change_nothing_on_vulkan` (same bits) and
   `experts_computed_on_the_cpu_change_nothing_on_vulkan`.

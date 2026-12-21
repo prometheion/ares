@@ -370,8 +370,10 @@ impl<'a, B: MixtureGpu> Bench<'a, B> {
     }
 }
 
-/// Seconds an upload of `bytes` from page-locked RAM to `device` takes on `stream`: the fastest
-/// of [`ROUNDS`] rounds of four, each of other bytes and after `empty_caches`.
+/// Seconds an upload of `bytes` from page-locked RAM to `device` takes on the stream the expert
+/// store uploads on ([`Stream::for_copies`](ares_gpu::Stream::for_copies)): the fastest of
+/// [`ROUNDS`] rounds of four, each of other bytes and after `empty_caches`, which runs on
+/// `stream` and is waited for.
 fn upload_time<B: MixtureGpu>(
     device: &B::Device,
     stream: &B::Stream,
@@ -381,10 +383,14 @@ fn upload_time<B: MixtureGpu>(
     let len = bytes.max(4096) as usize;
     let host = B::PinnedBuffer::new(device, 4 * len)?;
     let target = B::DeviceBuffer::new(device, len as u64)?;
+    let copies = B::Stream::for_copies(device)?;
     let mut best = f64::MAX;
     for _ in 0..ROUNDS {
         let (start, stop) = (B::Event::timed(device)?, B::Event::timed(device)?);
         empty_caches()?;
+        // The copies may be on another queue than the writes, which they do not wait for.
+        stream.synchronize()?;
+        let stream = &copies;
         start.record(stream)?;
         for k in 0..4 {
             // SAFETY: the host buffer holds four times `len` bytes, the target `len`; both
