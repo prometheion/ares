@@ -408,7 +408,7 @@ async fn a_prompt_only_request_fills_the_cache_and_writes_nothing() {
 
     // The next turn is a request like any other. (The synthetic model has no
     // prompt cache to find its prompt in: `real_webui.rs` checks that, on the
-    // 0.8B.)
+    // synthetic model.)
     let next = json!({
         "model": "synthetic",
         "messages": [{"role": "user", "content": prompt}],

@@ -4,13 +4,14 @@
 //! batched, and a draft chain is the block run on its own output.
 //!
 //! On the real 27B against the fork (llama.cpp-native), on the same hidden
-//! states: `ARES_TEST_QWEN38_27B` is the model file,
-//! `ARES_TEST_QWEN35_CAPTURE27` a directory with `german/base` and
-//! `english/base` made by `tools/capture` for it (tokens and the output of the
-//! final norm of every position), and `ARES_TEST_QWEN35_MTP_CAPTURE` a
-//! directory with `german` and `english` holding what the fork's MTP context
-//! computed from those hidden states (`mtp.*` files; the program that writes
-//! them is named in the test's skip message).
+//! states — this part runs only when the files are named:
+//! `ARES_TEST_QWEN38_27B` is the model file, `ARES_TEST_QWEN35_CAPTURE27` a
+//! directory with `german/base` and `english/base` made by `tools/capture`
+//! for it (tokens and the output of the final norm of every position), and
+//! `ARES_TEST_QWEN35_MTP_CAPTURE` a directory with `german` and `english`
+//! holding what the fork's MTP context computed from those hidden states
+//! (`mtp.*` files; the program that writes them is named in the test's skip
+//! message). The batching test runs on the synthetic next-token model alone.
 
 mod common;
 

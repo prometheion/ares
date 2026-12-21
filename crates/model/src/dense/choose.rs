@@ -944,12 +944,12 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                         let fused = heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS;
                         if as_f16 && fused {
                             layers.gated_norm_f16(
-                                stream, gate, x, x, x, act_h, n, heads, width, 1e-6,
+                                stream, gate, x, x, x, act_h, n, heads, width, 1e-6, None,
                             )?;
                         } else {
                             let items = n * heads;
                             layers.gated_norm_quant(
-                                stream, gate, x, x, x, act_q, items, width, 1e-6,
+                                stream, gate, x, x, x, act_q, items, width, 1e-6, None,
                             )?;
                         }
                         if as_f16 && !fused {

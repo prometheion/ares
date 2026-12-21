@@ -180,7 +180,7 @@ fn an_image_of_the_user_makes_the_message_parts_of_the_chat_body() {
 #[test]
 fn the_instructions_before_a_conversation_are_one_system_message() {
     // Codex puts its instructions at the head of the input; the template of
-    // Qwen3.5-0.8B takes a system message only as the first message.
+    // Qwen3.5's template takes a system message only as the first message.
     let body = json!({
         "model": "m",
         "instructions": "Be brief.",

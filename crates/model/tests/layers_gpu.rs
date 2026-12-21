@@ -3,12 +3,10 @@
 //! inputs, references and limits; this file gives them what CUDA does its own way.
 //!
 //! These tests open GPUs, so like the other GPU tests they run only with
-//! `ARES_TEST_CUDA=1`. The ones on the real 0.8B also need
-//! `ARES_TEST_QWEN35_0_8B=<Qwen3.5-0.8B-Q4_K_M.gguf>` and say so when they skip:
+//! `ARES_TEST_CUDA=1`:
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=/path/Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test -p ares-model --test layers_gpu -- --nocapture
+//! ARES_TEST_CUDA=1 cargo test -p ares-model --test layers_gpu -- --nocapture
 //! ```
 //!
 //! What is measured is printed as `ERR name value` lines (`--nocapture`).
@@ -17,12 +15,12 @@
 //!   sequences of different lengths in one launch, a sequence at position 0 and
 //!   others deep in their history, window / verify / commit / direct steps one
 //!   after the other, for both state formats.
-//! - `embedding_gather_*`: rows of the real q6_K token table.
-//! - `a_recurrent_block_*`: a whole block of the real 0.8B (norm, five matrix
-//!   products, convolution, delta rule, gated norm, output product, residual,
-//!   feed-forward part) chained from the existing weight kernels and our layer
-//!   kernels, compared with `Reference::block` and, for the state it leaves,
-//!   with `Reference::commit`.
+//! - `embedding_gather_*`: rows of the synthetic model's quantized token table.
+//! - `a_recurrent_block_*`: a whole recurrent block of the synthetic model
+//!   (norm, five matrix products, convolution, delta rule, gated norm, output
+//!   product, residual, feed-forward part) chained from the existing weight
+//!   kernels and our layer kernels, compared with `Reference::block` and, for
+//!   the state it leaves, with `Reference::commit`.
 
 // The tests launch kernels on buffers they allocated a few lines earlier, with sizes taken from
 // the same shapes; a comment on each of the launches would repeat that.

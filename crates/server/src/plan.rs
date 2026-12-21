@@ -130,6 +130,13 @@ impl SplitKind {
     }
 }
 
+/// One LoRA adapter a load names (`--lora`, `--lora-scaled`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraOption {
+    pub path: PathBuf,
+    pub scale: f32,
+}
+
 /// A model drafter, as the operator names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drafter {
@@ -265,6 +272,10 @@ pub struct LoadOptions {
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
+    /// The LoRA adapters loaded with the model, in their order (their ids are their places).
+    pub loras: Vec<LoraOption>,
+    /// Load the adapters without applying them: their scales start at 0.
+    pub lora_init_without_apply: bool,
     /// Whether a mixture's MTP links attend over a window of the newest cells past the
     /// indexer's dense limit, where the load measures that it costs a link no more than the
     /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
@@ -347,6 +358,8 @@ impl LoadOptions {
             max_request_context: None,
             step_profile: None,
             expert_prune: None,
+            loras: Vec::new(),
+            lora_init_without_apply: false,
             mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,

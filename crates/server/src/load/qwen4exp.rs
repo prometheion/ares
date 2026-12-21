@@ -47,7 +47,9 @@ use ares_tokenizer::Tokenizer;
 use super::devices::{
     DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
-use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
+use super::files::{
+    MtpFiles, chat_options, drafter_files, lora_set, open_projector, read_vocabulary,
+};
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{experts_line, mixer_reads_line, products_line};
@@ -144,6 +146,8 @@ struct MixtureLoad<'a> {
 struct MixturePlan {
     config: Config,
     asked: Asked,
+    /// The LoRA adapters loaded with the model.
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
 }
 
 impl Pipeline for MixtureLoad<'_> {
@@ -167,7 +171,8 @@ impl Pipeline for MixtureLoad<'_> {
         // holds what of it.
         ares_runtime::expert_store::ExpertPool::system()
             .on_log(Arc::new(|line| tracing::info!("{line}")));
-        Ok(MixturePlan { config, asked })
+        let lora = lora_set(&self.gguf, self.options)?;
+        Ok(MixturePlan { config, asked, lora })
     }
 
     fn hold_devices(&mut self, plan: &MixturePlan) -> Result<Vec<Held>, LoadError> {
@@ -191,7 +196,7 @@ impl Pipeline for MixtureLoad<'_> {
         D::Gpu: MixtureGpu + ares_runtime::Backend,
     {
         let MixtureLoad { gguf, options, site, stop, spread, draft } = self;
-        let MixturePlan { config, asked } = plan;
+        let MixturePlan { config, asked, lora } = plan;
         let (spread, why_split, tower_at) =
             spread.expect("the devices are held before they are placed on");
         // The drafter on a device of its own (`--draft-device`), the last of those held: the
@@ -268,6 +273,7 @@ impl Pipeline for MixtureLoad<'_> {
             own_rows,
             model_context: config.n_ctx as u32,
             heap,
+            lora: lora.clone(),
         };
 
         // Context: tokens of state for all sequences together, then the rows of
@@ -698,6 +704,17 @@ impl Asked {
     }
 }
 
+/// Whether a load that was left to choose (no `--split`, no `--devices`) takes one device only:
+/// several are open and one takes no host pages (AMD's Vulkan drivers), so the model's RAM tier
+/// of experts, which every mixture has, would be refused over them (#438). A load that named its
+/// devices or its split keeps what it asked for, and is refused by name where that cannot be.
+fn one_device_for_ram_tier(options: &LoadOptions, takes_host_pages: &[bool]) -> bool {
+    options.split.is_none()
+        && options.devices.is_none()
+        && takes_host_pages.len() > 1
+        && takes_host_pages.contains(&false)
+}
+
 /// The devices of a load and how the model is spread over them.
 struct OnDevices {
     held: Vec<Held>,
@@ -752,6 +769,16 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         // fastest by the copy rate measured at load), which the dense parts go to first.
         held.truncate(1);
         tracing::info!("one device, as --split single asks: {}, the main device", held[0].name());
+    }
+    let takes: Vec<bool> = held.iter().map(|h| h.device.imports_host_pages()).collect();
+    if one_device_for_ram_tier(options, &takes) {
+        held.truncate(1);
+        tracing::info!(
+            "one device: {}, the main device. A device of the load takes no host pages, so the \
+             RAM tier of experts could not be shared between the devices (#438); --devices \
+             names the one to use",
+            held[0].name()
+        );
     }
     let (spread, why_split) = match options.split {
         Some(SplitKind::Tensor) => {
@@ -897,6 +924,7 @@ impl FarBlocksMap {
 /// step in the parts' own memory.
 struct Planning<'a, B: MixtureGpu> {
     options: &'a LoadOptions,
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
     site: &'a Site,
     asked: &'a Asked,
     held: &'a [Held],
@@ -941,6 +969,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 drafter_bytes: asked.drafter_bytes,
                 mtp_window,
                 trees: plan::SERVED_TREES,
+                lora: self.lora.clone(),
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
@@ -2424,5 +2453,29 @@ impl SavedSpread {
                 worker_shares: Some(choice.worker_shares.clone()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #438: a load left to choose takes one device where several are open and one takes no host
+    /// pages (AMD's Vulkan drivers), as the RAM tier of a mixture cannot be shared with it. A
+    /// load that named a split or its devices keeps them, and is refused by name where they
+    /// cannot be had.
+    #[test]
+    fn a_load_left_to_choose_takes_one_device_where_one_takes_no_host_pages() {
+        let options = LoadOptions::new("m.gguf");
+        assert!(one_device_for_ram_tier(&options, &[true, false]));
+        assert!(one_device_for_ram_tier(&options, &[false, true]));
+        assert!(one_device_for_ram_tier(&options, &[false, false, false]));
+        assert!(!one_device_for_ram_tier(&options, &[true, true]), "both take host pages");
+        assert!(!one_device_for_ram_tier(&options, &[false]), "one device already");
+        assert!(!one_device_for_ram_tier(&options, &[]));
+        let split = LoadOptions { split: Some(SplitKind::Layer), ..options.clone() };
+        assert!(!one_device_for_ram_tier(&split, &[true, false]), "a split was asked for");
+        let devices = LoadOptions { devices: Some(vec![0, 1]), ..options };
+        assert!(!one_device_for_ram_tier(&devices, &[true, false]), "devices were named");
     }
 }

@@ -3,7 +3,7 @@
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -126,6 +126,8 @@ pub(crate) struct Shared {
     /// Set while the I/O thread is (about to be) blocked in the kernel; a
     /// caller that queued work then writes the eventfd to wake it.
     pub(crate) sleeping: AtomicBool,
+    /// Chunks the I/O thread began to read through a buffer of its own (`Stats::bounced`).
+    pub(crate) bounced: AtomicU64,
     pub(crate) wake: OwnedFd,
     /// Every copy of every file, open: the copies of file 0 in their order,
     /// then those of file 1, and so on, which is how the queues number them.
@@ -340,6 +342,7 @@ impl Reader {
             done: Condvar::new(),
             done_count: AtomicUsize::new(0),
             sleeping: AtomicBool::new(false),
+            bounced: AtomicU64::new(0),
             wake,
             fds,
             infos,
@@ -577,7 +580,14 @@ impl Reader {
     /// The counters, at this moment.
     pub fn stats(&self) -> Stats {
         let snapshot = self.shared.lock().stats();
-        finish_stats(snapshot)
+        Stats { bounced: self.bounced(), ..finish_stats(snapshot) }
+    }
+
+    /// Chunks the kernel would not read into directly (`EFAULT`: memory a GPU driver allocated
+    /// and the host maps, #438), read through the reader's buffer instead: [`Stats::bounced`]
+    /// alone, which takes no lock and sorts nothing, for a caller that asks every step.
+    pub fn bounced(&self) -> u64 {
+        self.shared.bounced.load(Ordering::Relaxed)
     }
 
     /// Stops the I/O thread from starting new chunks while the returned guard
@@ -815,6 +825,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #438: memory that a GPU driver allocated and the host maps (amdgpu's, `VM_PFNMAP`) cannot
+    /// be read into directly: the kernel answers `EFAULT`. The chunk is then read through the
+    /// slot's own buffer, in parts, and the bytes must be the file's, also where the reads come
+    /// back short. With every direct read made to fail, the destination can only have come
+    /// through the buffer.
+    #[test]
+    fn a_read_into_memory_the_kernel_cannot_read_into_directly_goes_through_a_buffer() {
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("ares-io-efault-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("data.bin");
+        // Not a whole number of blocks, and more than three parts of a buffer.
+        let data = pattern((7 << 19) + 1000);
+        std::fs::write(&path, &data).unwrap();
+        let block = Reader::open(&[&path], Config::default()).unwrap().files()[0].block as usize;
+        // Whole completions; cut ones within a part (a block and a few bytes more, and a
+        // number that is no multiple of a block, 300 KiB); and a count less than a block.
+        for most in [usize::MAX, 300 << 10, block + 1000, 1000] {
+            let mut config = Config { prefetch_chunk: 64 << 10, ..Config::default() };
+            config.faults.efault_direct = true;
+            config.faults.most = most;
+            let reader = Reader::open(&[&path], config).unwrap();
+            let len = data.len();
+            // One demand read of the whole file (one chunk of several parts), a prefetch of a
+            // piece in the middle, and the last bytes, which end the file.
+            let ranges = [(0u64, len, Class::Demand), (5000, 1 << 20, Class::Prefetch)];
+            let tail = (len - 5000) as u64;
+            for (key, (offset, len, class)) in ranges.iter().enumerate() {
+                reader.submit(read_of(&reader, key as u64, *offset, *len, *class)).unwrap();
+            }
+            reader.submit(read_of(&reader, 9, tail, 5000, Class::Demand)).unwrap();
+            for (key, (offset, len)) in ranges
+                .iter()
+                .map(|(offset, len, _)| (*offset, *len))
+                .chain([(tail, 5000)])
+                .enumerate()
+            {
+                let key = if key == ranges.len() { 9 } else { key as u64 };
+                let done = reader.wait(key, Duration::from_secs(60)).unwrap().expect("in time");
+                let at = offset as usize;
+                match (&done.result, block > 1 && most < block) {
+                    (Ok(()), _) => assert!(
+                        done.data() == &data[at..at + len],
+                        "completions of {most} bytes: read {key} has other bytes"
+                    ),
+                    // As in the test of short reads: where less than a block comes, a read
+                    // gets no further than its first completion.
+                    (Err(Error::ShortRead { .. }), true) => {}
+                    (result, _) => panic!("completions of {most} bytes: read {key}: {result:?}"),
+                }
+            }
+            assert!(reader.stats().bounced >= 1, "completions of {most} bytes: nothing bounced");
+        }
+    }
+
+    /// Without the fault nothing goes through a buffer: reads into ordinary memory are direct.
+    #[test]
+    fn a_read_into_ordinary_memory_is_direct() {
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("ares-io-direct-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("data.bin");
+        let data = pattern((3 << 20) + 1000);
+        std::fs::write(&path, &data).unwrap();
+        let reader = Reader::open(&[&path], Config::default()).unwrap();
+        reader.submit(read_of(&reader, 1, 0, data.len(), Class::Demand)).unwrap();
+        let done = reader.wait(1, Duration::from_secs(30)).unwrap().expect("in time");
+        done.result.as_ref().unwrap();
+        assert!(done.data() == &data[..]);
+        assert_eq!(reader.stats().bounced, 0);
     }
 
     /// A chunk whose reads bring nothing before the end of the file ends the read with an

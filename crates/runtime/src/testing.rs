@@ -74,6 +74,7 @@
 //! that was given no cost says nothing, and the conductor measures what the
 //! host needs for a step.
 
+mod displaced;
 mod faulty;
 mod machine;
 mod slots;
@@ -90,6 +91,7 @@ use crate::sync::{WakeCounts, Woke};
 use crate::synthetic::SyntheticModel;
 use crate::timing::DeviceTimes;
 
+pub use displaced::DisplacedLocker;
 pub use faulty::{Failure, Fault, Faulty};
 pub use machine::TestMachine;
 pub use slots::{HostShareState, HostSlots};
@@ -427,8 +429,13 @@ impl HostExecutor {
     /// An executor for `model`, which sizes the record for `max_rows` rows and
     /// `max_slots` sequences.
     pub fn new(model: Arc<SyntheticModel>, max_rows: u32, max_slots: u32) -> Self {
-        let record_bytes =
-            crate::record::max_bytes(max_rows, max_slots, model.logit_rows(), model.vocab());
+        let record_bytes = crate::record::max_bytes(
+            max_rows,
+            max_slots,
+            model.logit_rows(),
+            model.vocab(),
+            model.lora_count(),
+        );
         Self {
             model,
             devices: 1,

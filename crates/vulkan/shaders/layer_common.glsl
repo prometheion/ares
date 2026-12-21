@@ -67,11 +67,6 @@ uint step_commit_row(uint64_t step, Seg seg, uint index) {
     }
     return seg.row0 + index;
 }
-uint step_token(uint64_t step, uint row) { return ldu(step + ldu(step + 20) + 4 * uint64_t(row)); }
-int step_pos(uint64_t step, uint row, uint kind) {
-    return int(ldu(step + ldu(step + 24) + 16 * uint64_t(row) + 4 * kind));
-}
-uint step_out_row(uint64_t step, uint i) { return ldu(step + ldu(step + 28) + 4 * uint64_t(i)); }
 
 // The scalar functions, in f32.
 float l_sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }

@@ -2,14 +2,16 @@
 //! message): templates written for the tests, with the structure of the
 //! templates of the Qwen3.5 family, and the real templates of three model files.
 //!
-//! The real templates are read from the model files named by
-//! `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and
+//! The real templates are read from the synthetic byte-level `qwen35` file and
+//! the model files named by `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and
 //! `ARES_TEST_FLASH_NEXT` (Qwen3.8-Flash-Next, first part); a test says so and
 //! passes when a file is not named. Reading the metadata of a file needs no GPU.
 
 use ares_api::ThinkingFormat;
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatTemplate, Tokenizer};
+
+mod common;
 
 /// The structure of the Qwen3.5 template: the reasoning of an assistant turn
 /// between think tags, trimmed, kept for earlier turns unless
@@ -189,12 +191,20 @@ fn a_template_that_refuses_a_later_system_message_takes_one_only_first() {
     assert!(template(&refusing).system_first());
 }
 
+const SYNTHETIC: &str = "synthetic qwen35";
+
 fn tokenizer_of(variable: &str, what: &str) -> Option<Tokenizer> {
-    let Some(path) = std::env::var_os(variable) else {
-        eprintln!("skipped: set {variable} to the model file of {what}");
-        return None;
-    };
-    Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap())
+    if variable == SYNTHETIC {
+        eprintln!("{what}: the synthetic byte-level qwen35 file");
+        return Some(common::synthetic_qwen35());
+    }
+    match std::env::var_os(variable) {
+        Some(path) => Some(Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap()),
+        None => {
+            eprintln!("skipped: set {variable} to the model file of {what}");
+            None
+        }
+    }
 }
 
 /// What the templates of Qwen3.8-27B and Qwen3.8-Flash-Next declare: the
@@ -212,8 +222,8 @@ fn qwen_format() -> ThinkingFormat {
 }
 
 #[test]
-fn the_template_of_qwen35_0_8b_has_the_same_tags_and_reads_no_effort() {
-    let Some(tokenizer) = tokenizer_of("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B") else { return };
+fn the_template_of_qwen35_has_the_same_tags_and_reads_no_effort() {
+    let Some(tokenizer) = tokenizer_of(SYNTHETIC, "synthetic qwen35") else { return };
     // It is the first template of the family: it does not read an effort.
     let format = ThinkingFormat { effort: false, ..qwen_format() };
     assert_eq!(tokenizer.thinking_format(), Some(format));

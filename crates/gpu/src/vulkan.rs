@@ -330,6 +330,135 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(unsafe { ares_vulkan::Kernels::add_f32(self, stream, vk(y), vk(x), n) }?)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_rank(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        a: DevicePtr,
+        tmp: DevicePtr,
+        rows: u32,
+        n_in: u32,
+        rank: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::Kernels::lora_rank(self, stream, vk(x), vk(a), vk(tmp), rows, n_in, rank)
+        }?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_add(
+        &self,
+        stream: &Stream,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::Kernels::lora_add(
+                self,
+                stream,
+                vk(tmp),
+                vk(b),
+                vk(y),
+                vk(scales),
+                rows,
+                rank,
+                n_out,
+                scale_stride,
+            )
+        }?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_add_picked(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+        row_offset: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::Kernels::lora_add_picked(
+                self,
+                stream,
+                vk(record),
+                vk(tmp),
+                vk(b),
+                vk(y),
+                vk(scales),
+                rows,
+                rank,
+                n_out,
+                scale_stride,
+                row_offset,
+            )
+        }?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_embed_add(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        x: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_embd: u32,
+        n_vocab: u32,
+        scale_stride: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::Kernels::lora_embed_add(
+                self,
+                stream,
+                vk(record),
+                vk(a),
+                vk(b),
+                vk(x),
+                vk(scales),
+                rows,
+                rank,
+                n_embd,
+                n_vocab,
+                scale_stride,
+            )
+        }?)
+    }
+
+    unsafe fn silu_mul_f32(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::Kernels::silu_mul_f32(self, stream, vk(gate), vk(up), vk(out), n)
+        }?)
+    }
+
     /// No kernel of its own: mapped host memory is a buffer of the device at its own address
     /// (`copy_any`), and the plain copy takes it.
     unsafe fn copy_bytes(
@@ -1175,6 +1304,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -1189,6 +1319,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 items,
                 width,
                 eps,
+                f32_out.map(vk),
             )
         }?)
     }
@@ -1226,6 +1357,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -1241,6 +1373,7 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 n_heads,
                 width,
                 eps,
+                f32_out.map(vk),
             )
         }?)
     }

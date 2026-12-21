@@ -5,10 +5,13 @@
 //! and in which layout) is its own (`dense/load.rs`, `mixture/load.rs`); where the bytes
 //! come from and how they are uploaded is `blocks/arena.rs`.
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::blocks::arena::{ALIGN, Ranges, Source, row_bytes};
 use crate::files::Matrix;
+use crate::lora::{LoraSet, PairKind};
 use ares_core::GgmlType;
 use ares_cuda::{Kernels, WeightRange};
 use ares_gpu::{RecurrentShape, WeightLayout};
@@ -28,6 +31,40 @@ pub(crate) struct Mat {
     /// f16; [`WeightRange::Any`] for every other type, and for every matrix of an arena that
     /// only measures sizes.
     pub range: WeightRange,
+    /// The group of LoRA entries targeting this matrix, or [`NO_LORA`].
+    pub lora: u32,
+}
+
+/// No LoRA group targets a matrix.
+pub(crate) const NO_LORA: u32 = u32::MAX;
+
+/// One adapter's low-rank pair on a device, for a matrix (or a slice of one) of `n_out` rows
+/// and `n_in` columns: `a` at `a` (of `rank` rows of `n_in` values) and `b` at `b` (of `rank`
+/// rows of `n_out` values, transposed for coalesced reads along the output).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoraEntry {
+    pub adapter: u32,
+    pub a: u64,
+    pub b: u64,
+    pub n_in: u32,
+    pub n_out: u32,
+    pub rank: u32,
+}
+
+/// The LoRA entries of one matrix, one for each adapter that targets it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoraGroup {
+    pub entries: Vec<LoraEntry>,
+}
+
+/// The embedding table's LoRA pair: `a` has one row of `rank` values per token, `b` has
+/// `n_embd` rows of `rank` values.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoraEmbed {
+    pub adapter: u32,
+    pub a: u64,
+    pub b: u64,
+    pub rank: u32,
 }
 
 impl Mat {
@@ -122,12 +159,33 @@ pub(crate) struct Arena<'g> {
     /// The range of the weights of every float matrix, read for the arena that is uploaded, not
     /// for one that only measures sizes (a pass over the bytes of every float matrix).
     pub ranges: Option<Ranges>,
+    /// The adapters whose tensors the arena places beside the model's weights.
+    pub(crate) lora: Option<Arc<LoraSet>>,
+    /// Each matrix's LoRA entries, indexed by [`Mat::lora`].
+    pub lora_groups: Vec<LoraGroup>,
+    /// Which `(adapter, base tensor)` pairs this arena bound.
+    pub lora_bound: HashSet<(usize, String)>,
+    /// An arena that only measures: the adapters' tensors take their room but their values are
+    /// not built.
+    pub sizing: bool,
 }
 
 impl<'g> Arena<'g> {
-    /// An arena that reads the range of every float matrix's weights.
-    pub fn with_ranges(ranges: Ranges) -> Self {
-        Self { ranges: Some(ranges), ..Self::default() }
+    /// An arena that reads the range of every float matrix's weights, with `lora` adapters'
+    /// low-rank matrices placed in it beside the model's.
+    pub fn with_ranges(ranges: Ranges, lora: Option<Arc<LoraSet>>) -> Self {
+        Self { ranges: Some(ranges), lora, ..Self::default() }
+    }
+
+    /// An empty arena that places `lora` adapters' low-rank matrices beside the model's.
+    pub fn with_lora(lora: Option<Arc<LoraSet>>) -> Self {
+        Self { lora, ..Self::default() }
+    }
+
+    /// An arena that only measures sizes: the bytes of the adapters' pairs are counted, their
+    /// values never built.
+    pub fn sizing(lora: Option<Arc<LoraSet>>) -> Self {
+        Self { lora, sizing: true, ..Self::default() }
     }
 
     /// The bytes the arena's allocation takes.
@@ -148,6 +206,18 @@ impl<'g> Arena<'g> {
         self.push(Source::Floats(values.to_vec()))
     }
 
+    /// `values` as `f32`, moved into the arena.
+    pub fn owned_floats(&mut self, values: Vec<f32>) -> u64 {
+        self.push(Source::Floats(values))
+    }
+
+    /// Room for `count` `f32` values that are never written (an arena that only measures).
+    fn reserve_floats(&mut self, count: usize) -> u64 {
+        let at = self.len.next_multiple_of(ALIGN);
+        self.len = at + count as u64 * 4;
+        at
+    }
+
     /// The range of the weights of `m`: of the whole matrix, also where a device holds some of
     /// its rows or columns (no part of it is larger than the whole).
     pub fn range(&mut self, m: &Matrix<'_>) -> WeightRange {
@@ -166,7 +236,7 @@ impl<'g> Arena<'g> {
         range: WeightRange,
     ) -> Mat {
         let at = self.len.next_multiple_of(ALIGN);
-        let mat = Mat { ty, n_in, n_out, at, layout, range };
+        let mat = Mat { ty, n_in, n_out, at, layout, range, lora: NO_LORA };
         let rearrange = (layout == WeightLayout::Device).then_some((ty, n_out, n_in));
         self.len = at + mat.bytes().max(source.len());
         self.items.push(Item { at, source, rearrange });
@@ -177,7 +247,10 @@ impl<'g> Arena<'g> {
     pub fn whole(&mut self, m: &Matrix<'g>) -> Mat {
         let range = self.range(m);
         let (n_out, n_in) = (m.rows() as u32, m.cols() as u32);
-        self.matrix(m.ty(), n_out, n_in, Source::Bytes(m.bytes()), WeightLayout::File, range)
+        let mut mat =
+            self.matrix(m.ty(), n_out, n_in, Source::Bytes(m.bytes()), WeightLayout::File, range);
+        mat.lora = self.lora_group(m, None, None);
+        mat
     }
 
     /// Rows `rows` of `m` (range after range) as a matrix of its own, in `layout`.
@@ -188,10 +261,12 @@ impl<'g> Arena<'g> {
                 let size = row_bytes(m);
                 Source::Bytes(&m.bytes()[one.start * size..one.end * size])
             }
-            _ => Source::Rows(*m, rows),
+            _ => Source::Rows(*m, rows.clone()),
         };
         let range = self.range(m);
-        self.matrix(ty, n_out, n_in, source, layout, range)
+        let mut mat = self.matrix(ty, n_out, n_in, source, layout, range);
+        mat.lora = self.lora_group(m, Some(&rows), None);
+        mat
     }
 
     /// Columns `columns` of every row of `m` (range after range; whole blocks of the matrix's
@@ -205,14 +280,287 @@ impl<'g> Arena<'g> {
         let n_in = columns.iter().map(|r| r.len()).sum::<usize>() as u32;
         let source = match columns.as_slice() {
             [one] if one.start == 0 && one.end == m.cols() => Source::Bytes(m.bytes()),
-            _ => Source::Columns(*m, columns),
+            _ => Source::Columns(*m, columns.clone()),
         };
         let range = self.range(m);
-        self.matrix(m.ty(), m.rows() as u32, n_in, source, layout, range)
+        let mut mat = self.matrix(m.ty(), m.rows() as u32, n_in, source, layout, range);
+        mat.lora = self.lora_group(m, None, Some(&columns));
+        mat
+    }
+
+    /// Binds the LoRA pairs of `m` (sliced by `rows` and `columns` where the matrix is) into
+    /// the arena, returning the group index or [`NO_LORA`].
+    fn lora_group(
+        &mut self,
+        m: &Matrix<'g>,
+        rows: Option<&[Range<usize>]>,
+        columns: Option<&[Range<usize>]>,
+    ) -> u32 {
+        let Some((name, at)) = m.name() else { return NO_LORA };
+        let Some(set) = self.lora.clone() else { return NO_LORA };
+        let mut entries = Vec::new();
+        for (adapter, a_def) in set.adapters.iter().enumerate() {
+            let Some(pair) = a_def.pairs.get(name) else { continue };
+            // `m` may be one half of a merged tensor the adapter's pair covers whole: its rows
+            // are then rows `at..` of the pair's output side.
+            let shifted;
+            let rows = if at == 0 && m.rows() == pair.n_out as usize {
+                rows
+            } else {
+                shifted = match rows {
+                    None => std::iter::once(at..at + m.rows()).collect(),
+                    Some(ranges) => {
+                        ranges.iter().map(|r| at + r.start..at + r.end).collect::<Vec<_>>()
+                    }
+                };
+                Some(shifted.as_slice())
+            };
+            let rank = pair.rank as usize;
+            let n_in = columns.map_or(pair.n_in, |c| c.iter().map(|r| r.len() as u32).sum::<u32>());
+            let n_out = rows.map_or(pair.n_out, |r| r.iter().map(Range::len).sum::<usize>() as u32);
+            self.lora_bound.insert((adapter, name.to_owned()));
+            if self.sizing {
+                let a = self.reserve_floats(rank * n_in as usize);
+                let b = self.reserve_floats(rank * n_out as usize);
+                entries.push(LoraEntry {
+                    adapter: adapter as u32,
+                    a,
+                    b,
+                    n_in,
+                    n_out,
+                    rank: pair.rank,
+                });
+                continue;
+            }
+            let (a_slice, b_slice) = match pair.kind {
+                PairKind::Matrix => {
+                    let a = slice_lora_columns(&pair.a, rank, pair.n_in as usize, columns);
+                    let rows_b = slice_lora_rows(&pair.b, rank, rows);
+                    (a, transpose_lora_b(&rows_b, n_out as usize, rank))
+                }
+                // A tied output head uses the embedding table's flipped pair: its stored `a`
+                // (one row of rank values per token) is the output side, and its stored `b`
+                // (one row of rank values per embedding value) is transposed to read the hidden
+                // row.
+                PairKind::Embedding => {
+                    let n_embd = pair.n_in as usize;
+                    let a = match columns {
+                        None => {
+                            let mut a = vec![0.0f32; rank * n_embd];
+                            for j in 0..n_embd {
+                                for r in 0..rank {
+                                    a[r * n_embd + j] = pair.b[j * rank + r];
+                                }
+                            }
+                            a
+                        }
+                        Some(ranges) => {
+                            let n = ranges.iter().map(Range::len).sum::<usize>();
+                            let mut a = vec![0.0f32; rank * n];
+                            for r in 0..rank {
+                                let mut off = 0;
+                                for range in ranges {
+                                    for j in range.clone() {
+                                        a[r * n + off] = pair.b[j * rank + r];
+                                        off += 1;
+                                    }
+                                }
+                            }
+                            a
+                        }
+                    };
+                    let rows_b = slice_lora_rows(&pair.a, rank, rows);
+                    (a, transpose_lora_b(&rows_b, n_out as usize, rank))
+                }
+            };
+            let (a, b) = (self.owned_floats(a_slice), self.owned_floats(b_slice));
+            entries.push(LoraEntry { adapter: adapter as u32, a, b, n_in, n_out, rank: pair.rank });
+        }
+        if entries.is_empty() {
+            return NO_LORA;
+        }
+        let id = self.lora_groups.len() as u32;
+        self.lora_groups.push(LoraGroup { entries });
+        id
+    }
+
+    /// Places the embedding table's LoRA pairs into the arena.
+    pub fn lora_embedding(&mut self) -> Vec<LoraEmbed> {
+        let Some(set) = self.lora.clone() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (adapter, a_def) in set.adapters.iter().enumerate() {
+            let Some(pair) = a_def.pairs.get("token_embd.weight") else { continue };
+            if pair.kind != PairKind::Embedding {
+                continue;
+            }
+            self.lora_bound.insert((adapter, "token_embd.weight".to_owned()));
+            let (a, b) = if self.sizing {
+                (self.reserve_floats(pair.a.len()), self.reserve_floats(pair.b.len()))
+            } else {
+                let b = transpose_lora_b(&pair.b, pair.n_in as usize, pair.rank as usize);
+                (self.floats(&pair.a), self.owned_floats(b))
+            };
+            out.push(LoraEmbed { adapter: adapter as u32, a, b, rank: pair.rank });
+        }
+        out
+    }
+}
+
+/// The output side `B` stored transposed: `n_out` rows of `rank` values become `rank` rows of
+/// `n_out` values.
+fn transpose_lora_b(values: &[f32], n_out: usize, rank: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rank * n_out];
+    for o in 0..n_out {
+        for r in 0..rank {
+            out[r * n_out + o] = values[o * rank + r];
+        }
+    }
+    out
+}
+
+/// Rows `rows` of the `rows * row_len` f32 values `values`, range after range.
+fn slice_lora_rows(values: &[f32], row_len: usize, rows: Option<&[Range<usize>]>) -> Vec<f32> {
+    match rows {
+        None => values.to_vec(),
+        Some(ranges) => {
+            let mut out = Vec::new();
+            for r in ranges {
+                out.extend_from_slice(&values[r.start * row_len..r.end * row_len]);
+            }
+            out
+        }
+    }
+}
+
+/// Columns `columns` of every one of the `rows` rows of `cols` values `values`.
+fn slice_lora_columns(
+    values: &[f32],
+    rows: usize,
+    cols: usize,
+    columns: Option<&[Range<usize>]>,
+) -> Vec<f32> {
+    match columns {
+        None => values.to_vec(),
+        Some(ranges) => {
+            let mut out = Vec::with_capacity(rows * ranges.iter().map(Range::len).sum::<usize>());
+            for r in 0..rows {
+                let row = &values[r * cols..(r + 1) * cols];
+                for range in ranges {
+                    out.extend_from_slice(&row[range.clone()]);
+                }
+            }
+            out
+        }
     }
 }
 
 /// The type, rows and columns of rows `rows` of `m` as a matrix of their own.
 pub(crate) fn rows_shape(m: &Matrix<'_>, rows: &[Range<usize>]) -> (GgmlType, u32, u32) {
     (m.ty(), rows.iter().map(|r| r.len()).sum::<usize>() as u32, m.cols() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lora_rows_and_columns_are_sliced_in_order_range_after_range() {
+        // Two rows of rank 2: B for a matrix of two output rows.
+        let values = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(slice_lora_rows(&values, 2, None), values);
+        assert_eq!(
+            slice_lora_rows(&values, 2, Some(&[1..2, 0..2])),
+            vec![3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+        );
+
+        // One rank row of 4 input values, sliced by columns.
+        let row = [10.0, 11.0, 12.0, 13.0];
+        assert_eq!(slice_lora_columns(&row, 1, 4, None), row);
+        assert_eq!(slice_lora_columns(&row, 1, 4, Some(&[2..4, 0..1])), vec![12.0, 13.0, 10.0]);
+        // Two rank rows, each sliced the same way.
+        let two = [10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0];
+        assert_eq!(
+            slice_lora_columns(&two, 2, 4, Some(&[1..3, 2..3])),
+            vec![11.0, 12.0, 12.0, 21.0, 22.0, 22.0]
+        );
+        // B is stored transposed: two output rows of rank 3 become three rows of two.
+        let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(transpose_lora_b(&b, 2, 3), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    /// A set of one adapter with one rank-1 pair on a tensor `w` of 5 rows and 4 columns: the
+    /// output side is the values 1 to 5 and the input side 1 to 4.
+    fn merged_set() -> Arc<LoraSet> {
+        let pair = crate::lora::Pair {
+            kind: PairKind::Matrix,
+            rank: 1,
+            n_in: 4,
+            n_out: 5,
+            a: vec![1.0, 2.0, 3.0, 4.0],
+            b: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        };
+        let adapter = crate::lora::Adapter {
+            path: "a.gguf".into(),
+            initial_scale: 1.0,
+            fingerprint: String::new(),
+            pairs: std::iter::once(("w".to_owned(), pair)).collect(),
+        };
+        Arc::new(LoraSet { adapters: vec![adapter], max_rank: 1 })
+    }
+
+    fn floats_at(arena: &Arena<'_>, at: u64) -> Vec<f32> {
+        let item = arena.items.iter().find(|i| i.at == at).unwrap();
+        match &item.source {
+            Source::Floats(values) => values.clone(),
+            _ => panic!("not floats"),
+        }
+    }
+
+    /// The two halves of a merged tensor each bind the rows of the adapter's output side that
+    /// are theirs (finding 1 of the review of #443): not the whole pair, whose output side is
+    /// the merged tensor's.
+    #[test]
+    fn the_halves_of_a_merged_tensor_bind_their_rows_of_the_pair() {
+        let bytes = vec![0u8; 5 * 4 * 4];
+        let merged = Matrix::new(GgmlType::F32, 5, 4, &bytes).named("w");
+        let (first, second) = (merged.slice(0..2), merged.slice(2..5));
+        let mut arena = Arena::with_ranges(Ranges::default(), Some(merged_set()));
+        let (m1, m2) = (arena.whole(&first), arena.whole(&second));
+        let entry = |arena: &Arena<'_>, m: &Mat| arena.lora_groups[m.lora as usize].entries[0];
+        let (e1, e2) = (entry(&arena, &m1), entry(&arena, &m2));
+        assert_eq!((e1.n_in, e1.n_out, e2.n_in, e2.n_out), (4, 2, 4, 3));
+        assert_eq!(floats_at(&arena, e1.b), vec![1.0, 2.0]);
+        assert_eq!(floats_at(&arena, e2.b), vec![3.0, 4.0, 5.0]);
+        assert_eq!(floats_at(&arena, e2.a), vec![1.0, 2.0, 3.0, 4.0]);
+        // A row split of the second half is taken inside the half.
+        let m3 = arena.rows(&second, std::iter::once(1..3).collect(), WeightLayout::File);
+        let e3 = entry(&arena, &m3);
+        assert_eq!(e3.n_out, 2);
+        assert_eq!(floats_at(&arena, e3.b), vec![4.0, 5.0]);
+        // A column split keeps the half's rows.
+        let m4 = arena.columns(&first, std::iter::once(1..3).collect(), WeightLayout::File);
+        let e4 = entry(&arena, &m4);
+        assert_eq!((e4.n_in, e4.n_out), (2, 2));
+        assert_eq!(floats_at(&arena, e4.a), vec![2.0, 3.0]);
+        assert_eq!(floats_at(&arena, e4.b), vec![1.0, 2.0]);
+    }
+
+    /// An arena that only measures takes the room the real one takes, without the values.
+    #[test]
+    fn a_sizing_arena_counts_the_pairs_it_does_not_build() {
+        let bytes = vec![0u8; 5 * 4 * 4];
+        let merged = Matrix::new(GgmlType::F32, 5, 4, &bytes).named("w");
+        let halves = [merged.slice(0..2), merged.slice(2..5)];
+        let mut real = Arena::with_ranges(Ranges::default(), Some(merged_set()));
+        let mut sizing = Arena::sizing(Some(merged_set()));
+        for half in &halves {
+            real.whole(half);
+            sizing.whole(half);
+            real.rows(half, std::iter::once(0..1).collect(), WeightLayout::File);
+            sizing.rows(half, std::iter::once(0..1).collect(), WeightLayout::File);
+        }
+        assert_eq!(real.len, sizing.len);
+        assert!(sizing.items.iter().all(|i| !matches!(i.source, Source::Floats(_))));
+        assert_eq!(real.lora_bound, sizing.lora_bound);
+    }
 }

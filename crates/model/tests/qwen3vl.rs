@@ -10,6 +10,7 @@ use ares_model::qwen3vl::{
     Arithmetic, Config, Error, Limits, Reference, Stage, Weights, normalize, patch_position,
     patch_rows, resize_bicubic, target_size,
 };
+use ares_model::synthetic::qwen3vl::{Shape as ProjectorShape, Synthetic as Projector};
 use common::TempDir;
 
 /// The real projectors' shape as far as the size rule needs it.
@@ -157,63 +158,22 @@ impl Lcg {
     }
 }
 
-/// Patches of 2 x 2 pixels, width 8, two heads of four values, two blocks, a
-/// position table of 4 x 4 and rows of six values. `mm.0` is stored as BF16.
+/// The small made-up projector of `ares_model::synthetic::qwen3vl`: patches of
+/// 2 x 2 pixels, width 8, two heads of four values, two blocks, a position
+/// table of 4 x 4 and rows of six values, `mm.0` stored as BF16.
 fn small() -> GgufBuilder {
     small_with("qwen3vl_merger", true, 2)
 }
 
-/// The same with other values for three keys.
+/// The same shape with other values for three keys.
 fn small_with(projector: &str, use_gelu: bool, merge: u32) -> GgufBuilder {
-    let (e, ff, out, patch) = (8u64, 12u64, 6u64, 2u64);
-    let mut rng = Lcg(7);
-    let mut b = GgufBuilder::new()
-        .str("general.architecture", "clip")
-        .str("clip.projector_type", projector)
-        .bool("clip.use_gelu", use_gelu)
-        .bool("clip.has_vision_encoder", true)
-        .u32("clip.vision.projection_dim", out as u32)
-        .u32("clip.vision.image_size", 8)
-        .u32("clip.vision.patch_size", patch as u32)
-        .u32("clip.vision.embedding_length", e as u32)
-        .u32("clip.vision.feed_forward_length", ff as u32)
-        .u32("clip.vision.block_count", 2)
-        .u32("clip.vision.attention.head_count", 2)
-        .f32("clip.vision.attention.layer_norm_epsilon", 1e-6)
-        .f32_array("clip.vision.image_mean", &[0.5, 0.4, 0.3])
-        .f32_array("clip.vision.image_std", &[0.5, 0.25, 0.2])
-        .u32("clip.vision.spatial_merge_size", merge);
-    let mut vector = |b: GgufBuilder, name: &str, dims: &[u64], scale: f32| {
-        let values = rng.floats(dims.iter().product(), scale);
-        b.tensor_f32(name, dims, &values)
-    };
-    b = vector(b, "v.patch_embd.weight", &[patch, patch, 3, e], 1.0);
-    b = vector(b, "v.patch_embd.weight.1", &[patch, patch, 3, e], 1.0);
-    b = vector(b, "v.patch_embd.bias", &[e], 1.0);
-    b = vector(b, "v.position_embd.weight", &[e, 16], 2.0);
-    for i in 0..2 {
-        for (part, cols, rows) in
-            [("attn_qkv", e, 3 * e), ("attn_out", e, e), ("ffn_up", e, ff), ("ffn_down", ff, e)]
-        {
-            b = vector(b, &format!("v.blk.{i}.{part}.weight"), &[cols, rows], 1.5);
-            b = vector(b, &format!("v.blk.{i}.{part}.bias"), &[rows], 1.0);
-        }
-        for norm in ["ln1", "ln2"] {
-            b = vector(b, &format!("v.blk.{i}.{norm}.weight"), &[e], 3.0);
-            b = vector(b, &format!("v.blk.{i}.{norm}.bias"), &[e], 1.0);
-        }
-    }
-    b = vector(b, "v.post_ln.weight", &[e], 3.0);
-    b = vector(b, "v.post_ln.bias", &[e], 1.0);
-    let mm0: Vec<u8> = Lcg(11)
-        .floats(4 * e * 4 * e, 1.0)
-        .iter()
-        .flat_map(|v| ares_quant::f32_to_bf16(*v).to_le_bytes())
-        .collect();
-    b = b.tensor("mm.0.weight", &[4 * e, 4 * e], GgmlType::BF16, mm0);
-    b = vector(b, "mm.0.bias", &[4 * e], 1.0);
-    b = vector(b, "mm.2.weight", &[4 * e, out], 1.0);
-    vector(b, "mm.2.bias", &[out], 1.0)
+    Projector::new(ProjectorShape {
+        projector_type: projector.to_owned(),
+        use_gelu,
+        merge: merge as usize,
+        ..ProjectorShape::small()
+    })
+    .builder()
 }
 
 fn with_small<R>(builder: &GgufBuilder, run: impl FnOnce(&Config, &Weights<'_>) -> R) -> R {

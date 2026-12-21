@@ -245,7 +245,10 @@ pub(super) fn summary(report: &Report) -> String {
     kernel_table(&mut s, "Not used by the server (kept apart: no part of the result)", &apart);
 
     // The correctness run.
-    let _ = writeln!(s, "| Correctness (0.8B against the CPU reference) | Result | Tokens |");
+    let _ = writeln!(
+        s,
+        "| Correctness (the small model against the CPU reference) | Result | Tokens |"
+    );
     let _ = writeln!(s, "| --- | --- | --- |");
     for c in &report.correctness {
         let tokens = c.judged.as_ref().map_or(String::new(), |j| {

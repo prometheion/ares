@@ -74,6 +74,8 @@ pub(crate) struct Scratch {
     pub(super) attn_state: u64,
     pub(super) attn_state_bytes: u64,
     pub(super) status: u64,
+    /// The low-rank temporary of the LoRA kernels: `max_rows * max_rank` f32 values.
+    pub(super) lora: u64,
     /// For a residual of several streams (`streams.rs`): the other buffer of the residual,
     /// which a read that writes goes to; a read's normed streams and the partials between its
     /// two launches, for [`READ_ROWS`] rows; the half's input of those rows as activations; the
@@ -323,6 +325,9 @@ impl Scratch {
         s.attn_state = take(state_slots);
         s.attn_state_bytes = state_slots;
         s.status = take(16);
+        let lora_rank =
+            w.lora_groups.iter().flat_map(|g| g.entries.iter()).map(|e| e.rank).max().unwrap_or(0);
+        s.lora = if lora_rank > 0 { take(rows * u64::from(lora_rank) * 4) } else { 0 };
         if c.n_stream > 1 {
             let (hc, rank) = (c.n_stream as u32, c.mixer_rank as u32);
             let piece = u64::from(READ_ROWS.min(opts.max_rows));

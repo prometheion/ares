@@ -73,6 +73,9 @@ pub(crate) struct DecisionSubmission {
     pub shared: usize,
     pub priority: i32,
     pub sink: DecisionSink,
+    /// The LoRA scales of the decision's prompts and their chain key.
+    pub lora: Vec<f32>,
+    pub lora_key: Vec<u64>,
 }
 
 /// A decision the conductor holds.
@@ -89,6 +92,9 @@ pub(crate) struct Decision {
     logits: Vec<Option<Vec<f32>>>,
     /// What the prefix cache held of the shared start.
     cached: u32,
+    /// The LoRA scales of the decision's requests and the key of that configuration.
+    lora: Vec<f32>,
+    lora_key: Vec<u64>,
 }
 
 impl Decision {
@@ -112,8 +118,17 @@ impl Conductor {
     /// Takes a decision in: its parent goes in line, or with one question its
     /// one fork.
     pub(super) fn take_decision(&mut self, submission: DecisionSubmission) {
-        let DecisionSubmission { id, questions, prompts, labels, shared, priority, sink } =
-            submission;
+        let DecisionSubmission {
+            id,
+            questions,
+            prompts,
+            labels,
+            shared,
+            priority,
+            sink,
+            lora,
+            lora_key,
+        } = submission;
         if let Some(why) = &self.failed {
             sink.send(DecisionOutcome::Failed(EngineError::Internal(why.clone())));
             return;
@@ -134,11 +149,17 @@ impl Conductor {
             parts: Vec::new(),
             logits: vec![None; n],
             cached: 0,
+            lora,
+            lora_key,
         };
         self.decisions.insert(id, decision);
         if n > 1 && shared > 0 && !self.cached_with_state(id) {
             let prompt = self.decisions[&id].prompts[0][..shared].to_vec();
-            self.enqueue_part(id, prompt, Role::Parent { decision: id });
+            let (lora, lora_key) = {
+                let d = &self.decisions[&id];
+                (d.lora.clone(), d.lora_key.clone())
+            };
+            self.enqueue_part(id, prompt, Role::Parent { decision: id }, lora, lora_key);
         } else {
             self.enqueue_forks(id);
         }
@@ -156,7 +177,7 @@ impl Conductor {
         // A prompt is looked up without its last token: the shared start and
         // one token of the first question.
         let names: Vec<u64> = d.prompts[0][..=d.shared].iter().map(|t| u64::from(*t)).collect();
-        let chain = cache.chain(&names);
+        let chain = cache.chain_for(&names, &d.lora_key);
         let probe = cache.probe(&mut self.pool, None, &chain, &names);
         let resume = &probe.resume;
         let warm = probe.found.computing.is_none()
@@ -182,14 +203,22 @@ impl Conductor {
                 (decision.prompts[question].clone(), role)
             })
             .collect();
+        let (lora, lora_key) = (decision.lora.clone(), decision.lora_key.clone());
         for (prompt, role) in forks {
-            self.enqueue_part(id, prompt, role);
+            self.enqueue_part(id, prompt, role, lora.clone(), lora_key.clone());
         }
     }
 
     /// Puts a request of decision `id` in line: `prompt`, read and not
     /// continued.
-    fn enqueue_part(&mut self, id: RequestId, prompt: Vec<u32>, role: Role) {
+    fn enqueue_part(
+        &mut self,
+        id: RequestId,
+        prompt: Vec<u32>,
+        role: Role,
+        lora: Vec<f32>,
+        lora_key: Vec<u64>,
+    ) {
         let part = internal_id();
         let priority = self.decisions.get(&id).map_or(0, |d| d.priority);
         let errors = self.part_errors.clone();
@@ -217,6 +246,8 @@ impl Conductor {
             displace: false,
             sink,
             role,
+            lora,
+            lora_key,
         });
         // A request the line refused at once (it does not fit the pool) has
         // ended already.

@@ -347,6 +347,29 @@ operands summed exactly, f16 is within 3e-6 and F16Flush within 1e-3 of the sum'
 kernels win, so the float types have no decode rows. F16Flush is not faster for F32 (its large
 shape uses all 128 registers, 64 for the raw bytes of the next two items).
 
+## LoRA kernels
+
+`crates/cuda/kernels/lora.cu` (loaded as its own module, `lora.fatbin`) and the Vulkan shaders
+`lora_rank`, `lora_add`, `lora_embed_add` and `silu_mul_f32` add an adapter's low-rank delta to a
+product's output, with plain `f32` adapter matrices and one scale per row and adapter from the
+step record:
+
+- `lora_rank` computes `tmp[row][r] = sum_i A[r][i] * x[row][i]`: a block per row on CUDA (warps
+  take the ranks), a workgroup per row on Vulkan (`grid_1d`, folded over x and y), one rank at a
+  time.
+- `lora_add` adds `scales[row * stride] * sum_r B[r][j] * tmp[row][r]` to `y[row][j]`; `stride`
+  is the number of adapters of the model, so one adapter uses a pointer into the row's scales.
+  `B` is stored transposed (rank rows of `n_out` values) for coalesced reads along the output;
+  rows are on grid.x (x/y on Vulkan with the output block on z) and output blocks on grid.y, so
+  no row count caps at 65535.
+- `lora_add_picked` is `lora_add` for the wanted rows of the output head: the scale of row `row`
+  is that of record row `row_offset + ares_step_out_rows(step)[row]` / `step_out_row(step, row)`,
+  so rows whose scales differ in one step read their own.
+- `lora_embed_add` does the same from the embedding table's flipped pair, reading each row's
+  token through `ares_step_tokens` / `step_token`.
+- `silu_mul_f32` writes `silu(gate) * up` in plain `f32`, which an adapted down projection reads
+  when the model's own SwiGLU output is quantized for the weight path.
+
 ## Many-row expert kernels
 
 `kernels/expertrows*.cuh`, `ares_cuda::ExpertRowKernels`. The experts of a MoE layer for any

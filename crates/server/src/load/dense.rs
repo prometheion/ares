@@ -37,7 +37,7 @@ use super::devices::{
     DeviceFacts, Held, Opened, describe_links, facts, hold_devices, ordinals, tower_of,
 };
 use super::files::{
-    DrafterFiles, MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector,
+    DrafterFiles, MtpFiles, chat_options, drafter_files, lora_set, mtp_takes_part, open_projector,
     read_vocabulary,
 };
 use super::host_heap::{Booking, HeapCap};
@@ -154,6 +154,8 @@ struct DensePlan {
     asked: Asked,
     /// Whether K and V of all but the first pages lie in page-locked RAM.
     kv_in_ram: bool,
+    /// The LoRA adapters loaded with the model.
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
 }
 
 impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
@@ -176,7 +178,8 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         // bounded number of cells a row, so the K and V of all but the first pages lie in
         // page-locked RAM.
         let kv_in_ram = plan::AttentionKind::of(&self.gguf).kv_in_ram();
-        Ok(DensePlan { config, asked, kv_in_ram })
+        let lora = lora_set(&self.gguf, self.options)?;
+        Ok(DensePlan { config, asked, kv_in_ram, lora })
     }
 
     fn hold_devices(&mut self, _plan: &DensePlan) -> Result<Vec<Held>, LoadError> {
@@ -195,7 +198,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         D::Gpu: MixtureGpu + Backend,
     {
         let DenseLoad { gguf, options, site, .. } = self;
-        let DensePlan { config, asked, kv_in_ram } = plan;
+        let DensePlan { config, asked, kv_in_ram, lora } = plan;
         let parallel = asked.parallel;
         // The image tower's VRAM is held back on the device that runs it before anything is
         // planned there.
@@ -205,6 +208,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
             held[t].room = held[t].room.saturating_sub(tower_bytes);
         }
         let mut part_options = asked.part_options(options)?;
+        part_options.lora = lora.clone();
         let plan = Planning {
             estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
             part: &part_options,

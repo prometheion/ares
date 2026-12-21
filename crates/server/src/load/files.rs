@@ -252,3 +252,52 @@ pub(crate) fn settle_effort_for(
     variables.retain(|(name, _)| name != "reasoning_effort");
     Ok(())
 }
+
+/// The `(path, starting scale)` pairs `options` asks for.
+fn lora_files(options: &LoadOptions) -> Vec<(std::path::PathBuf, f32)> {
+    options
+        .loras
+        .iter()
+        .map(|l| {
+            let scale = if options.lora_init_without_apply { 0.0 } else { l.scale };
+            (l.path.clone(), scale)
+        })
+        .collect()
+}
+
+/// The LoRA adapters a load asked for, read and checked against the model before a device is
+/// opened. `None` when the load names none.
+pub(super) fn lora_set(
+    gguf: &Gguf,
+    options: &LoadOptions,
+) -> Result<Option<Arc<ares_model::lora::LoraSet>>, LoadError> {
+    if options.loras.is_empty() {
+        return Ok(None);
+    }
+    let files = lora_files(options);
+    let set = ares_model::lora::LoraSet::load(gguf, &files)
+        .map_err(|e| super::refuse(format!("--lora: {e}")))?;
+    tracing::info!(
+        "lora: {} adapter(s), {} pairs, rank up to {}: {}",
+        set.adapters.len(),
+        set.adapters.iter().map(|a| a.pairs.len()).sum::<usize>(),
+        set.max_rank,
+        set.adapters
+            .iter()
+            .map(|a| format!("{} ({})", a.path.display(), a.initial_scale))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(Some(Arc::new(set)))
+}
+
+/// Checks the LoRA adapters a load names as [`lora_set`] does, reading only their metadata and
+/// tensor entries (no tensor is dequantized), for `--check-preset`.
+pub(super) fn lora_check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+    if options.loras.is_empty() {
+        return Ok(());
+    }
+    let files = lora_files(options);
+    ares_model::lora::LoraSet::check(gguf, &files)
+        .map_err(|e| super::refuse(format!("--lora: {e}")))
+}

@@ -13,7 +13,7 @@ use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::Vulkan;
 use ares_runtime::{
     ContextSpec, DeviceContext, DeviceModel, Drafter, Durable, EncodedPrompt, FarPages, LinkSpec,
-    Model, ModelError, PrefixCache, RecordView, Split, Vision,
+    LoraModel, Model, ModelError, PrefixCache, RecordView, Split, Vision,
 };
 use ares_sampler::SampleParams;
 use ares_state::PageLayout;
@@ -143,6 +143,12 @@ impl Model for Wrapped {
     }
     fn devices(&self) -> usize {
         self.inner.devices()
+    }
+    fn lora(&self) -> Option<LoraModel> {
+        self.inner.lora()
+    }
+    fn lora_count(&self) -> u32 {
+        self.inner.lora_count()
     }
     fn links(&self) -> LinkSpec {
         self.inner.links()

@@ -299,6 +299,7 @@ impl Rig {
         self.runtime
             .submit(
                 GenerateRequest {
+                    lora: None,
                     model: "made".into(),
                     prompt: Prompt::Text(words.join(" ")),
                     sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },

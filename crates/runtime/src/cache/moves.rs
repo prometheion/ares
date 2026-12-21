@@ -709,6 +709,7 @@ impl Cache {
             }
         }
         let owner = self.import_owner();
+        let root = chain.root();
         let settle = u64::from(self.durable.as_ref().map_or(0, |durable| durable.settle_cells));
         let (mut batch, mut notes) = (Vec::new(), Vec::new());
         let mut held = Sequence::new();
@@ -733,7 +734,7 @@ impl Cache {
                 parts,
                 ok: false,
             });
-            notes.push(Note::FromRam { hash, parent, owner });
+            notes.push(Note::FromRam { hash, parent, owner, root });
         }
         if let Some(ram) = &mut self.in_ram {
             for (hash, parts) in left {
@@ -810,13 +811,15 @@ impl Cache {
                     }
                     ram.insert(hash, entry, parts);
                 }
-                Note::FromRam { hash, parent, owner } => {
+                Note::FromRam { hash, parent, owner, root } => {
                     let Some(ram) = &mut self.in_ram else { continue };
                     ram.give(hash, parts);
                     // A run from RAM enters the index in order, and ends at
                     // a page that did not come: what follows it would hang
-                    // on nothing.
-                    let follows = parent == self.root || self.index.page(parent).is_some();
+                    // on nothing. A first page follows the chain's root, which
+                    // is the model's root or one of a LoRA configuration's.
+                    let follows =
+                        parent == self.root || parent == root || self.index.page(parent).is_some();
                     if !ok || !follows {
                         continue;
                     }

@@ -38,7 +38,7 @@ stand in a section of a preset file; all other options are options of a model.
 | `-h`, `--help` | Print the help and exit. | |
 | `-V`, `--version` | Print what the binary is and exit: `ares <version> (<commit>, <date of the build>)`. The log's first line and `build_info` of `/props` say the same. | |
 | `--help-json` | Print every option as JSON and exit, for a program that supervises Ares: `ares` (what the build is, as `--version` says it), `architectures` (the `general.architecture` names of the models this build loads as a main model, as strings in a stable order; drafter files are not among them) and `options`, in the order of the help, each with `flag`, `short`, `off` (the spelling that switches a switch off), `key` (the name in a file) and `env` (the variable), `kind` (`switch`, `number`, `size`, `list`, `choice`, `path` or `text`), `value` (how the help names it), `choices`, `default` (as the help states it, often a sentence), `scope`, `repeats`, `group` and `help`. `scope` is `command` (the command line alone), `server` (the command line, the environment and the configuration file) or `model` (also a section of a preset file). `preset_keys` lists the three keys only a preset file has (`aliases`, `load-on-startup`, `idle-unload`: `key`, `kind`, `default`, `help`). A renamed option is a removal and an addition: the format has no former names. | |
-| `--check-preset <FILE>` | Check a preset file and exit, loading nothing and touching no device, so it can run while another Ares serves. It reads the file as a start does (an unknown key, a bad value, options that do not go together, a missing model file, a taken id) and then opens each model file's metadata: its architecture and keys are known, and its drafters, projector, draft vocabulary, n-gram table and chat template are there and fit it. It exits 0 and prints `<file>: ok, N models`, or exits 1 and prints a line for every problem on standard error: the file and line of one in the file, `<file>: [<section>]: ...` of one in a model's file. It takes the options a start on the file would get (`--ram`, `--context`, ...); `--models-preset` and `--model` are refused beside it. A model by name that is not downloaded yet is fetched by the load and is not checked here, the numbers of `--devices` are not checked (they need the driver), and the memory the models need is the load's to find. | |
+| `--check-preset <FILE>` | Check a preset file and exit, loading nothing and touching no device, so it can run while another Ares serves. It reads the file as a start does (an unknown key, a bad value, options that do not go together, a missing model file, a taken id) and then opens each model file's metadata: its architecture and keys are known, and its drafters, projector, draft vocabulary, n-gram table, LoRA adapters and chat template are there and fit it. It exits 0 and prints `<file>: ok, N models`, or exits 1 and prints a line for every problem on standard error: the file and line of one in the file, `<file>: [<section>]: ...` of one in a model's file. It takes the options a start on the file would get (`--ram`, `--context`, ...); `--models-preset` and `--model` are refused beside it. A model by name that is not downloaded yet is fetched by the load and is not checked here, the numbers of `--devices` are not checked (they need the driver), and the memory the models need is the load's to find. | |
 | `--list-devices` | Print the devices of the machine and exit, one line each: the name `--devices` takes (`CUDA0`, `Vulkan1`, as llama.cpp names devices), the backend, the GPU, its memory (and what is free, on NVIDIA cards), whether the memory is its own or the system's (unified, an integrated GPU) and the displays it drives. A Vulkan device llama.cpp leaves out (no discrete or integrated GPU, no 16-bit storage, or a GPU another driver lists too) has no name: the line says why and the loader's number `--devices` takes for it. A backend whose driver fails or reports no device says so. | |
 | `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen4-35b-a3b`, `qwen3.8-27b` or `qwen3.8-flash-next`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
 | `--quant <NAME>` | The quant of a model by name, any that unsloth has of it, in any case of letters (`UD-Q4_K_XL`). With a file it is an error: the file is the quant. | the one Ares recommends for the machine, chosen once and kept |
@@ -78,11 +78,10 @@ GGUF files of the model. Files that are not in the models directory are fetched 
   | give up | after 30 minutes without a new byte |
   | kept after a kill or a loss of power | the `.part` file minus its last 256 MiB or 30 s, which may not have reached the drive |
 
-  <details><summary>Drafters and the self-check's model</summary>
+  <details><summary>Drafters</summary>
 
-  A drafter (and the self-check's 0.8B) waits out an outage only once a byte of it came since the
-  start. A part of it from an earlier start alone does not hold the model back when the network is
-  gone.
+  A drafter waits out an outage only once a byte of it came since the start. A part of it from an
+  earlier start alone does not hold the model back when the network is gone.
 
   </details>
 
@@ -170,6 +169,14 @@ What is left out is decided from the devices and the model, and the log says how
 | `--mmproj <FILE>` | The projector the model reads images through: the `mmproj` GGUF of its image tower. Images come in requests as data URLs; remote URLs are not fetched. | none: images are refused |
 | `--mmproj-weights <ram\|vram>` | Where the projector's weights stay between images: `ram` (page-locked inside `--ram`, uploaded block by block for every new image) or `vram` (about 0.9 GiB that the context gives up). Only with `--mmproj`. | `ram` |
 | `--image-max-tokens <ROWS>` | The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096). Only with `--mmproj`. | `4096`, as llama.cpp |
+
+## LoRA adapters
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--lora <FILE>` | LoRA adapters in llama.cpp's GGUF format (`convert_lora_to_gguf.py`), separated by commas or given by repeating the option; each starts with scale 1. `general.architecture` must be the model's. Adapters apply to dense matrices (attention, recurrent and stream-mixer projections, shared experts, the output head and the token embedding) as a runtime low-rank delta, so their scales change without a reload; a request selects adapters and scales with its `lora` field ([api.md](api.md#chat-and-completions)), and `/lora-adapters` lists them and changes their global scales ([api.md](api.md#other-routes)); those global scales reset on a reload. The embedding adapter also applies to a tied output head, as merged weights would. A request never shares prompt-cache state with another adapter configuration. Refused by name: aLoRA files (`adapter.alora.*`), routed experts (`*_exps.weight`) and their router (`ffn_gate_inp.weight`), the MTP block, the convolution taps, the n-gram table, and non-matrix tensors. | none |
+| `--lora-scaled <FILE:SCALE>` | The same, each as `FILE:SCALE`, with several separated by commas or by repeating the option; a negative scale is allowed. | none |
+| `--lora-init-without-apply` | Loads the adapters with scale 0, without applying them until a request or `/lora-adapters` sets a scale. | off |
 
 ## Prompts
 
@@ -270,7 +277,7 @@ the command line only.
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--models-dir`, `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
-| `--self-check-models <LIST>` | Directories (and what is below them) and model files to find the models in, separated by commas; the models directory is searched besides them, and a missing 0.8B is fetched into it. Only with `--self-check`. | the current directory |
+| `--self-check-models <LIST>` | Directories (and what is below them) and model files to find the models in, separated by commas; the models directory is searched besides them. Only with `--self-check`. | the current directory |
 | `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
 
 ## Setup

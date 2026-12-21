@@ -77,6 +77,7 @@ const MODULES: &[(&str, &str)] = &[
     ("tower.cu", "tower.fatbin"),
     ("sampler.cu", "sampler.fatbin"),
     ("dflash.cu", "dflash.fatbin"),
+    ("lora.cu", "lora.fatbin"),
 ];
 
 fn main() {

@@ -614,6 +614,31 @@ pub const OPTIONS: &[Opt] = &[
          day old, and still reads what the drive has [default: no limit]",
     ),
     Opt::model(
+        "--lora",
+        "<FILE>",
+        "A LoRA adapter in llama.cpp's GGUF format (general.type = adapter, \
+         adapter.type = lora, tensors named after the model's with .lora_a and .lora_b). \
+         May be given several times or as a comma-separated list; each adapter starts with \
+         scale 1 and can be scaled per request in the lora field or changed at \
+         /lora-adapters [default: none]",
+    )
+    .repeats()
+    .heading("LoRA adapters."),
+    Opt::model(
+        "--lora-scaled",
+        "<FILE:SCALE>",
+        "A LoRA adapter with its starting scale, as FILE:SCALE; several separated by commas \
+         or given by repeating the option [default: none]",
+    )
+    .repeats(),
+    Opt::model(
+        "--lora-init-without-apply",
+        "",
+        "Load the LoRA adapters with scale 0, without applying them until a request or \
+         /lora-adapters sets a scale [default: off]",
+    )
+    .switch(None),
+    Opt::model(
         "--drafters",
         "<LIST>",
         "The model drafters that take part, by their kind: mtp (the model's MTP block, from \
@@ -1515,6 +1540,37 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 Some(size.ok_or_else(|| invalid("--cache-write-budget", value, expected))?);
         }
         "--drafters" => load.drafters = Some(drafters(value)?),
+        "--lora" => {
+            for item in value.split(',').map(str::trim) {
+                if item.is_empty() {
+                    return Err(invalid("--lora", value, "adapter files separated by commas"));
+                }
+                load.loras.push(plan::LoraOption { path: PathBuf::from(item), scale: 1.0 });
+            }
+        }
+        "--lora-scaled" => {
+            let expected = "FILE:SCALE, with several separated by commas";
+            for item in value.split(',').map(str::trim) {
+                let (path, scale) = item
+                    .rsplit_once(':')
+                    .ok_or_else(|| invalid("--lora-scaled", value, expected))?;
+                if path.is_empty() {
+                    return Err(invalid("--lora-scaled", value, expected));
+                }
+                let scale: f32 = number("--lora-scaled", scale, expected)?;
+                if !scale.is_finite() {
+                    return Err(invalid("--lora-scaled", value, expected));
+                }
+                load.loras.push(plan::LoraOption { path: PathBuf::from(path), scale });
+            }
+        }
+        "--lora-init-without-apply" => {
+            load.lora_init_without_apply = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(invalid("--lora-init-without-apply", value, "true or false")),
+            };
+        }
         "--window" => {
             let expected = "a number of rows, at least 2";
             let rows: u32 = number("--window", value, expected)?;
@@ -1693,6 +1749,62 @@ mod tests {
         // Every option that says "default" says it in the form the reader takes.
         for opt in OPTIONS.iter().filter(|opt| opt.help.contains("[default:")) {
             assert!(opt.stated_default().is_some_and(|text| !text.is_empty()), "{}", opt.flag);
+        }
+    }
+
+    #[test]
+    fn lora_options_take_files_scales_and_whether_to_apply_at_start() {
+        let mut model = ModelOptions::default();
+        assert!(model.load.loras.is_empty() && !model.load.lora_init_without_apply);
+        set(&mut model, "--lora", "a.gguf").unwrap();
+        assert_eq!(
+            model.load.loras,
+            vec![plan::LoraOption { path: PathBuf::from("a.gguf"), scale: 1.0 }]
+        );
+        set(&mut model, "--lora", "b.gguf, /models/c.gguf").unwrap();
+        assert_eq!(
+            model.load.loras,
+            vec![
+                plan::LoraOption { path: PathBuf::from("a.gguf"), scale: 1.0 },
+                plan::LoraOption { path: PathBuf::from("b.gguf"), scale: 1.0 },
+                plan::LoraOption { path: PathBuf::from("/models/c.gguf"), scale: 1.0 },
+            ]
+        );
+        set(&mut model, "--lora-scaled", "d.gguf:0.5").unwrap();
+        set(&mut model, "--lora-scaled", "e.gguf:2, f.gguf:-0.25").unwrap();
+        assert_eq!(
+            &model.load.loras[3..],
+            &[
+                plan::LoraOption { path: PathBuf::from("d.gguf"), scale: 0.5 },
+                plan::LoraOption { path: PathBuf::from("e.gguf"), scale: 2.0 },
+                plan::LoraOption { path: PathBuf::from("f.gguf"), scale: -0.25 },
+            ]
+        );
+        // A path with a colon in it is not split at the first colon.
+        set(&mut model, "--lora-scaled", "dir:name.gguf:0.75").unwrap();
+        assert_eq!(
+            model.load.loras.last().unwrap(),
+            &plan::LoraOption { path: PathBuf::from("dir:name.gguf"), scale: 0.75 }
+        );
+        set(&mut model, "--lora-init-without-apply", "true").unwrap();
+        assert!(model.load.lora_init_without_apply);
+        set(&mut model, "--lora-init-without-apply", "false").unwrap();
+        assert!(!model.load.lora_init_without_apply);
+
+        for (flag, value, words) in [
+            ("--lora", ",", "adapter files separated by commas"),
+            ("--lora", "a.gguf,", "adapter files separated by commas"),
+            ("--lora-scaled", "a.gguf", "FILE:SCALE"),
+            ("--lora-scaled", ":1", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:abc", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:inf", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:NaN", "FILE:SCALE"),
+            ("--lora-init-without-apply", "yes", "true or false"),
+        ] {
+            let error = set(&mut ModelOptions::default(), flag, value).unwrap_err();
+            assert_eq!(error.flag, flag, "{flag} {value}");
+            assert!(error.expected.contains(words), "{flag} {value}: {}", error.expected);
         }
     }
 

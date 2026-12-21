@@ -7,8 +7,8 @@
 //! quantization of the 27B that fits one card, such as
 //! `Qwen3.8-27B-UD-IQ2_XXS-with-draft-block.gguf`, and for the tests on both
 //! cards `ARES_TEST_QWEN38_27B`, the Q4_K_S file; `ARES_TEST_DFLASH_27B` is the
-//! 27B's DFlash2 file. The test of a model without an MTP block needs
-//! `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B). `ARES_TEST_PORT` is the port the
+//! 27B's DFlash2 file. The test of a model without an MTP block uses the
+//! synthetic `qwen35` model. `ARES_TEST_PORT` is the port the
 //! servers listen on, one after the other (default 18960).
 //!
 //! ```sh
@@ -19,16 +19,16 @@
 
 use std::path::PathBuf;
 
-use common::model_file;
 use common::process::{Client, ENGLISH, GERMAN, serve};
 use common::socket::streamed_text;
+use common::{ModelPath, content_model_file, model_file};
 use serde_json::{Value, json};
 
 mod common;
 
-/// The 0.8B, which has no MTP block.
-fn model() -> Option<PathBuf> {
-    model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file")
+/// The synthetic small qwen35 model without an MTP block.
+fn model() -> Option<ModelPath> {
+    content_model_file()
 }
 
 /// The port of every server: one runs at a time.
@@ -232,6 +232,7 @@ fn a_server_with_no_drafters_never_drafts_and_one_with_the_mtp_block_does() {
 #[test]
 fn a_model_with_no_mtp_block_is_served_with_no_speculation_at_all() {
     let Some(model) = model() else { return };
+    let real = model.is_real();
     let repeat = "Write the sentence 'The quick brown fox jumps over the lazy dog.' ten times.";
     let mut server = serve(&model, port(), &["--parallel", "1"]);
     assert!(
@@ -243,7 +244,11 @@ fn a_model_with_no_mtp_block_is_served_with_no_speculation_at_all() {
         server.logged()
     );
     let (_, text, drafted) = reply_tokens(&server, repeat, true);
-    assert!(text.contains("quick brown fox"), "{text}");
+    if real {
+        assert!(text.contains("quick brown fox"), "{text}");
+    } else {
+        assert!(!text.is_empty(), "{text}");
+    }
     assert_eq!(drafted, Some(0));
     assert_eq!(server.metric("drafts_proposed_total"), 0);
     server.stop();

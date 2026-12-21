@@ -510,6 +510,7 @@ impl<B: MixtureGpu> Part<B> {
                 at: router,
                 layout: ares_gpu::WeightLayout::File,
                 range: w.router_range,
+                lora: crate::pipeline::weights::NO_LORA,
             };
             self.wide_float(stream, &router, m, self.at(s.logits), rows)?;
             if let Some((chunk, row0, chunk_rows)) = self.pass_record() {
@@ -538,7 +539,8 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.mark(stream, Phase::Experts)?;
             if let Some(shared) = &w.shared {
-                self.product(stream, &shared.inp, m, self.at(s.s), rows)?;
+                let src = self.act_f32(m, self.n, rows);
+                self.product(stream, &shared.inp, m, src, self.at(s.s), rows)?;
                 self.shared(stream, shared, m, rows)?;
                 self.q4.mixer.gate_scale(
                     stream,

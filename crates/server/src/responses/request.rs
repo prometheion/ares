@@ -40,6 +40,7 @@ const SERVED: &[&str] = &[
     "return_progress",
     "sse_ping_interval",
     "timings_per_token",
+    "lora",
 ];
 
 /// Bookkeeping of the client or of OpenAI's service that is a string:
@@ -132,7 +133,7 @@ pub(crate) fn to_chat(body: &Json, purpose: Purpose) -> Result<(Json, Echo), Api
     // `thinking_token_budget` is vLLM's member of this route, read there too.
     // `return_progress`, `sse_ping_interval` and `timings_per_token` are
     // llama.cpp's members of this route, as of the chat route.
-    let passed = ["model", "temperature", "top_p", "priority", "thinking_token_budget"];
+    let passed = ["model", "temperature", "top_p", "priority", "thinking_token_budget", "lora"];
     let llama = ["return_progress", "sse_ping_interval", "timings_per_token"];
     for name in passed.into_iter().chain(llama) {
         if let Some(value) = fields.get(name) {

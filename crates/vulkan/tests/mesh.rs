@@ -100,12 +100,21 @@ fn device_sets(gpus: &[Device]) -> Vec<(&'static str, Vec<Device>)> {
 /// left.
 fn routes_that_work(devices: &[Device]) -> Vec<Route> {
     let mut working = Vec::new();
+    // A device that takes no host pages (AMD's drivers, or any device under
+    // `ARES_TEST_VULKAN_HOST_PAGES=allocated`, #438) has no host route.
+    let refuses = devices.iter().any(|d| !d.imports_host_pages());
     for route in [Route::Peer, Route::Host, Route::Staged] {
         match Mesh::with_route(devices, 4096, route) {
-            Ok(_) => working.push(route),
+            Ok(_) => {
+                assert!(!(refuses && route == Route::Host), "the host route needs host pages");
+                working.push(route)
+            }
             Err(error) => {
                 eprintln!("  {route:?} does not work on these devices: {error}");
-                assert_eq!(route, Route::Peer, "the {route:?} route must work: {error}");
+                assert!(
+                    route == Route::Peer || (route == Route::Host && refuses),
+                    "the {route:?} route must work: {error}"
+                );
             }
         }
     }
@@ -126,6 +135,13 @@ fn a_mesh_takes_the_best_route_that_works_and_says_why_it_did_not_take_the_other
     // first route in the order Peer, Host, Staged that works.
     assert!(working.contains(&Route::Staged));
     assert_eq!(mesh.route(), working[0]);
+    // Where a device takes no host pages the mesh does not take the host route and says why.
+    if let Some(refuses) = gpus.iter().find(|d| !d.imports_host_pages()) {
+        assert_ne!(mesh.route(), Route::Host);
+        let said = mesh.rejected().iter().find(|(route, _)| *route == Route::Host);
+        let said = said.expect("the host route is rejected").1.as_str();
+        assert!(said.contains(&refuses.host_rule().to_string()), "{said}");
+    }
     // What it did not take it rejected with a reason, and a rejected route is
     // refused when asked for, as an unsupported device and not as a mistake.
     for route in [Route::Peer, Route::Host] {
@@ -512,6 +528,14 @@ fn a_shared_timeline_orders_work_between_devices() {
     let streams: Vec<Stream> = gpus.iter().map(|d| Stream::new(d).unwrap()).collect();
     streams[0].link(&streams[1]);
     const N: usize = 1 << 20;
+    if let Some(refuses) = gpus.iter().find(|d| !d.imports_host_pages()) {
+        eprintln!(
+            "skipped the host pages: {} takes none ({})",
+            refuses.info().name,
+            refuses.host_rule()
+        );
+        return;
+    }
     let kernels: Vec<Kernels> = gpus.iter().map(|d| Kernels::load(d).unwrap()).collect();
     // Both devices import the same host pages. One device accumulates for a
     // while, copies its result into the pages and sets the counter; the other

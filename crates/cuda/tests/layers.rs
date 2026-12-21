@@ -614,6 +614,7 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                             (rows * heads) as u32,
                             width as u32,
                             1e-6,
+                            None,
                         )
                         .unwrap();
                 }
@@ -648,6 +649,7 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                     1,
                     96,
                     1e-6,
+                    None,
                 )
             }
             .is_err()

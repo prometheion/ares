@@ -345,6 +345,13 @@ pub(crate) struct Physical {
     pub(crate) full_subgroups: bool,
     /// What the device can share with other devices and with host memory.
     pub(crate) sharing: Sharing,
+    /// How the device takes memory the host uses too ([`host_rule`], #438).
+    pub(crate) host_rule: HostRule,
+    /// Whether the driver can import host pages at all (`VK_EXT_external_memory_host`), whatever
+    /// the rule says of whether it should.
+    pub(crate) can_import_host: bool,
+    /// `maxMemoryAllocationCount`: the most allocations the device has live at once.
+    pub(crate) max_allocations: u32,
 }
 
 impl Physical {
@@ -354,6 +361,91 @@ impl Physical {
     pub(crate) fn tiles_require_32(&self) -> bool {
         !(self.info.subgroup_size == 32 && self.width_fixed)
     }
+}
+
+/// How a device takes memory that the host reads and writes too: the engine's RAM tier of
+/// experts, and K and V beyond VRAM (#438).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRule {
+    /// The host's own pages are imported in place (`VK_EXT_external_memory_host`): no copy,
+    /// and the device reads what the host maps.
+    Import,
+    /// Only memory the driver allocates, which the host maps. The host's own pages are
+    /// refused by name.
+    Allocate(AllocateWhy),
+}
+
+/// Why a device takes only memory the driver allocates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocateWhy {
+    /// AMD's drivers (the `VkDriverId`): amdgpu faults every page of every imported allocation
+    /// in again at each submission, so a step takes seconds once gigabytes are imported (#438).
+    AmdDriver(i32),
+    /// The driver has no `VK_EXT_external_memory_host`, so it cannot import at all.
+    NoImport,
+    /// The test switch `ARES_TEST_VULKAN_HOST_PAGES=allocated`.
+    TestSwitch,
+}
+
+impl std::fmt::Display for HostRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostRule::Import => f.write_str("host pages are imported in place"),
+            HostRule::Allocate(AllocateWhy::AmdDriver(id)) => write!(
+                f,
+                "AMD's driver (driver id {id}) faults imported host pages in again at every \
+                 submission"
+            ),
+            HostRule::Allocate(AllocateWhy::NoImport) => {
+                f.write_str("the driver has no VK_EXT_external_memory_host")
+            }
+            HostRule::Allocate(AllocateWhy::TestSwitch) => {
+                f.write_str("ARES_TEST_VULKAN_HOST_PAGES=allocated")
+            }
+        }
+    }
+}
+
+/// `VkDriverId` of AMD's proprietary driver.
+const DRIVER_AMD_PROPRIETARY: i32 = 1;
+/// `VkDriverId` of AMDVLK.
+const DRIVER_AMD_OPEN_SOURCE: i32 = 2;
+/// `VkDriverId` of Mesa's RADV.
+const DRIVER_MESA_RADV: i32 = 3;
+
+/// Whether `driver_id` is one of AMD's drivers (the proprietary one, AMDVLK, RADV): all of them
+/// run on amdgpu, which treats imported host pages as userptr buffers and looks every page of
+/// each up again in every submission, and puts memory the driver allocates outside the
+/// kernel's process accounting (#438).
+pub(crate) fn is_amd_driver(driver_id: i32) -> bool {
+    matches!(driver_id, DRIVER_AMD_PROPRIETARY | DRIVER_AMD_OPEN_SOURCE | DRIVER_MESA_RADV)
+}
+
+/// How a device takes host memory: by its driver, and by the test switch
+/// (`ARES_TEST_VULKAN_HOST_PAGES`, read like `ARES_TEST_VULKAN_MAX_BUFFER`; any other value
+/// counts as unset). In this order:
+///
+/// 1. `allocated`: the driver's memory, on any device (the paths of an AMD card on another).
+/// 2. `imported`, where the device can import at all: imports, even on AMD's drivers (the
+///    comparison with the rule, and the benchmark of imports).
+/// 3. AMD's drivers: the driver's memory.
+/// 4. A driver without `VK_EXT_external_memory_host`: the driver's memory, as it cannot import.
+/// 5. Otherwise imports.
+pub(crate) fn host_rule(driver_id: i32, can_import: bool, switch: Option<&str>) -> HostRule {
+    let switch = switch.map(str::trim);
+    if switch == Some("allocated") {
+        return HostRule::Allocate(AllocateWhy::TestSwitch);
+    }
+    if switch == Some("imported") && can_import {
+        return HostRule::Import;
+    }
+    if is_amd_driver(driver_id) {
+        return HostRule::Allocate(AllocateWhy::AmdDriver(driver_id));
+    }
+    if !can_import {
+        return HostRule::Allocate(AllocateWhy::NoImport);
+    }
+    HostRule::Import
 }
 
 /// What a device can export and import, as the loader reports it (reading it
@@ -818,6 +910,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     );
     let device_heap = device_heap.unwrap_or(0);
     let family_index = family.unwrap_or(0);
+    let driver_id =
+        if props.api_version >= REQUIRED_API { v12_properties.driver_id.as_raw() } else { 0 };
     let info = DeviceInfo {
         ordinal: 0,
         name,
@@ -835,11 +929,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         }),
         uuid: id.device_uuid,
         luid: (id.device_luid_valid == vk::TRUE).then_some(id.device_luid),
-        driver_id: if props.api_version >= REQUIRED_API {
-            v12_properties.driver_id.as_raw()
-        } else {
-            0
-        },
+        driver_id,
         storage_16bit,
         subgroup_size: lanes,
         cooperative_matrix,
@@ -881,6 +971,13 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             .filter_map(|e| e.extension_name_as_c_str().ok())
             .map(|name| name.to_string_lossy().into_owned())
             .collect(),
+        host_rule: host_rule(
+            driver_id,
+            sharing.host_pointer,
+            std::env::var("ARES_TEST_VULKAN_HOST_PAGES").ok().as_deref(),
+        ),
+        max_allocations: props.limits.max_memory_allocation_count,
+        can_import_host: sharing.host_pointer,
         sharing,
         required_subgroup,
         width_fixed,
@@ -973,6 +1070,40 @@ mod tests {
         for unset in [None, Some(""), Some("4G"), Some("0")] {
             assert_eq!(test_max_buffer(unset), u64::MAX, "{unset:?}");
         }
+    }
+
+    #[test]
+    fn the_host_rule_is_the_drivers_and_the_switch_overrides_it() {
+        use AllocateWhy::*;
+        // AMD's three drivers take only memory the driver allocates, imports or not.
+        for id in [1, 2, 3] {
+            assert_eq!(host_rule(id, true, None), HostRule::Allocate(AmdDriver(id)), "{id}");
+        }
+        // NVIDIA's driver (4) imports.
+        assert_eq!(host_rule(4, true, None), HostRule::Import);
+        // The switch forces the driver's memory anywhere, and imports where they can be made.
+        assert_eq!(host_rule(4, true, Some("allocated")), HostRule::Allocate(TestSwitch));
+        assert_eq!(host_rule(3, true, Some("allocated")), HostRule::Allocate(TestSwitch));
+        assert_eq!(host_rule(3, true, Some("imported")), HostRule::Import);
+        // A device that cannot import cannot be made to.
+        assert_eq!(host_rule(3, false, Some("imported")), HostRule::Allocate(AmdDriver(3)));
+        assert_eq!(host_rule(4, false, Some("imported")), HostRule::Allocate(NoImport));
+        assert_eq!(host_rule(5, false, None), HostRule::Allocate(NoImport));
+        // Any other value is as unset.
+        for other in [Some("bogus"), Some(""), Some("ALLOCATED")] {
+            assert_eq!(host_rule(4, true, other), HostRule::Import, "{other:?}");
+            assert_eq!(host_rule(3, true, other), HostRule::Allocate(AmdDriver(3)), "{other:?}");
+        }
+        assert_eq!(host_rule(4, true, Some(" allocated\n")), HostRule::Allocate(TestSwitch));
+    }
+
+    #[test]
+    fn the_host_rule_names_its_reason() {
+        use AllocateWhy::*;
+        assert!(HostRule::Allocate(AmdDriver(3)).to_string().contains("driver id 3"));
+        assert!(HostRule::Allocate(NoImport).to_string().contains("VK_EXT_external_memory_host"));
+        assert!(HostRule::Allocate(TestSwitch).to_string().contains("ARES_TEST_VULKAN_HOST_PAGES"));
+        assert!(HostRule::Import.to_string().contains("imported in place"));
     }
 
     fn facts(own: u32, range: Option<(u32, u32)>) -> WidthFacts {

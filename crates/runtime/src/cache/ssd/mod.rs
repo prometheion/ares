@@ -522,6 +522,9 @@ struct Import {
     id: u64,
     /// Who the index says computes the pages.
     owner: Owner,
+    /// The root of the chain the run belongs to: the model's root, or a LoRA
+    /// configuration's root that the first page follows.
+    root: ChainHash,
     /// Each page's name, the name it follows and its number in the chain.
     pages: Vec<(ChainHash, ChainHash, u32)>,
     /// The page at whose end the checkpoint to bring back lies.
@@ -675,7 +678,7 @@ impl Cache {
                 .into_iter()
                 .find(|(hash, ..)| ssd.keeps(*hash) || store.contains(Kind::State, *hash))?
         };
-        ssd.want_alone(hash, parent, depth, owner)
+        ssd.want_alone(hash, parent, depth, self.root, owner)
     }
 }
 
@@ -1072,6 +1075,7 @@ impl Ssd {
         self.jobs.push_back(Import {
             id: self.next_job,
             owner,
+            root: chain.root(),
             pages,
             state,
             tail,
@@ -1101,6 +1105,7 @@ impl Ssd {
         hash: ChainHash,
         parent: ChainHash,
         depth: u32,
+        root: ChainHash,
         owner: Owner,
     ) -> Option<(ChainHash, Owner)> {
         if let Some(job) = self.jobs.iter().find(|job| job.alone && job.pages[0].0 == hash) {
@@ -1112,6 +1117,7 @@ impl Ssd {
         self.jobs.push_back(Import {
             id: self.next_job,
             owner,
+            root,
             pages: vec![(hash, parent, depth)],
             state: Some(0),
             tail: None,
@@ -1135,9 +1141,11 @@ impl Ssd {
     #[cfg(test)]
     pub(super) fn test_import(&mut self, pages: Vec<(ChainHash, ChainHash, u32)>) -> u64 {
         let id = self.next_job;
+        let root = pages.first().map_or(ChainHash::root(b""), |page| page.1);
         self.jobs.push_back(Import {
             id,
             owner: Owner(u64::MAX - id),
+            root,
             pages,
             state: None,
             tail: None,

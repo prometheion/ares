@@ -132,11 +132,13 @@ static __device__ __forceinline__ void ares_gated_norm_item(const float4* orow, 
 // written as `n_rows` rows of `n_heads * w` f16 values. One block per row; a
 // warp takes the heads `warp`, `warp + warps`, ... and keeps them in registers
 // between the row's largest magnitude and the write, so every value is loaded
-// once: `n_heads <= ARES_GATED_NORM_F16_HEADS * blockDim.x / 32`.
+// once: `n_heads <= ARES_GATED_NORM_F16_HEADS * blockDim.x / 32`. When `f32_out`
+// is not null, y is also written there in f32 (it may be `o`).
 extern "C" __global__ void __launch_bounds__(1024) ares_gated_norm_f16(const float* o, const float* z,
                                                                        const float* weight, __half* out,
                                                                        uint32_t n_rows, uint32_t n_heads, uint32_t w,
-                                                                       float eps, uint32_t gate_kind) {
+                                                                       float eps, uint32_t gate_kind,
+                                                                       float* f32_out) {
     __shared__ float partial[32];
     const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n_warps = blockDim.x >> 5;
     const uint32_t row = blockIdx.x;
@@ -173,6 +175,10 @@ extern "C" __global__ void __launch_bounds__(1024) ares_gated_norm_f16(const flo
                 const uint32_t c = lane + 32 * j;
                 if (c < chunks) {
                     ares_f16_act_store(dst, h * chunks + c, y[k][j], down);
+                    if (f32_out != nullptr) {
+                        reinterpret_cast<float4*>(f32_out + static_cast<size_t>(row) * n_in +
+                                                  static_cast<size_t>(h) * w)[c] = y[k][j];
+                    }
                 }
             }
         }

@@ -5,8 +5,9 @@
 // (row, head) item of `w` values (64, 128 or 256)
 //   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (0) or sigmoid (1)
 // and y quantized for the output projection into `q` in the layout of quantize_act.comp
-// over all items * w values, with the f32 values behind (layer_common.glsl). A cluster of
-// 32 invocations takes an item. Grid: ceil(items / 8) workgroups.
+// over all items * w values, with the f32 values behind (layer_common.glsl), and
+// into `f32_out` when it is not zero. A cluster of 32 invocations takes an item.
+// Grid: ceil(items / 8) workgroups.
 layout(local_size_x = 256) in;
 
 layout(push_constant, std430) uniform Push {
@@ -18,6 +19,7 @@ layout(push_constant, std430) uniform Push {
     uint w;
     float eps;
     uint gate_kind;
+    uint64_t f32_out;
 } pc;
 
 void main() {
@@ -35,5 +37,8 @@ void main() {
     [[unroll]] for (uint k = 0; k < 2; k++) {
         const uint c = lane + 32 * k;
         quant_chunk(y[k], c < chunks, item * chunks + c, pc.q, n_values);
+        if (pc.f32_out != 0 && c < chunks) {
+            LVec4(pc.f32_out).v[uint(item * chunks + c)] = y[k];
+        }
     }
 }
