@@ -1534,6 +1534,34 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// A prompt read layer by layer measures what the layers of each part take (`hand_over.rs`), per
+/// row, without a wait for experts: the numbers the choice of the hand-over from one part to the
+/// next rests on. Nothing is measured before a pass, and a tensor split (both devices on every
+/// layer, which hands nothing over) measures nothing.
+#[test]
+fn a_pass_measures_what_the_layers_of_each_part_take() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    for placement in placements() {
+        let (runtime, model) = start_passing(&path, placement, 16, 512, 16);
+        let before = model.pass_stage_costs().expect("the parts are open");
+        assert!(before.iter().all(|c| *c == (None, None)), "{placement:?}: measured before a pass");
+        let _ = ask(&runtime, 1, &prompt, 4);
+        let after = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!("STAGE {placement:?}: {after:?}");
+        for (part, (own, _)) in after.iter().enumerate() {
+            match placement {
+                Placement::Shared => assert_eq!(*own, None, "part {part} hands nothing over"),
+                _ => assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}"),
+            }
+        }
+    }
+}
+
 /// A prompt read layer by layer (a pass) with the K and V of the pages beyond the first in
 /// page-locked host memory (`blocks/far.rs`): every micro-batch's attention reads a copy of
 /// the layer's far slots in the pass's loan, which it brings up to date behind its own append

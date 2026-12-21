@@ -382,6 +382,11 @@ impl<B: MixtureGpu> Misses<B> {
         })
     }
 
+    /// What the layer found and waited for so far.
+    pub(super) fn stats(&self) -> WideStats {
+        self.stats
+    }
+
     /// Takes the next step of the layer that does not wait: reads the record when it has
     /// arrived, asks for a batch of misses, enqueues a round once its batch is in slots.
     /// `routed` says the part that routes has enqueued this layer (a record can only be

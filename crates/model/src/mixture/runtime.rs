@@ -60,6 +60,7 @@ use crate::qwen4exp::weights::{MtpWeights, Weights};
 use crate::qwen4exp::{Config, Error as FileError};
 
 mod device;
+mod hand_over;
 mod near;
 mod parts;
 mod pass;
@@ -70,6 +71,7 @@ use crate::pipeline::away::AwayReport;
 use crate::pipeline::meeting::Meeting;
 use ares_gpu::GpuDevice;
 use ares_gpu::{Cuda, Vulkan};
+pub(super) use hand_over::StageCost;
 pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
@@ -644,6 +646,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// reached its hold; `None` before the parts are open.
     pub fn layers_lag_at(&self) -> Option<bool> {
         Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Per part, in nanoseconds a row of a layer: what the layers of the passes read so far took
+    /// without their wait for experts, and what their rounds took after the route record, in
+    /// layers that missed experts (what the choice of the hand-over from one part to the next
+    /// rests on); `None` before the parts are open.
+    pub fn pass_stage_costs(&self) -> Option<Vec<(Option<f64>, Option<f64>)>> {
+        let costs = self.flow.get()?.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(costs.iter().map(|c| (c.own_per_row(), c.rounds_per_row())).collect())
     }
 
     /// Whether a device has VRAM of its expert slots lent now (for wide steps or a pass);

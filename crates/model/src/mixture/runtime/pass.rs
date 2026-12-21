@@ -23,7 +23,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ares_gpu::{Segment, StepRecord};
 use ares_runtime::{Logits, ModelError, SequenceFault, StepContext};
@@ -31,7 +31,7 @@ use ares_runtime::{Logits, ModelError, SequenceFault, StepContext};
 use super::super::feed::Feed;
 use super::super::flow::{Flow, Routing, Turn};
 use super::super::invalid;
-use super::super::misses::{Misses, SpanPicks};
+use super::super::misses::{Misses, SpanPicks, WideStats};
 use super::super::options::WorkerLag;
 use super::super::part::{
     MicroPlan, PASS_RING, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
@@ -487,6 +487,23 @@ impl<B: MixtureGpu> Flow<B> {
     /// The number of the pass that holds the loan now (0: none).
     pub(super) fn pass_generation(&self) -> u64 {
         self.pass.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |l| l.generation)
+    }
+
+    /// A layer of a pass's group of `rows` rows took `layer` on part `index`, and the part
+    /// found and waited for what `stats` says in it: the measurement the choice of the
+    /// hand-over rests on (`hand_over.rs`).
+    pub(super) fn observe_stage(
+        &self,
+        index: usize,
+        rows: u32,
+        layer: Duration,
+        stats: &WideStats,
+    ) {
+        let rounds = (stats.missing > 0).then(|| stats.compute_wait + stats.round_wait);
+        let mut costs = self.pass_stage.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cost) = costs.get_mut(index) {
+            cost.observe(rows, layer, stats.bring_wait, rounds);
+        }
     }
 
     /// Both devices on every layer: the picks of the pass numbered `generation` that the
@@ -1013,6 +1030,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             step.share.fetch_max(at, Ordering::Relaxed);
             while run.layer < n_layers {
                 let i = run.layer;
+                // A layer that this call runs from its first micro-batch to its experts' end
+                // is timed (one that a pause cut in two is not).
+                let layer_began = (run.next == group.micro.start).then(Instant::now);
                 // The rows of the n-gram table arrive while the layers before theirs compute.
                 if ngram_at == Some(i) && run.next == group.micro.start {
                     self.fetch_rows(&mut run)?;
@@ -1140,7 +1160,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     pools: step.pages,
                     replay: &self.inputs.replay,
                 };
-                pass_experts(
+                let found = pass_experts(
                     &mut self.part,
                     &self.flow,
                     self.index,
@@ -1152,6 +1172,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     &run.picks,
                 )?;
                 self.flow.pump()?;
+                if let Some(began) = layer_began
+                    && self.by_layers
+                {
+                    self.flow.observe_stage(self.index, group.rows, began.elapsed(), &found);
+                }
                 run.layer += 1;
                 run.next = group.micro.start;
             }
@@ -1415,7 +1440,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
 
 /// The routed experts of layer `layer` of `part` (the `index`-th) for all rows of a pass,
 /// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
-/// they are computed.
+/// they are computed. Returns what the layer found and waited for.
 #[allow(clippy::too_many_arguments)]
 fn pass_experts<B: MixtureGpu>(
     part: &mut Part<B>,
@@ -1427,7 +1452,7 @@ fn pass_experts<B: MixtureGpu>(
     rows: u32,
     routing: &Routing,
     picks: &Arc<SpanPicks<B>>,
-) -> Result<(), ModelError> {
+) -> Result<WideStats, ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
     if let Some(lag) = flow.worker_lag.filter(|_| relay) {
@@ -1450,7 +1475,9 @@ fn pass_experts<B: MixtureGpu>(
         )?
     };
     let mut turns = [Turn { part, index, env, routing, pass: true }];
-    flow.complete(layer, &mut turns, &mut [misses], "the experts of a layer of a pass were brought")
+    let mut layers = [misses];
+    flow.complete(layer, &mut turns, &mut layers, "the experts of a layer of a pass were brought")?;
+    Ok(layers[0].stats())
 }
 
 #[cfg(test)]
