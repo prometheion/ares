@@ -135,10 +135,10 @@ test names two), each with the switch unset and with `allocated`; load average a
 
 | suite | unset | `allocated` |
 | --- | --- | --- |
-| `ares-vulkan` `gpu` (36 tests, the new RSS, EFAULT and refusal tests among them) | 36 passed | 36 passed |
+| `ares-vulkan` `gpu` (36 tests, the new RSS, EFAULT and refusal tests among them; run again on the last tree) | 36 passed | 36 passed |
 | `ares-vulkan` `gpu`, two cards (the shared buffer, refusal, submission cost) | 3 passed | 3 passed |
 | `ares-vulkan` `attention` (12; one measures workgroups and is load-sensitive) | 12 passed (before the last changes of this branch) | 12 passed |
-| `ares-vulkan` `mesh` (9) | 9 passed | 9 passed before the host route was refused by name for every caller; see the end |
+| `ares-vulkan` `mesh` (9; the host route is refused by name under the switch) | 9 passed | 9 passed |
 | `ares-runtime` `expert_vulkan` (the tier, the far pool and the limit on the device) | 3 passed | 3 passed |
 | `ares-gpu` `backends`, with CUDA | 4 passed | 4 passed |
 | `ares-gpu` `mixture_traits`, with CUDA | 1 passed | 1 passed |
