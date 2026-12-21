@@ -1,0 +1,23 @@
+#version 450
+#include "tower_common.glsl"
+#include "trig.glsl"
+
+// (cos, sin) of `n` angles in radians, each at least 0 and below 2^24, as the f32 values the
+// rotation of the image tower turns by (`trig.glsl`, `tower_rotate_heads.comp`): the shared
+// function behind the rotation, launched on its own so that its accuracy is held to the host's
+// over the whole range of angles. One invocation per angle.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t angles;
+    uint64_t out_;
+    uint n;
+} pc;
+
+void main() {
+    const uint64_t i = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (i >= uint64_t(pc.n)) {
+        return;
+    }
+    LVec2(pc.out_ + 8 * i).v[0] = ares_cos_sin(ldf(pc.angles + 4 * i));
+}
