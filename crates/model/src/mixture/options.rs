@@ -83,8 +83,8 @@ pub enum InRam {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HandOver {
     /// Chosen for each pass by what it costs on this machine: what the parts' layers take, and
-    /// what they waited for their experts in the last pass read whole, which each group waits
-    /// for again. What the engine runs.
+    /// what they waited for their experts in the last pass read whole and in the last pass in
+    /// groups (each group brings them again). What the engine runs.
     #[default]
     Measured,
     /// Always group by group, or always whole: for the tests and measurements of either way.

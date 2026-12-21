@@ -650,11 +650,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
 
     /// Per part: the nanoseconds a row of a layer took in the passes read so far without the
     /// wait for experts, and the nanoseconds its first layer waited for experts in the last
-    /// pass read whole (what the choice of the hand-over from one part to the next rests on);
-    /// `None` before the parts are open.
-    pub fn pass_stage_costs(&self) -> Option<Vec<(Option<f64>, Option<f64>)>> {
+    /// pass read whole and in a group of the last pass in groups (what the choice of the
+    /// hand-over from one part to the next rests on); `None` before the parts are open.
+    pub fn pass_stage_costs(&self) -> Option<Vec<(Option<f64>, Option<f64>, Option<f64>)>> {
         let costs = self.flow.get()?.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some(costs.iter().map(|c| (c.own_per_row(), c.wait(0))).collect())
+        Some(costs.iter().map(|c| (c.own_per_row(), c.wait(0), c.group_wait(0))).collect())
     }
 
     /// How the last pass of several groups on a split by layers was handed over, and what decided

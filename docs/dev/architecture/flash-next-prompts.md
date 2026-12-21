@@ -254,22 +254,25 @@ every other request waiting for seconds.
   holds them and an exposed read where the drive must deliver them (`--ram` too small for the
   experts VRAM does not hold: 9 to 13 % slower than read whole, measured 2026-12-21). Each part
   keeps a decayed mean, per row of a layer, of what its layers took without their wait for experts,
-  and per layer the time it waited for experts with nothing else to run in the last pass that was
-  read whole (`StageCost`, measured in every pass; the wait is what the tiers and the drive cost as
-  they deliver now). A group waits as long again, so a group's stage is its compute plus the part's
-  summed waits, and `choose` times the pass both ways: each part's stage of all the rows one after
-  the other against the parts' stages of the groups as a pipeline. The pass goes in groups only
-  when that is shorter. What is not measured yet (the first pass) is read whole, as before the
-  hand-over; a pass in groups measures no wait of a whole pass, so the choice keeps resting on the
-  last pass read whole (one of a single group, or one that was not handed over). The log says the
-  choice and its numbers for every pass of two or more groups (`ModelOptions::hand_over` forces
-  either way for tests and measurements). The counters of parcels sent and released are kept per
-  hop (`Flow::pass_sent`, `pass_released`, `pass_stopped`), so a split over three or more devices
-  checks each link. A pause stops all devices: the waiting loops (`await_parcel`, `await_room`) and the
-  layer loop stop when another part paused (`Flow::pass_paused`); a part with a device before takes
-  every parcel already sent into its micro-batch's chunk buffer (until the sender says it has
-  stopped) and a part with a device after waits until that device has taken everything it sent, so
-  no parcel is left in a link for the steps between the pieces. Each device goes on where it
+  and per layer, as the last value (not a mean: the tiers change from pass to pass, the first pass
+  after a load is the coldest and the RAM tier is elastic), the time it waited for experts with
+  nothing else to run in the last pass read whole and in a group of the last pass in groups
+  (`StageCost`; the wait is what the tiers and the drive cost as they deliver now). A group waits as
+  the last pass in groups measured it, or, where a pass read whole came after, as long as that
+  whole pass (it brings the experts again). A group's stage is its compute plus the part's summed
+  waits, and `choose` times the pass both ways: each part's stage of all the rows one after the
+  other against the parts' stages of the groups as a pipeline. The pass goes in groups only when
+  that is shorter, so a RAM tier that shrinks turns the next pass to whole whichever way the last
+  pass went. What is not measured yet (the first pass) is read whole, as before the hand-over. The
+  log says the choice and its numbers for every pass of two or more groups
+  (`ModelOptions::hand_over` forces either way for tests and measurements). The counters of parcels
+  sent and released are kept per hop (`Flow::pass_sent`, `pass_released`, `pass_stopped`), so a
+  split over three or more devices checks each link. A pause stops all devices: the waiting loops
+  (`await_parcel`, `await_room`) and the layer loop stop when another part paused
+  (`Flow::pass_paused`); a part with a device before takes every parcel already sent into its
+  micro-batch's chunk buffer (until the sender says it has stopped) and a part with a device after
+  waits until that device has taken everything it sent, so no parcel is left in a link for the
+  steps between the pieces. Each device goes on where it
   stopped. Prompt progress counts what each part has seen done (`pass_share`): the layers of the
   parts before it for the micro-batches it has received, then its own groups, layers and
   micro-batches. The step's share keeps the largest count, so the device ahead, which may run a

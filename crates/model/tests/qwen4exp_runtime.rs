@@ -149,6 +149,24 @@ fn open_devices(placement: Placement) -> Vec<Device> {
     cards.into_iter().map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
 }
 
+thread_local! {
+    /// How the passes of the models this test thread opens are handed over from device to device
+    /// ([`handing_as`]).
+    static HANDING: std::cell::Cell<HandOver> = const { std::cell::Cell::new(HandOver::Groups) };
+}
+
+/// Sets how the passes of the models this thread opens are handed over until the guard drops: the
+/// tests of a pass on a split by layers run in groups and read whole.
+fn handing_as(handing: HandOver) -> impl Drop {
+    struct Restore(HandOver);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HANDING.set(self.0);
+        }
+    }
+    Restore(HANDING.replace(handing))
+}
+
 fn options(
     placement: Placement,
     n_layer: usize,
@@ -185,10 +203,10 @@ fn options(
         // Every expert has a slot: none is to be evicted between steps.
         reserve: Some(0),
         cpu_workers: Some(2),
-        // The tests of a pass are of the pass in groups, which the choice of the hand-over would
-        // not take for the first pass of a model: the tests of the choice itself ask for it
-        // ([`start_serving_handing`]).
-        hand_over: HandOver::Groups,
+        // The tests of a pass are of the pass in groups unless they say otherwise
+        // ([`handing_as`]): the choice of the hand-over would not take it for the first pass of
+        // a model. The tests of the choice itself ask for it ([`start_serving_handing`]).
+        hand_over: HANDING.get(),
         ..ModelOptions::default()
     }
 }
@@ -1598,9 +1616,12 @@ fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say()
         let costs = model.pass_stage_costs().expect("the parts are open");
         runtime.shutdown();
         assert_eq!((groups, why.as_str()), (want, "set by the options"));
-        // What a part waited for experts is measured in a pass read whole only: the groups of a
-        // pass handed over bring the experts again.
-        assert!(costs.iter().all(|c| c.0.is_some() && c.1.is_some() == !want), "{costs:?}");
+        // What a part waited for experts is kept for the pass read whole and for the groups of a
+        // pass handed over apart: the groups bring the experts again.
+        assert!(
+            costs.iter().all(|c| c.0.is_some() && c.1.is_some() == !want && c.2.is_some() == want),
+            "{costs:?}"
+        );
         assert_near_the_reference_after_drift(&format!("{handing:?}"), &path, &prompt, &passed);
     }
 }
@@ -1632,19 +1653,24 @@ fn a_pass_measures_what_the_layers_of_each_part_take() {
             measured,
         );
         let before = model.pass_stage_costs().expect("the parts are open");
-        assert!(before.iter().all(|c| *c == (None, None)), "{placement:?}: measured before a pass");
+        assert!(
+            before.iter().all(|c| *c == (None, None, None)),
+            "{placement:?}: measured before a pass"
+        );
         let _ = ask(&runtime, 1, &prompt, 4);
         let after = model.pass_stage_costs().expect("the parts are open");
         runtime.shutdown();
         eprintln!("STAGE {placement:?}: {after:?}");
-        for (part, (own, wait)) in after.iter().enumerate() {
+        for (part, (own, wait, group)) in after.iter().enumerate() {
             match placement {
                 Placement::Shared => {
                     assert_eq!((*own, *wait), (None, None), "part {part} hands nothing over");
+                    assert_eq!(*group, None, "part {part} hands nothing over");
                 }
                 _ => {
                     assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}");
                     assert!(wait.is_some(), "{placement:?}: part {part} read whole: {wait:?}");
+                    assert!(group.is_none(), "{placement:?}: part {part} read whole: {group:?}");
                 }
             }
         }
@@ -1658,8 +1684,7 @@ fn a_pass_measures_what_the_layers_of_each_part_take() {
 /// every page in VRAM does, in micro-batches of one chunk and of several, in every placement;
 /// asked again, the prompt comes from the cache and its last rows, a step of their own, read
 /// the far pool in place.
-#[test]
-fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
+fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy_as_set() {
     if !enabled() {
         return;
     }
@@ -1698,6 +1723,17 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
                 again,
             );
         }
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy_as_set();
     }
 }
 
@@ -2185,8 +2221,7 @@ fn a_prompt_with_an_image_read_layer_by_layer_gives_the_reference_answer() {
 /// before that prompt's: the pass pauses between two micro-batches when the engine is asked
 /// something, the new request's prompt runs, and the pass goes on where it stopped. Both
 /// answer as they do alone.
-#[test]
-fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt_as_set() {
     if !enabled() {
         return;
     }
@@ -2232,6 +2267,17 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
         assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_request_cuts_in_between_the_pieces_of_a_long_prompt_as_set();
     }
 }
 
@@ -2832,8 +2878,7 @@ fn start_passing(
 /// inside it, layer by layer as it goes past them, and is not cut there: a later prompt that
 /// shares the first part resumes from such a checkpoint and answers as the reference does, in
 /// every placement.
-#[test]
-fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
+fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it_as_set() {
     if !enabled() {
         return;
     }
@@ -2876,6 +2921,17 @@ fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
         assert!(saved.checkpoints_saved >= 2, "{placement:?}: no checkpoint inside the pass");
         assert!(counters.checkpoints_restored >= 1, "{placement:?}: nothing was restored");
         assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &later, &again);
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it_as_set();
     }
 }
 
@@ -2969,7 +3025,7 @@ fn start_serving_with_lag(
     config: RuntimeConfig,
     lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let handing = HandOver::Groups;
+    let handing = HANDING.get();
     start_serving_handing(
         path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
     )

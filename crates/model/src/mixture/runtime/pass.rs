@@ -406,20 +406,19 @@ impl<B: MixtureGpu> Flow<B> {
     }
 
     /// What the choice of the hand-over needs of each part: what its layers took in the passes
-    /// before, and what each waited for its experts in the last pass read whole. Or why
-    /// something is not measured.
+    /// before, and what each waited for its experts in the last pass read whole and in the last
+    /// pass in groups. Or why something is not measured.
     fn hand_over_parts(&self, feed: &Feed<B>) -> Result<Vec<PartLoad>, String> {
         let costs = self.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut parts = Vec::with_capacity(costs.len());
         for (index, cost) in costs.iter().enumerate() {
-            let mut waits = Vec::new();
-            for (local, layer) in feed.part_layers(index).enumerate() {
-                let Some(wait) = cost.wait(local) else {
-                    return Err(format!("layer {layer} has not run a pass read whole yet"));
-                };
-                waits.push(wait);
-            }
-            parts.push(PartLoad { own: cost.own_per_row(), waits });
+            let layers = feed.part_layers(index);
+            let first = layers.start;
+            parts.push(
+                cost.load(layers.len()).map_err(|at| {
+                    format!("layer {} has not run a pass read whole yet", first + at)
+                })?,
+            );
         }
         Ok(parts)
     }
