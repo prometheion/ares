@@ -66,14 +66,18 @@ pub fn round_activations(x: &[f32]) -> Vec<f32> {
     ares_quant::act::dequantized(x)
 }
 
-/// `x` as the device's products read it for the matrix `m`: a quantized matrix multiplies the
-/// 8-bit form ([`round_activations`]), a float matrix (BF16) the f16 form of the tile kernels.
-pub fn round_for(m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-    if m.ty().is_quantized() {
-        round_activations(x)
-    } else {
-        x.iter().map(|v| ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v))).collect()
+/// `x` times the matrix `m` as the device's products read their activations: in f16 for the
+/// matrices in the device layout (the types `ares_quant::layout` lays out) and the float
+/// matrices (BF16), in 8 bits ([`round_activations`]) for the other quantized types. The device
+/// layout's weights are f16 too (a value is `S * code + C` with S and C rounded to f16 first):
+/// its product is 1e-3 from this one, not exactly it.
+pub fn product_like_device(m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
+    if m.ty().is_quantized() && !ares_quant::layout::has_layout(m.ty(), m.cols()) {
+        return product(m, &round_activations(x));
     }
+    let f16: Vec<f32> =
+        x.iter().map(|v| ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v))).collect();
+    product(m, &f16)
 }
 
 /// Row `token` of a table of rows (the selector's), decoded.
@@ -539,7 +543,7 @@ pub struct Reference<'g> {
     pub c: Config,
     pub w: Weights<'g>,
     /// Whether the products round their activations as the device's weight
-    /// kernels do ([`round_for`]); exact f32 otherwise.
+    /// kernels do ([`product_like_device`]); exact f32 otherwise.
     pub rounds: bool,
     /// The layers a pass runs: all but in tests that compare a part of it.
     pub layers: usize,
@@ -559,7 +563,7 @@ impl<'g> Reference<'g> {
     }
 
     fn mul(&self, m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-        if self.rounds { product(m, &round_for(m, x)) } else { product(m, x) }
+        if self.rounds { product_like_device(m, x) } else { product(m, x) }
     }
 
     /// Stores the cells of rows whose taps are `taps` (rows of

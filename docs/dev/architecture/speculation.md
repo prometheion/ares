@@ -516,8 +516,13 @@ row's sequence.
   and a pass reads no cell before that.
 
 **Pass.** In the step that only drafts: the newest token's row and the mask token's row (decoded once
-at load) are uploaded with the pass's records. The layers run on the decode kernels (8 rows a
-sequence) with 8-bit activations like the model's own decode products; the head is the model's. The
+at load) are uploaded with the pass's records. The matrices of a type with a device layout
+(the K-quants, Q8_0 and the others of [kernels.md](kernels.md#the-device-layout)) are rearranged
+into it at load and multiplied with f16 activations: by the few-row kernels up to 16 rows (a window
+of a sequence, which reads the weights once) and above by the shapes with f32 sums, the same bits
+for a row in any batch. The matrices of the other types (the BF16 ones of Muse Glimmer's
+convolutions) stay as the file stores them, on the decode kernels with 8-bit activations. The
+head is the model's. The
 best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`.
 The best 16 are found in two stages: a block per chunk of 2048 columns of a row keeps its best 16
 (`ares_dflash_top_part`: each warp takes 256 columns in its lanes' registers), and a warp per row
@@ -528,8 +533,9 @@ with ties, infinities and chunk edges). The selector is one block per sequence, 
 table rows it needs. The drafts go into the step record's token array and the step's list at the
 window's place.
 
-**Memory**, on the drafter's device, in its ledger before the pool is sized: the weights as the kept
-file stores them; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
+**Memory**, on the drafter's device, in its ledger before the pool is sized: the weights in the device layout
+where their type has one (the file's bytes, rows rounded up to 16) and as the kept file stores
+them otherwise; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
 sequence slot); the scratch (the pass of every slot at once, the head's logits for 7 rows per slot and the
 candidates of the top's chunks, 8 bytes each, 16 per chunk of 2048 columns of a row, the fusion of the
 widest step). The plan counts all of it; a start that cannot fit is refused by the
@@ -541,11 +547,14 @@ drafts in one pass: the block of each window is its rows of the pass, one after 
 records name each window's slot, position and place in the list. Each row reads only its own
 sequence's cells and its own block, so a window drafts in a pass of four what it drafts alone
 (`several_sequences_in_one_pass_draft_what_each_drafts_alone`): its hidden rows to the bit while the
-pass has at most 8 rows, whose products run on the decode kernels as a window's alone do. A wider
-pass multiplies on the tile kernels, whose sums run in another order; a difference below a float's
-last bit can turn an activation's rounding to 8 bits and move the next product by one step of them.
-With four windows of three rows, three windows were 1e-6 apart and the fourth 4.3e-3 at the most,
-all with the same drafts; the test asks for a percent there, as of the device against the reference.
+pass has at most 8 rows, whose products run on kernels that give a row the same bits in any batch.
+A wider pass of the matrices in the file's layout (the BF16 ones) multiplies on the tile kernels,
+whose sums run in another order; a difference below a float's last bit can turn an activation's
+rounding to 8 bits and move the next product by one step of them. With four windows of three rows,
+three windows were 1e-6 apart and the fourth 4.3e-3 at the most, all with the same drafts; the test
+asks for a percent there, as of the device against the reference. The matrices in the device layout
+are the same bits in every batch (the products take the shapes with f32 sums: 0 apart in the test's
+two and four sequences).
 On both cards the 35B's drafts gained 18 % at one request, 13 % at two and nothing at four, and
 Flash-Next's 71 %, 26 % and 6 %
 ([measured](../experiments/speculation.md#dflash-for-several-sequences-at-once-measured-2026-12-16)).
@@ -601,13 +610,20 @@ The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::tree
 - Sampled drafts: the walk is greedy; the target's sampled picks verify them as any drafts.
 
 **Held to the CPU reference** (`tests/dflash.rs`). With the reference's activations rounded as the
-weight kernels round them: queries, keys and values equal to 3e-5, attention to 4e-4 (the ring is
-f16), the feed-forward input to 2e-3, and after five layers the hidden states to 1.4 % (27B) and 3 %
-(Flash-Next). Every draft of a pass is the reference's, and 14 to 16 of the 16 candidates per
-position are shared. Muse Glimmer's drafter (a block of 16; Q4_K matrices and BF16 convolution
-projections) is held the same way: the reference rounds the activations of a float matrix to f16
-as the tile kernels read them (`reference::round_for`), layer 0 is within 5e-4 and the hidden
-states after five layers 3 % (`ARES_TEST_DFLASH_GLIMMER`).
+weight kernels round them (`reference::product_like_device`): for the BF16 drafter (Flash-Next)
+queries, keys and values equal to 3e-5, attention to 4e-4 (the ring is f16), the feed-forward
+input to 2e-3, and after five layers the hidden states to 0.2 %. The K-quant matrices of the other
+drafters are in the device layout, whose weights are f16 with the scale and minimum of a group
+rounded to f16 first, so a product is 1e-3 from the reference's (the f16 activations are
+rounded the same): queries, keys and values within 1e-3, attention within 2e-3 (27B and Muse
+Glimmer) and 3.3e-3 (the 35B's, whose softmax is sharper), the hidden states after five layers
+0.4 % (27B), 0.5 % (Muse Glimmer) and 1.1 % (35B); the 8-bit activations of the decode kernels
+they replace left 1.4 %, 3.1 % and 1.7 %, because rounding to 8 bits is the coarser one. Every
+draft of a pass is the reference's, and 15 to 16 of the 16 candidates per position are shared.
+Muse Glimmer's drafter (a block of 16; Q4_K matrices and BF16 convolution projections) is held
+the same way: the reference rounds the activations of a float matrix to f16 as the tile kernels
+read them, layer 0 is within 1e-3 and the hidden states after five layers 0.5 %
+(`ARES_TEST_DFLASH_GLIMMER`).
 
 ### On a device of its own
 

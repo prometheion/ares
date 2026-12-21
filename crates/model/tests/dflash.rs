@@ -276,7 +276,8 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
         head_rows: HEAD as u32,
         trees: true,
     };
-    let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask.clone()).unwrap();
+    let mut drafter =
+        Drafter::open(&c, &w, device, &kernels, &mut ledger, setup, mask.clone()).unwrap();
     for (from, rows) in [(0, PROMPT), (PROMPT, WINDOW)] {
         let step: Vec<(u32, u32)> = (from..from + rows).map(|p| (0, p as u32)).collect();
         drafter.begin_step(&stream, &step).unwrap();
@@ -502,12 +503,12 @@ fn layer_zero(
     rows: (&[f32], &[f32]),
     drafter: &Drafter,
 ) {
-    use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_for};
+    use ares_model::dflash::reference::{conv, product, product_like_device, rms_norm, rope};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
     let lw = &w.layers[0];
     let rounds = w.layers[0].q.ty().is_quantized();
     let mul = |m, x: &[f32]| {
-        if rounds { product(m, &round_for(m, x)) } else { product(m, x) }
+        if rounds { product_like_device(m, x) } else { product(m, x) }
     };
     let mut x = rows.0.to_vec();
     for _ in 1..b {
@@ -529,7 +530,13 @@ fn layer_zero(
         rope(&mut k[r * kv..(r + 1) * kv], hd, position + r as u32, c.rope_base);
     }
     let (scratch, ..) = drafter.lattice();
+    // The device layout's weights are f16 with their scale and minimum rounded to f16 first
+    // (`S * code + C`): a product is 1e-3 from the one the reference makes, twice what the
+    // 8-bit products of the file's layout were, and the softmax carries it into the attention.
+    let slack =
+        if ares_cuda::Kernels::has_device_layout(lw.q.ty(), c.n_embd as u32) { 2.5 } else { 1.0 };
     let report = |name: &str, want: &[f32], most: f32| {
+        let most = most * slack;
         let at = drafter.pass_buffer(name).unwrap();
         let got = read_f32(scratch, at, want.len());
         let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
@@ -607,7 +614,7 @@ fn drafts_of(
         DrafterSetup { max_slots: n as u32, max_rows: 256, window_rows: 4, head_rows, trees: true };
     let mut rng = Normal(0x0dd5_eed5);
     let mask = rng.vec(d, 0.02);
-    let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask).unwrap();
+    let mut drafter = Drafter::open(&c, &w, device, &kernels, &mut ledger, setup, mask).unwrap();
     // A head of Q8_0 rows, one per token of the vocabulary.
     let values = rng.vec(head_rows as usize * d, 4.0 / (d as f32).sqrt());
     let ty = ares_core::GgmlType::Q8_0;

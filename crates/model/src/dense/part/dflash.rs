@@ -36,6 +36,7 @@ pub(super) fn open<B: Gpu>(
     opts: &Options,
     index: usize,
     device: &B::Device,
+    kernels: &B::Kernels,
     ledger: &mut Ledger,
     max_slots: u32,
 ) -> Result<Option<Drafter<B>>, ModelError> {
@@ -52,7 +53,7 @@ pub(super) fn open<B: Gpu>(
         trees: opts.trees,
     };
     let (n_embd, n_layer, n_vocab) = (c.n_embd, c.n_layer(), c.n_vocab);
-    Ok(Some(file.open_drafter(n_embd, n_layer, n_vocab, device, ledger, setup, mask_row)?))
+    Ok(Some(file.open_drafter(n_embd, n_layer, n_vocab, device, kernels, ledger, setup, mask_row)?))
 }
 
 /// The row of `token` of the model's embedding table as f32, from the file.

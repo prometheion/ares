@@ -70,13 +70,28 @@ impl<B: MixtureGpu> Part<B> {
         };
         let n = self.n as usize;
         self.dflash = match away {
-            None => Hooks::new(Some(
-                file.open_drafter(n, n_layer, n_vocab, device, ledger, setup, mask_row)?,
-            )),
+            None => Hooks::new(Some(file.open_drafter(
+                n,
+                n_layer,
+                n_vocab,
+                device,
+                &self.kernels,
+                ledger,
+                setup,
+                mask_row,
+            )?)),
             Some((mut away, head)) => {
                 let (on, books) = (away.device.clone(), &mut away.ledger);
-                let drafter =
-                    file.open_drafter(n, n_layer, n_vocab, &on, books, setup, mask_row)?;
+                let drafter = file.open_drafter(
+                    n,
+                    n_layer,
+                    n_vocab,
+                    &on,
+                    &away.kernels,
+                    books,
+                    setup,
+                    mask_row,
+                )?;
                 // A step of up to `MAX_BATCH` rows may run as recorded graphs
                 // (`Part::records_layers`): its taps wait for the end of the step.
                 Hooks::away(drafter, away, head, device, ledger, ares_gpu::MAX_BATCH)?
