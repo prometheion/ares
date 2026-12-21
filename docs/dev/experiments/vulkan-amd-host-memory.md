@@ -155,13 +155,15 @@ refused where one takes no host pages (the refusal is the test above).
 ## Found beside it
 
 - The step record (the one pinned buffer that every device thread reads) was left out of the
-  import on a device whose rule is "the driver's memory", so a dense model over several AMD cards
-  would have failed in its first step. It is now `PinnedBuffer::shared`, an import into each
-  device that can import (`Device::can_import_host`). (The first version of this fix made every
-  `PinnedBuffer::new` such an import where several devices are open, which put the model's
-  buffers of the expert store, the boards and the rest into every AMD card's list of imports,
-  the cost this change removes; the review caught it and `PinnedBuffer::new` is the device's own
-  memory again on such a device.) The refusal by rule stays for `HostRegistration`, the caller's
+  import on a device whose rule is "the driver's memory", so a model over several devices of which
+  one is AMD's would have failed in its first step. (A mixture's RAM tier is refused over such
+  devices; dense models are not built over several Vulkan devices; but a process with several
+  devices open shares the record all the same.) It is now `PinnedBuffer::shared`, an import into
+  each device that can import (`Device::can_import_host`). The first version of this fix made
+  every `PinnedBuffer::new` such an import where several devices are open, which put the model's
+  buffers of the expert store, the boards and the rest into every AMD card's list of imports, the
+  cost this change removes; the review caught it, and `PinnedBuffer::new` is the device's own
+  memory again on such a device. The refusal by rule stays for `HostRegistration`, the caller's
   own pages. The mesh's host route is refused by name for a device that takes no host pages,
   whoever asks for the route (the mesh tests caught that `Mesh::with_route` took it through the
   shared ring).

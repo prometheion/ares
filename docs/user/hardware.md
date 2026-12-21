@@ -225,7 +225,7 @@ mixture (every model with experts, as the Qwen4 35B-A3B) keeps a RAM tier, and t
 read each other's driver memory, so on AMD's drivers it runs on one card: with no `--split` and no
 `--devices` the load takes the main card by itself and says so in the log; `--split single` or
 `--devices` with one card ask for it, and `--devices` with several cards, or a split over them,
-are refused at the load by name. A dense model runs over several AMD cards as before.
+are refused at the load by name.
 
 A Vulkan driver names the largest buffer it makes (`maxBufferSize`: 4 GiB on AMD's RADV and
 Intel's ANV). The engine keeps every buffer under it: the weights, the K and V, and a mixture's
