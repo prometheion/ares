@@ -16,40 +16,89 @@ unless a line says the 35B's (the same blocks with another output width).
 
 `tests/qwen3vl_device.rs`, on images of the test's own making (llama.cpp's dumps and the Pillow
 images of the CUDA tower's checks are not on this machine): 128 x 96 and 256 x 192 pixels against
-the exact reference (the CPU pass in `f64`), and all four sizes up to 1024 x 1024 (1024 rows)
-against the CUDA tower of the same card. The tolerance for the exact rows is the CUDA tower's: the
+the exact reference (the CPU pass in `f64`), and all sizes up to 2048 x 2048 (4096 rows, 16384
+patches, eight launches of the attention; `ARES_TEST_QWEN3VL_MAX_ROWS=4096`) against the CUDA
+tower of the same card. The CUDA tower's rows of each image are kept in
+`ARES_TEST_QWEN3VL_ROWS` (`<case>.cuda.f32`), so that a machine without CUDA, an AMD or an Intel
+card, holds its Vulkan rows to them as well if the directory is copied there; without them or a
+CUDA twin the large images are checked for finite rows and for the two homes' agreement only. The tolerance for the exact rows is the CUDA tower's: the
 distance the device's own roundings (the f16 operands of the products, weights, queries, keys,
 values and probabilities) carry the reference by, three times that, and 0.1 %; for CUDA's rows twice
 that (two implementations of the same roundings in another order).
 
 | Image | Rows | Vulkan from the exact rows | The f16 operands carry | Vulkan from CUDA's rows |
 | --- | --- | --- | --- | --- |
-| 27B, 128 x 96 | 12 | 1.23e-3 | 1.75e-3 | 9.2e-4 |
-| 27B, 256 x 192 | 48 | 1.57e-3 | 1.39e-3 | 2.18e-3 |
-| 27B, 640 x 480 | 300 | | | 1.48e-3 |
-| 27B, 1024 x 1024 | 1024 | | | 1.72e-3 |
-| 35B, 128 x 96 | 12 | 1.33e-3 | 0.85e-3 | 9.8e-4 |
-| 35B, 256 x 192 | 48 | 2.14e-3 | 2.12e-3 | 9.1e-4 |
-| 35B, 640 x 480 | 300 | | | 2.49e-3 |
-| 35B, 1024 x 1024 | 1024 | | | 1.69e-3 |
+| 27B, 128 x 96 | 12 | 1.47e-3 | 1.75e-3 | 5.2e-4 |
+| 27B, 256 x 192 | 48 | 1.94e-3 | 1.39e-3 | 8.6e-4 |
+| 27B, 640 x 480 | 300 | 2.50e-3 (once, see below) | 2.26e-3 | 1.07e-3 |
+| 27B, 1024 x 1024 | 1024 | | | 1.24e-3 |
+| 27B, 2048 x 2048 | 4096 | | | 1.42e-3 |
+| 35B, 128 x 96 | 12 | 1.76e-3 | 0.85e-3 | 9.8e-4 |
+| 35B, 256 x 192 | 48 | 2.23e-3 | 2.12e-3 | 8.8e-4 |
+| 35B, 640 x 480 | 300 | 8.16e-3 (once, see below) | 6.65e-3 | 3.94e-3 |
+| 35B, 1024 x 1024 | 1024 | | | 1.66e-3 |
+| 35B, 2048 x 2048 | 4096 | | | 1.42e-3 |
 
-(Relative root of the summed squares; the tolerance is on it.) The two homes of the weights gave
-the same rows bit for bit, and so did the two cards. After the stem and the first two blocks the
+(Relative root of the summed squares; the tolerance is on it. The numbers are those of the tree
+after the review's fixes, below; the first version of the kernels gave 1.2e-3 to 1.6e-3 from the
+exact rows and 0.9e-3 to 2.5e-3 from CUDA's.) The two homes of the weights gave the same rows
+bit for bit, and so did the two cards. After the stem and the first two blocks the
 residual is within 9.3e-5 / 2.7e-4 / 5.9e-4 of the exact reference (27B) and 1.0e-4 / 2.1e-4 /
 4.9e-4 (35B), the same on both cards and in both homes.
 
 With `ARES_TEST_VULKAN_PLAIN=1` (the devices report no cooperative matrices, so the products run on
 tiles in shared memory and the attention on tiles) the same tests pass on both cards, with the
-rows 1.0e-3 to 3.0e-3 from the exact reference (27B, 128 x 96: 2.95e-3 where the cooperative
-matrices gave 1.2e-3; the allowed 6.3e-3) and 1.0e-3 to 2.5e-3 from CUDA's.
+rows 1.0e-3 to 3.2e-3 from the exact reference (27B, 128 x 96: 3.19e-3 where the cooperative
+matrices gave 1.5e-3; the allowed 6.3e-3) and 0.9e-3 to 3.6e-3 from CUDA's (2.3e-3 and 2.4e-3 at
+2048 x 2048).
+
+**The probabilities of the attention are rounded to f16** (a fix of the review of this change). The
+first version of both kernels rounded them with `float(float16_t(x))`, which the NVIDIA driver's
+compiler folds away: the kernel on tiles summed and multiplied unrounded probabilities, and the one
+on matrices multiplied the rounded ones (the stored f16) but divided by a sum of unrounded ones.
+CUDA rounds, so the rows moved with the fix, and by what the rounding carries: where the first
+version had CUDA's roundings of the probabilities as the only ones between its rows and CUDA's,
+both have them now, in another order (chunks of 32 keys here, of 64 there, so the maxima they are
+taken against differ). The 35B's 640 x 480 image went from 2.49e-3 to 3.94e-3 from CUDA's rows and
+from 5.44e-3 to 8.16e-3 from the exact reference (the f16 operands carry it 6.65e-3; allowed
+2.1e-2); the 27B's from 1.48e-3 to 1.07e-3 and from 2.62e-3 to 2.50e-3 (2.26e-3; 7.8e-3). The two
+exact distances of 640 x 480 are from one run with the CPU reference computed for this image
+(145 s on 8 threads, run apart from the test); the test holds this image to CUDA's rows only.
+
+The ways to round cost very different times, which the fix of the first fix was about (the
+attention of one block at 4096 rows, weights in VRAM, `qwen3vl_tower`, the means of 2 to 4
+alternating runs under the exclusive lock, each run within 1 % of the others of its kind; load
+average of the first minute at the starts 8.3 down to 0.2, other agents' builds ending or not
+running; ms, and in brackets the whole pass):
+
+| | RTX 4070, matrices | RTX 3060, matrices | RTX 4070, tiles | RTX 3060, tiles |
+| --- | --- | --- | --- | --- |
+| the first version (unrounded on NVIDIA) | 42.8 (1529) | 100.5 (3549) | 111.6 | 262.0 |
+| rounded on the bits, a copy of `f2h` | 62.4 (2161) | 151.2 (5074) | 137.8 | |
+| rounded on the bits, the cheapest integer form for [0, 1] | 49.9 (1722) | 118.7 (4043) | 118.6 | 279.6 |
+| stored as f16 and read back (kept) | 43.4 (1545) | 102.1 (3599) | 112.9 | 267.2 |
+
+The rounding on the bits cost the matrices' kernel 46 % and 50 % of its time and the whole pass 41 %
+(RTX 4070), and the cheapest integer form still 17 % (a short form, checked against `f2h` on all
+1.07e9 floats of [0, 1]); storing the probabilities as f16, which the
+matrices' kernel does for the second product anyway, and summing what is read back costs it 1.4 %
+(the pass 1.0 % and 1.4 %), and the tiles' kernel, which has to store the probabilities for it (2 KiB
+of shared memory, 64 queries by 8 words), 1.2 % and 2.0 %. `unpackHalf2x16(packHalf2x16(x))` in
+registers, the form with no memory, rounds on the matrices' kernel but is folded away on the tiles'
+(2.05e-4 from the rounded rows, the unrounded ones' distance): it is not used.
 
 The kernels have their own tests (`crates/vulkan/tests/tower.rs`): the f16 rows of the norm and
 the GELU are the tile kernels' byte for byte; the residual, the placing of parts and the positions
 are the host's `f32` bit for bit; the rotation is the kernel's own arithmetic on the host bit for
 bit and the exact rotation within an f16 step plus the two products' roundings; the angles are
 the correctly rounded `f32` values of the exact sine and cosine for all 122 352 tested (the range
-[0, 2048), small ones and the ends); the attention is 5.6e-5 (on cooperative matrices) and
-3.6e-7 (on tiles) from the host's `f64` at 63 patches and 6.0e-5 and 1.5e-6 at 16384, on both cards.
+[0, 2048), small ones and the ends); the attention is 5.3e-5 (on cooperative matrices) and 4.9e-5
+(on tiles) from the host's `f64` at 63 patches and 5.7e-5 and 5.5e-5 at 16384, on both cards,
+which is what rounding the probabilities to f16 carries it by (a host's attention that rounds
+them is 4.3e-5 to 5.1e-5 from the `f64` one), and one test places the probabilities a fifth to
+two fifths from an f16 value, where rounding to nearest, cutting and not rounding give rows
+2e-4 to 4e-4 apart: both kernels are 7e-7 and 4e-7 from the rounded ones there (the kernel on
+matrices was 5e-6 from them before the fix, and the one on tiles 2e-4).
 
 ## The answers through the server
 
@@ -76,6 +125,21 @@ the chat template's thinking off; the image counts 181 tokens of the prompt.
   `the_35b_answers_a_picture_on_vulkan_as_on_cuda_up_to_a_near_tie`) accepts up to 0.5 nats for
   the two gaps together (`NEAR_TIE_NATS`, twice).
 
+  **This test does not give the same answer twice on this machine.** On the tree before the
+  review's fixes it passed twice (parting at token 6, 0.258 and 0.218 nats). After them, with the
+  same binary, the first parting token and the gaps change from run to run, and it fails more
+  often than it passes: on the first version's shaders in the final tree 1 pass in 4 runs
+  (partings at tokens 6, 22, 6), on the kept shaders 1 in 5 (tokens 2, 2, 6, 6, 22; Vulkan says
+  "This image displays two simple ..." where CUDA says "This image is a simple ..." at token 2,
+  and "is" and "displays" are 0.16 to 0.72 nats apart in CUDA's own probabilities from one run to
+  the next, so CUDA's side moves too), and on the rounding on the bits 0 in 2 (token 2 twice). The
+  runs under the exclusive lock, with no other GPU job or build beside them, move as much as the
+  ones beside others, so the load of the machine does not explain it. Which of the loads' measured
+  choices or placements moves is not found; the rows of the tower are the same run to run (the
+  model test's bit-equal homes and cards). The test is therefore not evidence for or against the
+  fix; it needs the runs of the text models pinned (a fixed placement and kernel families) before
+  it can judge the tower to 0.25 nats.
+
 ## VRAM
 
 Both backends take the same: the weights' two slots or all of them, plus the scratch of the
@@ -101,61 +165,68 @@ RTX 3060.
 `qwen3vl_tower` (27B's projector, an image of the rows named, the pass timed on the device with
 events, three rounds each, the figure is the example's median round), alternating CUDA, Vulkan,
 CUDA, Vulkan on each card under the exclusive lock (`gpu.sh exclusive`, no builds beside it),
-2026-12-21, 10:45 to 11:00 CET, on the tree of the commit "ares-model: the image tower generic
-over the backend". Load average (1, 5, 15 minutes) at the starts of the four runs on the RTX 4070:
-7.2 6.3 4.7, 5.8 6.0 4.7, 4.7 5.7 4.6, 4.1 5.6 4.6 (other agents' builds ending as the lock was
-taken); on the RTX 3060: 1.7 4.6 4.3, 1.4 4.3 4.2, 1.6 4.0 4.1, 1.4 3.7 4.0. The two runs of a
-backend differ by 0.5 % at most (0.2 % at 4096 rows on the RTX 4070), so the figures, which are the
-means of the two, do not depend on the load. Times in ms.
+2026-12-21, 16:20 to 16:40 CET, on the tree after the review's fixes (the first measurement, of
+10:45 to 11:00 on the tree before them, differed by the attention's roundings only: Vulkan at 4096
+rows 1531 and 3556 ms, the attention 42.7 and 100 ms a block). Load average (1, 5, 15 minutes) at
+the starts of the four runs on the RTX 4070: 6.1 5.0 6.4, 5.0 4.8 6.3, 4.2 4.6 6.3, 3.5 4.4 6.2
+(builds of other agents ending as the lock was taken); on the RTX 3060: 1.6 3.8 5.8, 1.4 3.5 5.7,
+0.9 3.1 5.5, 1.1 3.0 5.3. The two runs of a backend differ by 0.3 % at most on the RTX 4070 and by
+0.7 % at most on the RTX 3060 (the CUDA runs at 4096 rows on it, 2296.7 and 2313.9 ms), so the
+figures, which are the means of the two, do not depend on the load. Times in ms.
 
 **RTX 4070** (the uploads of the RAM home alone run at 24.6 GB/s):
 
 | Rows (pixels) | CUDA, weights in VRAM | Vulkan, VRAM | Vulkan / CUDA | CUDA, RAM | Vulkan, RAM | Vulkan / CUDA |
 | --- | --- | --- | --- | --- | --- | --- |
-| 256 (512 x 512) | 26.9 | 27.8 | 1.03 | 38.0 | 65.3 | 1.72 |
-| 1024 (1024 x 1024) | 140.9 | 161.9 | 1.15 | 143.8 | 199.7 | 1.39 |
-| 4096 (2048 x 2048) | 1012.1 | 1531.2 | 1.51 | 1014.1 | 1567.0 | 1.55 |
+| 256 (512 x 512) | 26.9 | 27.9 | 1.04 | 38.0 | 65.3 | 1.72 |
+| 1024 (1024 x 1024) | 141.1 | 163.2 | 1.16 | 143.9 | 200.9 | 1.40 |
+| 4096 (2048 x 2048) | 1014.2 | 1547.7 | 1.53 | 1015.8 | 1583.5 | 1.56 |
 
 **RTX 3060** (the uploads alone run at 3.3 GB/s: the card's link is slow):
 
 | Rows (pixels) | CUDA, VRAM | Vulkan, VRAM | Vulkan / CUDA | CUDA, RAM | Vulkan, RAM | Vulkan / CUDA |
 | --- | --- | --- | --- | --- | --- | --- |
-| 256 | 62.0 | 65.8 | 1.06 | 279.9 | 346.6 | 1.24 |
-| 1024 | 310.8 | 378.0 | 1.22 | 342.3 | 659.2 | 1.93 |
-| 4096 | 2306.8 | 3555.9 | 1.54 | 2326.9 | 3823.0 | 1.64 |
+| 256 | 62.1 | 66.1 | 1.06 | 279.8 | 347.0 | 1.24 |
+| 1024 | 309.9 | 380.2 | 1.23 | 342.2 | 662.1 | 1.93 |
+| 4096 | 2305.3 | 3602.7 | 1.56 | 2329.8 | 3873.2 | 1.66 |
 
 Where the time goes (RTX 4070, weights in VRAM; the attention of one block alone times 27):
 
 | Rows | CUDA attention | Vulkan attention | Vulkan on tiles | CUDA the rest | Vulkan the rest |
 | --- | --- | --- | --- | --- | --- |
-| 256 | 0.11 ms a block (45 TFLOPS), 3 ms | 0.16 ms (30 TFLOPS), 4 ms | 0.51 ms (9 TFLOPS), 14 ms | 24 ms | 24 ms |
-| 1024 | 1.52 ms (51 TFLOPS), 41 ms | 2.33 ms (33 TFLOPS), 63 ms | 6.80 ms (11 TFLOPS), 184 ms | 100 ms | 99 ms |
-| 4096 | 22.5 ms (55 TFLOPS), 607 ms | 42.7 ms (29 TFLOPS), 1153 ms | 112 ms (11 TFLOPS), 3024 ms | 405 ms | 378 ms |
+| 256 | 0.11 ms a block (45 TFLOPS), 3 ms | 0.16 ms (30 TFLOPS), 4 ms | 0.52 ms (9 TFLOPS), 14 ms | 24 ms | 24 ms |
+| 1024 | 1.52 ms (51 TFLOPS), 41 ms | 2.33 ms (33 TFLOPS), 63 ms | 6.89 ms (11 TFLOPS), 186 ms | 100 ms | 100 ms |
+| 4096 | 22.5 ms (55 TFLOPS), 607 ms | 43.4 ms (28.5 TFLOPS), 1172 ms | 113 ms (11 TFLOPS), 3048 ms | 408 ms | 376 ms |
 
 - **Everything but the attention is as fast as CUDA's or faster**: the products on Vulkan's
-  cooperative matrices, the layer norms and the rest take 24, 99 and 378 ms against CUDA's 24, 100
-  and 405 ms. The whole gap at 4096 rows is the attention, 29 TFLOPS against 55.
+  cooperative matrices, the layer norms and the rest take 24, 100 and 376 ms against CUDA's 24, 100
+  and 408 ms. The whole gap at 4096 rows is the attention, 28.5 TFLOPS against 55.
 - **The attention on cooperative matrices** (`tower_attention_cm.glsl`, written for this) is 1.5 to
-  1.9 times CUDA's time. Four subgroups share the keys and values of a chunk of 32 and pass the
-  scores and probabilities through shared memory, which CUDA's kernel keeps in registers; a
-  chunk of 64 keys would not fit the 48 KiB of shared memory that a workgroup may use on these
-  cards. Not tuned further here.
+  1.9 times CUDA's time (1.9 at 4096 rows on both cards: 43.4 against 22.5 ms, 102.5 against 53.1).
+  Four subgroups share the keys and values of a chunk of 32 and pass the scores and probabilities
+  through shared memory, which CUDA's kernel keeps in registers; a chunk of 64 keys would not fit
+  the 48 KiB of shared memory that a workgroup may use on these cards. Not tuned further here.
 - **The attention on tiles** (`vulkan-plain`, the device told it has no cooperative matrices; the
   kernel every device without them runs, one run on the RTX 4070) is 2.6 times the matrices' time at
-  4096 rows (112 ms a block), and the whole pass takes 4213 ms there, where the products run on
+  4096 rows (113 ms a block), and the whole pass takes 4246 ms there, where the products run on
   tiles too.
-- **The weights in RAM** cost Vulkan the whole upload: 36 to 38 ms on the RTX 4070 and 269 to
-  281 ms on the RTX 3060 at every size, where CUDA's copy engine hides 71 to 95 % of it behind
-  the pass on the RTX 4070 (it adds 2 to 11 ms) and 22 to 93 % on the RTX 3060 (it adds 19 to
-  218 ms). The device has one queue, and the copies of the tower's copy stream go through it in
-  order with the pass's launches, so Vulkan hides 0 to 5 % of the upload. The VRAM home (`--mmproj-weights vram`, 1.2 GiB) has no
-  such cost, and is the home to take on Vulkan where the VRAM allows it. A queue of its own for
-  the copies would give the RAM home CUDA's overlap; it is not built.
+- **The weights in RAM** cost Vulkan the whole upload: 37 ms on the RTX 4070 and 280 ms on the
+  RTX 3060 at every size, where CUDA's copy engine hides 71 to 96 % of it behind the pass on the
+  RTX 4070 (it adds 1.6 to 11 ms) and 22 to 91 % on the RTX 3060 (it adds 26 to 218 ms). The
+  device has one queue, and the copies of the tower's copy stream go through it in order with the
+  pass's launches, so Vulkan hides 0 to 4 % of the upload. The VRAM home (`--mmproj-weights vram`,
+  1.2 GiB) has no such cost, and is the home to take on Vulkan where the VRAM allows it. A queue of
+  its own for the copies would give the RAM home CUDA's overlap; it is not built.
 
 ## Not done
 
 - The attention on cooperative matrices at CUDA's rate; the gap above is all of what is left of
-  the tower's time against CUDA at 1024 rows and more.
+  the tower's time against CUDA at 1024 rows and more. The plan was to port the prefill's
+  `flash_attn_cm1.comp` (the kernel the text model's attention runs on) to the tower's heads of
+  72 values and take its time; `tower_attention_cm.glsl` is code of its own instead (all
+  patches see all patches: no causal mask and no key-value cache; heads of 72 values, one size
+  per compile), and the port was not built or timed, so whether it would close the 1.5 to 1.9
+  times is not known.
 - A queue for the uploads of the RAM home beside the pass.
 - The llama.cpp reference dumps (`ARES_TEST_QWEN3VL_REF`, the Pillow images) are not on this
   machine, so the exact-reference cases are the test's own images up to 256 x 192 pixels; the

@@ -532,11 +532,35 @@ them, their bits.
   probabilities rounded to f16 for the second product and summed as rounded.
   `tower_attention_cm.glsl` runs on cooperative matrices (4 subgroups of 32 hold 64 queries,
   keys and values staged 32 at a time in 25 KiB of shared memory); `tower_attention_tile.glsl`
-  runs on any device with f16 values (one query to an invocation, 16 keys staged as `f32` in 9
-  KiB). The matrices are used where the prefill kernels run on cooperative matrices, the
-  subgroup is 32 wide and the shared memory suffices, and only after the load ran both kernels
-  on a made-up problem of 100 patches and found them within 5e-3 of each other (relative root
-  of the summed squares); the load log of a device tells which one it took, and why.
+  runs on any device with f16 values (one query to an invocation, 16 keys staged as `f32` and the
+  probabilities' read-back, 11 KiB in all, which a test holds to the 16 KiB every device has).
+  The probabilities are rounded to f16 as CUDA's kernel does and summed as rounded, by
+  storing them as f16 (shared memory; packed pairs on tiles) and summing and multiplying what is
+  read back: `float(float16_t(x))` in registers is the identity on NVIDIA's compiler, which folds
+  the pair away (the pack and unpack of `packHalf2x16` too, on the tiles' kernel), so a first
+  version of both kernels did not round on the RTX cards, and the rounding on the bits (a copy
+  of `f2h`) cost the attention 46 % of its time. The test
+  `the_attention_rounds_the_probabilities_to_f16` (probabilities placed a fifth to two fifths
+  from an f16 value, in the normal and in the subnormal range, 7e-5 to 4e-4 from unrounded or
+  cut ones) holds both kernels to it.
+  The matrices are the attention's kernel where three things are so: the device has cooperative
+  matrices of f16 that the load trusts (`Kernels::f16_matrices`: the shapes are there and, on a
+  driver and architecture not known to compute them right, the prefill's check against the
+  host passed), the subgroup is 32 wide and the shared memory suffices (25 856 bytes, which a
+  test holds to the compiled shader's workgroup variables); and the load ran both kernels on a
+  made-up problem of 16 heads over 2001 patches and found the matrices within 5e-3 of the
+  tiles (relative root of the summed squares) and faster on it (best of three launches each).
+  The attention is a product of f16 values with no weights, not the dequantised Q4_K product
+  that decides the prefill kernels' family, so the family does not decide it: a device whose
+  prefill runs on tiles by a close probe still runs this attention on its matrices where they
+  are faster. The log of each load names what was found, on the device that runs the tower:
+  `device 0: the image tower: the attention runs on cooperative matrices (measured at load on
+  2001 patches of 16 heads: 1.36 ms on matrices, 2.61 ms on tiles, 1.6e-5 apart)` (an RTX
+  4070), or `on tiles in shared memory (<why>)` with the reason (no trusted matrices, a
+  subgroup other than 32, too little shared memory, a result too far from the tiles', or
+  matrices that are not faster, with both times). The check is eight launches of 1 to 4
+  ms (a first of each kernel, which makes its pipeline, and three timed) and the pipelines the
+  tower needs anyway.
 - **Padding.** The weight kernels of this backend take inputs in steps of 64 values, CUDA's in
   steps of 32 (`Kernels::matmul_input_multiple`): `ffn_down` has 4304 inputs, so its rows are
   padded to 4352 here and 4320 there, and the plan of the tower's VRAM works the sizes out

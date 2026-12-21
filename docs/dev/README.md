@@ -164,7 +164,7 @@ variable, the same in every crate:
 | `ARES_TEST_DFLASH_SGLANG` | the directory `tools/dflash-sglang-ref.py` wrote from the 35B drafter's safetensors (SGLang's computation, for the BF16 file) |
 | `ARES_TEST_QWEN3VL_REF` | llama.cpp's reference dumps of the image tower (`pixels/<pattern>-<side>.f32`) |
 | `ARES_TEST_QWEN3VL_PILLOW` | own images as bytes (`manifest.txt`, `<name>.src.rgb`), resized and normalised here |
-| `ARES_TEST_QWEN3VL_ROWS` | where the reference's rows of every image case are kept, computed when missing |
+| `ARES_TEST_QWEN3VL_ROWS` | where the reference's rows of every image case are kept, computed when missing; the Vulkan image tests keep the CUDA tower's rows of their own images there too (`<case>.cuda.f32`, written by a run with CUDA, read by a run without) |
 | `ARES_TEST_LLAMA_TOKENIZE` | a working `llama-tokenize`, which one tokenizer test asks |
 
 </details>
@@ -194,7 +194,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4EXP_LAYERS` | the layers `qwen4exp_gpu`'s neighbouring-list test runs | `8` |
 | `ARES_TEST_QWEN4EXP_DRAFT_TOKENS` | fewer tokens for `qwen4exp_real`'s draft test | `99` |
 | `ARES_TEST_QWEN3VL_DEVICES` | the devices of the image tower's tests | all |
-| `ARES_TEST_QWEN3VL_MAX_ROWS` | the largest image to run, in rows | `1024` |
+| `ARES_TEST_QWEN3VL_MAX_ROWS` | the largest image to run, in rows (4096 adds the Vulkan tests' 2048 x 2048 image) | `1024` |
 | `ARES_TEST_QWEN3VL_SIDE` | the largest side the CPU tower test runs | `512` |
 | `ARES_TEST_QWEN3VL_THREADS` | threads of the image reference | all |
 | `ARES_TEST_QWEN3VL_PEAKS`, `ARES_TEST_QWEN3VL_STAGES` | set: print every block's largest values, every stage's sum beside llama.cpp's | off |
