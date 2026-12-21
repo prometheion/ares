@@ -28,6 +28,24 @@ fn the_plain_data_of_the_dflash_kernels_agrees() {
         assert_eq!(c.to_bytes(), v.to_bytes(), "{newest}, {record_row}, {wanted}, {place}");
     }
 
+    assert_eq!(ares_cuda::DflashTreeNode::BYTES, ares_vulkan::DflashTreeNode::BYTES);
+    for (token, parent, depth, chance) in
+        [(0u32, -2i32, 0u32, 0.0f32), (151665, -1, 1, 0.25), (17, 3, 4, 0.999999)]
+    {
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&token.to_le_bytes());
+        bytes[4..8].copy_from_slice(&parent.to_le_bytes());
+        bytes[8..12].copy_from_slice(&depth.to_le_bytes());
+        bytes[12..16].copy_from_slice(&chance.to_bits().to_le_bytes());
+        let c = ares_cuda::DflashTreeNode::from_bytes(&bytes);
+        let v = ares_vulkan::DflashTreeNode::from_bytes(&bytes);
+        assert_eq!(
+            (c.token, c.parent, c.depth, c.chance.to_bits()),
+            (v.token, v.parent, v.depth, v.chance.to_bits()),
+            "{token}, {parent}, {depth}, {chance}"
+        );
+    }
+
     for (layers, cells, kv) in
         [(1u32, 1u32, 128u32), (2, 8, 128), (5, 4096, 1024), (2, 2048, 1024), (16, 17, 130)]
     {

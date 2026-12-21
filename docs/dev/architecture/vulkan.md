@@ -715,6 +715,8 @@ row each), and the selector's rank, walked in shared chunks of 64 so that its ro
 reduction and Taylor series in `shaders/dflash_sincos.glsl`, with the frequency's base passed
 from the host), so the load needs `shaderFloat64` and refuses a device without it by name. The
 selector decodes every weight type `weight_value.glsl` takes.
+The draft tree (`dflash_tree.comp`) is CUDA's walk of one thread, on invocation 0 of a workgroup
+of 32 per sequence.
 
 ## The mixture models' kernels (#42)
 

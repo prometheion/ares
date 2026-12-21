@@ -33,6 +33,7 @@ static ATTEND: &[u8] = spv!("dflash_attend");
 static SWIGLU: &[u8] = spv!("dflash_swiglu");
 static TOP: &[u8] = spv!("dflash_top");
 static SELECT: &[u8] = spv!("dflash_select");
+static TREE: &[u8] = spv!("dflash_tree");
 
 /// Threads of the kernels with one thread per value.
 const THREADS: u32 = 256;
@@ -87,6 +88,31 @@ impl DflashSelect {
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         out
+    }
+}
+
+/// One node of the best-first draft tree of a pass (`shaders/dflash_tree.comp`): the token, its
+/// parent node in the window (`-1` for a child of the newest token, `-2` for an unused place),
+/// its depth and the chance of its path.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DflashTreeNode {
+    pub token: u32,
+    pub parent: i32,
+    pub depth: u32,
+    pub chance: f32,
+}
+
+impl DflashTreeNode {
+    pub const BYTES: usize = 16;
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        Self {
+            token: word(0),
+            parent: word(4) as i32,
+            depth: word(8),
+            chance: f32::from_bits(word(12)),
+        }
     }
 }
 
@@ -154,6 +180,7 @@ pub struct DflashKernels {
     swiglu: Function,
     top: Function,
     select: Function,
+    tree: Function,
     /// The codebooks of the i-quants (`weights::upload_tables`), for the selector.
     tables: Arc<DeviceBuffer>,
 }
@@ -183,6 +210,7 @@ impl DflashKernels {
             swiglu: main(SWIGLU)?,
             top: main(TOP)?,
             select: main(SELECT)?,
+            tree: main(TREE)?,
             tables: upload_tables(device)?,
         })
     }
@@ -513,6 +541,41 @@ impl DflashKernels {
             .u32(positions);
         // SAFETY: as documented.
         unsafe { self.select.launch(stream, [sequences, 1, 1], args) }
+    }
+
+    /// Fills the best-first draft trees of `sequences` passes from the lattice
+    /// [`Self::select`] kept: per place one [`DflashTreeNode`] per node, the nodes in best-first
+    /// order (a parent's index below every child's). A window that runs out of candidates has
+    /// nodes with parent `-2` after its last node.
+    ///
+    /// # Safety
+    ///
+    /// `vals`, `lattice` and `seqs` are those of the selector pass, and `tree` holds a node for
+    /// every draft row of the pass.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tree(
+        &self,
+        stream: &Stream,
+        vals: DevicePtr,
+        lattice: DevicePtr,
+        seqs: DevicePtr,
+        k: u32,
+        positions: u32,
+        tree: DevicePtr,
+        sequences: u32,
+    ) -> Result<()> {
+        if sequences == 0 {
+            return Ok(());
+        }
+        if k == 0 || k > DFLASH_MAX_TOP_K {
+            return Err(Error::invalid(
+                "dflash tree",
+                format!("{k} candidates; the tree kernel takes 1 to {DFLASH_MAX_TOP_K}"),
+            ));
+        }
+        let args = Args::new().ptr(vals).ptr(lattice).ptr(seqs).ptr(tree).u32(k).u32(positions);
+        // SAFETY: as documented.
+        unsafe { self.tree.launch(stream, [sequences, 1, 1], args) }
     }
 }
 

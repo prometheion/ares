@@ -12,7 +12,8 @@ use ares_testing::Rng;
 use ares_testing::blocks::random_blocks_of_one_size;
 use ares_vulkan::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, Device, DeviceBuffer,
-    DevicePtr, DflashKernels, DflashSelect, DflashSeq, Ring, Selector, Stream, test_devices,
+    DevicePtr, DflashKernels, DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector, Stream,
+    test_devices,
 };
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -1479,5 +1480,278 @@ fn the_selector_walks_the_lattice_with_every_table_type() {
         }
         .unwrap_err();
         assert!(err.to_string().contains("dflash selector"), "{err}");
+    }
+}
+
+/// A node of the CPU port's heap (`ares_dflash_tree_children`'s): its path's log chance, the
+/// order it was made in, its parent, depth and token, and the candidate it stands for.
+#[derive(Clone, Copy, Debug)]
+struct HeapNode {
+    logp: f32,
+    seq: u32,
+    parent: i32,
+    depth: u32,
+    token: u32,
+    pred: u32,
+}
+
+/// Whether `a` comes out of the heap before `b`: the larger chance, then the older node.
+fn heap_better(a: &HeapNode, b: &HeapNode) -> bool {
+    a.logp > b.logp || (a.logp == b.logp && a.seq < b.seq)
+}
+
+/// The CPU port of `ares_dflash_tree_children` (`crates/cuda/kernels/dflash.cu:410-493`).
+#[allow(clippy::too_many_arguments)]
+fn cpu_tree_children(
+    heap: &mut Vec<HeapNode>,
+    order: &mut u32,
+    vals: &[f32],
+    lattice: &[f32],
+    seq: usize,
+    k: u32,
+    positions: u32,
+    depth: u32,
+    pred: u32,
+    parent: i32,
+    parent_logp: f32,
+) {
+    if depth >= positions {
+        return;
+    }
+    let k = k as usize;
+    let stride = k + k * k;
+    let at = seq * positions as usize + depth as usize;
+    let row = &lattice[at * stride..(at + 1) * stride];
+    let scores = &row[k..];
+    let unary = &vals[at * k..(at + 1) * k];
+    let mut logits = vec![0f32; k];
+    let mut best = -f32::MAX;
+    for c in 0..k {
+        let u = unary[c];
+        let s = u + 0.6f32 * (scores[pred as usize * k + c] - u);
+        logits[c] = s / 1.5f32;
+        best = best.max(logits[c]);
+    }
+    let mut sum = 0.0f32;
+    for &l in &logits {
+        sum += (l - best).exp();
+    }
+    if best.is_nan() || sum.is_nan() {
+        return;
+    }
+    sum = sum.max(f32::MIN_POSITIVE);
+    let mut used = vec![false; k];
+    for _ in 0..k.min(4) {
+        let mut pick = -1i32;
+        let mut pbest = -1.0f32;
+        for c in 0..k {
+            if used[c] {
+                continue;
+            }
+            let p = (logits[c] - best).exp() / sum;
+            if p > pbest {
+                pbest = p;
+                pick = c as i32;
+            }
+        }
+        if pick < 0 || pbest <= 0.0 {
+            break;
+        }
+        used[pick as usize] = true;
+        if heap.len() >= 64 {
+            break;
+        }
+        let idx = heap.len();
+        let node = HeapNode {
+            logp: parent_logp + pbest.ln(),
+            seq: *order,
+            parent,
+            depth: depth + 1,
+            token: row[pick as usize] as u32,
+            pred: pick as u32,
+        };
+        *order += 1;
+        heap.push(node);
+        let mut i = idx;
+        while i > 0 {
+            let up = (i - 1) >> 1;
+            if !heap_better(&heap[i], &heap[up]) {
+                break;
+            }
+            heap.swap(i, up);
+            i = up;
+        }
+    }
+}
+
+/// The CPU port of `ares_dflash_tree` (`crates/cuda/kernels/dflash.cu:495-550`).
+fn cpu_tree(
+    vals: &[f32],
+    lattice: &[f32],
+    seqs: &[DflashSelect],
+    k: u32,
+    positions: u32,
+) -> Vec<DflashTreeNode> {
+    let total = seqs.iter().map(|s| (s.place + s.wanted) as usize).max().unwrap_or(0);
+    let mut out = vec![DflashTreeNode { token: 0, parent: -2, depth: 0, chance: 0.0 }; total];
+    for (q, seq) in seqs.iter().enumerate() {
+        let mut heap = Vec::new();
+        let mut order = 0u32;
+        cpu_tree_children(&mut heap, &mut order, vals, lattice, q, k, positions, 0, 0, -1, 0.0);
+        let mut made = 0u32;
+        while !heap.is_empty() && made < seq.wanted {
+            let root = heap[0];
+            let last = heap.pop().unwrap();
+            if !heap.is_empty() {
+                heap[0] = last;
+                let mut i = 0usize;
+                loop {
+                    let l = 2 * i + 1;
+                    let r = l + 1;
+                    let mut top = i;
+                    if l < heap.len() && heap_better(&heap[l], &heap[top]) {
+                        top = l;
+                    }
+                    if r < heap.len() && heap_better(&heap[r], &heap[top]) {
+                        top = r;
+                    }
+                    if top == i {
+                        break;
+                    }
+                    heap.swap(i, top);
+                    i = top;
+                }
+            }
+            out[(seq.place + made) as usize] = DflashTreeNode {
+                token: root.token,
+                parent: root.parent,
+                depth: root.depth,
+                chance: root.logp.exp().min(1.0),
+            };
+            let node_index = made as i32;
+            made += 1;
+            cpu_tree_children(
+                &mut heap, &mut order, vals, lattice, q, k, positions, root.depth, root.pred,
+                node_index, root.logp,
+            );
+        }
+    }
+    out
+}
+
+#[test]
+fn the_draft_tree_grows_best_first_from_the_lattice() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(79);
+    // (positions, k, wanted, place) per case; the second sequence has a later place.
+    let cases = [(5u32, 4u32, 6u32, 10u32), (4, 16, 12, 4), (1, 2, 10, 3), (6, 16, 70, 0)];
+    for (positions, k, wanted0, wanted1) in cases {
+        let seqs = [
+            DflashSelect { newest: 5, record_row: u32::MAX, wanted: wanted0, place: 2 },
+            DflashSelect { newest: 9, record_row: 0, wanted: wanted1, place: 90 },
+        ];
+        let stride = (k + k * k) as usize;
+        let mut vals = Vec::new();
+        let mut lattice = Vec::new();
+        for _ in 0..seqs.len() * positions as usize * k as usize {
+            vals.push(rng.unit() * 3.0);
+        }
+        for _ in 0..seqs.len() * positions as usize {
+            let mut used = std::collections::HashSet::new();
+            for _ in 0..k {
+                let token = loop {
+                    let t = rng.below(100_000) as u32;
+                    if used.insert(t) {
+                        break t;
+                    }
+                };
+                lattice.push(token as f32);
+            }
+            for _ in 0..k * k {
+                lattice.push(rng.unit() * 3.0);
+            }
+            assert_eq!(lattice.len() % stride, 0);
+        }
+        let want = cpu_tree(&vals, &lattice, &seqs, k, positions);
+        let seq_bytes: Vec<u8> = seqs.iter().flat_map(|s| s.to_bytes()).collect();
+        let total = want.len();
+        for gpu in gpus {
+            let vals_b = upload_f32(&gpu.device, &vals);
+            let lattice_b = upload_f32(&gpu.device, &lattice);
+            let seqs_b = upload(&gpu.device, &seq_bytes);
+            let tree_b = upload(&gpu.device, &vec![0xAAu8; 16 * total]);
+            // SAFETY: the buffers hold the shapes the launch reads and writes.
+            unsafe {
+                gpu.kernels
+                    .tree(
+                        &gpu.stream,
+                        vals_b.ptr(),
+                        lattice_b.ptr(),
+                        seqs_b.ptr(),
+                        k,
+                        positions,
+                        tree_b.ptr(),
+                        seqs.len() as u32,
+                    )
+                    .unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let bytes = read_bytes(&tree_b, 16 * total);
+            let label = format!("positions {positions}, k {k}, wanted {wanted0}/{wanted1}");
+            for (seq_i, seq) in seqs.iter().enumerate() {
+                let start = seq.place as usize;
+                let end = start + seq.wanted as usize;
+                for at in start..end {
+                    let got = DflashTreeNode::from_bytes(&bytes[at * 16..(at + 1) * 16]);
+                    let w = want[at];
+                    assert_eq!(
+                        (got.token, got.parent, got.depth),
+                        (w.token, w.parent, w.depth),
+                        "{label}, seq {seq_i}, place {at}: got {got:?} want {w:?}"
+                    );
+                    assert!(
+                        (got.chance - w.chance).abs() <= 1e-5,
+                        "{label}, seq {seq_i}, place {at}: chance {} against {}",
+                        got.chance,
+                        w.chance
+                    );
+                }
+            }
+            // The places neither sequence wrote are untouched.
+            let written = |at: usize| {
+                seqs.iter().any(|s| {
+                    let p = at as u32;
+                    p >= s.place && p < s.place + s.wanted
+                })
+            };
+            for at in 0..total {
+                if !written(at) {
+                    assert!(
+                        bytes[at * 16..(at + 1) * 16].iter().all(|&b| b == 0xAA),
+                        "{label}: place {at} was written"
+                    );
+                }
+            }
+        }
+    }
+    // The wrapper's refusals.
+    let gpu = &gpus[0];
+    let empty = upload(&gpu.device, &[0u8; 16]);
+    for k in [0u32, 17] {
+        // SAFETY: the wrapper refuses the shape before reading any buffer.
+        let err = unsafe {
+            gpu.kernels.tree(
+                &gpu.stream,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                empty.ptr(),
+                k,
+                1,
+                DevicePtr::NULL,
+                1,
+            )
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("dflash tree"), "{err}");
     }
 }
