@@ -11,7 +11,7 @@ use ares_model::qwen3vl::{self, Projector};
 use ares_tokenizer::ChatOptions;
 
 use super::{LoadError, refuse};
-use crate::plan::{self, Drafter, LoadOptions, ProjectorWeights};
+use crate::plan::{self, Backend, Drafter, LoadOptions, ProjectorWeights};
 
 /// Whether the model's MTP block takes part in speculation: when
 /// `--drafters` names `mtp`, or names nothing and the model has one
@@ -140,7 +140,16 @@ pub(crate) fn open_projector(
         ProjectorWeights::Ram => qwen3vl::Home::Ram,
         ProjectorWeights::Vram => qwen3vl::Home::Vram,
     };
-    let projector = Projector::open(gguf, limits, home).map_err(|e| failed(e.to_string()))?;
+    // The layout of the weights and of the scratch follows the backend's tile kernels (the step
+    // of their inputs, the form of their activations), so it is planned for the backend the
+    // load will run on.
+    let (backend, _) = super::devices::backend_of(options)?;
+    let layout = match backend {
+        Backend::Cuda => qwen3vl::Layout::of::<ares_gpu::Cuda>(),
+        Backend::Vulkan => qwen3vl::Layout::of::<ares_gpu::Vulkan>(),
+    };
+    let projector =
+        Projector::open(gguf, limits, home, layout).map_err(|e| failed(e.to_string()))?;
     if projector.n_out() as usize != n_embd {
         return Err(failed(format!(
             "its rows have {} values and the model's {n_embd}: it is another model's projector",
@@ -149,8 +158,9 @@ pub(crate) fn open_projector(
     }
     tracing::info!(
         path = %path.display(),
-        "images: the projector's tower ({} blocks), images of {} to {} rows, its weights in {} \
+        "images: the projector's tower on {} ({} blocks), images of {} to {} rows, its weights in {} \
          ({} of VRAM and {} of page-locked RAM)",
+        projector.backend(),
         projector.config().n_layer,
         limits.min_rows,
         limits.max_rows,

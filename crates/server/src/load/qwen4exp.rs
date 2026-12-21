@@ -714,21 +714,14 @@ struct OnDevices {
 /// is planned (the expert slots take less).
 fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, LoadError> {
     let backend = backend(options)?;
-    // Refused before a device is opened: the exchange of devices that share every layer and
-    // the image tower are CUDA's. Several Vulkan devices split the model by layers.
-    if backend == Backend::Vulkan {
-        if options.split == Some(SplitKind::Tensor) {
-            return Err(refuse(
-                "--split tensor: devices that share every layer of a mixture exchange its \
-                 values in each other's memory, which is not built on Vulkan; --split layer \
-                 gives each device a range of layers",
-            ));
-        }
-        if asked.projector.is_some() {
-            return Err(refuse(
-                "the image tower is not built on Vulkan yet: load the model without --mmproj",
-            ));
-        }
+    // Refused before a device is opened: the exchange of devices that share every layer is
+    // CUDA's. Several Vulkan devices split the model by layers.
+    if backend == Backend::Vulkan && options.split == Some(SplitKind::Tensor) {
+        return Err(refuse(
+            "--split tensor: devices that share every layer of a mixture exchange its values in \
+             each other's memory, which is not built on Vulkan; --split layer gives each device \
+             a range of layers",
+        ));
     }
     let (_, mut held) = hold_devices_on(options, backend)?;
     match options.split {

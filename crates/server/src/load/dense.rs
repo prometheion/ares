@@ -227,11 +227,6 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
                     super::devices::ordinals(&held)
                 )));
             }
-            if asked.projector.is_some() {
-                return Err(refuse(
-                    "the image tower is not built on Vulkan yet: load the model without --mmproj",
-                ));
-            }
         }
         if split == SplitKind::Single {
             if options.shares.is_some() {

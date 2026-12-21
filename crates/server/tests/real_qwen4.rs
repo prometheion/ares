@@ -22,7 +22,7 @@
 //!     cargo test --release -p ares-server --test real_qwen4 -- --test-threads=1 --nocapture
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -660,22 +660,13 @@ fn shapes() -> Vec<u8> {
     bytes.into_inner()
 }
 
-/// With its projector (`--mmproj`) the model reads an image in a chat: it names both shapes and
-/// their colours, in English and in German, and the image counts in the prompt's tokens.
-#[test]
-fn qwen4_35b_reads_an_image_through_its_projector() {
-    let Some(model) = model() else { return };
-    let Some(projector) =
-        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
-    else {
-        return;
-    };
-    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+/// The model reads an image in a chat: it names both shapes and their colours, in English and in
+/// German, and the image counts in the prompt's tokens. `on` names the backend and the devices.
+fn reads_an_image(model: &Path, projector: &Path, on: &[&str], port: u16) {
     let ram = ram();
     let projector = projector.display().to_string();
-    let flags = [
-        "--devices",
-        &devices,
+    let mut flags = on.to_vec();
+    flags.extend([
         "--ram",
         &ram,
         "--context",
@@ -684,8 +675,10 @@ fn qwen4_35b_reads_an_image_through_its_projector() {
         &projector,
         "--chat-var",
         "enable_thinking=false",
-    ];
-    let server = serve_model(&model, port(5), &flags, SLOW);
+    ]);
+    let mut server = serve_model(model, port, &flags, SLOW);
+    let log = server.logged().join("\n");
+    assert!(log.contains("the projector's tower on"), "{log}");
     let url = data_url("image/png", &shapes());
     let ask = |question: &str| {
         let body = json!({
@@ -710,6 +703,124 @@ fn qwen4_35b_reads_an_image_through_its_projector() {
     assert!(mentions(&text, &["kreis"]) && mentions(&text, &["quadrat"]), "{text:?}");
     assert!(mentions(&text, &["rot"]) && mentions(&text, &["blau"]), "{text:?}");
     server.stop();
+}
+
+/// The first 64 tokens of the description of the picture on a backend, with the
+/// log-probabilities of the five likeliest tokens at each position.
+fn image_start(model: &Path, projector: &Path, on: &[&str], port: u16) -> Vec<serde_json::Value> {
+    let ram = ram();
+    let projector = projector.display().to_string();
+    let mut flags = on.to_vec();
+    flags.extend([
+        "--ram",
+        &ram,
+        "--context",
+        "32768",
+        "--mmproj",
+        &projector,
+        "--chat-var",
+        "enable_thinking=false",
+    ]);
+    let server = serve_model(model, port, &flags, SLOW);
+    let url = data_url("image/png", &shapes());
+    let body = json!({
+        "model": server.model,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "Describe this image in detail."}]}],
+        "max_tokens": 64, "temperature": 0, "logprobs": true, "top_logprobs": 5,
+    });
+    let reply = server.post("/v1/chat/completions", &body);
+    let start = tokens(&reply);
+    server.stop();
+    start
+}
+
+/// The answer to the picture on Vulkan is CUDA's up to a near tie: where the first tokens of the
+/// two replies part, each backend had the other's token as a close second (the two gaps, each in
+/// the log-probabilities of its own run, add up to at most `2 * NEAR_TIE_NATS`), as two backends
+/// that round in another order do. A fault of the Vulkan tower changes the rows both read, so it
+/// would part the replies at the first words, or at a token that was no tie.
+#[test]
+fn the_35b_answers_a_picture_on_vulkan_as_on_cuda_up_to_a_near_tie() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
+        return;
+    }
+    let Some(model) = model() else { return };
+    let Some(projector) =
+        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
+    else {
+        return;
+    };
+    let device = common::test_device().to_string();
+    let cuda = image_start(&model, &projector, &["--devices", &device], port(14));
+    let vulkan =
+        image_start(&model, &projector, &["--backend", "vulkan", "--devices", &device], port(15));
+    let text = |reply: &[serde_json::Value]| {
+        reply.iter().map(|t| t["token"].as_str().unwrap_or("?")).collect::<String>()
+    };
+    eprintln!("RES CUDA: {:?}", text(&cuda));
+    eprintln!("RES Vulkan: {:?}", text(&vulkan));
+    let Some(at) = cuda.iter().zip(&vulkan).position(|(a, b)| token_id(a) != token_id(b)) else {
+        eprintln!("RES the first {} tokens are the same", cuda.len());
+        return;
+    };
+    let (theirs, mine) = (token_id(&cuda[at]), token_id(&vulkan[at]));
+    let gap = |reply: &serde_json::Value, above: u64, below: u64| {
+        let above = logprob_of(reply, above).or_else(|| reply["logprob"].as_f64());
+        above.zip(logprob_of(reply, below)).map_or(f64::INFINITY, |(a, b)| a - b)
+    };
+    let behind = gap(&cuda[at], theirs, mine);
+    let ahead = gap(&vulkan[at], mine, theirs);
+    eprintln!(
+        "RES the answers part at token {at}: CUDA's {theirs} is {behind:.3} nats above Vulkan's \
+         {mine} in CUDA's probabilities, Vulkan's {mine} is {ahead:.3} above {theirs} in its own"
+    );
+    assert!(at >= 1, "the first token differs: a fault, not a near tie");
+    assert!(behind + ahead <= 2.0 * NEAR_TIE_NATS, "no near tie: {behind:.3} and {ahead:.3} nats");
+}
+
+/// With its projector (`--mmproj`) the model reads an image in a chat on CUDA.
+#[test]
+fn qwen4_35b_reads_an_image_through_its_projector() {
+    let Some(model) = model() else { return };
+    let Some(projector) =
+        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
+    else {
+        return;
+    };
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    reads_an_image(&model, &projector, &["--devices", &devices], port(5));
+}
+
+/// The same on Vulkan (`ARES_TEST_VULKAN=1`), on one device (`ARES_TEST_DEVICE`) and, when
+/// `ARES_TEST_DEVICES` names two, split by layers: the tower runs on the device the plan chose
+/// for it (#450), and the answer is the CUDA test's.
+#[test]
+fn qwen4_35b_reads_an_image_through_its_projector_on_vulkan() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
+        return;
+    }
+    let (Some(model), Some(projector)) = (
+        std::env::var_os("ARES_TEST_QWEN4_35B").map(PathBuf::from),
+        std::env::var_os("ARES_TEST_QWEN4_35B_MMPROJ").map(PathBuf::from),
+    ) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_35B and ARES_TEST_QWEN4_35B_MMPROJ");
+        return;
+    };
+    let mut placements = vec![common::test_device().to_string()];
+    if let Ok(devices) = std::env::var("ARES_TEST_DEVICES")
+        && devices.contains(',')
+    {
+        placements.push(devices);
+    }
+    for (offset, devices) in placements.into_iter().enumerate() {
+        eprintln!("RES image on Vulkan devices {devices}");
+        let on = ["--backend", "vulkan", "--devices", &devices];
+        reads_an_image(&model, &projector, &on, port(11 + offset as u16));
+    }
 }
 
 /// AtomicChat's uncensored edit of the 35B (`ARES_TEST_QWEN4_35B_UNCENSORED`, revision cad1f6be,
