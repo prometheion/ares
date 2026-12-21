@@ -544,8 +544,13 @@ them, their bits.
 - **Streams.** One queue per device: the tower's copy stream and its compute stream are recording
   contexts, which the events order (a wait on an event not yet recorded returns at once, so the
   pass records the upload of a unit before the launches that read it, as on CUDA). The weights'
-  upload from page-locked RAM therefore shares the queue with the compute and overlaps it only
-  as far as the driver's transfer engines allow.
+  upload from page-locked RAM therefore goes through the queue in order with the compute, and
+  none of it is hidden behind the pass (0 to 5 % measured, where CUDA's copy engine hides 71 to
+  95 % on the RTX 4070): the RAM home adds the whole upload to an image on Vulkan (36 ms on the
+  RTX 4070, 270 ms on the RTX 3060), and `--mmproj-weights vram` does not.
+
+Checked against the exact reference and the CUDA tower of the same card, and measured against
+it: [experiments/vulkan-image-tower.md](../experiments/vulkan-image-tower.md).
 
 ### Sampler
 
