@@ -12,9 +12,15 @@
 //! - `ARES_TEST_QWEN3VL_ROWS`: a directory where the reference's rows of every
 //!   case are kept (`<27b|flash>/<case>.<exact|half>.f32`), computed when
 //!   missing (the reference took 21 to 36 minutes on 12 threads, under other
-//!   load, for an image of 4060 rows); delete it when the reference changes;
+//!   load, for an image of 4060 rows); delete it when the reference changes.
+//!   The Vulkan tests keep the CUDA tower's rows of their own images there as well
+//!   (`<case>.cuda.f32`), written by a run that has the CUDA tower of the card
+//!   (`ARES_TEST_CUDA=1`) and read by a run that has not: a machine without CUDA (an AMD or
+//!   an Intel card) holds its Vulkan rows to them too, if the directory is copied there.
+//!   Delete them when the CUDA tower changes;
 //! - `ARES_TEST_QWEN3VL_MAX_ROWS`: the largest image to run, in rows, 1024
-//!   unless set (4096 for all);
+//!   unless set (4096 for all, which adds the Vulkan tests' image of 2048 x 2048 pixels:
+//!   16384 patches, eight launches of the attention);
 //! - `ARES_TEST_QWEN3VL_THREADS`: threads of the reference, all unless set;
 //! - `ARES_TEST_CUDA=1` for the tests that open a device, and
 //!   `ARES_TEST_QWEN3VL_DEVICES` (`0,1`) for the devices they run on, all unless
@@ -511,7 +517,8 @@ fn scene(width: usize, height: usize, seed: u32) -> Vec<f32> {
 
 /// The images of the Vulkan tests: two the exact reference can follow (12 and 48 rows), then the
 /// sizes of the agent's screenshots (300 rows: two groups of patches are not reached; 1024
-/// rows: two are).
+/// rows: two are) and, when [`max_rows`] allows (`ARES_TEST_QWEN3VL_MAX_ROWS=4096`), the largest
+/// image the tower takes: 4096 rows, 16384 patches, eight launches of the attention.
 fn synthetic_cases() -> Vec<(Case, bool)> {
     let case = |name: &str, width: usize, height: usize, seed: u32| Case {
         name: name.to_owned(),
@@ -519,12 +526,16 @@ fn synthetic_cases() -> Vec<(Case, bool)> {
         height,
         pixels: scene(width, height, seed),
     };
-    vec![
+    let mut cases = vec![
         (case("scene-128x96", 128, 96, 1), true),
         (case("scene-256x192", 256, 192, 2), true),
         (case("scene-640x480", 640, 480, 3), false),
         (case("scene-1024x1024", 1024, 1024, 4), false),
-    ]
+    ];
+    if max_rows() >= 4096 {
+        cases.push((case("scene-2048x2048", 2048, 2048, 5), false));
+    }
+    cases
 }
 
 /// The reference's rows of a synthetic case: from the directory of rows when
@@ -544,6 +555,13 @@ fn reference_of(
         .encode(&case.pixels, case.width, case.height)
         .unwrap()
         .data
+}
+
+/// Where the CUDA tower's rows of a synthetic case are kept: beside the reference's, in
+/// `ARES_TEST_QWEN3VL_ROWS`, where one is named.
+fn cuda_rows_path(projector: &Projector, case: &Case) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("ARES_TEST_QWEN3VL_ROWS")?;
+    Some(std::path::Path::new(&dir).join(projector.tag).join(format!("{}.cuda.f32", case.name)))
 }
 
 /// The CUDA device that is the same card as a Vulkan device, where CUDA tests run.
@@ -646,25 +664,58 @@ fn the_tower_on_vulkan_gives_the_reference_rows_and_cuda_s() {
                     );
                     assert!(rel < allowed, "{tag} {}: rel {rel:.2e} of {allowed:.2e}", case.name);
                 }
-                if let Some((tower, scratch, stream, _)) = &mut cuda {
+                // The CUDA tower's rows: from the tower of the same card where CUDA tests run
+                // (kept in the directory of rows, when one is named and the file is not
+                // there), else the kept ones, which a run on a machine with CUDA left. A card
+                // with neither (an AMD or an Intel one, off the machine the rows were made
+                // on) is held to the reference of the small images and to nothing at the
+                // large ones but finite rows and the two homes' agreement.
+                let kept = cuda_rows_path(&projector, case);
+                let (cuda_rows, cuda_ms) = if let Some((tower, scratch, stream, _)) = &mut cuda {
                     let started = Instant::now();
                     let rows = tower
                         .encode(stream, scratch, &case.pixels, case.width, case.height)
                         .unwrap();
                     let cuda_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let (rel, max) = distance(&resident.data, &rows.data);
+                    if let Some(path) = kept.as_ref().filter(|p| !p.exists()) {
+                        let bytes: Vec<u8> =
+                            rows.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let partial = path.with_extension("partial");
+                        std::fs::write(&partial, bytes).unwrap();
+                        std::fs::rename(&partial, path).unwrap();
+                    }
+                    (Some(rows.data), Some(cuda_ms))
+                } else if let Some(path) = kept.as_ref().filter(|p| p.exists()) {
+                    let rows = read_f32(path);
+                    assert_eq!(
+                        rows.len(),
+                        case.rows() * config.n_out,
+                        "{}: a file of rows of another size",
+                        path.display()
+                    );
+                    (Some(rows), None)
+                } else {
+                    (None, None)
+                };
+                if let Some(rows) = &cuda_rows {
+                    let (rel, max) = distance(&resident.data, rows);
                     let allowed = AGAINST_CUDA
                         * reference.as_ref().map_or(noise, |(_, between)| *between)
                         + FLOOR;
                     line += &format!(
-                        "; rel {rel:.2e} max {max:.2e} from CUDA's rows (allowed {allowed:.2e}), \
-                         CUDA {cuda_ms:.0} ms in VRAM"
+                        "; rel {rel:.2e} max {max:.2e} from CUDA's rows (allowed {allowed:.2e})"
                     );
+                    if let Some(cuda_ms) = cuda_ms {
+                        line += &format!(", CUDA {cuda_ms:.0} ms in VRAM");
+                    }
                     assert!(
                         rel < allowed,
                         "{tag} {}: CUDA rel {rel:.2e} of {allowed:.2e}",
                         case.name
                     );
+                } else if reference.is_none() {
+                    line += "; no CUDA rows to hold it to";
                 }
                 eprintln!("{line}");
             }

@@ -800,7 +800,14 @@ fn qwen4_35b_reads_an_image_through_its_projector() {
 
 /// The same on Vulkan (`ARES_TEST_VULKAN=1`), on one device (`ARES_TEST_DEVICE`) and, when
 /// `ARES_TEST_DEVICES` names two, split by layers: the tower runs on the device the plan chose
-/// for it (#450), and the answer is the CUDA test's.
+/// for it (#450). What it checks is what the CUDA test checks: the log names the tower and the
+/// kernel of its attention, the image counts in the prompt, and the English and German answers
+/// name both shapes and both colours. It compares nothing with CUDA's text: the two backends'
+/// answers part at the first token or the second (CUDA with both cards "It looks like there are
+/// two shapes", Vulkan "It is a red circle and a blue square.", a text model of another
+/// placement rounding in another order). The answer against CUDA's, token for token up to a
+/// near tie, is `the_35b_answers_a_picture_on_vulkan_as_on_cuda_up_to_a_near_tie` below, on one
+/// card and with another prompt.
 #[test]
 fn qwen4_35b_reads_an_image_through_its_projector_on_vulkan() {
     if std::env::var_os("ARES_TEST_VULKAN").is_none() {
