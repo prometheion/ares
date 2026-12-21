@@ -129,3 +129,33 @@ The scheduler prices a tree and the greedy chain of the same pass in one currenc
 tree only where it is worth more, so on these measurements trees never lose; by the rule of
 `AGENTS.md` (a pure improvement is on, with no option) `--draft-trees` is removed and the server
 always offers trees. `qwen35_run --no-trees` stays as a measurement switch of the example.
+
+**Flash-Next with experts outside VRAM** (2026-12-21, after the review of the removal, build
+`68354894` and the tests below). Trees are now on for a Flash-Next server, whose experts live in
+the tiers of VRAM, RAM and the SSD; the tables above are from the 27B and the 35B only. Checked
+for correct output, not for speed:
+
+- `qwen4exp_runtime`, `flash_next_writes_with_drafts_what_it_writes_without`, the real model
+  `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS` with its MTP block on the RTX 4070 and the RTX 3060,
+  every miss uploaded, trees on (the model crates' default): 64 and 48 tokens, 98 draft rows of
+  which 59 accepted, 9 tree windows in 33 steps of the block, and the reply is the reply without
+  drafts (greedy and sampled). The store counted 127 100 expert picks, 116 997 hits, 237 misses
+  from the RAM tier and 9 672 from the file, 10 103 uploads and 1 362 guessed reads. The load
+  average was 15 to 33 (other agents' builds).
+- The server on the same model (`real_flash_next`, two cards, `--ram 8G`, MTP block): the
+  drafts test answers as the reference does, 160 drafts verified and 87 accepted, the log of the
+  warm-up says 2 % of the picks found their expert in VRAM; the long-prompt test (about 38 000
+  tokens twice, four sequences) passes, the second time 38 458 of 38 459 prompt tokens from the
+  cache.
+- A made-up mixture with experts beyond VRAM (`an_mtp_tree_in_a_mixture_verifies_like_a_chain_with_experts_beyond_vram`):
+  304 of its 384 expert slots in VRAM, every miss uploaded, 22 123 picks, 17 993 hits, 2 891
+  misses from RAM and 1 199 from the file, 188 tree windows; the drafts change no token of a
+  greedy answer (three runs, the same hits and tree windows).
+
+Not measured: trees against chains on Flash-Next. Each tree window can route its nodes to experts
+that only RAM or the SSD holds, and the store reads ahead the experts the drafted nodes pick in the
+first layers (guessed reads above; the read ahead runs for chains too while `trees` is on, so the
+counter does not tell the two apart). Whether trees pay on that path is open: measure it with
+alternating runs on the server before a claim of speed is made for Flash-Next. The server has no
+switch for chains now; build `bf7cc238` for its `--draft-trees off`, or use `qwen35_run
+--no-trees` on a model it can load.

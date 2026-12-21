@@ -1092,9 +1092,10 @@ pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
 /// and the greedy chain of the same pass by their path chances, in one currency, so it takes a
 /// tree only where it pays. On the 27B with DFlash2 and with the MTP block, and on the 35B
 /// mixture, trees measured within noise or faster than chains on every prompt
-/// (`docs/dev/experiments/draft-trees.md`), and they cost a few MiB of branch state and K/V. A
-/// load and its outlook (what `recommend` reports) both take it from here, so the outlook plans
-/// the tree memory the load will hold.
+/// (`docs/dev/experiments/draft-trees.md`), and they cost a few MiB of branch state and K/V. On
+/// a mixture whose experts live in RAM and on the SSD (Flash-Next) they verify as chains do, and
+/// their speed there is not measured. A load and its outlook (what `recommend` reports) both
+/// take it from here, so the outlook plans the tree memory the load will hold.
 pub const SERVED_TREES: bool = true;
 
 /// The name of a format of an indexer's pooled keys in the log.
