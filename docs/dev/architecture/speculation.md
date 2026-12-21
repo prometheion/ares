@@ -597,7 +597,10 @@ The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::tree
 weight kernels round them: queries, keys and values equal to 3e-5, attention to 4e-4 (the ring is
 f16), the feed-forward input to 2e-3, and after five layers the hidden states to 1.4 % (27B) and 3 %
 (Flash-Next). Every draft of a pass is the reference's, and 14 to 16 of the 16 candidates per
-position are shared.
+position are shared. Muse Glimmer's drafter (a block of 16; Q4_K matrices and BF16 convolution
+projections) is held the same way: the reference rounds the activations of a float matrix to f16
+as the tile kernels read them (`reference::round_for`), layer 0 is within 5e-4 and the hidden
+states after five layers 3 % (`ARES_TEST_DFLASH_GLIMMER`).
 
 ### On a device of its own
 

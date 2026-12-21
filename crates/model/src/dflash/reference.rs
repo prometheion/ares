@@ -66,6 +66,16 @@ pub fn round_activations(x: &[f32]) -> Vec<f32> {
     ares_quant::act::dequantized(x)
 }
 
+/// `x` as the device's products read it for the matrix `m`: a quantized matrix multiplies the
+/// 8-bit form ([`round_activations`]), a float matrix (BF16) the f16 form of the tile kernels.
+pub fn round_for(m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
+    if m.ty().is_quantized() {
+        round_activations(x)
+    } else {
+        x.iter().map(|v| ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v))).collect()
+    }
+}
+
 /// Row `token` of a table of rows (the selector's), decoded.
 pub fn table_row(m: &Matrix<'_>, token: u32) -> Vec<f32> {
     let mut out = vec![0f32; m.cols()];
@@ -529,7 +539,7 @@ pub struct Reference<'g> {
     pub c: Config,
     pub w: Weights<'g>,
     /// Whether the products round their activations as the device's weight
-    /// kernels do ([`round_activations`]); exact f32 otherwise.
+    /// kernels do ([`round_for`]); exact f32 otherwise.
     pub rounds: bool,
     /// The layers a pass runs: all but in tests that compare a part of it.
     pub layers: usize,
@@ -549,7 +559,7 @@ impl<'g> Reference<'g> {
     }
 
     fn mul(&self, m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-        if self.rounds { product(m, &round_activations(x)) } else { product(m, x) }
+        if self.rounds { product(m, &round_for(m, x)) } else { product(m, x) }
     }
 
     /// Stores the cells of rows whose taps are `taps` (rows of

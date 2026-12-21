@@ -3,7 +3,8 @@
 //!
 //! The files: `ARES_TEST_DFLASH_27B` (Qwen3.8-27B-DFlash2), `ARES_TEST_DFLASH_FLASHNEXT`
 //! (Qwen3.8-Flash-Next-DFlash2), `ARES_TEST_DFLASH_QWEN4_35B` (RadixArk's Qwen4-35B-A3B-Dflash2,
-//! converted by `tools/dflash-gguf.py`) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
+//! converted by `tools/dflash-gguf.py`), `ARES_TEST_DFLASH_GLIMMER` (Muse Glimmer's drafter, a
+//! block of 16 on BF16 and Q4_K matrices) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
 //! drafter, which the DFlash kind refuses). A test skips the files that are not
 //! named. The device test needs `ARES_TEST_CUDA=1` (`ARES_TEST_DEVICE` names the
 //! device, default 0); its taps, embedding rows and head are random, so it
@@ -315,7 +316,14 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
         println!("{}: ring off by {:.4} (rms, relative)", path.display(), (err / norm).sqrt());
         assert!((err / norm).sqrt() < 0.01, "the ring's cells are off by {}", (err / norm).sqrt());
     }
-    let seqs = [PassSeq { slot: 0, position, newest, record_row: u32::MAX, wanted: 7, place: 0 }];
+    let seqs = [PassSeq {
+        slot: 0,
+        position,
+        newest,
+        record_row: u32::MAX,
+        wanted: c.drafts() as u32,
+        place: 0,
+    }];
     let embed = |token: u32| {
         assert_eq!(token, newest);
         anchor.clone()
@@ -471,8 +479,12 @@ fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
     }
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let device = Device::open(ordinal, Wait::Block).unwrap();
-    for name in ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B", "ARES_TEST_DFLASH_QWEN4_35B"]
-    {
+    for name in [
+        "ARES_TEST_DFLASH_FLASHNEXT",
+        "ARES_TEST_DFLASH_27B",
+        "ARES_TEST_DFLASH_QWEN4_35B",
+        "ARES_TEST_DFLASH_GLIMMER",
+    ] {
         if let Some(path) = file(name) {
             device_against_reference(&path, &device);
         }
@@ -490,12 +502,12 @@ fn layer_zero(
     rows: (&[f32], &[f32]),
     drafter: &Drafter,
 ) {
-    use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_activations};
+    use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_for};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
     let lw = &w.layers[0];
     let rounds = w.layers[0].q.ty().is_quantized();
     let mul = |m, x: &[f32]| {
-        if rounds { product(m, &round_activations(x)) } else { product(m, x) }
+        if rounds { product(m, &round_for(m, x)) } else { product(m, x) }
     };
     let mut x = rows.0.to_vec();
     for _ in 1..b {
