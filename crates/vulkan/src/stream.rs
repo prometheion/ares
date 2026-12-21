@@ -86,13 +86,46 @@
 //! back and invalidates its L2 cache, and a product of a few output rows leaves
 //! most of the device idle, so such products are cheaper side by side.
 //!
-//! **Streams share one queue.** The device is opened with one queue (see
-//! [`Device`]), so streams are separate recording and waiting contexts, not
-//! concurrent execution: batches run in the order they are submitted, and the
-//! barriers also order a stream's commands after earlier batches of other
-//! streams. Running a prefill stream next to a decode stream, as the CUDA
-//! layer's stream priorities allow, needs a second queue; that is not built
-//! yet.
+//! # Queues, and the order between streams
+//!
+//! A device has a compute queue, which runs every kernel, and where the loader reports one, a
+//! copy queue beside it (see [`Device`] and [`DeviceInfo::transfer_queue`](crate::DeviceInfo)). A
+//! stream is on one of them: [`Stream::new`] on the compute queue, [`Stream::on_transfer_queue`]
+//! on the copy queue, whose streams copy and fill and run no kernel (a launch on one is refused).
+//!
+//! **On one queue** streams are separate recording and waiting contexts, not concurrent
+//! execution: batches run in the order they are submitted, and the barriers also order a stream's
+//! commands after earlier batches of other streams of the queue. Nothing about the compute
+//! queue's streams changed when the copy queue came (#439).
+//!
+//! **Between the queues** a stream follows what a CUDA stream does with another stream's work:
+//! nothing is ordered unless the caller orders it, with an [`Event`] (a timeline semaphore) or a
+//! wait of the host. The barrier before every command orders only against the stream's own queue.
+//! The three orders:
+//!
+//! 1. **Read after write.** What a kernel reads, a copy stream wrote before an event, and the
+//!    kernel's stream waits for the event ([`Stream::wait_event`]) before it reads.
+//! 2. **Write after read.** A copy into memory a kernel still reads waits for an event that was
+//!    recorded after that kernel (a "consumed" event). Without the wait the copy runs beside the
+//!    kernel on its own queue and overtakes it: llama.cpp's transfer queue has this race
+//!    (#34002), and `a_copy_stream_overwrites_what_kernels_read_only_after_they_have_read_it`
+//!    shows it on both cards, 40 rounds of 40 without the wait.
+//! 3. **Write after write.** Two streams that write one range are ordered by an event of the
+//!    first, also two on the copy queue (they share it, but a caller does not rely on that).
+//!
+//! The events work in both directions and between streams of either queue. The queues' streams
+//! flush what they have recorded when an event is recorded, so what waits for it is on its way.
+//! A wait of the host is as good as an event: a caller that returns from [`Stream::synchronize`]
+//! or [`Event::synchronize`] has seen the work finished, and what it enqueues next, on either
+//! queue, comes after it.
+//!
+//! So only callers that already order their copies by events both ways open a copy stream
+//! (the expert store's, the image tower's): they are correct on CUDA's concurrent streams. Buffers
+//! are shared by both queues' families (`SHARING_MODE_CONCURRENT`), so no ownership is handed over
+//! between them. A copy stream's barriers and the barrier that makes its writes visible to the host
+//! name the copy stage and copy accesses alone: a compute stage in a barrier on a queue that
+//! cannot compute is an error. Its timestamps, where its family writes them, are its own: a time
+//! is not read between events of two queues ([`Event::elapsed_ms_since`]).
 //!
 //! # Events
 //!
@@ -121,7 +154,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 
-use crate::device::{Counts, Device, Role, lock};
+use crate::device::{Counts, Device, QueueFacts, Role, lock};
 use crate::error::{Check, CheckLost, Error, Result};
 use crate::memory::{DevicePtr, StagingBuffer};
 use crate::module::{Args, Function};
@@ -340,8 +373,16 @@ impl Since {
     }
 
     /// The source of the barrier after these commands: the stages and writes of their kinds,
-    /// or every kind at the start of a buffer or without `narrow`.
-    fn barrier(self, narrow: bool) -> (vk::PipelineStageFlags, vk::MemoryBarrier<'static>) {
+    /// or every kind at the start of a buffer or without `narrow`. On the copy queue, which
+    /// runs one kind of command, always the queue's own ([`QueueFacts::barrier`]).
+    fn barrier(
+        self,
+        narrow: bool,
+        queue: &QueueFacts,
+    ) -> (vk::PipelineStageFlags, vk::MemoryBarrier<'static>) {
+        if queue.role == Role::Transfer {
+            return queue.barrier();
+        }
         if !self.known || !narrow {
             return (WORK_STAGES, full_barrier());
         }
@@ -395,6 +436,9 @@ enum Pending {
 
 pub(crate) struct StreamInner {
     device: Device,
+    /// The queue the stream's batches go to, and what the queue's work is
+    /// ([`Stream::on_transfer_queue`]).
+    queue: QueueFacts,
     pool: vk::CommandPool,
     timeline: vk::Semaphore,
     batch: u32,
@@ -414,11 +458,17 @@ impl std::fmt::Debug for StreamInner {
 }
 
 impl StreamInner {
-    fn create(device: &Device, batch: u32, budget: std::time::Duration) -> Result<Self> {
+    fn create(
+        device: &Device,
+        role: Role,
+        batch: u32,
+        budget: std::time::Duration,
+    ) -> Result<Self> {
         let raw = device.raw();
+        let queue = device.queue(role)?.facts;
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-            .queue_family_index(device.physical().queue_family);
+            .queue_family_index(queue.family);
         // SAFETY: the device is alive and the family was opened with it.
         let pool =
             unsafe { raw.create_command_pool(&pool_info, None) }.check("vkCreateCommandPool")?;
@@ -436,7 +486,11 @@ impl StreamInner {
             }
         };
         let batch = batch.max(1);
-        let profile = device.profiled().then(|| Profiling {
+        // Timestamps need a queue that writes them, and one that cannot reset a query pool in a
+        // command buffer (the copy queue of a family of its own) has the host do it.
+        let timed = queue.timestamp_valid_bits > 0
+            && (queue.resets_queries || device.physical().host_query_reset);
+        let profile = (timed && device.profiled()).then(|| Profiling {
             pools: HashMap::new(),
             stamps: Vec::new(),
             pending: VecDeque::new(),
@@ -447,6 +501,7 @@ impl StreamInner {
         });
         Ok(Self {
             device: device.clone(),
+            queue,
             pool,
             timeline,
             batch,
@@ -466,7 +521,7 @@ impl StreamInner {
                 signals: Vec::new(),
                 linked: Vec::new(),
                 profile,
-                clock: (device.physical().timestamp_valid_bits > 0).then(|| Clock {
+                clock: timed.then(|| Clock {
                     pools: HashMap::new(),
                     pending: VecDeque::new(),
                     command_ns: 0.0,
@@ -476,6 +531,35 @@ impl StreamInner {
                 independent: false,
             }),
         })
+    }
+
+    /// Resets the first `count` queries of `pool` before the batch in `cb` writes them: in the
+    /// command buffer, or from the host where the queue cannot (a copy queue of a family of
+    /// its own; the pool's earlier batch has finished, as the caller's reading of it shows).
+    ///
+    /// # Safety
+    ///
+    /// `cb` is recording on this stream, `pool` is of this stream's device with at least
+    /// `count` queries, and no submitted batch uses them.
+    unsafe fn reset_queries(&self, cb: vk::CommandBuffer, pool: vk::QueryPool, count: u32) {
+        let raw = self.device.raw();
+        // SAFETY: the caller's guarantee; the host reset is enabled where it is used (a stream
+        // times work only on a queue that resets in commands or on a device with the feature).
+        unsafe {
+            if self.queue.resets_queries {
+                raw.cmd_reset_query_pool(cb, pool, 0, count);
+            } else {
+                raw.reset_query_pool(pool, 0, count);
+            }
+        }
+    }
+
+    /// The bits of the queue's timestamps that mean something, as a mask.
+    fn timestamp_mask(&self) -> u64 {
+        match self.queue.timestamp_valid_bits {
+            bits if bits >= 64 => u64::MAX,
+            bits => (1u64 << bits) - 1,
+        }
     }
 
     /// Opens a command buffer to record into: a finished one when there is
@@ -561,7 +645,7 @@ impl StreamInner {
             };
             // SAFETY: the buffer is recording; the pool's earlier timestamps were read (its
             // batch finished and `read_timestamps` ran above).
-            unsafe { raw.cmd_reset_query_pool(cb, pool, 0, self.timed + 1) };
+            unsafe { self.reset_queries(cb, pool, self.timed + 1) };
             profile.stamps.clear();
         }
         if let Some(clock) = &mut state.clock {
@@ -589,7 +673,7 @@ impl StreamInner {
             // finished and `read_clock` ran above). At the bottom of the pipe the start is
             // written once all earlier work has finished: the batch's own time follows.
             unsafe {
-                raw.cmd_reset_query_pool(cb, pool, 0, 2);
+                self.reset_queries(cb, pool, 2);
                 raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 0);
             }
         }
@@ -633,14 +717,15 @@ impl StreamInner {
             && state.commands > 0
             && self.off & INDEPENDENT == 0;
         if !independent {
-            let (after, barrier) = state.since.barrier(self.off & NARROW_BARRIERS == 0);
+            let (after, barrier) =
+                state.since.barrier(self.off & NARROW_BARRIERS == 0, &self.queue);
             // SAFETY: the command buffer is recording and only this thread, under
             // the state lock, records into it.
             unsafe {
                 raw.cmd_pipeline_barrier(
                     cb,
                     after,
-                    WORK_STAGES,
+                    self.queue.stages,
                     vk::DependencyFlags::empty(),
                     &[barrier],
                     &[],
@@ -703,7 +788,7 @@ impl StreamInner {
             // The device's writes reach the host once the batch is done, for
             // staging buffers the host reads right after `synchronize`.
             let to_host = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                .src_access_mask(self.queue.writes)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);
             // The end of a profiled batch, at the bottom of the pipe: nothing in the buffer
             // comes after it to wait for it.
@@ -716,7 +801,7 @@ impl StreamInner {
             let ended = unsafe {
                 raw.cmd_pipeline_barrier(
                     cb,
-                    WORK_STAGES,
+                    self.queue.stages,
                     vk::PipelineStageFlags::HOST,
                     vk::DependencyFlags::empty(),
                     &[to_host],
@@ -749,7 +834,7 @@ impl StreamInner {
         signals.extend_from_slice(&state.signals);
         let buffers = cb.as_slice();
         if let Err(error) =
-            self.device.submit(Role::Compute, buffers, &waits, &signals, vk::Fence::null())
+            self.device.submit(self.queue.role, buffers, &waits, &signals, vk::Fence::null())
         {
             state.free.extend(cb);
             return Err(error);
@@ -778,10 +863,7 @@ impl StreamInner {
     fn read_clock(&self, state: &mut State, done: u64) {
         let Some(clock) = &mut state.clock else { return };
         let physical = self.device.physical();
-        let mask = match physical.timestamp_valid_bits {
-            bits if bits >= 64 => u64::MAX,
-            bits => (1u64 << bits) - 1,
-        };
+        let mask = self.timestamp_mask();
         while let Some(&(value, cb, commands)) = clock.pending.front() {
             if value > done {
                 break;
@@ -815,10 +897,7 @@ impl StreamInner {
     fn read_timestamps(&self, state: &mut State, done: u64) {
         let Some(profile) = &mut state.profile else { return };
         let physical = self.device.physical();
-        let mask = match physical.timestamp_valid_bits {
-            bits if bits >= 64 => u64::MAX,
-            bits => (1u64 << bits) - 1,
-        };
+        let mask = self.timestamp_mask();
         let period = f64::from(physical.timestamp_period);
         while let Some((value, cb, _)) = profile.pending.front() {
             if *value > done {
@@ -872,6 +951,8 @@ impl StreamInner {
         let seen = profile.seen;
         taken.submits = counts.submits.saturating_sub(seen.submits);
         taken.submit_ns = counts.submit_ns.saturating_sub(seen.submit_ns);
+        taken.copy_submits = counts.copy_submits.saturating_sub(seen.copy_submits);
+        taken.copy_submit_ns = counts.copy_submit_ns.saturating_sub(seen.copy_submit_ns);
         taken.host_waits = counts.host_waits.saturating_sub(seen.host_waits);
         taken.host_wait_ns = counts.host_wait_ns.saturating_sub(seen.host_wait_ns);
         profile.seen = counts;
@@ -968,9 +1049,31 @@ impl Stream {
         commands: u32,
         budget: std::time::Duration,
     ) -> Result<Self> {
-        let inner = Arc::new(StreamInner::create(device, commands, budget)?);
+        Self::on_queue(device, Role::Compute, commands, budget)
+    }
+
+    /// A new stream on the device's copy queue, which only copies and fills: a kernel on it is
+    /// refused. It is ordered against streams on the compute queue by events and host waits
+    /// alone, in both directions (see the module's "Ordering between queues"). An error where
+    /// the device has no copy queue ([`DeviceInfo::transfer_queue`](crate::DeviceInfo)).
+    pub fn on_transfer_queue(device: &Device) -> Result<Self> {
+        Self::on_queue(device, Role::Transfer, DEFAULT_BATCH, SUBMISSION_BUDGET)
+    }
+
+    fn on_queue(
+        device: &Device,
+        role: Role,
+        commands: u32,
+        budget: std::time::Duration,
+    ) -> Result<Self> {
+        let inner = Arc::new(StreamInner::create(device, role, commands, budget)?);
         device.register_stream(&inner);
         Ok(Self { inner })
+    }
+
+    /// Whether the stream is on the copy queue ([`Stream::on_transfer_queue`]).
+    pub fn is_on_transfer_queue(&self) -> bool {
+        self.inner.queue.role == Role::Transfer
     }
 
     pub fn device(&self) -> &Device {
@@ -1278,6 +1381,13 @@ impl Stream {
     /// Records one dispatch of `function` (see [`Function::launch`]).
     pub(crate) fn dispatch(&self, function: &Function, grid: [u32; 3], args: &Args) -> Result<()> {
         let device = &self.inner.device;
+        if self.inner.queue.role == Role::Transfer {
+            return Err(Error::invalid(
+                "launch",
+                "a stream on the copy queue runs copies and fills only; kernels run on the \
+                 compute queue",
+            ));
+        }
         if !function.device().same_device(device) {
             return Err(Error::invalid(
                 "launch",
@@ -1400,8 +1510,34 @@ impl Event {
         if !self.device.same_device(&inner.device) {
             return Err(Error::invalid("event", "the stream is on another device"));
         }
+        if let Some(pool) = self.query {
+            let queue = &inner.queue;
+            if queue.timestamp_valid_bits == 0
+                || (!queue.resets_queries && !self.device.physical().host_query_reset)
+            {
+                return Err(Error::Unsupported {
+                    device: self.device.info().name.clone(),
+                    reason: "the queue of this stream cannot time an event (it writes no \
+                             timestamps, or cannot reset a query pool)"
+                        .into(),
+                });
+            }
+            // An earlier recording on the other queue is not ordered before this one's reset by
+            // a barrier, and the host resets the query of a queue that cannot: wait for it.
+            let other_queue =
+                self.recorded().is_some_and(|(before, _)| before.queue.role != queue.role);
+            if other_queue || !queue.resets_queries {
+                self.synchronize()?;
+            }
+            if !queue.resets_queries {
+                // SAFETY: the pool is alive, has one query, and no batch uses it (waited for
+                // above); the feature was enabled when the device was opened.
+                unsafe { self.device.raw().reset_query_pool(pool, 0, 1) };
+            }
+        }
         let mut state = lock(&inner.state);
         if let Some(pool) = self.query {
+            let resets = inner.queue.resets_queries;
             inner.record_in(
                 &mut state,
                 Work::Mark,
@@ -1412,7 +1548,9 @@ impl Event {
                     // is ordered ahead of the reset by the barrier every command
                     // starts with.
                     unsafe {
-                        raw.cmd_reset_query_pool(cb, pool, 0, 1);
+                        if resets {
+                            raw.cmd_reset_query_pool(cb, pool, 0, 1);
+                        }
                         raw.cmd_write_timestamp(
                             cb,
                             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -1459,8 +1597,16 @@ impl Event {
         if !self.device.same_device(&start.device) {
             return Err(Error::invalid("event", "the events are on different devices"));
         }
-        if self.recorded().is_none() || start.recorded().is_none() {
+        let (Some((end_stream, _)), Some((start_stream, _))) = (self.recorded(), start.recorded())
+        else {
             return Err(Error::invalid("event", "both events must have been recorded"));
+        };
+        if end_stream.queue.role != start_stream.queue.role {
+            return Err(Error::invalid(
+                "event",
+                "the events were recorded on different queues, whose timestamps are not read \
+                 against each other",
+            ));
         }
         self.synchronize()?;
         start.synchronize()?;
@@ -1482,10 +1628,7 @@ impl Event {
         let (end, begin) = (read(end_pool)?, read(start_pool)?);
         let physical = self.device.physical();
         // Only the low `timestamp_valid_bits` of a timestamp mean anything.
-        let mask = match physical.timestamp_valid_bits {
-            bits if bits >= 64 => u64::MAX,
-            bits => (1u64 << bits) - 1,
-        };
+        let mask = end_stream.timestamp_mask();
         let ticks = end.wrapping_sub(begin) & mask;
         Ok((ticks as f64 * f64::from(physical.timestamp_period) / 1e6) as f32)
     }
@@ -1507,18 +1650,66 @@ impl Drop for Event {
 mod tests {
     use super::*;
 
+    /// What the two queues' streams know of their queue (`Device::open`).
+    fn queue(role: Role) -> QueueFacts {
+        match role {
+            Role::Compute => QueueFacts {
+                role,
+                family: 2,
+                stages: WORK_STAGES,
+                writes: full_barrier().src_access_mask,
+                accesses: full_barrier().dst_access_mask,
+                timestamp_valid_bits: 64,
+                resets_queries: true,
+            },
+            Role::Transfer => QueueFacts {
+                role,
+                family: 1,
+                stages: vk::PipelineStageFlags::TRANSFER,
+                writes: vk::AccessFlags::TRANSFER_WRITE,
+                accesses: vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                timestamp_valid_bits: 64,
+                resets_queries: false,
+            },
+        }
+    }
+
+    /// A barrier on the copy queue never names a compute stage or a shader access: the
+    /// validation layer refuses `COMPUTE_SHADER` in a barrier on a queue that cannot compute
+    /// (VUID-vkCmdPipelineBarrier-srcStageMask-06461), however the narrowing is set.
+    #[test]
+    fn a_barrier_on_the_copy_queue_names_copies_only() {
+        let copies = queue(Role::Transfer);
+        for narrow in [true, false] {
+            for since in [
+                Since::default(),
+                Since { known: true, ..Since::default() },
+                Since { known: true, transfers: true, ..Since::default() },
+            ] {
+                let (stages, barrier) = since.barrier(narrow, &copies);
+                assert_eq!(stages, vk::PipelineStageFlags::TRANSFER, "{since:?}");
+                assert_eq!(barrier.src_access_mask, vk::AccessFlags::TRANSFER_WRITE);
+                assert_eq!(
+                    barrier.dst_access_mask,
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_barrier_names_the_kinds_of_commands_since_the_last_one() {
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let transfer = vk::PipelineStageFlags::TRANSFER;
+        let queue = queue(Role::Compute);
         // The first command of a buffer follows batches of any kind.
-        let (stages, barrier) = Since::default().barrier(true);
+        let (stages, barrier) = Since::default().barrier(true, &queue);
         assert_eq!(stages, WORK_STAGES);
         assert_eq!(barrier.src_access_mask, full_barrier().src_access_mask);
         let after = |works: &[Work]| {
             let mut since = Since { known: true, ..Since::default() };
             works.iter().for_each(|w| since.add(*w));
-            since.barrier(true)
+            since.barrier(true, &queue)
         };
         // After kernels, no copy is waited for.
         let (stages, barrier) = after(&[Work::Kernel, Work::Kernel]);
@@ -1539,7 +1730,7 @@ mod tests {
         assert_eq!(after(&[Work::Kernel]).1.dst_access_mask, full_barrier().dst_access_mask);
         // With the lever off, every barrier names every source.
         let since = Since { known: true, kernels: true, transfers: false };
-        let (stages, barrier) = since.barrier(false);
+        let (stages, barrier) = since.barrier(false, &queue);
         assert_eq!(
             (stages, barrier.src_access_mask),
             (WORK_STAGES, full_barrier().src_access_mask)

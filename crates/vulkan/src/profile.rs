@@ -100,6 +100,9 @@ pub struct WorkProfile {
     /// since the stream's last take (device-wide: every stream of the device counts).
     pub submits: u64,
     pub submit_ns: u64,
+    /// Of those, the submissions to the copy queue (#439) and the host's time in them.
+    pub copy_submits: u64,
+    pub copy_submit_ns: u64,
     pub host_waits: u64,
     pub host_wait_ns: u64,
     /// Batches submitted whose timestamps could not be read (the driver said they were not
@@ -124,6 +127,8 @@ impl WorkProfile {
         }
         self.submits += other.submits;
         self.submit_ns += other.submit_ns;
+        self.copy_submits += other.copy_submits;
+        self.copy_submit_ns += other.copy_submit_ns;
         self.host_waits += other.host_waits;
         self.host_wait_ns += other.host_wait_ns;
         self.unread += other.unread;
@@ -171,10 +176,21 @@ impl WorkProfile {
         }
         let _ = write!(
             line,
-            "; host: {:.1} submits a step ({:.2} ms submitting) and {:.1} waits ({:.2} ms \
-             waiting)",
+            "; host: {:.1} submits a step ({:.2} ms submitting",
             per_step(self.submits),
             self.submit_ns as f64 / steps.max(1) as f64 / 1e6,
+        );
+        if self.copy_submits > 0 {
+            let _ = write!(
+                line,
+                "; {:.1} of them to the copy queue, {:.2} ms",
+                per_step(self.copy_submits),
+                self.copy_submit_ns as f64 / steps.max(1) as f64 / 1e6,
+            );
+        }
+        let _ = write!(
+            line,
+            ") and {:.1} waits ({:.2} ms waiting)",
             per_step(self.host_waits),
             self.host_wait_ns as f64 / steps.max(1) as f64 / 1e6,
         );
@@ -354,6 +370,17 @@ mod tests {
         );
         // The timed events' stamps are no command: the shortest is the fast kernel.
         assert!(line.contains("; shortest fast 500.0 us;"), "{line}");
+        // The submissions to the copy queue are named when there are any.
+        profile.copy_submits = 4;
+        profile.copy_submit_ns = 100_000;
+        let line = profile.summary(2, 1);
+        assert!(
+            line.contains(
+                "3.0 submits a step (0.25 ms submitting; 2.0 of them to the copy queue, 0.05 ms) \
+                 and 1.0 waits (1.50 ms waiting)"
+            ),
+            "{line}"
+        );
         assert!(line.contains("top: slow 1.50 ms (1.0x, 1500.0 us)"), "{line}");
     }
 }

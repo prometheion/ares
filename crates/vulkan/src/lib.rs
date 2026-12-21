@@ -47,8 +47,9 @@
 //!
 //! - `Device::open(index)` has no `Wait`; `open_with` takes one.
 //! - A stream is a recorder: work is recorded and submitted in batches, and
-//!   `flush` exists to submit early. There are no stream priorities (the
-//!   device has one queue).
+//!   `flush` exists to submit early. There are no stream priorities; a device has a
+//!   compute queue and, where the loader reports one, a copy queue
+//!   ([`Stream::on_transfer_queue`]), ordered against it by events like CUDA's streams.
 //! - [`PinnedBuffer`], [`HostRegistration`] and `copy_from_host` / `copy_to_host`
 //!   take CUDA's calls, over imports of the host memory into every open device (the
 //!   `host` module), except on AMD's drivers, which take no imported host pages and use

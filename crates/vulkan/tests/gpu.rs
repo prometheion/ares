@@ -111,6 +111,16 @@ fn upload_f32(device: &Device, values: &[f32]) -> DeviceBuffer {
     buffer
 }
 
+/// A stream of each kind the device has: on the compute queue, and on the copy queue where the
+/// device has one (#439).
+fn streams_of_each_kind(device: &Device) -> Vec<(&'static str, Stream)> {
+    let mut streams = vec![("compute queue", Stream::new(device).unwrap())];
+    if device.info().transfer_queue.is_some() {
+        streams.push(("copy queue", Stream::on_transfer_queue(device).unwrap()));
+    }
+    streams
+}
+
 #[test]
 fn describes_devices_without_opening_them() {
     if gpus().is_none() {
@@ -298,7 +308,16 @@ fn large_transfers_cross_chunk_boundaries() {
 fn page_locked_host_memory_is_copied_from_and_to_on_a_stream() {
     let Some(gpus) = gpus() else { return };
     for Gpu { device, .. } in gpus {
-        let stream = Stream::new(device).unwrap();
+        for (kind, stream) in streams_of_each_kind(device) {
+            eprintln!("{}: pinned copies on the {kind}", device.info().name);
+            pinned_copies_on(device, &stream);
+        }
+    }
+}
+
+/// The checks of `page_locked_host_memory_is_copied_from_and_to_on_a_stream` on one stream.
+fn pinned_copies_on(device: &Device, stream: &Stream) {
+    {
         let mut pinned = PinnedBuffer::new(device, 10_000).unwrap();
         assert!(pinned.iter().all(|b| *b == 0), "zeroed");
         for (i, b) in pinned.iter_mut().enumerate() {
@@ -323,7 +342,7 @@ fn page_locked_host_memory_is_copied_from_and_to_on_a_stream() {
                 device.info().name,
                 device.host_rule()
             );
-            continue;
+            return;
         }
         let len = 3 * 4096;
         // SAFETY: an anonymous private mapping of `len` bytes, unmapped below.
@@ -1072,46 +1091,48 @@ fn copies_and_fills_refuse_what_vulkan_cannot_do() {
     // another allocation may be adjacent to `buffer`, and a pointer at its end would then
     // be inside the other buffer (#155).
     for Gpu { device, .. } in &isolated() {
-        let stream = Stream::new(device).unwrap();
-        let buffer = DeviceBuffer::new(device, 1 << 16).unwrap();
-        let staging = StagingBuffer::new(device, 1 << 10).unwrap();
-        let outside = DevicePtr::NULL;
-        let past_the_end = buffer.ptr().offset(1 << 16);
-        // SAFETY: every call is refused before anything is recorded.
-        unsafe {
-            // Addresses that are not inside one live buffer.
-            assert!(stream.fill(outside, 0, 16).is_err());
-            assert!(stream.fill(past_the_end, 0, 4).is_err());
-            assert!(stream.fill(buffer.ptr().offset((1 << 16) - 4), 0, 8).is_err());
-            assert!(stream.copy(buffer.ptr(), outside, 16).is_err());
-            assert!(stream.copy(outside, buffer.ptr(), 16).is_err());
-        }
-        let other = DeviceBuffer::new(device, 1 << 16).unwrap();
-        // SAFETY: every call is refused before anything is recorded.
-        unsafe {
-            // A copy cannot straddle two buffers even if they were adjacent.
-            assert!(stream.copy(other.ptr(), buffer.ptr().offset(1 << 15), 1 << 16).is_err());
-            // Fills are in whole, aligned 32-bit words.
-            assert!(stream.fill(buffer.ptr().offset(1), 0, 8).is_err());
-            assert!(stream.fill(buffer.ptr(), 0, 6).is_err());
-            // Overlapping ranges of one buffer.
-            assert!(stream.copy(buffer.ptr().offset(8), buffer.ptr(), 16).is_err());
-            // Staging bounds.
-            assert!(stream.copy_from_staging(buffer.ptr(), &staging, 1000, 25).is_err());
-            assert!(stream.copy_to_staging(&staging, usize::MAX, buffer.ptr(), 2).is_err());
-        }
-        // Nothing was recorded for any of them.
-        assert_eq!(stream.pending_commands(), 0);
+        for (kind, stream) in streams_of_each_kind(device) {
+            let buffer = DeviceBuffer::new(device, 1 << 16).unwrap();
+            let staging = StagingBuffer::new(device, 1 << 10).unwrap();
+            let outside = DevicePtr::NULL;
+            let past_the_end = buffer.ptr().offset(1 << 16);
+            // SAFETY: every call is refused before anything is recorded.
+            unsafe {
+                // Addresses that are not inside one live buffer.
+                assert!(stream.fill(outside, 0, 16).is_err());
+                assert!(stream.fill(past_the_end, 0, 4).is_err());
+                assert!(stream.fill(buffer.ptr().offset((1 << 16) - 4), 0, 8).is_err());
+                assert!(stream.copy(buffer.ptr(), outside, 16).is_err());
+                assert!(stream.copy(outside, buffer.ptr(), 16).is_err());
+            }
+            let other = DeviceBuffer::new(device, 1 << 16).unwrap();
+            // SAFETY: every call is refused before anything is recorded.
+            unsafe {
+                // A copy cannot straddle two buffers even if they were adjacent.
+                assert!(stream.copy(other.ptr(), buffer.ptr().offset(1 << 15), 1 << 16).is_err());
+                // Fills are in whole, aligned 32-bit words.
+                assert!(stream.fill(buffer.ptr().offset(1), 0, 8).is_err());
+                assert!(stream.fill(buffer.ptr(), 0, 6).is_err());
+                // Overlapping ranges of one buffer.
+                assert!(stream.copy(buffer.ptr().offset(8), buffer.ptr(), 16).is_err());
+                // Staging bounds.
+                assert!(stream.copy_from_staging(buffer.ptr(), &staging, 1000, 25).is_err());
+                assert!(stream.copy_to_staging(&staging, usize::MAX, buffer.ptr(), 2).is_err());
+            }
+            // Nothing was recorded for any of them.
+            assert_eq!(stream.pending_commands(), 0);
 
-        // Adjacent ranges of one buffer are not an overlap.
-        // SAFETY: both ranges are inside `buffer`.
-        unsafe {
-            stream.copy(buffer.ptr().offset(16), buffer.ptr(), 16).unwrap();
-            // Zero-length operations do nothing, even on bad addresses.
-            stream.copy(outside, outside, 0).unwrap();
-            stream.fill(outside, 0, 0).unwrap();
+            // Adjacent ranges of one buffer are not an overlap.
+            // SAFETY: both ranges are inside `buffer`.
+            unsafe {
+                stream.copy(buffer.ptr().offset(16), buffer.ptr(), 16).unwrap();
+                // Zero-length operations do nothing, even on bad addresses.
+                stream.copy(outside, outside, 0).unwrap();
+                stream.fill(outside, 0, 0).unwrap();
+            }
+            stream.synchronize().unwrap();
+            eprintln!("{}: refusals and adjacent copies on the {kind}", device.info().name);
         }
-        stream.synchronize().unwrap();
     }
 }
 
@@ -1820,50 +1841,71 @@ fn events_order_streams_of_one_device_and_time_work() {
     let Some(gpus) = gpus() else { return };
     for Gpu { device, kernels } in gpus {
         let producer = Stream::new(device).unwrap();
-        let consumer = Stream::new(device).unwrap();
-        let n = 1u32 << 22;
-        let x = upload_f32(device, &vec![1.0; n as usize]);
-        let y = upload_f32(device, &vec![0.0; n as usize]);
-        let z = DeviceBuffer::new(device, u64::from(n) * 4).unwrap();
+        // The consumer is a stream of each kind in turn: another on the compute queue, and one
+        // on the copy queue, which waits for the compute queue's event.
+        for (kind, consumer) in streams_of_each_kind(device) {
+            let n = 1u32 << 22;
+            let x = upload_f32(device, &vec![1.0; n as usize]);
+            let y = upload_f32(device, &vec![0.0; n as usize]);
+            let z = DeviceBuffer::new(device, u64::from(n) * 4).unwrap();
 
-        // A never-recorded event is done, and waiting for it does nothing.
-        let never = Event::new(device).unwrap();
-        assert!(never.is_done().unwrap());
-        never.synchronize().unwrap();
-        consumer.wait_event(&never).unwrap();
+            // A never-recorded event is done, and waiting for it does nothing.
+            let never = Event::new(device).unwrap();
+            assert!(never.is_done().unwrap());
+            never.synchronize().unwrap();
+            consumer.wait_event(&never).unwrap();
 
-        let (start, stop) = (Event::timed(device).unwrap(), Event::timed(device).unwrap());
-        let ready = Event::new(device).unwrap();
-        start.record(&producer).unwrap();
-        let rounds = 200;
-        for _ in 0..rounds {
-            // SAFETY: both buffers hold `n` values on this device.
-            unsafe { kernels.add_f32(&producer, y.ptr(), x.ptr(), n).unwrap() };
+            let (start, stop) = (Event::timed(device).unwrap(), Event::timed(device).unwrap());
+            let ready = Event::new(device).unwrap();
+            start.record(&producer).unwrap();
+            let rounds = 200;
+            for _ in 0..rounds {
+                // SAFETY: both buffers hold `n` values on this device.
+                unsafe { kernels.add_f32(&producer, y.ptr(), x.ptr(), n).unwrap() };
+            }
+            stop.record(&producer).unwrap();
+            ready.record(&producer).unwrap();
+
+            // The consumer copies `y` once the producer has finished adding.
+            consumer.wait_event(&ready).unwrap();
+            // SAFETY: whole buffers of the same size.
+            unsafe { consumer.copy(z.ptr(), y.ptr(), n as usize * 4).unwrap() };
+            consumer.synchronize().unwrap();
+            assert!(ready.is_done().unwrap());
+            assert!(read_f32(&z, n as usize).iter().all(|v| *v == rounds as f32));
+
+            let ms = stop.elapsed_ms_since(&start).unwrap();
+            // 200 launches over 16 MiB of reads and 16 MiB of writes: at least
+            // some microseconds each, and not longer than the host waited.
+            eprintln!("{device:?}: {rounds} launches of {n} values took {ms:.3} ms on the device");
+            assert!(ms > 0.05 && ms < 5000.0, "{ms}");
+            // Events made without timing refuse to be timed.
+            assert!(ready.elapsed_ms_since(&start).is_err());
+            assert!(never.elapsed_ms_since(&start).is_err());
+
+            // An event can be recorded again; it then means the new point.
+            ready.record(&consumer).unwrap();
+            ready.synchronize().unwrap();
+            assert!(ready.is_done().unwrap());
+
+            // Copies are timed on their own queue, and a time is not read across queues.
+            let (copy_start, copy_stop) =
+                (Event::timed(device).unwrap(), Event::timed(device).unwrap());
+            copy_start.record(&consumer).unwrap();
+            for _ in 0..50 {
+                // SAFETY: whole buffers of the same size.
+                unsafe { consumer.copy(z.ptr(), y.ptr(), n as usize * 4).unwrap() };
+            }
+            copy_stop.record(&consumer).unwrap();
+            let copy_ms = copy_stop.elapsed_ms_since(&copy_start).unwrap();
+            eprintln!("{device:?}: 50 copies of {n} values took {copy_ms:.3} ms on the {kind}");
+            assert!(copy_ms > 0.05 && copy_ms < 5000.0, "{copy_ms}");
+            assert_eq!(
+                copy_stop.elapsed_ms_since(&start).is_err(),
+                consumer.is_on_transfer_queue(),
+                "events of two queues are not read against each other, those of one are"
+            );
         }
-        stop.record(&producer).unwrap();
-        ready.record(&producer).unwrap();
-
-        // The consumer copies `y` once the producer has finished adding.
-        consumer.wait_event(&ready).unwrap();
-        // SAFETY: whole buffers of the same size.
-        unsafe { consumer.copy(z.ptr(), y.ptr(), n as usize * 4).unwrap() };
-        consumer.synchronize().unwrap();
-        assert!(ready.is_done().unwrap());
-        assert!(read_f32(&z, n as usize).iter().all(|v| *v == rounds as f32));
-
-        let ms = stop.elapsed_ms_since(&start).unwrap();
-        // 200 launches over 16 MiB of reads and 16 MiB of writes: at least
-        // some microseconds each, and not longer than the host waited.
-        eprintln!("{device:?}: {rounds} launches of {n} values took {ms:.3} ms on the device");
-        assert!(ms > 0.05 && ms < 5000.0, "{ms}");
-        // Events made without timing refuse to be timed.
-        assert!(ready.elapsed_ms_since(&start).is_err());
-        assert!(never.elapsed_ms_since(&start).is_err());
-
-        // An event can be recorded again; it then means the new point.
-        ready.record(&consumer).unwrap();
-        ready.synchronize().unwrap();
-        assert!(ready.is_done().unwrap());
     }
 }
 
@@ -2013,5 +2055,431 @@ fn a_host_far_ahead_of_the_device_is_slowed_down_and_loses_nothing() {
         stream.synchronize().unwrap();
         assert_eq!(stream.submissions(), u64::from(launches));
         assert!(read_f32(&y, n as usize).iter().all(|v| *v == launches as f32));
+    }
+}
+
+// ---- The copy queue (#439) -----------------------------------------------------------------
+//
+// A stream on the copy queue is ordered against the streams of the compute queue by events and
+// host waits alone, in both directions: what a kernel reads, a copy stream writes only after an
+// event that follows the kernel, and what a copy stream wrote, a kernel reads only after an event
+// that follows the copy. These tests hold the streams to that, on the devices that have a copy
+// queue.
+
+/// Random finite f32 values, none of them zero, for data that must arrive bit for bit.
+fn random_values(rng: &mut Rng, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|_| {
+            let value = rng.unit();
+            if value == 0.0 { 0.5 } else { value }
+        })
+        .collect()
+}
+
+/// Page-locked memory for `device` that holds `values`.
+fn pinned_f32(device: &Device, values: &[f32]) -> PinnedBuffer {
+    let mut pinned = PinnedBuffer::for_device(device, values.len() * 4).unwrap();
+    for (chunk, value) in pinned.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    pinned
+}
+
+/// The devices of the tests that have a copy queue; the others are named and left out.
+fn with_copy_queue(gpus: &'static [Gpu]) -> impl Iterator<Item = &'static Gpu> {
+    gpus.iter().filter(|gpu| {
+        let has = gpu.device.info().transfer_queue.is_some();
+        if !has {
+            eprintln!("skipped on {}: it has no copy queue", gpu.device.info().name);
+        }
+        has
+    })
+}
+
+/// Makes a stream of one kind on a device.
+type StreamMaker = fn(&Device) -> Stream;
+
+fn same_bits(got: &[f32], want: &[f32]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
+/// Read after write: a stream on the copy queue uploads 64 MiB, an event follows it, and a
+/// kernel on the compute queue reads once it has waited for the event. Every value arrives.
+#[test]
+fn a_kernel_reads_what_a_copy_stream_uploaded_once_it_has_waited_for_the_event() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, kernels } in with_copy_queue(gpus) {
+        let n = 16usize << 20;
+        let mut rng = Rng(0x1357_9bdf_2468_ace0);
+        let values = random_values(&mut rng, n);
+        let pinned = pinned_f32(device, &values);
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        let compute = Stream::new(device).unwrap();
+        for round in 0..4 {
+            // The target holds something else first, so that a kernel that reads early shows.
+            let x = upload_f32(device, &vec![-3.0; n]);
+            let out = upload_f32(device, &vec![0.0; n]);
+            let uploaded = Event::new(device).unwrap();
+            let begun = Instant::now();
+            // SAFETY: the pinned memory is alive and unchanged until the synchronisation below;
+            // the buffer holds `n` values.
+            unsafe { copy.copy_from_host(x.ptr(), pinned.as_ptr(), n * 4).unwrap() };
+            uploaded.record(&copy).unwrap();
+            compute.wait_event(&uploaded).unwrap();
+            // SAFETY: both buffers hold `n` values on this device.
+            unsafe { kernels.add_f32(&compute, out.ptr(), x.ptr(), n as u32).unwrap() };
+            compute.synchronize().unwrap();
+            let took = begun.elapsed();
+            let got = read_f32(&out, n);
+            // Zero plus a value is the value, exactly.
+            assert!(same_bits(&got, &values), "{}: round {round}", device.info().name);
+            if round == 3 {
+                eprintln!(
+                    "{}: 64 MiB uploaded on the copy queue and read by a kernel in {:.2} ms",
+                    device.info().name,
+                    took.as_secs_f64() * 1e3
+                );
+            }
+        }
+    }
+}
+
+/// Write after read: a loop of kernels on the compute queue reads X, an event follows it, and a
+/// copy stream overwrites X once it has waited for the event. What the kernels computed is of the
+/// old X, in every one of 200 rounds. The same rounds without the wait are run as a control and
+/// counted: where the copy overtakes the kernels, they show it.
+#[test]
+fn a_copy_stream_overwrites_what_kernels_read_only_after_they_have_read_it() {
+    let Some(gpus) = gpus() else { return };
+    const ROUNDS: usize = 200;
+    const CONTROL: usize = 40;
+    const LAUNCHES: usize = 100;
+    for Gpu { device, kernels } in with_copy_queue(gpus) {
+        let n = 1usize << 22;
+        let old = |round: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i % 13) + 1 + round % 7) as f32).collect()
+        };
+        let new: Vec<f32> = (0..n).map(|i| ((i % 11) + 1000) as f32).collect();
+        let pinned = pinned_f32(device, &new);
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        let compute = Stream::new(device).unwrap();
+        let x = upload_f32(device, &vec![0.0; n]);
+        let y = upload_f32(device, &vec![0.0; n]);
+        let zeros = f32_bytes(&vec![0.0; n]);
+        let mut overtaken = 0;
+        for round in 0..ROUNDS + CONTROL {
+            let waits = round < ROUNDS;
+            let before = old(round);
+            x.write(0, &f32_bytes(&before)).unwrap();
+            y.write(0, &zeros).unwrap();
+            let consumed = Event::new(device).unwrap();
+            for _ in 0..LAUNCHES {
+                // SAFETY: both buffers hold `n` values on this device.
+                unsafe { kernels.add_f32(&compute, y.ptr(), x.ptr(), n as u32).unwrap() };
+            }
+            consumed.record(&compute).unwrap();
+            if waits {
+                copy.wait_event(&consumed).unwrap();
+            }
+            // SAFETY: the pinned memory is alive and unchanged until the synchronisation below.
+            unsafe { copy.copy_from_host(x.ptr(), pinned.as_ptr(), n * 4).unwrap() };
+            copy.synchronize().unwrap();
+            compute.synchronize().unwrap();
+            // Sums of small whole numbers are exact.
+            let want: Vec<f32> = before.iter().map(|v| v * LAUNCHES as f32).collect();
+            let right = same_bits(&read_f32(&y, n), &want);
+            if waits {
+                assert!(
+                    right,
+                    "{}: round {round}: a kernel read the new values",
+                    device.info().name
+                );
+                assert!(same_bits(&read_f32(&x, n), &new), "the overwrite did not arrive");
+            } else if !right {
+                overtaken += 1;
+            }
+        }
+        eprintln!(
+            "{}: {ROUNDS} rounds right with the wait; without it the copy overtook the kernels in \
+             {overtaken} of {CONTROL}",
+            device.info().name
+        );
+    }
+}
+
+/// Write after write: two streams write one range, the second after an event of the first, in
+/// every pairing of the two queues. The second's data is what stays.
+#[test]
+fn two_streams_that_write_one_range_leave_what_the_second_wrote() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in with_copy_queue(gpus) {
+        let n = 8usize << 20;
+        let mut rng = Rng(0x0bad_cafe_f00d_1234);
+        let (first, second) = (random_values(&mut rng, n), random_values(&mut rng, n));
+        let (pinned_first, pinned_second) =
+            (pinned_f32(device, &first), pinned_f32(device, &second));
+        let target = upload_f32(device, &vec![0.0; n]);
+        let kinds: [(&str, StreamMaker); 2] = [
+            ("copy queue", |d| Stream::on_transfer_queue(d).unwrap()),
+            ("compute queue", |d| Stream::new(d).unwrap()),
+        ];
+        for (first_kind, make_first) in kinds {
+            for (second_kind, make_second) in kinds {
+                for round in 0..10 {
+                    let (a, b) = (make_first(device), make_second(device));
+                    let written = Event::new(device).unwrap();
+                    // SAFETY: the pinned memory is alive and unchanged until the synchronisation
+                    // below; the buffer holds `n` values.
+                    unsafe {
+                        a.copy_from_host(target.ptr(), pinned_first.as_ptr(), n * 4).unwrap()
+                    };
+                    written.record(&a).unwrap();
+                    b.wait_event(&written).unwrap();
+                    // SAFETY: as above.
+                    unsafe {
+                        b.copy_from_host(target.ptr(), pinned_second.as_ptr(), n * 4).unwrap()
+                    };
+                    a.synchronize().unwrap();
+                    b.synchronize().unwrap();
+                    assert!(
+                        same_bits(&read_f32(&target, n), &second),
+                        "{}: the {first_kind}, then the {second_kind}, round {round}",
+                        device.info().name
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The output of kernels goes to the host on a copy stream: the stream waits for the event after
+/// the kernels, and copies the result into page-locked memory.
+#[test]
+fn a_copy_stream_brings_kernel_output_to_the_host_after_the_event() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, kernels } in with_copy_queue(gpus) {
+        let n = 4usize << 20;
+        let mut rng = Rng(0x600d_f00d_0bad_cafe);
+        let values = random_values(&mut rng, n);
+        let x = upload_f32(device, &values);
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        let compute = Stream::new(device).unwrap();
+        let mut host = PinnedBuffer::for_device(device, n * 4).unwrap();
+        for round in 0..20 {
+            host.fill(0xee);
+            let out = upload_f32(device, &vec![0.0; n]);
+            for _ in 0..3 {
+                // SAFETY: both buffers hold `n` values on this device.
+                unsafe { kernels.add_f32(&compute, out.ptr(), x.ptr(), n as u32).unwrap() };
+            }
+            let done = Event::new(device).unwrap();
+            done.record(&compute).unwrap();
+            copy.wait_event(&done).unwrap();
+            // SAFETY: the host does not touch the pinned memory until the synchronisation below.
+            unsafe { copy.copy_to_host(host.as_mut_ptr(), out.ptr(), n * 4).unwrap() };
+            copy.synchronize().unwrap();
+            // The same three additions in the same order.
+            let want: Vec<f32> = values.iter().map(|v| ((0.0 + v) + v) + v).collect();
+            let got: Vec<f32> =
+                host.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            assert!(same_bits(&got, &want), "{}: round {round}", device.info().name);
+        }
+    }
+}
+
+/// A fill on the copy queue writes whole words where it is told and nothing else, and refuses
+/// what Vulkan cannot fill (the refusals of every stream kind are in
+/// `copies_and_fills_refuse_what_vulkan_cannot_do`).
+#[test]
+fn a_fill_on_the_copy_queue_writes_whole_words_in_its_range_only() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in with_copy_queue(gpus) {
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        let buffer = DeviceBuffer::new(device, 1 << 20).unwrap();
+        buffer.write(0, &vec![0xaa; 1 << 20]).unwrap();
+        // SAFETY: the range is inside the buffer, aligned to words.
+        unsafe { copy.fill(buffer.ptr().offset(4096), 0x5c, 8192).unwrap() };
+        // SAFETY: refused before anything is recorded.
+        let refused = unsafe { copy.fill(buffer.ptr().offset(4097), 0x5c, 8192) };
+        assert!(refused.is_err());
+        assert_eq!(copy.pending_commands(), 1);
+        copy.synchronize().unwrap();
+        let mut got = vec![0u8; 1 << 20];
+        buffer.read(0, &mut got).unwrap();
+        for (i, byte) in got.iter().enumerate() {
+            let want = if (4096..4096 + 8192).contains(&i) { 0x5c } else { 0xaa };
+            assert_eq!(*byte, want, "byte {i}");
+        }
+    }
+}
+
+/// The image tower's ping-pong (#450, `Streamed.copy`): units of a RAM home go through two slots
+/// in VRAM, a stream on the copy queue uploading the next unit into one while kernels read the
+/// other. Each slot has an `uploaded` event the kernels wait for and a `consumed` event the next
+/// upload waits for. 1000 units, and every one arrives bit for bit.
+#[test]
+fn units_ping_pong_through_two_slots_between_a_copy_stream_and_kernels() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, kernels } in with_copy_queue(gpus) {
+        const UNITS: usize = 1000;
+        let unit = 16384usize;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let values = random_values(&mut rng, UNITS * unit);
+        let home = pinned_f32(device, &values);
+        let slots = [upload_f32(device, &vec![0.0; unit]), upload_f32(device, &vec![0.0; unit])];
+        let out = upload_f32(device, &vec![0.0; UNITS * unit]);
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        let compute = Stream::new(device).unwrap();
+        let uploaded = [Event::new(device).unwrap(), Event::new(device).unwrap()];
+        let consumed = [Event::new(device).unwrap(), Event::new(device).unwrap()];
+        let begun = Instant::now();
+        for i in 0..UNITS {
+            let slot = i % 2;
+            if i >= 2 {
+                // The slot is free once the kernels that read its last unit have run.
+                copy.wait_event(&consumed[slot]).unwrap();
+            }
+            // SAFETY: the home is alive and unchanged until the synchronisation below, the slot
+            // holds `unit` values.
+            unsafe {
+                copy.copy_from_host(slots[slot].ptr(), home.as_ptr().add(i * unit * 4), unit * 4)
+                    .unwrap()
+            };
+            uploaded[slot].record(&copy).unwrap();
+            compute.wait_event(&uploaded[slot]).unwrap();
+            // SAFETY: the slot and the unit's part of the output hold `unit` values.
+            unsafe {
+                kernels
+                    .add_f32(
+                        &compute,
+                        out.ptr().offset((i * unit * 4) as u64),
+                        slots[slot].ptr(),
+                        unit as u32,
+                    )
+                    .unwrap()
+            };
+            consumed[slot].record(&compute).unwrap();
+        }
+        compute.synchronize().unwrap();
+        copy.synchronize().unwrap();
+        let took = begun.elapsed();
+        let got = read_f32(&out, UNITS * unit);
+        assert!(same_bits(&got, &values), "{}: a unit did not arrive whole", device.info().name);
+        eprintln!(
+            "{}: {UNITS} units of {} KiB through two slots in {:.1} ms",
+            device.info().name,
+            unit * 4 / 1024,
+            took.as_secs_f64() * 1e3
+        );
+    }
+}
+
+/// The copy queue runs no kernel, and the times of two queues are not read against each other.
+#[test]
+fn the_copy_queue_refuses_kernels_and_times_of_the_other_queue() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, kernels } in with_copy_queue(gpus) {
+        let name = &device.info().name;
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        assert!(copy.is_on_transfer_queue());
+        let compute = Stream::new(device).unwrap();
+        assert!(!compute.is_on_transfer_queue());
+        let x = upload_f32(device, &[1.0; 64]);
+        let y = upload_f32(device, &[0.0; 64]);
+        // SAFETY: both buffers hold 64 values; the launch is refused before it is recorded.
+        let refused = unsafe { kernels.add_f32(&copy, y.ptr(), x.ptr(), 64) };
+        let message = refused.expect_err("a kernel on the copy queue").to_string();
+        assert!(message.contains("copy queue"), "{name}: {message}");
+        assert_eq!(copy.pending_commands(), 0);
+        // The same launch on the compute queue runs.
+        // SAFETY: as above.
+        unsafe { kernels.add_f32(&compute, y.ptr(), x.ptr(), 64).unwrap() };
+        compute.synchronize().unwrap();
+        assert!(read_f32(&y, 64).iter().all(|v| *v == 1.0));
+
+        let (on_copy, on_compute) = (Event::timed(device).unwrap(), Event::timed(device).unwrap());
+        on_copy.record(&copy).unwrap();
+        on_compute.record(&compute).unwrap();
+        on_copy.synchronize().unwrap();
+        on_compute.synchronize().unwrap();
+        for (end, start) in [(&on_copy, &on_compute), (&on_compute, &on_copy)] {
+            let message = end.elapsed_ms_since(start).expect_err("across queues").to_string();
+            assert!(message.contains("different queues"), "{name}: {message}");
+        }
+        // Each queue's own times work, an event of the copy queue recorded again too.
+        let again = Event::timed(device).unwrap();
+        again.record(&copy).unwrap();
+        assert!(again.elapsed_ms_since(&on_copy).unwrap() >= 0.0);
+        on_copy.record(&copy).unwrap();
+        assert!(on_copy.elapsed_ms_since(&again).unwrap() >= 0.0);
+        on_copy.record(&compute).unwrap();
+        assert!(on_copy.elapsed_ms_since(&on_compute).unwrap() >= 0.0);
+    }
+}
+
+/// Recorded copies are submitted when a stream of either kind is dropped, when the device
+/// synchronizes, and before a buffer they name is freed.
+#[test]
+fn recorded_copies_are_not_lost_when_a_stream_of_either_kind_is_dropped_or_a_buffer_is() {
+    if gpus().is_none() {
+        return;
+    }
+    for Gpu { device, .. } in &isolated() {
+        let len = 1usize << 16;
+        let mut pinned = PinnedBuffer::for_device(device, len).unwrap();
+        for (i, byte) in pinned.iter_mut().enumerate() {
+            *byte = (i * 13 % 251) as u8;
+        }
+        let pattern: Vec<u8> = (0..len).map(|i| (i * 13 % 251) as u8).collect();
+        let y = DeviceBuffer::new(device, len as u64).unwrap();
+        let read = |buffer: &DeviceBuffer| {
+            let mut bytes = vec![0u8; len];
+            buffer.read(0, &mut bytes).unwrap();
+            bytes
+        };
+        let kinds = [false, true]
+            .into_iter()
+            .filter(|copies| !copies || device.info().transfer_queue.is_some());
+        for copies in kinds {
+            let make = || {
+                if copies {
+                    Stream::on_transfer_queue(device).unwrap()
+                } else {
+                    Stream::new(device).unwrap()
+                }
+            };
+            let kind = if copies { "copy queue" } else { "compute queue" };
+            y.write(0, &vec![0u8; len]).unwrap();
+            {
+                let stream = make();
+                // SAFETY: the pinned memory and the buffer hold `len` bytes.
+                unsafe { stream.copy_from_host(y.ptr(), pinned.as_ptr(), len).unwrap() };
+                assert_eq!(stream.pending_commands(), 1);
+                // Dropped without flush or synchronize.
+            }
+            device.synchronize().unwrap();
+            assert_eq!(read(&y), pattern, "{kind}: a dropped stream");
+
+            // `Device::synchronize` flushes streams that still hold recorded work.
+            let stream = make();
+            // SAFETY: the range is inside the buffer, aligned to words.
+            unsafe { stream.fill(y.ptr(), 0x11, len).unwrap() };
+            assert_eq!(stream.pending_commands(), 1);
+            device.synchronize().unwrap();
+            assert_eq!(stream.pending_commands(), 0);
+            assert!(stream.is_idle().unwrap());
+            assert!(read(&y).iter().all(|b| *b == 0x11), "{kind}: the device's synchronize");
+
+            // Freeing a buffer first runs the commands that name it.
+            let temporary = DeviceBuffer::new(device, len as u64).unwrap();
+            // SAFETY: both ranges are whole buffers of `len` bytes.
+            unsafe {
+                stream.fill(temporary.ptr(), 0x22, len).unwrap();
+                stream.copy(y.ptr(), temporary.ptr(), len).unwrap();
+            }
+            drop(temporary);
+            stream.synchronize().unwrap();
+            assert!(read(&y).iter().all(|b| *b == 0x22), "{kind}: a freed buffer");
+        }
     }
 }

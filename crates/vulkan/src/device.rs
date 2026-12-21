@@ -17,7 +17,7 @@ use crate::instance::{
 use crate::memory::DevicePtr;
 use crate::placement::KernelMemory;
 use crate::stream::StreamInner;
-use crate::transfer::Transfer;
+use crate::transfer::{Transfer, WORK_STAGES, full_barrier};
 
 /// Where a device sits on the PCI bus. Two devices behind the same host
 /// bridge can exchange data directly when the driver allows peer access.
@@ -234,6 +234,9 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Counts {
     pub submits: u64,
     pub submit_ns: u64,
+    /// Of the submissions, the ones to the copy queue, and the host's time in them.
+    pub copy_submits: u64,
+    pub copy_submit_ns: u64,
     pub host_waits: u64,
     pub host_wait_ns: u64,
 }
@@ -304,11 +307,42 @@ pub(crate) enum Role {
     Transfer,
 }
 
+/// What a stream on a queue needs to know of it, copied into the stream when it is made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueFacts {
+    pub(crate) role: Role,
+    /// The queue's family.
+    pub(crate) family: u32,
+    /// The pipeline stages of the queue's work: the stages a barrier on the queue may name
+    /// (the compute queue's kernels and copies, the copy queue's copies only: a barrier that
+    /// names a compute stage on a queue that cannot compute is an error).
+    pub(crate) stages: vk::PipelineStageFlags,
+    /// The accesses the queue's work writes, and the ones its later commands read and write.
+    pub(crate) writes: vk::AccessFlags,
+    pub(crate) accesses: vk::AccessFlags,
+    /// The bits of the queue's timestamps (0: it writes none).
+    pub(crate) timestamp_valid_bits: u32,
+    /// Whether the queue resets a query pool in a command buffer; if not, the host does.
+    pub(crate) resets_queries: bool,
+}
+
+impl QueueFacts {
+    /// The barrier that makes every earlier write of the queue's work visible to every later
+    /// command on it: the compute queue's names kernels and copies, the copy queue's copies.
+    pub(crate) fn barrier(&self) -> (vk::PipelineStageFlags, vk::MemoryBarrier<'static>) {
+        (
+            self.stages,
+            vk::MemoryBarrier::default()
+                .src_access_mask(self.writes)
+                .dst_access_mask(self.accesses),
+        )
+    }
+}
+
 /// A queue of a device, and the lock around its submissions where it needs one.
 pub(crate) struct Queue {
     raw: vk::Queue,
-    /// The queue's family.
-    pub(crate) family: u32,
+    pub(crate) facts: QueueFacts,
     /// Held while a batch is submitted to the queue, when the queue is not internally
     /// synchronized ([`LockPolicy::per_queue`]).
     lock: Option<Mutex<()>>,
@@ -357,10 +391,12 @@ pub(crate) struct Inner {
     /// Whether streams made from now on take a profile of their commands
     /// ([`Device::profile_streams`]).
     profiled: AtomicBool,
-    /// Submissions to the queue and the nanoseconds the host spent in them, host waits for a
+    /// Submissions to the queues and the nanoseconds the host spent in them, host waits for a
     /// timeline and the nanoseconds they took.
     submits: AtomicU64,
     submit_ns: AtomicU64,
+    copy_submits: AtomicU64,
+    copy_submit_ns: AtomicU64,
     host_waits: AtomicU64,
     host_wait_ns: AtomicU64,
     /// Pipelines made for the device and the nanoseconds the driver took to make them.
@@ -481,7 +517,10 @@ impl Device {
             .storage_buffer8_bit_access(quantized)
             // Cooperative matrices are used under the Vulkan memory model, with f16 operands.
             .vulkan_memory_model(quantized || cooperative)
-            .shader_float16(float16_enabled(physical));
+            .shader_float16(float16_enabled(physical))
+            // A copy queue that cannot reset a query pool in a command buffer has its
+            // timestamps reset by the host.
+            .host_query_reset(physical.host_query_reset);
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
             .shader_integer_dot_product(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -583,13 +622,38 @@ impl Device {
         };
         let queue_count = 1 + usize::from(transfer.is_some());
         let locks = LockPolicy::of(physical.info.vendor_id, sync, queue_count);
-        let make = |family: u32, index: u32| Queue {
-            raw: fetch(family, index),
-            family,
+        let make = |facts: QueueFacts, index: u32| Queue {
+            raw: fetch(facts.family, index),
+            facts,
             lock: locks.per_queue.then(|| Mutex::new(())),
         };
-        let queue = make(physical.queue_family, 0);
-        let transfer = transfer.map(|t| make(t.family, t.index));
+        let queue = make(
+            QueueFacts {
+                role: Role::Compute,
+                family: physical.queue_family,
+                stages: WORK_STAGES,
+                writes: full_barrier().src_access_mask,
+                accesses: full_barrier().dst_access_mask,
+                timestamp_valid_bits: physical.timestamp_valid_bits,
+                resets_queries: true,
+            },
+            0,
+        );
+        // The copy queue's work is copies and fills: their stage and their accesses only.
+        let transfer = transfer.map(|t| {
+            make(
+                QueueFacts {
+                    role: Role::Transfer,
+                    family: t.family,
+                    stages: vk::PipelineStageFlags::TRANSFER,
+                    writes: vk::AccessFlags::TRANSFER_WRITE,
+                    accesses: vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    timestamp_valid_bits: physical.transfer_timestamp_bits,
+                    resets_queries: physical.transfer_resets_queries,
+                },
+                t.index,
+            )
+        });
         let pipeline_stats = pipeline_stats
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance.raw, &raw));
         let memory_fd = listed(ash::khr::external_memory_fd::NAME)
@@ -624,6 +688,8 @@ impl Device {
             profiled: AtomicBool::new(false),
             submits: AtomicU64::new(0),
             submit_ns: AtomicU64::new(0),
+            copy_submits: AtomicU64::new(0),
+            copy_submit_ns: AtomicU64::new(0),
             host_waits: AtomicU64::new(0),
             host_wait_ns: AtomicU64::new(0),
             pipelines: AtomicU64::new(0),
@@ -715,6 +781,8 @@ impl Device {
         Counts {
             submits: self.0.submits.load(Ordering::Relaxed),
             submit_ns: self.0.submit_ns.load(Ordering::Relaxed),
+            copy_submits: self.0.copy_submits.load(Ordering::Relaxed),
+            copy_submit_ns: self.0.copy_submit_ns.load(Ordering::Relaxed),
             host_waits: self.0.host_waits.load(Ordering::Relaxed),
             host_wait_ns: self.0.host_wait_ns.load(Ordering::Relaxed),
         }
@@ -734,7 +802,7 @@ impl Device {
     /// The family of the compute queue and of the copy queue, where the device has one: the same
     /// family where the copy queue is the compute family's second queue.
     pub fn queue_families(&self) -> (u32, Option<u32>) {
-        (self.0.queue.family, self.0.copy_queue.as_ref().map(|queue| queue.family))
+        (self.0.queue.facts.family, self.0.copy_queue.as_ref().map(|queue| queue.facts.family))
     }
 
     /// How submissions to the device's queues are locked, in words, for the log: whether the host
@@ -945,8 +1013,13 @@ impl Device {
         // only without it); every handle in the batch is alive, and the caller keeps the
         // command buffers and semaphores alive until the batch has finished.
         let submitted = unsafe { self.0.raw.queue_submit(queue.raw, &[submit], fence) };
-        self.0.submit_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let took = begun.elapsed().as_nanos() as u64;
+        self.0.submit_ns.fetch_add(took, Ordering::Relaxed);
         self.0.submits.fetch_add(1, Ordering::Relaxed);
+        if role == Role::Transfer {
+            self.0.copy_submit_ns.fetch_add(took, Ordering::Relaxed);
+            self.0.copy_submits.fetch_add(1, Ordering::Relaxed);
+        }
         submitted.map_err(|result| {
             // The driver is asked about the fault of a lost device, and of no other failure.
             let report = (result == vk::Result::ERROR_DEVICE_LOST).then(|| self.lost_report());

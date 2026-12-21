@@ -51,6 +51,24 @@ batches of 256 and answered garbage (a 64-row step takes 18.8 s there).
   are the pipelines' (#255). Until then the load warns when a measured step takes 5 s or more
   (`long_step_warning` in `crates/server/src/load/start.rs`); `--ubatch-size` avoids it.
 
+**Queues and the order between them (#439).** A stream is on the compute queue (`Stream::new`) or
+on the copy queue (`Stream::on_transfer_queue`, which copies and fills and runs no kernel). On one
+queue, streams are ordered by submission order and the barrier before every command. Between the
+queues, a stream is ordered only by an event (a timeline semaphore) or a wait of the host, in both
+directions, as CUDA's streams are:
+
+| Order | Rule |
+| --- | --- |
+| Read after write | the kernel's stream waits for an event recorded after the upload |
+| Write after read | a copy into memory a kernel reads waits for a "consumed" event recorded after that kernel; llama.cpp's transfer queue lacks it (its #34002), and without the wait a copy overtook 40 of 40 loops of kernels here |
+| Write after write | the second stream waits for an event of the first |
+
+Only callers that already order their copies by events both ways open a copy stream. A copy
+stream's barriers name the copy stage and the copy accesses only (a compute stage in a barrier on a
+queue that cannot compute is an error), a launch on it is refused, its timestamps are its own
+(the host resets their queries where its family cannot, `hostQueryReset`), and the step profile
+counts the submissions to the copy queue apart.
+
 ### Barriers
 
 Kernels take addresses, so a stream cannot see which commands depend on which: **it puts a
@@ -132,7 +150,6 @@ families, every buffer of the crate (and the probe of its memory types, the stag
 synchronous copies) is made `SHARING_MODE_CONCURRENT` over both: for a buffer that costs nothing
 and needs no hand-over of ownership between the queues. Opening a device costs about 128 KiB of
 the driver's heap on the RTX 4070 and the RTX 3060 (`opening_a_device_with_its_copy_queue_takes_little_video_memory`).
-Nothing runs on the copy queue yet.
 
 `Device::locks_note` says which applies. `ARES_TEST_VULKAN_QUEUE_LOCKS=host` opens a device
 without the extension, to run the locked path on a card that has it and to compare. `ash` 0.38

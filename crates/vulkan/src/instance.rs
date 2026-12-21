@@ -270,6 +270,15 @@ pub(crate) struct Physical {
     /// The queue family the engine runs its kernels on; `u32::MAX` when there is none.
     pub(crate) queue_family: u32,
     pub(crate) timestamp_valid_bits: u32,
+    /// The timestamp bits of the copy queue's family (0: its queue writes none).
+    pub(crate) transfer_timestamp_bits: u32,
+    /// Whether the copy queue's family resets a query pool in a command buffer
+    /// (`vkCmdResetQueryPool` needs a queue that draws or computes; the second queue of the
+    /// compute family does, a family that only copies does not).
+    pub(crate) transfer_resets_queries: bool,
+    /// Whether the device resets a query pool from the host (`hostQueryReset`, core in 1.2),
+    /// which a copy queue that cannot reset in a command buffer needs for its timestamps.
+    pub(crate) host_query_reset: bool,
     /// Whether the device implements `VK_KHR_internally_synchronized_queues` and says it can
     /// run its queues without the host's locks ([`InternallySynchronizedQueues`]).
     pub(crate) internally_synchronized: bool,
@@ -806,6 +815,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     };
     let mut coop_supported = false;
     let mut internally_synchronized = false;
+    let mut host_query_reset = false;
     let mut device_fault = false;
     let mut full_subgroups = false;
     let mut storage_16bit = false;
@@ -940,6 +950,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             no_quantized(reason.into());
         }
         shader_float16 = v12.shader_float16 == vk::TRUE;
+        host_query_reset = v12.host_query_reset == vk::TRUE;
         if v12.vulkan_memory_model != vk::TRUE {
             no_quantized("it lacks vulkanMemoryModel".into());
         }
@@ -1098,6 +1109,17 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         device_heap,
         queue_family: family.map_or(u32::MAX, |f| f as u32),
         timestamp_valid_bits: families.get(family_index).map_or(0, |f| f.timestamp_valid_bits),
+        transfer_timestamp_bits: picks
+            .transfer
+            .and_then(|t| families.get(t.family as usize))
+            .map_or(0, |f| f.timestamp_valid_bits),
+        transfer_resets_queries: picks
+            .transfer
+            .and_then(|t| families.get(t.family as usize))
+            .is_some_and(|f| {
+                f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+            }),
+        host_query_reset,
         internally_synchronized,
         timestamp_period: props.limits.timestamp_period,
         max_work_group_count: props.limits.max_compute_work_group_count,
