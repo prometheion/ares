@@ -31,6 +31,8 @@ static HEAD_NORM_ROPE: &[u8] = spv!("dflash_head_norm_rope");
 static RING_WRITE: &[u8] = spv!("dflash_ring_write");
 static ATTEND: &[u8] = spv!("dflash_attend");
 static SWIGLU: &[u8] = spv!("dflash_swiglu");
+static TOP: &[u8] = spv!("dflash_top");
+static SELECT: &[u8] = spv!("dflash_select");
 
 /// Threads of the kernels with one thread per value.
 const THREADS: u32 = 256;
@@ -150,8 +152,9 @@ pub struct DflashKernels {
     ring_write: Function,
     attend: Function,
     swiglu: Function,
+    top: Function,
+    select: Function,
     /// The codebooks of the i-quants (`weights::upload_tables`), for the selector.
-    #[allow(dead_code)]
     tables: Arc<DeviceBuffer>,
 }
 
@@ -178,6 +181,8 @@ impl DflashKernels {
             ring_write: main(RING_WRITE)?,
             attend: main(ATTEND)?,
             swiglu: main(SWIGLU)?,
+            top: main(TOP)?,
+            select: main(SELECT)?,
             tables: upload_tables(device)?,
         })
     }
@@ -419,6 +424,95 @@ impl DflashKernels {
             .f32(scale);
         // SAFETY: as documented.
         unsafe { self.attend.launch(stream, [sequences, heads, block.div_ceil(4)], args) }
+    }
+
+    /// The best `k` columns of each row of `n` logits (rows `stride` f32 apart): the larger
+    /// values first, equal values by the smaller column, into `cols` and `vals` (rows of `k`).
+    ///
+    /// # Safety
+    ///
+    /// `logits` holds `rows * stride` f32 and `cols`/`vals` `rows * k`; `k <= n`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn top(
+        &self,
+        stream: &Stream,
+        logits: DevicePtr,
+        n: u32,
+        stride: u32,
+        k: u32,
+        cols: DevicePtr,
+        vals: DevicePtr,
+        rows: u32,
+    ) -> Result<()> {
+        if k == 0 || k > n {
+            return Err(Error::invalid(
+                "dflash candidates",
+                format!("the best {k} of {n} columns"),
+            ));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(logits).ptr(cols).ptr(vals).u32(n).u32(stride).u32(k);
+        // SAFETY: as documented.
+        unsafe { self.top.launch(stream, [rows, 1, 1], args) }
+    }
+
+    /// The selector and the walk for `sequences` passes of `positions` draft positions each:
+    /// see `shaders/dflash_select.comp`. `seqs` holds a [`DflashSelect`] per sequence; `lattice`
+    /// receives `k + k * k` f32 per sequence and position; the drafts go into `record_tokens`
+    /// and `drafts`, their shares into `probs`.
+    ///
+    /// # Safety
+    ///
+    /// Every buffer holds what is named; the tables hold a row for every token the candidates
+    /// and the newest tokens name.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn select(
+        &self,
+        stream: &Stream,
+        cols: DevicePtr,
+        vals: DevicePtr,
+        gate: DevicePtr,
+        head_tokens: DevicePtr,
+        selector: &Selector,
+        positions: u32,
+        seqs: DevicePtr,
+        lattice: DevicePtr,
+        record_tokens: DevicePtr,
+        drafts: DevicePtr,
+        probs: DevicePtr,
+        sequences: u32,
+    ) -> Result<()> {
+        if selector.top_k > DFLASH_MAX_TOP_K || selector.rank > DFLASH_MAX_RANK {
+            return Err(Error::invalid(
+                "dflash selector",
+                format!("{} candidates and a rank of {}", selector.top_k, selector.rank),
+            ));
+        }
+        if sequences == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(cols)
+            .ptr(vals)
+            .ptr(gate)
+            .ptr(head_tokens)
+            .ptr(selector.successor)
+            .ptr(selector.predecessor)
+            .ptr(seqs)
+            .ptr(lattice)
+            .ptr(record_tokens)
+            .ptr(drafts)
+            .ptr(probs)
+            .ptr(self.tables.ptr())
+            .u32(selector.ty)
+            .u32(selector.row_bytes)
+            .u32(selector.rank)
+            .u32(selector.top_k)
+            .u32(positions);
+        // SAFETY: as documented.
+        unsafe { self.select.launch(stream, [sequences, 1, 1], args) }
     }
 }
 

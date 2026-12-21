@@ -704,6 +704,18 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
 | The chunked delta rule of prompts | the row walk |
 | Many-row expert kernels, experts read in RAM | see below |
 
+### The DFlash drafter
+
+The DFlash drafter's kernels ([speculation.md](speculation.md#the-dflash-drafter)) are CUDA's:
+`crates/vulkan/src/dflash.rs` holds `DflashKernels` with the entry points and arguments of
+`ares_cuda::DflashKernels`, and the kernels are `shaders/dflash_*.comp`. The shapes that differ
+from CUDA's are the attention's, in workgroups of 128 invocations (four clusters of 32, one block
+row each), and the selector's rank, walked in shared chunks of 64 so that its rows stay inside
+16 KiB. The heads' norm and rotary turn take their angles exactly in double (Cody and Waite's
+reduction and Taylor series in `shaders/dflash_sincos.glsl`, with the frequency's base passed
+from the host), so the load needs `shaderFloat64` and refuses a device without it by name. The
+selector decodes every weight type `weight_value.glsl` takes.
+
 ## The mixture models' kernels (#42)
 
 Both pipelines call the devices only through `ares-gpu`'s traits (`ExpertKernels`,

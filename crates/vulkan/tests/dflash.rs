@@ -7,10 +7,12 @@
 
 use std::sync::OnceLock;
 
+use ares_core::GgmlType;
 use ares_testing::Rng;
+use ares_testing::blocks::random_blocks_of_one_size;
 use ares_vulkan::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, Device, DeviceBuffer,
-    DflashKernels, DflashSelect, DflashSeq, Ring, Selector, Stream, test_devices,
+    DevicePtr, DflashKernels, DflashSelect, DflashSeq, Ring, Selector, Stream, test_devices,
 };
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -99,6 +101,11 @@ fn upload(device: &Device, bytes: &[u8]) -> DeviceBuffer {
 
 fn upload_f32(device: &Device, values: &[f32]) -> DeviceBuffer {
     upload(device, &f32_bytes(values))
+}
+
+fn upload_u32(device: &Device, values: &[u32]) -> DeviceBuffer {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    upload(device, &bytes)
 }
 
 fn read_f32(buffer: &DeviceBuffer, n: usize) -> Vec<f32> {
@@ -450,9 +457,9 @@ fn cpu_head_norm_rope(
                 let mut sq = 0.0f32;
                 for warp in 0..warps {
                     let mut v = [0.0f32; 32];
-                    for lane in 0..32 {
+                    for (lane, value) in v.iter_mut().enumerate() {
                         let i = warp * 32 + lane;
-                        v[lane] = head[i] * head[i] + head[i + half] * head[i + half];
+                        *value = head[i] * head[i] + head[i + half] * head[i + half];
                     }
                     sq += sum32(v);
                 }
@@ -545,9 +552,7 @@ fn the_rotary_sine_and_cosine_agree_with_the_library_at_a_million_tokens() {
     let base = 1e7f32;
     // Each pair is (1, 0): the turn's cosines and sines come back directly.
     let mut x = vec![0.0f32; dim as usize];
-    for i in 0..half {
-        x[i] = 1.0;
-    }
+    x[..half].fill(1.0);
     let position_bytes: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
     for gpu in gpus {
         let x_b = upload_f32(&gpu.device, &x);
@@ -769,11 +774,10 @@ fn cpu_attend(
                     }
                     m = mn;
                     let count = (hi - first).min(32) as usize;
-                    for j in 0..count {
-                        let wj = p[j];
+                    for (j, &wj) in p.iter().enumerate().take(count) {
                         let cell = ((first + j as i64) % i64::from(cells)) as u32;
-                        for d in 0..128 {
-                            acc[d] += wj * half(seq.slot, 1, cell, kh as u32, d as u32);
+                        for (d, a) in acc.iter_mut().enumerate() {
+                            *a += wj * half(seq.slot, 1, cell, kh as u32, d as u32);
                         }
                     }
                     first += 32;
@@ -804,11 +808,10 @@ fn cpu_attend(
                     for a in &mut acc {
                         *a *= fix;
                     }
-                    for j in 0..seen {
-                        let wj = p[j];
+                    for (j, &wj) in p.iter().enumerate().take(seen) {
                         let v_base = ((qs * block_len + j) * kv_heads_len + kh) * 128;
-                        for d in 0..128 {
-                            acc[d] += wj * v[v_base + d];
+                        for (d, a) in acc.iter_mut().enumerate() {
+                            *a += wj * v[v_base + d];
                         }
                     }
                 }
@@ -1041,5 +1044,440 @@ fn the_attention_serves_two_sequences_and_several_kv_heads() {
             heads,
             kv_heads,
         );
+    }
+}
+
+/// `ares_dflash_before`: the larger value first, equal values by the smaller column.
+fn top_before(v: f32, c: u32, bv: f32, bc: u32) -> bool {
+    v > bv || (v == bv && c < bc)
+}
+
+/// The CUDA formula of `top` (`crates/cuda/kernels/dflash.cu:245-311`) on one row.
+fn cpu_top_row(row: &[f32], n: u32, k: u32) -> (Vec<u32>, Vec<f32>) {
+    let mut cols = Vec::with_capacity(k as usize);
+    let mut vals = Vec::with_capacity(k as usize);
+    let mut last_v = f32::MAX;
+    let mut last_c = 0u32;
+    for round in 0..k {
+        let mut v = -f32::MAX;
+        let mut c = u32::MAX;
+        for i in 0..n {
+            let x = row[i as usize];
+            if round != 0 && !top_before(last_v, last_c, x, i) {
+                continue;
+            }
+            if c == u32::MAX || top_before(x, i, v, c) {
+                v = x;
+                c = i;
+            }
+        }
+        if c == u32::MAX {
+            c = 0;
+        }
+        cols.push(c);
+        vals.push(v);
+        last_v = v;
+        last_c = c;
+    }
+    (cols, vals)
+}
+
+fn read_u32(buffer: &DeviceBuffer, n: usize) -> Vec<u32> {
+    read_bytes(buffer, 4 * n).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+}
+
+#[test]
+fn the_top_takes_the_best_columns_in_order() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(67);
+    // n, rows, stride > n (the values past n are huge guards that must not be read).
+    for (n, rows, stride) in
+        [(17u32, 3u32, 33u32), (257, 2, 300), (700, 2, 999), (250_000, 1, 250_100)]
+    {
+        let mut logits: Vec<f32> =
+            (0..rows as usize * stride as usize).map(|_| rng.unit()).collect();
+        for row in 0..rows as usize {
+            for i in n as usize..stride as usize {
+                logits[row * stride as usize + i] = 1e30;
+            }
+        }
+        if n == 700 {
+            // Ties across a 256-column round and across clusters.
+            logits[..n as usize].fill(-1.0);
+            for i in [5usize, 260, 261, 599] {
+                logits[i] = 2.0;
+            }
+            for i in [7usize, 256, 512] {
+                logits[i] = 1.0;
+            }
+            for i in 0..n as usize {
+                logits[stride as usize + i] = 0.0;
+            }
+            for i in [0usize, 255, 256, 511, 512, 699] {
+                logits[stride as usize + i] = 0.5;
+            }
+        }
+        for k in [1u32, 4, 16] {
+            if k > n {
+                continue;
+            }
+            let mut want_cols = Vec::new();
+            let mut want_vals = Vec::new();
+            for row in 0..rows as usize {
+                let (c, v) =
+                    cpu_top_row(&logits[row * stride as usize..(row + 1) * stride as usize], n, k);
+                want_cols.extend(c);
+                want_vals.extend(v);
+            }
+            for gpu in gpus {
+                let logits_b = upload_f32(&gpu.device, &logits);
+                let cols_b = upload(&gpu.device, &vec![0u8; 4 * want_cols.len()]);
+                let vals_b = upload(&gpu.device, &vec![0u8; 4 * want_vals.len()]);
+                // SAFETY: the buffers hold the shapes the launch reads and writes.
+                unsafe {
+                    gpu.kernels
+                        .top(
+                            &gpu.stream,
+                            logits_b.ptr(),
+                            n,
+                            stride,
+                            k,
+                            cols_b.ptr(),
+                            vals_b.ptr(),
+                            rows,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let got_cols = read_u32(&cols_b, want_cols.len());
+                let got_vals = read_f32(&vals_b, want_vals.len());
+                assert_eq!(got_cols, want_cols, "n {n}, k {k}");
+                for (at, (g, w)) in got_vals.iter().zip(&want_vals).enumerate() {
+                    assert_eq!(g.to_bits(), w.to_bits(), "n {n}, k {k}, at {at}: {g} against {w}");
+                }
+            }
+        }
+    }
+    // The wrapper's refusals.
+    let gpu = &gpus[0];
+    let b = upload_f32(&gpu.device, &[1.0, 2.0, 3.0, 4.0]);
+    for (n, k) in [(4u32, 0u32), (4, 5)] {
+        // SAFETY: the wrapper refuses the shape before reading the buffers.
+        let err = unsafe { gpu.kernels.top(&gpu.stream, b.ptr(), n, 4, k, b.ptr(), b.ptr(), 1) }
+            .unwrap_err();
+        assert!(err.to_string().contains("dflash candidates"), "{err}");
+    }
+}
+
+/// What [`cpu_select`] computes: the lattice, the drafts and their shares by place, the writes
+/// into the record's tokens (row, token), and the smallest gap of a walk's pick from the second
+/// best of its row (a near tie would make the walk's pick a matter of rounding).
+struct Selected {
+    lattice: Vec<f32>,
+    drafts: Vec<u32>,
+    probs: Vec<f32>,
+    record_writes: Vec<(usize, u32)>,
+    min_gap: f32,
+}
+
+/// The CPU formula of `select` (`crates/cuda/kernels/dflash.cu:313-409`) in the same order.
+#[allow(clippy::too_many_arguments)]
+fn cpu_select(
+    cols: &[u32],
+    vals: &[f32],
+    gate: &[f32],
+    head_tokens: Option<&[u32]>,
+    succ: &[Vec<f32>],
+    pred: &[Vec<f32>],
+    rank: u32,
+    k: u32,
+    positions: u32,
+    seqs: &[DflashSelect],
+) -> Selected {
+    let k = k as usize;
+    let positions = positions as usize;
+    let stride = k + k * k;
+    let mut lattice = vec![0f32; seqs.len() * positions * stride];
+    let places = seqs.iter().map(|s| (s.place + s.wanted) as usize).max().unwrap_or(0);
+    let mut drafts = vec![0xdead_beefu32; places];
+    let mut probs = vec![-1234.0f32; places];
+    let mut record_writes = Vec::new();
+    let mut min_gap = f32::MAX;
+    for (q, seq) in seqs.iter().enumerate() {
+        let mut picked = 0usize;
+        let mut prev_tokens: Vec<u32> = Vec::new();
+        for j in 0..positions {
+            let at = q * positions + j;
+            let tokens: Vec<u32> = (0..k)
+                .map(|c| {
+                    let col = cols[at * k + c];
+                    head_tokens.map_or(col, |h| h[col as usize])
+                })
+                .collect();
+            let n_pred = if j == 0 { 1 } else { k };
+            let mut scores = vec![0f32; k * k];
+            for p in 0..k {
+                for c in 0..k {
+                    let mut dot = 0.0f32;
+                    if p < n_pred {
+                        let t = if j == 0 { seq.newest } else { prev_tokens[p] };
+                        for e in 0..rank as usize {
+                            dot += succ[tokens[c] as usize][e]
+                                * (pred[t as usize][e] * gate[at * rank as usize + e]);
+                        }
+                    }
+                    scores[p * k + c] = vals[at * k + c] + dot;
+                }
+            }
+            if j == 0 {
+                for p in 0..k {
+                    for c in 0..k {
+                        scores[p * k + c] = scores[c];
+                    }
+                }
+            }
+            let lat_at = at * stride;
+            for c in 0..k {
+                lattice[lat_at + c] = tokens[c] as f32;
+            }
+            lattice[lat_at + k..lat_at + stride].copy_from_slice(&scores);
+            let row = picked * k;
+            let mut best = 0usize;
+            for c in 1..k {
+                if scores[row + c] > scores[row + best] {
+                    best = c;
+                }
+            }
+            let mut second = -f32::MAX;
+            for c in 0..k {
+                if c != best {
+                    second = second.max(scores[row + c]);
+                }
+            }
+            min_gap = min_gap.min(scores[row + best] - second);
+            let mut sum = 0.0f32;
+            for c in 0..k {
+                sum += (scores[row + c] - scores[row + best]).exp();
+            }
+            if (j as u32) < seq.wanted {
+                let token = tokens[best];
+                if seq.record_row != u32::MAX {
+                    record_writes.push((seq.record_row as usize + j, token));
+                }
+                drafts[seq.place as usize + j] = token;
+                probs[seq.place as usize + j] = 1.0 / sum;
+            }
+            picked = best;
+            prev_tokens = tokens;
+        }
+    }
+    Selected { lattice, drafts, probs, record_writes, min_gap }
+}
+
+/// Decodes each row of a table of `tokens` rows, `row_bytes` apart, of `ty`; returns the first
+/// `rank` values of every row.
+fn decode_table(
+    ty: GgmlType,
+    bytes: &[u8],
+    row_bytes: usize,
+    row_values: usize,
+    tokens: usize,
+    rank: usize,
+) -> Vec<Vec<f32>> {
+    (0..tokens)
+        .map(|t| {
+            let src = &bytes[t * row_bytes..(t + 1) * row_bytes];
+            let mut decoded = vec![0f32; row_values];
+            ares_quant::dequantize(ty, src, &mut decoded).unwrap();
+            decoded.truncate(rank);
+            decoded
+        })
+        .collect()
+}
+
+#[test]
+fn the_selector_walks_the_lattice_with_every_table_type() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(71);
+    let positions = 5u32;
+    let vocab = 48u32;
+    let head_cols = 32u32;
+    let cases = [
+        (GgmlType::BF16, 64u32, 4u32, false),
+        (GgmlType::BF16, 256, 16, true),
+        (GgmlType::Q8_0, 64, 16, true),
+        (GgmlType::Q8_0, 256, 4, false),
+        (GgmlType::Q4_K, 64, 4, true),
+        (GgmlType::Q4_K, 256, 16, false),
+        (GgmlType::IQ4_XS, 64, 16, false),
+        (GgmlType::IQ4_XS, 256, 4, true),
+    ];
+    let seqs = [
+        DflashSelect { newest: 7, record_row: 2, wanted: 3, place: 1 },
+        DflashSelect { newest: 31, record_row: u32::MAX, wanted: 4, place: 7 },
+    ];
+    for (ty, rank, k, with_head) in cases {
+        let (bv, bb) = ty.block();
+        let blocks_per_row = rank.div_ceil(bv);
+        let row_bytes = (blocks_per_row * bb) as usize;
+        let row_values = (blocks_per_row * bv) as usize;
+        let succ_bytes =
+            random_blocks_of_one_size(&mut rng, ty, vocab as usize * blocks_per_row as usize);
+        let pred_bytes =
+            random_blocks_of_one_size(&mut rng, ty, vocab as usize * blocks_per_row as usize);
+        let succ =
+            decode_table(ty, &succ_bytes, row_bytes, row_values, vocab as usize, rank as usize);
+        let pred =
+            decode_table(ty, &pred_bytes, row_bytes, row_values, vocab as usize, rank as usize);
+        let cols: Vec<u32> =
+            (0..2 * positions * k).map(|_| rng.below(head_cols as u64) as u32).collect();
+        let vals: Vec<f32> = (0..2 * positions * k).map(|_| rng.unit() * 3.0).collect();
+        let gate: Vec<f32> = (0..2 * positions * rank).map(|_| rng.unit()).collect();
+        let head_tokens: Option<Vec<u32>> = if with_head {
+            Some((0..head_cols).map(|i| (i * 7 + 3) % vocab).collect())
+        } else {
+            None
+        };
+        let Selected {
+            lattice: want_lattice,
+            drafts: want_drafts,
+            probs: want_probs,
+            record_writes: writes,
+            min_gap: gap,
+        } = cpu_select(
+            &cols,
+            &vals,
+            &gate,
+            head_tokens.as_deref(),
+            &succ,
+            &pred,
+            rank,
+            k,
+            positions,
+            &seqs,
+        );
+        let label = format!("{ty:?}, rank {rank}, k {k}, head {with_head}");
+        assert!(gap > 1e-4, "{label}: near tie {gap}");
+        let seq_bytes: Vec<u8> = seqs.iter().flat_map(|s| s.to_bytes()).collect();
+        let mut want_record = vec![0xdead_beefu32; 16];
+        for &(at, token) in &writes {
+            want_record[at] = token;
+        }
+        for gpu in gpus {
+            let cols_b = upload_u32(&gpu.device, &cols);
+            let vals_b = upload_f32(&gpu.device, &vals);
+            let gate_b = upload_f32(&gpu.device, &gate);
+            let succ_b = upload(&gpu.device, &succ_bytes);
+            let pred_b = upload(&gpu.device, &pred_bytes);
+            let seqs_b = upload(&gpu.device, &seq_bytes);
+            let head_b = head_tokens.as_ref().map(|h| upload_u32(&gpu.device, h));
+            let selector = Selector {
+                successor: succ_b.ptr(),
+                predecessor: pred_b.ptr(),
+                ty: ty.id(),
+                row_bytes: row_bytes as u32,
+                rank,
+                top_k: k,
+            };
+            let lattice_b = upload(&gpu.device, &vec![0u8; 4 * want_lattice.len()]);
+            let record_b = upload_u32(&gpu.device, &[0xdead_beefu32; 16]);
+            let drafts_b = upload_u32(&gpu.device, &[0xdead_beefu32; 16]);
+            let probs_b = upload_f32(&gpu.device, &[-1234.0f32; 16]);
+            // SAFETY: the buffers hold the shapes the launch reads and writes.
+            unsafe {
+                gpu.kernels
+                    .select(
+                        &gpu.stream,
+                        cols_b.ptr(),
+                        vals_b.ptr(),
+                        gate_b.ptr(),
+                        head_b.as_ref().map_or(DevicePtr::NULL, |b| b.ptr()),
+                        &selector,
+                        positions,
+                        seqs_b.ptr(),
+                        lattice_b.ptr(),
+                        record_b.ptr(),
+                        drafts_b.ptr(),
+                        probs_b.ptr(),
+                        seqs.len() as u32,
+                    )
+                    .unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let got_lattice = read_f32(&lattice_b, want_lattice.len());
+            // Per position the k token ids exactly, then the k * k scores within 1e-5 of the
+            // largest score.
+            let stride = (k + k * k) as usize;
+            let is_token = |at: usize| at % stride < k as usize;
+            let scale = want_lattice
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !is_token(*at))
+                .fold(0f32, |m, (_, v)| m.max(v.abs()))
+                .max(1e-30);
+            for (at, (g, w)) in got_lattice.iter().zip(&want_lattice).enumerate() {
+                assert!(g.is_finite(), "{label}, lattice {at}: {g}");
+                if is_token(at) {
+                    assert_eq!(g.to_bits(), w.to_bits(), "{label}, lattice {at}: a token");
+                    continue;
+                }
+                let diff = (*g - *w).abs();
+                assert!(
+                    diff <= 1e-5 * scale,
+                    "{label}, lattice {at}: {g} against {w}, differs by {diff} (scale {scale})"
+                );
+            }
+            let got_record = read_u32(&record_b, 16);
+            assert_eq!(got_record, want_record, "{label}: record tokens");
+            let got_drafts = read_u32(&drafts_b, 16);
+            assert_eq!(&got_drafts[..want_drafts.len()], &want_drafts[..], "{label}: drafts");
+            assert!(got_drafts[want_drafts.len()..].iter().all(|&v| v == 0xdead_beefu32));
+            let got_probs = read_f32(&probs_b, 16);
+            for at in 0..want_probs.len() {
+                if want_probs[at] == -1234.0 {
+                    assert_eq!(got_probs[at], -1234.0, "{label}, probs {at}: untouched");
+                } else {
+                    let (g, w) = (got_probs[at], want_probs[at]);
+                    assert!(
+                        (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                        "{label}, probs {at}: {g} against {w}"
+                    );
+                }
+            }
+            assert!(got_probs[want_probs.len()..].iter().all(|&v| v == -1234.0));
+        }
+    }
+    // The wrapper's refusals.
+    let gpu = &gpus[0];
+    let empty = upload(&gpu.device, &[0u8; 16]);
+    for (top_k, rank) in [(17u32, 256u32), (16, 257)] {
+        let selector = Selector {
+            successor: DevicePtr::NULL,
+            predecessor: DevicePtr::NULL,
+            ty: GgmlType::BF16.id(),
+            row_bytes: 0,
+            rank,
+            top_k,
+        };
+        // SAFETY: the wrapper refuses the shape before reading any buffer.
+        let err = unsafe {
+            gpu.kernels.select(
+                &gpu.stream,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                &selector,
+                1,
+                empty.ptr(),
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                1,
+            )
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("dflash selector"), "{err}");
     }
 }
