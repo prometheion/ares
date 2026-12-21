@@ -1275,7 +1275,7 @@ impl ContextRegion {
         // Zeroed: the slots of far pages that no page owns yet are read as any others are.
         let (memory, base) = match self.device.allocated(total, true) {
             Ok(allocated) => allocated,
-            Err(e) if e.is_out_of_memory() => return Err(Ok(ContextShort(total as u64))),
+            Err(e) if e.is_no_room() => return Err(Ok(ContextShort(total as u64))),
             Err(e) => return Err(Err(e.into())),
         };
         let piece = Arc::new(Allocated { held: Some((memory, booking)) });
@@ -1516,7 +1516,7 @@ pub(crate) unsafe fn lock_piece(
                 .ok_or_else(|| StoreError::Plan(format!("the driver mapped the {what} at null")))?;
             Ok((PieceHold::Owned { _memory: memory }, Some(at)))
         }
-        Err(e) if e.is_out_of_memory() => Err(StoreError::NoRoom(format!(
+        Err(e) if e.is_no_room() => Err(StoreError::NoRoom(format!(
             "the driver has no room for {} of the {what}: {e}",
             Bytes(len as u64)
         ))),
