@@ -95,11 +95,13 @@ const DRAFT_WINDOW: u32 = 4;
 /// each device, before the context is decided.
 const TRIAL_CONTEXT: u32 = 8192;
 
-/// The bytes a load reads of the model's file at random places, where the tier of experts cannot
-/// hold what it wants, to price an expert read from the drive for the near pages of K and V
-/// (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four threads, about 10 ms on an NVMe drive and
-/// 0.2 s on a slow one.
+/// The bytes a load reads of the model's file at random places in a round, where the tier of
+/// experts cannot hold what it wants, to price an expert read from the drive for the near pages
+/// of K and V (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four
+/// threads, some tens of milliseconds on an NVMe drive and 0.2 s on a slow one. The fastest of
+/// [`NEAR_DRIVE_ROUNDS`] rounds counts (`selfcheck::drive::random_rate`).
 const NEAR_DRIVE_READ: u64 = 32 << 20;
+const NEAR_DRIVE_ROUNDS: u32 = 3;
 
 /// The rows of the micro-batches a prompt read alone runs in (#409): `asked` (the own rows, or
 /// what `--ubatch-size` asks above them), never more than `--batch-size` `batch` where it is
@@ -1326,21 +1328,30 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
-        let drive = (held < 1.0)
-            .then(|| crate::selfcheck::drive::random_rate(&self.options.model, NEAR_DRIVE_READ));
+        let drive = (held < 1.0).then(|| {
+            crate::selfcheck::drive::random_rate(
+                &self.options.model,
+                NEAR_DRIVE_READ,
+                NEAR_DRIVE_ROUNDS,
+            )
+        });
         let (drive_rate, drive_said) = match drive {
             None => {
                 (None, "the tier of experts holds all it wants: a miss is an upload".to_owned())
             }
-            Some(Ok((direct, rate))) => (
-                Some(rate.bytes_per_second),
+            Some(Ok(rate)) => (
+                Some(rate.fastest.bytes_per_second),
                 format!(
                     "the tier of experts holds {:.0} % of what it wants, the rest is read from \
-                     the drive at {}/s (measured at random places{}, {} ms)",
+                     the drive at {}/s (the fastest of {} rounds of {} at random places{}, {} \
+                     ms; the slowest {}/s)",
                     held * 100.0,
-                    Bytes(rate.bytes_per_second as u64),
-                    if direct { "" } else { " through the page cache" },
-                    (rate.seconds * 1e3).round()
+                    Bytes(rate.fastest.bytes_per_second as u64),
+                    rate.rounds,
+                    Bytes(NEAR_DRIVE_READ),
+                    if rate.direct { "" } else { " through the page cache" },
+                    (rate.fastest.seconds * 1e3).round(),
+                    Bytes(rate.slowest as u64),
                 ),
             ),
             Some(Err(e)) => (

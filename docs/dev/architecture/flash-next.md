@@ -339,8 +339,11 @@ decided at load:
    miss where it is served from. An upload where the RAM tier holds all it wants; for the share of
    its want RAM does not hold (`KvRam::tier_held`) also a read from the drive, at the rate the load
    measures on the model's file (32 MiB at random places from four threads, as the self-check
-   reads). A 2 MiB read at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a machine short
-   of RAM (#194) a slot spares several times more and fewer pages stay near.
+   reads; the fastest of three rounds at other places, since other work on the drive makes a round
+   slower and never faster: one round gave 0.79 to 1.17 GiB/s from start to start on one machine,
+   and the price of 1024 far copies as slots followed it from 864 to 1300 us, #363). A 2 MiB read
+   at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a machine short of RAM (#194) a slot
+   spares several times more and fewer pages stay near.
 4. *By value per byte* (`crates/runtime/src/worth.rs`, `server/src/load/qwen4exp/value.rs`). The
    load reads the usage profile before it plans (`value::usage_heat`) and prices each device's
    slots layer by layer: a slot holding the `n`th hottest expert the device owns of a layer spares
@@ -363,9 +366,19 @@ decided at load:
 
 A model without experts gains nothing from VRAM as slots and keeps as many near pages as fit. The
 load logs what it measured and decided (`plan: near pages of K and V by value per byte: ...; per
-device: ...`, with the tier's holding and the drive's rate) and the store's split per layer
+device: ...`, with the tier's holding, the drive's rate and its slowest round, and for the near
+page after the last and for the copies of far blocks what they would spare and cost: the margin
+the plan won by) and the store's split per layer
 (`device N: the expert store's VRAM slots per layer, layers F on: [...]`). The outlook (`ares
 setup`, the self-check) measures nothing and counts page 0 alone.
+
+What may change the plan from one start to the next with the same binary, flags and machine: the
+usage profile (it learns from every request, and a load reads it before it plans; in one server of
+#363 the last slot of a layer spared 49 to 60 us at the first load and 22 to 28 us at the three
+after it, and the copies won from the second on), the share of
+its want the RAM tier holds (the RAM free at load), the VRAM free at load, and the measured prices,
+of which the drive's rate varied most. The decisions are where gain and cost cross, so a near page
+or the copies flip where they win by little; the log says by how much.
 
 Not built (#211): near pages per layer (the attention kernels would take a near count per layer
 instead of the table's far bit), and the locality of the indexer's picks (page 0 and the system
