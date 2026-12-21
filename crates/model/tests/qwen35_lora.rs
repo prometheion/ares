@@ -77,7 +77,7 @@ fn make(model: &Synth) -> Files {
     // The recurrent block's output projection reads the gated norm's f32 result for its delta.
     adapter = target("blk.0.ssm_out.weight", c.recurrent.value_dim(), n_embd, rank, 5, adapter);
     adapter = target("blk.0.ffn_down.weight", c.n_ff, n_embd, rank, 7, adapter);
-    if !model.spec.tied {
+    if !model.shape.tied {
         adapter = target("output.weight", n_embd, c.n_vocab, rank, 11, adapter);
     }
     // The attention layer of the default spec.
