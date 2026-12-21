@@ -1,0 +1,3 @@
+# git fills in archive.txt when it writes an archive of a commit (git archive, GitHub's source
+# archives), so a build of the archive names its commit and its release.
+archive.txt export-subst

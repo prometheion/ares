@@ -7,10 +7,12 @@
 //! version does not name the build.
 //!
 //! The commit is what `git rev-parse --short HEAD` says when the source is a
-//! checkout of its own repository. A tree without `.git` (a `git archive`
-//! snapshot, a copy made with rsync) names it in `ARES_BUILD_COMMIT`; without
-//! either the commit is `unknown`. A tree that lies inside some other
-//! repository is not taken for a checkout of that one.
+//! checkout of its own repository. A tree `git archive` wrote (GitHub's source
+//! archive of a release is one) names its commit and its release tag in
+//! `build/archive.txt`, which git fills in. Any other tree without `.git` (a copy
+//! made with rsync) names the commit in `ARES_BUILD_COMMIT`; without either the
+//! commit is `unknown`. A tree that lies inside some other repository is not
+//! taken for a checkout of that one.
 //!
 //! The day is the UTC date the build script ran, or the one of
 //! `SOURCE_DATE_EPOCH` (seconds since 1970) for a build that is to come out
@@ -43,11 +45,20 @@ fn main() {
             (checkout.commit, checkout.tag)
         }
         None => {
-            let named = std::env::var("ARES_BUILD_COMMIT")
+            println!("cargo:rerun-if-changed=build/archive.txt");
+            let archived = std::fs::read_to_string(manifest.join("build/archive.txt"))
                 .ok()
-                .map(|commit| commit.trim().to_owned())
-                .filter(|commit| !commit.is_empty());
-            (named.unwrap_or_else(|| "unknown".to_owned()), None)
+                .and_then(|text| describe::archive(&text, &version));
+            match archived {
+                Some(archived) => (archived.commit, archived.tag),
+                None => {
+                    let named = std::env::var("ARES_BUILD_COMMIT")
+                        .ok()
+                        .map(|commit| commit.trim().to_owned())
+                        .filter(|commit| !commit.is_empty());
+                    (named.unwrap_or_else(|| "unknown".to_owned()), None)
+                }
+            }
         }
     };
     let info = describe::build_info(tag.as_deref(), &commit, &build_date());

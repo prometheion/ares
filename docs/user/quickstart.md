@@ -77,7 +77,7 @@ a while.
 | `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card, or `75,86,89,120` to add Turing. A class that is not tested builds with a warning; a class below Turing (7.5), or one the installed `nvcc` does not list, is an error. | the tested classes, `86,89,120` |
 | `NVCC` | The CUDA compiler. | `$CUDA_PATH/bin/nvcc`, `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`, `/usr/local/cuda/bin/nvcc` |
 | `GLSLC` | The shader compiler. | `glslc` on `PATH`, `$VULKAN_SDK/bin/glslc`, `/usr/bin/glslc`, `/usr/local/bin/glslc` |
-| `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is no git checkout (a `git archive` snapshot, a copy without `.git`). | git's commit in a checkout, else `unknown` |
+| `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is neither a git checkout nor an archive git wrote (a copy without `.git`). An archive git wrote, such as a release's source archive on GitHub, names its commit and release itself. | git's commit in a checkout or an archive, else `unknown` |
 | `SOURCE_DATE_EPOCH` | The build date `ares --version` names, in seconds since 1970, for a build that comes out the same twice. | the day of the build |
 
 ## Set it up
