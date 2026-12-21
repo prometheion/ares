@@ -36,6 +36,11 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
   classes, and says other GPUs run through Vulkan.
 - **The server's device choice** (`--devices`, or every device the driver reports) skips such a
   device with a log line while another remains, and refuses when none does.
+- **The driver's version** is read first when the library is loaded, before the other symbols
+  are bound: a driver older than `ares_cuda::DRIVER_NEEDED` (the major version of the toolkit
+  that built the kernels, 13 at least; machine code of 13.x runs on every 13.x driver) is
+  `Error::DriverTooOld`, which names both versions, and the server's default choice takes
+  Vulkan with a warning.
 - Every built class is Turing or newer, so every device that opens has the tensor-core kernels
   (prefill, attention, many-row experts, the image tower). There is no path without them.
 

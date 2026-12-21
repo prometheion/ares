@@ -59,6 +59,7 @@ Without `--backend` ([options.md](options.md)) the server picks:
 
 The log says which backend and why.
 
+| A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version and the one needed |
 ### Vulkan
 
 | Model | On Vulkan |

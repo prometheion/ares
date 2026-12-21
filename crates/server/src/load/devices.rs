@@ -538,7 +538,17 @@ pub(crate) fn held_by_others(total: u64, free: u64, own: u64) -> u64 {
 /// log with the reason.
 pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
     let (backend, why) = backend_of(options)?;
-    tracing::info!("backend: {}, {why}", backend_name(backend));
+    // A CUDA driver too old for this build runs the GPUs through Vulkan, which is slower: a
+    // warning, since a driver update brings CUDA back. Only a choice of the default asks the
+    // driver (which `default_backend` loaded already); a named backend never loads it here.
+    let named = options.backend.is_some() || options.device_backend.is_some();
+    let too_old =
+        || matches!(ares_cuda::driver_version(), Err(ares_cuda::Error::DriverTooOld { .. }));
+    if backend == Backend::Vulkan && !named && too_old() {
+        tracing::warn!("backend: {}, {why}", backend_name(backend));
+    } else {
+        tracing::info!("backend: {}, {why}", backend_name(backend));
+    }
     Ok(backend)
 }
 
@@ -577,7 +587,8 @@ fn backend_name(backend: Backend) -> &'static str {
 /// The backend of a load the operator named none for, from what the CUDA driver reported, and
 /// why. CUDA where the driver reports a device of a class this build runs. Vulkan, which runs
 /// every other GPU, where there is no CUDA driver (no library, and [`ares_cuda::LIBRARY_ENV`]
-/// names none), no CUDA device, or none of a class this build runs (a build without the CUDA
+/// names none), a driver older than this build needs ([`ares_cuda::DRIVER_NEEDED`], also one
+/// it names), no CUDA device, or none of a class this build runs (a build without the CUDA
 /// toolkit runs none). Any other failure of the driver refuses the load with its error: a CUDA
 /// driver that is there and fails (cuInit, a library that does not match the kernel module, a
 /// named library that does not load) is not turned into the slower backend in silence.
@@ -619,6 +630,9 @@ pub(crate) fn default_backend(
         }
         Err(error @ ares_cuda::Error::LibraryNotFound(_)) if !library_named => {
             Ok((Backend::Vulkan, format!("there is no CUDA driver ({error})")))
+        }
+        Err(error @ ares_cuda::Error::DriverTooOld { .. }) => {
+            Ok((Backend::Vulkan, error.to_string()))
         }
         Err(error) if error.code() == Some(NO_DEVICE) => {
             Ok((Backend::Vulkan, format!("the CUDA driver reports no device ({error})")))
@@ -1478,6 +1492,16 @@ mod tests {
         let old = ares_cuda::Error::MissingSymbol("cuMemMap");
         let refused = default_backend(Err(old), false).unwrap_err();
         assert!(refused.contains("cuMemMap"), "{refused}");
+        // A driver older than the build needs runs the GPUs through Vulkan and says so, also
+        // where ARES_LIBCUDA names it.
+        for named in [false, true] {
+            let old = ares_cuda::Error::DriverTooOld { found: (12, 8), needed: (13, 0) };
+            let (backend, why) = default_backend(Err(old), named).unwrap();
+            assert_eq!(backend, Backend::Vulkan);
+            assert!(why.starts_with("the CUDA driver implements CUDA 12.8"), "{why}");
+            assert!(why.contains("13.0 or newer"), "{why}");
+            assert!(why.contains("update the NVIDIA driver"), "{why}");
+        }
         // The devices the driver reports.
         let (backend, why) = default_backend(Ok(Vec::new()), false).unwrap();
         assert_eq!((backend, why.as_str()), (Backend::Vulkan, "the CUDA driver reports no device"));
