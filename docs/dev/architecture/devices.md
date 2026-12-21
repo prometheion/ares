@@ -21,7 +21,7 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
 | Ampere | 8.6 | RTX 30 | built and opened |
 | Ada | 8.9 | RTX 40 | built and opened |
 | Blackwell | 12.0 | RTX 50 (tested on an RTX 5060 Ti, #25) | built and opened |
-| Turing | 7.5 | RTX 20, GTX 16 | built only when `ARES_CUDA_ARCHS` names 75; untested on a real card (#26) |
+| Turing | 7.5 | RTX 20, GTX 16 | built only when `ARES_CUDA_ARCHS` names 75, as the release binary's does (`75,80,86,89,120`, [releases.md](../releases.md)); untested on a real card (#26) |
 | anything else | | | Vulkan |
 
 - **A build** has machine code for its classes only and no PTX, so no other GPU compiles the
