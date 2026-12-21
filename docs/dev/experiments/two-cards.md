@@ -530,3 +530,85 @@ and three second asks.
   to 42 % slower than 0/36/40, and the concurrent pair's mean ttft rose from 3.8 to 4.4 s. The
   agent turns matter more, so the trial keeps main's whole wide step (0/36/40) and its timed
   stage events and log line were removed.
+
+## The hand-over is chosen for each pass (#412, measured 2026-12-21)
+
+The group-by-group hand-over above was on for every pass. The review of #427 measured it on
+the same rig and model with `--ram 12G`, where the RAM tier cannot hold the experts that VRAM
+does not and the drive delivers the rest: there it was **8.9 % (16K) and 12.5 % (32K)
+slower** than `main` (1770 and 1756 tok/s against 1936 and 1932 at 16K; 1839 and 1825 against
+2095 and 2097 at 32K), with 60 % and 156 % more uploads, 1.7k and 3.6k drive misses against
+1.1k and 1.3k, and the expert wait summed over both devices 2.6 to 3.9 s at 16K and 3.8 to
+7.6 s at 32K. With `--ram 26G` (every expert in VRAM or RAM) it stayed 6.7 % and 9.5 % faster.
+A speed path on the default path that loses anywhere is against the rules, and the RAM tier
+is elastic, so the choice cannot be a constant of this rig.
+
+**What was built** (`runtime/hand_over.rs`, architecture: `flash-next-prompts.md`, "Overlap by
+layers"). Each pass decides when it takes its loan, for all parts at once. Each part keeps a
+decayed mean of what its layers take per row without their wait for experts, and, per layer,
+what the layer waited for experts with nothing else to run in the last pass that was read
+whole. A pass in groups brings the layer's experts again for each group, so each group is
+taken to wait as long as the whole pass did. The pass is timed both ways (each part's stage of
+all the rows in turn, against the parts' stages of the groups as a pipeline) and goes in groups
+only where that is shorter. What is not measured (the first pass after a load) is read whole.
+The log says the choice and its numbers for every pass of two or more groups, for example at
+`--ram 12G`:
+
+```
+a pass of 32135 rows (4 groups) is read whole by each device in turn: 18.73 s in groups against
+15.03 s whole; device 0: 4569 ms a group of 8192 rows (8.9 us a row and layer), of which its
+layers wait 1944 ms for experts; device 1: 710 ms a group of 8192 rows (21.7 us a row and
+layer), of which its layers wait 0 ms for experts
+```
+
+**A first model, not kept.** The wait of a layer was first predicted from what the tiers hold:
+the experts a layer's rows missed, uploaded at the time the store timed and read at the
+drive's measured rate where no RAM slot held them, against the rounds that hide them. At
+`--ram 12G` it read whole as it should (13.3 against 9.7 s for the 32K pass), but at `--ram
+26G` it read whole too, where the groups are 9.5 % faster: it put the bring of a layer at 62
+to 68 ms against about 25 ms exposed. Experts in no RAM slot are not all stalling reads (many
+are read ahead or already on their way), and the experts outside the tiers are the coldest, so
+counts and rates overstate the wait. The measured wait of the last whole pass has none of
+these gaps, and the first model's code (the drive's rate and the store's residency counts
+that fed it) was dropped with it.
+
+**A B A B** (`main` `3e13d762` and this branch, the same release builds and the same sessions
+as above: fresh 8K, 16K and 32K prompts, then six requests of 300 tokens; one exclusive hold
+for each RAM size, so nothing else used the GPUs; the load average a session started at is
+given; tok/s of the prompt):
+
+| `--ram` | Session | Load | 8K | 16K | 32K | Uploads 16K / 32K | Drive misses 16K / 32K | Wait 16K / 32K (s) | Decode first / second |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 26G | main | 1.5 | 1583 | 2206 | 2174 | 6480 / 7610 | 157 / 362 | 1.65 / 3.12 | 61.7 / 86.3 |
+| 26G | branch | 4.4 | 1672 | 2209 | **2382** | 6468 / 19569 | 191 / 860 | 1.66 / 3.58 | 62.3 / 84.9 |
+| 26G | main | 4.8 | 1661 | 2207 | 2177 | 6566 / 7675 | 178 / 364 | 1.66 / 3.12 | 62.6 / 85.4 |
+| 26G | branch | 6.2 | 1664 | 2209 | **2396** | 6511 / 19532 | 184 / 794 | 1.69 / 3.55 | 63.1 / 81.0 |
+| 12G | main | 1.5 | 1119 | 1915 | 2088 | 5970 / 7025 | 1093 / 1283 | 2.76 / 3.80 | 34.1 / 53.4 |
+| 12G | branch | 6.6 | 1142 | 1908 | 2093 | 5885 / 7151 | 1029 / 1305 | 2.74 / 3.83 | 34.2 / 56.3 |
+| 12G | main | 7.1 | 1084 | 1925 | 2068 | 6101 / 7059 | 1117 / 1310 | 2.77 / 3.92 | 26.8 / 46.8 |
+| 12G | branch | 8.2 | 1200 | 1990 | 2110 | 5649 / 6843 | 1045 / 1273 | 2.48 / 3.69 | 34.6 / 53.0 |
+
+- At `--ram 12G` the branch now reads every pass whole and matches `main` (16K
+  -0.6 and +3.6 %, 32K +0.7 and +1.6 % against the mean of the two `main` sessions, within their
+  spread; the last branch session loaded in 62 s and planned 4480 slots against 4444, and is the
+  high one). The default-on hand-over
+  read 1770 and 1756 tok/s at 16K and 1839 and 1825 at 32K. Uploads and drive misses are
+  `main`'s.
+- At `--ram 26G` the 32K prompt is **9.5 and 10.1 % faster** than `main` (2382 and 2396 against
+  2174 and 2177 tok/s) with the decode unchanged. The 16K prompt reads whole and equals `main`:
+  the choice for it rests on the 8K prompt before it, the first pass after the load, whose
+  layers waited 1063 to 1115 ms for their experts while the tiers were still filling (the
+  32K choice rests on the 16K pass, 627 to 650 ms), so it read 16K whole where the default-on
+  version was 6.7 % faster. The first pass after a load being the coldest is the cost of
+  measuring instead of guessing; a warmer pass (a second long prompt) chooses by its own
+  numbers.
+- The choice is conservative at 26G: it timed the 32K pass at 13.4 to 13.5 s in groups against
+  13.6 to 13.7 s whole, 1.2 % apart, where the groups measured 9.5 to 10.1 % faster, because
+  it takes each group to wait as long as the whole pass did. It decides right on both sides
+  of the line on this rig; nearer the line (where the groups would gain 1 or 2 %) it may read
+  whole and give that up.
+- A pass in groups measures no whole pass's wait, so a machine that stays in groups keeps the
+  last whole pass's wait as its mark; it follows the tiers again at the next pass read whole
+  (a prompt of one chunk, or the first pass after a load).
+- The choice adds a few means a layer and nothing at load or unload, and no VRAM: the servers
+  were ready after 34.0 to 47.2 s at 26G and 34.7 to 62.1 s at 12G, `main` and branch alike.
