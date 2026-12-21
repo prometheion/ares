@@ -33,7 +33,7 @@ pub mod reference;
 pub mod weights;
 
 pub use config::Config;
-pub use device::{DeviceTower, Home, Scratch};
+pub use device::{DeviceTower, Home, Layout, Scratch};
 pub use error::{Error, Result};
 pub use image::{Limits, normalize, patch_position, patch_rows, resize_bicubic, target_size};
 pub use projector::{Projector, TowerAt};

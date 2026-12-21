@@ -35,7 +35,7 @@ pub enum Error {
     },
     /// The device failed.
     #[error("device: {0}")]
-    Cuda(#[from] ares_cuda::Error),
+    Gpu(#[from] ares_gpu::Error),
     /// Pixels that the tower cannot take.
     #[error("an image of {width} x {height} pixels {problem}")]
     Image {

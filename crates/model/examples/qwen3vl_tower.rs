@@ -1,9 +1,9 @@
 //! Measures the image tower (`qwen3vl::DeviceTower`) of a projector file on one
-//! device, in both homes of its weights.
+//! device of either backend, in both homes of its weights.
 //!
 //! ```text
-//! qwen3vl_tower <mmproj.gguf> [--device 0] [--rows 256,1024,4096] [--rounds 3]
-//!     [--homes vram,ram]
+//! qwen3vl_tower <mmproj.gguf> [--backend cuda|vulkan|vulkan-plain] [--device 0]
+//!     [--rows 256,1024,4096] [--rounds 3] [--homes vram,ram]
 //! ```
 //!
 //! For each home: the load, the VRAM it holds between images and the scratch of
@@ -19,14 +19,21 @@
 
 use std::time::Instant;
 
-use ares_cuda::{Device, DeviceBuffer, Event, HeadShape, Kernels, Stream, TowerKernels, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen3vl::{Config, DeviceTower, Home, Weights, patch_rows};
+use ares_gpu::{
+    Cuda, Device as _, DeviceBuffer as _, Event as _, Gpu, HeadShape, Stream as _,
+    TowerKernels as _, Vulkan,
+};
+use ares_model::qwen3vl::{Config, DeviceTower, Home, Layout, Weights, patch_rows};
 
 const MIB: f64 = 1024.0 * 1024.0;
 
 struct Args {
     file: String,
+    vulkan: bool,
+    /// Vulkan without cooperative matrices (`vulkan-plain`), so that a device that has them
+    /// runs the tiles' kernels: the attention on tiles, and the prompt kernels on tiles.
+    plain: bool,
     device: u32,
     rows: Vec<u32>,
     rounds: usize,
@@ -37,6 +44,8 @@ fn parse() -> Args {
     let mut args = std::env::args().skip(1);
     let mut parsed = Args {
         file: String::new(),
+        vulkan: false,
+        plain: false,
         device: 0,
         rows: vec![256, 1024, 4096],
         rounds: 3,
@@ -45,6 +54,15 @@ fn parse() -> Args {
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| panic!("{arg} wants a value"));
         match arg.as_str() {
+            "--backend" => {
+                let backend = value();
+                parsed.vulkan = match backend.as_str() {
+                    "cuda" => false,
+                    "vulkan" | "vulkan-plain" => true,
+                    other => panic!("--backend: {other} is not cuda, vulkan or vulkan-plain"),
+                };
+                parsed.plain = backend == "vulkan-plain";
+            }
             "--device" => parsed.device = value().parse().unwrap(),
             "--rows" => parsed.rows = value().split(',').map(|r| r.parse().unwrap()).collect(),
             "--rounds" => parsed.rounds = value().parse().unwrap(),
@@ -94,59 +112,77 @@ fn pixels(width: usize, height: usize) -> Vec<f32> {
 
 fn main() {
     let args = parse();
+    if args.vulkan {
+        if args.plain {
+            ares_vulkan::without_cooperative_matrices().expect("no cooperative matrices");
+        }
+        let device = ares_vulkan::Device::open(args.device).expect("device");
+        let kernels = ares_vulkan::Kernels::load(&device).expect("kernels");
+        let tower = ares_vulkan::TowerKernels::load(&kernels).expect("tower kernels");
+        println!("{}", tower.attention_kind());
+        measure::<Vulkan>(&args, &device, &kernels);
+    } else {
+        let device = ares_cuda::Device::open(args.device, ares_cuda::Wait::Block).expect("device");
+        let kernels = ares_cuda::Kernels::load(&device).expect("kernels");
+        measure::<Cuda>(&args, &device, &kernels);
+    }
+}
+
+fn measure<B: Gpu>(args: &Args, device: &B::Device, kernels: &B::Kernels) {
     let gguf = Gguf::open(&args.file).expect("projector file");
     let config = Config::from_gguf(&gguf).expect("projector configuration");
     let weights = Weights::load(&gguf, &config).expect("projector weights");
-    let device = Device::open(args.device, Wait::Block).expect("device");
-    let kernels = Kernels::load(&device).expect("kernels");
-    let stream = Stream::new(&device, 0).expect("stream");
+    let stream = B::Stream::new(device).expect("stream");
     let largest = *args.rows.iter().max().unwrap();
     println!(
-        "{} on {} ({} MiB free), load average {}",
+        "{} on {} {} ({} MiB free), load average {}",
         args.file,
-        device.info().name,
-        device.mem_info().unwrap().free / (1 << 20),
+        B::NAME,
+        device.name(),
+        device.mem_info().unwrap().0 / (1 << 20),
         std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim()
     );
 
-    struct Loaded {
-        tower: DeviceTower,
-        scratch: ares_model::qwen3vl::Scratch,
+    struct Loaded<B: Gpu> {
+        tower: DeviceTower<B>,
+        scratch: ares_model::qwen3vl::Scratch<B>,
     }
-    let mut loaded = Vec::new();
+    let mut loaded: Vec<Loaded<B>> = Vec::new();
     for home in &args.homes {
-        let free = device.mem_info().unwrap().free;
+        let free = device.mem_info().unwrap().0;
         let started = Instant::now();
-        let tower = DeviceTower::load(&device, &kernels, &config, &weights, *home).expect("load");
+        let tower =
+            DeviceTower::<B>::load(device, kernels, &config, &weights, *home, Layout::of::<B>())
+                .expect("load");
         let seconds = started.elapsed().as_secs_f64();
-        let held = free - device.mem_info().unwrap().free;
+        let held = free.saturating_sub(device.mem_info().unwrap().0);
         let scratch = tower.scratch(largest).expect("scratch");
-        let with_scratch = free - device.mem_info().unwrap().free;
+        let with_scratch = free.saturating_sub(device.mem_info().unwrap().0);
         println!(
             "{home:?}: load {seconds:.2} s; VRAM held between images {:.1} MiB (driver: {:.1}), \
              scratch for {largest} rows {:.1} MiB (driver: {:.1}); page-locked RAM {:.1} MiB",
             tower.vram_bytes() as f64 / MIB,
             held as f64 / MIB,
             scratch.bytes() as f64 / MIB,
-            (with_scratch - held) as f64 / MIB,
+            with_scratch.saturating_sub(held) as f64 / MIB,
             tower.pinned_bytes() as f64 / MIB,
         );
         loaded.push(Loaded { tower, scratch });
     }
 
-    let (start, end) = (Event::timed(&device).unwrap(), Event::timed(&device).unwrap());
+    let (start, end) = (B::Event::timed(device).unwrap(), B::Event::timed(device).unwrap());
     for &rows in &args.rows {
         let (width, height) = sides(rows);
         let image = pixels(width, height);
         let (patches, nx, ny) = patch_rows(&config, &image, width, height).unwrap();
         let bytes: Vec<u8> = patches.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let out = DeviceBuffer::new(&device, u64::from(rows) * config.n_out as u64 * 4).unwrap();
+        let out = B::DeviceBuffer::new(device, u64::from(rows) * config.n_out as u64 * 4).unwrap();
         let mut times: Vec<Vec<(f64, f64)>> = vec![Vec::new(); loaded.len()];
         let mut uploads = Vec::new();
         // One pass of each home to warm up, then the rounds, the homes in turn.
         for round in 0..=args.rounds {
             for (i, l) in loaded.iter_mut().enumerate() {
-                let input = l.scratch.input().as_raw() - l.scratch.buffer().ptr().as_raw();
+                let input = l.scratch.input_offset();
                 l.scratch.buffer().write(input, &bytes).unwrap();
                 let started = Instant::now();
                 start.record(&stream).unwrap();
@@ -201,15 +237,15 @@ fn main() {
         }
 
         // The attention of one block alone (its time does not depend on the values).
-        let tower = TowerKernels::load(&device).unwrap();
+        let tower = B::TowerKernels::load(device, kernels).unwrap();
         let shape = HeadShape {
             n_head: config.n_head as u32,
             head_dim: config.head_dim() as u32,
             n_patches: 4 * rows,
         };
-        let heads = DeviceBuffer::new(&device, shape.bytes()).unwrap();
+        let heads = B::DeviceBuffer::new(device, shape.bytes()).unwrap();
         let attended =
-            DeviceBuffer::new(&device, u64::from(shape.n_patches) * config.n_embd as u64 * 4)
+            B::DeviceBuffer::new(device, u64::from(shape.n_patches) * config.n_embd as u64 * 4)
                 .unwrap();
         let mut alone = Vec::new();
         for round in 0..=args.rounds {
