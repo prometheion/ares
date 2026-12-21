@@ -1,6 +1,8 @@
 //! Times the expert kernels of every weight type on one device: the decode kernels
 //! (`ExpertKernels::experts`, 1 and 8 rows) and the many-row kernels
-//! (`ExpertRowKernels`, plan and experts with the atomic sum, 8, 64 and 512 rows), with
+//! (`ExpertRowKernels`, 8, 64 and 512 rows: the plan, the experts with the atomic sum in
+//! fixed point, the sums cleared before and added to the output after, as a layer of a
+//! wide step does), with
 //! every type once as the type of gate and up (down as Q2_0) and once as the type of down
 //! (gate and up as IQ2_S).
 //!
@@ -82,9 +84,10 @@ fn measure(
     let act = buffer(shape.rows_activation_bytes(most))?;
     let hidden = buffer(shape.rows_hidden_bytes(most))?;
     let out = buffer(4 * n * u64::from(most))?;
+    let sum = buffer(shape.rows_sum_bytes(most))?;
     // SAFETY: every buffer is live, and the length is its own.
     unsafe {
-        for buf in [&decode_act, &decode_hidden, &act, &hidden, &out] {
+        for buf in [&decode_act, &decode_hidden, &act, &hidden, &out, &sum] {
             stream.fill(buf.ptr(), 0, buf.len() as usize)?;
         }
     }
@@ -131,6 +134,7 @@ fn measure(
         // SAFETY: as above; every expert has an address.
         *us = time(&stream, &start, &end, 5, &mut || unsafe {
             many.plan_rows(&stream, shape, rows, tile, record_buf.ptr(), plan.ptr(), 0)?;
+            stream.fill(sum.ptr(), 0, shape.rows_sum_bytes(rows) as usize)?;
             many.rows_experts(
                 &stream,
                 shape,
@@ -140,8 +144,10 @@ fn measure(
                 plan.ptr(),
                 act.ptr(),
                 hidden.ptr(),
-                out.ptr(),
-            )
+                sum.ptr(),
+            )?;
+            let factors = act.ptr().offset(shape.rows_activation_scales_offset(rows));
+            many.rows_sum_fold(&stream, shape, rows, factors, out.ptr(), sum.ptr())
         })?;
     }
     Ok((decode_us, many_us))

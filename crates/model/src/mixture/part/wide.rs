@@ -26,7 +26,17 @@
 //!   when the layer is enqueued (the host gives their addresses, [`Part::experts_round`]);
 //!   the host reads the picks (they reach it as the record of the decode kernels does),
 //!   brings the experts that were missing and gives a table of just those for the next
-//!   round, which adds to the same output. The plan is made once per layer.
+//!   round, which adds to the same sums. The plan is made once per layer.
+//! - **The routed experts' sums** are fixed point (`ExpertShape::rows_sum_bytes`): the rounds
+//!   add to them with `red.add` and the CPU's sums are added as they come
+//!   ([`Part::add_cpu_sums`]), and integers come to the same bits in any order. At the end of
+//!   the layer ([`Part::fold_experts`]) each row's sum is rounded once and added to the
+//!   layer's output, which holds the shared expert's. So a row's output does not depend on the
+//!   schedule of the kernels, on which round computed which expert, or on when the CPU's
+//!   sums came: the 35B carried the last bits that the order of f32 adds changed over a prompt
+//!   of a few thousand rows to another first token (#362). What the CPU computes is its own
+//!   arithmetic (int8 activations, as the decode kernels), so a step in which the CPU takes
+//!   experts depends on which it takes.
 
 use ares_gpu::{ExpertShape, PrefillChoice, PrefillPath};
 use ares_quant::act;
@@ -87,6 +97,8 @@ struct Layer {
     index: usize,
     tile: u32,
     rounds: u32,
+    /// The rows' sums were added to the layer's output ([`Part::fold_experts`]).
+    folded: bool,
 }
 
 /// What a part needs for wide steps.
@@ -465,7 +477,7 @@ impl<B: MixtureGpu> Part<B> {
         let tile = B::ExpertRowKernels::tile_for(&w.shape, rows);
         let wide =
             self.wide_state.as_mut().ok_or_else(|| invalid("a wide step without wide state"))?;
-        wide.layer = Some(Layer { index: i, tile, rounds: 0 });
+        wide.layer = Some(Layer { index: i, tile, rounds: 0, folded: false });
         // SAFETY: scratch and weights of this part, sized for the most rows; the mixed
         // input is the fused read's.
         unsafe {
@@ -628,9 +640,9 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// Adds `sums`, what the CPU computed for the rows from `first` on of the wide step (a
-    /// whole number of rows), to the output of the layer being computed, behind the rounds
-    /// enqueued so far. `Ok(false)`: the sums of a layer before are still on their way
-    /// from page-locked memory; ask again.
+    /// whole number of rows), to the rows' fixed-point sums of the layer being computed,
+    /// behind the rounds enqueued so far. `Ok(false)`: the sums of a layer before are still
+    /// on their way from page-locked memory; ask again.
     pub fn add_cpu_sums(
         &mut self,
         env: &StepEnv<'_, B>,
@@ -640,10 +652,16 @@ impl<B: MixtureGpu> Part<B> {
         let stream = env.stream;
         let s = self.f.s;
         let n = self.n as usize;
-        let (out, device_sums) = (self.at(s.out), self.at(s.cpu_sums));
+        let (sum, device_sums) = (self.at(s.experts_sum), self.at(s.cpu_sums));
         let rows = env.record.dims().n_rows as usize;
-        // In a pass the rows' outputs lie in its chunks.
-        let chunks = self.pass_outputs();
+        let layer = self.wide_state.as_ref().and_then(|w| w.layer);
+        let layer = layer.ok_or_else(|| invalid("CPU sums outside a layer of a wide step"))?;
+        let shape = self.w.layers[layer.index].moe.shape;
+        // The factors of the rows' activations set the fixed point of their sums.
+        let factors =
+            self.at(s.experts_f16).offset(shape.rows_activation_scales_offset(rows as u32));
+        // In a pass the rows' sums lie in its chunks.
+        let chunks = self.pass_sums(&shape);
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         if wide.sums_pending && !wide.sums_copied.is_done()? {
             return Ok(false);
@@ -656,7 +674,7 @@ impl<B: MixtureGpu> Part<B> {
             return Err(invalid(format!("{values} sums from row {first} of {rows}")));
         }
         // SAFETY: the page-locked buffer and the device's hold `cpu_rows` rows, and the copy
-        // that read the page-locked one before has run; the output holds the step's rows (a
+        // that read the page-locked one before has run; the sums hold the step's rows (a
         // chunk of a pass its own).
         unsafe {
             let host = wide.host_sums.as_mut_ptr();
@@ -666,19 +684,23 @@ impl<B: MixtureGpu> Part<B> {
             let end = first + (values / n) as u32;
             match chunks {
                 Some(chunks) => {
-                    for (start, len, at) in chunks {
-                        let (from, to) = (first.max(start), end.min(start + len));
+                    for c in chunks {
+                        let (from, to) = (first.max(c.first), end.min(c.first + c.rows));
                         if from >= to {
                             continue;
                         }
-                        let dst = at.offset(u64::from(from - start) * n as u64 * 4);
+                        let skip = u64::from(from - c.first);
+                        let dst = c.sum.offset(skip * n as u64 * 8);
                         let src = device_sums.offset(u64::from(from - first) * n as u64 * 4);
-                        self.kernels.add_f32(stream, dst, src, (to - from) * n as u32)?;
+                        let factors = c.factors.offset(skip * 4);
+                        wide.kernels.rows_sum_add(stream, &shape, to - from, factors, dst, src)?;
                     }
                 }
                 None => {
-                    let out = out.offset(u64::from(first) * n as u64 * 4);
-                    self.kernels.add_f32(stream, out, device_sums, values as u32)?;
+                    let sum = sum.offset(u64::from(first) * n as u64 * 8);
+                    let factors = factors.offset(u64::from(first) * 4);
+                    let rows = (values / n) as u32;
+                    wide.kernels.rows_sum_add(stream, &shape, rows, factors, sum, device_sums)?;
                 }
             }
         }
@@ -695,10 +717,11 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Computes, for the rows of the wide step, the experts of layer `i` that have an
     /// address in `addresses` (one per expert, 0 for none), adding their outputs to the
-    /// layer's. The shared expert was enqueued by [`Part::enqueue_layer`]; the first round
-    /// makes the layer's plan from the picks (`record`, the router's record as the host has
-    /// it, when this part did not route itself). Every expert is computed in one round only:
-    /// the host gives each round the experts the earlier rounds did not have.
+    /// rows' fixed-point sums, which the first round clears ([`Part::fold_experts`] adds them
+    /// to the layer's output). The shared expert was enqueued by [`Part::enqueue_layer`]; the
+    /// first round makes the layer's plan from the picks (`record`, the router's record as the
+    /// host has it, when this part did not route itself). Every expert is computed in one
+    /// round only: the host gives each round the experts the earlier rounds did not have.
     pub fn experts_round(
         &mut self,
         env: &StepEnv<'_, B>,
@@ -748,6 +771,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
             if first {
+                stream.fill(self.at(s.experts_sum), 0, shape.rows_sum_bytes(rows) as usize)?;
                 let record_at = self.at(s.rec_full);
                 if let Some(record) = record {
                     let bytes = record_bytes(&shape, rows) as usize;
@@ -789,10 +813,50 @@ impl<B: MixtureGpu> Part<B> {
                 tile,
                 device_table,
                 self.at(s.plan_rows),
+                self.at(s.experts_f16),
                 self.at(s.hidden_rows),
-                self.at(s.out),
+                self.at(s.experts_sum),
             )?;
             wide.done.record(stream)?;
+        }
+        self.mark(stream, Phase::Experts)
+    }
+
+    /// Ends the routed experts of the layer of the wide step being computed, once every
+    /// round and the CPU's sums are enqueued: adds the rows' fixed-point sums, each rounded
+    /// once, to the layer's output (in a pass, each chunk's), behind them on the step's
+    /// stream. Nothing for a layer without a round, or one already ended.
+    pub fn fold_experts(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        let stream = env.stream;
+        let rows = env.record.dims().n_rows;
+        let s = self.f.s;
+        let Some(layer) = self.wide_state.as_ref().and_then(|w| w.layer) else {
+            return Ok(());
+        };
+        if layer.rounds == 0 || layer.folded {
+            return Ok(());
+        }
+        let shape = self.w.layers[layer.index].moe.shape;
+        let (out, sum) = (self.at(s.out), self.at(s.experts_sum));
+        let factors = self.at(s.experts_f16).offset(shape.rows_activation_scales_offset(rows));
+        let chunks = self.pass_sums(&shape);
+        let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
+        if let Some(layer) = wide.layer.as_mut() {
+            layer.folded = true;
+        }
+        // SAFETY: the sums and the outputs hold the step's rows (a chunk of a pass its own),
+        // the activations their factors, and every add to the sums is enqueued before this
+        // on the stream.
+        unsafe {
+            match chunks {
+                Some(chunks) => {
+                    for c in chunks {
+                        wide.kernels
+                            .rows_sum_fold(stream, &shape, c.rows, c.factors, c.out, c.sum)?;
+                    }
+                }
+                None => wide.kernels.rows_sum_fold(stream, &shape, rows, factors, out, sum)?,
+            }
         }
         self.mark(stream, Phase::Experts)
     }
