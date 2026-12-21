@@ -156,6 +156,33 @@ without the extension, to run the locked path on a card that has it and to compa
 does not know the extension: its features structure is a raw `repr(C)` one in `instance.rs`, and
 the flag is a constant there.
 
+**Which queue the copies run on (#439).** Having a copy queue does not make it worth using: on
+some cards and drivers the copy engine runs beside the kernels and an upload hides behind them, on
+others the queues share hardware and a second queue only adds a hand-over. The load decides, once
+for each device (`Device::choose_copy_queue`, in `copies.rs`; the server calls it in the open
+closure of `hold_vulkan_devices`, next to the other measurements, with the size of one expert's
+upload as the piece). It times, as host wall time and each the fastest of three runs after one to
+warm up: a 64 MiB upload from page-locked memory on a stream of each queue (**u**), a loop of
+`add_f32` over 64 MiB buffers sized to take about as long as that upload (**k**), the loop on the
+compute queue with the upload on the copy queue at once (**together**), and a handoff, an upload
+of a piece, an event, then a small kernel that waits on it, against the same on one compute
+stream. The copies go on the copy queue iff the device has one, **(k + u) - together** is at least
+**half of the shorter of k and u** (the overlap hides a real share, so noise cannot turn it on), and
+the handoff is no slower there than on the compute queue beyond the spread of its own repeats.
+Nothing is keyed to a vendor or a card (`rule` is a pure function of the figures, with host tests).
+The measurement holds 64 MiB of page-locked memory and 192 MiB of video memory while it runs, and
+the log says how long it took:
+
+```
+device 0: copies on the transfer queue (family 1, transfer only; submits under one lock for the device (NVIDIA), queues internally synchronized): 64 MiB uploaded in 2.61 ms there, 2.64 ms on the compute queue; beside 3.02 ms of kernels 3.31 ms, 5.63 ms one after the other (2.32 ms hidden); a 2 MiB upload a kernel waits for: 0.210 ms, 0.190 ms on the compute queue; measured in 101 ms
+```
+
+The other lines say `copies stay on the compute queue:` and which condition failed, or that the
+device has no copy queue. Pipelines open their copy streams with `Stream::copies` (in `ares-gpu`,
+`Stream::for_copies`, which is `new` on CUDA): on the queue chosen, and on the compute queue where
+none was chosen. `ARES_TEST_VULKAN_COPIES=compute|transfer` sets the queue without timing (the
+log says so), for the A/B and for a tester's card.
+
 ### Subgroup width
 
 The kernels are written for subgroups of 32 or a multiple (the tile kernels for exactly 32; the

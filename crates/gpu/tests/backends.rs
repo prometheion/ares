@@ -76,6 +76,47 @@ fn round_trip<B: Gpu>(device: &B::Device) {
     }
 }
 
+/// The same sum with the copies on a stream for copies (`Stream::for_copies`), ordered against
+/// the stream of the kernel by events in both directions: the upload, an event the kernel's
+/// stream waits for, the kernel, an event the copy stream waits for, the copy back.
+fn copies_round_trip<B: Gpu>(device: &B::Device) {
+    let name = device.name().to_owned();
+    let compute = B::Stream::new(device).unwrap();
+    let copies = B::Stream::for_copies(device).unwrap();
+    let kernels = B::Kernels::load(device).unwrap();
+    let n = 1u32 << 20;
+    let bytes = 4 * n as usize;
+    let y: Vec<f32> = (0..n).map(|i| i as f32 * 0.5).collect();
+    let x: Vec<f32> = (0..n).map(|i| 1.0 - i as f32 * 0.25).collect();
+    let mut pinned = B::PinnedBuffer::new(device, 3 * bytes).unwrap();
+    for (i, v) in y.iter().chain(&x).enumerate() {
+        pinned[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let dev_y = B::DeviceBuffer::new(device, bytes as u64).unwrap();
+    let dev_x = B::DeviceBuffer::new(device, bytes as u64).unwrap();
+    let (uploaded, done) = (B::Event::new(device).unwrap(), B::Event::new(device).unwrap());
+    // SAFETY: every range is inside the pinned buffer or a device buffer of `n` floats, and
+    // both streams are synchronized before any of them is read or dropped.
+    unsafe {
+        copies.copy_from_host(dev_y.ptr(), pinned.as_ptr(), bytes).unwrap();
+        copies.copy_from_host(dev_x.ptr(), pinned.as_ptr().add(bytes), bytes).unwrap();
+        uploaded.record(&copies).unwrap();
+        compute.wait_event(&uploaded).unwrap();
+        kernels.add_f32(&compute, dev_y.ptr(), dev_x.ptr(), n).unwrap();
+        done.record(&compute).unwrap();
+        copies.wait_event(&done).unwrap();
+        copies.copy_to_host(pinned.as_mut_ptr().add(2 * bytes), dev_y.ptr(), bytes).unwrap();
+    }
+    copies.synchronize().unwrap();
+    compute.synchronize().unwrap();
+    for i in 0..n as usize {
+        let got = f32::from_le_bytes(
+            pinned[2 * bytes + 4 * i..2 * bytes + 4 * i + 4].try_into().unwrap(),
+        );
+        assert_eq!(got, y[i] + x[i], "{name}: value {i} through the stream for copies");
+    }
+}
+
 #[test]
 fn a_round_trip_through_the_facade_on_vulkan() {
     if std::env::var_os("ARES_TEST_VULKAN").is_none() {
@@ -93,6 +134,13 @@ fn a_round_trip_through_the_facade_on_vulkan() {
         ordinals.iter().map(|&i| ares_vulkan::Device::open(i).unwrap()).collect();
     for device in &devices {
         round_trip::<Vulkan>(device);
+        // The stream for copies is on the queue the load chose, and the sum goes through it.
+        let choice = device.choose_copy_queue(2 << 20).unwrap();
+        eprintln!("{}: {}", device.info().name, device.copies_note());
+        let copies = <ares_vulkan::Stream as ares_gpu::Stream<Vulkan>>::for_copies(device).unwrap();
+        assert_eq!(copies.is_on_transfer_queue(), choice.queue == ares_vulkan::CopyQueue::Transfer);
+        drop(copies);
+        copies_round_trip::<Vulkan>(device);
         // Where CUDA measures or tunes at load, the Vulkan side answers with what it chose
         // from the device's properties, and says so.
         let kernels = <ares_vulkan::Kernels as ares_gpu::Kernels<Vulkan>>::load(device).unwrap();
@@ -119,6 +167,8 @@ fn a_round_trip_through_the_facade_on_cuda() {
     }
     let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
     round_trip::<Cuda>(&device);
+    // A stream for copies is a stream of the device, as every CUDA stream is.
+    copies_round_trip::<Cuda>(&device);
 }
 
 /// A device takes host pages where they lie, or has memory the driver allocated for the host

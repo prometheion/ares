@@ -157,6 +157,10 @@ fn check_preset(options: cli::Options) -> ExitCode {
 /// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
 ///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
 ///   so that a tester can time each lever against main's behaviour with one build.
+/// - `ARES_TEST_VULKAN_COPIES=compute|transfer` puts the copies of the Vulkan pipelines (the
+///   expert store's uploads) on the compute queue or on the copy queue, where the device has one,
+///   and the load does not time which queue pays (`ares_vulkan::copy_queue_switch`, #439), so
+///   that a tester can compare the two queues with one build.
 fn test_switches() -> Result<(), String> {
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
@@ -192,6 +196,16 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{STEP}={text}: the Vulkan steps are recorded as before #134 in these levers (a test \
              switch, not for serving)"
+        );
+    }
+    if let Some(queue) = ares_vulkan::copy_queue_switch()
+        .map_err(|e| format!("{}: {e}", ares_vulkan::COPIES_SWITCH))?
+    {
+        tracing::warn!(
+            "{}={}: the copies of the Vulkan pipelines run on the {} queue where the device has              it, and no queue is timed (a test switch, not for serving)",
+            ares_vulkan::COPIES_SWITCH,
+            if queue == ares_vulkan::CopyQueue::Transfer { "transfer" } else { "compute" },
+            if queue == ares_vulkan::CopyQueue::Transfer { "copy" } else { "compute" },
         );
     }
     Ok(())

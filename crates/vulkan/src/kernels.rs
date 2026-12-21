@@ -26,7 +26,7 @@ mod layout;
 
 pub use layout::{ActivationForm, Layout, LayoutKernel, LayoutRows, LayoutTable};
 
-static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
+pub(crate) static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
 static ADD_TO_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_to_f32.spv"));
 static RMS_NORM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_f32.spv"));
 static SUM32_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sum32_f32.spv"));

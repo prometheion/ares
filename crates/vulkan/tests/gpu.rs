@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, FIRST_BATCH,
-    HostFill, HostGate, HostPages, HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation,
-    MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stream, Wait, device_count, devices,
-    host_bytes_outside_rss, test_devices,
+    Args, CopyQueue, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
+    FIRST_BATCH, HostFill, HostGate, HostPages, HostRegistration, Kernels, LARGE_ALLOCATION,
+    LargeAllocation, MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stays, Stream, Wait,
+    device_count, devices, host_bytes_outside_rss, test_devices,
 };
 
 struct Gpu {
@@ -2480,6 +2480,68 @@ fn recorded_copies_are_not_lost_when_a_stream_of_either_kind_is_dropped_or_a_buf
             drop(temporary);
             stream.synchronize().unwrap();
             assert!(read(&y).iter().all(|b| *b == 0x22), "{kind}: a freed buffer");
+        }
+    }
+}
+
+/// The load times the two queues and applies the rule to what it timed, once for a device. The
+/// figures are times, the overlap cannot beat the longer of the kernels and the upload, the
+/// choice is the rule's on those figures, the memory the measurement held is given back, and a
+/// stream for copies is on the queue chosen. (The switch `ARES_TEST_VULKAN_COPIES` decides
+/// without measuring; the test then checks that.)
+#[test]
+fn the_load_measures_what_overlap_gains_and_chooses_the_copy_queue_by_the_rule() {
+    if gpus().is_none() {
+        return;
+    }
+    let switch = ares_vulkan::copy_queue_switch().unwrap();
+    for Gpu { device, .. } in &isolated() {
+        let name = &device.info().name;
+        let before = device.own_usage();
+        assert_eq!(
+            device.copies_on().unwrap() == CopyQueue::Transfer,
+            switch == Some(CopyQueue::Transfer) && device.info().transfer_queue.is_some()
+        );
+        let choice = device.choose_copy_queue(2 << 20).unwrap();
+        eprintln!("{name}: {}", device.copies_note());
+        assert_eq!(device.choose_copy_queue(64 << 20).unwrap(), choice, "the first choice stays");
+        assert_eq!(device.copies_on().unwrap(), choice.queue);
+        let stream = Stream::copies(device).unwrap();
+        assert_eq!(stream.is_on_transfer_queue(), choice.queue == CopyQueue::Transfer);
+        if device.info().transfer_queue.is_none() {
+            assert_eq!(choice.queue, CopyQueue::Compute);
+            assert_eq!(choice.stays, Some(Stays::NoQueue));
+            continue;
+        }
+        if switch.is_some() {
+            assert!(choice.figures.is_none(), "{name}: the switch decides without measuring");
+            continue;
+        }
+        let f = choice.figures.expect("a device with a copy queue is measured");
+        for t in [
+            f.upload_compute,
+            f.upload_transfer,
+            f.kernels,
+            f.together,
+            f.piece_compute,
+            f.piece_transfer,
+        ] {
+            assert!(t.is_finite() && t > 0.0, "{name}: {f:?}");
+        }
+        // 64 MiB over any bus takes a moment, and what ran together cannot beat the longer of the
+        // two alone (the slack is the noise of three runs).
+        assert!(f.upload_compute > 0.1 && f.upload_transfer > 0.1, "{name}: {f:?}");
+        assert!(f.together >= 0.8 * f.kernels.max(f.upload_transfer), "{name}: {f:?}");
+        assert!(f.together <= 1.5 * (f.kernels + f.upload_transfer), "{name}: {f:?}");
+        assert!(f.took < std::time::Duration::from_secs(2), "{name}: {f:?}");
+        // The choice is the rule's.
+        assert_eq!(choice.stays, ares_vulkan::copy_queue_rule(&f), "{name}: {f:?}");
+        assert_eq!(choice.queue == CopyQueue::Transfer, choice.stays.is_none());
+        // The measurement gave its memory back: 64 MiB pinned and 192 MiB on the device.
+        if let (Some(before), Some(after)) = (before, device.own_usage()) {
+            let held = after as i64 - before as i64;
+            eprintln!("{name}: the heap holds {held} bytes more than before the measurement");
+            assert!(held < 32 << 20, "{name}: {held}");
         }
     }
 }

@@ -136,6 +136,10 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
         Ok(ares_vulkan::Stream::new(device)?)
     }
 
+    fn for_copies(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Stream::copies(device)?)
+    }
+
     fn device(&self) -> &ares_vulkan::Device {
         ares_vulkan::Stream::device(self)
     }

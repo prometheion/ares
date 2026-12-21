@@ -348,6 +348,14 @@ pub enum ExpertHandoff {
 pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     /// A stream on `device` of the default priority.
     fn new(device: &B::Device) -> Result<Self>;
+    /// A stream for the copies of a pipeline (an expert store's uploads, an image tower's): on
+    /// Vulkan the device's copy queue where the load found that it pays
+    /// (`ares_vulkan::Device::choose_copy_queue`), else a stream as [`Stream::new`] gives. Its
+    /// owner orders it against the streams of kernels by events in both directions, as CUDA's
+    /// streams need; a CUDA stream is a stream of its own already, and this is `new`.
+    fn for_copies(device: &B::Device) -> Result<Self> {
+        Self::new(device)
+    }
     fn device(&self) -> &B::Device;
     /// Waits for everything enqueued so far.
     fn synchronize(&self) -> Result<()>;

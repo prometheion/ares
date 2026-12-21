@@ -356,6 +356,8 @@ pub(crate) struct Inner {
     queue: Queue,
     /// The queue the copies run on, where the device has one ([`DeviceInfo::transfer_queue`]).
     copy_queue: Option<Queue>,
+    /// The queue the copies run on, once chosen ([`Device::choose_copy_queue`]).
+    pub(crate) copies: OnceLock<crate::copies::CopyChoice>,
     /// The lock across the device's queues, where the driver needs one ([`LockPolicy`]).
     device_lock: Option<Mutex<()>>,
     wait: Wait,
@@ -671,6 +673,7 @@ impl Device {
             raw,
             queue,
             copy_queue: transfer,
+            copies: OnceLock::new(),
             device_lock: locks.device_wide.then(|| Mutex::new(())),
             wait,
             layout,

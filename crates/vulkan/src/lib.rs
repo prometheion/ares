@@ -97,6 +97,7 @@
 //! [`device_groups`]; they are not built).
 
 mod attention;
+mod copies;
 mod device;
 #[cfg(test)]
 mod division;
@@ -127,6 +128,10 @@ pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
     FAR_ENTRY, FarTable, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
+};
+pub use copies::{
+    COPIES_SWITCH, CopyChoice, CopyFigures, CopyQueue, HIDDEN_SHARE, Stays, copy_queue_switch,
+    decide as decide_copy_queue, rule as copy_queue_rule,
 };
 pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress,
