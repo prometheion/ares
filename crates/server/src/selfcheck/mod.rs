@@ -142,8 +142,17 @@ pub struct Report {
 pub struct Build {
     /// The line `ares --version` prints ([`crate::BUILD_INFO`]).
     pub info: &'static str,
-    pub version: &'static str,
+    /// The version of a release, as its tag names it; `None` for any other build, which
+    /// claims no version (Cargo.toml keeps the last release's until the next).
+    pub version: Option<String>,
     pub commit: Option<String>,
+}
+
+impl Build {
+    /// What `info`, a line as `ares --version` prints it, says about the build.
+    fn of(info: &'static str) -> Build {
+        Build { info, version: version_of(info), commit: commit_of(info) }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,11 +294,7 @@ pub async fn run(options: &Options) -> Result<Report, String> {
         result: "running",
         step: Some("the machine: the CUDA driver".into()),
         problems: Vec::new(),
-        ares: Build {
-            info: crate::BUILD_INFO,
-            version: env!("CARGO_PKG_VERSION"),
-            commit: commit_of(crate::BUILD_INFO),
-        },
+        ares: Build::of(crate::BUILD_INFO),
         settings: Settings {
             ram_bytes: options.ram,
             vram: options.vram.clone(),
@@ -405,6 +410,13 @@ pub fn summary_path(out: &Path) -> PathBuf {
 pub fn default_out(now: SystemTime) -> PathBuf {
     let stamp: String = utc(now).chars().filter(char::is_ascii_digit).collect();
     PathBuf::from(format!("ares-self-check-{}-{}.json", &stamp[..8], &stamp[8..14]))
+}
+
+/// The version in `ares v<version> (<commit>, <date>)`, the line of a release; `None` for the
+/// line of any other build, `ares <commit> (<date>)`.
+fn version_of(info: &str) -> Option<String> {
+    let (name, inside) = info.strip_prefix("ares v")?.split_once(" (")?;
+    inside.contains(", ").then(|| name.to_owned())
 }
 
 /// The commit in `ares <tag> (<commit>, <date>)` (a release) or `ares <commit> (<date>)`.
@@ -1017,6 +1029,22 @@ mod tests {
         assert_eq!(commit_of(crate::BUILD_INFO).is_some(), !crate::BUILD_INFO.contains("unknown"));
     }
 
+    /// The report names a version only for a release: a build of a later commit, while
+    /// Cargo.toml still has the release's version, is not filed against that release.
+    #[test]
+    fn only_a_release_names_a_version_in_the_report() {
+        let release = Build::of("ares v0.1.0 (607c3a8f, 2026-11-30)");
+        assert_eq!(release.version.as_deref(), Some("0.1.0"));
+        assert_eq!(release.commit.as_deref(), Some("607c3a8f"));
+        let later = Build::of("ares 1a2b3c4 (2026-12-02)");
+        assert_eq!((later.version, later.commit.as_deref()), (None, Some("1a2b3c4")));
+        // A commit ARES_BUILD_COMMIT names may begin with a v; it is still no release.
+        assert_eq!(Build::of("ares vendor-1 (2026-12-02)").version, None);
+        let this = Build::of(crate::BUILD_INFO);
+        let tagged = format!("ares v{} (", env!("CARGO_PKG_VERSION"));
+        assert_eq!(this.version.is_some(), crate::BUILD_INFO.starts_with(&tagged), "{this:?}");
+    }
+
     #[test]
     fn placements_cover_each_device_and_both_splits() {
         assert!(placements(&[], &[]).is_empty());
@@ -1261,11 +1289,7 @@ mod tests {
             result: "running",
             step: None,
             problems: Vec::new(),
-            ares: Build {
-                info: "ares 0.1.0 (unknown, 2026-11-30)",
-                version: "0.1.0",
-                commit: None,
-            },
+            ares: Build { info: "ares unknown (2026-11-30)", version: None, commit: None },
             settings: Settings {
                 ram_bytes: None,
                 vram: None,
