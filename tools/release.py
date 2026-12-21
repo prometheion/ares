@@ -13,8 +13,8 @@ below, in this order; Unreleased keeps all of them, a release only those that ha
 
 `prepare` moves the lines of Unreleased under the new version, leaves an empty Unreleased above
 it, and sets `version` of `[workspace.package]` in Cargo.toml. It refuses a version that is not
-`X.Y.Z`, that is not newer than every release in the file and than Cargo.toml's, and an
-Unreleased without a line. `notes` prints the sections of a release, for its notes on GitHub.
+`X.Y.Z`, that is not newer than every release in the file and than Cargo.toml's (which is the
+last release's, or the one the repository started with), and an Unreleased without a line. `notes` prints the sections of a release, for its notes on GitHub.
 A release runs all three.
 
 Each command prints what is wrong on standard error and exits with 1.
@@ -136,8 +136,8 @@ def prepare(changelog, cargo, version, date):
         if version_key(old) >= key:
             raise Problem(f'{version} is not newer than the release {old} in CHANGELOG.md')
     current = workspace_version(cargo)
-    if version_key(current) > key:
-        raise Problem(f'{version} is older than the version {current} in Cargo.toml')
+    if version_key(current) >= key:
+        raise Problem(f'{version} is not newer than the version {current} in Cargo.toml')
     kept = [(section, lines) for section, lines in parts[0][1] if lines]
     if not kept:
         raise Problem(f'{UNRELEASED} in CHANGELOG.md has no line: a release needs at least one')

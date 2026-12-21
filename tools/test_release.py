@@ -136,14 +136,18 @@ class Prepare(unittest.TestCase):
         self.assertIn('not a version', self.problem('0.2'))
         self.assertIn('not a version', self.problem('0.2.0-rc.1'))
         self.assertIn('not a date', self.problem('0.2.0', date='24.12.2026'))
-        older_cargo = CARGO.replace('0.1.0', '0.3.0')
-        self.assertIn('older than the version 0.3.0', self.problem('0.2.0', cargo=older_cargo))
+        newer_cargo = CARGO.replace('0.1.0', '0.3.0')
+        self.assertIn('not newer than the version 0.3.0', self.problem('0.2.0', cargo=newer_cargo))
         self.assertIn('no version', self.problem('0.2.0', cargo='[workspace]\n'))
 
-    def test_the_first_release_may_keep_the_version_cargo_has(self):
-        text, cargo = release.prepare(changelog(UNRELEASED), CARGO, '0.1.0', '2026-12-22')
-        self.assertIn('## 0.1.0 - 2026-12-22', text)
-        self.assertEqual(cargo, CARGO)
+    def test_the_first_release_is_newer_than_the_version_cargo_has(self):
+        # Cargo.toml says 0.1.0 and the file has no release yet: 0.1.0 is refused, as a later
+        # release of the version Cargo.toml has is.
+        self.assertIn('not newer than the version 0.1.0 in Cargo.toml',
+                      self.problem('0.1.0', text=changelog(UNRELEASED)))
+        text, cargo = release.prepare(changelog(UNRELEASED), CARGO, '0.1.1', '2026-12-22')
+        self.assertIn('## 0.1.1 - 2026-12-22', text)
+        self.assertEqual(cargo, CARGO.replace('version = "0.1.0"', 'version = "0.1.1"'))
 
 
 class Notes(unittest.TestCase):
