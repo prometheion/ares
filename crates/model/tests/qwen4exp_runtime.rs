@@ -24,6 +24,7 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
+use ares_model::qwen4exp::device::HandOver;
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -1534,10 +1535,73 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// A prompt read layer by layer on a split by layers is handed from device to device group by
+/// group or read whole as the costs say, and as the options say where they say. The first pass
+/// has measured nothing and reads whole, and says so; the next is decided by what the parts
+/// measured of it (what their layers take, and what they waited for their experts). The options
+/// force either way. Each way answers as the reference does, and the choice says what it rests
+/// on.
+#[test]
+fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let (prompt, other) = (prompt(400, 5), prompt(400, 7));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let start = |handing, slot_bytes| {
+        let config = RuntimeConfig::default();
+        start_serving_handing(
+            &path,
+            Placement::Layers,
+            16,
+            512,
+            16,
+            Serve::Measured,
+            slot_bytes,
+            config,
+            None,
+            handing,
+        )
+    };
+    // With slots for every expert and with small slots (most experts beyond VRAM).
+    for slot_bytes in [None, Some(16 << 20)] {
+        let (runtime, model) = start(HandOver::Measured, slot_bytes);
+        assert_eq!(model.pass_hand_over(), None, "{slot_bytes:?}: chosen before a pass");
+        let first = ask(&runtime, 1, &prompt, 16);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER {slot_bytes:?}, first pass: groups {groups}: {why}");
+        assert!(!groups && why.contains("has not run a pass read whole yet"), "{groups} {why}");
+        // What the layers took and waited for is measured now: the next pass is decided by the
+        // numbers.
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        assert!(costs.iter().all(|c| c.0.is_some() && c.1.is_some()), "{costs:?}");
+        let _ = ask(&runtime, 2, &other, 4);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER {slot_bytes:?}, second pass: groups {groups}: {why}");
+        runtime.shutdown();
+        assert!(
+            why.contains("device 0") && why.contains("wait"),
+            "{slot_bytes:?}: the second pass is decided by the parts' numbers: {why}"
+        );
+        assert_near_the_reference_after_drift(&format!("{slot_bytes:?}"), &path, &prompt, &first);
+    }
+
+    // The options force either way.
+    for (handing, want) in [(HandOver::Groups, true), (HandOver::Whole, false)] {
+        let (runtime, model) = start(handing, Some(16 << 20));
+        let passed = ask(&runtime, 1, &prompt, 16);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        runtime.shutdown();
+        assert_eq!((groups, why.as_str()), (want, "set by the options"));
+        assert_near_the_reference_after_drift(&format!("{handing:?}"), &path, &prompt, &passed);
+    }
+}
+
 /// A prompt read layer by layer measures what the layers of each part take (`hand_over.rs`), per
-/// row, without a wait for experts: the numbers the choice of the hand-over from one part to the
-/// next rests on. Nothing is measured before a pass, and a tensor split (both devices on every
-/// layer, which hands nothing over) measures nothing.
+/// row, without a wait for experts, and what its layers waited for their experts in a pass read
+/// whole: the numbers the choice of the hand-over from one part to the next rests on. Nothing is
+/// measured before a pass, and a tensor split (both devices on every layer, which hands nothing
+/// over) measures nothing.
 #[test]
 fn a_pass_measures_what_the_layers_of_each_part_take() {
     if !enabled() {
@@ -1553,10 +1617,15 @@ fn a_pass_measures_what_the_layers_of_each_part_take() {
         let after = model.pass_stage_costs().expect("the parts are open");
         runtime.shutdown();
         eprintln!("STAGE {placement:?}: {after:?}");
-        for (part, (own, _)) in after.iter().enumerate() {
+        for (part, (own, wait)) in after.iter().enumerate() {
             match placement {
-                Placement::Shared => assert_eq!(*own, None, "part {part} hands nothing over"),
-                _ => assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}"),
+                Placement::Shared => {
+                    assert_eq!((*own, *wait), (None, None), "part {part} hands nothing over");
+                }
+                _ => {
+                    assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}");
+                    assert!(wait.is_some(), "{placement:?}: part {part} read whole: {wait:?}");
+                }
             }
         }
     }
@@ -2880,6 +2949,27 @@ fn start_serving_with_lag(
     config: RuntimeConfig,
     lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Qwen4Exp>) {
+    let handing = HandOver::Measured;
+    start_serving_handing(
+        path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
+    )
+}
+
+/// [`start_serving_with_lag`] whose passes are handed over from device to device as `handing`
+/// says.
+#[allow(clippy::too_many_arguments)]
+fn start_serving_handing(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+    handing: HandOver,
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -2887,6 +2977,7 @@ fn start_serving_with_lag(
     opts.pass_rows = pass_rows;
     opts.serve = serve;
     opts.worker_lag = lag;
+    opts.hand_over = handing;
     if slot_bytes.is_some() {
         opts.slot_bytes = slot_bytes;
         opts.reserve = None;

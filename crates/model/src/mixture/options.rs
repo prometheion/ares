@@ -78,6 +78,20 @@ pub enum InRam {
     Never,
 }
 
+/// How a prompt read layer by layer on a split by layers goes from one device to the next
+/// (`runtime/hand_over.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandOver {
+    /// Chosen for each pass by what it costs on this machine: what the parts' layers take, and
+    /// what the tiers must bring again for each group, from what the engine measured. What the
+    /// engine runs.
+    #[default]
+    Measured,
+    /// Always group by group, or always whole: for the tests and measurements of either way.
+    Groups,
+    Whole,
+}
+
 /// The choices of a model on its devices.
 #[derive(Clone, Debug)]
 pub struct ModelOptions {
@@ -142,6 +156,8 @@ pub struct ModelOptions {
     /// loads, per model, cards, driver and binary (`roles.rs`); `None` measures them at every
     /// placement that does not pin them.
     pub roles_dir: Option<std::path::PathBuf>,
+    /// How a pass read by layers is handed from one device to the next.
+    pub hand_over: HandOver,
     /// For tests: the worker's thread comes late to the layers of a pass.
     pub worker_lag: Option<WorkerLag>,
 }
@@ -165,6 +181,7 @@ impl Default for ModelOptions {
             ram_piece: None,
             pass_rows: 0,
             roles_dir: None,
+            hand_over: HandOver::Measured,
             worker_lag: None,
         }
     }

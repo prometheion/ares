@@ -30,10 +30,10 @@ use super::feed::Feed;
 use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
-use super::options::WorkerLag;
+use super::options::{HandOver, WorkerLag};
 use super::part::{HostFlags, Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
-use super::runtime::{PassKey, PassLoan, StageCost};
+use super::runtime::{Choice, PassKey, PassLoan, StageCost};
 use super::yielding::Yielding;
 use crate::blocks::far::{FarPools, FarTotals, Yield};
 use crate::mixture::backend::prelude::*;
@@ -182,6 +182,11 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) pass_reads: Mutex<(u64, Vec<Arc<B::Event>>)>,
     /// Per part: what its layers took in the passes read so far (`runtime/hand_over.rs`).
     pub(super) pass_stage: Mutex<Vec<StageCost>>,
+    /// Whether the parts hold a range of layers each, and how a pass goes from one to the next
+    /// (the option, and what the last pass of several groups chose).
+    pub(super) by_layers: bool,
+    pub(super) hand_over: HandOver,
+    pub(super) pass_choice: Mutex<Option<Choice>>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
     /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
@@ -354,6 +359,9 @@ impl<B: MixtureGpu> Flow<B> {
             pass_count: AtomicU64::new(0),
             pass_reads: Mutex::new((0, Vec::new())),
             pass_stage: Mutex::new(vec![StageCost::default(); parts]),
+            by_layers: false,
+            hand_over: HandOver::Measured,
+            pass_choice: Mutex::new(None),
             worker_lag: None,
             layers_lag_at: AtomicBool::new(false),
             far: FarPools::default(),

@@ -661,6 +661,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             log: self.log.clone(),
             seat: Some(seat),
             worker_lag: self.opts.worker_lag,
+            by_layers: self.placement.tensor.is_none(),
+            hand_over: self.opts.hand_over,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
         });
         // The tier of experts gives VRAM back when other programs need the
