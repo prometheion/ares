@@ -1749,9 +1749,22 @@ fn a_pass_in_lent_micro_batches_is_handed_over_as_the_costs_and_the_options_say(
     if !enabled() || !placements().contains(&Placement::Layers) {
         return;
     }
+    let one_chunk = prompt(340, 5);
     let (prompt, other) = (prompt(480, 7), prompt(480, 9));
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
     let (own, wide) = (16, 24);
+    {
+        // 340 rows are two chunks of micro-batches of the own 16 rows (256 and 84) but one of
+        // the lent 24 (up to 384): no group to hand over, so no choice; the layers are measured.
+        let _mode = handing_as(HandOver::Measured);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        let _ = ask(&runtime, 1, &one_chunk, 4);
+        let chose = model.pass_hand_over();
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!(chose, None, "a pass of one chunk at the lent width chose a hand-over");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+    }
     {
         let _mode = handing_as(HandOver::Measured);
         let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
