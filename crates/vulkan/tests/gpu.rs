@@ -1870,6 +1870,53 @@ fn streams_can_be_recorded_from_several_threads() {
     }
 }
 
+/// Threads submit to the device's queue at once, each with a stream of its own, and every batch
+/// is submitted whole: no lock of the host's where the device synchronizes its queues itself
+/// (`Device::internally_synchronized`), one of the queue's or the device's where it does not.
+/// Run it with the validation layer's thread-safety check on, which reports two threads in one
+/// queue that the host does not lock.
+#[test]
+fn threads_submit_to_one_queue_at_once_and_every_batch_arrives_whole() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, kernels } in gpus {
+        const THREADS: usize = 6;
+        const ROUNDS: u32 = 200;
+        let n = 2048u32;
+        let x = upload_f32(device, &vec![1.0; n as usize]);
+        let outputs: Vec<DeviceBuffer> =
+            (0..THREADS).map(|_| upload_f32(device, &vec![0.0; n as usize])).collect();
+        let submits = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for output in &outputs {
+                let (x, submits) = (&x, &submits);
+                scope.spawn(move || {
+                    // A batch of one command and an event after each: every command is a
+                    // submission of its own, from this thread, beside the other threads'.
+                    let stream = Stream::with_batch(device, 1).unwrap();
+                    let event = Event::new(device).unwrap();
+                    for _ in 0..ROUNDS {
+                        // SAFETY: both buffers hold `n` values on this device and outlive the
+                        // synchronisation below.
+                        unsafe { kernels.add_f32(&stream, output.ptr(), x.ptr(), n).unwrap() };
+                        event.record(&stream).unwrap();
+                        submits.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    stream.synchronize().unwrap();
+                });
+            }
+        });
+        for output in &outputs {
+            assert!(read_f32(output, n as usize).iter().all(|v| *v == ROUNDS as f32));
+        }
+        eprintln!(
+            "{}: {} submissions from {THREADS} threads; {}",
+            device.info().name,
+            submits.load(std::sync::atomic::Ordering::Relaxed),
+            device.locks_note()
+        );
+    }
+}
+
 #[test]
 fn kernels_can_be_loaded_again_and_the_modules_check_their_input() {
     let Some(gpus) = gpus() else { return };

@@ -523,6 +523,18 @@ pub(crate) fn pick_queues(families: &[vk::QueueFamilyProperties]) -> QueuePicks 
 pub(crate) const INTERNALLY_SYNCHRONIZED_QUEUES: &std::ffi::CStr =
     c"VK_KHR_internally_synchronized_queues";
 
+/// `VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR`, the flag of a queue made, and
+/// fetched with `vkGetDeviceQueue2`, as internally synchronized.
+pub(crate) const INTERNALLY_SYNCHRONIZED_QUEUE: vk::DeviceQueueCreateFlags =
+    vk::DeviceQueueCreateFlags::from_raw(0x4);
+
+/// The test switch `ARES_TEST_VULKAN_QUEUE_LOCKS=host`: the device is opened without the
+/// extension, so that the host locks every queue as on a driver that has none (the path of
+/// those drivers on a device that has it, and the comparison with it).
+fn host_locks(switch: Option<&str>) -> bool {
+    switch.map(str::trim) == Some("host")
+}
+
 /// `VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR`, which `ash` does not know: its
 /// first raw structure in this crate. It is chained like the ones `ash` has.
 #[repr(C)]
@@ -844,8 +856,9 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
         // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes
         // it. Qualcomm's own driver is left out (`gate::fault_reports_safe`).
-        internally_synchronized =
-            has_internal_sync && internal_features.internally_synchronized_queues == vk::TRUE;
+        internally_synchronized = has_internal_sync
+            && internal_features.internally_synchronized_queues == vk::TRUE
+            && !host_locks(std::env::var("ARES_TEST_VULKAN_QUEUE_LOCKS").ok().as_deref());
         device_fault = has_fault
             && fault_features.device_fault == vk::TRUE
             && gate::fault_reports_safe(&facts);
@@ -1449,5 +1462,15 @@ mod tests {
         };
         assert_eq!(types.len(), 2);
         assert_eq!(types[1].as_raw(), 1_000_504_000);
+        assert_eq!(INTERNALLY_SYNCHRONIZED_QUEUE.as_raw(), 4);
+    }
+
+    #[test]
+    fn the_test_switch_turns_the_extension_off_only_by_its_word() {
+        assert!(host_locks(Some("host")));
+        assert!(host_locks(Some(" host\n")));
+        for other in [None, Some(""), Some("HOST"), Some("1"), Some("off")] {
+            assert!(!host_locks(other), "{other:?}");
+        }
     }
 }

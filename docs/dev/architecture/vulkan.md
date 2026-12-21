@@ -114,6 +114,20 @@ from llama.cpp's `ggml_vk_find_queue_family_index`), and shown as `DeviceInfo::t
   family of two queues, a compute family of eight, and three families of copies with video coding
   or optical flow that are not chosen.
 
+**Locks around a submission** (`LockPolicy` in `device.rs`, ported from llama.cpp's queue
+handles): the host holds, in this order, a lock for the device and a lock for the queue.
+
+| Device | Locks |
+| --- | --- |
+| Implements the extension | none for the queue: it is opened with the extension, its queue made and fetched with the flag (`vkGetDeviceQueue2`), and threads submit to it at once |
+| Does not | one lock for each queue |
+| NVIDIA, with two queues | one lock for the device across both, a driver bug llama.cpp works around (a rule by vendor; relax it only after a measurement) |
+
+`Device::locks_note` says which applies. `ARES_TEST_VULKAN_QUEUE_LOCKS=host` opens a device
+without the extension, to run the locked path on a card that has it and to compare. `ash` 0.38
+does not know the extension: its features structure is a raw `repr(C)` one in `instance.rs`, and
+the flag is a constant there.
+
 ### Subgroup width
 
 The kernels are written for subgroups of 32 or a multiple (the tile kernels for exactly 32; the

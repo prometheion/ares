@@ -46,7 +46,10 @@ crates/vulkan/src/fault.rs).
 From its Vulkan backend (ggml/src/ggml-vulkan/ggml-vulkan.cpp at commit
 075e6c75d97b12089026c8cfa78256ae3ba183da): the choice of the compute and copy queue families
 (ggml_vk_find_queue_family_index and the device setup that calls it; in
-crates/vulkan/src/instance.rs).
+crates/vulkan/src/instance.rs), and the locks around a submission: none for a queue made
+with VK_KHR_internally_synchronized_queues, one for each queue otherwise, and a lock for the
+device on NVIDIA (the queue handles' submit functions and ggml_vk_create_queue; in
+crates/vulkan/src/device.rs).
 From its CUDA backend (ggml/src/ggml-cuda/mma.cuh at commit
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86, the Turing branches of `mma`): the
 tensor-core products of Turing, m16n8k16 as two m16n8k8 and m16n8k32 as four

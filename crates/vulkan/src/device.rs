@@ -10,7 +10,10 @@ use ash::vk;
 
 use crate::error::{Check, CheckLost, Error, HeapState, Result};
 use crate::fault::FaultReport;
-use crate::instance::{Instance, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance};
+use crate::instance::{
+    INTERNALLY_SYNCHRONIZED_QUEUE, INTERNALLY_SYNCHRONIZED_QUEUES, Instance,
+    InternallySynchronizedQueues, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance,
+};
 use crate::memory::DevicePtr;
 use crate::placement::KernelMemory;
 use crate::stream::StreamInner;
@@ -238,11 +241,76 @@ pub(crate) struct Counts {
 /// Every device the process opened, while it is open ([`Device::open_devices`]).
 static OPEN: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 
+/// `VkVendorId` of NVIDIA.
+const VENDOR_NVIDIA: u32 = 0x10de;
+
+/// Which locks the host holds around a submission to a queue, in this order: the device's, then
+/// the queue's.
+///
+/// Ported from llama.cpp (`vk_queue_handle_synchronized::submit` and
+/// `vk_queue_handle_unsynchronized::submit` in `ggml/src/ggml-vulkan/ggml-vulkan.cpp` at commit
+/// 075e6c75d97b12089026c8cfa78256ae3ba183da, MIT; its queue setup, `ggml_vk_create_queue`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LockPolicy {
+    /// One lock across every queue of the device. NVIDIA's driver is not safe with submissions
+    /// to two queues at once (llama.cpp's workaround for a driver bug; a rule by vendor that the
+    /// driver's own version may relax, after a measurement).
+    pub(crate) device_wide: bool,
+    /// One lock for each queue. A device that implements `VK_KHR_internally_synchronized_queues`
+    /// is opened with it, and its queues need none: threads submit to one queue at once.
+    pub(crate) per_queue: bool,
+}
+
+impl LockPolicy {
+    /// The locks of a device of `vendor_id` that opens `queues` queues, with or without the
+    /// extension.
+    pub(crate) fn of(vendor_id: u32, internally_synchronized: bool, queues: usize) -> Self {
+        Self {
+            device_wide: vendor_id == VENDOR_NVIDIA && queues >= 2,
+            per_queue: !internally_synchronized,
+        }
+    }
+
+    /// The policy in words, for the log: "no lock", "one lock for each queue", "one lock for the
+    /// device (NVIDIA)", and the combination.
+    pub(crate) fn describe(self, vendor_id: u32, internally_synchronized: bool) -> String {
+        let sync = if internally_synchronized {
+            "queues internally synchronized"
+        } else {
+            "queues not internally synchronized"
+        };
+        let locks = match (self.device_wide, self.per_queue) {
+            (false, false) => "submits without a lock".to_owned(),
+            (false, true) => "submits under one lock for each queue".to_owned(),
+            (true, false) => format!(
+                "submits under one lock for the device ({})",
+                if vendor_id == VENDOR_NVIDIA { "NVIDIA" } else { "this driver" }
+            ),
+            (true, true) => {
+                "submits under one lock for the device and one for each queue".to_owned()
+            }
+        };
+        format!("{locks}, {sync}")
+    }
+}
+
+/// A queue of a device, and the lock around its submissions where it needs one.
+struct Queue {
+    raw: vk::Queue,
+    /// Held while a batch is submitted to the queue, when the queue is not internally
+    /// synchronized ([`LockPolicy::per_queue`]).
+    lock: Option<Mutex<()>>,
+}
+
 pub(crate) struct Inner {
     instance: &'static Instance,
     physical: &'static Physical,
     pub(crate) raw: ash::Device,
-    queue: Mutex<vk::Queue>,
+    /// The queue every submission goes to, and the locks around a submission to it
+    /// ([`LockPolicy`]).
+    queue: Queue,
+    /// The lock across the device's queues, where the driver needs one ([`LockPolicy`]).
+    device_lock: Option<Mutex<()>>,
     wait: Wait,
     /// The layout of every pipeline: push constants only, no descriptor sets.
     pub(crate) layout: vk::PipelineLayout,
@@ -350,8 +418,16 @@ impl Device {
 
         // One queue: the engine's streams are command buffers that are
         // submitted to it in order (see the `stream` module).
+        //
+        // A device that implements internally synchronized queues makes its queues with the
+        // flag, and fetches them with it (`vkGetDeviceQueue2`): the host then needs no lock
+        // around a submission.
+        let sync = physical.internally_synchronized;
+        let queue_flags =
+            if sync { INTERNALLY_SYNCHRONIZED_QUEUE } else { vk::DeviceQueueCreateFlags::empty() };
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
+            .flags(queue_flags)
             .queue_family_index(physical.queue_family)
             .queue_priorities(&priorities)];
         // The quantized weight kernels' needs are switched on where the device has
@@ -425,6 +501,11 @@ impl Device {
             extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
             features = features.push_next(&mut executable_features);
         }
+        let mut sync_features = InternallySynchronizedQueues::new(true);
+        if sync {
+            extensions.push(INTERNALLY_SYNCHRONIZED_QUEUES.as_ptr());
+            features = features.push_next(&mut sync_features);
+        }
         // What lets this device share memory and semaphores with another one.
         let listed = |name: &std::ffi::CStr| {
             physical.extensions.iter().any(|e| e.as_bytes() == name.to_bytes())
@@ -454,8 +535,13 @@ impl Device {
                 return Err(Error::vk("vkCreatePipelineLayout", code));
             }
         };
-        // SAFETY: the family was requested with one queue just above.
-        let queue = unsafe { raw.get_device_queue(physical.queue_family, 0) };
+        let queue_info = vk::DeviceQueueInfo2::default()
+            .flags(queue_flags)
+            .queue_family_index(physical.queue_family)
+            .queue_index(0);
+        // SAFETY: the family was requested with one queue, and these flags, just above.
+        let queue = unsafe { raw.get_device_queue2(&queue_info) };
+        let locks = LockPolicy::of(physical.info.vendor_id, sync, 1);
         let pipeline_stats = pipeline_stats
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance.raw, &raw));
         let memory_fd = listed(ash::khr::external_memory_fd::NAME)
@@ -471,7 +557,8 @@ impl Device {
             instance,
             physical,
             raw,
-            queue: Mutex::new(queue),
+            queue: Queue { raw: queue, lock: locks.per_queue.then(|| Mutex::new(())) },
+            device_lock: locks.device_wide.then(|| Mutex::new(())),
             wait,
             layout,
             buffers: RwLock::new(BTreeMap::new()),
@@ -567,9 +654,18 @@ impl Device {
     }
 
     /// Whether the device implements `VK_KHR_internally_synchronized_queues` and says its queues
-    /// need no lock of the host's (its feature `internallySynchronizedQueues`).
+    /// need no lock of the host's (its feature `internallySynchronizedQueues`). Such a device is
+    /// opened with the extension, and its submissions take no lock of the queue's.
     pub fn internally_synchronized(&self) -> bool {
         self.0.physical.internally_synchronized
+    }
+
+    /// How submissions to the device's queues are locked, in words, for the log: whether the host
+    /// holds a lock for each queue, one for the device (NVIDIA's driver), or none.
+    pub fn locks_note(&self) -> String {
+        let (device, queue) = (self.0.device_lock.is_some(), self.0.queue.lock.is_some());
+        LockPolicy { device_wide: device, per_queue: queue }
+            .describe(self.info().vendor_id, self.internally_synchronized())
     }
 
     pub fn ordinal(&self) -> u32 {
@@ -749,14 +845,17 @@ impl Device {
             .command_buffers(command_buffers)
             .signal_semaphores(&signal_semaphores)
             .push_next(&mut timeline);
-        let queue = lock(&self.0.queue);
+        let queue = &self.0.queue;
+        let _device = self.0.device_lock.as_ref().map(lock);
+        let _queue = queue.lock.as_ref().map(lock);
         // The host's time in the driver's submission, for the step profile: on RADV it grows
         // with the bytes of host memory the device imports (#182).
         let begun = std::time::Instant::now();
-        // SAFETY: the queue is externally synchronised by the lock; every
-        // handle in the batch is alive, and the caller keeps the command
-        // buffers and semaphores alive until the batch has finished.
-        let submitted = unsafe { self.0.raw.queue_submit(*queue, &[submit], fence) };
+        // SAFETY: the queue is externally synchronised by the locks, or internally by the
+        // driver (the device was opened with the flag, and the policy takes the queue's lock
+        // only without it); every handle in the batch is alive, and the caller keeps the
+        // command buffers and semaphores alive until the batch has finished.
+        let submitted = unsafe { self.0.raw.queue_submit(queue.raw, &[submit], fence) };
         self.0.submit_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.0.submits.fetch_add(1, Ordering::Relaxed);
         submitted.map_err(|result| {
@@ -934,5 +1033,51 @@ impl Device {
                 self
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queue_that_synchronizes_itself_takes_no_lock_of_the_hosts() {
+        // AMD and Intel with the extension: one queue, no lock at all; two queues, none either.
+        for vendor in [0x1002, 0x8086] {
+            for queues in [1, 2] {
+                let policy = LockPolicy::of(vendor, true, queues);
+                assert_eq!(policy, LockPolicy { device_wide: false, per_queue: false });
+            }
+        }
+        // NVIDIA with one queue: the queue is its own.
+        assert!(!LockPolicy::of(VENDOR_NVIDIA, true, 1).device_wide);
+    }
+
+    #[test]
+    fn nvidia_submits_to_its_two_queues_under_one_lock_for_the_device() {
+        let policy = LockPolicy::of(VENDOR_NVIDIA, true, 2);
+        assert_eq!(policy, LockPolicy { device_wide: true, per_queue: false });
+        // Without the extension each queue is locked too, after the device's lock.
+        let policy = LockPolicy::of(VENDOR_NVIDIA, false, 2);
+        assert_eq!(policy, LockPolicy { device_wide: true, per_queue: true });
+        // Other vendors' two queues are locked one by one.
+        let policy = LockPolicy::of(0x1002, false, 2);
+        assert_eq!(policy, LockPolicy { device_wide: false, per_queue: true });
+    }
+
+    #[test]
+    fn the_locks_are_named_in_the_log() {
+        let note =
+            |vendor, sync, queues| LockPolicy::of(vendor, sync, queues).describe(vendor, sync);
+        assert_eq!(note(0x1002, true, 1), "submits without a lock, queues internally synchronized");
+        assert_eq!(
+            note(VENDOR_NVIDIA, true, 2),
+            "submits under one lock for the device (NVIDIA), queues internally synchronized"
+        );
+        assert_eq!(
+            note(0x1002, false, 1),
+            "submits under one lock for each queue, queues not internally synchronized"
+        );
+        assert!(note(VENDOR_NVIDIA, false, 2).contains("the device and one for each queue"));
     }
 }
