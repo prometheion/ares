@@ -5738,10 +5738,15 @@ fn start_lending_lora(
 /// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
 /// slots lend, answers as it does with every step on the own scratch, with an adapter active:
 /// the LoRA temporary of a lent step is its own and not the residual stream's (finding 2 of
-/// the review of #443). A made-up model's later tokens follow near ties that the order of the
-/// experts' sums in a wide step flips (`a_prompt_read_alone_runs_on_vram_the_expert_slots_lend`),
-/// so the replies are held to their first tokens: a temporary written over the residual changes
-/// the very first one.
+/// the review of #443). The request scales the adapter by 32, as the scale test does: at scale 1
+/// the deltas of this made-up adapter are so small that the reply follows near ties which any
+/// rounding of a product flips. A temporary written over the residual changes the reply within
+/// its first tokens (3 of 16 agree on the head the fix was made against, 16 with it).
+///
+/// Only the placement on one device is held to that: with the layers on two devices the made-up
+/// model's replies are not stable beyond their first tokens even between two runs of the same
+/// configuration (2 to 16 tokens agree, measured at stage 3 of #443), so that placement is held
+/// to the loan alone.
 #[test]
 fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
     if !enabled() {
@@ -5753,24 +5758,30 @@ fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
     let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 1.0)]).unwrap());
     let prompt = prompt(100, 7);
     let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let scaled = || Some(vec![LoraSelection { id: 0, scale: 32.0 }]);
     // The adapter has pairs on mixer matrices, which two devices on every layer refuse
     // (`two_devices_on_every_layer_refuse_an_adapter_on_a_mixer`).
     for placement in placements().into_iter().filter(|p| *p != Placement::Shared) {
         let (runtime, model) =
             start_lending_lora(&path, placement, LENT_ROWS, LENT_ROWS, set.clone());
-        let own = ask_lora(&runtime, 1, &prompt, 16, None);
+        let own = ask_lora(&runtime, 1, &prompt, 16, scaled());
         let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
         runtime.shutdown();
         assert_eq!(loans, 0, "{placement:?}: the steps are on the own scratch");
         let (runtime, model) =
             start_lending_lora(&path, placement, LENT_ROWS, MAX_ROWS, set.clone());
-        let lent = ask_lora(&runtime, 2, &prompt, 16, None);
+        let lent = ask_lora(&runtime, 2, &prompt, 16, scaled());
         let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
         runtime.shutdown();
         assert!(loans > 0, "{placement:?}: the prompt ran on no loan");
         let same = leading(&lent, &own);
         eprintln!("LENT LORA {placement:?}: {same} of {} tokens as the own scratch's", own.len());
-        assert!(same >= 4, "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}");
+        if placement == Placement::One {
+            assert!(
+                same >= 12,
+                "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}"
+            );
+        }
     }
 }
 
