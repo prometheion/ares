@@ -46,6 +46,8 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     /// Whether this part keeps the sequences the n-gram table is read for.
     pub(super) drives_ngram: bool,
     pub(super) routing: Routing,
+    /// Whether the model's drafters offer best-first trees.
+    pub(super) trees: bool,
     pub(super) part: Part<B>,
     pub(super) flow: Arc<Flow<B>>,
     /// The step being enqueued as the record says it, kept to reuse the
@@ -75,6 +77,8 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     pub(super) paused: bool,
     /// The step being run only drafts.
     pub(super) only_drafts: bool,
+    /// The commit records of the draft window segments of the step before.
+    commits: Vec<step::WindowOutcome>,
     /// The record being run has no rows: the commit and the copies alone.
     pub(super) copies_only: bool,
     /// The checkpoints of the prefix cache on this device.
@@ -123,9 +127,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             pass_run: None,
             paused: false,
             only_drafts: false,
+            commits: Vec::new(),
             copies_only: false,
             drives_ngram: part.ngram_layer().is_some(),
             routing,
+            trees: o.trees,
             part,
             flow,
             out_rows: Vec::new(),
@@ -145,6 +151,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             mtp: self.mtp.as_ref().map(MtpBlock::driver),
             dflash: self.part.dflash(),
             away: self.part.dflash_away_list(),
+            trees: self.trees,
         }
     }
 }
@@ -229,9 +236,15 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             self.give_up_pass();
         }
         let pass = self.pass_of(step)?;
-        if let Some(fault) =
-            self.flow.begin(number, rows, windows, self.index, stream, pass.as_ref())?
-        {
+        if let Some(fault) = self.flow.begin(
+            number,
+            rows,
+            &self.inputs.tokens,
+            windows,
+            self.index,
+            stream,
+            pass.as_ref(),
+        )? {
             SequenceFault::add_to(&mut self.faults, fault);
         }
         // What this part keeps of a pass that has ended, or that another pass of the same
@@ -314,18 +327,31 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         if self.drives_ngram && !resumes {
             let mut ngram = self.flow.lock_ngram();
             let mut parts = Vec::with_capacity(self.inputs.segments.len());
-            for s in &self.inputs.segments {
-                if let Some(fault) = ngram.begin_sequence(s.slot, s.pos0 as u32)? {
-                    SequenceFault::add_to(&mut self.faults, fault);
+            let mut windows = Vec::with_capacity(self.inputs.segments.len());
+            // The rows of a sequence start at its canonical cells: a tree's
+            // rows are best first from the window's first cell.
+            let mut begun: Vec<u32> = Vec::new();
+            for (i, s) in self.inputs.segments.iter().enumerate() {
+                if !begun.contains(&s.slot) {
+                    if let Some(fault) = ngram.begin_sequence(s.slot, s.pos0 as u32)? {
+                        SequenceFault::add_to(&mut self.faults, fault);
+                    }
+                    begun.push(s.slot);
                 }
                 let rows = s.row0 as usize..(s.row0 + s.n_rows) as usize;
-                parts.push((s.slot, &self.inputs.tokens[rows]));
+                let tree = self.inputs.trees.get(i).copied().unwrap_or(false);
+                let parents = tree.then(|| &self.inputs.tree_parents[rows.clone()]);
+                let tokens = &self.inputs.tokens[rows];
+                parts.push((s.slot, tokens, parents));
+                windows.push((s.slot, s.row0, tree, tokens));
             }
-            ngram.ask(&parts)?;
-            for (slot, tokens) in parts {
+            ngram.ask_parts(&parts)?;
+            for (slot, row0, tree, tokens) in windows {
                 let direct = self.inputs.segments.iter().any(|s| s.slot == slot && s.direct);
                 if direct {
                     ngram.advance(slot, tokens);
+                } else if tree {
+                    ngram.hold_tree(slot, row0, tokens);
                 } else {
                     ngram.hold(slot, tokens);
                 }
@@ -349,12 +375,24 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         // the part that embeds.
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.n_embd()));
         let rotary = (!self.inputs.rotary.is_empty()).then_some(self.inputs.rotary.as_slice());
-        let mut host =
-            StepRecord::new(&self.inputs.segments, &self.inputs.tokens, rotary, &self.out_rows)?;
+        let has_trees = self.inputs.trees.iter().any(|&tree| tree);
+        let mut host = StepRecord::new_with_trees(
+            &self.inputs.segments,
+            &self.inputs.tokens,
+            rotary,
+            &self.out_rows,
+            &self.inputs.trees,
+        )?;
         for (i, s) in self.inputs.segments.iter().enumerate() {
             if self.inputs.replay.iter().any(|r| r.contains(&s.row0)) {
                 host.mark_replay(i)?;
             }
+            if self.inputs.trees.get(i).copied().unwrap_or(false) {
+                host.mark_tree(i)?;
+            }
+        }
+        if has_trees {
+            host.set_tree_arrays(&self.inputs.tree_parents, &self.inputs.tree_steps);
         }
         let (segments, tokens, replay) =
             (&self.inputs.segments, &self.inputs.tokens, &self.inputs.replay);
@@ -370,6 +408,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         macro_rules! env {
             ($fetched:expr, $inbound:expr) => {
                 StepEnv {
+                    trees: &self.inputs.trees,
+                    tree_parents: &self.inputs.tree_parents,
                     stream,
                     record: &host,
                     segments,
@@ -490,15 +530,32 @@ impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
         if !self.part.has_deferred() {
             return Ok(());
         }
+        let injects: Vec<crate::dflash::TreeInject> = (0..step.record.commits())
+            .map(|i| step.record.commit(i))
+            .filter(|c| c.tree && !c.path.is_empty())
+            .map(|c| crate::dflash::TreeInject {
+                slot: c.slot,
+                rows: c.path.clone(),
+                position: c.position,
+            })
+            .collect();
+        self.part.dflash_tree_commit(step.kernels, step.stream, &injects)?;
         self.accepted.clear();
+        self.commits.clear();
         for &(slot, row0) in &self.windows {
-            let accepted = step::accepted(&step.record, slot, row0)
+            let commit = step::outcome(&step.record, slot, row0)
                 .ok_or_else(|| invalid(format!("no outcome for the window of slot {slot}")))?;
-            self.accepted.push(accepted);
+            self.accepted.push(commit.accepted);
+            self.commits.push(commit);
         }
-        self.part.enqueue_commit(step.stream, &self.accepted)?;
+        self.part.enqueue_commit(step.stream, &self.accepted, &self.commits, step.pages)?;
         if self.drives_ngram {
-            self.flow.lock_ngram().settle(&self.accepted)?;
+            let paths: Vec<Option<&[u32]>> = self
+                .commits
+                .iter()
+                .map(|c| (!c.path.is_empty()).then_some(c.path.as_slice()))
+                .collect();
+            self.flow.lock_ngram().settle_with_paths(&self.accepted, &paths)?;
         }
         Ok(())
     }
@@ -626,6 +683,10 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
 
     fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
         self.drafters().probs(out);
+    }
+
+    fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
+        self.drafters().tree(out);
     }
 
     fn paused(&self) -> bool {

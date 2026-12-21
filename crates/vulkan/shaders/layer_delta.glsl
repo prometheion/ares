@@ -3,7 +3,10 @@
 //   DELTA_WINDOW  1 for the window kernel (outputs; the state is written only for direct
 //                 segments), 0 for the commit (no outputs, deferred segments only)
 //   DELTA_F16     1 when the state is stored as f16 (the arithmetic is f32 either way)
-// and may define the shape: DELTA_LPR (invocations per row of the matrix: 1, 2, 4 or 8),
+// and may define DELTA_TREE (1: the window kernel that also walks the segments of draft
+// trees, with branch states saved in a scratch; it is launched only for a step that has
+// one, as the tree walk keeps more values alive than the row walk; default 0) and the
+// shape: DELTA_LPR (invocations per row of the matrix: 1, 2, 4 or 8),
 // DELTA_RB (rows of the matrix per workgroup), DELTA_TC (rows of the segment staged at a
 // time).
 //
@@ -42,6 +45,9 @@
 #ifndef DELTA_TC
 #define DELTA_TC 8
 #endif
+#ifndef DELTA_TREE
+#define DELTA_TREE 0
+#endif
 
 const uint DK = 128;          // head width
 const uint CHUNKS = DK / 4;   // chunks of 4 values per row of S
@@ -63,12 +69,21 @@ layout(push_constant, std430) uniform Push {
     uint64_t out_;     // null for the commit
     uint n_k_heads;
     uint n_v_heads;
+#if DELTA_TREE
+    uint64_t tree_scratch;
+    uint64_t tree_branch_stride;
+#endif
 } pc;
 
 shared vec4 ks[DELTA_TC][CHUNKS];
 shared float vs[DELTA_TC][DELTA_RB];
 shared float decays[DELTA_TC];
 shared float betas[DELTA_TC];
+#if DELTA_TREE
+shared uint tree_nodes[DELTA_TC];
+shared uint tree_restore[DELTA_TC];
+shared uint tree_save[DELTA_TC];
+#endif
 #if DELTA_WINDOW
 shared vec4 qs[DELTA_TC][CHUNKS];
 shared float os[DELTA_TC][DELTA_RB];
@@ -174,13 +189,118 @@ void main() {
     const float dt = ldf(pc.dt_bias + 4 * uint64_t(h));
     const float a = ldf(pc.ssm_a + 4 * uint64_t(h));
 
+#if DELTA_WINDOW && DELTA_TREE
+    if ((seg.flags & SEG_TREE) != 0u) {
+        const uint64_t within = (uint64_t(h) * DK + uint64_t(slice) * DELTA_RB + r) * DK;
+        for (uint t0 = 0; t0 < n_rows; t0 += DELTA_TC) {
+            const uint tc = min(uint(DELTA_TC), n_rows - t0);
+            if (tid < tc) {
+                const uint word = step_tree_step(pc.step, seg.row0 + t0 + tid);
+                tree_nodes[tid] = word & 0xffffu;
+                tree_restore[tid] = (word >> 16) & 0xffu;
+                tree_save[tid] = (word >> 24) & 0xffu;
+            }
+            barrier();
+            for (uint idx = tid; idx < tc * CHUNKS; idx += THREADS) {
+                const uint t = idx / CHUNKS;
+                const uint c = idx % CHUNKS;
+                const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
+                ks[t][c] = ldv4(pc.kv + 4 * (row * kv_stride + kh * DK + 4 * c));
+                qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
+            }
+            for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
+                const uint t = idx / DELTA_RB;
+                const uint m = idx % DELTA_RB;
+                const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
+                vs[t][m] = ldf(pc.kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
+            }
+            if (tid < tc) {
+                const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[tid]);
+                decays[tid] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
+                betas[tid] = l_sigmoid(ldf(pc.beta_in + 4 * (row * pc.n_v_heads + h)));
+            }
+            barrier();
+            for (uint t = 0; t < tc; t++) {
+                const uint restore = tree_restore[t];
+                if (restore > 0u) {
+                    const uint64_t base =
+                        pc.tree_scratch +
+                        uint64_t(CHUNK_BYTES / 4) *
+                            (uint64_t(restore - 1u) * pc.tree_branch_stride + within);
+                    [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                        s[j] = load_state(base + CHUNK_BYTES * (sub + DELTA_LPR * j));
+                    }
+                }
+                const float decay = decays[t];
+                float sk0 = 0.0;
+                float sk1 = 0.0;
+                [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                    const vec4 k4 = ks[t][sub + DELTA_LPR * j];
+                    sk0 = fma(s[j].x, k4.x, sk0);
+                    sk1 = fma(s[j].y, k4.y, sk1);
+                    sk0 = fma(s[j].z, k4.z, sk0);
+                    sk1 = fma(s[j].w, k4.w, sk1);
+                }
+                float sk = sk0 + sk1;
+#if DELTA_LPR > 1
+                sk = subgroupClusteredAdd(sk, DELTA_LPR);
+#endif
+                const float d = betas[t] * (vs[t][r] - decay * sk);
+                float o0 = 0.0;
+                float o1 = 0.0;
+                [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                    const vec4 k4 = ks[t][sub + DELTA_LPR * j];
+                    const vec4 q4 = qs[t][sub + DELTA_LPR * j];
+                    s[j] = fma(vec4(decay), s[j], k4 * d);
+                    o0 = fma(s[j].x, q4.x, o0);
+                    o1 = fma(s[j].y, q4.y, o1);
+                    o0 = fma(s[j].z, q4.z, o0);
+                    o1 = fma(s[j].w, q4.w, o1);
+                }
+                float o = o0 + o1;
+#if DELTA_LPR > 1
+                o = subgroupClusteredAdd(o, DELTA_LPR);
+#endif
+                if (sub == 0u) {
+                    os[t][r] = o * scale;
+                }
+                [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                    s[j] = held(s[j]);
+                }
+                const uint save_slot = tree_save[t];
+                if (save_slot > 0u) {
+                    const uint64_t base =
+                        pc.tree_scratch +
+                        uint64_t(CHUNK_BYTES / 4) *
+                            (uint64_t(save_slot - 1u) * pc.tree_branch_stride + within);
+                    [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                        store_state(base + CHUNK_BYTES * (sub + DELTA_LPR * j), s[j]);
+                    }
+                }
+            }
+            barrier();
+            for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
+                const uint t = idx / DELTA_RB;
+                const uint m = idx % DELTA_RB;
+                const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
+                FloatRef(pc.out_ + 4 * (row * value_dim + h * DK + slice * DELTA_RB + m)).v[0] =
+                    os[t][m];
+            }
+            barrier();
+        }
+        return;
+    }
+#endif
+
     for (uint t0 = 0; t0 < n_rows; t0 += DELTA_TC) {
         const uint tc = min(uint(DELTA_TC), n_rows - t0);
         // Stage the inputs of rows t0 .. t0 + tc - 1.
+        const bool commit_tree = DELTA_WINDOW == 0 && (seg.flags & SEG_TREE) != 0u;
         for (uint idx = tid; idx < tc * CHUNKS; idx += THREADS) {
             const uint t = idx / CHUNKS;
             const uint c = idx % CHUNKS;
-            const uint64_t row = uint64_t(seg.row0) + t0 + t;
+            const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + t))
+                                             : uint64_t(seg.row0) + t0 + t;
             ks[t][c] = ldv4(pc.kv + 4 * (row * kv_stride + kh * DK + 4 * c));
 #if DELTA_WINDOW
             qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
@@ -189,11 +309,13 @@ void main() {
         for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
             const uint t = idx / DELTA_RB;
             const uint m = idx % DELTA_RB;
-            const uint64_t row = uint64_t(seg.row0) + t0 + t;
+            const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + t))
+                                             : uint64_t(seg.row0) + t0 + t;
             vs[t][m] = ldf(pc.kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
         }
         if (tid < tc) {
-            const uint64_t row = uint64_t(seg.row0) + t0 + tid;
+            const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + tid))
+                                             : uint64_t(seg.row0) + t0 + tid;
             decays[tid] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
             betas[tid] = l_sigmoid(ldf(pc.beta_in + 4 * (row * pc.n_v_heads + h)));
         }

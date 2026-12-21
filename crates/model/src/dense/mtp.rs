@@ -381,6 +381,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
             max_slots,
             table_stride,
             exact_slots > 0 || main_exact,
+            0,
         )?;
         let kept_rows = KeptRows {
             rows: w.mat(&kept.rows),
@@ -716,6 +717,8 @@ impl<B: Gpu, A: DenseArchitecture> BlockLayer<'_, B, A> {
         tokens: &'r [u32],
     ) -> Result<StepEnv<'r, B>, ModelError> {
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: rows.stream,
             step: rows.step,
             dims: rows.record.dims(),
@@ -912,6 +915,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             mtp: self.mtp.as_ref().map(|m| &m.driver),
             dflash: self.dflash.get(),
             away: self.dflash.away_list(),
+            trees: self.opts.trees,
         }
     }
 
@@ -1023,8 +1027,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // (`mtp_after`); a residual of one stream is normed for the block into `xn`.
         let tap = if self.streams.is_some() { self.residual().0 } else { self.at(self.s.xn) };
         let outcomes = std::mem::take(&mut self.outcomes);
-        let accepted = |slot: u32, _row0: u32| {
-            outcomes.iter().find(|(s, _)| *s == slot).map(|(_, accepted)| *accepted)
+        let accepted = |slot: u32, row0: u32| {
+            outcomes
+                .iter()
+                .find(|o| o.slot == slot && o.row0.is_none_or(|first| first == row0))
+                .map(|o| (o.rows, o.position, o.path.clone()))
         };
         self.with_mtp(|(driver, layer, layers)| {
             driver.follow(layer, layers, stream, &accepted, tap, tables, pages)

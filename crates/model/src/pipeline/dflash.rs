@@ -28,7 +28,7 @@ use ares_gpu::{DeviceBuffer as _, DflashKernels as _, Lane as _};
 use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::ModelError;
 
-use crate::dflash::{Drafter, PassSeq};
+use crate::dflash::{Drafter, PassSeq, TreeInject};
 use crate::pipeline::away::{Away, DraftHead};
 
 /// Where a part keeps the residual of a step's rows: `streams` streams of `row_pitch` values a
@@ -185,16 +185,19 @@ impl<B: Gpu> Hooks<B> {
         &mut self,
         stream: &B::Stream,
         segments: &[Segment],
+        trees: &[bool],
     ) -> Result<(), ModelError> {
         let Some(d) = &mut self.drafter else { return Ok(()) };
-        let Some(gear) = &mut self.away else { return d.begin_segments(stream, segments) };
+        let Some(gear) = &mut self.away else {
+            return d.begin_segments_tree(stream, segments, trees);
+        };
         gear.release_drafts(stream)?;
         // The drafter's device copies its records from host memory this step writes: its copy
         // of the step before has run (not the rest of that step's work).
         gear.away.settle()?;
         gear.taps.clear();
         gear.rows = segments.iter().map(|s| s.n_rows).sum();
-        d.begin_segments(&gear.away.stream, segments)?;
+        d.begin_segments_tree(&gear.away.stream, segments, trees)?;
         gear.away.mark()
     }
 
@@ -237,6 +240,24 @@ impl<B: Gpu> Hooks<B> {
         let Some(d) = &mut self.drafter else { return Ok(()) };
         let Some(gear) = &mut self.away else { return d.inject(kernels, stream) };
         gear.inject(d, stream)
+    }
+
+    /// Puts the accepted paths of a draft tree into the drafter's ring at
+    /// their canonical cells, from the taps kept by the step that verified it.
+    pub(crate) fn inject_tree(
+        &mut self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        commits: &[TreeInject],
+    ) -> Result<(), ModelError> {
+        let Some(d) = &mut self.drafter else { return Ok(()) };
+        let Some(gear) = &mut self.away else {
+            return d.inject_tree(kernels, stream, commits);
+        };
+        gear.away.settle()?;
+        let (xs, xk) = (&gear.away.stream, &gear.away.kernels);
+        d.inject_tree(xk, xs, commits)?;
+        gear.away.mark()
     }
 
     /// Whether the drafter is on a device of its own: its pass is [`Hooks::pass_away`].

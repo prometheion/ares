@@ -636,6 +636,7 @@ impl Asked {
             mtp: self.mtp,
             mtp_file: self.mtp_file.clone(),
             dflash: self.dflash.clone(),
+            trees: plan::SERVED_TREES,
             ..defaults
         };
         if let Some(batch) = options.batch.filter(|b| *b > part.max_rows) {
@@ -1819,8 +1820,10 @@ mod tests {
         let alone = outlook(std::slice::from_ref(&big), &options);
         assert_eq!(alone.split, SplitKind::Single);
         assert!(alone.context > 0 && alone.needs > 0);
-        // Two devices, each with the headroom and 85 % of what the model needs on one.
-        let room = VRAM_HEADROOM + alone.needs * 85 / 100;
+        // Two devices, each with the headroom and 90 % of what the model needs on one. Each keeps
+        // the branch state of the step's draft trees whole, which a split by layers does not
+        // halve: with trees on 85 % no longer holds the split here, 88 % does.
+        let room = VRAM_HEADROOM + alone.needs * 90 / 100;
         let two = [
             DeviceFacts { room, ..device(None) },
             DeviceFacts { ordinal: 1, room, ..device(None) },

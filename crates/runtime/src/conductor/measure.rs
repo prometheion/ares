@@ -195,7 +195,15 @@ impl Conductor {
                 // A window leaves its rows for the next record to commit; a step that
                 // only drafts leaves none.
                 if shape == Probe::Window && rows > 1 {
-                    self.pending_probe = Some(Commit { row0: 0, rows, slot: 0, accepted: 1 });
+                    self.pending_probe = Some(Commit {
+                        row0: 0,
+                        rows,
+                        slot: 0,
+                        accepted: 1,
+                        position: 0,
+                        tree: false,
+                        path: Vec::new(),
+                    });
                 }
                 return Ok(ms);
             }

@@ -54,6 +54,11 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     /// (otherwise a split by layers): an architecture whose tensor split's speed against the
     /// split by layers is not measured yet keeps it off the default.
     const TENSOR_SPLIT_BY_DEFAULT: bool = Self::TENSOR_SPLIT;
+    /// Whether the drafters of a model of it offer draft trees, verified in the shared blocks
+    /// (`Options::trees`). An architecture with sliding-window layers verifies chains only: the
+    /// rows of a tree read their window over the cells of other rows, and a ring of a sliding
+    /// layer has no commit for the cells of an accepted path. A model of it keeps no tree memory.
+    const DRAFT_TREES: bool = true;
     /// Its configuration as the file states it.
     type Config: Clone + std::fmt::Debug + Send + Sync + 'static;
     /// Why a file is refused.
@@ -64,6 +69,13 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
 
     /// The shape the pipeline reads.
     fn shape(config: &Self::Config) -> Shape;
+
+    /// The longest sequence (in cells) in which the model verifies a draft tree:
+    /// a model whose sparse attention selects cells past a dense limit verifies
+    /// chains there, not trees. `None`: a tree can be verified anywhere.
+    fn attention_tree_rows(_config: &Self::Config) -> Option<u32> {
+        None
+    }
 
     /// The tensors of `gguf` by role, checked against the configuration.
     fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error>;

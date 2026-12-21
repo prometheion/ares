@@ -490,6 +490,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
+        if !B::DFLASH {
+            return choice("the DFlash drafter's kernels are not built on this backend".into());
+        }
         if self.opts.part.window_rows < 2 {
             return choice("the DFlash drafter needs windows of at least two rows".into());
         }
@@ -1017,6 +1020,14 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.config.indexer.dense_limit() as u32
     }
 
+    fn attention_tree_rows(&self) -> Option<u32> {
+        Some(self.config.indexer.dense_limit() as u32)
+    }
+
+    fn draft_trees(&self) -> bool {
+        self.opts.part.trees
+    }
+
     fn prefix_cache(&self) -> Option<PrefixCache> {
         Some(model::prefix_cache(&self.declared))
     }
@@ -1061,6 +1072,12 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         if let Some(flow) = self.flow.get() {
             let position = u32::try_from(position).unwrap_or(u32::MAX);
             flow.lock_ngram().hint(slot, position, tokens.to_vec());
+        }
+    }
+
+    fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        if let Some(flow) = self.flow.get() {
+            flow.draft_ahead(nodes);
         }
     }
 

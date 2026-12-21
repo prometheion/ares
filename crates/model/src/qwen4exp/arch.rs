@@ -93,6 +93,10 @@ impl DenseArchitecture for Architecture {
         config.shape()
     }
 
+    fn attention_tree_rows(config: &Config) -> Option<u32> {
+        config.attention_layers.iter().any(|a| *a).then(|| config.indexer.dense_limit() as u32)
+    }
+
     fn tensors<'g>(gguf: &'g Gguf, config: &Config) -> Result<Tensors<'g>, Error> {
         let mut tensors = Weights::load(gguf, config)?.dense_tensors()?;
         // A file that carries its block as the layer after its own drafts with it.

@@ -252,6 +252,11 @@ pub struct Counters {
     pub drafts_accepted: u64,
     /// Draft rows that were cut again after the picks came back.
     pub drafts_rejected: u64,
+    /// Windows that verified a draft tree.
+    pub tree_windows: u64,
+    /// Tree windows whose accepted path followed a node that was not the next
+    /// best-first row (a branch off the spine).
+    pub tree_branches: u64,
     /// Drafts by where they came from and their position in the draft,
     /// `[source][position]`: how many were tested (every draft before them
     /// was accepted) and how many of those were accepted. Source 0 is the

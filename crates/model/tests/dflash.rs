@@ -273,6 +273,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
         max_rows: 64,
         window_rows: WINDOW as u32,
         head_rows: HEAD as u32,
+        trees: true,
     };
     let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask.clone()).unwrap();
     for (from, rows) in [(0, PROMPT), (PROMPT, WINDOW)] {
@@ -376,6 +377,61 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     // row), and after it the walks follow other predecessors.
     let mut parted = None;
     let mut before = 0;
+    // The best-first tree from the device's own lattice: best-first order, every
+    // parent before its children, path chances never rising, and the chain's first
+    // pick is its first root child.
+    let tree: Vec<ares_cuda::DflashTreeNode> =
+        (0..c.drafts() as u32).map(|i| drafter.tree_node(i).expect("a tree node")).collect();
+    assert_eq!(tree[0].parent, -1);
+    assert_eq!(tree[0].depth, 1);
+    for (i, node) in tree.iter().enumerate() {
+        assert!(node.chance > 0.0 && node.chance <= 1.0, "node {i}: {node:?}");
+        let candidates: Vec<u32> =
+            got[(node.depth as usize - 1) * stride..][0..k].iter().map(|t| *t as u32).collect();
+        assert!(candidates.contains(&node.token), "node {i}: {node:?} not a candidate");
+        if node.parent >= 0 {
+            let parent = &tree[node.parent as usize];
+            assert!((node.parent as usize) < i, "node {i}: parent {} after it", node.parent);
+            assert_eq!(node.depth, parent.depth + 1, "node {i}: depth");
+            assert!(node.chance <= parent.chance * 1.0001, "node {i}: chance rose");
+        } else {
+            assert_eq!(node.depth, 1, "node {i}: a later root child");
+        }
+        if i > 0 {
+            assert!(node.chance <= tree[i - 1].chance * 1.0001, "node {i}: not best first");
+        }
+    }
+    // The CPU reference grows the same tree from the device's own lattice
+    // (f64 against the device's f32): same nodes, parents, depths and
+    // chances within a tolerance.
+    let vals = read_f32(scratch, drafter.selection_vals(), c.drafts() * k);
+    let mut dev_lattice = ares_model::dflash::Lattice {
+        tokens: Vec::new(),
+        unary: Vec::new(),
+        scores: Vec::new(),
+        hidden: h.clone(),
+    };
+    for j in 0..c.drafts() {
+        let row = &got[j * stride..(j + 1) * stride];
+        dev_lattice.tokens.push((0..k).map(|c| row[c] as u32).collect());
+        dev_lattice.unary.push(vals[j * k..(j + 1) * k].to_vec());
+        dev_lattice
+            .scores
+            .push((0..k).map(|pred| row[k + pred * k..k + (pred + 1) * k].to_vec()).collect());
+    }
+    let cpu = dev_lattice.tree(c.drafts());
+    assert_eq!(cpu.nodes.len(), tree.len(), "the CPU tree has another node count");
+    for (i, (cpu, dev)) in cpu.nodes.iter().zip(&tree).enumerate() {
+        assert_eq!(cpu.token, dev.token, "node {i}: token");
+        assert_eq!(cpu.parent.map_or(-1, |p| p as i32), dev.parent, "node {i}: parent");
+        assert_eq!(cpu.depth, dev.depth, "node {i}: depth");
+        let want = cpu.chance as f32;
+        assert!(
+            (want - dev.chance).abs() <= 1e-4 + 1e-3 * want,
+            "node {i}: chance {want} against {}",
+            dev.chance
+        );
+    }
     for j in 0..c.drafts() {
         let tokens: Vec<u32> = got[j * stride..j * stride + k].iter().map(|t| *t as u32).collect();
         let shared = overlap(&tokens, &lattice.tokens[j]);
@@ -535,7 +591,8 @@ fn drafts_of(
     let stream = Stream::new(device, 0).unwrap();
     let mut ledger = Ledger::new("test", device.mem_info().unwrap().free);
     let head_rows = common::dflash::VOCAB as u32;
-    let setup = DrafterSetup { max_slots: n as u32, max_rows: 256, window_rows: 4, head_rows };
+    let setup =
+        DrafterSetup { max_slots: n as u32, max_rows: 256, window_rows: 4, head_rows, trees: true };
     let mut rng = Normal(0x0dd5_eed5);
     let mask = rng.vec(d, 0.02);
     let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask).unwrap();
@@ -605,6 +662,16 @@ fn drafts_of(
         for (i, &s) in group.iter().enumerate() {
             out[s] = words[i * per..(i + 1) * per].to_vec();
             hidden[s] = hidden_rows[i * per * d..(i + 1) * per * d].to_vec();
+            let tree: Vec<_> = (i * per..(i + 1) * per)
+                .map(|p| drafter.tree_node(p as u32).expect("a tree node"))
+                .collect();
+            for (j, node) in tree.iter().enumerate() {
+                assert!((-1..j as i32).contains(&node.parent), "sequence {s} node {j}: {node:?}");
+                assert!(node.depth >= 1 && node.chance > 0.0 && node.chance <= 1.0);
+            }
+            for j in 1..tree.len() {
+                assert!(tree[j].chance <= tree[j - 1].chance * 1.0001, "sequence {s}: best first");
+            }
         }
     }
     (out, hidden)

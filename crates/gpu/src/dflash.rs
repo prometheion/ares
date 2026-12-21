@@ -114,4 +114,15 @@ pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         probs: DevicePtr,
         sequences: u32,
     ) -> Result<()>;
+    unsafe fn tree(
+        &self,
+        stream: &B::Stream,
+        vals: DevicePtr,
+        lattice: DevicePtr,
+        seqs: DevicePtr,
+        k: u32,
+        positions: u32,
+        tree: DevicePtr,
+        sequences: u32,
+    ) -> Result<()>;
 }

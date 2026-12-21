@@ -792,6 +792,8 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -811,6 +813,8 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
                 state,
                 state_slot_stride,
                 out,
+                tree_scratch,
+                tree_branch_stride,
             )
         }?)
     }
@@ -1320,6 +1324,18 @@ impl crate::Planner<Cuda> for ares_cuda::Planner {
         ares_cuda::Planner::sparse_alone(self, table, entries, row, pos, ranges, swap)
     }
 
+    fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_cuda::Planner::tree_row(self, table, entries, row, pos, ranges, swap)
+    }
+
     fn sliding(
         &mut self,
         table: u32,
@@ -1785,6 +1801,25 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
                 drafts,
                 probs,
                 sequences,
+            )
+        }?)
+    }
+
+    unsafe fn tree(
+        &self,
+        stream: &Stream,
+        vals: DevicePtr,
+        lattice: DevicePtr,
+        seqs: DevicePtr,
+        k: u32,
+        positions: u32,
+        tree: DevicePtr,
+        sequences: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::tree(
+                self, stream, vals, lattice, seqs, k, positions, tree, sequences,
             )
         }?)
     }

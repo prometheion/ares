@@ -1208,6 +1208,8 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -1227,6 +1229,8 @@ impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
                 vk(state),
                 state_slot_stride,
                 vk(out),
+                vk(tree_scratch),
+                tree_branch_stride,
             )
         }?)
     }
@@ -1793,6 +1797,18 @@ impl crate::Planner<Vulkan> for ares_vulkan::Planner {
         swap: Option<(u32, u32)>,
     ) {
         ares_vulkan::Planner::sparse_alone(self, table, entries, row, pos, ranges, swap)
+    }
+
+    fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_vulkan::Planner::tree_row(self, table, entries, row, pos, ranges, swap)
     }
 
     fn sliding(
@@ -2892,6 +2908,20 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
         _: DevicePtr,
         _: DevicePtr,
         _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn tree(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
         _: DevicePtr,
         _: u32,
     ) -> Result<()> {

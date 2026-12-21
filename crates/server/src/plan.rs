@@ -1105,6 +1105,16 @@ pub fn cache_format(name: &str) -> Option<CacheFormat> {
 /// the load will hold.
 pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
 
+/// Whether the drafters offer best-first draft trees: always. Every step chooses between a tree
+/// and the greedy chain of the same pass by their path chances, in one currency, so it takes a
+/// tree only where it pays. On the 27B with DFlash2 and with the MTP block, and on the 35B
+/// mixture, trees measured within noise or faster than chains on every prompt
+/// (`docs/dev/experiments/draft-trees.md`), and they cost a few MiB of branch state and K/V. On
+/// a mixture whose experts live in RAM and on the SSD (Flash-Next) they verify as chains do, and
+/// their speed there is not measured. A load and its outlook (what `recommend` reports) both
+/// take it from here, so the outlook plans the tree memory the load will hold.
+pub const SERVED_TREES: bool = true;
+
 /// The name of a format of an indexer's pooled keys in the log.
 pub fn key_format_name(format: KeyFormat) -> &'static str {
     match format {

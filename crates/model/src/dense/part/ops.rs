@@ -128,6 +128,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.w.at(r.ssm_a),
                 self.state.ptr(),
                 self.state.slot_bytes(),
+                env.trees.iter().any(|&tree| tree),
             )
         }
     }
@@ -221,6 +222,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // SAFETY: the caller's; the ring group's table is its own and mapped
         // to the per-sequence ring pages.
         unsafe {
+            if env.trees.iter().any(|t| *t) {
+                group.save_tree_kv(env.stream, &state.kv, k, v, env.dims.n_rows)?;
+            }
             group.append(
                 &kernels,
                 env.stream,

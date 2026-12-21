@@ -17,6 +17,10 @@ pub struct Architecture;
 impl DenseArchitecture for Architecture {
     const NAME: &'static str = "muse-glimmer";
     const MTP_LABEL: &'static str = "muse-glimmer MTP block";
+    // Its sliding-window layers keep their K and V in rings, which have no commit for the cells
+    // of an accepted draft-tree path, and a tree row would read its window over the cells of
+    // other rows: its drafters offer chains.
+    const DRAFT_TREES: bool = false;
     // A tensor split sums the halves' partial results and applies the post-norm to the sum
     // before the residual add (`dense/part/tensor.rs`).
     type Config = Config;

@@ -579,6 +579,12 @@ impl<B: MixtureGpu> Flow<B> {
         self.far.page_came_in(page);
     }
 
+    /// The next round verifies these drafted tree nodes (previous token, token,
+    /// path chance): handed to the store as guesses when its step begins.
+    pub(super) fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        self.lock_feed().draft_ahead(nodes);
+    }
+
     pub(super) fn lock_ngram(&self) -> MutexGuard<'_, NgramFeed> {
         self.ngram.lock()
     }
@@ -597,10 +603,12 @@ impl<B: MixtureGpu> Flow<B> {
     /// tier that grows) is counted in the model's steps. Returns, to the part
     /// that began the step, the fault of a sequence whose paused pass the step
     /// gave up ([`Flow::lend_pass`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin(
         &self,
         step: u64,
         rows: u32,
+        tokens: &[u32],
         windows: Option<StepWindows<'_>>,
         index: usize,
         stream: &B::Stream,
@@ -638,7 +646,7 @@ impl<B: MixtureGpu> Flow<B> {
             self.drafter_lent.store(feed.store.drafter_on_loan(), Ordering::Release);
             match windows {
                 Some((windows, worth)) => {
-                    feed.begin_step(rows)?;
+                    feed.begin_step(rows, tokens)?;
                     feed.store.set_windows(windows, worth);
                 }
                 // The links read the drafter's slots that its table names when each begins:

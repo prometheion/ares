@@ -1,6 +1,7 @@
 //! DFlash2, a block drafter from a file of its own that reads taps of the
 //! model it drafts for: its shape and tensors ([`config`]), the CPU reference
-//! ([`reference`](mod@reference)) and the drafter on a device ([`device`]).
+//! and its lattice tree fill ([`reference`](mod@reference)) and the drafter on
+//! a device ([`device`]).
 //!
 //! The drafter is a kind the runtime knows ([`ares_runtime::DrafterKind`]):
 //! every model with a DFlash2 file gets it, and gives only what is its own
@@ -11,8 +12,10 @@ pub mod device;
 pub mod reference;
 
 pub use config::{ARCHITECTURE, Config, Error, Weights};
-pub use device::{Drafter, DrafterBytes, DrafterSetup, PassSeq, bytes_of};
-pub use reference::{Cells, Lattice, Reference};
+pub use device::{Drafter, DrafterBytes, DrafterSetup, PassSeq, TreeInject, bytes_of};
+pub use reference::{
+    Cells, DraftTree, Lattice, MtpLink, Reference, TreeNode, TreePolicy, grow_tree, mtp_tree,
+};
 
 /// A drafter file, opened and its shape read: what a model is given to draft
 /// with. The weights are read from the mapped file when a device part opens.

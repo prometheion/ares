@@ -33,20 +33,39 @@ uint ldu(uint64_t a) { return WordRef(a).v[0]; }
 
 // Segment flag: all rows of the segment will be accepted.
 const uint SEG_DIRECT = 1u;
+const uint SEG_REPLAY = 4u;
+const uint SEG_TREE = 8u;
+const uint SEG_COMMIT = 16u;
 
 struct Seg {
     uint row0;
     uint n_rows;
     uint slot;
     uint accepted;
+    uint pos0;
     uint flags;
+    uint reserved0;
+    uint reserved1;
 };
 
 uint step_n_rows(uint64_t step) { return ldu(step); }
 uint step_n_out(uint64_t step) { return ldu(step + 8); }
 Seg step_seg(uint64_t step, uint i) {
     const uint64_t a = step + ldu(step + 16) + 32 * uint64_t(i);
-    return Seg(ldu(a), ldu(a + 4), ldu(a + 8), ldu(a + 12), ldu(a + 20));
+    return Seg(ldu(a), ldu(a + 4), ldu(a + 8), ldu(a + 12), ldu(a + 16), ldu(a + 20),
+               ldu(a + 24), ldu(a + 28));
+}
+int step_tree_parent(uint64_t step, uint row) {
+    return int(ldu(step + uint64_t(ldu(step + 12)) + 8 * uint64_t(row)));
+}
+uint step_tree_step(uint64_t step, uint row) {
+    return ldu(step + uint64_t(ldu(step + 12)) + 8 * uint64_t(row) + 4);
+}
+uint step_commit_row(uint64_t step, Seg seg, uint index) {
+    if ((seg.flags & SEG_TREE) != 0u && seg.reserved0 != 0u) {
+        return ldu(step + uint64_t(seg.reserved0) + 4 * uint64_t(index));
+    }
+    return seg.row0 + index;
 }
 
 // The scalar functions, in f32.

@@ -289,6 +289,18 @@ impl Automaton {
         }
     }
 
+    /// The outgoing transitions of `state`: each token and the state it
+    /// leads to.
+    fn children(&self, state: u32) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        let mut at = self.states[state as usize].edges;
+        while at != NONE {
+            out.push((self.keys[at as usize] as u32, self.targets[at as usize]));
+            at = self.chain[at as usize];
+        }
+        out
+    }
+
     /// The longest match of at least `min_match` tokens that went on
     /// somewhere other than at `blocked`, starting from a match of `matched`
     /// tokens in `state`: the state and the length.
@@ -387,6 +399,20 @@ pub struct NgramMatch {
     /// How many of them went on with the token that is proposed first.
     pub agreeing: u32,
 }
+
+/// One node of an n-gram drafter's tree offer: its token, the node before
+/// it in the tree (`-1` for a child of the newest token), its depth and the
+/// chance that its whole path is accepted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NgramNode {
+    pub token: u32,
+    pub parent: i32,
+    pub depth: u32,
+    pub chance: f64,
+}
+
+/// The most children one node of an n-gram tree has.
+const NGRAM_TREE_BRANCH: usize = 4;
 
 /// The text of all sequences, searchable: one suffix automaton that every
 /// [`NgramDrafter`] reads and extends.
@@ -678,6 +704,108 @@ impl NgramDrafter {
         if tokens.is_empty() { 0 } else { matched as usize }
     }
 
+    /// Proposes up to `max_nodes` nodes of a best-first tree of continuations:
+    /// the children of the longest matched suffix are the tokens that followed
+    /// it in the corpus, best first, and each node's children are the tokens
+    /// that followed its own context, at most four a node.
+    /// Each node's path chance is the product of the corpus's acceptance table
+    /// cells along it. Empty when there is no match.
+    pub fn draft_tree(&mut self, corpus: &NgramCorpus, max_nodes: usize) -> Vec<NgramNode> {
+        struct Frontier {
+            chance: f64,
+            sequence: usize,
+            parent: i32,
+            depth: u32,
+            token: u32,
+            state: u32,
+            len: u32,
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn expand(
+            aut: &Automaton,
+            corpus: &NgramCorpus,
+            state: u32,
+            len: u32,
+            parent: i32,
+            depth: u32,
+            chance: f64,
+            frontier: &mut Vec<Frontier>,
+            sequence: &mut usize,
+        ) {
+            let occurrences = aut.states[state as usize].seen;
+            let mut kids: Vec<(u32, u32, f64)> = aut
+                .children(state)
+                .into_iter()
+                .map(|(token, next)| {
+                    let agreeing = aut.states[next as usize].seen;
+                    let cell = cell(len, occurrences, agreeing);
+                    let rate = f64::from(
+                        corpus.rate[cell as usize / AGREEMENTS][cell as usize % AGREEMENTS],
+                    );
+                    (token, next, rate)
+                })
+                .filter(|(_, _, rate)| *rate > 0.0)
+                .collect();
+            kids.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+            kids.truncate(NGRAM_TREE_BRANCH);
+            for (token, next, rate) in kids {
+                frontier.push(Frontier {
+                    chance: chance * rate,
+                    sequence: *sequence,
+                    parent,
+                    depth,
+                    token,
+                    state: next,
+                    len: len + 1,
+                });
+                *sequence += 1;
+            }
+        }
+        if max_nodes == 0 {
+            return Vec::new();
+        }
+        let Some((aut, state, matched)) = self.find(corpus) else {
+            return Vec::new();
+        };
+        let mut frontier = Vec::new();
+        let mut sequence = 0usize;
+        expand(aut, corpus, state, matched, -1, 1, 1.0, &mut frontier, &mut sequence);
+        let mut nodes: Vec<NgramNode> = Vec::with_capacity(max_nodes);
+        while nodes.len() < max_nodes && !frontier.is_empty() {
+            let mut best = 0usize;
+            for i in 1..frontier.len() {
+                let better = frontier[i].chance.total_cmp(&frontier[best].chance);
+                if better.is_gt()
+                    || (better.is_eq() && frontier[i].sequence < frontier[best].sequence)
+                {
+                    best = i;
+                }
+            }
+            let item = frontier.swap_remove(best);
+            let index = nodes.len() as i32;
+            nodes.push(NgramNode {
+                token: item.token,
+                parent: item.parent,
+                depth: item.depth,
+                chance: item.chance.min(1.0),
+            });
+            if nodes.len() < max_nodes {
+                expand(
+                    aut,
+                    corpus,
+                    item.state,
+                    item.len,
+                    index,
+                    item.depth + 1,
+                    item.chance,
+                    &mut frontier,
+                    &mut sequence,
+                );
+            }
+        }
+        nodes
+    }
+
     /// The match [`NgramDrafter::draft`] would draft from, with how often
     /// its earlier occurrences went on the way the draft starts.
     pub fn matched(&mut self, corpus: &NgramCorpus) -> Option<NgramMatch> {
@@ -770,6 +898,39 @@ mod tests {
         // the first function, which went on with 100.
         assert_eq!(draft(&mut drafter, &corpus, 2), [100, 101]);
         assert_eq!(drafter.matched(&corpus).map(|m| m.len), Some(6));
+    }
+
+    #[test]
+    fn a_tree_offers_the_continuations_of_the_matched_context_best_first() {
+        let mut corpus = corpus();
+        let mut drafter = NgramDrafter::new();
+        // The context [1, 2, 3] went on to 4 once and to 6 twice; after 6 it
+        // went on to 7 and to 8.
+        drafter.extend(
+            &mut corpus,
+            &[9, 1, 2, 3, 4, 90, 9, 1, 2, 3, 6, 7, 9, 1, 2, 3, 6, 8, 9, 1, 2, 3],
+        );
+        let nodes = drafter.draft_tree(&corpus, 8);
+        assert!(!nodes.is_empty());
+        assert!(nodes.windows(2).all(|w| w[0].chance >= w[1].chance), "{nodes:?}");
+        assert!(nodes.iter().all(|n| n.chance > 0.0 && n.chance <= 1.0));
+        assert!(nodes[0].parent == -1);
+        let roots: Vec<u32> = nodes.iter().filter(|n| n.parent == -1).map(|n| n.token).collect();
+        assert!(roots.contains(&4) && roots.contains(&6), "{nodes:?}");
+        let six = nodes.iter().position(|n| n.token == 6 && n.parent == -1).unwrap();
+        let kids: Vec<u32> =
+            nodes.iter().filter(|n| n.parent == six as i32).map(|n| n.token).collect();
+        assert!(kids.contains(&7) && kids.contains(&8), "{nodes:?}");
+        for (i, node) in nodes.iter().enumerate() {
+            if node.parent >= 0 {
+                assert!((node.parent as usize) < i);
+                assert_eq!(node.depth, nodes[node.parent as usize].depth + 1);
+            } else {
+                assert_eq!((node.parent, node.depth), (-1, 1));
+            }
+        }
+        assert_eq!(drafter.draft_tree(&corpus, 3).len(), 3);
+        assert!(drafter.draft_tree(&corpus, 0).is_empty());
     }
 
     #[test]

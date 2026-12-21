@@ -49,6 +49,7 @@ pub(super) fn open<B: Gpu>(
         max_rows: opts.max_rows,
         window_rows: opts.window_rows,
         head_rows: plan.head_rows,
+        trees: opts.trees,
     };
     let (n_embd, n_layer, n_vocab) = (c.n_embd, c.n_layer(), c.n_vocab);
     Ok(Some(file.open_drafter(n_embd, n_layer, n_vocab, device, ledger, setup, mask_row)?))
@@ -84,7 +85,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The start of a step: the drafter is told its rows, whose taps the
     /// blocks give it and which it injects at the end.
     pub(super) fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        self.dflash.begin(env.stream, env.segments)
+        self.dflash.begin(env.stream, env.segments, env.trees)
+    }
+
+    /// Puts the accepted paths of a draft tree from the last step into the
+    /// drafter's ring at their canonical cells.
+    pub fn dflash_tree_commit(
+        &mut self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        commits: &[crate::dflash::TreeInject],
+    ) -> Result<(), ModelError> {
+        self.dflash.inject_tree(kernels, stream, commits)
     }
 
     /// Before block `i` (of the model, this part holds every block on the

@@ -56,7 +56,7 @@ use ares_gpu::{
     ActivationForm, Arrival, Arrivals, AttentionShape, CacheFormat, CommitSet, Departure,
     Departures, DevicePtr, ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows,
     KeyFormat, ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, Precision, ReadWrite, RopeParams,
-    Route, Segment, SelectionRule, StateFormat, StepRecord, WeightLayout,
+    Route, Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -94,7 +94,7 @@ use super::prune::{PartPrune, PruneMask, PruneSetup};
 use super::session::IndexerOut;
 use crate::blocks::far::{FarCopies, FarPool, copies};
 use crate::blocks::graphs::StepGraphs;
-use crate::blocks::indexer::{self, Carry, Indexer};
+use crate::blocks::indexer::{self, Carry, Indexer, Keys};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use ares_gpu::Cuda;
 
@@ -210,6 +210,10 @@ pub struct Options {
     /// indexer's picks, and the copies in VRAM that hold it (#327). The model's parts carry it
     /// for the block (`mtp::block_options`) and attend as before.
     pub mtp_window: MtpWindow,
+    /// Whether the drafters offer best-first draft trees and the model
+    /// verifies them. False offers chains only, for alternating measurements;
+    /// tree-only memory is then not allocated.
+    pub trees: bool,
     /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
     pub lora: Option<Arc<crate::lora::LoraSet>>,
 }
@@ -274,6 +278,7 @@ impl Default for Options {
             pass_rows: 0,
             drafter_bytes: 0,
             mtp_window: MtpWindow::default(),
+            trees: true,
             lora: None,
         }
     }
@@ -386,6 +391,10 @@ pub struct StepEnv<'a, B: MixtureGpu = Cuda> {
     pub record: &'a StepRecord,
     /// The segments of the record.
     pub segments: &'a [Segment],
+    /// Per segment: whether it is one draft tree (empty: none).
+    pub trees: &'a [bool],
+    /// Per row: its parent row in a tree segment (empty: none).
+    pub tree_parents: &'a [i32],
     /// A number that differs from step to step: it marks the route records.
     pub token: u32,
     /// The tokens of the rows: the part that holds the first layer stages
@@ -1021,7 +1030,7 @@ impl<B: MixtureGpu> Part<B> {
             opts.max_slots,
         )?;
         let tables = B::DeviceBuffer::new(device, tables_bytes)?;
-        let rec = Recurrent::new(device, ledger, label, &f.rec)?;
+        let rec = Recurrent::new(device, ledger, label, &f.rec, opts.trees)?;
         let kept_raw =
             (f.raw_bytes > 0).then(|| B::DeviceBuffer::new(device, f.raw_bytes)).transpose()?;
         // The zeros stay zeros.
@@ -1063,6 +1072,7 @@ impl<B: MixtureGpu> Part<B> {
                     opts.max_slots,
                     opts.table_stride(),
                     false,
+                    if opts.trees { opts.window_rows } else { 0 },
                 )
             })
             .transpose()?
@@ -2033,6 +2043,13 @@ impl<B: MixtureGpu> Part<B> {
         // The links of an MTP block over a window of the newest cells (#327): no lists and no
         // selection, every row its window.
         let window = self.link_window();
+        let any_tree = env.trees.iter().any(|&tree| tree);
+        if last > ix.dense_limit() && any_tree {
+            return Err(invalid(format!(
+                "a draft tree row past the indexer's dense limit ({}) is verified as a chain",
+                ix.dense_limit()
+            )));
+        }
         if window > 0 && last > ix.dense_limit() {
             let mut planner = B::Planner::new(geo, config, n_rows);
             kv.plan_windows(&mut planner, env.segments, &self.entries, stride, window)?;
@@ -2042,7 +2059,14 @@ impl<B: MixtureGpu> Part<B> {
         }
         if last <= ix.dense_limit() {
             let mut planner = B::Planner::new(geo, config, n_rows);
-            kv.plan_rows(&mut planner, env.segments, &self.entries, stride);
+            kv.plan_rows(
+                &mut planner,
+                env.segments,
+                env.trees,
+                env.tree_parents,
+                &self.entries,
+                stride,
+            );
             let plan = planner.finish();
             self.check_states(&plan)?;
             return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new(), far });
@@ -2258,7 +2282,7 @@ impl<B: MixtureGpu> Part<B> {
         // and the table names them; the conversions run in front of the step.
         let status = self.at(self.f.s.status);
         if let Some(kv) = &mut self.kv {
-            let reaches = kv::reaches(env.segments, env.replay);
+            let reaches = kv::reaches(env.segments, env.replay, env.trees);
             let (tables, pools) = (self.tables.ptr(), env.pools);
             let kernels = self.attention.as_ref();
             kv.prepare(kernels, stream, &reaches, &self.entries, tables, pools, status, true)?;
@@ -3616,30 +3640,96 @@ impl<B: MixtureGpu> Part<B> {
         &mut self,
         stream: &B::Stream,
         accepted: &[u32],
+        outcomes: &[step::WindowOutcome],
+        pages: DevicePtr,
     ) -> Result<(), ModelError> {
         let Some((mut record, segments)) = self.deferred.take() else {
             return Err(invalid("no draft windows wait for a commit"));
         };
         let dims = record.dims();
+        for j in 0..segments.len() {
+            record.mark_commit(j)?;
+        }
         let mut given = accepted.iter();
+        let mut given_outcomes = outcomes.iter();
         let mut windows = Vec::new();
+        let mut tree_windows = Vec::new();
+        let mut has_tree = false;
         for (j, (slot, direct)) in segments.iter().enumerate() {
             if !direct {
                 let count =
                     given.next().ok_or_else(|| invalid("an outcome per draft window is needed"))?;
+                let outcome = given_outcomes.next();
                 record.set_accepted(j, *count)?;
-                windows.push((*slot, *count));
+                if record.tree(j) {
+                    has_tree = true;
+                    if let Some(o) = outcome {
+                        record.set_position(j, o.position as i32)?;
+                        let want = *count as usize;
+                        if o.path.len() != want && !(o.path.is_empty() && *count <= 1) {
+                            return Err(invalid(format!(
+                                "a tree commit of {count} accepted rows has {} path rows",
+                                o.path.len()
+                            )));
+                        }
+                        if *count > 0 && !o.path.is_empty() {
+                            record.set_commit_path(j, &o.path)?;
+                            tree_windows.push(crate::blocks::kv::TreeCommit {
+                                slot: *slot,
+                                position: o.position,
+                                rows: o.path.clone(),
+                            });
+                        }
+                    } else if *count > 1 {
+                        return Err(invalid(format!(
+                            "a tree commit of {count} accepted rows has no path"
+                        )));
+                    } else {
+                        let pos = record.segment(j)?.pos0;
+                        record.set_position(j, pos)?;
+                    }
+                } else if let Some(o) = outcome {
+                    record.set_position(j, o.position as i32)?;
+                }
+                if *count > 0 {
+                    windows.push((*slot, *count));
+                }
             }
         }
-        if given.next().is_some() {
+        if given.next().is_some() || given_outcomes.next().is_some() {
             return Err(invalid("more outcomes than draft windows"));
         }
-        // The cells the windows accepted are settled in the K/V group.
+        // The cells the windows accepted are settled in the K/V group, and the
+        // accepted paths of trees write their K and V at their canonical cells.
+        let status = self.at(self.f.s.status);
         if let Some(kv) = &mut self.kv {
             kv.commit_windows(&windows, &self.entries);
+            if !tree_windows.is_empty()
+                && let Some(kernels) = self.attention.as_ref()
+            {
+                // SAFETY: the kept tree rows are the step before's, the tables
+                // and pools hold its entries and pages until the next step.
+                unsafe {
+                    kv.commit_tree_kv(
+                        kernels,
+                        stream,
+                        &tree_windows,
+                        self.tables.ptr(),
+                        pages,
+                        status,
+                    )?;
+                }
+            }
         }
         let ib = self.f.inbox;
         let bytes = record.as_bytes();
+        if bytes.len() as u64 > ib.record_cap {
+            return Err(invalid(format!(
+                "a commit record of {} bytes; the inbox holds {}",
+                bytes.len(),
+                ib.record_cap
+            )));
+        }
         if !self.holds_state() {
             return Ok(());
         }
@@ -3703,6 +3793,42 @@ impl<B: MixtureGpu> Part<B> {
                             at: self.state.ptr().offset(at.carry),
                             stride: self.f.slot_bytes / 4,
                         };
+                        if has_tree
+                            && let Some(ixw) = match &layer.core {
+                                MixerW::Attention(a) => a.indexer.as_ref(),
+                                _ => None,
+                            }
+                        {
+                            let launch = StepDims {
+                                n_rows: 1,
+                                n_segs: dims.n_segs,
+                                max_seg_rows: dims.max_seg_rows.max(1),
+                                n_out: 0,
+                            };
+                            let keys = Keys {
+                                table: self
+                                    .tables
+                                    .ptr()
+                                    .offset(4 * u64::from(self.opts.table_entries())),
+                                pool: pages.offset(at.key_pool),
+                            };
+                            let scratch = self.at(s.raw);
+                            self.f.indexer.window::<B>(
+                                &self.q4.indexer,
+                                stream,
+                                step,
+                                launch,
+                                self.eps,
+                                plan_rows,
+                                scratch,
+                                kept.ptr().offset(at.kept_raw),
+                                (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
+                                self.at(s.rope),
+                                scratch,
+                                carry,
+                                Keys { table: keys.table, pool: keys.pool },
+                            )?;
+                        }
                         self.f.indexer.commit::<B>(
                             &self.q4.indexer,
                             stream,

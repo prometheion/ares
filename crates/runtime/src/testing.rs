@@ -174,6 +174,7 @@ pub struct HostExecutor {
     link: Duration,
     drafts: Vec<u32>,
     draft_probs: Vec<f32>,
+    draft_tree: Vec<crate::DraftTreeNode>,
     draft_ms: f64,
     gate: Option<Gate>,
     observer: Option<Observer>,
@@ -206,6 +207,9 @@ pub struct HostExecutor {
     /// next record must say how many rows of each count, as a device that keeps them refuses
     /// any record that does not.
     windows: Vec<(u32, u32)>,
+    /// For tests: make the model draft trees that branch off the chain (a
+    /// wrong first child, then the chain's tokens behind the second root).
+    branch_trees: bool,
     /// The sequences a check finds wrong ([`HostExecutor::faulting_on`]), and the faults of
     /// the step that was dispatched.
     fault_watch: Option<FaultWatch>,
@@ -447,6 +451,7 @@ impl HostExecutor {
             link: Duration::ZERO,
             drafts: Vec::new(),
             draft_probs: Vec::new(),
+            draft_tree: Vec::new(),
             draft_ms: 0.0,
             gate: None,
             observer: None,
@@ -466,10 +471,19 @@ impl HostExecutor {
             shares: None,
             piece: None,
             windows: Vec::new(),
+            branch_trees: false,
             fault_watch: None,
             faults: Vec::new(),
             kept: records_file(),
         }
+    }
+
+    /// Makes the model's own draft trees branch: a wrong root child first,
+    /// then the chain's tokens behind a second root child, so a greedy model
+    /// accepts a path off the best-first spine.
+    pub fn with_branch_trees(mut self) -> Self {
+        self.branch_trees = true;
+        self
     }
 
     /// Makes the executor an oracle for a runtime whose pool has `pages` pages
@@ -682,6 +696,7 @@ impl Executor for HostExecutor {
         // the windows that take them and hands the drafts back.
         self.drafts.clear();
         self.draft_probs.clear();
+        self.draft_tree.clear();
         let mut longest = 0;
         let mut patches = Vec::new();
         {
@@ -706,6 +721,7 @@ impl Executor for HostExecutor {
                 };
                 bar += links;
                 longest = longest.max(made);
+                let place = self.drafts.len();
                 for (j, (draft, p)) in chain.iter().enumerate() {
                     if j as u32 >= made {
                         self.drafts.push(u32::MAX);
@@ -720,6 +736,50 @@ impl Executor for HostExecutor {
                     ));
                     self.drafts.push(*draft);
                     self.draft_probs.push(*p);
+                }
+                if self.branch_trees {
+                    let links = links as usize;
+                    self.draft_tree.resize(place + links, crate::DraftTreeNode::default());
+                    let vocab = self.model.config().vocab();
+                    if links >= 2 && made >= 2 {
+                        let first = chain[0].0;
+                        let wrong = (first + 1) % vocab;
+                        let wrong = if wrong == chain[1].0 { (wrong + 1) % vocab } else { wrong };
+                        self.draft_tree[place] = crate::DraftTreeNode {
+                            token: wrong,
+                            parent: -1,
+                            depth: 1,
+                            chance: 0.5,
+                        };
+                        self.draft_tree[place + 1] = crate::DraftTreeNode {
+                            token: first,
+                            parent: -1,
+                            depth: 1,
+                            chance: 0.4,
+                        };
+                        if links >= 3 {
+                            self.draft_tree[place + 2] = crate::DraftTreeNode {
+                                token: chain[1].0,
+                                parent: 1,
+                                depth: 2,
+                                chance: 0.35,
+                            };
+                        }
+                        if links > 3 {
+                            for slot in &mut self.draft_tree[place + 3..place + links] {
+                                *slot = crate::DraftTreeNode::default();
+                            }
+                        }
+                    } else {
+                        for (j, (draft, _)) in chain.iter().enumerate().take(links) {
+                            self.draft_tree[place + j] = crate::DraftTreeNode {
+                                token: *draft,
+                                parent: if j == 0 { -1 } else { j as i32 - 1 },
+                                depth: j as u32 + 1,
+                                chance: 0.5,
+                            };
+                        }
+                    }
                 }
             }
             if !reports {
@@ -850,21 +910,13 @@ impl Executor for HostExecutor {
             }
         }
         let mut tables = self.tables.lock().expect("tables");
-        // The page-table updates, as the device copies them.
-        for (update, entries) in view.table_updates() {
-            let table = &mut tables[update.slot as usize];
-            table.resize((update.first + update.count) as usize, 0);
-            for (at, k) in (update.first..).zip(entries) {
-                table[at as usize] = view.entry(k);
-            }
-        }
         match &mut self.oracle {
             Some(oracle) => {
                 oracle.give_back(self.ram.as_ref());
                 oracle.step(
                     &self.model,
                     &view,
-                    &tables,
+                    &mut tables,
                     &mut self.picks,
                     self.ram.as_ref(),
                     &self.problems,
@@ -889,6 +941,15 @@ impl Executor for HostExecutor {
                         let (token, logit) = self.model.host_pick(row.token, row.context);
                         self.picks.push(Pick { token, logit, aux: 0.0 });
                     }
+                }
+            }
+        }
+        if self.oracle.is_none() {
+            for (update, entries) in view.table_updates() {
+                let table = &mut tables[update.slot as usize];
+                table.resize((update.first + update.count) as usize, 0);
+                for (at, k) in (update.first..).zip(entries) {
+                    table[at as usize] = view.entry(k);
                 }
             }
         }
@@ -987,6 +1048,8 @@ impl Executor for HostExecutor {
         out.drafts.extend_from_slice(&self.drafts);
         out.draft_probs.clear();
         out.draft_probs.extend_from_slice(&self.draft_probs);
+        out.draft_tree.clear();
+        out.draft_tree.extend_from_slice(&self.draft_tree);
         out.draft_ms = self.draft_ms;
         out.inexact.clear();
         out.inexact.extend_from_slice(&self.inexact);
@@ -1119,6 +1182,8 @@ struct Slot {
     /// The state after each row of the last step's window that was not
     /// certain: what its commit picks from.
     pending: Vec<State>,
+    /// The cells of those rows, for a tree commit's canonical positions.
+    pending_cells: Vec<Cell>,
 }
 
 /// The device the host executor plays when it knows the pool's shape.
@@ -1333,7 +1398,7 @@ impl Oracle {
         &mut self,
         model: &crate::SyntheticModel,
         view: &RecordView<'_>,
-        tables: &[Vec<u32>],
+        tables: &mut [Vec<u32>],
         picks: &mut Vec<Pick>,
         ram: Option<&PinnedRam>,
         problems: &Problems,
@@ -1359,17 +1424,69 @@ impl Oracle {
         // The commit of the step before.
         for i in 0..view.commits() {
             let commit = view.commit(i);
-            let Some(slot) = self.slots.get_mut(commit.slot as usize) else { continue };
-            let pending = std::mem::take(&mut slot.pending);
-            match commit.accepted.checked_sub(1).and_then(|k| pending.get(k as usize)) {
-                Some(state) => slot.state = Some(state.clone()),
+            let slot = commit.slot as usize;
+            let (pending, cells) = match self.slots.get_mut(slot) {
+                Some(held) => {
+                    (std::mem::take(&mut held.pending), std::mem::take(&mut held.pending_cells))
+                }
+                None => continue,
+            };
+            let at = if commit.tree {
+                let path = &commit.path;
+                if path.len() != commit.accepted as usize && commit.accepted > 1 {
+                    complain(format!(
+                        "slot {} commits a tree of {} rows with {} path rows",
+                        slot,
+                        commit.accepted,
+                        path.len()
+                    ));
+                    Some(commit.accepted.saturating_sub(1) as usize)
+                } else if let Some(table) = tables.get(slot) {
+                    for (t, &row) in path.iter().enumerate() {
+                        let local = row.saturating_sub(commit.row0) as usize;
+                        let Some(cell) = cells.get(local).copied() else {
+                            complain(format!(
+                                "slot {slot} commits tree row {row} of the last step's window"
+                            ));
+                            continue;
+                        };
+                        let at = commit.position + t as u32;
+                        if let Some(dst) = self.cell_mut(table, at) {
+                            *dst = cell;
+                        }
+                    }
+                    path.last().map(|&row| row.saturating_sub(commit.row0) as usize)
+                } else {
+                    None
+                }
+            } else {
+                commit.accepted.checked_sub(1).map(|k| k as usize)
+            };
+            let state = at.and_then(|k| pending.get(k).cloned());
+            match state {
+                Some(state) => {
+                    if let Some(held) = self.slots.get_mut(slot) {
+                        held.state = Some(state);
+                    }
+                }
                 None => {
                     complain(format!(
                         "slot {} commits rows the last step did not keep",
                         commit.slot
                     ));
-                    slot.state.get_or_insert_with(|| State::empty(&self.spec)).poisoned = true;
+                    if let Some(held) = self.slots.get_mut(slot) {
+                        held.state.get_or_insert_with(|| State::empty(&self.spec)).poisoned = true;
+                    }
                 }
+            }
+        }
+        // The page tables as the conductor made them for this step, after the
+        // commit, which runs in the tables of the step before.
+        for (update, entries) in view.table_updates() {
+            let table = &mut tables[update.slot as usize];
+            table.resize((update.first + update.count) as usize, 0);
+            for (at, k) in (update.first..).zip(entries) {
+                table[at as usize] = view.entry(k);
             }
         }
         // The saves, then the page copies, then the restores.
@@ -1464,7 +1581,77 @@ impl Oracle {
                 ));
                 state.poisoned = true;
             }
+            let tree_seg = view.tree(s);
             let mut after_each = Vec::new();
+            let mut after_cells = Vec::new();
+            if tree_seg {
+                let mut row_after: Vec<State> = Vec::with_capacity(seg.n_rows as usize);
+                let mut row_cells: Vec<Cell> = Vec::with_capacity(seg.n_rows as usize);
+                let mut row_depth: Vec<u32> = Vec::with_capacity(seg.n_rows as usize);
+                match self.check_reads(table, start, &state) {
+                    Ok(true) => state.poisoned = true,
+                    Ok(false) => {}
+                    Err(what) => complain(format!("slot {slot}, position {start}: {what}")),
+                }
+                for k in 0..seg.n_rows {
+                    let row = view.row(seg.row0 + k);
+                    if row.position != start + k {
+                        complain(format!(
+                            "row {k} of a tree segment at {start} is at {}",
+                            row.position
+                        ));
+                    }
+                    let (base, depth) = if k == 0 {
+                        (state.clone(), 0u32)
+                    } else {
+                        let parent = view.tree_parent(seg.row0 + k);
+                        let parent = if parent < 0 { 0usize } else { parent as usize };
+                        if parent < row_after.len() {
+                            (row_after[parent].clone(), row_depth[parent] + 1)
+                        } else {
+                            complain(format!("tree row {k} has parent {parent} after it"));
+                            (state.clone(), 0u32)
+                        }
+                    };
+                    let mut after = base.absorbed(&self.spec, row.token);
+                    after.poisoned |= base.poisoned;
+                    let logical = start + depth;
+                    let wrong: Option<String> =
+                        (self.spec.reduce(after.ctx, logical) != row.context).then(|| {
+                            "the context of the row is not the one of the sequence's tokens".into()
+                        });
+                    let own = Cell {
+                        written: true,
+                        poisoned: false,
+                        token: row.token,
+                        ctx: after.ctx,
+                        prev: base.chain,
+                        chain: after.chain,
+                    };
+                    if let Some(what) = wrong {
+                        complain(format!("slot {slot}, position {}: {what}", row.position));
+                        after.poisoned = true;
+                    }
+                    let (mut token, logit) = model.host_pick(row.token, row.context);
+                    if after.poisoned {
+                        token = (token + 1) % self.vocab;
+                    }
+                    results[(seg.row0 + k) as usize] = (token, logit);
+                    let cell = Cell { poisoned: after.poisoned, ..own };
+                    row_after.push(after.clone());
+                    row_depth.push(depth);
+                    row_cells.push(cell);
+                    if !seg.direct {
+                        after_each.push(after);
+                        after_cells.push(cell);
+                    }
+                }
+                if let Some(held) = self.slots.get_mut(slot) {
+                    held.pending = after_each;
+                    held.pending_cells = after_cells;
+                }
+                continue;
+            }
             for k in 0..seg.n_rows {
                 let row = view.row(seg.row0 + k);
                 if row.position != start + k {
@@ -1545,6 +1732,7 @@ impl Oracle {
                     }
                 } else {
                     held.pending = after_each;
+                    held.pending_cells = after_cells;
                 }
             }
         }
@@ -1705,7 +1893,15 @@ mod tests {
         let window = Seg { direct: false, ..seg(0, &t, 17, 3) };
         let picks = device.run(&[window], &[(0, 5, &[5])], &[], &[], &[]);
         assert_eq!(picks, (17..20).map(|p| device.right(&t, p)).collect::<Vec<_>>());
-        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2 };
+        let commit = Commit {
+            row0: 0,
+            rows: 3,
+            slot: 0,
+            accepted: 2,
+            position: 0,
+            tree: false,
+            path: Vec::new(),
+        };
         let picks = device.run(&[seg(0, &t, 19, 1)], &[], &[commit], &[], &[]);
         assert_eq!(picks, [device.right(&t, 19)]);
         assert_eq!(device.problems(), 0, "{:?}", device.host.problems);
@@ -1858,7 +2054,15 @@ mod tests {
         // The next record commits 2 of them (the state is at 10), saves that
         // state, restores it into another slot in the same record and runs its
         // next row there. Any other order finds the wrong state.
-        let commit = Commit { row0: 0, rows: 3, slot: 0, accepted: 2 };
+        let commit = Commit {
+            row0: 0,
+            rows: 3,
+            slot: 0,
+            accepted: 2,
+            position: 0,
+            tree: false,
+            path: Vec::new(),
+        };
         let share = [(1, 0, &[0u32, 1, 2][..])];
         let picks =
             device.run(&[seg(1, &t, 10, 1)], &share, &[commit], &[save(0, 7), restore(1, 7)], &[]);

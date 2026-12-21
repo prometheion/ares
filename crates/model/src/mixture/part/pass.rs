@@ -504,7 +504,7 @@ impl<B: MixtureGpu> Part<B> {
         self.lay_out(stream, widest)?;
         let status = self.at(self.f.s.status);
         if let Some(kv) = &mut self.kv {
-            let reaches = crate::blocks::kv::reaches(segments, replay);
+            let reaches = crate::blocks::kv::reaches(segments, replay, &[]);
             let (tables, kernels) = (self.tables.ptr(), self.attention.as_ref());
             kv.prepare(kernels, stream, &reaches, &self.entries, tables, pools, status, true)?;
         }

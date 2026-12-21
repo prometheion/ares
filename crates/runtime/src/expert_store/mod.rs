@@ -1420,6 +1420,20 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.drafting = on;
     }
 
+    /// Queues `experts` of `layer`, likeliest first, as guesses for the step
+    /// beginning: the experts a drafted token is likely to pick, read ahead
+    /// while the step that verifies it runs. Only the route memory of the
+    /// model calls it, after the store's step has begun and before its routers
+    /// run; nothing happens while the store does not learn.
+    pub fn guess_experts(&mut self, layer: usize, experts: &[u32]) {
+        if self.learning
+            && self.layers.get(layer).is_some_and(|layer| !layer.drafter)
+            && !experts.is_empty()
+        {
+            self.guesses.guess(&mut self.ram.sets, layer, experts, self.step);
+        }
+    }
+
     /// The links of a step that only drafted picked `counts[e]` times expert `e` of the
     /// drafter's layer `layer` ([`LayerSpec::drafter`]), computed or left out: heat of the
     /// layer, by which the steps after promote its experts into VRAM; and what no tier holds

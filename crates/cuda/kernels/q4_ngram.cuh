@@ -139,15 +139,34 @@ ARES_KERNEL ares_q4_ngram_window(const AresStep* step, float* r, const float* ga
                                  : static_cast<const float*>(taps)[at];
         }
     }
+    const bool tree = (seg.flags & ARES_SEG_TREE) != 0;
     for (uint32_t t = t0; t < t1; t++) {
         float acc = 0.0f;
 #pragma unroll
         for (int k = 0; k < Q4_NGRAM_MAX_TAPS; k++) {
             if (k < kernel) {
-                // The index of the input in "history, then the rows of the segment".
-                const uint32_t in = t + back - (kernel - 1 - k) * dilation;
-                const float x = in < back ? hist[static_cast<size_t>(in) * d + ch]
-                                          : nrm[(static_cast<size_t>(seg.row0) + (in - back)) * d + ch];
+                const uint32_t behind = (kernel - 1 - k) * dilation;
+                float x;
+                if (tree) {
+                    int cur = static_cast<int>(t);
+                    int steps = 0;
+                    while (cur >= 0 && steps < static_cast<int>(behind)) {
+                        cur = ares_tree_parent(step, seg.row0 + static_cast<uint32_t>(cur));
+                        steps++;
+                    }
+                    if (cur >= 0) {
+                        x = nrm[(static_cast<size_t>(seg.row0) + static_cast<uint32_t>(cur)) * d + ch];
+                    } else {
+                        const int depth = steps - 1;
+                        const int past = static_cast<int>(behind) - depth;
+                        x = hist[static_cast<size_t>(static_cast<int>(back) - past) * d + ch];
+                    }
+                } else {
+                    // The index of the input in "history, then the rows of the segment".
+                    const uint32_t in = t + back - behind;
+                    x = in < back ? hist[static_cast<size_t>(in) * d + ch]
+                                  : nrm[(static_cast<size_t>(seg.row0) + (in - back)) * d + ch];
+                }
                 acc = fmaf(w[k], x, acc);
             }
         }
@@ -181,6 +200,7 @@ ARES_KERNEL ares_q4_ngram_commit(const AresStep* step, const float* nrm, float* 
     for (uint32_t i = 0; i < back; i++) {
         const uint32_t in = m + i;
         hist[static_cast<size_t>(i) * d + ch] =
-            in < back ? old[in] : nrm[(static_cast<size_t>(seg.row0) + (in - back)) * d + ch];
+            in < back ? old[in]
+                      : nrm[static_cast<size_t>(ares_commit_row(step, seg, in - back)) * d + ch];
     }
 }

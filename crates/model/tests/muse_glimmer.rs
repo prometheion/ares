@@ -456,3 +456,25 @@ fn the_dense_pipeline_matches_the_reference_under_a_tensor_split() {
     }
     eprintln!("RES Muse pipeline under a tensor split: logits within {worst:.2e} of the reference");
 }
+
+/// A model with sliding-window layers verifies chains only: the rows of a draft tree would read
+/// their window over the cells of other rows, and a ring has no commit for the cells of an
+/// accepted path (`DenseArchitecture::DRAFT_TREES`). Its plan keeps no memory for trees, whatever
+/// the options ask for, where a model that verifies trees keeps the K/V rows of the commit.
+#[test]
+fn a_glimmer_plan_keeps_no_tree_memory() {
+    use ares_model::dense::{DenseArchitecture, Estimate, Options, Spread};
+    use ares_model::muse_glimmer::Architecture;
+
+    assert!(!Architecture::DRAFT_TREES);
+    assert!(ares_model::qwen35::Architecture::DRAFT_TREES);
+    let dir = TempDir::new("trees");
+    let bytes = builder(4, &[true, true, false, true], 4).build();
+    let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
+    let estimate = Estimate::<Architecture>::new(&gguf).unwrap();
+    let plan = |trees: bool| {
+        let options = Options { window_rows: 16, logit_rows: 16, trees, ..Options::default() };
+        estimate.footprint_of(&Spread::Single, &options, 2, &[46]).unwrap()
+    };
+    assert_eq!(plan(true), plan(false));
+}

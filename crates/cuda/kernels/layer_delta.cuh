@@ -73,23 +73,31 @@ static __device__ __forceinline__ float4 ares_delta_held(const __half*, float4 v
 // RB: rows of S per block, TC: rows of the segment staged at a time.
 // WINDOW: true for the window kernel (outputs, state written only if direct),
 // false for the commit (no outputs, deferred segments only).
-template <int DK, int LPR, int RB, int TC, typename ST, bool WINDOW>
+// TREE: true for the window kernel that also walks the segments of draft trees
+// (ARES_SEG_TREE), with branch states saved in the tree scratch. The tree walk
+// keeps more values alive than the row walk: it is its own kernel, launched only
+// for a step that has a tree segment, so that the kernels every chain step and
+// every decode step runs keep their registers (and the blocks an SM holds).
+template <int DK, int LPR, int RB, int TC, typename ST, bool WINDOW, bool TREE>
 static __device__ __forceinline__ void ares_delta_body(const AresStep* step, const float* q, const float* kv,
                                                        const float* alpha, const float* beta_in,
                                                        const float* dt_bias, const float* ssm_a, ST* state,
                                                        uint64_t slot_stride, float* out, uint32_t n_k_heads,
-                                                       uint32_t n_v_heads, uint32_t chunk_min) {
+                                                       uint32_t n_v_heads, uint32_t chunk_min,
+                                                       ST* tree_scratch, uint64_t tree_branch_stride) {
     constexpr int THREADS = RB * LPR;
     constexpr int CHUNKS = DK / 4;          // float4 chunks per row of S
     constexpr int PER_LANE = CHUNKS / LPR;  // chunks held by one lane
     static_assert(CHUNKS % LPR == 0, "a row of S must split evenly over its lanes");
     static_assert(32 % LPR == 0, "the lanes of a row must lie in one warp");
+    static_assert(!TREE || WINDOW, "only the window kernel walks trees");
 
     __shared__ __align__(16) float ks[TC][DK];
     __shared__ __align__(16) float qs[WINDOW ? TC : 1][DK];
     __shared__ float vs[TC][RB];
     __shared__ float os[WINDOW ? TC : 1][RB];
     __shared__ float decays[TC], betas[TC];
+    __shared__ uint32_t tree_nodes[TREE ? TC : 1], tree_restore[TREE ? TC : 1], tree_save[TREE ? TC : 1];
 
     const AresSeg seg = ares_step_segs(step)[blockIdx.y];
     const bool direct = (seg.flags & ARES_SEG_DIRECT) != 0;
@@ -138,13 +146,123 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
 
     const float scale = rsqrtf(static_cast<float>(DK));
     const float dt = dt_bias[h], a = ssm_a[h];
+    if (TREE && (seg.flags & ARES_SEG_TREE) != 0) {
+        // A tree: walk the DFS schedule; the state follows the current path and
+        // branch saves live in the tree scratch.
+        const uint64_t within = (static_cast<uint64_t>(h) * DK +
+                                 static_cast<uint64_t>(slice) * RB + r) * DK;
+        auto tree_state_at = [&](uint32_t branch) -> ST* {
+            return tree_scratch + static_cast<uint64_t>(branch) * tree_branch_stride + within;
+        };
+        for (uint32_t t0 = 0; t0 < n_rows; t0 += TC) {
+            const uint32_t tc = min(static_cast<uint32_t>(TC), n_rows - t0);
+            if (tid < tc) {
+                const uint32_t word = ares_tree_step(step, seg.row0 + t0 + tid);
+                tree_nodes[tid] = word & 0xffffu;
+                tree_restore[tid] = (word >> 16) & 0xffu;
+                tree_save[tid] = (word >> 24) & 0xffu;
+            }
+            __syncthreads();
+            for (uint32_t idx = tid; idx < tc * CHUNKS; idx += THREADS) {
+                const uint32_t t = idx / CHUNKS, c = idx % CHUNKS;
+                const size_t row = static_cast<size_t>(seg.row0) + tree_nodes[t];
+                reinterpret_cast<float4*>(ks[t])[c] =
+                    *reinterpret_cast<const float4*>(kv + row * kv_stride + kh * DK + 4 * c);
+                reinterpret_cast<float4*>(qs[t])[c] =
+                    *reinterpret_cast<const float4*>(q + row * key_dim + kh * DK + 4 * c);
+            }
+            for (uint32_t idx = tid; idx < tc * RB; idx += THREADS) {
+                const uint32_t t = idx / RB, m = idx % RB;
+                const size_t row = static_cast<size_t>(seg.row0) + tree_nodes[t];
+                vs[t][m] = kv[row * kv_stride + key_dim + h * DK + slice * RB + m];
+            }
+            if (tid < tc) {
+                const size_t row = static_cast<size_t>(seg.row0) + tree_nodes[tid];
+                decays[tid] = expf(ares_softplus(alpha[row * n_v_heads + h] + dt) * a);
+                betas[tid] = ares_sigmoid(beta_in[row * n_v_heads + h]);
+            }
+            __syncthreads();
+            for (uint32_t t = 0; t < tc; t++) {
+                const uint32_t restore = tree_restore[t];
+                if (restore > 0) {
+                    ST* save = tree_state_at(restore - 1);
+#pragma unroll
+                    for (int j = 0; j < PER_LANE; j++) {
+                        s[j] = ares_delta_load4(save + 4 * (sub + LPR * j));
+                    }
+                }
+                const float decay = decays[t];
+                const float4* kt = reinterpret_cast<const float4*>(ks[t]);
+                float sk0 = 0.0f, sk1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < PER_LANE; j++) {
+                    const float4 k4 = kt[sub + LPR * j];
+                    sk0 = fmaf(s[j].x, k4.x, sk0);
+                    sk1 = fmaf(s[j].y, k4.y, sk1);
+                    sk0 = fmaf(s[j].z, k4.z, sk0);
+                    sk1 = fmaf(s[j].w, k4.w, sk1);
+                }
+                float sk = sk0 + sk1;
+#pragma unroll
+                for (int offset = LPR / 2; offset > 0; offset >>= 1) {
+                    sk += __shfl_xor_sync(0xffffffffu, sk, offset);
+                }
+                const float d = betas[t] * (vs[t][r] - decay * sk);
+                const float4* qt = reinterpret_cast<const float4*>(qs[t]);
+                float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < PER_LANE; j++) {
+                    const float4 k4 = kt[sub + LPR * j];
+                    const float4 q4 = qt[sub + LPR * j];
+                    s[j].x = fmaf(decay, s[j].x, k4.x * d);
+                    s[j].y = fmaf(decay, s[j].y, k4.y * d);
+                    s[j].z = fmaf(decay, s[j].z, k4.z * d);
+                    s[j].w = fmaf(decay, s[j].w, k4.w * d);
+                    o0 = fmaf(s[j].x, q4.x, o0);
+                    o1 = fmaf(s[j].y, q4.y, o1);
+                    o0 = fmaf(s[j].z, q4.z, o0);
+                    o1 = fmaf(s[j].w, q4.w, o1);
+                }
+                float o = o0 + o1;
+#pragma unroll
+                for (int offset = LPR / 2; offset > 0; offset >>= 1) {
+                    o += __shfl_xor_sync(0xffffffffu, o, offset);
+                }
+                if (sub == 0) {
+                    os[t][r] = o * scale;
+                }
+#pragma unroll
+                for (int j = 0; j < PER_LANE; j++) {
+                    s[j] = ares_delta_held(row_state, s[j]);
+                }
+                const uint32_t save_slot = tree_save[t];
+                if (save_slot > 0) {
+                    ST* save = tree_state_at(save_slot - 1);
+#pragma unroll
+                    for (int j = 0; j < PER_LANE; j++) {
+                        ares_delta_store4(save + 4 * (sub + LPR * j), s[j]);
+                    }
+                }
+            }
+            __syncthreads();
+            for (uint32_t idx = tid; idx < tc * RB; idx += THREADS) {
+                const uint32_t t = idx / RB, m = idx % RB;
+                const size_t row = static_cast<size_t>(seg.row0) + tree_nodes[t];
+                out[row * value_dim + h * DK + slice * RB + m] = os[t][m];
+            }
+            __syncthreads();
+        }
+        return;
+    }
 
     for (uint32_t t0 = first; t0 < n_rows; t0 += TC) {
         const uint32_t tc = min(static_cast<uint32_t>(TC), n_rows - t0);
         // Stage the inputs of rows t0 .. t0 + tc - 1.
+        const bool commit_tree = !WINDOW && (seg.flags & ARES_SEG_TREE) != 0;
         for (uint32_t idx = tid; idx < tc * CHUNKS; idx += THREADS) {
             const uint32_t t = idx / CHUNKS, c = idx % CHUNKS;
-            const size_t row = static_cast<size_t>(seg.row0) + t0 + t;
+            const size_t row = commit_tree ? ares_commit_row(step, seg, t0 + t)
+                                           : static_cast<size_t>(seg.row0) + t0 + t;
             reinterpret_cast<float4*>(ks[t])[c] =
                 *reinterpret_cast<const float4*>(kv + row * kv_stride + kh * DK + 4 * c);
             if (WINDOW) {
@@ -154,11 +272,13 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
         }
         for (uint32_t idx = tid; idx < tc * RB; idx += THREADS) {
             const uint32_t t = idx / RB, m = idx % RB;
-            const size_t row = static_cast<size_t>(seg.row0) + t0 + t;
+            const size_t row = commit_tree ? ares_commit_row(step, seg, t0 + t)
+                                           : static_cast<size_t>(seg.row0) + t0 + t;
             vs[t][m] = kv[row * kv_stride + key_dim + h * DK + slice * RB + m];
         }
         if (tid < tc) {
-            const size_t row = static_cast<size_t>(seg.row0) + t0 + tid;
+            const size_t row = commit_tree ? ares_commit_row(step, seg, t0 + tid)
+                                           : static_cast<size_t>(seg.row0) + t0 + tid;
             decays[tid] = expf(ares_softplus(alpha[row * n_v_heads + h] + dt) * a);
             betas[tid] = ares_sigmoid(beta_in[row * n_v_heads + h]);
         }
@@ -239,38 +359,63 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
     }
 }
 
-// One extern "C" kernel per (state type, window or commit); the shape template
-// arguments are chosen here, the sizes of the model are arguments.
+// One extern "C" kernel per (state type, window, tree window or commit); the shape
+// template arguments are chosen here, the sizes of the model are arguments. The window
+// kernel runs the segments that are chains; the tree window kernel runs those and the
+// segments of draft trees, and is launched only for a step that has one.
 #define ARES_DELTA_KERNELS(SUFFIX, DK, LPR, RB, TC)                                                            \
     ARES_KERNEL ares_delta_window_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
-                                               uint32_t chunk_min) {                                          \
-        ares_delta_body<DK, LPR, RB, TC, float, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a, state,   \
-                                                      slot_stride, out, n_k_heads, n_v_heads, chunk_min);    \
+                                               uint32_t chunk_min) {                                         \
+        ares_delta_body<DK, LPR, RB, TC, float, true, false>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,   \
+                                                             state, slot_stride, out, n_k_heads, n_v_heads,  \
+                                                             chunk_min, nullptr, 0);                         \
     }                                                                                                        \
     ARES_KERNEL ares_delta_window_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
-                                               uint32_t chunk_min) {                                          \
-        ares_delta_body<DK, LPR, RB, TC, __half, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a, state,  \
-                                                       slot_stride, out, n_k_heads, n_v_heads, chunk_min);   \
+                                               uint32_t chunk_min) {                                         \
+        ares_delta_body<DK, LPR, RB, TC, __half, true, false>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,  \
+                                                              state, slot_stride, out, n_k_heads, n_v_heads, \
+                                                              chunk_min, nullptr, 0);                        \
+    }                                                                                                        \
+    ARES_KERNEL ares_delta_tree_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
+                                             const float* alpha, const float* beta_in, const float* dt_bias, \
+                                             const float* ssm_a, float* state, uint64_t slot_stride,         \
+                                             float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
+                                             uint32_t chunk_min, float* tree_scratch,                        \
+                                             uint64_t tree_branch_stride) {                                  \
+        ares_delta_body<DK, LPR, RB, TC, float, true, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,    \
+                                                            state, slot_stride, out, n_k_heads, n_v_heads,   \
+                                                            chunk_min, tree_scratch, tree_branch_stride);    \
+    }                                                                                                        \
+    ARES_KERNEL ares_delta_tree_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
+                                             const float* alpha, const float* beta_in, const float* dt_bias, \
+                                             const float* ssm_a, __half* state, uint64_t slot_stride,        \
+                                             float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
+                                             uint32_t chunk_min, __half* tree_scratch,                       \
+                                             uint64_t tree_branch_stride) {                                  \
+        ares_delta_body<DK, LPR, RB, TC, __half, true, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a,   \
+                                                             state, slot_stride, out, n_k_heads, n_v_heads,  \
+                                                             chunk_min, tree_scratch, tree_branch_stride);   \
     }                                                                                                        \
     ARES_KERNEL ares_delta_commit_f32_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
-        ares_delta_body<DK, LPR, RB, TC, float, false>(step, nullptr, kv, alpha, beta_in, dt_bias, ssm_a,   \
-                                                       state, slot_stride, nullptr, n_k_heads, n_v_heads,     \
-                                                       0xffffffffu);                                         \
+        ares_delta_body<DK, LPR, RB, TC, float, false, false>(step, nullptr, kv, alpha, beta_in, dt_bias,   \
+                                                              ssm_a, state, slot_stride, nullptr, n_k_heads, \
+                                                              n_v_heads, 0xffffffffu, nullptr, 0);           \
     }                                                                                                        \
     ARES_KERNEL ares_delta_commit_f16_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
-        ares_delta_body<DK, LPR, RB, TC, __half, false>(step, nullptr, kv, alpha, beta_in, dt_bias, ssm_a,  \
-                                                        state, slot_stride, nullptr, n_k_heads, n_v_heads,    \
-                                                        0xffffffffu);                                        \
+        ares_delta_body<DK, LPR, RB, TC, __half, false, false>(step, nullptr, kv, alpha, beta_in, dt_bias,  \
+                                                               ssm_a, state, slot_stride, nullptr,           \
+                                                               n_k_heads, n_v_heads, 0xffffffffu, nullptr,   \
+                                                               0);                                           \
     }

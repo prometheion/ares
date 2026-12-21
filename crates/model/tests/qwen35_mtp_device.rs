@@ -149,6 +149,8 @@ impl<B: Gpu> Rig<B> {
         let (record, _) = self.upload(segment, tokens);
         let segments = [segment];
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),
@@ -168,8 +170,8 @@ impl<B: Gpu> Rig<B> {
 
     /// The outcome of the last step's window: `accepted` rows count, and the
     /// MTP block follows them.
-    fn commit(&mut self, accepted: u32) {
-        self.part.commit_windows([(0, accepted)]);
+    fn commit(&mut self, pos0: u32, accepted: u32) {
+        self.part.commit_windows([(0, pos0, accepted)]);
         self.part.mtp_follow(&self.stream, self.tables.ptr(), self.pages.ptr()).unwrap();
         self.stream.synchronize().unwrap();
     }
@@ -199,6 +201,8 @@ impl<B: Gpu> Rig<B> {
         let (record, off_tokens) = self.upload(segment, &tokens);
         let segments = [segment];
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims: record.dims(),
@@ -436,7 +440,7 @@ fn mtp_block_on<D: TestDevice>() {
                     // Its outcome: the block follows the accepted rows, and the
                     // hidden state of the last is the one the next chain starts
                     // from.
-                    rig.commit(WINDOW as u32);
+                    rig.commit(n as u32, WINDOW as u32);
                 }
                 let want = &wanted[round];
                 let got = rig.chain(pos0 as u32, token, &greedy);

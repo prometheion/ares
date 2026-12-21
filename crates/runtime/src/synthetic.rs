@@ -156,6 +156,9 @@ pub struct SyntheticConfig {
     /// While set, the model's drafters cannot draft ([`Model::drafters_paused`]), as a
     /// real model's MTP block whose experts are lent to a prompt.
     pub mtp_paused: Arc<std::sync::atomic::AtomicBool>,
+    /// The branch state slots the model says its steps hold for draft trees
+    /// ([`Model::tree_branch_slots`]). `None`: what the rows of a step allow.
+    pub tree_slots: Option<u32>,
     pub seed: u64,
 }
 
@@ -195,6 +198,7 @@ impl SyntheticConfig {
             mtp_accuracy: Vec::new(),
             mtp_probability: None,
             mtp_paused: Arc::default(),
+            tree_slots: None,
             seed: 0x5eed,
         }
     }
@@ -727,6 +731,10 @@ impl Model for SyntheticModel {
     /// may verify drafts.
     fn draft_rows(&self) -> u32 {
         self.config.max_rows
+    }
+
+    fn tree_branch_slots(&self) -> u32 {
+        self.config.tree_slots.unwrap_or_else(|| crate::model::branch_slots_for(self.draft_rows()))
     }
 
     fn drafters(&self) -> Vec<crate::Drafter> {

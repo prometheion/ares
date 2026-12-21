@@ -199,6 +199,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 self.w.at(r.ssm_a),
                 self.state.ptr(),
                 self.f.slot_bytes,
+                env.trees.iter().any(|&tree| tree),
             )
         }
     }
@@ -316,6 +317,9 @@ impl<B: MixtureGpu> Ops for Part<B> {
         let rows = env.record.dims().n_rows;
         // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.
         unsafe {
+            if env.trees.iter().any(|t| *t) {
+                self.group()?.save_tree_kv(env.stream, &layer, k, v, rows)?;
+            }
             self.group()?.append(
                 &kernels,
                 env.stream,

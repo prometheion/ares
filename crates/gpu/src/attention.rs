@@ -177,6 +177,18 @@ pub trait Planner<B: Gpu>: Sized {
         ranges: &[Range<u32>],
         swap: Option<(u32, u32)>,
     );
+    /// A row of a draft tree that must have the bits it has alone in a step:
+    /// planned like [`Planner::window`] for one row with `ranges` of cells and
+    /// an optional swapped tile (`swap`).
+    fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    );
     /// Consecutive rows of a sliding-window layer: each sees its newest `window` cells up to its
     /// own position. A backend that can batch rows in the prompt kernel does; one that cannot
     /// plans them as sparse rows.

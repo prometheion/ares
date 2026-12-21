@@ -508,6 +508,24 @@ pub struct ModelDrafts {
     pub tokens: u32,
 }
 
+/// One node of a drafter's best-first draft tree, in the order of
+/// [`DeviceModel::model_drafts`]'s places: its token, its parent node in the
+/// window (`-1` for a child of the newest token, `-2` for an unused place),
+/// its depth and the chance of its path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftTreeNode {
+    pub token: u32,
+    pub parent: i32,
+    pub depth: u32,
+    pub chance: f32,
+}
+
+impl Default for DraftTreeNode {
+    fn default() -> Self {
+        Self { token: 0, parent: -2, depth: 0, chance: 0.0 }
+    }
+}
+
 /// How a device part ran the pieces of its steps as CUDA graphs, counted since it was made
 /// ([`DeviceModel::graph_counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -629,6 +647,12 @@ pub trait DeviceModel<B: Gpu = Cuda>: Send {
     /// NaN, and its draft is not a draft whatever the device holds there.
     /// Asked after the step has ended.
     fn model_draft_probs(&mut self, _out: &mut Vec<f32>) {}
+
+    /// The best-first tree of the part's model drafters for the step that ran
+    /// last, one node per place in the order of [`DeviceModel::model_drafts`]
+    /// (a place without a tree node has the default, parent `-2`). Asked after
+    /// the step has ended.
+    fn model_draft_tree(&mut self, _out: &mut Vec<DraftTreeNode>) {}
 
     /// The rows of the step that ran last whose results are not what each row
     /// would give alone, appended to `out` in any order. Only rows of a window
@@ -839,6 +863,13 @@ pub trait Model: Send + Sync + 'static {
     /// ones, so it bounds them.
     fn draft_rows(&self) -> u32;
 
+    /// The branch state slots a draft tree of a window can save: the most
+    /// branching nodes a forest of all the step's windows, whose rows are at
+    /// most `draft_rows`, can have.
+    fn tree_branch_slots(&self) -> u32 {
+        branch_slots_for(self.draft_rows())
+    }
+
     /// How a request's tokens are picked where the request does not say: the
     /// sampling settings that suit a model are the model's.
     fn sampling(&self) -> SampleParams {
@@ -852,6 +883,20 @@ pub trait Model: Send + Sync + 'static {
     /// row deep in a long context is known to cost more than one at its start.
     fn attention_span(&self) -> u32 {
         u32::MAX
+    }
+
+    /// The longest sequence (in cells) in which a draft tree can be verified:
+    /// a model whose sparse attention selects cells past a dense limit verifies
+    /// chains there, not trees. `None`: a tree can be verified anywhere.
+    fn attention_tree_rows(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the model's drafters offer best-first draft trees and the
+    /// runtime verifies them. False makes every drafter offer its chain, for
+    /// alternating measurements; a model then keeps no tree memory either.
+    fn draft_trees(&self) -> bool {
+        true
     }
 
     /// The drafters the model runs on its devices, none by default. The
@@ -980,6 +1025,14 @@ pub trait Model: Send + Sync + 'static {
         let _ = (slot, position, tokens);
     }
 
+    /// The drafted nodes of a round's draft tree, each as `(token before it
+    /// on its path, its token, its path chance)`: told before the step that
+    /// verifies them is handed to the devices, so that a model with an expert
+    /// store can read their likely experts ahead while that step runs.
+    fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        let _ = nodes;
+    }
+
     /// The steps that measure what a step costs begin (`true`) or have ended
     /// (`false`): the conductor's warm-up, or [`crate::Runtime::measure_prices`]
     /// before the first request. They read a made-up text, token 0 at every
@@ -1036,6 +1089,13 @@ impl Backend for Vulkan {
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
         model.open_vulkan(cx)
     }
+}
+
+/// The branch state slots of a step whose draft trees have at most `rows` rows: the most
+/// branching nodes they can have, up to what the step words number
+/// ([`MAX_TREE_BRANCH_SLOTS`](crate::MAX_TREE_BRANCH_SLOTS)).
+pub(crate) fn branch_slots_for(rows: u32) -> u32 {
+    if rows <= 1 { 0 } else { ((rows - 1) / 2).min(crate::MAX_TREE_BRANCH_SLOTS) }
 }
 
 #[cfg(test)]

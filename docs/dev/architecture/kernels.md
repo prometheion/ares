@@ -575,7 +575,7 @@ norm's gate.
 | `embed_gather` | the embedding rows, all 28 types |
 | `head_norm` | norms per head |
 | `conv_window`, `conv_commit` | causal convolution with its window of earlier rows |
-| `delta_window`, `delta_commit` | gated delta rule: a window that reads the state, a commit that writes the accepted prefix |
+| `delta_window`, `delta_commit` | gated delta rule: a window that reads the state, a commit that writes the accepted prefix. A step with a draft-tree segment runs `delta_tree` in place of the window (the same rows, plus the tree walk): the walk costs registers (213 and 198 against 167 and 168 on sm_89), which would cost every other step blocks per SM |
 | `gated_norm_quant`, `swiglu_quant` (and `_f16`) | gated output norm and SwiGLU fused with the quantization of the next product's activations |
 | `rope_table`, `attn_prep` | rotary table and the preparation of queries and keys |
 

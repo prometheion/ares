@@ -86,8 +86,8 @@ pub struct Session<A: DenseArchitecture> {
     entries_sent: Vec<u32>,
     /// The outcome of the last step's draft windows, for the next record.
     commits: Vec<Commit>,
-    /// The draft windows of the last step: first row, rows, slot.
-    windows: Vec<(u32, u32, u32)>,
+    /// The draft windows of the last step: first row, rows, slot, first cell.
+    windows: Vec<(u32, u32, u32, u32)>,
     last: StepTime,
     /// The LoRA scales the session's steps use (the adapters' initial scales).
     lora_scales: Vec<f32>,
@@ -249,7 +249,7 @@ impl<A: DenseArchitecture> Session<A> {
                     self.entries_sent[slot] = need;
                 }
                 if !part.direct {
-                    self.windows.push((row0, n, part.slot));
+                    self.windows.push((row0, n, part.slot, part.position));
                 }
                 row0 += n;
             }
@@ -329,8 +329,16 @@ impl<A: DenseArchitecture> Session<A> {
                 self.windows.len()
             )));
         }
-        for ((row0, rows, slot), accepted) in self.windows.drain(..).zip(accepted) {
-            self.commits.push(Commit { row0, rows, slot, accepted: *accepted });
+        for ((row0, rows, slot, position), accepted) in self.windows.drain(..).zip(accepted) {
+            self.commits.push(Commit {
+                row0,
+                rows,
+                slot,
+                accepted: *accepted,
+                position,
+                tree: false,
+                path: Vec::new(),
+            });
         }
         Ok(())
     }

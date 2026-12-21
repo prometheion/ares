@@ -329,9 +329,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
+        trees: bool,
+        pages: DevicePtr,
     ) -> Result<(), ModelError> {
         let Some(ix) = &self.indexer else { return Ok(()) };
-        for at in self.attention_at.iter().flatten() {
+        for (block, at) in self.attention_at.iter().enumerate() {
+            let Some(at) = at else { continue };
             let Some(index) = at.index else { continue };
             let plan = self
                 .plans
@@ -340,8 +343,40 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     *group == 0 && !*ring && *heads == at.geo.kv_heads && *window == at.kv.window
                 })
                 .ok_or_else(|| invalid("the last step had no plan"))?;
+            let raw = ix.kept(index.kept_raw)?;
+            let carry = self.carry_of(&index);
             // SAFETY: the caller's.
             unsafe {
+                if trees
+                    && let Some(ixw) = self.w.blocks.get(block).and_then(|b| match &b.mixer {
+                        crate::pipeline::weights::MixerW::Attention(a) => a.indexer.as_ref(),
+                        _ => None,
+                    })
+                {
+                    let launch = StepDims {
+                        n_rows: 1,
+                        n_segs: dims.n_segs,
+                        max_seg_rows: dims.max_seg_rows.max(1),
+                        n_out: 0,
+                    };
+                    let scratch = self.at(self.s.raw);
+                    let keys = Keys { table: ix.key_table(), pool: pages.offset(index.key_pool) };
+                    ix.indexer.window::<B>(
+                        &ix.kernels,
+                        stream,
+                        step,
+                        launch,
+                        self.eps,
+                        plan.4.rows(),
+                        scratch,
+                        raw,
+                        (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
+                        self.at(self.s.rope),
+                        scratch,
+                        carry,
+                        keys,
+                    )?;
+                }
                 ix.indexer.commit::<B>(
                     &ix.kernels,
                     stream,
@@ -349,9 +384,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     dims,
                     CommitSet::Deferred,
                     plan.4.rows(),
-                    ix.kept(index.kept_raw)?,
+                    raw,
                     self.at(self.s.rope),
-                    self.carry_of(&index),
+                    carry,
                 )?;
             }
         }

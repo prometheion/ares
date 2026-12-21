@@ -199,6 +199,7 @@ struct DeviceResult {
     paused: bool,
     drafts: Vec<u32>,
     draft_probs: Vec<f32>,
+    draft_tree: Vec<crate::DraftTreeNode>,
     draft_ms: f64,
     inexact: Vec<u32>,
     /// The sequences a check of the model found wrong in the step.
@@ -621,6 +622,7 @@ impl<B: Backend> Executor for GpuExecutor<B> {
         out.scores.clear();
         out.drafts.clear();
         out.draft_probs.clear();
+        out.draft_tree.clear();
         out.draft_ms = 0.0;
         out.inexact.clear();
         out.faults.clear();
@@ -667,6 +669,7 @@ impl<B: Backend> Executor for GpuExecutor<B> {
             }
             if !result.drafts.is_empty() {
                 out.draft_probs.extend_from_slice(&result.draft_probs);
+                out.draft_tree.extend_from_slice(&result.draft_tree);
                 out.drafts.extend_from_slice(&result.drafts);
             }
             out.draft_ms += result.draft_ms;
@@ -883,6 +886,7 @@ struct Worker<B: Backend> {
     scores: Vec<f32>,
     drafts: Vec<u32>,
     draft_probs: Vec<f32>,
+    draft_tree: Vec<crate::DraftTreeNode>,
     draft_ms: f64,
     inexact: Vec<u32>,
     faults: Vec<SequenceFault>,
@@ -993,6 +997,7 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
                             std::mem::swap(&mut result.scores, &mut worker.scores);
                             std::mem::swap(&mut result.drafts, &mut worker.drafts);
                             std::mem::swap(&mut result.draft_probs, &mut worker.draft_probs);
+                            std::mem::swap(&mut result.draft_tree, &mut worker.draft_tree);
                             std::mem::swap(&mut result.inexact, &mut worker.inexact);
                             std::mem::swap(&mut result.faults, &mut worker.faults);
                             result.draft_ms = worker.draft_ms;
@@ -1200,6 +1205,7 @@ impl<B: Backend> Worker<B> {
             scores: Vec::new(),
             drafts: Vec::with_capacity(max_rows as usize),
             draft_probs: Vec::with_capacity(max_rows as usize),
+            draft_tree: Vec::with_capacity(max_rows as usize),
             draft_ms: 0.0,
             inexact: Vec::with_capacity(max_rows as usize),
             faults: Vec::new(),
@@ -1469,6 +1475,7 @@ impl<B: Backend> Worker<B> {
         self.logprobs.clear();
         self.scores.clear();
         self.drafts.clear();
+        self.draft_tree.clear();
         if scored {
             let at = self.scores_at();
             let bytes = &self.back[at..at + scores as usize * 4];
@@ -1502,6 +1509,8 @@ impl<B: Backend> Worker<B> {
         // draft, whatever the device holds in its place.
         self.draft_probs.clear();
         self.model.model_draft_probs(&mut self.draft_probs);
+        self.draft_tree.clear();
+        self.model.model_draft_tree(&mut self.draft_tree);
         if self.draft_probs.len() == self.drafts.len() {
             for (draft, p) in self.drafts.iter_mut().zip(&self.draft_probs) {
                 if p.is_nan() {
