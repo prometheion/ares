@@ -38,7 +38,7 @@ pub use ares_vulkan::HostGate;
 pub use attention::{AttentionKernels, ListedRow, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
 pub use experts::{ExpertKernels, ExpertRowKernels};
-pub use host::{FarTable, HostDevice, HostLock, HostPinned};
+pub use host::{FarTable, HostDevice, HostLock, HostPinned, driver_host_bytes_outside_rss};
 pub use indexer::IndexerKernels;
 pub use kernels::Kernels;
 pub use layers::LayerKernels;
@@ -166,6 +166,16 @@ impl Error {
         match self {
             Error::Cuda(e) => e.is_out_of_memory(),
             Error::Vulkan(e) => e.is_out_of_memory(),
+        }
+    }
+
+    /// Whether the device refused an allocation for want of room: lack of memory, or (Vulkan)
+    /// as many live allocations as the device allows. A caller that allocates in pieces takes
+    /// either as the limit of what it can hold (#438).
+    pub fn is_no_room(&self) -> bool {
+        match self {
+            Error::Cuda(e) => e.is_out_of_memory(),
+            Error::Vulkan(e) => e.is_out_of_memory() || e.is_too_many_objects(),
         }
     }
 }
@@ -454,4 +464,31 @@ pub trait PinnedBuffer<B: Gpu>:
     fn new(device: &B::Device, len: usize) -> Result<Self>;
     fn as_ptr(&self) -> *const u8;
     fn as_mut_ptr(&mut self) -> *mut u8;
+}
+
+#[cfg(test)]
+mod no_room_tests {
+    use super::Error;
+
+    fn vulkan(code: i32) -> Error {
+        Error::Vulkan(ares_vulkan::Error::Vulkan {
+            call: "vkAllocateMemory",
+            code,
+            name: String::new(),
+        })
+    }
+
+    /// #438: a caller that allocates in pieces takes the device's count of live allocations
+    /// (`VK_ERROR_TOO_MANY_OBJECTS`, -10) as the limit of what it can hold, as lack of memory
+    /// (-1 host, -2 device); any other code is a failure.
+    #[test]
+    fn too_many_allocations_is_no_room_and_no_lack_of_memory() {
+        for code in [-1, -2] {
+            assert!(vulkan(code).is_out_of_memory() && vulkan(code).is_no_room(), "{code}");
+        }
+        let many = vulkan(-10);
+        assert!(!many.is_out_of_memory(), "it is not a lack of memory");
+        assert!(many.is_no_room());
+        assert!(!vulkan(-4).is_no_room(), "a lost device is a failure");
+    }
 }

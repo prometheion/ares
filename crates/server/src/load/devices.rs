@@ -48,6 +48,15 @@ impl Opened {
         }
     }
 
+    /// Whether the device takes host pages where they lie: a CUDA device always, a Vulkan
+    /// device by its driver ([`ares_vulkan::Device::imports_host_pages`], #438).
+    pub(crate) fn imports_host_pages(&self) -> bool {
+        match self {
+            Opened::Cuda(_) => true,
+            Opened::Vulkan(device, _) => device.imports_host_pages(),
+        }
+    }
+
     /// Its memory free and in total now.
     pub(crate) fn mem_info(&self) -> Result<MemInfo, ares_gpu::Error> {
         Ok(match self {
@@ -233,6 +242,49 @@ mod driver_id {
     pub(super) const MESA_TURNIP: i32 = 18;
     pub(super) const MESA_DOZEN: i32 = 23;
     pub(super) const MESA_NVK: i32 = 24;
+}
+
+/// The name of a driver by its `VkDriverId`, for the log; the number where this does not know it.
+fn driver_name(id: i32) -> String {
+    use driver_id::*;
+    match id {
+        AMD_PROPRIETARY => "AMD's proprietary driver".to_owned(),
+        AMD_OPEN_SOURCE => "AMDVLK".to_owned(),
+        MESA_RADV => "RADV".to_owned(),
+        NVIDIA_PROPRIETARY => "NVIDIA's driver".to_owned(),
+        INTEL_PROPRIETARY_WINDOWS => "Intel's driver".to_owned(),
+        INTEL_OPEN_SOURCE_MESA => "Mesa ANV".to_owned(),
+        QUALCOMM_PROPRIETARY => "Qualcomm's driver".to_owned(),
+        MOLTENVK => "MoltenVK".to_owned(),
+        MESA_TURNIP => "Turnip".to_owned(),
+        MESA_DOZEN => "Dozen".to_owned(),
+        MESA_NVK => "NVK".to_owned(),
+        other => format!("driver {other}"),
+    }
+}
+
+/// The log's line of how a Vulkan device takes memory that the host uses too (#438): the host's
+/// own pages imported in place, or only memory the driver allocates, with the rule's reason, and
+/// the driver's limit on allocations where it is one a long context could reach (the pieces of
+/// the tier and of the far pool are an allocation each).
+fn host_rule_line(rule: ares_vulkan::HostRule, driver: i32, max_allocations: u32) -> String {
+    match rule {
+        ares_vulkan::HostRule::Import => "host pages imported in place (the tier of experts and \
+             K and V beyond VRAM are the process's own pages)"
+            .to_owned(),
+        ares_vulkan::HostRule::Allocate(_) => {
+            let limit = if max_allocations < 65536 {
+                format!(", at most {max_allocations} allocations")
+            } else {
+                String::new()
+            };
+            format!(
+                "the driver's own memory, in pieces, for the tier of experts and K and V beyond \
+                 VRAM ({}): {rule}{limit}",
+                driver_name(driver)
+            )
+        }
+    }
 }
 
 /// llama.cpp's rank of a driver among two that expose one GPU of the vendor `vendor_id`: the
@@ -946,6 +998,11 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
         if let Some(report) = reports.get(device.info().ordinal as usize) {
             tracing::info!("device {}: {}", device.info().ordinal, kernel_widths(report));
         }
+        tracing::info!(
+            "device {}: host memory: {}",
+            device.info().ordinal,
+            host_rule_line(device.host_rule(), device.info().driver_id, device.max_allocations())
+        );
         let info = device.info();
         let facts = DeviceInfo {
             ordinal: info.ordinal,
@@ -1523,6 +1580,50 @@ mod tests {
              them on every GPU, and the matrix units exist only from RDNA3 on; this GPU is \
              RDNA2 (4 shapes reported); device faults reported (VK_EXT_device_fault)"
         );
+    }
+
+    /// The log's line of how a device takes host memory: AMD's driver by name and reason, the
+    /// test switch on an NVIDIA card, and imports where the driver takes them.
+    #[test]
+    fn the_host_memory_line_names_the_driver_and_why() {
+        use ares_vulkan::{AllocateWhy, HostRule};
+        assert_eq!(
+            host_rule_line(
+                HostRule::Allocate(AllocateWhy::AmdDriver(3)),
+                driver_id::MESA_RADV,
+                u32::MAX
+            ),
+            "the driver's own memory, in pieces, for the tier of experts and K and V beyond VRAM \
+             (RADV): AMD's driver (driver id 3) faults imported host pages in again at every \
+             submission"
+        );
+        assert_eq!(
+            host_rule_line(
+                HostRule::Allocate(AllocateWhy::TestSwitch),
+                driver_id::NVIDIA_PROPRIETARY,
+                u32::MAX
+            ),
+            "the driver's own memory, in pieces, for the tier of experts and K and V beyond VRAM \
+             (NVIDIA's driver): ARES_TEST_VULKAN_HOST_PAGES=allocated"
+        );
+        assert_eq!(
+            host_rule_line(HostRule::Import, driver_id::NVIDIA_PROPRIETARY, u32::MAX),
+            "host pages imported in place (the tier of experts and K and V beyond VRAM are the \
+             process's own pages)"
+        );
+        // A small limit on allocations is said; the usual one (4 billion) is not.
+        assert!(
+            host_rule_line(
+                HostRule::Allocate(AllocateWhy::AmdDriver(2)),
+                driver_id::AMD_OPEN_SOURCE,
+                4096
+            )
+            .ends_with(
+                "(AMDVLK): AMD's driver (driver id 2) faults imported host pages in again \
+                        at every submission, at most 4096 allocations"
+            )
+        );
+        assert_eq!(driver_name(1234), "driver 1234");
     }
 
     #[test]

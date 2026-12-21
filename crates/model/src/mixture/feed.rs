@@ -73,6 +73,27 @@ pub(super) fn expert_map(
     Ok(map)
 }
 
+/// One tier of experts in RAM serves every device of a model, and the pieces of it that a device
+/// takes no host pages in (AMD's Vulkan drivers) are memory its driver allocated, which the
+/// other devices cannot read (#438): a mixture over several devices is refused by name where any
+/// of them takes no host pages, whatever its tier holds, as every mixture has one. (The load
+/// takes one device by itself where it was left to choose; here it was asked for. Where the
+/// devices take host pages the pieces lie in the process's own pages, and each device imports
+/// them.)
+pub(super) fn one_tier_reachable(hosts: &[ares_gpu::HostDevice]) -> Result<(), Error> {
+    match hosts.iter().find(|host| hosts.len() > 1 && !host.imports_host_pages()) {
+        Some(refusing) => Err(Error::invalid(format!(
+            "a RAM tier of experts over {} devices is not built where a device takes no host \
+             pages: {} takes only memory its driver allocates, which the other devices cannot \
+             read (#438); run the model on one device (--split single, or --devices with one \
+             device) or on devices that take host pages",
+            hosts.len(),
+            refusing.name()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The reader of the model's parts and, behind them, of the parts of the
 /// file of its MTP block.
 pub(super) fn reader(gguf: &Gguf, mtp: Option<&Gguf>) -> Result<Reader, Error> {

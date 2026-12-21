@@ -26,7 +26,8 @@ use ares_quant::kvhead::OUTPUT_TOLERANCE;
 use ares_quant::{KvFormat, KvHead, KvPolicy, encode_row, encode_tile};
 use ares_vulkan::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    DevicePtr, FAR_ENTRY, FarTable, HostRegistration, PlanConfig, Planner, Stream, test_devices,
+    DevicePtr, FAR_ENTRY, FarTable, HostFill, HostRegistration, PinnedBuffer, PlanConfig, Planner,
+    Stream, test_devices,
 };
 
 const TILE: usize = 128;
@@ -410,12 +411,48 @@ impl Pools {
     }
 }
 
+/// One piece of the far pool: the host's own pages imported into the device, or, where the
+/// device takes no host pages (AMD's drivers, or `ARES_TEST_VULKAN_HOST_PAGES=allocated`,
+/// #438), memory the driver allocated.
+enum FarMemory {
+    Imported { ptr: *mut u8, layout: std::alloc::Layout, lock: Option<HostRegistration> },
+    Allocated(PinnedBuffer),
+}
+
+/// A far piece of `len` bytes and the kernels' address of it: `HostRegistration::mapped` where
+/// the device imports, the driver's zeroed memory where it does not.
+fn far_piece(device: &Device, len: usize) -> (FarMemory, DevicePtr) {
+    if device.imports_host_pages() {
+        let layout = std::alloc::Layout::from_size_align(len, 4096).unwrap();
+        // SAFETY: the layout is not empty; the memory is freed in `FarHost::drop`, after its
+        // import.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null());
+        // SAFETY: the range is whole pages that stay allocated until the import is dropped.
+        let (lock, at) = unsafe { HostRegistration::mapped(device, ptr, len).unwrap() };
+        (FarMemory::Imported { ptr, layout, lock: Some(lock) }, at)
+    } else {
+        let buffer = PinnedBuffer::allocated(device, len, HostFill::Zero).unwrap();
+        let at = buffer.device_ptr(device).unwrap();
+        (FarMemory::Allocated(buffer), at)
+    }
+}
+
+impl FarMemory {
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            FarMemory::Imported { ptr, .. } => *ptr,
+            FarMemory::Allocated(buffer) => buffer.as_ptr(),
+        }
+    }
+}
+
 /// The far pool of a layer as the engine keeps it (`ares_model`'s `blocks/far.rs`): host
-/// memory locked in pieces, each an import at an address of its own (here also apart on the
-/// host), which the kernels find through a [`FarTable`].
+/// memory locked in pieces, each at an address of its own for the device (an import, or the
+/// driver's memory, [`far_piece`]), which the kernels find through a [`FarTable`].
 struct FarHost {
-    /// Each piece's memory, its layout and its import.
-    pieces: Vec<(*mut u8, std::alloc::Layout, Option<HostRegistration>)>,
+    /// Each piece's memory.
+    pieces: Vec<FarMemory>,
     table: FarTable,
     piece_slots: u32,
     entry: usize,
@@ -432,14 +469,9 @@ impl FarHost {
         let mut pieces = Vec::new();
         for piece in 0..n {
             let len = (piece_slots as usize * entry).next_multiple_of(4096);
-            let layout = std::alloc::Layout::from_size_align(len, 4096).unwrap();
-            // SAFETY: the layout is not empty; the memory is freed in `drop`, after its import.
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            assert!(!ptr.is_null());
-            // SAFETY: the range is whole pages that stay allocated until the import is dropped.
-            let (lock, at) = unsafe { HostRegistration::mapped(device, ptr, len).unwrap() };
+            let (memory, at) = far_piece(device, len);
             table.set(0, piece, Some(at)).unwrap();
-            pieces.push((ptr, layout, Some(lock)));
+            pieces.push(memory);
         }
         table.publish().unwrap();
         Self { pieces, table, piece_slots, entry, stage: None }
@@ -447,7 +479,7 @@ impl FarHost {
 
     /// The bytes of far slot `slot`, once the stream that wrote them has finished.
     fn slot(&self, slot: u32) -> &[u8] {
-        let (ptr, _, _) = self.pieces[(slot / self.piece_slots) as usize];
+        let ptr = self.pieces[(slot / self.piece_slots) as usize].as_ptr();
         let at = (slot % self.piece_slots) as usize * self.entry;
         // SAFETY: the slot lies inside its piece, which lives as long as `self`.
         unsafe { std::slice::from_raw_parts(ptr.add(at), self.entry) }
@@ -456,10 +488,12 @@ impl FarHost {
 
 impl Drop for FarHost {
     fn drop(&mut self) {
-        for (ptr, layout, lock) in &mut self.pieces {
-            drop(lock.take());
-            // SAFETY: allocated with this layout in `new`; its import is gone.
-            unsafe { std::alloc::dealloc(*ptr, *layout) };
+        for piece in &mut self.pieces {
+            if let FarMemory::Imported { ptr, layout, lock } = piece {
+                drop(lock.take());
+                // SAFETY: allocated with this layout in `far_piece`; its import is gone.
+                unsafe { std::alloc::dealloc(*ptr, *layout) };
+            }
         }
     }
 }

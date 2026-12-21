@@ -30,7 +30,8 @@
 //!   (`VK_EXT_external_memory_host`) and exchange data through them. Needs
 //!   nothing but that extension and shared timeline semaphores
 //!   (`VK_KHR_external_semaphore_fd`), which every desktop driver of the last
-//!   years has.
+//!   years has. A device that takes no host pages ([`Device::host_rule`]: AMD's drivers,
+//!   #438) leaves the route out, and the mesh falls to the next.
 //! - [`Route::Staged`]: each device has its own host-visible buffer and the
 //!   **host** copies between them, waiting for the devices inside every sum.
 //!   Works everywhere; it is the safety net, not a route to run a model on.
@@ -543,6 +544,16 @@ impl Mesh {
         };
         if count == 1 {
             return Ok(mesh);
+        }
+        // The host route imports the ring's pages into every device; one that takes no host
+        // pages (AMD's drivers, #438) leaves it out, whoever asks for the route.
+        if route == Route::Host
+            && let Some(refuses) = devices.iter().find(|d| !d.imports_host_pages())
+        {
+            return Err(Error::Unsupported {
+                device: refuses.info().name.clone(),
+                reason: format!("it takes no host pages in place: {}", refuses.host_rule()),
+            });
         }
         match route {
             Route::Staged => {

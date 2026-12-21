@@ -218,6 +218,22 @@ that is not enough, it still places the buffer in system memory, and the log say
 
 </details>
 
+AMD's Vulkan drivers (RADV, AMDVLK and AMD's own) cannot read the engine's host memory in place:
+every submission would make amdgpu look up each page of it again, and a step with the RAM tier
+imported took 24 s on an RX 9070 XT. Ares tells these drivers apart by their id and gives the
+RAM tier of experts and the K and V beyond the card's memory memory that the driver allocates
+instead (the log has a line `device N: host memory: the driver's own memory, in pieces` for
+each card that does). `--ram` is the same
+limit, the tier still grows and shrinks with the machine, and loading is as fast. The memory is
+expected not to be part of the process's resident memory then, so `top` may show less than `--ram`
+for the process.
+Reads into the tier go through a buffer for it, which costs a copy that the log names once. A
+mixture (every model with experts, as the Qwen4 35B-A3B) keeps a RAM tier, and the cards cannot
+read each other's driver memory, so on AMD's drivers it runs on one card: with no `--split` and no
+`--devices` the load takes the main card by itself and says so in the log; `--split single` or
+`--devices` with one card ask for it, and `--devices` with several cards, or a split over them,
+are refused at the load by name.
+
 A Vulkan driver names the largest buffer it makes (`maxBufferSize`: 4 GiB on AMD's RADV and
 Intel's ANV). The engine keeps every buffer under it: the weights, the K and V, and a mixture's
 expert slots, which then lie in several buffers (the log says how many). A context whose K and V

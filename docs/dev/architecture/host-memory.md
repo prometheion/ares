@@ -232,6 +232,19 @@ more of a host heap than its budget fails as `ares_vulkan::Error::HeapFull`, whi
 not as a lost device; a device-local heap past its budget (VRAM another program took) keeps the
 plain code. CUDA has no such heap and no cap.
 
+**Where a device takes no host pages** (AMD's Vulkan drivers, #438) the tier's pieces and the far
+pool's pieces are memory the driver allocates, one allocation each, not pages of the engine's
+reserved range ([`vulkan.md`](vulkan.md), "Host memory"). The books and the limit are the same: a
+piece is booked in `PinnedRam` before it is allocated (a refusal by the limit makes no
+allocation), the host-heap cap counts the same bytes, and a piece the driver has no room for is
+no room as a limit is (`StoreError::NoRoom`; for the far pool `ContextShort`). The memory is
+freed when the piece is given up, through the gate. It is expected to lie outside the process's
+resident set on these drivers (amdgpu maps it `VM_PFNMAP`; the AMD tester of #345 shows it), so
+`PinnedRam` follows the machine with it added to the process's own (`Meminfo::own`), and `top`
+shows the process's resident memory smaller than the books by the tier and the far pool. On
+NVIDIA's driver, which counts it (twice) in the resident set, the books are the same and `top`
+shows more than the books ([the measurement](../experiments/vulkan-amd-host-memory.md)).
+
 An engine with a fixed limit (`PinnedRam::new`: tests and tools) holds what the limit allows.
 An engine that follows a `Machine` (`PinnedRam::following`: every engine of the server) has its
 allowances set look by look.

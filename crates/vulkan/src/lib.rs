@@ -51,7 +51,9 @@
 //!   device has one queue).
 //! - [`PinnedBuffer`], [`HostRegistration`] and `copy_from_host` / `copy_to_host`
 //!   take CUDA's calls, over imports of the host memory into every open device (the
-//!   `host` module); a pointer outside such memory is refused rather than copied through a
+//!   `host` module), except on AMD's drivers, which take no imported host pages and use
+//!   memory the driver allocates ([`Device::host_rule`], [`PinnedBuffer::allocated`], #438);
+//!   a pointer outside such memory is refused rather than copied through a
 //!   buffer of the driver. `StagingBuffer` with `copy_from_staging` / `copy_to_staging`
 //!   names the buffer on the host side. `fill` works on aligned 32-bit words.
 //! - `Function::launch` takes no block size or shared memory size (they are
@@ -137,10 +139,10 @@ pub use experts::{
 };
 pub use fault::{DeviceFault, FaultAddress, FaultReport, VendorFault};
 pub use gate::{Architecture, MatrixGate};
-pub use host::{HostRegistration, PinnedBuffer};
+pub use host::{HostRegistration, PinnedBuffer, reaches};
 pub use instance::{
-    check_cooperative_matrices, require_subgroup_size, with_processor_devices,
-    without_cooperative_matrices,
+    AllocateWhy, HostRule, check_cooperative_matrices, require_subgroup_size,
+    with_processor_devices, without_cooperative_matrices,
 };
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
@@ -150,7 +152,10 @@ pub use layers::{
     RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord, Wire,
     partial_wire_bytes,
 };
-pub use memory::{DeviceBuffer, DevicePtr, HostPages, ShareKind, SharedMemory, StagingBuffer};
+pub use memory::{
+    DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
+    host_bytes_outside_rss,
+};
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use placement::{

@@ -120,6 +120,12 @@ impl Error {
         )
     }
 
+    /// Whether Vulkan refused an allocation because the device has as many live as it allows
+    /// (`maxMemoryAllocationCount`), however much memory is left.
+    pub fn is_too_many_objects(&self) -> bool {
+        self.code() == Some(vk::Result::ERROR_TOO_MANY_OBJECTS.as_raw())
+    }
+
     /// Whether the device was lost (a crash or a reset). Nothing on it can be
     /// used afterwards.
     pub fn is_device_lost(&self) -> bool {
@@ -229,6 +235,13 @@ mod tests {
         let error =
             submission_error("vkQueueSubmit", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, &vram, None);
         assert!(error.is_out_of_memory(), "{error}");
+        // The count of live allocations is no lack of memory, and is told apart (#438).
+        let error = Error::vk("vkAllocateMemory", vk::Result::ERROR_TOO_MANY_OBJECTS);
+        assert!(error.is_too_many_objects() && !error.is_out_of_memory(), "{error}");
+        assert!(
+            !Error::vk("vkAllocateMemory", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                .is_too_many_objects()
+        );
         // Another failure is never put on a heap.
         let full = heaps(40 * GIB);
         let error =

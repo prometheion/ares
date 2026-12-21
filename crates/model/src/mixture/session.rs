@@ -39,8 +39,8 @@ use ares_runtime::expert_store::{
 
 use super::Error;
 use super::feed::{
-    Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, places, price_in_ram,
-    reader_block,
+    Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, one_tier_reachable, places,
+    price_in_ram, reader_block,
 };
 use super::flow::{FeedGuard, Flow, Routing, Turn, wide_layer};
 use super::misses::WideStats;
@@ -471,6 +471,8 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         // The tools' sessions keep no limit of page-locked memory beyond their ledger's
         // headroom, which holds the probe.
         let prices = price_in_ram::<B>(&devices, &layout, model.in_ram, model.serve, None)?;
+        let hosts: Vec<_> = devices.iter().map(|d| d.host()).collect();
+        one_tier_reachable(&hosts)?;
         let region = HostRegion::pinned(devices[0].host(), &mut pinned, plan.ram_bytes())?;
         // One core stays with the thread that drives the step.
         let cpu = (model.serve != ares_runtime::expert_store::Serve::Stream)
