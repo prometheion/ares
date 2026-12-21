@@ -146,7 +146,12 @@ the chat template's thinking off; the image counts 181 tokens of the prompt.
   | 4 | -3.232 | -3.257 | -0.025 | 0.049, 0.311 | 21 | -16.143 | -14.930 |
   | 5 | -3.443 | -3.243 | +0.201 | 0.032, 0.218 | 21 | -16.148 | -13.272 |
 
-  The test holds the mean change of a word to 0.15 nats, the largest to 1.0, the sums to 1.0, CUDA
+  Five more runs, on a machine under load 12 to 56: the sums apart -0.699 to +0.372, a word moves
+  0.029 to 0.056 on average and 0.181 to 0.574 at most, CUDA ranks 20 or 21 of the 21 words
+  first, and the swapped picture scores -13.2 to -15.6 (CUDA) and -16.1 (Vulkan); three runs of
+  the final bounds after them: apart -0.106, -0.217 and -0.287. Thirteen of thirteen pass.
+
+  The test holds the mean change of a word to 0.15 nats, the largest to 1.5, the sums to 1.5, CUDA
   to ranking four in five of the words first, and the real picture to scoring 6 nats above the
   swapped one on each backend (the measured 10.0 to 13.2; the word " red" goes from about -0.3 to
   -12 under the swapped picture). The bounds are three times the noise or more: CUDA's own two

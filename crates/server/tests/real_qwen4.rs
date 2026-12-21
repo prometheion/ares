@@ -832,11 +832,12 @@ fn distance(a: &Scored, b: &Scored) -> (f64, f64, f64) {
 ///   repeats bit for bit when every expert has a slot; on one card the text is the same in every
 ///   run in practice, and the score of it on CUDA is what moves, by the rounding.
 /// - The scores of the 21 words of "There is a red circle on the left side of the image and a
-///   blue square on the right side." were, on the RTX 4070: Vulkan -3.159, CUDA -3.337, -3.183 and
-///   -3.215 in three runs; a word's score moved by 0.03 to 0.05 on average and at most 0.27
-///   between Vulkan and CUDA, and by 0.04 and at most 0.24 between two runs of CUDA. The
-///   bounds are three or more times those: [`MEAN_SCORE_NATS`], [`LARGEST_SCORE_NATS`] and
-///   [`SUM_SCORE_NATS`], and CUDA ranks at least four of five words first as Vulkan wrote them.
+///   blue square on the right side." were, on the RTX 4070 in thirteen runs: Vulkan -2.96 to -3.44,
+///   CUDA -2.87 to -3.88; a word's score moved by 0.02 to 0.06 on average and at most 0.57
+///   between Vulkan and CUDA (the sums by 0.02 to 0.70), and by 0.04 and at most 0.24 between two
+///   runs of CUDA. The bounds are more than twice those: [`MEAN_SCORE_NATS`],
+///   [`LARGEST_SCORE_NATS`] and [`SUM_SCORE_NATS`], and CUDA ranks at least four of five words
+///   first as Vulkan wrote them (20 of 21 at the least).
 ///   A fault of the tower changes the rows both text models read, and moves the words that name
 ///   what the picture shows by many nats.
 /// - That the test can see it: the same words after the picture with the colours of its two
@@ -928,14 +929,14 @@ fn the_35b_scores_the_answer_to_a_picture_on_vulkan_as_on_cuda() {
 /// Tokens of Vulkan's answer that the picture test asks for (it ends at 21 or so).
 const ANSWER_TOKENS: u32 = 40;
 /// The mean change of the log-probability of a word between the backends that the picture test
-/// accepts: 0.03 to 0.05 were measured, and between two runs of CUDA alone 0.04.
+/// accepts: 0.02 to 0.06 were measured, and between two runs of CUDA alone 0.04.
 const MEAN_SCORE_NATS: f64 = 0.15;
-/// The largest change of a word's log-probability: 0.27 were measured, CUDA's own 0.24.
-const LARGEST_SCORE_NATS: f64 = 1.0;
-/// The change of the sum of the scores: 0.02 to 0.18 were measured.
-const SUM_SCORE_NATS: f64 = 1.0;
+/// The largest change of a word's log-probability: 0.57 at most was measured, CUDA's own 0.24.
+const LARGEST_SCORE_NATS: f64 = 1.5;
+/// The change of the sum of the scores: 0.70 at most was measured.
+const SUM_SCORE_NATS: f64 = 1.5;
 /// How far above the score after the picture with its shapes' colours swapped the score after the
-/// real picture is, on each backend, at least: 10.9 to 13.1 were measured.
+/// real picture is, on each backend, at least: 10.0 to 13.2 were measured.
 const PICTURE_NATS: f64 = 6.0;
 
 /// With its projector (`--mmproj`) the model reads an image in a chat on CUDA.
