@@ -146,7 +146,7 @@ fn a_comparison_of_two_runs_fails_for_a_wrong_context_on_the_served_model() {
     let path = dir.file("served.gguf", &Synth::new(Spec::served()).bytes());
     let (_, tokenizer) = common::opened(&path);
     let encode = |text: &str| tokenizer.encode(text, EncodeOptions::default());
-    let (mut pairs, mut passed) = (0, [0usize; 3]);
+    let (mut pairs, mut passed) = (0, [0usize; 4]);
     for (i, a) in TEXTS.iter().enumerate() {
         let right = encode(a);
         let tail = right[right.len() - 16..].to_vec();
@@ -164,12 +164,12 @@ fn a_comparison_of_two_runs_fails_for_a_wrong_context_on_the_served_model() {
             wrong.extend_from_slice(&tail);
             let got = greedy_picks(&path, &wrong, 16);
             pairs += 1;
-            for (k, limit) in [5e-2, 1e-1, 2e-1].into_iter().enumerate() {
+            for (k, limit) in [5e-2, 1e-1, 2e-1, 3e-1].into_iter().enumerate() {
                 passed[k] += usize::from(close(&got, &want, limit).is_ok());
             }
             assert!(close(&got, &want, 5e-2).is_err(), "text {i} against {j}: a wrong context");
         }
     }
-    eprintln!("RES {pairs} wrong-context pairs pass at 5e-2, 1e-1, 2e-1: {passed:?}");
-    assert_eq!(passed, [0, 0, 0], "no pair of {pairs} passes");
+    eprintln!("RES {pairs} wrong-context pairs pass at 5e-2, 1e-1, 2e-1, 3e-1: {passed:?}");
+    assert_eq!(passed, [0, 0, 0, 0], "no pair of {pairs} passes");
 }

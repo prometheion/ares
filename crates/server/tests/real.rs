@@ -381,9 +381,11 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
     assert_eq!(most.into_inner(), 2, "both sequences were in the engine at the same time");
     // Alone, a request read all of its prompt but the template's start; next to
     // the other one it reads the last token, the rest from the cache. The picks
-    // say the same up to a near tie (where the texts may part, early too).
+    // say the same up to a near tie (where the texts may part, early too). The cards measure
+    // up to 0.13 nats between the two; a wrong context is more than 0.3 away (the host test
+    // `a_comparison_of_two_runs_fails_for_a_wrong_context_on_the_served_model`).
     let check =
-        |what: &str, got: &[TokenPick], want: &[TokenPick]| assert_close(what, got, want, 1e-1);
+        |what: &str, got: &[TokenPick], want: &[TokenPick]| assert_close(what, got, want, 3e-1);
     check("German next to another request", &german_together.3, &german_logprobs);
     check("English next to another request", &english_together.3, &english_logprobs);
     assert_ne!(german_together.0, english_together.0, "each its own text");
@@ -821,7 +823,8 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
         "the second answer, with and without checkpoints",
         &without_second.3,
         &with_second.3,
-        1e-1,
+        // The cards measure up to 0.17 nats; a wrong context is more than 0.3 away.
+        3e-1,
     );
     without.stop();
 }

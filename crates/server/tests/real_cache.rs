@@ -122,7 +122,8 @@ fn assert_same(what: &str, got: &Said, want: &Said, real: bool) {
     // Measured up to 0.14 nats on the cards, run to run (a prompt of 4400 tokens
     // is prefilled in steps whose size depends on the timing, and fast products
     // round a step of another size differently); a wrong context fails at this
-    // limit for all of the 20 pairs of `qwen35_synthetic`'s host test.
+    // limit for all of the 20 pairs of `qwen35_synthetic`'s host test (also at 3e-1, the limit of
+    // the batching and RAM tests, which measure up to 0.17).
     assert_close(what, &got.picks, &want.picks, 2e-1);
 }
 
@@ -237,7 +238,7 @@ fn resumes_after_a_restart_and_after_eviction(
     // drive what the last one wrote when it stopped.
     let mut server = serve(&args(model, &with_cache), port(at));
     let stored = server.metric("cache_ssd_bytes");
-    assert!(stored >= u64::from(lines) * 8 / 128 * 4096, "{stored} bytes on the drive");
+    assert!(stored >= u64::from(lines) * 8 / 128 * 4096, "{stored} bytes on the drive: {log:#?}");
     eprintln!("{tag}: {} prompt tokens, {stored} bytes written at the stop", two.prompt_tokens);
     let began = Instant::now();
     let again = complete(&server, &name, &second, 12, real);
