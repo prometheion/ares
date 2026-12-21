@@ -110,7 +110,7 @@ pub use near::{ExpertNeighbours, NEAR_FORMAT, Near};
 pub(crate) use pool::worth_past;
 pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, Worth, divide};
 pub use profile::{ExpertProfile, Ignored, PROFILE_FORMAT, ProfileKey};
-pub use region::{HostRegion, Locker, PIECE, Released};
+pub use region::{HostRegion, Locked, Locker, PIECE, Released};
 pub use scratch::ScratchLoan;
 use tier::Tier;
 pub use tier::{Cut, Pool, cut_pools};
@@ -1096,12 +1096,24 @@ impl<D: SlotDevice> ExpertStore<D> {
         let StorePlan { config, n_experts, block, layers, vram, ram, transit, layout } = plan;
         let mut region = region;
         let needed = layout.len;
-        if region.len() < needed || !(region.ptr().as_ptr() as usize).is_multiple_of(block) {
+        // A piece with memory of its own (the driver's, #438) lies on a page of its own, so a
+        // read buffer is as aligned as its offset in the region says, for any block up to a page.
+        let aligned = if region.in_place() {
+            (region.ptr().as_ptr() as usize).is_multiple_of(block)
+        } else {
+            block <= 4096
+        };
+        if region.len() < needed || !aligned {
             return Err(StoreError::Plan(format!(
                 "the RAM region has {} bytes at {:p}; the tier and staging need {needed} aligned \
-                 to {block}",
+                 to {block}{}",
                 region.len(),
                 region.ptr(),
+                if region.in_place() {
+                    ""
+                } else {
+                    " (its pieces have memory of their own, which starts on a page)"
+                },
             )));
         }
         if let Some(missing) =
@@ -1735,10 +1747,10 @@ impl<D: SlotDevice> ExpertStore<D> {
         let g = &self.layers[layer];
         let pool = self.ram.pool_of[layer];
         let at = self.pieces.layout.slot_at(pool, self.ram.slot(layer, local)) + g.ram_bases[part];
-        debug_assert!(at < self.region.len());
-        // SAFETY: the offset is inside the region: the plan sized the pools
-        // and `new` checked the region against it.
-        unsafe { self.region.ptr().as_ptr().add(at) }
+        let len = ram_matrix_bytes(g.lens[part], self.block);
+        // The offset is inside the region: the plan sized the pools and `new` checked the
+        // region against it.
+        self.region.at(at, len)
     }
 
     /// Has every expert read from the file from now on looked at by `check` (its layer and

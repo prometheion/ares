@@ -27,7 +27,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, KeyFormat};
+use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::mixture::placement::layer_bounds;
@@ -250,7 +250,7 @@ impl Pipeline for MixtureLoad<'_> {
                 &devices,
                 &Options {
                     kv: asked.kv,
-                    keys: asked.keys,
+                    keys: plan::SERVED_KEYS,
                     logit_rows: asked.logit_rows(),
                     window_rows: asked.window_rows(),
                     max_slots: parallel,
@@ -498,8 +498,6 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
 /// What the operator asked for, read and checked before a device is touched.
 struct Asked {
     kv: (CacheFormat, CacheFormat),
-    /// The format of the indexer's pooled keys.
-    keys: KeyFormat,
     parallel: u32,
     /// The most rows of a sequence's window.
     window: u32,
@@ -531,7 +529,6 @@ impl Asked {
         promised: bool,
     ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
-        let keys = plan::served_keys(options.keys);
         if options.shares.is_some() && options.split != Some(SplitKind::Layer) {
             return Err(refuse(
                 "--shares does nothing for this model unless --split layer: two devices that \
@@ -637,18 +634,7 @@ impl Asked {
         }
         let prune = expert_prune(options, gguf, config)?;
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self {
-            kv,
-            keys,
-            parallel,
-            window,
-            mtp,
-            dflash,
-            drafter_bytes,
-            vocabulary,
-            prune,
-            projector,
-        })
+        Ok(Self { kv, parallel, window, mtp, dflash, drafter_bytes, vocabulary, prune, projector })
     }
 
     /// Whether a model drafter takes part.
@@ -717,6 +703,17 @@ impl Asked {
     }
 }
 
+/// Whether a load that was left to choose (no `--split`, no `--devices`) takes one device only:
+/// several are open and one takes no host pages (AMD's Vulkan drivers), so the model's RAM tier
+/// of experts, which every mixture has, would be refused over them (#438). A load that named its
+/// devices or its split keeps what it asked for, and is refused by name where that cannot be.
+fn one_device_for_ram_tier(options: &LoadOptions, takes_host_pages: &[bool]) -> bool {
+    options.split.is_none()
+        && options.devices.is_none()
+        && takes_host_pages.len() > 1
+        && takes_host_pages.contains(&false)
+}
+
 /// The devices of a load and how the model is spread over them.
 struct OnDevices {
     held: Vec<Held>,
@@ -771,6 +768,16 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         // fastest by the copy rate measured at load), which the dense parts go to first.
         held.truncate(1);
         tracing::info!("one device, as --split single asks: {}, the main device", held[0].name());
+    }
+    let takes: Vec<bool> = held.iter().map(|h| h.device.imports_host_pages()).collect();
+    if one_device_for_ram_tier(options, &takes) {
+        held.truncate(1);
+        tracing::info!(
+            "one device: {}, the main device. A device of the load takes no host pages, so the \
+             RAM tier of experts could not be shared between the devices (#438); --devices \
+             names the one to use",
+            held[0].name()
+        );
     }
     let (spread, why_split) = match options.split {
         Some(SplitKind::Tensor) => {
@@ -947,7 +954,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         ModelOptions {
             part: Options {
                 kv: asked.kv,
-                keys: asked.keys,
+                keys: plan::SERVED_KEYS,
                 max_rows,
                 own_rows: self.own_rows,
                 logit_rows: asked.logit_rows(),
@@ -1788,7 +1795,7 @@ pub(super) fn outlook(
     let window_rows = if drafter_bytes > 0 { MAX_ROWS } else { 0 };
     let base = Options {
         kv: options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8)),
-        keys: plan::served_keys(options.keys),
+        keys: plan::SERVED_KEYS,
         logit_rows: window_rows.max(parallel),
         window_rows,
         max_slots: parallel,
@@ -2022,7 +2029,7 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
         "plan: K in {}, V in {}, the indexer's pooled keys in {}; {}",
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
-        plan::key_format_name(asked.keys),
+        plan::key_format_name(plan::SERVED_KEYS),
         match (&asked.mtp, &asked.dflash) {
             (None, None) =>
                 "no speculation: the model drafts with its MTP block (--drafters mtp), \
@@ -2443,5 +2450,29 @@ impl SavedSpread {
                 worker_shares: Some(choice.worker_shares.clone()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #438: a load left to choose takes one device where several are open and one takes no host
+    /// pages (AMD's Vulkan drivers), as the RAM tier of a mixture cannot be shared with it. A
+    /// load that named a split or its devices keeps them, and is refused by name where they
+    /// cannot be had.
+    #[test]
+    fn a_load_left_to_choose_takes_one_device_where_one_takes_no_host_pages() {
+        let options = LoadOptions::new("m.gguf");
+        assert!(one_device_for_ram_tier(&options, &[true, false]));
+        assert!(one_device_for_ram_tier(&options, &[false, true]));
+        assert!(one_device_for_ram_tier(&options, &[false, false, false]));
+        assert!(!one_device_for_ram_tier(&options, &[true, true]), "both take host pages");
+        assert!(!one_device_for_ram_tier(&options, &[false]), "one device already");
+        assert!(!one_device_for_ram_tier(&options, &[]));
+        let split = LoadOptions { split: Some(SplitKind::Layer), ..options.clone() };
+        assert!(!one_device_for_ram_tier(&split, &[true, false]), "a split was asked for");
+        let devices = LoadOptions { devices: Some(vec![0, 1]), ..options };
+        assert!(!one_device_for_ram_tier(&devices, &[true, false]), "devices were named");
     }
 }

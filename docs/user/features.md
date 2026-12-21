@@ -12,7 +12,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
 | Weight types | all 28 GGUF types | all 28, in every tensor |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
-| The indexer's pooled keys | none (full attention) | `f32` or `f16` (`--keys`) |
+| The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
 | Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
 | MTP drafts | the block in the model file or in a file of its own | the same, also Strata's packing ([models.md](models.md#drafters)) |

@@ -1025,7 +1025,9 @@ fn setup(options: &LoadOptions) -> String {
         options.context,
         options.parallel,
         options.kv,
-        crate::plan::served_keys(options.keys),
+        // The mixture's served format: the switch from f32 made the verdicts of f32 loads
+        // stale, so they are measured again once (a dense load serves f32 and shares the key).
+        crate::plan::SERVED_KEYS,
         options.window,
         options.draft_vocabulary,
         if options.mtp_window { " mtp-window on" } else { "" },

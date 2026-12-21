@@ -122,6 +122,14 @@ impl<D: SlotDevice> ExpertStore<D> {
         if self.far.published[layer][expert as usize] {
             return Ok(true);
         }
+        // The kernels of CUDA read the experts at their host addresses, which a piece with
+        // memory of its own (the driver's, on a device that takes no host pages, #438) does
+        // not have in the region.
+        if !self.region.in_place() {
+            return Err(StoreError::Plan(
+                "experts read where they lie in RAM need the tier in place".into(),
+            ));
+        }
         let Some(local) = self.ram.sets[layer].slot(expert) else { return Ok(false) };
         if self.in_step && self.claimed_in_step(layer, expert) {
             return Ok(false);

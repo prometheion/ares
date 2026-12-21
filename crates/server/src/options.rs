@@ -9,7 +9,6 @@
 use std::path::PathBuf;
 
 use ares_api::Json;
-use ares_cuda::KeyFormat;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
@@ -553,14 +552,6 @@ pub const OPTIONS: &[Opt] = &[
         "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); both \
          models take every format. The formats from q7 on store a tile of 128 cells relative \
          to its mean and keep the first tile and the newest cells exact [default: q8]",
-    ),
-    Opt::model(
-        "--keys",
-        "<FORMAT>",
-        "Storage format of the pooled keys of a sparse attention's indexer (the qwen4 \
-         models): f32 or f16. f16 halves their VRAM and the time their scores take at depth \
-         and may swap two blocks whose scores are nearly equal; the dense pipeline keeps f32 \
-         [default: f32]",
     ),
     Opt::server(
         "--vram",
@@ -1201,6 +1192,26 @@ pub fn lookup(name: &str) -> Option<(&'static str, Kind)> {
     find(name).filter(|(opt, _)| opt.scope == Scope::Model).map(|(opt, kind)| (opt.flag, kind))
 }
 
+/// The name of the option `--keys`, removed: the indexer's pooled keys are always f16. A
+/// deliberate exception to "an unknown option is an error": a command line, an environment, a
+/// configuration file or a preset of the time the option existed still starts. It is neither
+/// listed nor parsed; each place that names it is noted, and the server logs one line for it.
+pub const RETIRED_KEYS: &str = "keys";
+
+thread_local! {
+    static IGNORED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that `place` (`--keys`, `ARES_KEYS`, `file.ini:3`) named the removed option.
+pub fn ignore_retired(place: impl Into<String>) {
+    IGNORED.with(|list| list.borrow_mut().push(place.into()));
+}
+
+/// The places noted since the last call, for the log.
+pub fn take_ignored() -> Vec<String> {
+    IGNORED.with(|list| std::mem::take(&mut *list.borrow_mut()))
+}
+
 /// The option a key of a file names (`context`). `unknown` says, for a key
 /// that is no option and no name of llama-server's, where the keys are
 /// listed.
@@ -1505,13 +1516,6 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 [k, v] => (*k, *v),
                 _ => return Err(invalid("--kv", value, expected)),
             });
-        }
-        "--keys" => {
-            let format = [KeyFormat::F32, KeyFormat::F16]
-                .into_iter()
-                .find(|f| plan::key_format_name(*f) == value)
-                .ok_or_else(|| invalid("--keys", value, "f32 or f16"))?;
-            load.keys = Some(format);
         }
         "--ram" => {
             let expected = "a size such as 16G or 512M";
