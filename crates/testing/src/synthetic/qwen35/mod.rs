@@ -63,6 +63,14 @@ pub struct Shape {
     /// stay deterministic; a test of the server gets text it can stop, stream
     /// and compare.
     pub printable_output: bool,
+    /// How much the attention blocks add to the residual stream: the scale of
+    /// `attn_output.weight`. At 1 an attention block averages the values of
+    /// many positions into a small contribution, and a model whose attention
+    /// is broken still answers nearly as the good one does; a larger gain
+    /// makes the answer depend on which positions the queries find. (A
+    /// sharper output head is no remedy: rounding noise in nats grows with
+    /// the head's gain as the signal does.)
+    pub attention_gain: f64,
     pub seed: u64,
 }
 
@@ -91,6 +99,7 @@ impl Default for Shape {
             byte_vocab: false,
             matrix_type: GgmlType::F32,
             printable_output: false,
+            attention_gain: 1.0,
             seed: 7,
         }
     }
@@ -118,7 +127,10 @@ impl Shape {
     /// qwen35 files are in K-quants. About 3 MiB: small enough to load in a
     /// test, and through the same weight kernels and log lines as a real model.
     /// The weights are unbiased, so its output depends on every block and on
-    /// the prompt.
+    /// the prompt, and its attention blocks add as much as the others (an
+    /// `attention_gain` of 6), so that a model with broken attention gives
+    /// answers that differ from the good one's by more than the rounding of
+    /// any device class.
     pub fn served() -> Self {
         Self {
             n_embd: 256,
@@ -133,6 +145,7 @@ impl Shape {
             state: 128,
             matrix_type: GgmlType::Q4_K,
             printable_output: false,
+            attention_gain: 6.0,
             ..Self::byte_vocab()
         }
     }
@@ -142,7 +155,7 @@ impl Shape {
     /// self-check use [`Shape::served`] instead: the head flattens the model's
     /// dependence on the prompt and on the blocks.
     pub fn served_printable() -> Self {
-        Self { printable_output: true, ..Self::served() }
+        Self { printable_output: true, attention_gain: 1.0, ..Self::served() }
     }
 
     pub fn is_attention(&self, layer: usize) -> bool {
@@ -165,8 +178,58 @@ impl Shape {
 pub struct Tensor {
     pub name: String,
     pub dims: Vec<u64>,
+    /// What the file's tensor decodes to. For a quantized type these are the
+    /// values of [`Tensor::bytes`] decoded, not the values drawn: quantizing
+    /// decoded values again does not give the same blocks back, so the file
+    /// writes `bytes` as they are. Change them through [`Tensor::set_values`].
     pub values: Vec<f32>,
     pub ty: GgmlType,
+    /// The tensor as the file stores it, when `ty` is not `F32`.
+    pub bytes: Vec<u8>,
+}
+
+impl Tensor {
+    /// A tensor of `ty` that holds `values` as the type stores them.
+    pub fn new(name: String, dims: Vec<u64>, ty: GgmlType, values: Vec<f32>) -> Self {
+        let mut tensor = Tensor { name, dims, values: Vec::new(), ty, bytes: Vec::new() };
+        tensor.set_values(values);
+        tensor
+    }
+
+    /// Replaces the tensor's values by `values` as its type stores them: they
+    /// are encoded once, and `values` and `bytes` hold the same tensor after.
+    pub fn set_values(&mut self, values: Vec<f32>) {
+        if self.ty == GgmlType::F32 {
+            self.values = values;
+            self.bytes.clear();
+            return;
+        }
+        let mut bytes = vec![0u8; self.ty.bytes_for(values.len() as u64).unwrap() as usize];
+        ares_quant::quantize(self.ty, &values, &mut bytes).unwrap();
+        let mut decoded = vec![0.0f32; values.len()];
+        ares_quant::dequantize(self.ty, &bytes, &mut decoded).unwrap();
+        self.values = decoded;
+        self.bytes = bytes;
+    }
+
+    /// Adds the tensor to a file. A test that wrote `values` or `ty` directly
+    /// gets a panic in a debug build when the stored bytes no longer decode to
+    /// the values.
+    fn add_to(&self, b: GgufBuilder) -> GgufBuilder {
+        if self.ty == GgmlType::F32 {
+            return b.tensor_f32(&self.name, &self.dims, &self.values);
+        }
+        debug_assert!(
+            {
+                let mut decoded = vec![0.0f32; self.values.len()];
+                ares_quant::dequantize(self.ty, &self.bytes, &mut decoded).is_ok()
+                    && decoded == self.values
+            },
+            "tensor {}: `values` changed without `set_values`",
+            self.name
+        );
+        b.tensor(&self.name, &self.dims, self.ty, self.bytes.clone())
+    }
 }
 
 /// A generated model.
@@ -211,19 +274,7 @@ impl Synthetic {
             let sigma = gain / (cols as f64).sqrt();
             let values: Vec<f32> =
                 (0..cols * rows).map(|_| (rng.normal() * sigma) as f32).collect();
-            let (ty, values) = if s.matrix_type != GgmlType::F32 {
-                // Store in `matrix_type` and keep what it decodes to, so that
-                // the independent reference reads the same weights as the file.
-                let mut bytes =
-                    vec![0u8; s.matrix_type.bytes_for(values.len() as u64).unwrap() as usize];
-                ares_quant::quantize(s.matrix_type, &values, &mut bytes).unwrap();
-                let mut decoded = vec![0.0f32; values.len()];
-                ares_quant::dequantize(s.matrix_type, &bytes, &mut decoded).unwrap();
-                (s.matrix_type, decoded)
-            } else {
-                (GgmlType::F32, values)
-            };
-            tensors.push(Tensor { name, dims: vec![cols as u64, rows as u64], values, ty });
+            tensors.push(Tensor::new(name, vec![cols as u64, rows as u64], s.matrix_type, values));
         };
         let vector = |rng: &mut Rng,
                       tensors: &mut Vec<Tensor>,
@@ -232,7 +283,7 @@ impl Synthetic {
                       f: &dyn Fn(&mut Rng) -> f64| {
             let n: u64 = dims.iter().product();
             let values: Vec<f32> = (0..n).map(|_| f(rng) as f32).collect();
-            tensors.push(Tensor { name, dims, values, ty: GgmlType::F32 });
+            tensors.push(Tensor::new(name, dims, GgmlType::F32, values));
         };
         let norm = |r: &mut Rng| 1.0 + 0.1 * r.normal();
 
@@ -262,7 +313,14 @@ impl Synthetic {
                 matrix(&mut rng, &mut tensors, p("attn_q.weight"), s.n_embd, q * 2, 1.5);
                 matrix(&mut rng, &mut tensors, p("attn_k.weight"), s.n_embd, kv, 1.5);
                 matrix(&mut rng, &mut tensors, p("attn_v.weight"), s.n_embd, kv, 1.0);
-                matrix(&mut rng, &mut tensors, p("attn_output.weight"), q, s.n_embd, 1.0);
+                matrix(
+                    &mut rng,
+                    &mut tensors,
+                    p("attn_output.weight"),
+                    q,
+                    s.n_embd,
+                    s.attention_gain,
+                );
                 vector(
                     &mut rng,
                     &mut tensors,
@@ -363,18 +421,12 @@ impl Synthetic {
                     _ => {}
                 }
             }
-            // Keep the generated values the decoded values of the stored
-            // types, as a file of them reads.
+            // Store the edited matrices in their types.
             for t in &mut tensors {
-                if t.ty == GgmlType::F32 {
-                    continue;
+                if t.ty != GgmlType::F32 {
+                    let values = std::mem::take(&mut t.values);
+                    t.set_values(values);
                 }
-                let count = t.values.len();
-                let mut bytes = vec![0u8; t.ty.bytes_for(count as u64).unwrap() as usize];
-                ares_quant::quantize(t.ty, &t.values, &mut bytes).unwrap();
-                let mut decoded = vec![0.0f32; count];
-                ares_quant::dequantize(t.ty, &bytes, &mut decoded).unwrap();
-                t.values = decoded;
             }
         }
         Synthetic { shape, tensors, listed_tokens: None }
@@ -455,17 +507,7 @@ impl Synthetic {
     }
 
     pub fn builder(&self) -> GgufBuilder {
-        let mut b = self.metadata(None);
-        for t in &self.tensors {
-            b = if t.ty == GgmlType::F32 {
-                b.tensor_f32(&t.name, &t.dims, &t.values)
-            } else {
-                let mut bytes = vec![0u8; t.ty.bytes_for(t.values.len() as u64).unwrap() as usize];
-                ares_quant::quantize(t.ty, &t.values, &mut bytes).unwrap();
-                b.tensor(&t.name, &t.dims, t.ty, bytes)
-            };
-        }
-        b
+        self.tensors.iter().fold(self.metadata(None), |b, t| t.add_to(b))
     }
 
     /// The bytes of the GGUF file.
@@ -506,27 +548,15 @@ impl Synthetic {
                 .iter()
                 .any(|name| t.name == *name);
             if copy || t.name.starts_with(&prefix) {
-                b = if t.ty == GgmlType::F32 {
-                    b.tensor_f32(&t.name, &t.dims, &t.values)
-                } else {
-                    let mut bytes =
-                        vec![0u8; t.ty.bytes_for(t.values.len() as u64).unwrap() as usize];
-                    ares_quant::quantize(t.ty, &t.values, &mut bytes).unwrap();
-                    b.tensor(&t.name, &t.dims, t.ty, bytes)
-                };
+                b = t.add_to(b);
             }
         }
         if self.shape.tied {
             // `mtp_of_file` takes a copy of `output.weight` in the file too;
             // a tied model uses its embedding table as the head.
-            let t = full.tensor("token_embd.weight");
-            b = if t.ty == GgmlType::F32 {
-                b.tensor_f32("output.weight", &t.dims, &t.values)
-            } else {
-                let mut bytes = vec![0u8; t.ty.bytes_for(t.values.len() as u64).unwrap() as usize];
-                ares_quant::quantize(t.ty, &t.values, &mut bytes).unwrap();
-                b.tensor("output.weight", &t.dims, t.ty, bytes)
-            };
+            let t =
+                Tensor { name: "output.weight".into(), ..full.tensor("token_embd.weight").clone() };
+            b = t.add_to(b);
         }
         b.build()
     }

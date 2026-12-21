@@ -113,11 +113,19 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
     `Shape::served`, `Shape::served_printable`, `Synthetic::draft_bytes`): dense recurrent and
     attention models, in memory, with optional MTP block, tied or untied head, and a byte-level
     vocabulary with Qwen3.5's template; `Shape::served` is the unbiased small `Q4_K` model the
-    self-check and the `qwen35` GPU numerical tests run on, and `Shape::served_printable` is
-    the same with a printable output head for the server's route and cache suites. Tests that
-    check real-weight fidelity (the 27B captures and fork comparison, the 27B decisions, the
-    27B draft measurements) use the real 27B, Flash-Next and 35B files named by their
-    variables.
+    self-check, the `qwen35` GPU numerical tests and every suite that compares two runs of a
+    request (cache, restart, batching, checkpoints) run on: its attention blocks have a gain
+    of 6, so that the output depends on the whole context and a model with broken attention
+    answers differently from the good one by more than any device's rounding. (A sharper head
+    does not help: the rounding noise in nats grows with its gain as the signal does.)
+    `Shape::served_printable` is the same with a printable output head for the server's route,
+    stop, stream and tool suites that need readable text; that head hardly depends on the
+    context, so no comparison of two runs runs on it. Two runs are compared by their picks
+    (`ares_testing::picks`: the token, its log-probability and the 8 most probable tokens at
+    each place); a different token passes only where both runs give both tokens the same
+    log-probability within the limit. Tests that check real-weight fidelity (the 27B captures
+    and fork comparison, the 27B decisions, the 27B draft measurements) use the real 27B,
+    Flash-Next and 35B files named by their variables.
   - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
     shapes, small and of realistic widths written streamed (`q4synth`).
   - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
