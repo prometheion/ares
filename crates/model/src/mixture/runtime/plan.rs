@@ -90,6 +90,17 @@ pub fn reads_layer_by_layer(opts: &Options, dflash: bool) -> bool {
         && !dflash
 }
 
+/// The pass rows a model opened with `opts` and the DFlash drafter `dflash` actually uses:
+/// `pass_rows` where it reads prompts layer by layer and the passes are wider than its own
+/// rows, 0 otherwise. A model that takes steps on lent VRAM has a frame with the wide step's
+/// far copy and predictions, which passes size away; clearing the option keeps its frames safe.
+pub(crate) fn pass_rows_in_effect(pass_rows: u32, opts: &Options, dflash: bool) -> u32 {
+    match pass_rows > opts.own_rows() && reads_layer_by_layer(opts, dflash) {
+        true => pass_rows,
+        false => 0,
+    }
+}
+
 /// What the drafters take of the bytes for expert slots on the device with
 /// the head, for the plan of the context: the tensors of the MTP block in
 /// `mtp` but its experts (which are in the tiers of the expert store, a layer
@@ -482,7 +493,30 @@ mod memory_tests {
 
 #[cfg(test)]
 mod tests {
+    use ares_gpu::CacheFormat;
+
     use super::*;
+
+    /// Pass rows are cleared where the model cannot read prompts layer by layer (exact K/V
+    /// tiles, own rows below a micro-batch, a DFlash drafter), and where no pass is wider than
+    /// the own rows; the frames of such a model keep the wide lent step's layout.
+    #[test]
+    fn pass_rows_are_used_only_when_a_pass_can_run() {
+        let opts = Options {
+            max_rows: 64,
+            own_rows: 16,
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            ..Options::default()
+        };
+        assert_eq!(pass_rows_in_effect(512, &opts, false), 512);
+        assert_eq!(pass_rows_in_effect(16, &opts, false), 0);
+        assert_eq!(pass_rows_in_effect(8, &opts, false), 0);
+        assert_eq!(pass_rows_in_effect(512, &opts, true), 0);
+        let own8 = Options { own_rows: 8, ..opts.clone() };
+        assert_eq!(pass_rows_in_effect(512, &own8, false), 0);
+        let exact = Options { kv: (CacheFormat::Q4, CacheFormat::Q4), ..opts.clone() };
+        assert_eq!(pass_rows_in_effect(512, &exact, false), 0);
+    }
 
     /// The 35B's 40 layers of slots of 1231904 bytes, 243 slots each (12 GiB on a 16 GB card):
     /// one piece without a limit, three under RADV's largest buffer of 4 GiB, which lend as

@@ -85,6 +85,9 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     lone_rows: u32,
     /// The most rows of a prompt read layer by layer (0: none).
     pass_rows: u32,
+    /// The most rows of a micro-batch of a prompt read layer by layer: the parts' own rows,
+    /// or more where the expert slots lend the scratch of wider micro-batches for the pass.
+    pass_micro: u32,
     pass_sizes: Vec<PassSizes>,
     /// Per part: the K and V of its attention layers beyond VRAM, if any.
     far: Vec<Option<Arc<Mutex<FarPool>>>>,
@@ -123,6 +126,7 @@ impl<B: MixtureGpu> Build<B> {
             plans: vec![None; n],
             lone_rows: 0,
             pass_rows: 0,
+            pass_micro: 0,
             pass_sizes: Vec::new(),
             far: vec![None; n],
             mtp_far: None,
@@ -289,7 +293,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let plan = self.placement.part(c, index);
         let PartPlan { role, first, shares, head, peers: n_peers } = plan;
         let shape = PartShape { role, first, shares, head, peers: n_peers };
-        part.lend_rows(c, &shape, self.max_rows(), &lendable)?;
+        // The scratch of a step wider than the own rows is laid out for the rows the slots
+        // can lend it for, which a prompt read layer by layer may take for its micro-batches.
+        let lent_rows = self.lone_rows.get().copied().unwrap_or_else(|| self.max_rows());
+        part.lend_rows(c, &shape, lent_rows, &lendable)?;
         if let Some(mask) = mask {
             part.set_prune_mask(mask);
         }
@@ -596,6 +603,27 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                  the widest passes, the last one short"
             });
         }
+        // What the micro-batches of a prompt read layer by layer run on: the parts' own
+        // scratch, or VRAM the expert slots lend for the pass and give back after it (#409).
+        if let Some(log) = &self.log
+            && build.pass_rows > 0
+        {
+            let own = self.opts.part.own_rows();
+            if build.pass_micro > own {
+                log(&format!(
+                    "a prompt read layer by layer runs micro-batches of up to {} rows on VRAM the \
+                     expert slots lend for the pass, beside steps of {own} rows in the parts' own \
+                     memory",
+                    build.pass_micro
+                ));
+            } else if self.opts.part.max_rows > own {
+                log(&format!(
+                    "the expert slots cannot lend the scratch of micro-batches wider than {own} \
+                     rows beside the rows of a prompt read layer by layer: its micro-batches take \
+                     {own} rows"
+                ));
+            }
+        }
         for d in 0..n {
             let PartPlan { first, shares, .. } = self.placement.part(c, d);
             let layers = first..first + shares.len();
@@ -652,7 +680,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let io_cpus = feed.store.io_cpus().to_vec();
         let ngram = NgramFeed::open(&self.gguf, c, self.opts.row_cache, o.max_slots, &io_cpus)?;
         let used = c.experts().used as u32;
-        let flow = Arc::new(Flow {
+        let mut flow = Flow {
             lent: build.lent_pieces.clone(),
             lent_at: build.lent_at.clone(),
             pass_rows: build.pass_rows,
@@ -667,7 +695,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             seat: Some(seat),
             worker_lag: self.opts.worker_lag,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
-        });
+        };
+        flow.pass_micro = build.pass_micro.max(o.own_rows());
+        let flow = Arc::new(flow);
         // The tier of experts gives VRAM back when other programs need the
         // devices' memory.
         let weak: std::sync::Weak<dyn ares_runtime::vram::VramUser> = Arc::downgrade(&flow) as _;
@@ -693,7 +723,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// device's slots can lend, laid out in a piece of each of its pools; the
     /// plan's estimate may hold more) and where each device's slots lend it
     /// (always the same slots); and the widest prompt read layer by layer, its
-    /// kept rows in what every device's slots can lend.
+    /// kept rows in what every device's slots can lend, its micro-batches of
+    /// the own rows or, where that costs the pass no rows, of as many rows as
+    /// the slots lend the scratch for (#409).
     fn lend(&self, build: &mut Build<B>, store: &ExpertStore<Slots<B>>) -> Result<(), ModelError> {
         let (c, o, n) = (&self.config, &self.opts.part, self.placement.n_devices());
         let own = o.own_rows();
@@ -710,14 +742,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             Ok::<_, ModelError>(frame.lent_pieces().map(|pieces| (pieces, frame.lent_raw())))
         };
         let asked = if build.lent.iter().any(|b| *b > 0) { o.max_rows } else { own };
-        let rows = widest_rows(own, asked, |rows| {
+        let mut rows = widest_rows(own, asked, |rows| {
             let mut fits = true;
             for d in 0..n {
                 fits &= lent_of(build, d, rows)?.is_some();
             }
             Ok::<bool, ModelError>(fits)
         })?;
-        build.lone_rows = rows;
         // Where K and V lie partly in host memory, beside a copy of every far
         // slot of a layer: what the loan of a pass at the longest context
         // holds of them.
@@ -736,28 +767,93 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         build.pass_sizes = (0..n)
             .map(|d| PassSizes::of(c, self.placement.part(c, d).role).with_far(far_entry(d)))
             .collect();
-        build.pass_rows = if self.reads_layer_by_layer() {
-            pass::pass_span(own, self.opts.pass_rows, |rows| {
-                pass::pass_fits(&build.pass_sizes, &build.lendable, own, rows, far_slots)
-            })
-        } else {
-            0
-        };
-        if build.pass_rows <= own {
-            build.pass_rows = 0;
+        // The scratch of a step wider than the own rows, as each device's slots lend it: what
+        // the loan of a pass keeps at the end of each piece when its micro-batches are wider
+        // than the own rows (#409), and what is left of each piece for the rows of the pass.
+        let mut scratch: Vec<Vec<u64>> = Vec::with_capacity(n);
+        let mut free: Vec<Vec<u64>> = build.lendable.clone();
+        if rows > own {
+            for (d, left) in free.iter_mut().enumerate().take(n) {
+                let (pieces, _) = lent_of(build, d, rows)?
+                    .ok_or_else(|| invalid("the slots lend less than they said"))?;
+                let top = pass::scratch_top(store, d, &pieces)
+                    .ok_or_else(|| invalid("the slots lend less than they said"))?;
+                *left = left
+                    .iter()
+                    .enumerate()
+                    .map(|(k, bytes)| bytes.saturating_sub(top.get(k).copied().unwrap_or(0)))
+                    .collect();
+                scratch.push(pieces);
+            }
         }
+        let mut pass_rows = match self.reads_layer_by_layer() {
+            true => pass::pass_span(own, self.opts.pass_rows, |rows| {
+                pass::pass_fits(&build.pass_sizes, &build.lendable, own, own, rows, far_slots)
+            }),
+            false => 0,
+        };
+        // Micro-batches wider than the own rows run on the scratch the slots lend, which
+        // takes room from the loan of the pass's rows: it is lent only where the pass keeps
+        // the rows it would have had with micro-batches of the own rows. Only a pass wider
+        // than the lent scratch takes that width, and a pass of at most the own rows takes
+        // the own width and borrows no top scratch; spans whose width is the own rows are
+        // fitted in the full pieces the slots lend.
+        let mut micro = own;
+        if rows > own && pass_rows > rows {
+            let wide = {
+                let fits_span = |span: u32| {
+                    let width = pass::micro_width(own, rows, span);
+                    let pieces = if width > own { &free } else { &build.lendable };
+                    pass::pass_fits(&build.pass_sizes, pieces, width, own, span, far_slots)
+                };
+                pass::pass_span(own, self.opts.pass_rows, fits_span)
+            };
+            if wide >= pass_rows {
+                pass_rows = wide;
+                micro = rows;
+            } else {
+                free = build.lendable.clone();
+            }
+        }
+        build.pass_rows = if pass_rows > own { pass_rows } else { 0 };
+        build.pass_micro = micro;
+        // A part opened for prompts read layer by layer has a frame without the wide step's
+        // far copy or max-row predictions on lent VRAM. Where no pass fits the loan, or no
+        // pass takes the wide micro-batches, no step wider than the own rows runs on lent VRAM
+        // either: nothing is laid out or kept for the scratch of one.
+        if o.pass_rows > 0 && (build.pass_rows == 0 || micro == own) {
+            rows = own;
+            build.pass_micro = own;
+            free = build.lendable.clone();
+        }
+        build.lone_rows = rows;
         // What a pass of the most rows takes of each piece, laid out without cuts; a cut adds
-        // a chunk, so a piece more of each pool is kept beside it.
+        // a chunk, so a piece more of each pool is kept beside it. With wider micro-batches
+        // the loan keeps their scratch as well, at the end of each piece.
         for d in 0..n {
             let pass = match build.pass_rows {
                 0 => Vec::new(),
-                rows => {
-                    pass::pass_held(&build.pass_sizes[d], &build.lendable[d], own, rows, far_slots)
-                        .unwrap_or_default()
-                }
+                rows => pass::pass_held(
+                    &build.pass_sizes[d],
+                    &free[d],
+                    pass::micro_width(own, micro, rows),
+                    own,
+                    rows,
+                    far_slots,
+                )
+                .unwrap_or_default(),
             };
-            build.kept[d] =
-                pass.iter().map(|bytes| if *bytes > 0 { bytes + VRAM_PIECE } else { 0 }).collect();
+            let top = match micro > own {
+                true => pass::scratch_top(store, d, &scratch[d]).unwrap_or_default(),
+                false => Vec::new(),
+            };
+            build.kept[d] = (0..pass.len().max(top.len()))
+                .map(|k| {
+                    let bytes =
+                        pass.get(k).copied().unwrap_or(0) + top.get(k).copied().unwrap_or(0);
+                    if bytes > 0 { bytes + VRAM_PIECE } else { 0 }
+                })
+                .collect();
         }
         for d in 0..n {
             let (pieces, raw) = match rows > own {

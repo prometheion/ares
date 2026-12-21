@@ -1517,6 +1517,112 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// A prompt read alone in a pass whose micro-batches are wider than the parts' own scratch
+/// (#409): their scratch is VRAM the expert slots lend for the pass, beside the rows it keeps
+/// there, and goes back when the pass has read its rows. The answer starts as the CPU
+/// reference's, as the same prompt in micro-batches of the own rows does; asked again, the
+/// prompt comes from the cache and its last rows run as a step of the own scratch.
+#[test]
+fn a_prompt_read_layer_by_layer_in_lent_micro_batches_gives_the_reference_answer() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let reference = reference_answer_at(&path, &prompt, 16);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    for placement in placements() {
+        let (own, wide) = (16, 64);
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(runtime_rows(&model), (512, own), "{placement:?}");
+        assert_eq!(
+            model.pass_micro(),
+            Some(wide),
+            "{placement:?}: the micro-batches run on VRAM the expert slots lend"
+        );
+        let passed = ask(&runtime, 1, &prompt, 16);
+        // Asked again, the prompt comes from the cache: its last rows run as a step.
+        let again = ask(&runtime, 2, &prompt, 16);
+        assert!(
+            !model.holds_loan().expect("the parts are open"),
+            "{placement:?}: the pass did not give its loan back"
+        );
+        let stats = model.take_store_stats().expect("the parts are open");
+        let wide_stats = model.wide_stats().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!(
+            "LENT MICRO {placement:?}: {} tokens as the reference's before the first difference, \
+             {} loans; {} experts missed, {} of them on the CPU",
+            leading(&passed, &reference),
+            stats.scratch_loans,
+            wide_stats.missing,
+            wide_stats.cpu_experts,
+        );
+        assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
+        let what = format!("{placement:?}, lent micro-batches");
+        assert_near_the_reference_after_drift(&format!("{what}, passed"), &path, &prompt, &passed);
+        assert_near_the_reference_after_drift(
+            &format!("{what}, after the pass"),
+            &path,
+            &prompt,
+            &again,
+        );
+    }
+}
+
+/// A pass of 500 or 512 rows in micro-batches wider than the parts' own 16 rows: its last
+/// micro-batch is split to hold at most the own rows, whose residual is copied into the own
+/// scratch for the MTP block that follows the pass. On one device the slots lend both the
+/// pass's rows and the scratch of wider micro-batches; the MTP block's chains and the answer's
+/// first token agree with the reference's.
+#[test]
+fn a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let placement = Placement::One;
+    let (own, wide) = (16, 64);
+    for rows in [500, 512] {
+        let prompt = prompt(rows, 5);
+        let (runtime, model) = start_passing_wide_mtp(&path, placement, 16, 512, own, wide);
+        assert_eq!(runtime_rows(&model), (512, own), "{placement:?}, {rows} rows");
+        assert_eq!(
+            model.pass_micro(),
+            Some(wide),
+            "{placement:?}, {rows} rows: the micro-batches run on VRAM the expert slots lend"
+        );
+        runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+        model.take_mtp_chains();
+        let answer = ask(&runtime, 1, &prompt, 40);
+        let chains = model.take_mtp_chains();
+        let stats = model.take_store_stats().expect("the parts are open");
+        let what = format!("{placement:?}, {rows} rows in lent micro-batches");
+        assert!(stats.scratch_loans >= 1, "{what}: no pass lent VRAM");
+        runtime.shutdown();
+        let judged =
+            chains_against_the_reference_at(&path, &draft_path(1), &chains, &prompt, &answer, None);
+        let reference = reference_answer_at(&path, &prompt, 16);
+        let leading = answer.iter().zip(&reference).take_while(|(a, b)| *a == *b).count();
+        let share = agreeing(&judged);
+        eprintln!(
+            "LENT MTP {what}: {leading} tokens as the reference's; {} chains, first links \
+             {} of {} the reference's, {} near ties, {} farther; {} wrong; {share:.3} of the \
+             links agree; {} loans",
+            chains.len(),
+            judged.agreed[0],
+            judged.compared[0],
+            judged.tied[0],
+            judged.far[0],
+            judged.wrong.len(),
+            stats.scratch_loans,
+        );
+        assert!(judged.compared[0] >= 20, "{what}: too few chains to compare");
+        assert!(share >= 0.6, "{what}: only {share:.3} of the chains' links agree");
+        assert_near_the_reference(&format!("{what}, after the pass"), &path, &prompt, &answer[..1]);
+    }
+}
+
 /// A prompt read layer by layer (a pass) with the K and V of the pages beyond the first in
 /// page-locked host memory (`blocks/far.rs`): every micro-batch's attention reads a copy of
 /// the layer's far slots in the pass's loan, which it brings up to date behind its own append
@@ -2099,6 +2205,139 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
     }
+}
+
+/// A request that comes while a long prompt is read layer by layer in micro-batches on lent
+/// scratch (#409): the pass pauses between two micro-batches, whose lent scratch is laid out
+/// anew (`Part::pass_pause`, `pass_resume`), the short request's step runs on the own scratch,
+/// and the pass goes on where it stopped and finds its loan. Both answer as they do alone, and
+/// the loan is back at the end.
+#[test]
+fn a_request_cuts_in_between_the_lent_micro_batches_of_a_long_prompt() {
+    if !enabled() {
+        return;
+    }
+    let long = prompt(480, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
+        let long_alone = ask(&runtime, 1, &long, 8);
+        let short_alone = ask(&runtime, 2, &short, 8);
+        runtime.shutdown();
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        let begun = std::time::Instant::now();
+        let (long_rx, long_first) = submit_timed(&runtime, 3, &long, 8);
+        std::thread::sleep(Duration::from_millis(5));
+        let (short_rx, short_first) = submit_timed(&runtime, 4, &short, 8);
+        let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+        // The loan goes back when the engine idles.
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        let (short_at, long_at) =
+            (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
+        eprintln!(
+            "CUT LENT {placement:?}: short's first token after {:?}, the long prompt's after \
+             {:?}; {paused} steps paused; short {short_got:?} (alone {short_alone:?}); long \
+             {long_got:?} (alone {long_alone:?})",
+            short_at.duration_since(begun),
+            long_at.duration_since(begun),
+        );
+        assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
+        assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
+        assert!(!held, "{placement:?}: the loan did not go back");
+        assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
+        assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
+    }
+}
+
+/// Three passes one after the other on a model that lends the scratch of wider micro-batches
+/// (#409): one longer than the lent width (which takes the scratch), one shorter (which runs
+/// in micro-batches of the own rows and borrows none), one longer again (which lends anew).
+/// Each is a pass of its own, answers as the reference does, and the loan is back at the end.
+#[test]
+fn passes_of_lent_and_own_width_follow_one_another() {
+    if !enabled() {
+        return;
+    }
+    let (wide_a, narrow, wide_b) = (prompt(480, 11), prompt(40, 12), prompt(470, 13));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
+        let before = model.passes().expect("the parts are open");
+        let answers: Vec<Vec<u32>> = [&wide_a, &narrow, &wide_b]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ask(&runtime, 1 + i as u64, p, 8))
+            .collect();
+        let passes = model.passes().expect("the parts are open") - before;
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!("LENT THEN OWN {placement:?}: {passes} passes; {answers:?}");
+        assert_eq!(passes, 3, "{placement:?}: each prompt is a pass of its own");
+        assert!(!held, "{placement:?}: the loan did not go back");
+        for (i, (p, got)) in [&wide_a, &narrow, &wide_b].iter().zip(&answers).enumerate() {
+            assert_near_the_reference(&format!("{placement:?}, prompt {i}"), &path, p, got);
+        }
+    }
+}
+
+/// A pass no longer than the width the slots could lend for the scratch of wider micro-batches
+/// runs in micro-batches of the own rows (`Flow::lend` then lays out and keeps nothing for the
+/// wider scratch, #409 review): the model reports the own rows as its micro-batch width, the
+/// loan goes back, and the pass answers as the reference does. What `lend` no longer keeps (the
+/// slots of a scratch nothing runs on) is not visible in this made-up model's slot counts; the
+/// load log's slots per card at `-b N -ub N` show it on the 35B (stage 3, T4).
+#[test]
+fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        // The pass's rows are the lent width: no pass is longer than it.
+        let (runtime, model) = start_passing_wide(&path, placement, 16, wide, own, wide);
+        assert_eq!(model.pass_micro(), Some(own), "{placement:?}: the width kept for a pass");
+        let got = ask(&runtime, 1, &prompt, 8);
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert!(!held, "{placement:?}: the loan did not go back");
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &prompt, &got);
+    }
+}
+
+/// A DFlash drafter reads the residual of a step's rows, so a model placed for prompts read
+/// layer by layer (its slot plan sized for passes) refuses it by name, instead of opening
+/// frames larger than the placement counted (#409 review).
+#[test]
+fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(41);
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, 64);
+    opts.part.own_rows = 16;
+    opts.pass_rows = 512;
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let Err(refused) = inner.with_dflash(small_dflash()) else {
+        panic!("a model placed for passes took the DFlash drafter");
+    };
+    let said = refused.to_string();
+    assert!(said.contains("layer by layer") && said.contains("512"), "{said}");
 }
 
 /// A request that cuts in between the pieces of a long prompt whose K and V lie in host
@@ -2737,6 +2976,75 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
     }
 }
 
+/// [`start_passing`] with the parts opened for steps of up to `wide` rows, of which those
+/// wider than `own` run on VRAM the expert slots lend: a pass may run its micro-batches
+/// there (#409).
+fn start_passing_wide(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    start_passing_wide_with(path, placement, pages, pass_rows, own, wide, false)
+}
+
+/// [`start_passing_wide`] with the model's MTP block (`with_mtp`).
+fn start_passing_wide_mtp(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    start_passing_wide_with(path, placement, pages, pass_rows, own, wide, true)
+}
+
+/// [`start_passing_wide`], with the model's MTP block when `mtp`, and every miss uploaded so
+/// that the CPU's rows move no near tie a pass's residual left.
+fn start_passing_wide_with(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+    mtp: bool,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let cells = if mtp { 600 } else { CELLS };
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, wide);
+    opts.part.cells = cells;
+    opts.part.own_rows = own;
+    opts.pass_rows = pass_rows;
+    opts.serve = match mtp {
+        true => Serve::Stream,
+        false => Serve::Measured,
+    };
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap();
+    let inner = match mtp {
+        true => inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the MTP block fits"),
+        false => inner,
+    };
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        ..Default::default()
+    };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
 /// [`start_passing`] whose misses are served as `serve` says, with `slot_bytes` bytes of
 /// expert slots in VRAM per device when given.
 fn start_serving(
@@ -3117,8 +3425,28 @@ fn chains_against_the_reference_over(
     answer: &[u32],
     newest: Option<usize>,
 ) -> Judged {
-    let gguf = Gguf::open(gguf_path(seed)).unwrap();
-    let file = Gguf::open(draft_path(seed)).unwrap();
+    chains_against_the_reference_at(
+        &gguf_path(seed),
+        &draft_path(seed),
+        chains,
+        prompt,
+        answer,
+        newest,
+    )
+}
+
+/// [`chains_against_the_reference`] for the model file at `path` and the MTP block file at
+/// `draft`, whose experts or file may differ from the default made-up one.
+fn chains_against_the_reference_at(
+    path: &std::path::Path,
+    draft: &std::path::Path,
+    chains: &[ares_model::qwen4exp::device::MtpDrafted],
+    prompt: &[u32],
+    answer: &[u32],
+    newest: Option<usize>,
+) -> Judged {
+    let gguf = Gguf::open(path).unwrap();
+    let file = Gguf::open(draft).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let head = MtpWeights::load(&file, &c).unwrap();
