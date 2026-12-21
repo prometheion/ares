@@ -17,12 +17,13 @@ use std::time::Duration;
 
 use ares_api::{
     BiasKey, ChatFormat, Engine, EngineError, Event, EventSink, GenerateRequest, Json, LogitBias,
-    LogprobRequest, Prompt, RequestId, Sampling, TokenProbs,
+    LogprobRequest, LoraSelection, Prompt, RequestId, Sampling, TokenProbs,
 };
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
+use ares_model::lora::LoraSet;
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -472,6 +473,7 @@ fn submit_sampled(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling,
@@ -557,6 +559,7 @@ fn submit_text(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(prompt),
                 sampling: Sampling::default(),
@@ -2263,6 +2266,7 @@ fn submit_timed(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling: Sampling::default(),
@@ -3016,6 +3020,7 @@ fn a_cancelled_request_frees_its_place_for_the_next() {
         runtime
             .submit(
                 GenerateRequest {
+                    lora: None,
                     model: "made".into(),
                     prompt: Prompt::Text(words.join(" ")),
                     sampling: Sampling::default(),
@@ -5571,4 +5576,265 @@ fn a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request() {
         }
         assert_eq!(next, alone, "{placement:?}: the next request");
     }
+}
+
+/// [`submit_text`] with a request's `lora` selection.
+fn submit_text_lora(
+    runtime: &Runtime,
+    id: u64,
+    prompt: String,
+    max_tokens: u32,
+    lora: Option<Vec<LoraSelection>>,
+) -> mpsc::Receiver<Result<Vec<u32>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = {
+        let text = text.clone();
+        EventSink::new(move |event| {
+            match event {
+                Event::Text(piece) => text.lock().unwrap().push_str(&piece),
+                Event::Done { .. } => {
+                    let _ = tx.send(Ok(tokens_of(&text.lock().unwrap())));
+                }
+                Event::Error(error) => {
+                    let _ = tx.send(Err(error.to_string()));
+                }
+                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+            }
+            true
+        })
+    };
+    runtime
+        .submit(
+            GenerateRequest {
+                lora,
+                model: "made".into(),
+                prompt: Prompt::Text(prompt),
+                sampling: Sampling::default(),
+                max_tokens: Some(max_tokens),
+                stop: Vec::new(),
+                draft: true,
+                cache: true,
+                structure: None,
+                priority: 0,
+                id: RequestId(id),
+            },
+            sink,
+        )
+        .unwrap();
+    rx
+}
+
+/// The tokens of a request that carries `lora`.
+fn ask_lora(
+    runtime: &Runtime,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+    lora: Option<Vec<LoraSelection>>,
+) -> Vec<u32> {
+    let words: Vec<String> = prompt.iter().map(|t| format!("t{t}")).collect();
+    let rx = submit_text_lora(runtime, id, words.join(" "), max_tokens, lora);
+    rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+}
+
+/// A LoRA adapter file for the made-up mixture model at `base_path`: a rank 2 pair for a few
+/// dense matrices of the model (attention, shared experts, stream mixers, the output head and
+/// the token embedding).
+fn write_mixture_lora(base_path: &std::path::Path) -> PathBuf {
+    let base = Gguf::open(base_path).unwrap();
+    let r = 2usize;
+    let fill = |seed: usize, n: usize| -> Vec<f32> {
+        (0..n).map(|i| 0.05 * ((((seed + i) * 7) % 11) as f32 - 5.0) / 5.0).collect()
+    };
+    let mut adapter = GgufBuilder::new()
+        .str("general.type", "adapter")
+        .str("general.architecture", "qwen4exp")
+        .str("adapter.type", "lora");
+    let targets = [
+        "blk.3.attn_output.weight",
+        "blk.0.ffn_gate_shexp.weight",
+        "blk.0.ffn_up_shexp.weight",
+        "blk.0.ffn_down_shexp.weight",
+        "blk.0.hc_attn_down.weight",
+        "blk.0.hc_attn_up.weight",
+        "blk.0.hc_ffn_down.weight",
+        "blk.0.hc_ffn_up.weight",
+        "output.weight",
+    ];
+    for (i, name) in targets.iter().enumerate() {
+        if let Some(tensor) = base.tensor(name) {
+            let dims = tensor.dims.as_slice();
+            assert_eq!(dims.len(), 2);
+            let n_in = dims[0] as usize;
+            let n_out = dims[1] as usize;
+            let a = fill(i + 1, r * n_in);
+            let b = fill(i + 3, n_out * r);
+            adapter = adapter
+                .tensor_f32(&format!("{name}.lora_a"), &[dims[0], r as u64], &a)
+                .tensor_f32(&format!("{name}.lora_b"), &[r as u64, dims[1]], &b);
+        }
+    }
+    let tensor = base.tensor("token_embd.weight").expect("the embedding table");
+    let dims = tensor.dims.as_slice();
+    let (n_embd, vocab) = (dims[0] as usize, dims[1] as usize);
+    adapter = adapter
+        .tensor_f32("token_embd.weight.lora_a", &[r as u64, dims[1]], &fill(101, r * vocab))
+        .tensor_f32("token_embd.weight.lora_b", &[r as u64, dims[0]], &fill(103, r * n_embd));
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-lora-adapter.gguf");
+    std::fs::write(&path, adapter.build()).expect("the test directory is writable");
+    path
+}
+
+/// [`start`] with LoRA adapters loaded.
+fn start_lora(
+    seed: u64,
+    placement: Placement,
+    pages: u32,
+    lora: Arc<LoraSet>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
+    opts.part.lora = Some(lora);
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// [`start_lending`] with LoRA adapters loaded.
+fn start_lending_lora(
+    path: &std::path::Path,
+    placement: Placement,
+    rows: u32,
+    own: u32,
+    lora: Arc<LoraSet>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let pages = 16;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
+    opts.part.own_rows = own;
+    opts.part.lora = Some(lora);
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
+/// slots lend, answers as it does with every step on the own scratch, with an adapter active:
+/// the LoRA temporary of a lent step is its own and not the residual stream's (finding 2 of
+/// the review of #443). The request scales the adapter by 32, as the scale test does: at scale 1
+/// the deltas of this made-up adapter are so small that the reply follows near ties which any
+/// rounding of a product flips. A temporary written over the residual changes the reply within
+/// its first tokens (3 of 16 agree on the head the fix was made against, 16 with it).
+///
+/// Only the placement on one device is held to that: with the layers on two devices the made-up
+/// model's replies are not stable beyond their first tokens even between two runs of the same
+/// configuration (2 to 16 tokens agree, measured at stage 3 of #443), so that placement is held
+/// to the loan alone.
+#[test]
+fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let adapter_path = write_mixture_lora(&path);
+    let base = Gguf::open(&path).unwrap();
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 1.0)]).unwrap());
+    let prompt = prompt(100, 7);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let scaled = || Some(vec![LoraSelection { id: 0, scale: 32.0 }]);
+    // The adapter has pairs on mixer matrices, which two devices on every layer refuse
+    // (`two_devices_on_every_layer_refuse_an_adapter_on_a_mixer`).
+    for placement in placements().into_iter().filter(|p| *p != Placement::Shared) {
+        let (runtime, model) =
+            start_lending_lora(&path, placement, LENT_ROWS, LENT_ROWS, set.clone());
+        let own = ask_lora(&runtime, 1, &prompt, 16, scaled());
+        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+        runtime.shutdown();
+        assert_eq!(loans, 0, "{placement:?}: the steps are on the own scratch");
+        let (runtime, model) =
+            start_lending_lora(&path, placement, LENT_ROWS, MAX_ROWS, set.clone());
+        let lent = ask_lora(&runtime, 2, &prompt, 16, scaled());
+        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+        runtime.shutdown();
+        assert!(loans > 0, "{placement:?}: the prompt ran on no loan");
+        let same = leading(&lent, &own);
+        eprintln!("LENT LORA {placement:?}: {same} of {} tokens as the own scratch's", own.len());
+        if placement == Placement::One {
+            assert!(
+                same >= 12,
+                "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}"
+            );
+        }
+    }
+}
+
+/// Two devices on every layer read the stream mixers fused, which an adapter on a mixer
+/// matrix rules out: the load refuses that spread by name before it allocates anything
+/// (finding 5 of the review of #443), and the split by layers takes the adapter.
+#[test]
+fn two_devices_on_every_layer_refuse_an_adapter_on_a_mixer() {
+    if !enabled() || device_count().expect("the CUDA driver") < 2 {
+        return;
+    }
+    let seed = 11;
+    let path = gguf_path(seed);
+    let adapter_path = write_mixture_lora(&path);
+    let set = Arc::new(LoraSet::load(&Gguf::open(&path).unwrap(), &[(adapter_path, 1.0)]).unwrap());
+    let devices = open_devices(Placement::Shared);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    opts.part.lora = Some(set);
+    let refused = match Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS) {
+        Ok(_) => panic!("a split of every layer with an adapter on a mixer is refused"),
+        Err(refused) => refused,
+    };
+    assert!(refused.to_string().contains("LoRA"), "{refused}");
+}
+
+/// A mixture model with a LoRA adapter: scale 0 gives the model without it, a per-request
+/// scale changes the reply, the global scale of `/lora-adapters` gives the same reply for the
+/// same effective configuration, and setting it back to 0 gives the plain reply again.
+#[test]
+fn a_lora_adapter_scales_a_mixture_and_its_cache_follows_the_scales() {
+    if !enabled() {
+        return;
+    }
+    let seed = 11;
+    let base_path = gguf_path(seed);
+    let adapter_path = write_mixture_lora(&base_path);
+    let base = Gguf::open(&base_path).unwrap();
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 0.0)]).unwrap());
+    let prompt = prompt(12, 5);
+    let plain = {
+        let (runtime, _) = start(seed, Placement::One, 16, RuntimeConfig::default());
+        ask(&runtime, 1, &prompt, 16)
+    };
+    let (runtime, _) = start_lora(seed, Placement::One, 16, set);
+    assert_eq!(ask(&runtime, 2, &prompt, 16), plain, "scale 0 is the plain model");
+    let scale = 32.0f32;
+    let high = ask_lora(&runtime, 3, &prompt, 16, Some(vec![LoraSelection { id: 0, scale }]));
+    assert_ne!(high, plain, "a request's lora scale changes the reply");
+    let adapters = runtime.set_lora_adapters(&[(0, scale)]).unwrap();
+    assert_eq!(adapters[0].scale, scale);
+    assert_eq!(ask(&runtime, 4, &prompt, 16), high, "the global and request scales agree");
+    runtime.set_lora_adapters(&[(0, 0.0)]).unwrap();
+    assert_eq!(ask(&runtime, 5, &prompt, 16), plain, "scale 0 again is the plain reply");
 }

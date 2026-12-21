@@ -39,10 +39,10 @@ A list is read at load:
 
 ## The ready lists
 
-Qwen3.8 27B, Qwen3.8 Flash-Next and Qwen3.5 0.8B share one tokenizer (`qwen35`, fingerprint
-`c2a79d23...`), so the `qwen35-*` lists serve them all. Muse Glimmer 1.5 30B has another
-(`inkling2`, fingerprint `e5181979...`), so its lists are `inkling2-*`. The two sets are made from
-the same English corpus, at the same weights and coverage.
+Qwen3.8 27B and Qwen3.8 Flash-Next share one tokenizer (`qwen35`, fingerprint `c2a79d23...`), so
+the `qwen35-*` lists serve them both. Muse Glimmer 1.5 30B has another (`inkling2`, fingerprint
+`e5181979...`), so its lists are `inkling2-*`. The two sets are made from the same English corpus, at
+the same weights and coverage.
 
 The lists in [`draft-vocab/`](draft-vocab/) are English: English prose, code, and the text of
 tools (shell commands, configuration files, logs). Each is made at coverage 0.995 of its corpus.

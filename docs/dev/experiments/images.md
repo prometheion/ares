@@ -61,7 +61,7 @@ The two towers' rows differ by their roundings (llama.cpp's are 0.2 to 6 % from
 the exact rows on the CPU), which moves the first token's probability from
 0.58 to 0.80 on the image of text. With the defaults (`q8` K and V, 8-bit
 activations for few rows) the replies leave the fork's after about ten
-tokens, as a prompt of text does. A test on the 0.8B with made-up rows
+tokens, as a prompt of text does. A test on the synthetic byte-level model with made-up rows
 (`tests/qwen35_images.rs`) holds the device to the CPU reference with the rows
 at their rotary positions, and checks that the positions change the logits.
 Flash-Next IQ2_XS (`mmproj` of its own, `--ram 8G`, both cards) describes the

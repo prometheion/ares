@@ -1334,7 +1334,9 @@ impl LayerKernels {
     /// # Safety
     ///
     /// `o` and `z` must address `items * width` f32 values (16-byte aligned),
-    /// `weight` `width` values, `act` the bytes above.
+    /// `weight` `width` values, `act` the bytes above; `f32_out`, when given,
+    /// must address `items * width` f32 values (16-byte aligned) and receives
+    /// the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_quant(
         &self,
@@ -1347,12 +1349,16 @@ impl LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         if !matches!(width, 64 | 128 | 256) {
             return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
         }
         for p in [o, z, weight, act] {
             check_align("gated norm", p, 16)?;
+        }
+        if let Some(out) = f32_out {
+            check_align("gated norm f32 output", out, 16)?;
         }
         if items == 0 {
             return Ok(());
@@ -1365,7 +1371,8 @@ impl LayerKernels {
             .u32(items)
             .u32(width)
             .f32(eps)
-            .u32(gate as u32);
+            .u32(gate as u32)
+            .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches ares_gated_norm_quant.
         unsafe {
             self.gated_norm_quant.launch(stream, [items.div_ceil(8), 1, 1], [256, 1, 1], 0, args)
@@ -1436,7 +1443,8 @@ impl LayerKernels {
     /// `o` and `z` must address `n_rows * n_heads * width` f32 values,
     /// `weight` `width` values and `act` the f16 activations of `n_rows` rows
     /// of `n_heads * width` values, all 16-byte aligned, on the stream's
-    /// device.
+    /// device; `f32_out`, when given, must address `n_rows * n_heads * width`
+    /// f32 values and receives the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_f16(
         &self,
@@ -1450,6 +1458,7 @@ impl LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         if !matches!(width, 64 | 128 | 256) {
             return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
@@ -1463,6 +1472,9 @@ impl LayerKernels {
         for p in [o, z, weight, act] {
             check_align("gated norm", p, 16)?;
         }
+        if let Some(out) = f32_out {
+            check_align("gated norm f32 output", out, 16)?;
+        }
         if n_rows == 0 || n_heads == 0 {
             return Ok(());
         }
@@ -1475,7 +1487,8 @@ impl LayerKernels {
             .u32(n_heads)
             .u32(width)
             .f32(eps)
-            .u32(gate as u32);
+            .u32(gate as u32)
+            .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // A warp per head, up to the 32 warps of a block; with more heads the
         // warps keep several each.
         let threads = 32 * n_heads.min(32);

@@ -273,6 +273,10 @@ impl Conductor {
                     entries.into_iter(),
                 )
                 .expect("room for the page-table entries");
+            // The adapters a request without `lora` starts with, on every row: the prices are
+            // those of the model as it serves, deltas included.
+            let scales = self.probe_lora_scales(rows);
+            writer.lora_scales(self.lora_count(), &scales).expect("room for the LoRA scales");
             writer.finish().expect("room for the header")
         };
         self.hand_over(buffer, used);
@@ -280,6 +284,14 @@ impl Conductor {
         self.after_idle = true;
         let ms = self.run_on_devices(used)?;
         Ok((ms, self.output.paused))
+    }
+}
+
+impl Conductor {
+    /// The scales of a probe's `rows` rows: the adapters' starting scales, row after row.
+    fn probe_lora_scales(&self, rows: u32) -> Vec<f32> {
+        let Some(lora) = &self.lora else { return Vec::new() };
+        (0..rows).flat_map(|_| lora.files.iter().map(|file| file.initial_scale)).collect()
     }
 }
 

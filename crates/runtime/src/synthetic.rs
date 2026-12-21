@@ -430,6 +430,9 @@ pub struct SyntheticModel {
     seen: Arc<Mutex<HashMap<(u32, u32), u32>>>,
     /// How often the runtime said the steps that measure were done.
     measured: std::sync::atomic::AtomicU32,
+    /// The LoRA adapters the model claims to have been loaded with: the records carry their
+    /// scales, which the host executors do nothing with.
+    lora: Option<crate::LoraModel>,
 }
 
 impl SyntheticModel {
@@ -437,7 +440,28 @@ impl SyntheticModel {
     /// opens the device parts.
     pub fn new(config: SyntheticConfig) -> Result<Self, ModelError> {
         config.validate()?;
-        Ok(Self { config: Arc::new(config), seen: Arc::default(), measured: Default::default() })
+        Ok(Self {
+            config: Arc::new(config),
+            seen: Arc::default(),
+            measured: Default::default(),
+            lora: None,
+        })
+    }
+
+    /// The model with LoRA adapters of these starting scales, in order.
+    pub fn with_lora(mut self, scales: &[f32]) -> Self {
+        self.lora = Some(crate::LoraModel {
+            files: scales
+                .iter()
+                .enumerate()
+                .map(|(i, &initial_scale)| crate::LoraFile {
+                    path: format!("adapter-{i}.gguf"),
+                    fingerprint: vec![i as u8],
+                    initial_scale,
+                })
+                .collect(),
+        });
+        self
     }
 
     /// How often a measurement of the price of a step ended
@@ -557,6 +581,10 @@ impl SyntheticModel {
 }
 
 impl Model for SyntheticModel {
+    fn lora(&self) -> Option<crate::LoraModel> {
+        self.lora.clone()
+    }
+
     fn measuring(&self, on: bool) {
         if !on {
             self.measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

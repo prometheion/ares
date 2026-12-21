@@ -148,7 +148,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         mut cx: DeviceContext<'_, B>,
     ) -> Result<Box<dyn DeviceModel<B>>, ModelError> {
         self.check_setup(&cx)?;
-        let (c, o) = (&self.config, &self.opts.part);
+        let mut part_options = self.opts.part.clone();
+        part_options.lora = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (c, o) = (&self.config, &part_options);
         let (index, n) = (cx.index, self.placement.n_devices());
         let tower = self.open_tower(&mut cx)?;
         let weights = Weights::load(&self.gguf, c).map_err(|e| invalid(e.to_string()))?;
@@ -296,6 +298,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         let report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+        self.note_lora_part(&part)?;
         // The checkpoints of this device: what the model said it keeps of a
         // sequence here is what it copies.
         let feeds = part.ngram_layer().map_or(0, |_| ngram::saved_bytes(c.ngram.as_ref()));
@@ -459,6 +462,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// more, or the MTP block's too), the tier in RAM the engine's limit
     /// leaves, and the transit of wide steps.
     fn plan_store(&self, build: &mut Build<B>, ram: &PinnedRam) -> Result<(), ModelError> {
+        let hosts: Vec<_> = build.devices.iter().flatten().map(|d| d.host()).collect();
+        super::super::feed::one_tier_reachable(&hosts)?;
         let (c, layout) = (&self.config, &self.layout);
         let vram = layout.slot_vram(&self.placement, &build.room);
         let reader = super::super::feed::reader(&self.gguf, self.mtp.as_deref())?;

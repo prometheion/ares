@@ -714,6 +714,7 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                             (rows * heads) as u32,
                             width as u32,
                             1e-6,
+                            None,
                         )
                         .unwrap();
                 }
@@ -750,6 +751,7 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                     1,
                     96,
                     1e-6,
+                    None,
                 )
             }
             .is_err()
@@ -1357,6 +1359,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                             1,
                             128,
                             1e-6,
+                            None,
                         )
                     },
                     unsafe {
@@ -1419,6 +1422,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                             n * heads,
                             width,
                             1e-6,
+                            None,
                         )
                         .unwrap();
                     gpu.layers
@@ -1433,6 +1437,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                             heads,
                             width,
                             1e-6,
+                            None,
                         )
                         .unwrap();
                 }

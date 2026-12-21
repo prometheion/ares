@@ -65,8 +65,12 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
         _x: Input,
         y: DevicePtr,
     ) -> Result<(), ModelError> {
-        // SAFETY: the caller's; the input is the one the last preparation left.
-        unsafe { Part::product(self, env.stream, m, env.dims.n_rows, y) }
+        let x = match _x {
+            Input::Half => self.half_input(),
+            Input::Core => self.core_input(m.n_in),
+        };
+        // SAFETY: the caller's; `x` holds the plain f32 rows of the input.
+        unsafe { Part::product(self, env.stream, m, x, env.dims.n_rows, y) }
     }
 
     unsafe fn prepare_for(
@@ -203,15 +207,24 @@ pub(crate) fn ffn<B: Gpu, A: DenseArchitecture>(
     let s = part.buffers();
     let inner = f.gate.n_out;
     let (gate, up) = (part.rows(s.gate, inner), part.rows(s.up, inner));
+    let x = part.half_input();
+    // The f32 activation for an adapted down projection is needed only when one of its adapters
+    // is active on this step; a loaded but unused adapter keeps the model's own SwiGLU path.
+    let down_lora =
+        f.down.lora != crate::pipeline::weights::NO_LORA && part.lora_group_active(f.down.lora);
     // SAFETY: scratch and weights as in `recurrent`.
     unsafe {
-        part.product(stream, &f.gate, n, gate)?;
+        part.product(stream, &f.gate, x, n, gate)?;
         stream.next_independent();
-        part.product(stream, &f.up, n, up)?;
+        part.product(stream, &f.up, x, n, up)?;
         part.mark(stream, Phase::Weights)?;
         part.swiglu(stream, gate, up, inner, n, &f.down)?;
+        if down_lora {
+            part.silu_mul_f32(stream, gate, up, n * inner)?;
+        }
         part.mark(stream, Phase::Layers)?;
-        part.product(stream, &f.down, n, part.partial())?;
+        // `gate` now holds the f32 activation the down projection's LoRA delta reads.
+        part.product(stream, &f.down, gate, n, part.partial())?;
     }
     part.mark(stream, Phase::Weights)
 }

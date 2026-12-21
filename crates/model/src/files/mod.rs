@@ -178,13 +178,13 @@ mod tests {
     }
 
     /// The ready lists of `docs/user/draft-vocab/` name the tokenizer of the
-    /// model they were made for: `qwen35-*` of Qwen3.5 (the 0.8B shares it
-    /// with the 27B and Flash-Next), `inkling2-*` of Muse Glimmer.
+    /// model they were made for: `qwen35-*` of the Qwen3.5/Qwen3.8 family (it reads for the
+    /// 27B file), `inkling2-*` of Muse Glimmer.
     #[test]
     fn the_ready_lists_read_for_the_tokenizer_they_were_made_for() {
         let lists = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/user/draft-vocab");
         for (variable, names) in [
-            ("ARES_TEST_QWEN35_0_8B", ["qwen35-general.txt", "qwen35-en.txt", "qwen35-code.txt"]),
+            ("ARES_TEST_QWEN38_27B", ["qwen35-general.txt", "qwen35-en.txt", "qwen35-code.txt"]),
             ("ARES_TEST_MUSE", ["inkling2-general.txt", "inkling2-en.txt", "inkling2-code.txt"]),
         ] {
             let Some(path) = std::env::var_os(variable) else {

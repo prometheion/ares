@@ -38,6 +38,7 @@
 //! | row worth | 1 per row | what each row is worth in milliseconds (`f32`): for a row of a window past its first, the chance that the window's drafts up to the row's own are all accepted times the milliseconds a token costs; 0 for every other row |
 //! | image runs | 3 each | first row, rows, first row of the image stage: the rows whose values the host staged, in order |
 //! | scores | 2 each | a wanted row (its place among the wanted rows) and a token: the logits the step reads back besides the picks, in order ([`StepOutput::scores`](crate::StepOutput)) |
+//! | lora scales | one f32 per adapter per row | the scale each row applies to each loaded adapter, in the adapters' order (none when the model has no adapters) |
 //!
 //! A segment is **direct** when all of its rows are certain to be accepted (a
 //! slice of a prompt, a generation row without drafts): the recurrent kernels
@@ -211,6 +212,8 @@ const H_INNER: usize = 42;
 const H_OFF_INNER: usize = 43;
 const H_SCORES: usize = 44;
 const H_OFF_SCORES: usize = 45;
+const H_LORA_COUNT: usize = 46;
+const H_OFF_LORA: usize = 47;
 /// The record's step makes the chains of its own-draft windows and nothing
 /// else.
 const RECORD_DRAFTS_ONLY: u32 = 1;
@@ -310,7 +313,7 @@ fn align(n: usize) -> usize {
 /// The bytes the record can take at most, for buffer sizes: a step of up to
 /// `max_rows` rows of at most `max_slots` sequences, of which `wanted` rows
 /// at most have their logits wanted, with a vocabulary of `vocab` tokens.
-pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32) -> usize {
+pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32, loras: u32) -> usize {
     let (rows, slots) = (max_rows as usize, max_slots as usize);
     let wanted = (wanted as usize).min(rows);
     // A segment and a commit per sequence at worst, a run per wanted row; a
@@ -339,7 +342,8 @@ pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32) -> usiz
         + rows * 4
         + rows * 12
         + (rows / 16 + slots) * 12
-        + wanted * SCORES_PER_ROW * 8;
+        + wanted * SCORES_PER_ROW * 8
+        + align(rows * loras as usize * 4);
     bytes.next_multiple_of(256)
 }
 
@@ -554,6 +558,26 @@ impl<'a> RecordWriter<'a> {
         self.put(off, &words)?;
         self.header[H_SCORES] = scores.len() as u32;
         self.header[H_OFF_SCORES] = off as u32;
+        self.end = align(off + words.len() * 4);
+        Ok(())
+    }
+
+    /// The per-row LoRA scales: `adapters` values for each of the record's rows, row after
+    /// row, in the order the rows were written.
+    pub fn lora_scales(&mut self, adapters: u32, scales: &[f32]) -> Result<(), RecordFull> {
+        if adapters == 0 {
+            return Ok(());
+        }
+        assert_eq!(
+            scales.len(),
+            self.n_rows as usize * adapters as usize,
+            "one scale per adapter and row"
+        );
+        let off = self.end;
+        let words: Vec<u32> = scales.iter().map(|scale| scale.to_bits()).collect();
+        self.put(off, &words)?;
+        self.header[H_LORA_COUNT] = adapters;
+        self.header[H_OFF_LORA] = off as u32;
         self.end = align(off + words.len() * 4);
         Ok(())
     }
@@ -865,6 +889,7 @@ impl<'a> RecordView<'a> {
             header[H_OFF_WORTH] as usize + header[H_WORTH] as usize * 4,
             header[H_OFF_IMAGES] as usize + header[H_IMAGES] as usize * 12,
             header[H_OFF_INNER] as usize + header[H_INNER] as usize * 12,
+            header[H_OFF_LORA] as usize + header[H_LORA_COUNT] as usize * rows * 4,
         ];
         if ends.iter().any(|end| *end > bytes.len()) {
             return Err(RecordError::Truncated);
@@ -1114,6 +1139,38 @@ impl<'a> RecordView<'a> {
     /// device's copy.
     pub fn scores_offset(&self) -> usize {
         self.header[H_OFF_SCORES] as usize
+    }
+
+    /// The LoRA section of the record: the byte offset of the per-row scales and the number of
+    /// adapters each row names, or `None` when the record carries none.
+    pub fn lora_section(&self) -> Option<(usize, u32)> {
+        let count = self.header[H_LORA_COUNT];
+        (count > 0).then(|| (self.header[H_OFF_LORA] as usize, count))
+    }
+
+    /// The scale of row `row` for adapter `adapter`.
+    pub fn lora_scale(&self, row: u32, adapter: u32) -> Option<f32> {
+        let (at, count) = self.lora_section()?;
+        if row >= self.rows() || adapter >= count {
+            return None;
+        }
+        let i = at + (row as usize * count as usize + adapter as usize) * 4;
+        Some(f32::from_bits(self.word(i)))
+    }
+
+    /// Which adapters have a non-zero scale on any row of this step. An adapter not named here
+    /// is skipped by the device's low-rank kernels.
+    pub fn lora_active(&self) -> Vec<bool> {
+        let Some((_, count)) = self.lora_section() else { return Vec::new() };
+        let mut active = vec![false; count as usize];
+        for row in 0..self.rows() {
+            for (adapter, slot) in active.iter_mut().enumerate() {
+                if self.lora_scale(row, adapter as u32) != Some(0.0) {
+                    *slot = true;
+                }
+            }
+        }
+        active
     }
 
     /// `(first row, rows)` of run `i`.
@@ -1442,8 +1499,10 @@ mod tests {
     fn the_buffer_size_covers_a_full_step() {
         // 64 rows of 64 sequences, every row wanted on its own, each sequence
         // with a new page, a commit and a table update: the worst case the
-        // planner can build.
-        let bytes = max_bytes(64, 256, 64, 248_320);
+        // planner can build, with LoRA scales whose section adds alignment
+        // padding after the sections before it.
+        let loras = 2;
+        let bytes = max_bytes(64, 256, 64, 248_320, loras);
         let mut buf = vec![0u8; bytes];
         let mut w = RecordWriter::new(&mut buf, 1, 64, 64).unwrap();
         for i in 0..64 {
@@ -1467,11 +1526,14 @@ mod tests {
             .collect();
         let pages: Vec<PageCopy> =
             (0..64).map(|i| PageCopy { from: i, to: 64 + i, cells: 3 }).collect();
-        w.copies(&states, &pages).unwrap();
-        // Every row an image run of its own.
+        // Every row an image run of its own, then the LoRA scales before the copies as the
+        // conductor writes them: the scales' alignment padding must be counted too.
         let images: Vec<ImageRun> =
             (0..64).map(|row| ImageRun { row, rows: 1, stage: row }).collect();
         w.images(&images).unwrap();
+        let scales = vec![0.25f32; 64 * loras as usize];
+        w.lora_scales(loras, &scales).unwrap();
+        w.copies(&states, &pages).unwrap();
         assert!(w.finish().unwrap() <= bytes);
     }
 
@@ -1632,8 +1694,61 @@ mod tests {
     }
 
     #[test]
+    fn the_lora_scales_of_each_row_read_back_as_written() {
+        let scales = [1.0f32, 0.0, 0.25, -0.5, 2.0, 0.75];
+        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let mut buf = vec![0u8; bytes];
+        let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
+        w.segment(0, 0, 3, true).unwrap();
+        for i in 0..3 {
+            w.row(Row { slot: 0, position: i, token: i, context: 0 }).unwrap();
+        }
+        w.lora_scales(2, &scales).unwrap();
+        w.runs(&[(0, 3)]).unwrap();
+        let used = w.finish().unwrap();
+        assert!(used <= bytes);
+        let record = RecordView::new(&buf[..used]).unwrap();
+        let (at, count) = record.lora_section().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(at % 16, 0, "the scales are aligned");
+        for row in 0..3u32 {
+            for adapter in 0..2u32 {
+                let want = scales[(row * 2 + adapter) as usize];
+                let got = record.lora_scale(row, adapter).unwrap();
+                assert_eq!(got.to_bits(), want.to_bits(), "row {row} adapter {adapter}");
+            }
+        }
+        assert_eq!(record.lora_scale(3, 0), None);
+        assert_eq!(record.lora_scale(0, 2), None);
+        // A record whose scales are cut off is refused.
+        assert_eq!(RecordView::new(&buf[..used - 16]).unwrap_err(), RecordError::Truncated);
+
+        // Without adapters there is no section.
+        let (plain, used) = sample();
+        let view = RecordView::new(&plain[..used]).unwrap();
+        assert_eq!(view.lora_section(), None);
+        assert_eq!(view.lora_scale(0, 0), None);
+    }
+
+    #[test]
+    fn the_active_adapters_are_those_with_a_non_zero_scale_on_a_row() {
+        let scales = [0.0f32, -0.0, 0.0, 0.5, 0.0, 0.0];
+        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let mut buf = vec![0u8; bytes];
+        let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
+        w.segment(0, 0, 3, true).unwrap();
+        for i in 0..3 {
+            w.row(Row { slot: 0, position: i, token: i, context: 0 }).unwrap();
+        }
+        w.lora_scales(2, &scales).unwrap();
+        let used = w.finish().unwrap();
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(record.lora_active(), vec![false, true]);
+    }
+
+    #[test]
     fn a_record_has_room_for_the_freed_pages_it_may_name() {
-        let mut buf = vec![0u8; max_bytes(8, 2, 8, 64)];
+        let mut buf = vec![0u8; max_bytes(8, 2, 8, 64, 0)];
         let mut w = RecordWriter::new(&mut buf, 1, 1, 1).unwrap();
         w.segment(0, 0, 1, true).unwrap();
         w.row(Row { slot: 0, position: 0, token: 0, context: 0 }).unwrap();

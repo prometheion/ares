@@ -1,6 +1,6 @@
 [package]
 name = "ares-testing"
-description = "What the tests of both backends share: a generator, weight blocks of every type, and the CPU emulation of a weight product"
+description = "What the tests of the crates share: synthetic models, temporary files, a generator, weight blocks of every type, and the CPU emulation of a weight product"
 publish = false
 version.workspace = true
 edition.workspace = true

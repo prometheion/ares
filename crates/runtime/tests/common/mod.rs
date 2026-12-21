@@ -108,6 +108,7 @@ impl Rng {
 
 pub fn request(prompt: &str, max_tokens: Option<u32>) -> GenerateRequest {
     GenerateRequest {
+        lora: None,
         model: "synthetic".to_owned(),
         prompt: Prompt::Text(prompt.to_owned()),
         sampling: Sampling::default(),
@@ -555,11 +556,12 @@ pub fn engine_threads() -> Vec<String> {
 
 /// Bad requests are refused at once, and nothing was started.
 pub fn bad_requests_are_refused_at_once(rt: &Runtime, context_length: u32) {
-    let wrong_model = GenerateRequest { model: "other".into(), ..request("x", Some(1)) };
+    let wrong_model =
+        GenerateRequest { lora: None, model: "other".into(), ..request("x", Some(1)) };
     assert!(matches!(start(rt, wrong_model), Err(EngineError::ModelNotFound(m)) if m == "other"));
 
     let sampling = Sampling { temperature: Some(f32::NAN), ..Sampling::default() };
-    let bad_sampling = GenerateRequest { sampling, ..request("x", Some(1)) };
+    let bad_sampling = GenerateRequest { lora: None, sampling, ..request("x", Some(1)) };
     assert!(
         matches!(start(rt, bad_sampling), Err(EngineError::InvalidRequest(m)) if m.contains("temperature"))
     );

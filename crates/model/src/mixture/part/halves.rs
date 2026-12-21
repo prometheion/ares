@@ -84,12 +84,13 @@ impl<B: MixtureGpu> Ops for Part<B> {
         y: DevicePtr,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        let act = match x {
-            Input::Half => self.at(s.m),
-            Input::Core => self.at(s.act),
+        let rows = env.record.dims().n_rows;
+        let (act, src) = match x {
+            Input::Half => (self.at(s.m), self.act_values(s.m, self.n, rows)),
+            Input::Core => (self.at(s.act), self.at(s.o)),
         };
         // SAFETY: the caller's.
-        unsafe { Part::product(self, env.stream, m, act, y, env.record.dims().n_rows) }
+        unsafe { Part::product(self, env.stream, m, act, src, y, rows) }
     }
 
     unsafe fn product_two(
@@ -102,13 +103,13 @@ impl<B: MixtureGpu> Ops for Part<B> {
         x: Input,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        let act = match x {
-            Input::Half => self.at(s.m),
-            Input::Core => self.at(s.act),
-        };
         let rows = env.record.dims().n_rows;
+        let (act, src) = match x {
+            Input::Half => (self.at(s.m), self.act_values(s.m, self.n, rows)),
+            Input::Core => (self.at(s.act), self.at(s.o)),
+        };
         // SAFETY: the caller's.
-        unsafe { Part::product_two(self, env.stream, a, ya, b, yb, None, act, rows) }
+        unsafe { Part::product_two(self, env.stream, a, ya, b, yb, None, act, src, rows) }
     }
 
     unsafe fn prepare_for(
@@ -211,6 +212,11 @@ impl<B: MixtureGpu> Ops for Part<B> {
     ) -> Result<(), ModelError> {
         let (stream, rows, s, shape) = (env.stream, env.record.dims().n_rows, self.f.s, r.shape);
         let norm = self.w.at(r.ssm_norm);
+        // An adapted output projection reads the gated norm's f32 values as its low-rank
+        // delta's input; the fused kernels write them too when this matrix is adapted.
+        let f32_out = (r.out.lora != crate::pipeline::weights::NO_LORA
+            && self.lora_group_active(r.out.lora))
+        .then_some(o);
         // SAFETY: the caller's; the forms go to scratch of this part sized for the widest.
         unsafe {
             // The forms the products of a wide step read: both where the types differ.
@@ -226,6 +232,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                     shape.n_v_heads,
                     shape.head_dim,
                     self.eps,
+                    f32_out,
                 )?;
             }
             if self.wide_int8(rows) {
@@ -239,6 +246,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
                     rows * shape.n_v_heads,
                     shape.head_dim,
                     self.eps,
+                    f32_out,
                 )?;
             }
         }

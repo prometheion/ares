@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, KeyFormat};
+use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
@@ -37,7 +37,7 @@ use super::devices::{
     DeviceFacts, Held, Opened, describe_links, facts, hold_devices, ordinals, tower_of,
 };
 use super::files::{
-    DrafterFiles, MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector,
+    DrafterFiles, MtpFiles, chat_options, drafter_files, lora_set, mtp_takes_part, open_projector,
     read_vocabulary,
 };
 use super::host_heap::{Booking, HeapCap};
@@ -163,6 +163,8 @@ struct DensePlan {
     asked: Asked,
     /// Whether K and V of all but the first pages lie in page-locked RAM.
     kv_in_ram: bool,
+    /// The LoRA adapters loaded with the model.
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
 }
 
 impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
@@ -185,7 +187,8 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         // bounded number of cells a row, so the K and V of all but the first pages lie in
         // page-locked RAM.
         let kv_in_ram = plan::AttentionKind::of(&self.gguf).kv_in_ram();
-        Ok(DensePlan { config, asked, kv_in_ram })
+        let lora = lora_set(&self.gguf, self.options)?;
+        Ok(DensePlan { config, asked, kv_in_ram, lora })
     }
 
     fn hold_devices(&mut self, _plan: &DensePlan) -> Result<Vec<Held>, LoadError> {
@@ -204,7 +207,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         D::Gpu: MixtureGpu + Backend,
     {
         let DenseLoad { gguf, options, site, .. } = self;
-        let DensePlan { config, asked, kv_in_ram } = plan;
+        let DensePlan { config, asked, kv_in_ram, lora } = plan;
         let parallel = asked.parallel;
         // The image tower's VRAM is held back on the device that runs it before anything is
         // planned there.
@@ -214,6 +217,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
             held[t].room = held[t].room.saturating_sub(tower_bytes);
         }
         let mut part_options = asked.part_options(options)?;
+        part_options.lora = lora.clone();
         let plan = Planning {
             estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
             part: &part_options,
@@ -506,18 +510,6 @@ impl Asked {
             return Err(refuse(format!("--mmproj: {} takes no image tower", kind.name)));
         }
         let kv = options.kv.unwrap_or(Options::default().kv);
-        // The dense pipeline keeps an indexer's pooled keys in f32 (#333).
-        match options.keys {
-            Some(_) if dense_limit(config).is_none() => {
-                return Err(refuse("--keys does nothing for this model: it has no indexer"));
-            }
-            Some(KeyFormat::F16) => {
-                return Err(refuse(
-                    "--keys f16: the dense pipeline keeps the indexer's pooled keys in f32",
-                ));
-            }
-            _ => {}
-        }
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel == 0 {
             return Err(refuse("--parallel must be at least 1"));
@@ -1635,7 +1627,7 @@ fn log_taken<A: DenseArchitecture>(
             products_line(
                 layouts.full_rate,
                 h.device.nvidia(),
-                layouts.prefill_family,
+                layouts.prefill_family.clone(),
                 &layouts.paths,
                 &layouts.layout_tables
             )

@@ -221,6 +221,7 @@ fn answers(
     for (at, id) in which.zip(&ids) {
         let prompt = prompt(format.as_ref(), questions[at], at >= questions.len() / 2);
         let request = GenerateRequest {
+            lora: None,
             model: loaded.name().to_owned(),
             prompt,
             sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
@@ -365,6 +366,7 @@ fn one(
     let prompt = prompt(runtime.chat_format(loaded.name()).as_ref(), question, thinking);
     let id = RequestId(100);
     let request = GenerateRequest {
+        lora: None,
         model: loaded.name().to_owned(),
         prompt,
         sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },

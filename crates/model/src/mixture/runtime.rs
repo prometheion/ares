@@ -22,7 +22,8 @@
 //! when every device has ended; a step that misses experts is a longer step.
 //! Cancellation and new requests are handled between steps, as for any model.
 
-use std::sync::atomic::AtomicBool;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -31,8 +32,8 @@ use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
 use ares_runtime::{
-    DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec, Model,
-    ModelError, PrefixCache, RecordView, Split,
+    DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec,
+    LoraModel, Model, ModelError, PrefixCache, RecordView, Split,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -44,7 +45,7 @@ use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch};
 use super::ngram;
 use super::open::PartReport;
 use super::options::ModelOptions;
-use super::part::{Frame, MTP_KV, PartShape, Pieces};
+use super::part::{Frame, MTP_KV, Part, PartShape, Pieces};
 use super::placement::{PartPlan, Placement};
 use super::prune::PruneMask;
 use super::usage::{Log, ProfileReport, Usage, UsageStats};
@@ -174,6 +175,13 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     /// The order of the output head's rows and the draft head's rows, which
     /// every drafter reads (`blocks/head.rs`).
     view: HeadView,
+    /// The adapters' dequantized matrices, kept only until every part has uploaded their slices.
+    lora_set: Mutex<Option<Arc<crate::lora::LoraSet>>>,
+    /// The adapters' metadata, for the model's listing and cache keys.
+    lora_info: Option<LoraModel>,
+    /// Which pairs the opened parts bound, and how many parts have opened.
+    lora_bound: Mutex<HashSet<(u32, String)>>,
+    lora_opened: AtomicUsize,
     /// Says when everything above has been dropped. It stays the last field.
     gone: DropLatch,
 }
@@ -272,6 +280,22 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         // step's gathers are the engine's memory to run, counted in `--ram`.
         let widest = opts.pass_rows.max(opts.part.max_rows);
         pinned += ngram::most_bytes(config.ngram.as_ref(), opts.row_cache, widest);
+        let lora_info = opts.part.lora.as_ref().map(|set| LoraModel {
+            files: set
+                .adapters
+                .iter()
+                .zip(set.fingerprints())
+                .map(|(a, fingerprint)| ares_runtime::LoraFile {
+                    path: a.path.display().to_string(),
+                    fingerprint,
+                    initial_scale: a.initial_scale,
+                })
+                .collect(),
+        });
+        // The runtime keeps only the rank in its options, so that the frames of lent VRAM it
+        // plans after the parts opened (`lend`) carry the temporary the parts' own do.
+        let lora_set = opts.part.lora.take();
+        opts.part.lora = lora_set.as_ref().map(|set| Arc::new(set.rank_only()));
         let n = placement.n_devices();
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         let gguf = Arc::new(gguf);
@@ -309,6 +333,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pass_span: OnceLock::new(),
             drive_passes: OnceLock::new(),
             view: HeadView::new(config_vocab, config_vocab, None).map_err(OpenError::Choice)?,
+            lora_set: Mutex::new(lora_set),
+            lora_info,
+            lora_bound: Mutex::new(HashSet::new()),
+            lora_opened: AtomicUsize::new(0),
             gone: DropLatch::new(),
         })
     }
@@ -843,6 +871,14 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.placement.n_devices()
     }
 
+    fn lora(&self) -> Option<ares_runtime::LoraModel> {
+        self.lora_info.clone()
+    }
+
+    fn lora_count(&self) -> u32 {
+        self.lora_info.as_ref().map_or(0, |l| l.files.len() as u32)
+    }
+
     fn links(&self) -> LinkSpec {
         // A split by layers hands the residual of all rows of a step over at
         // once, in a ring of two parcels; the devices that share every layer
@@ -1047,6 +1083,25 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 }
 
 impl<B: MixtureGpu> Qwen4Exp<B> {
+    /// Records the pairs one part bound, and once every part has opened checks that every
+    /// adapter pair was bound somewhere and drops the host's dequantized copies.
+    pub(super) fn note_lora_part(&self, part: &Part<B>) -> Result<(), ModelError> {
+        let Some(set) = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Ok(());
+        };
+        {
+            let mut bound = self.lora_bound.lock().unwrap_or_else(|e| e.into_inner());
+            bound.extend(part.lora_bound_pairs().iter().cloned());
+        }
+        let opened = self.lora_opened.fetch_add(1, Ordering::AcqRel) + 1;
+        if opened == self.placement.n_devices() {
+            let bound = self.lora_bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            set.check_bound(&bound).map_err(|e| ModelError::Invalid(e.to_string()))?;
+            *self.lora_set.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(())
+    }
+
     /// [`Model::open`] on a device of the model's backend.
     pub(crate) fn open_here(
         &self,

@@ -1,0 +1,35 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    FloatRefRO tmp;
+    FloatRefRO b;
+    FloatRef y;
+    FloatRefRO scales;
+    uint rows;
+    uint rank;
+    uint n_out;
+    uint scale_stride;
+} pc;
+
+// y[row][j] += scales[row * scale_stride] * sum_r b[r][j] * tmp[row][r]. Rows are the workgroup
+// index (folded over x and y by grid_1d), the 256-output block is z; B is transposed so threads
+// along j read it coalesced.
+void main() {
+    const uint64_t row = ares_group();
+    const uint j = gl_WorkGroupID.z * 256u + gl_LocalInvocationID.x;
+    if (row >= uint64_t(pc.rows) || j >= pc.n_out) {
+        return;
+    }
+    const float scale = pc.scales.v[uint(row * uint64_t(pc.scale_stride))];
+    FloatRefRO tr = FloatRefRO(uint64_t(pc.tmp) + row * uint64_t(pc.rank) * 4);
+    float sum = 0.0;
+    for (uint r = 0; r < pc.rank; r++) {
+        sum += pc.b.v[uint(uint64_t(r) * uint64_t(pc.n_out) + uint64_t(j))] * tr.v[r];
+    }
+    const uint64_t at = (row * uint64_t(pc.n_out) + uint64_t(j)) * 4;
+    FloatRef yref = FloatRef(uint64_t(pc.y) + at);
+    yref.v[0] += scale * sum;
+}

@@ -130,6 +130,13 @@ impl SplitKind {
     }
 }
 
+/// One LoRA adapter a load names (`--lora`, `--lora-scaled`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraOption {
+    pub path: PathBuf,
+    pub scale: f32,
+}
+
 /// A model drafter, as the operator names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drafter {
@@ -209,9 +216,6 @@ pub struct LoadOptions {
     pub parallel: Option<u32>,
     /// The storage formats of K and of V.
     pub kv: Option<(CacheFormat, CacheFormat)>,
-    /// The storage format of the pooled keys of an indexer (a qwen4 model's sparse attention).
-    /// `None`: the model's default.
-    pub keys: Option<KeyFormat>,
     /// The most host RAM the engine may use, in bytes.
     pub ram: Option<u64>,
     /// The directory in which the prompt cache keeps state on SSD. `None`:
@@ -268,6 +272,10 @@ pub struct LoadOptions {
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
+    /// The LoRA adapters loaded with the model, in their order (their ids are their places).
+    pub loras: Vec<LoraOption>,
+    /// Load the adapters without applying them: their scales start at 0.
+    pub lora_init_without_apply: bool,
     /// Whether a mixture's MTP links attend over a window of the newest cells past the
     /// indexer's dense limit, where the load measures that it costs a link no more than the
     /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
@@ -332,7 +340,6 @@ impl LoadOptions {
             context: None,
             parallel: None,
             kv: None,
-            keys: None,
             ram: None,
             cache: None,
             cache_size: None,
@@ -351,6 +358,8 @@ impl LoadOptions {
             max_request_context: None,
             step_profile: None,
             expert_prune: None,
+            loras: Vec::new(),
+            lora_init_without_apply: false,
             mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
@@ -1082,23 +1091,17 @@ pub fn cache_format(name: &str) -> Option<CacheFormat> {
     CacheFormat::ALL.into_iter().find(|format| format_name(*format) == name)
 }
 
-/// The format of a mixture's indexer's pooled keys where `--keys` names none: f32. f16 (`--keys
-/// f16`) holds them in half the VRAM and decodes 10 to 13 % faster at 512K, and swaps only blocks
-/// within about 3e-4 of the edge of a selection; its change of the next-token distribution at
-/// 128K is that of q8 against f16 K and V within the measurement (KL 1.03, 0.78 and 0.74 times
-/// it on prose, code and German, intervals reaching 1.22, 1.00 and 1.01), deeper it is measured
-/// only through run noise (#333's rule: no larger; "f16 pooled keys" in
-/// `docs/dev/experiments/qwen4-35b.md`). Whether f16 becomes the default is the owner's call.
-pub const SERVED_KEYS: KeyFormat = KeyFormat::F32;
+/// The format of a mixture's indexer's pooled keys: f16. It holds them in half the VRAM and
+/// decodes 10 to 13 % faster at 512K, and swaps only blocks within about 3e-4 of the edge of a
+/// selection; its change of the next-token distribution at 128K is that of q8 against f16 K and
+/// V within the measurement (KL 1.03, 0.78 and 0.74 times it on prose, code and German,
+/// intervals reaching 1.22, 1.00 and 1.01), deeper it is measured only through run noise (#333's
+/// rule: no larger; "f16 pooled keys" in `docs/dev/experiments/qwen4-35b.md`). A load and its
+/// outlook (what `recommend` reports) both take it from here, so the outlook plans the keys' VRAM
+/// the load will hold.
+pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
 
-/// The format of the indexer's pooled keys a load serves: `asked` (`--keys`), else
-/// [`SERVED_KEYS`]. A load and its outlook (what `recommend` reports) both take it from here, so
-/// the outlook plans the keys' VRAM the load will hold.
-pub fn served_keys(asked: Option<KeyFormat>) -> KeyFormat {
-    asked.unwrap_or(SERVED_KEYS)
-}
-
-/// The name of a format of an indexer's pooled keys on the command line and in the log.
+/// The name of a format of an indexer's pooled keys in the log.
 pub fn key_format_name(format: KeyFormat) -> &'static str {
     match format {
         KeyFormat::F32 => "f32",

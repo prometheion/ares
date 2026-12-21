@@ -109,7 +109,19 @@ fn the_name_and_the_arguments_are_the_tools() {
     assert!(sentence("get_weather", &[("days", "3"), ("city", "Köln")]));
     assert!(sentence(
         "get_weather",
-        &[("city", "Köln"), ("days", "3"), ("note", "hi"), ("unit", "celsius")]
+        &[("city", "Köln"), ("days", "3"), ("note", "hi"), ("unit", "fahrenheit")]
+    ));
+    // An optional argument may repeat, in any order, as the grammar's `(opt)*`
+    // allows.
+    assert!(sentence(
+        "get_weather",
+        &[
+            ("city", "Köln"),
+            ("days", "3"),
+            ("unit", "celsius"),
+            ("unit", "fahrenheit"),
+            ("note", "hi"),
+        ]
     ));
     // A required argument is missing, comes twice, or follows an optional one.
     assert!(!sentence("get_weather", &[("city", "Köln")]));

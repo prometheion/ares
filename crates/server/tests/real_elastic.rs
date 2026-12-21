@@ -96,6 +96,7 @@ fn generate(
         true
     });
     let request = GenerateRequest {
+        lora: None,
         model: model.to_owned(),
         prompt: Prompt::Text(text.to_owned()),
         sampling: Sampling::default(),

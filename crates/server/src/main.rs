@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use ares_server::load::DeviceLoader;
 use ares_server::models::{AcquireError, Models, SystemClock};
+use ares_server::options;
 use ares_server::preset::Presets;
 use ares_server::{Config, serve_models};
 use tokio::net::TcpListener;
@@ -89,6 +90,11 @@ async fn main() -> ExitCode {
     }
     // The first line of the log names the binary.
     tracing::info!("{}", ares_server::BUILD_INFO);
+    for place in options::take_ignored() {
+        tracing::warn!(
+            "{place}: the option 'keys' is ignored; the indexer's pooled keys are always f16"
+        );
+    }
     log_panics();
     if let Err(error) = test_switches() {
         tracing::error!(event = "exit", code = 2, reason = %error, "{error}");
@@ -145,6 +151,9 @@ fn check_preset(options: cli::Options) -> ExitCode {
 ///   (`ares_vulkan::without_cooperative_matrices`), so that the prompt kernels of devices without
 ///   them (tiles in shared memory, #216) run on a card that has them, for a check of the whole
 ///   model against the matrix path on the same card.
+/// - `ARES_TEST_VULKAN_CHECK_MATRICES=1` checks the cooperative matrices of every Vulkan device
+///   against the host at load (`ares_vulkan::check_cooperative_matrices`), also on a driver and
+///   an architecture the gate trusts, so that the check runs on the cards there are.
 /// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
 ///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
 ///   so that a tester can time each lever against main's behaviour with one build.
@@ -152,6 +161,7 @@ fn test_switches() -> Result<(), String> {
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
     const PLAIN: &str = "ARES_TEST_VULKAN_PLAIN";
+    const CHECK: &str = "ARES_TEST_VULKAN_CHECK_MATRICES";
     if let Some(text) = std::env::var_os(SUBGROUP) {
         let text = text.to_string_lossy();
         let lanes: u32 =
@@ -167,6 +177,13 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{PLAIN}: the Vulkan devices' cooperative matrices are hidden, the prompt kernels run \
              on tiles in shared memory (a test switch, not for serving)"
+        );
+    }
+    if std::env::var_os(CHECK).is_some() {
+        ares_vulkan::check_cooperative_matrices().map_err(|e| format!("{CHECK}: {e}"))?;
+        tracing::warn!(
+            "{CHECK}: the Vulkan devices' cooperative matrices are checked against the host at \
+             load, also where the driver is trusted (a test switch, not for serving)"
         );
     }
     if let Some(text) = std::env::var_os(STEP) {
@@ -206,14 +223,21 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
-    // The one client there is: what it may fetch is the 0.8B of the correctness run.
-    let hub = Some(ares_hub::Hub::hugging_face());
-    let code = match ares_server::selfcheck::run(&check, hub).await {
-        Ok(report) if report.result == "failed" => 1,
-        Ok(_) => 0,
-        Err(message) => {
-            tracing::error!("self-check: {message}");
-            eprintln!("error: {message}");
+    // A signal drops the check's future, and the guard of its synthetic model
+    // removes the temporary directory on the way out.
+    let mut signals = Signals::install();
+    let code = tokio::select! {
+        result = ares_server::selfcheck::run(&check) => match result {
+            Ok(report) if report.result == "failed" => 1,
+            Ok(_) => 0,
+            Err(message) => {
+                tracing::error!("self-check: {message}");
+                eprintln!("error: {message}");
+                1
+            }
+        },
+        () = signals.next() => {
+            tracing::info!("self-check: interrupted");
             1
         }
     };

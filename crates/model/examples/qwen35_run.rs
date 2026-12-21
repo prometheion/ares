@@ -10,6 +10,7 @@
 //!     [--step-rows N] [--layouts measured|file|device] [--prompt-weight 1]
 //!     [--show-layouts] [--kv q8,q8] [--fingerprint FILE] [--windows 1,8,16]
 //!     [--wire f16|f32] [--quality DIR --quality-out DIR [--against DIR]] [--launches]
+//!     [--lora FILE]... [--lora-scaled FILE:SCALE]...
 //! ```
 //!
 //! - `--attention-shares A,B`: with a tensor split, the devices' shares of
@@ -223,6 +224,8 @@ struct Args {
     quality_rows: u32,
     /// Steps launched kernel by kernel, not in CUDA graphs ([`Options::graphs`]).
     launches: bool,
+    /// LoRA adapters and their initial scales.
+    loras: Vec<(PathBuf, f32)>,
 }
 
 impl Args {
@@ -279,6 +282,7 @@ fn parse() -> Args {
         against: None,
         quality_rows: 128,
         launches: false,
+        loras: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     let list = |v: String| v.split(',').map(str::to_owned).collect::<Vec<_>>();
@@ -371,6 +375,21 @@ fn parse() -> Args {
                 let pair = value();
                 let (name, text) = pair.split_once('=').expect("--chat-var name=value");
                 args.chat_vars.push((name.to_owned(), text.to_owned()));
+            }
+            "--lora" => {
+                for path in list(value()) {
+                    let path = path.trim();
+                    assert!(!path.is_empty(), "--lora needs a file");
+                    args.loras.push((PathBuf::from(path), 1.0));
+                }
+            }
+            "--lora-scaled" => {
+                for item in list(value()) {
+                    let (path, scale) =
+                        item.trim().rsplit_once(':').expect("--lora-scaled FILE:SCALE");
+                    let scale: f32 = scale.parse().expect("the scale of --lora-scaled");
+                    args.loras.push((PathBuf::from(path), scale));
+                }
             }
             other if args.model.as_os_str().is_empty() => args.model = other.into(),
             other => panic!("unknown argument {other}"),
@@ -783,6 +802,14 @@ fn median(values: &mut [f64]) -> f64 {
     values.get(values.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
+/// The LoRA adapters the arguments name for `gguf`.
+fn lora_set(args: &Args, gguf: &Gguf) -> Option<Arc<ares_model::lora::LoraSet>> {
+    if args.loras.is_empty() {
+        return None;
+    }
+    Some(Arc::new(ares_model::lora::LoraSet::load(gguf, &args.loras).expect("the LoRA adapters")))
+}
+
 fn main() {
     let args = parse();
     let spread = match (args.split.as_str(), &args.balance) {
@@ -808,7 +835,7 @@ fn main() {
     let vocabulary: Option<Arc<[u32]>> = args.draft_vocab.as_ref().map(|path| {
         ares_model::files::read_draft_vocabulary(path).expect("the draft vocabulary").into()
     });
-    let options = Options {
+    let mut options = Options {
         precision: args.precision,
         wire: args.wire,
         layouts: args.layouts,
@@ -831,6 +858,7 @@ fn main() {
 
     let begun = Instant::now();
     let gguf = Gguf::open(&args.model).expect("the model file");
+    options.lora = lora_set(&args, &gguf);
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let name = args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let model = Arc::new(
@@ -1130,6 +1158,7 @@ fn ask(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: String::new(),
                 prompt: Prompt::Chat {
                     messages: vec![ares_api::Message::new(Role::User, question)],
@@ -1199,7 +1228,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         ares_model::files::read_draft_vocabulary(path).expect("the draft vocabulary").into()
     });
     let profile = Arc::new(Profile::new());
-    let options = Options {
+    let mut options = Options {
         precision: args.precision,
         wire: args.wire,
         layouts: args.layouts,
@@ -1221,6 +1250,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
         // A qwen35 model's attention reads every cell: its K and V stay in VRAM.
+        lora: None,
         pool_pages: 0,
         near_pages: None,
     };
@@ -1230,6 +1260,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         devices.iter().map(|d| d.mem_info().expect("memory").free).collect();
     let begun = Instant::now();
     let gguf = Gguf::open(&args.model).expect("the model file");
+    options.lora = lora_set(args, &gguf);
     let pages = pool_pages(&gguf, spread, &options, &devices, &free_before, args.context);
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let chat = ChatOptions {
@@ -1567,6 +1598,7 @@ fn converse(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: String::new(),
                 prompt: Prompt::Chat {
                     messages,
@@ -1599,7 +1631,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
     let text = std::fs::read_to_string(args.text.as_ref().expect("--text FILE is needed"))
         .expect("the text");
     let profile = Arc::new(Profile::new());
-    let options = Options {
+    let mut options = Options {
         precision: args.precision,
         wire: args.wire,
         layouts: args.layouts,
@@ -1617,6 +1649,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
         args.devices.iter().map(|d| Device::open(*d, Wait::Block).expect("open device")).collect();
     let chat = ChatOptions { enable_thinking: false, ..ChatOptions::default() };
     let gguf = Gguf::open(&args.model).expect("the model file");
+    options.lora = lora_set(args, &gguf);
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let model = Arc::new(
         Qwen35::new(gguf, tokenizer, String::new(), spread, options, args.context)

@@ -47,7 +47,7 @@ pub use decision::{
     MAX_REQUEST_TOKENS, Question, QuestionKind, Rendered, SINGLE_LABELS, question_prompt,
     state_text, user_turn,
 };
-pub use engine::{Engine, ModelCard};
+pub use engine::{Engine, LoraAdapter, ModelCard};
 pub use error::EngineError;
 pub use event::{
     Alternative, DRAFT_POSITIONS, DRAFT_SOURCES, Drafts, Event, FinishReason, Progress,
@@ -55,7 +55,7 @@ pub use event::{
 };
 pub use json::Json;
 pub use message::{Image, Message, Role};
-pub use request::{GenerateRequest, Prompt, RequestId};
+pub use request::{GenerateRequest, LoraSelection, Prompt, RequestId};
 pub use sampling::{
     BiasKey, LOGIT_BIAS_MAX, LOOP_PERIOD, LOOP_PERIOD_MAX, LOOP_TOKENS, LogitBias, LogprobRequest,
     LoopLimits, PENALTY_WINDOW_MAX, RUN_TOKENS, SAMPLER_STAGES_MAX, SamplerKind, Sampling,

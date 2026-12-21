@@ -502,10 +502,13 @@ impl<D: SlotDevice> ExpertStore<D> {
                     (self.pieces.layout.slot_at(pool, from), self.pieces.layout.slot_at(pool, to));
                 // SAFETY: both slots are inside the region and locked, they
                 // are different slots of one pool, and nothing reads or
-                // writes the tier's memory now (`ram_quiet`).
+                // writes the tier's memory now (`ram_quiet`). Where the pieces
+                // have memory of their own the slots lie in the memory of
+                // their pieces, which are two (or one: a slot is not
+                // copied onto itself).
                 unsafe {
-                    let region = self.region.ptr().as_ptr();
-                    std::ptr::copy_nonoverlapping(region.add(from), region.add(to), stride);
+                    let (src, dst) = (self.region.at(from, stride), self.region.at(to, stride));
+                    std::ptr::copy_nonoverlapping(src, dst, stride);
                 }
             }
             self.ram_skip[pool][to as usize] = self.ram_skip[pool][from as usize];

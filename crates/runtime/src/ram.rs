@@ -54,7 +54,7 @@
 mod cgroup;
 mod machine;
 
-use std::any::Any;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
@@ -67,7 +67,7 @@ pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::FLOOR_PLACES;
 use crate::error::RuntimeError;
-use crate::expert_store::{Claim, Locker, Place, PoolSeat, StoreError, worth_past};
+use crate::expert_store::{Claim, Locked, Locker, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
 
 /// The conversation whose K and V beyond VRAM rank above the tier of experts (#246), as the
@@ -1210,6 +1210,11 @@ impl ContextRegion {
                 self.map.len
             ))));
         }
+        if !self.device.imports_host_pages() {
+            // A device that takes no host pages has memory of its own for the piece (#438).
+            let mut locks = self.lock_piece(&[(at, len)])?;
+            return Ok(locks.pop().expect("a lock for the one span"));
+        }
         self.ram.book_context(len as u64).map_err(|short| Ok(ContextShort(short)))?;
         // From here on the booking goes back when the lock is dropped, or here.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Context, bytes: len as u64 };
@@ -1227,13 +1232,95 @@ impl ContextRegion {
             ))));
         }
         Ok(ContextLock {
-            registration: Some(registration),
-            booking: Some(booking),
-            map: self.map.clone(),
-            ptr,
+            memory: LockMemory::Pages {
+                registration: Some(registration),
+                booking: Some(booking),
+                map: self.map.clone(),
+                ptr,
+            },
             device,
             len,
         })
+    }
+
+    /// Whether the device takes the region's own pages where they lie ([`ContextRegion::lock`]
+    /// locks them): not on AMD's Vulkan drivers, which take only memory they allocate
+    /// themselves ([`ContextRegion::lock_piece`], #438).
+    pub fn in_place(&self) -> bool {
+        self.device.imports_host_pages()
+    }
+
+    /// For a device that takes no host pages: books the spans' bytes together and allocates
+    /// them as one piece of the driver's memory (zeroed), with a lock for each span at the
+    /// address the device reads it. The region's own pages are not used; the spans (`(at, len)`
+    /// whole pages of the region) only say how much each lock holds. The memory is freed and
+    /// unbooked once every lock of the piece is dropped, where no step runs. `Err(Ok(short))`
+    /// when the limit has no room for the piece now, or the driver has none (the tier of experts
+    /// may give memory up, as for [`ContextRegion::lock`]).
+    pub fn lock_piece(
+        &self,
+        spans: &[(usize, usize)],
+    ) -> Result<Vec<ContextLock>, Result<ContextShort, ModelError>> {
+        if self.device.imports_host_pages() {
+            return Err(Err(ModelError::Invalid(format!(
+                "{} takes host pages in place: lock them one by one",
+                self.device.name()
+            ))));
+        }
+        let (total, insides) =
+            piece_offsets(spans, self.map.len).map_err(|e| Err(ModelError::Invalid(e)))?;
+        self.ram.book_context(total as u64).map_err(|short| Ok(ContextShort(short)))?;
+        // From here on the booking goes back when the memory is freed, or here.
+        let booking = Booking { ram: self.ram.clone(), user: Booked::Context, bytes: total as u64 };
+        // Zeroed: the slots of far pages that no page owns yet are read as any others are.
+        let (memory, base) = match self.device.allocated(total, true) {
+            Ok(allocated) => allocated,
+            Err(e) if e.is_no_room() => return Err(Ok(ContextShort(total as u64))),
+            Err(e) => return Err(Err(e.into())),
+        };
+        let piece = Arc::new(Allocated { held: Some((memory, booking)) });
+        Ok(spans
+            .iter()
+            .zip(&insides)
+            .map(|((_, len), inside)| ContextLock {
+                memory: LockMemory::Allocated(Some(piece.clone())),
+                device: base.offset(*inside),
+                len: *len,
+            })
+            .collect())
+    }
+}
+
+/// The bytes of a piece of the driver's memory that holds `spans` (`(at, len)`: whole pages of a
+/// region of `region` bytes) one after the other, and where each starts in it.
+fn piece_offsets(spans: &[(usize, usize)], region: usize) -> Result<(usize, Vec<u64>), String> {
+    let mut total = 0usize;
+    let mut insides = Vec::with_capacity(spans.len());
+    for (at, len) in spans {
+        if *len == 0 || !at.is_multiple_of(4096) || !len.is_multiple_of(4096) || at + len > region {
+            return Err(format!("a piece of {len} bytes at {at} of a region of {region} bytes"));
+        }
+        insides.push(total as u64);
+        total += len;
+    }
+    if total == 0 {
+        return Err("a piece of no bytes".into());
+    }
+    Ok((total, insides))
+}
+
+/// The driver's memory of one piece of a [`ContextRegion`] on a device that takes no host
+/// pages, shared by the locks of the piece: freed and then unbooked when the last is dropped,
+/// where no step runs.
+struct Allocated {
+    held: Option<(HostPinned, Booking)>,
+}
+
+impl Drop for Allocated {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            ares_cuda::gate::retire(held);
+        }
     }
 }
 
@@ -1241,13 +1328,23 @@ impl ContextRegion {
 /// unbooked when dropped, in that order, where no step runs (at once between
 /// steps, else when the step ends: [`ares_cuda::gate::retire`]).
 pub struct ContextLock {
-    registration: Option<HostLock>,
-    booking: Option<Booking>,
-    map: Arc<Mapping>,
-    ptr: *mut u8,
+    memory: LockMemory,
     /// Where the device reads and writes the piece.
     device: DevicePtr,
     len: usize,
+}
+
+/// What a [`ContextLock`] holds.
+enum LockMemory {
+    /// Pages of the region, locked in place for the device.
+    Pages {
+        registration: Option<HostLock>,
+        booking: Option<Booking>,
+        map: Arc<Mapping>,
+        ptr: *mut u8,
+    },
+    /// A share of the memory the driver allocated for a piece ([`ContextRegion::lock_piece`]).
+    Allocated(Option<Arc<Allocated>>),
 }
 
 // SAFETY: the lock is a token for memory that only its owner's kernels touch.
@@ -1277,10 +1374,16 @@ impl ContextLock {
 
 impl Drop for ContextLock {
     fn drop(&mut self) {
-        // Unlocked first (locked pages cannot be given back), then given back
-        // to the system, then unbooked: a tuple drops its fields in order.
-        let discard = Discard { _map: self.map.clone(), ptr: self.ptr, len: self.len };
-        ares_cuda::gate::retire((self.registration.take(), discard, self.booking.take()));
+        match &mut self.memory {
+            LockMemory::Pages { registration, booking, map, ptr } => {
+                // Unlocked first (locked pages cannot be given back), then given back
+                // to the system, then unbooked: a tuple drops its fields in order.
+                let discard = Discard { _map: map.clone(), ptr: *ptr, len: self.len };
+                ares_cuda::gate::retire((registration.take(), discard, booking.take()));
+            }
+            // The memory goes with the last lock of its piece (`Allocated::drop`).
+            LockMemory::Allocated(piece) => drop(piece.take()),
+        }
     }
 }
 
@@ -1375,27 +1478,82 @@ pub(crate) unsafe fn lock_for_device(
     }
 }
 
+/// What holds a piece of host memory that a device reaches.
+pub(crate) enum PieceHold {
+    /// The process's own pages, locked in place for the device.
+    Locked { _lock: HostLock },
+    /// Memory the driver allocated for the host (a device that takes no host pages, #438),
+    /// freed when this is dropped.
+    Owned { _memory: HostPinned },
+}
+
+/// Makes `len` bytes at `ptr` reachable by `device`: locked in place where the device takes host
+/// pages ([`lock_for_device`]), otherwise memory of its own that the driver allocates (the pages
+/// are not touched, and `ptr` is not used), at the address the second part gives. The driver's
+/// refusal for lack of memory is [`StoreError::NoRoom`]: a piece is then not taken, and the tier
+/// stays as it is.
+///
+/// # Safety
+///
+/// That of the registration where the device takes host pages: `ptr` valid for `len` bytes
+/// until the hold is dropped.
+pub(crate) unsafe fn lock_piece(
+    device: &HostDevice,
+    ptr: *mut u8,
+    len: usize,
+    what: &str,
+) -> Result<(PieceHold, Option<NonNull<u8>>), StoreError> {
+    if device.imports_host_pages() {
+        // SAFETY: the caller's.
+        let lock = unsafe { lock_for_device(device, ptr, len, what)? };
+        return Ok((PieceHold::Locked { _lock: lock }, None));
+    }
+    // Not zeroed: the tier's slots are written (read from the file or copied down from VRAM)
+    // before anything reads them.
+    match device.allocated(len, false) {
+        Ok((mut memory, _)) => {
+            let at = NonNull::new(memory.as_mut_ptr())
+                .ok_or_else(|| StoreError::Plan(format!("the driver mapped the {what} at null")))?;
+            Ok((PieceHold::Owned { _memory: memory }, Some(at)))
+        }
+        Err(e) if e.is_no_room() => Err(StoreError::NoRoom(format!(
+            "the driver has no room for {} of the {what}: {e}",
+            Bytes(len as u64)
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
 struct ExpertPieces {
     ram: PinnedRam,
     device: HostDevice,
 }
 
 impl Locker for ExpertPieces {
-    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
+    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
         self.ram.book_experts(len as u64).map_err(StoreError::NoRoom)?;
-        // Given back as it is dropped when the registration fails.
+        // Given back as it is dropped when the lock fails.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Experts, bytes: len as u64 };
         // Mapped for the devices: those that read the misses where they lie in RAM read
-        // the tier at its host addresses (`expert_store/far.rs`, #219).
-        // SAFETY: the caller's contract is that of the registration.
-        let registration = unsafe { lock_for_device(&self.device, ptr, len, "tier of experts")? };
-        Ok(Box::new(ExpertPiece(Some((registration, booking)))))
+        // the tier at its host addresses (`expert_store/far.rs`, #219). A device that takes no
+        // host pages has memory of its own for the piece (#438).
+        // SAFETY: the caller's contract is that of the lock.
+        let (hold, at) = unsafe { lock_piece(&self.device, ptr, len, "tier of experts")? };
+        let piece = Box::new(ExpertPiece(Some((hold, booking))));
+        Ok(match at {
+            Some(at) => Locked::elsewhere(piece, at),
+            None => Locked::here(piece),
+        })
+    }
+
+    fn in_place(&self) -> bool {
+        self.device.imports_host_pages()
     }
 }
 
-/// A locked piece of the tier of experts: unlocked and then unbooked when it is
-/// dropped, where no step runs.
-struct ExpertPiece(Option<(HostLock, Booking)>);
+/// A locked piece of the tier of experts: unlocked (or its memory freed) and then unbooked when
+/// it is dropped, where no step runs.
+struct ExpertPiece(Option<(PieceHold, Booking)>);
 
 impl Drop for ExpertPiece {
     fn drop(&mut self) {
@@ -1695,6 +1853,23 @@ mod tests {
     use ares_core::units::{GIB, MIB};
 
     use super::*;
+
+    /// #438: the locks of one piece of the driver's memory lie one after the other in it, in the
+    /// order of the spans, whatever the spans' places in the region; bad spans are named.
+    #[test]
+    fn a_piece_of_the_drivers_memory_holds_its_spans_one_after_the_other() {
+        let region = 64 * 4096;
+        let spans = [(8 * 4096, 3 * 4096), (40 * 4096, 4096), (0, 5 * 4096)];
+        let (total, insides) = piece_offsets(&spans, region).unwrap();
+        assert_eq!(total, 9 * 4096);
+        assert_eq!(insides, [0, 3 * 4096, 4 * 4096]);
+        assert!(piece_offsets(&[], region).is_err(), "a piece of no bytes");
+        assert!(piece_offsets(&[(0, 0)], region).is_err(), "a span of no bytes");
+        assert!(piece_offsets(&[(100, 4096)], region).is_err(), "not on a page");
+        assert!(piece_offsets(&[(0, 5000)], region).is_err(), "not whole pages");
+        let past = piece_offsets(&[(62 * 4096, 3 * 4096)], region).unwrap_err();
+        assert!(past.contains("a region of 262144 bytes"), "{past}");
+    }
 
     #[test]
     fn the_tier_of_experts_may_take_all_the_limit_leaves_and_the_checkpoints_give_way_to_it() {

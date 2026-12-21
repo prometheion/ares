@@ -294,7 +294,6 @@ fn the_real_files_are_of_their_models() {
         ("ARES_TEST_FLASH_NEXT", Some("qwen3.8-flash-next")),
         ("ARES_TEST_QWEN4_35B", Some("qwen4-35b-a3b")),
         ("ARES_TEST_MUSE", Some("muse-glimmer")),
-        ("ARES_TEST_QWEN35_0_8B", None),
     ] {
         let Some(path) = std::env::var_os(variable) else {
             eprintln!("skipped: set {variable} to run this test on that file");

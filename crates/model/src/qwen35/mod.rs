@@ -7,6 +7,7 @@ pub mod config;
 pub mod device;
 mod error;
 pub mod reference;
+pub use ares_testing::synthetic::qwen35 as synthetic;
 pub mod weights;
 
 pub use arch::Architecture;

@@ -1,0 +1,25 @@
+//! Made-up GGUF models for every supported architecture, so that the
+//! configuration, the references, the pipelines, the drafters, the tokenizer,
+//! the grammar engine and the server can all be tested without downloading a
+//! real model.
+//!
+//! Each architecture has its generator under its own module:
+//!
+//! - [`qwen35`] (`crates/testing/src/synthetic/qwen35`, re-exported here): dense recurrent and
+//!   attention models, in memory, with optional next-token-prediction block,
+//!   tied or untied head and a byte-level vocabulary with Qwen3.5's chat
+//!   template;
+//! - [`qwen4exp`] (`crates/model/src/qwen4exp/synthetic`): mixtures of experts
+//!   and dense Qwen4 models, small and of realistic widths, written streamed;
+//! - [`qwen3vl`] (`crates/model/src/qwen3vl/synthetic`): the image tower and
+//!   its merger, `clip` projector files.
+//!
+//! Values are generated from a seed, so a test's inputs are the same on every
+//! machine. A file carries the metadata its loader checks and, when byte-level
+//! vocabulary mode is on, the tokenizer keys a served file needs.
+
+pub use ares_testing::synthetic::vocab;
+
+pub use crate::qwen3vl::synthetic as qwen3vl;
+pub use crate::qwen4exp::synthetic as qwen4exp;
+pub use crate::qwen35::synthetic as qwen35;

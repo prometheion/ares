@@ -9,7 +9,6 @@
 use std::path::PathBuf;
 
 use ares_api::Json;
-use ares_cuda::KeyFormat;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
@@ -268,7 +267,9 @@ impl Opt {
 
 /// Every option as data, for `ares --help-json`: what a program that supervises Ares reads
 /// instead of the help text. One JSON object: `ares` (what the build is, as `--version` says
-/// it) and `options`, in the order of the help, each with
+/// it), `architectures` (the `general.architecture` names of the models this build loads as a
+/// main model, in the loader's stable order; drafter files are not among them) and `options`, in
+/// the order of the help, each with
 /// - `flag` (`--context`), `short` (`-rea`) and `off` (the spelling of a switch that switches
 ///   it off) where it has them, else null;
 /// - `key`, the name in a configuration or preset file (`context`), and `env`, its variable of
@@ -332,8 +333,10 @@ pub fn help_json() -> String {
             ])
         })
         .collect();
+    let architectures: Vec<Json> = crate::load::architectures().map(Json::from).collect();
     let document = Json::object([
         ("ares", Json::from(crate::BUILD_INFO)),
+        ("architectures", Json::Array(architectures)),
         ("options", Json::Array(options)),
         ("preset_keys", Json::Array(preset_keys)),
     ]);
@@ -397,7 +400,8 @@ pub const OPTIONS: &[Opt] = &[
         "--help-json",
         "",
         "Print every option as JSON and exit: its flag, its key in a file, its variable of the \
-         environment, the kind of its value, its choices, its default, its scope and its help",
+         environment, the kind of its value, its choices, its default, its scope and its help, \
+         and the model architectures the build loads",
     )
     .switch(None),
     Opt::command(
@@ -550,14 +554,6 @@ pub const OPTIONS: &[Opt] = &[
          models take every format. The formats from q7 on store a tile of 128 cells relative \
          to its mean and keep the first tile and the newest cells exact [default: q8]",
     ),
-    Opt::model(
-        "--keys",
-        "<FORMAT>",
-        "Storage format of the pooled keys of a sparse attention's indexer (the qwen4 \
-         models): f32 or f16. f16 halves their VRAM and the time their scores take at depth \
-         and may swap two blocks whose scores are nearly equal; the dense pipeline keeps f32 \
-         [default: f32]",
-    ),
     Opt::server(
         "--vram",
         "<SIZE>",
@@ -618,6 +614,31 @@ pub const OPTIONS: &[Opt] = &[
          and restarts; once written, it keeps only what RAM holds until the oldest of it is a \
          day old, and still reads what the drive has [default: no limit]",
     ),
+    Opt::model(
+        "--lora",
+        "<FILE>",
+        "A LoRA adapter in llama.cpp's GGUF format (general.type = adapter, \
+         adapter.type = lora, tensors named after the model's with .lora_a and .lora_b). \
+         May be given several times or as a comma-separated list; each adapter starts with \
+         scale 1 and can be scaled per request in the lora field or changed at \
+         /lora-adapters [default: none]",
+    )
+    .repeats()
+    .heading("LoRA adapters."),
+    Opt::model(
+        "--lora-scaled",
+        "<FILE:SCALE>",
+        "A LoRA adapter with its starting scale, as FILE:SCALE; several separated by commas \
+         or given by repeating the option [default: none]",
+    )
+    .repeats(),
+    Opt::model(
+        "--lora-init-without-apply",
+        "",
+        "Load the LoRA adapters with scale 0, without applying them until a request or \
+         /lora-adapters sets a scale [default: off]",
+    )
+    .switch(None),
     Opt::model(
         "--drafters",
         "<LIST>",
@@ -1172,6 +1193,26 @@ pub fn lookup(name: &str) -> Option<(&'static str, Kind)> {
     find(name).filter(|(opt, _)| opt.scope == Scope::Model).map(|(opt, kind)| (opt.flag, kind))
 }
 
+/// The name of the option `--keys`, removed: the indexer's pooled keys are always f16. A
+/// deliberate exception to "an unknown option is an error": a command line, an environment, a
+/// configuration file or a preset of the time the option existed still starts. It is neither
+/// listed nor parsed; each place that names it is noted, and the server logs one line for it.
+pub const RETIRED_KEYS: &str = "keys";
+
+thread_local! {
+    static IGNORED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that `place` (`--keys`, `ARES_KEYS`, `file.ini:3`) named the removed option.
+pub fn ignore_retired(place: impl Into<String>) {
+    IGNORED.with(|list| list.borrow_mut().push(place.into()));
+}
+
+/// The places noted since the last call, for the log.
+pub fn take_ignored() -> Vec<String> {
+    IGNORED.with(|list| std::mem::take(&mut *list.borrow_mut()))
+}
+
 /// The option a key of a file names (`context`). `unknown` says, for a key
 /// that is no option and no name of llama-server's, where the keys are
 /// listed.
@@ -1477,13 +1518,6 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 _ => return Err(invalid("--kv", value, expected)),
             });
         }
-        "--keys" => {
-            let format = [KeyFormat::F32, KeyFormat::F16]
-                .into_iter()
-                .find(|f| plan::key_format_name(*f) == value)
-                .ok_or_else(|| invalid("--keys", value, "f32 or f16"))?;
-            load.keys = Some(format);
-        }
         "--ram" => {
             let expected = "a size such as 16G or 512M";
             load.ram =
@@ -1507,6 +1541,37 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 Some(size.ok_or_else(|| invalid("--cache-write-budget", value, expected))?);
         }
         "--drafters" => load.drafters = Some(drafters(value)?),
+        "--lora" => {
+            for item in value.split(',').map(str::trim) {
+                if item.is_empty() {
+                    return Err(invalid("--lora", value, "adapter files separated by commas"));
+                }
+                load.loras.push(plan::LoraOption { path: PathBuf::from(item), scale: 1.0 });
+            }
+        }
+        "--lora-scaled" => {
+            let expected = "FILE:SCALE, with several separated by commas";
+            for item in value.split(',').map(str::trim) {
+                let (path, scale) = item
+                    .rsplit_once(':')
+                    .ok_or_else(|| invalid("--lora-scaled", value, expected))?;
+                if path.is_empty() {
+                    return Err(invalid("--lora-scaled", value, expected));
+                }
+                let scale: f32 = number("--lora-scaled", scale, expected)?;
+                if !scale.is_finite() {
+                    return Err(invalid("--lora-scaled", value, expected));
+                }
+                load.loras.push(plan::LoraOption { path: PathBuf::from(path), scale });
+            }
+        }
+        "--lora-init-without-apply" => {
+            load.lora_init_without_apply = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(invalid("--lora-init-without-apply", value, "true or false")),
+            };
+        }
         "--window" => {
             let expected = "a number of rows, at least 2";
             let rows: u32 = number("--window", value, expected)?;
@@ -1689,6 +1754,62 @@ mod tests {
     }
 
     #[test]
+    fn lora_options_take_files_scales_and_whether_to_apply_at_start() {
+        let mut model = ModelOptions::default();
+        assert!(model.load.loras.is_empty() && !model.load.lora_init_without_apply);
+        set(&mut model, "--lora", "a.gguf").unwrap();
+        assert_eq!(
+            model.load.loras,
+            vec![plan::LoraOption { path: PathBuf::from("a.gguf"), scale: 1.0 }]
+        );
+        set(&mut model, "--lora", "b.gguf, /models/c.gguf").unwrap();
+        assert_eq!(
+            model.load.loras,
+            vec![
+                plan::LoraOption { path: PathBuf::from("a.gguf"), scale: 1.0 },
+                plan::LoraOption { path: PathBuf::from("b.gguf"), scale: 1.0 },
+                plan::LoraOption { path: PathBuf::from("/models/c.gguf"), scale: 1.0 },
+            ]
+        );
+        set(&mut model, "--lora-scaled", "d.gguf:0.5").unwrap();
+        set(&mut model, "--lora-scaled", "e.gguf:2, f.gguf:-0.25").unwrap();
+        assert_eq!(
+            &model.load.loras[3..],
+            &[
+                plan::LoraOption { path: PathBuf::from("d.gguf"), scale: 0.5 },
+                plan::LoraOption { path: PathBuf::from("e.gguf"), scale: 2.0 },
+                plan::LoraOption { path: PathBuf::from("f.gguf"), scale: -0.25 },
+            ]
+        );
+        // A path with a colon in it is not split at the first colon.
+        set(&mut model, "--lora-scaled", "dir:name.gguf:0.75").unwrap();
+        assert_eq!(
+            model.load.loras.last().unwrap(),
+            &plan::LoraOption { path: PathBuf::from("dir:name.gguf"), scale: 0.75 }
+        );
+        set(&mut model, "--lora-init-without-apply", "true").unwrap();
+        assert!(model.load.lora_init_without_apply);
+        set(&mut model, "--lora-init-without-apply", "false").unwrap();
+        assert!(!model.load.lora_init_without_apply);
+
+        for (flag, value, words) in [
+            ("--lora", ",", "adapter files separated by commas"),
+            ("--lora", "a.gguf,", "adapter files separated by commas"),
+            ("--lora-scaled", "a.gguf", "FILE:SCALE"),
+            ("--lora-scaled", ":1", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:abc", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:inf", "FILE:SCALE"),
+            ("--lora-scaled", "a.gguf:NaN", "FILE:SCALE"),
+            ("--lora-init-without-apply", "yes", "true or false"),
+        ] {
+            let error = set(&mut ModelOptions::default(), flag, value).unwrap_err();
+            assert_eq!(error.flag, flag, "{flag} {value}");
+            assert!(error.expected.contains(words), "{flag} {value}: {}", error.expected);
+        }
+    }
+
+    #[test]
     fn the_environment_names_what_the_file_names() {
         assert_eq!(variable_of("--top-p"), "ARES_TOP_P");
         let document: serde_json::Value = serde_json::from_str(&help_json()).unwrap();
@@ -1697,6 +1818,23 @@ mod tests {
             let key = opt["key"].as_str().unwrap();
             assert_eq!(opt["flag"], format!("--{key}"));
             assert_eq!(opt["env"], format!("ARES_{}", key.replace('-', "_").to_uppercase()));
+        }
+    }
+
+    /// The list `--help-json` gives is the one the loader dispatches through, so a build that
+    /// runs another architecture cannot leave it out.
+    #[test]
+    fn help_json_lists_the_loaders_architectures() {
+        let document: serde_json::Value = serde_json::from_str(&help_json()).unwrap();
+        let architectures: Vec<&str> = document["architectures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert_eq!(architectures, crate::load::architectures().collect::<Vec<_>>());
+        for architecture in &architectures {
+            assert!(crate::load::is_implemented(architecture), "{architecture}");
         }
     }
 }

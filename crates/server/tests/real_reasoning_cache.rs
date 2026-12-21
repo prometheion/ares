@@ -1,29 +1,28 @@
 //! A conversation whose client sends the reasoning of every reply back
 //! continues from the prefix cache with nothing computed again, through the
-//! server, with the real Qwen3.5-0.8B on a GPU.
+//! server, with the synthetic small `qwen35` model on a GPU.
 //!
 //! The server runs in this process, over the real engine, so that the test can
 //! read the engine's report of each request (`Snapshot::requests`) as well as
 //! `/metrics`. Requests go through the router without a socket.
 //!
-//! The 0.8B's own chat template writes the thinking of a turn into the prompt
+//! The model's own chat template writes the thinking of a turn into the prompt
 //! only after the last user message, so a conversation with it cannot continue
 //! from its own replies. The model here is served with a template that has the
 //! structure of the Qwen3.8 templates instead: the text of the template of
 //! Qwen3.8-27B if `ARES_TEST_QWEN38_27B` names that model file (the template is
 //! read from the file, not copied), a short one written for this test if not.
-//! A test with the 0.8B's own template shows what that costs.
+//! A test with the model's own template shows what that costs.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B` (the 0.8B);
-//! `ARES_TEST_DEVICE` names the device (default 0). Lines that start with
-//! `RES` are measurements.
+//! Needs `ARES_TEST_CUDA=1`; the model is the synthetic `qwen35` file with a
+//! byte-level vocabulary. `ARES_TEST_DEVICE` names the device (default 0).
+//! Lines that start with `RES` are measurements.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_reasoning_cache -- --test-threads=1
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_reasoning_cache -- --test-threads=1
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,7 +139,7 @@ impl Trace {
     }
 }
 
-/// The 0.8B with another chat template: everything is the model's own but the
+/// The model with another chat template: everything is the model's own but the
 /// prompt of a conversation and what the template declares.
 struct Templated {
     trace: Arc<Trace>,
@@ -262,7 +261,7 @@ impl Model for Templated {
     }
 }
 
-/// The server over the engine on the 0.8B.
+/// The server over the engine on the synthetic small model.
 struct Server {
     runtime: Arc<Runtime>,
     app: Router,
@@ -298,9 +297,9 @@ impl Answer {
 }
 
 impl Server {
-    /// Starts the engine on the 0.8B. `template` is the chat template to serve
-    /// it with, or `None` for the model's own.
-    async fn start(path: &PathBuf, template: Option<&str>) -> Self {
+    /// Starts the engine on the small model. `template` is the chat template
+    /// to serve it with, or `None` for the model's own.
+    async fn start(path: &Path, template: Option<&str>) -> Self {
         let options = Options {
             max_rows: 128,
             logit_rows: 16,
@@ -355,7 +354,7 @@ impl Server {
         let runtime = Arc::new(Runtime::start(model, Box::new(executor), config).unwrap());
         let app = gpu::router(runtime.clone()).await;
         let reported = runtime.snapshot().expect("the engine runs").requests.len();
-        Self { runtime, app, trace, path: path.clone(), reported }
+        Self { runtime, app, trace, path: path.to_path_buf(), reported }
     }
 
     async fn post(&self, body: &Value) -> (u16, String) {
@@ -528,10 +527,11 @@ async fn conversation(server: &mut Server, kind: Kind, with_reasoning: bool) -> 
 
 #[tokio::test]
 async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_new_message() {
-    let Some(path) = gpu::small() else { return };
+    let Some(model) = common::content_model_file() else { return };
+    let real = model.is_real();
     let (template, which) = preserving_template();
     eprintln!("RES served with {which}");
-    let mut server = Server::start(&path, Some(&template)).await;
+    let mut server = Server::start(&model, Some(&template)).await;
     let mut stopped = 0;
     let mut turns = 0;
     for kind in [Kind::Short, Kind::Long] {
@@ -570,11 +570,15 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
                 "turn {at}: only the rows that are not cached are computed"
             );
             // And those are few: the last token of the reply, the line break after it,
-            // the new message and the start of the next reply.
-            assert!(now.report.computed_rows < 40, "turn {at}: {:?}", now.report);
+            // the new message and the start of the next reply. A byte-level
+            // tokenizer spends a token on every byte of the new message.
+            let most = if real { 40 } else { 80 };
+            assert!(now.report.computed_rows < most, "turn {at}: {:?}", now.report);
         }
     }
-    assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
+    if real {
+        assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
+    }
     // The counters say the same: the cache was used four times, and nothing was
     // replayed in the whole run.
     assert_eq!(server.metric("replayed_rows_total").await, 0);
@@ -584,10 +588,10 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
 
 #[tokio::test]
 async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
-    let Some(path) = gpu::small() else { return };
+    let Some(model) = common::content_model_file() else { return };
     let (template, which) = preserving_template();
     eprintln!("RES served with {which}");
-    let mut server = Server::start(&path, Some(&template)).await;
+    let mut server = Server::start(&model, Some(&template)).await;
     // The same conversation, the client sending back only what `content` said.
     let answers = conversation(&mut server, Kind::Long, false).await;
 
@@ -608,9 +612,9 @@ async fn a_client_that_drops_the_reasoning_pays_for_it_in_every_turn() {
 }
 
 #[tokio::test]
-async fn with_its_own_template_the_0_8b_cannot_continue_from_its_replies_whatever_is_sent_back() {
-    let Some(path) = gpu::small() else { return };
-    let mut server = Server::start(&path, None).await;
+async fn with_its_own_template_the_model_cannot_continue_from_its_replies_whatever_is_sent_back() {
+    let Some(model) = common::content_model_file() else { return };
+    let mut server = Server::start(&model, None).await;
     // The template writes the thinking of a turn into the prompt only after the
     // last user message: in the next request the reply is an earlier turn.
     let answers = conversation(&mut server, Kind::Long, true).await;

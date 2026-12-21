@@ -730,6 +730,27 @@ async fn reading_a_loaded_model_does_not_postpone_its_idle_unload() {
     assert_eq!(w.machine.log(), ["load a", "unload a"]);
 }
 
+#[tokio::test]
+async fn reading_or_setting_lora_adapters_does_not_load_a_model_or_postpone_its_idle_unload() {
+    let ini = "[a]\nmodel = /a.gguf\ncontext = 4\nidle-unload = 60\n";
+    let w = world(ini, &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+    let (status, body) = json(get(&app, "/lora-adapters?model=a").await).await;
+    assert_eq!(status.as_u16(), 503, "{body}");
+    let (status, body) = json(post(&app, "/lora-adapters?model=a", "[]").await).await;
+    assert_eq!(status.as_u16(), 503, "{body}");
+    assert!(w.machine.log().is_empty(), "the adapter routes loaded nothing");
+
+    drop(w.models.acquire("a").await.unwrap());
+    w.clock.advance(59);
+    let (status, body) = json(get(&app, "/lora-adapters?model=a").await).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(body, serde_json::json!([]));
+    w.clock.advance(1);
+    w.until("a", "unloaded").await;
+    assert_eq!(w.machine.log(), ["load a", "unload a"]);
+}
+
 // --- failures -------------------------------------------------------------------
 
 #[tokio::test]

@@ -29,7 +29,9 @@
 
 use ares_cuda::partial_wire_bytes;
 use ares_gpu::Stream as _;
-use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, LayerKernels as _, MergeNorm, Precision, Wire};
+use ares_gpu::{
+    DeviceBuffer as _, DevicePtr, Gpu, Kernels as _, LayerKernels as _, MergeNorm, Precision, Wire,
+};
 use ares_runtime::ModelError;
 
 use super::graph::{Half, Readers};
@@ -37,11 +39,12 @@ use super::{Exchange, Group, Normed, Options, Part, Phase, Prepared, StepEnv, in
 use crate::blocks::rows;
 use crate::dense::DenseArchitecture;
 use crate::dense::load::BlockW;
+use crate::pipeline::weights::NO_LORA;
 
 impl Options {
     /// How partial results cross between the devices of a tensor split: as
     /// f16 where the products round anyway, exactly where they are exact.
-    /// Measured on Qwen3.5-0.8B against the CPU reference, f16 moves the
+    /// Measured on a qwen35 model against the CPU reference, f16 moves the
     /// worst logit of a pick from 3.4e-3 to 5.5e-3 with exact products and
     /// is not visible next to the 1e-2 to 4e-2 of 8-bit activations.
     pub fn wire(&self) -> Wire {
@@ -116,6 +119,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             if self.w.embedding.is_some() {
                 let source = self.embed_rows()?;
                 self.layers.embed_gather(stream, env.step, dims, &source, p)?;
+                self.lora_embed(stream, env.step, p, dims.n_rows)?;
                 rows::splice(stream, p, self.d, &std::mem::take(&mut self.spliced))?;
                 A::embedding_input(self, env, p)?;
             } else {
@@ -256,52 +260,84 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 merged
             }
         };
-        let (norm, normed) = match (readers, post) {
-            (None, None) => (MergeNorm::None, Normed::No),
-            (None, Some((post_weight, post_eps))) => {
-                (MergeNorm::PostNone { post_weight, post_eps }, Normed::No)
-            }
+        let (norm, normed, norm_weight, lora_rows) = match (readers, post) {
+            (None, None) => (MergeNorm::None, Normed::No, DevicePtr::NULL, false),
+            (None, Some((post_weight, post_eps))) => (
+                MergeNorm::PostNone { post_weight, post_eps },
+                Normed::No,
+                DevicePtr::NULL,
+                false,
+            ),
             (Some(readers), post) => {
                 let weight = readers.weight;
                 let forms = self.forms(readers.mats(), n)?;
                 let (act_q, act_h) = (self.at(self.s.act_q), self.at(self.s.act_h));
                 let prepared = Prepared { int8: forms.int8, f16: forms.f16 };
+                // A LoRA delta on a product of this half reads the plain f32 normalised rows,
+                // when one of its adapters is active on this step. Modes other than `Rows` write
+                // other activation forms; the fallback below writes the rows into `xn` for them.
+                let lora_rows = readers
+                    .mats()
+                    .iter()
+                    .any(|m| m.lora != NO_LORA && self.lora_group_active(m.lora));
                 match (forms.batched, forms.int8, forms.f16, post) {
                     // The decode kernels in several launches quantize the rows
                     // launch by launch (`Part::prepare`), from the rows.
                     (true, .., None) => {
                         let out = self.rows(self.s.xn, self.d);
-                        (MergeNorm::Rows { weight, out }, Normed::Rows)
+                        (MergeNorm::Rows { weight, out }, Normed::Rows, weight, lora_rows)
                     }
                     (true, .., Some((post_weight, post_eps))) => {
                         let out = self.rows(self.s.xn, self.d);
-                        (MergeNorm::PostRows { post_weight, post_eps, weight, out }, Normed::Rows)
+                        (
+                            MergeNorm::PostRows { post_weight, post_eps, weight, out },
+                            Normed::Rows,
+                            weight,
+                            lora_rows,
+                        )
                     }
                     (false, false, false, None) => {
                         let out = self.rows(self.s.xn, self.d);
-                        (MergeNorm::Rows { weight, out }, Normed::Rows)
+                        (MergeNorm::Rows { weight, out }, Normed::Rows, weight, lora_rows)
                     }
                     (false, false, false, Some((post_weight, post_eps))) => {
                         let out = self.rows(self.s.xn, self.d);
-                        (MergeNorm::PostRows { post_weight, post_eps, weight, out }, Normed::Rows)
+                        (
+                            MergeNorm::PostRows { post_weight, post_eps, weight, out },
+                            Normed::Rows,
+                            weight,
+                            lora_rows,
+                        )
                     }
-                    (false, true, false, None) => {
-                        (MergeNorm::Quantized { weight, act: act_q }, Normed::Prepared(prepared))
-                    }
+                    (false, true, false, None) => (
+                        MergeNorm::Quantized { weight, act: act_q },
+                        Normed::Prepared(prepared),
+                        weight,
+                        lora_rows,
+                    ),
                     (false, true, false, Some((post_weight, post_eps))) => (
                         MergeNorm::PostQuantized { post_weight, post_eps, weight, act: act_q },
                         Normed::Prepared(prepared),
+                        weight,
+                        lora_rows,
                     ),
-                    (false, false, true, None) => {
-                        (MergeNorm::F16 { weight, act: act_h }, Normed::Prepared(prepared))
-                    }
+                    (false, false, true, None) => (
+                        MergeNorm::F16 { weight, act: act_h },
+                        Normed::Prepared(prepared),
+                        weight,
+                        lora_rows,
+                    ),
                     (false, false, true, Some((post_weight, post_eps))) => (
                         MergeNorm::PostF16 { post_weight, post_eps, weight, act: act_h },
                         Normed::Prepared(prepared),
+                        weight,
+                        lora_rows,
                     ),
                     (false, true, true, None) => (
                         MergeNorm::Both { weight, quantized: act_q, f16: act_h },
                         Normed::Prepared(prepared),
+                        weight,
+                        lora_rows,
                     ),
                     (false, true, true, Some((post_weight, post_eps))) => (
                         MergeNorm::PostBoth {
@@ -312,6 +348,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                             f16: act_h,
                         },
                         Normed::Prepared(prepared),
+                        weight,
+                        lora_rows,
                     ),
                 }
             }
@@ -364,6 +402,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 )?;
             }
             exchange.consumed(slot)?;
+        }
+        if lora_rows && !matches!(norm, MergeNorm::Rows { .. } | MergeNorm::PostRows { .. }) {
+            // The merge wrote a prepared form only; the LoRA delta on a product of this half
+            // reads the f32 normalised rows, which the standalone path also leaves in `xn`.
+            let xn = self.rows(self.s.xn, self.d);
+            // SAFETY: `x` holds the group's rows and `weight` is this device's norm weight.
+            unsafe {
+                self.kernels.rms_norm_f32(stream, x, norm_weight, xn, self.d, n, self.eps)?;
+            }
         }
         self.normed = normed;
         self.mark(stream, Phase::Exchange)?;

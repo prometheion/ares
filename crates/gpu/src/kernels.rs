@@ -24,6 +24,102 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// As `ares_cuda::Kernels::add_f32`.
     unsafe fn add_f32(&self, stream: &B::Stream, y: DevicePtr, x: DevicePtr, n: u32) -> Result<()>;
 
+    /// `tmp = A x` for a low-rank adapter: `rows` rows of `n_in` f32 values, `a` `rank` rows
+    /// of `n_in` f32 values, `tmp` `rows * rank` f32 values.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::lora_rank`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_rank(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        a: DevicePtr,
+        tmp: DevicePtr,
+        rows: u32,
+        n_in: u32,
+        rank: u32,
+    ) -> Result<()>;
+
+    /// `y[row][j] += scales[row * scale_stride] * sum_r B[r][j] * tmp[row][r]`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::lora_add`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_add(
+        &self,
+        stream: &B::Stream,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+    ) -> Result<()>;
+
+    /// [`Kernels::lora_add`] for wanted rows: the scale of row `row` is that of record row
+    /// `row_offset + picked[row]` from the record's list of picked rows, and `record` is the
+    /// step record on the device.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::lora_add_picked`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_add_picked(
+        &self,
+        stream: &B::Stream,
+        record: DevicePtr,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+        row_offset: u32,
+    ) -> Result<()>;
+
+    /// The embedding table's low-rank delta: `x[row][j] += scales[row * scale_stride] *
+    /// sum_r B[r][j] * A[token][r]`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::lora_embed_add`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_embed_add(
+        &self,
+        stream: &B::Stream,
+        record: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        x: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_embd: u32,
+        n_vocab: u32,
+        scale_stride: u32,
+    ) -> Result<()>;
+
+    /// `out[i] = silu(gate[i]) * up[i]` for `n` f32 values; `out` may be `gate`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::silu_mul_f32`.
+    unsafe fn silu_mul_f32(
+        &self,
+        stream: &B::Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()>;
+
     /// `out[i] = a[i] + b[i]` for `n` f32 values.
     ///
     /// # Safety

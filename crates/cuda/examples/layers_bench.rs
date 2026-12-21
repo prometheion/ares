@@ -488,6 +488,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                     items,
                     128,
                     1e-6,
+                    None,
                 )
                 .unwrap()
         });

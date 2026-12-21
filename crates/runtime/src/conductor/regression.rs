@@ -53,7 +53,7 @@ fn conductor(
         });
     }
     let (_tx, rx) = mpsc::channel();
-    Conductor::new(model, config, Box::new(host), rx)
+    Conductor::new(model, config, Box::new(host), rx, None)
 }
 
 fn pump(c: &mut Conductor) {
@@ -98,6 +98,8 @@ fn submit(
         displace: false,
         sink: EventSink::new(move |event| tx.send(event).is_ok()),
         role: Role::Request,
+        lora: Vec::new(),
+        lora_key: Vec::new(),
     };
     c.handle(Command::Submit(Box::new(submission)));
     rx
@@ -128,6 +130,8 @@ fn decision_forks(c: &mut Conductor, id: RequestId) -> mpsc::Receiver<DecisionOu
         sink: DecisionSink::new(move |outcome| {
             let _ = tx.send(outcome);
         }),
+        lora: Vec::new(),
+        lora_key: Vec::new(),
     });
     for _ in 0..20 {
         if c.waiting.len() == 2 && c.active == 0 {
