@@ -154,13 +154,17 @@ refused where one takes no host pages (the refusal is the test above).
 
 ## Found beside it
 
-- A pinned buffer that several devices share (the step record and the image stage of a model over
-  several devices, the mesh's ring) was left out of the import on a device whose rule is "the
-  driver's memory", so a dense model over several AMD cards would have failed in its first step. It
-  is an import into each device that can import (`Device::can_import_host`); the refusal by rule
-  stays for `HostRegistration`, the caller's own pages. The mesh's host route is refused by name
-  for a device that takes no host pages, whoever asks for the route (the mesh tests caught that
-  `Mesh::with_route` took it through the shared ring).
+- The step record (the one pinned buffer that every device thread reads) was left out of the
+  import on a device whose rule is "the driver's memory", so a dense model over several AMD cards
+  would have failed in its first step. It is now `PinnedBuffer::shared`, an import into each
+  device that can import (`Device::can_import_host`). (The first version of this fix made every
+  `PinnedBuffer::new` such an import where several devices are open, which put the model's
+  buffers of the expert store, the boards and the rest into every AMD card's list of imports,
+  the cost this change removes; the review caught it and `PinnedBuffer::new` is the device's own
+  memory again on such a device.) The refusal by rule stays for `HostRegistration`, the caller's
+  own pages. The mesh's host route is refused by name for a device that takes no host pages,
+  whoever asks for the route (the mesh tests caught that `Mesh::with_route` took it through the
+  shared ring).
 - The usage profile of the experts is kept in `$XDG_CACHE_HOME/ares` (else `~/.cache/ares`) and
   fills the tiers at the next start, so two runs one after the other with one cache directory
   would not start alike. The runs here use a directory of their own each.

@@ -81,14 +81,16 @@ impl HostDevice {
     }
 
     /// `len` bytes of page-locked memory that every device of the backend copies from and to
-    /// (`ares_cuda::PinnedBuffer::new`, `ares_vulkan::PinnedBuffer::new`).
-    pub fn pinned(&self, len: usize) -> Result<HostPinned> {
+    /// (`ares_cuda::PinnedBuffer::new`, `ares_vulkan::PinnedBuffer::shared`): a few bytes per
+    /// step, as on Vulkan each device imports them (an import costs RADV's every submission the
+    /// more the larger it is, #438).
+    pub fn shared_pinned(&self, len: usize) -> Result<HostPinned> {
         Ok(match self {
             HostDevice::Cuda(device) => {
                 HostPinned::Cuda(ares_cuda::PinnedBuffer::new(device, len)?)
             }
             HostDevice::Vulkan(device) => {
-                HostPinned::Vulkan(ares_vulkan::PinnedBuffer::new(device, len)?)
+                HostPinned::Vulkan(ares_vulkan::PinnedBuffer::shared(device, len)?)
             }
         })
     }
@@ -96,7 +98,7 @@ impl HostDevice {
     /// `len` bytes of page-locked memory that only this device copies from and to: on Vulkan
     /// the device's own memory that the host maps, which costs its submissions nothing
     /// (`ares_vulkan::PinnedBuffer::for_device`: an import of host pages costs RADV's every
-    /// submission, #182); on CUDA [`HostDevice::pinned`].
+    /// submission, #182); on CUDA [`HostDevice::shared_pinned`].
     pub fn pinned_for_device(&self, len: usize) -> Result<HostPinned> {
         Ok(match self {
             HostDevice::Cuda(device) => {

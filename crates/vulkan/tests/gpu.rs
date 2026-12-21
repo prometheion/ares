@@ -573,21 +573,24 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
     }
 }
 
-/// #438: a pinned buffer that several devices share (a step's record, an image stage) is an
-/// import into each device that can import, whatever the rule says of the caller's own pages:
-/// every device reaches it, as on main. Where only one device is open it is that device's own
-/// memory, never an import.
+/// #438: a pinned buffer that several devices share (a step's record) is an import into each
+/// device that can import, whatever the rule says of the caller's own pages: every device reaches
+/// it, as on main. Every other pinned buffer is the device's own memory where the device takes no
+/// host pages, however many devices are open: an import into an AMD card costs every submission
+/// on it. Where only one device is open both are that device's own memory.
 #[test]
-fn a_pinned_buffer_for_several_devices_reaches_each_of_them_whatever_the_rule() {
+fn a_shared_pinned_buffer_reaches_each_device_and_a_pinned_buffer_stays_its_devices_own() {
     let Some(gpus) = gpus() else { return };
     let first = &gpus[0].device;
     if gpus.len() < 2 {
-        let alone = PinnedBuffer::new(first, 1 << 20).unwrap();
+        let alone = PinnedBuffer::shared(first, 1 << 20).unwrap();
         assert!(!alone.is_import(), "the only device open has memory of its own");
+        let plain = PinnedBuffer::new(first, 1 << 20).unwrap();
+        assert!(!plain.is_import(), "the only device open has memory of its own");
         eprintln!("skipped the rest: one device");
         return;
     }
-    let shared = PinnedBuffer::new(first, 1 << 20).unwrap();
+    let shared = PinnedBuffer::shared(first, 1 << 20).unwrap();
     assert!(shared.is_import(), "several devices share it");
     for Gpu { device, .. } in gpus {
         assert!(
@@ -597,6 +600,25 @@ fn a_pinned_buffer_for_several_devices_reaches_each_of_them_whatever_the_rule() 
             device.host_rule()
         );
         assert!(ares_vulkan::reaches(device, shared.as_ptr(), 1 << 20));
+        // The device's own buffer: an import only where the device takes host pages.
+        let own = PinnedBuffer::new(device, 1 << 20).unwrap();
+        assert_eq!(
+            own.is_import(),
+            device.imports_host_pages(),
+            "{} ({}): PinnedBuffer::new with several devices open",
+            device.info().name,
+            device.host_rule()
+        );
+        assert!(own.device_ptr(device).is_ok(), "{}: its own address", device.info().name);
+        if !device.imports_host_pages() {
+            for other in gpus.iter().filter(|g| g.device.ordinal() != device.ordinal()) {
+                assert!(
+                    own.device_ptr(&other.device).is_err(),
+                    "{}'s own buffer is not the other devices'",
+                    device.info().name
+                );
+            }
+        }
     }
 }
 
@@ -633,10 +655,10 @@ fn a_device_that_takes_no_host_pages_refuses_imports_by_name() {
                 "HostRegistration::mapped",
             );
         }
-        // A pinned buffer is the device's own memory where it is the only one open, not an
-        // import (several share one: `a_pinned_buffer_for_several_devices_reaches_each_of_them`).
+        // A pinned buffer is the device's own memory, not an import, whatever other devices are
+        // open (`PinnedBuffer::shared` is the one that several devices import).
         let pinned = PinnedBuffer::new(device, 4096).unwrap();
-        assert_eq!(pinned.is_import(), gpus.len() > 1, "{name}: PinnedBuffer::new");
+        assert!(!pinned.is_import(), "{name}: PinnedBuffer::new");
         assert!(pinned.device_ptr(device).is_ok(), "{name}: its own address");
     }
 }

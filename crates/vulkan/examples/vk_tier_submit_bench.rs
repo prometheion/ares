@@ -22,7 +22,7 @@
 //!   piece at a time (`HostRegistration::new`). The RAM tier as it was before #438. A device
 //!   that takes no host pages refuses it by name; `ARES_TEST_VULKAN_HOST_PAGES=imported` makes
 //!   the device import anyway, to measure what that costs on its driver.
-//! - `import`: host pages that two devices import (`PinnedBuffer::new` with both devices
+//! - `import`: host pages that two devices import (`PinnedBuffer::shared` with both devices
 //!   open), as a machine of several devices has them.
 
 use std::time::Instant;
@@ -115,7 +115,7 @@ fn make(device: &Device, mode: Mode) -> Piece {
             PinnedBuffer::allocated(device, PIECE, HostFill::Any).expect("an allocated piece"),
         ),
         Mode::Register => register(device),
-        Mode::Import => Piece::Pinned(PinnedBuffer::new(device, PIECE).expect("piece")),
+        Mode::Import => Piece::Pinned(PinnedBuffer::shared(device, PIECE).expect("piece")),
     }
 }
 

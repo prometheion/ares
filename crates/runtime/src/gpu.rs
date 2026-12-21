@@ -160,7 +160,7 @@ unsafe impl Sync for PinnedRecord {}
 
 impl PinnedRecord {
     fn new<B: Gpu>(device: &B::Device, len: usize) -> Result<Self, ares_gpu::Error> {
-        let mut owner = device.host().pinned(len.max(16))?;
+        let mut owner = device.host().shared_pinned(len.max(16))?;
         let ptr = owner.as_mut_ptr();
         Ok(Self { _owner: owner, ptr, len })
     }

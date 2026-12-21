@@ -161,8 +161,8 @@ same table. Why:
   checkpoints, a one-row step spent 100 ms of host time in its submissions. Memory the driver
   allocates without export is the device's own (`AMDGPU_GEM_CREATE_VM_ALWAYS_VALID`) and in no
   list. NVIDIA's driver shows no such cost.
-- A `HostRegistration` of the caller's memory and a pinned buffer for several devices stay imports
-  and still cost every submission on RADV
+- A `HostRegistration` of the caller's memory and a `PinnedBuffer::shared` (the step record) stay
+  imports and still cost every submission on RADV
   (`a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device`).
 - **Direct I/O fails on the driver's mapping on amdgpu** (`EFAULT`: TTM maps it `VM_IO |
   VM_PFNMAP`). `ares-store` then carries the prompt cache's pages through a 1 MiB transit buffer
@@ -184,7 +184,11 @@ the rule changes:
   lock their own pages ask the device for memory instead, `HostDevice::allocated` /
   `PinnedBuffer::allocated`: memory the driver allocates (`HOST_VISIBLE | HOST_COHERENT`, cached
   for the CPU where the driver offers it), mapped by the host, used at the address the driver
-  mapped it at, in no list of the submissions.
+  mapped it at. The buffers of the engine's allocations are in every submission's list of
+  buffers (RADV keeps one list of all of them where buffer device addresses are on, as the
+  engine has them), the driver's memory among them; what differs is that such a buffer is an
+  ordinary one of the driver, which needs no lookup of its pages, where a userptr buffer (an
+  import) is faulted in again at each submission.
 - **The expert tier** is the memory of the pieces (`ExpertPiece`, one allocation each, the size
   the books take) instead of pages of one reserved range: the tier's region is address space
   only, and a piece found at its own address (`HostRegion::at`, `Locked::elsewhere`). A piece
@@ -207,9 +211,18 @@ the rule changes:
   [the measurement](../experiments/vulkan-amd-host-memory.md)), and the rule says so for it.
 - **Several devices** do not share such a tier: the other cards cannot read a piece the AMD
   device made, so a RAM tier of experts over several devices is refused by name where one of them
-  takes no host pages (`one_tier_reachable`). The step records and image stages that several
-  devices share are small and stay imports into every device that can import at all
-  (`Device::can_import_host`).
+  takes no host pages (`one_tier_reachable`), and every mixture has one, however small. A load
+  that was left to choose (no `--split`, no `--devices`) takes one device then and logs why
+  (`hold_and_spread`, `one_device_for_ram_tier`); one that named its split or devices is refused
+  with the options that would work (`--split single`, or `--devices` with one device).
+- **Pinned buffers of the model** (`PinnedBuffer::new`, about 40 sites: the expert store's host
+  shares, the boards, the inboxes, the read-backs) are the device's own memory
+  (`PinnedBuffer::for_device`) on such a device, however many devices are open: only that
+  device copies from them, and an import into it would cost every submission on it. The one
+  buffer that every device thread reads, the step record (`HostDevice::shared_pinned`,
+  `PinnedBuffer::shared`), is an import into each device that can import at all
+  (`Device::can_import_host`): it is a few hundred bytes a step, and a device left out would
+  copy from it by no address.
 
 `ARES_TEST_VULKAN_HOST_PAGES=allocated` (a test switch, not an option) makes any Vulkan device
 take this path; `imported` makes a device that can import take host pages even where its driver

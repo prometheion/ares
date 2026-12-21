@@ -28,8 +28,9 @@
 //! of the caller's at all ([`Device::host_rule`]). A [`HostRegistration`] for it is refused by
 //! name, and the callers that would have locked their own pages take
 //! [`PinnedBuffer::allocated`] instead: memory the driver allocates, cached for the CPU, which
-//! the caller uses at the address the driver mapped it at. A pinned buffer for several devices
-//! (a step's record, small) is still an import into each device that can import at all
+//! the caller uses at the address the driver mapped it at. So is every [`PinnedBuffer::new`] for
+//! it, whatever the other devices do. Only a [`PinnedBuffer::shared`] (a step's record, small,
+//! read by every device thread) is still an import into each device that can import at all
 //! ([`Device::can_import_host`]), so that every device reaches it.
 
 use std::ops::{Deref, DerefMut};
@@ -160,8 +161,8 @@ pub fn reaches(device: &Device, ptr: *const u8, len: usize) -> bool {
 /// memory counts against VRAM.
 ///
 /// Where one device uses it, it is memory the driver allocates and the host maps; where
-/// several do, host pages that each imports (the module's documentation says why), the device
-/// of AMD's drivers among them.
+/// several do, host pages that each imports (the module's documentation says why); a device of
+/// AMD's drivers is among them only for a [`PinnedBuffer::shared`].
 pub struct PinnedBuffer {
     ptr: NonNull<u8>,
     len: usize,
@@ -186,9 +187,36 @@ impl std::fmt::Debug for PinnedBuffer {
 
 impl PinnedBuffer {
     /// Allocates `len` zeroed, page-locked bytes for the open devices, `device` among them.
-    /// Where `device` is the only one open, they are its own ([`PinnedBuffer::for_device`]);
-    /// else each device that can import host pages at all imports them.
+    /// Where `device` is the only one open, or takes no host pages of the caller's
+    /// ([`Device::imports_host_pages`]: AMD's drivers, #438), they are its own
+    /// ([`PinnedBuffer::for_device`]): the other devices do not copy from them. Else every
+    /// device that takes host pages imports them. A buffer that several devices copy from is
+    /// [`PinnedBuffer::shared`].
     pub fn new(device: &Device, len: usize) -> Result<Self> {
+        if len == 0 {
+            return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
+        }
+        let devices = Device::open_devices();
+        let open: Vec<usize> = devices.iter().map(key).collect();
+        if only(&open, key(device)) || !device.imports_host_pages() {
+            return Self::for_device(device, len);
+        }
+        let mut refs: Vec<&Device> = devices.iter().filter(|d| d.imports_host_pages()).collect();
+        if !open.contains(&key(device)) {
+            refs.push(device);
+        }
+        Self::imported(&refs, len, Device::imports_host_pages)
+    }
+
+    /// Allocates `len` zeroed, page-locked bytes that every device open copies from and to
+    /// (the step record of a model over several devices, which each device thread reads).
+    /// Where `device` is the only one open it is its own ([`PinnedBuffer::for_device`]); else
+    /// every device that can import host pages at all imports them, also one of AMD's drivers
+    /// (whose rule is to take no host pages of the caller's, #438): a device left out would copy
+    /// from them by no address. Only a buffer of a few bytes per step belongs here, as an
+    /// import costs RADV's every submission the more the larger it is; every other buffer is
+    /// [`PinnedBuffer::new`].
+    pub fn shared(device: &Device, len: usize) -> Result<Self> {
         if len == 0 {
             return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
         }
@@ -197,20 +225,19 @@ impl PinnedBuffer {
         if only(&open, key(device)) || !device.can_import_host() {
             return Self::for_device(device, len);
         }
-        // Every device that can import imports the buffer, also one of AMD's drivers (whose
-        // rule is to take no host pages of the caller's, #438): the buffers that several
-        // devices share are small (a step's record), and a device left out would copy from them
-        // by no address.
         let mut refs: Vec<&Device> = devices.iter().filter(|d| d.can_import_host()).collect();
         if !open.contains(&key(device)) {
             refs.push(device);
         }
-        let pages = Arc::new(HostPages::new(&refs, len)?);
+        Self::imported(&refs, len, Device::can_import_host)
+    }
+
+    /// `len` zeroed bytes of host pages that the open devices `takes` import.
+    fn imported(refs: &[&Device], len: usize, takes: fn(&Device) -> bool) -> Result<Self> {
+        let pages = Arc::new(HostPages::new(refs, len)?);
         // SAFETY: the pages live as long as the imports (both are fields of the value), and
         // are aligned for every device's imports.
-        let imports = unsafe {
-            Imports::new(pages.as_ptr(), pages.len(), Some(&pages), Device::can_import_host)?
-        };
+        let imports = unsafe { Imports::new(pages.as_ptr(), pages.len(), Some(&pages), takes)? };
         let ptr = NonNull::new(pages.as_ptr()).expect("allocated pages");
         Ok(Self { ptr, len, imported: true, _imports: imports, _pages: Some(pages) })
     }
