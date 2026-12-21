@@ -59,7 +59,7 @@ Without `--backend` ([options.md](options.md)) the server picks:
 | --- | --- |
 | The CUDA driver reports a device of a class this build runs | CUDA |
 | No CUDA driver, no CUDA device, or none of such a class | Vulkan |
-| A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version and the one needed |
+| A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version, the one needed and the classes a newer driver runs through CUDA (the old driver is not asked for its GPUs) |
 | A CUDA driver that is there but fails (cuInit, a library that does not match the kernel module, a library `ARES_LIBCUDA` names that does not load) | the load is refused with its error; `--backend vulkan` takes Vulkan on purpose |
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
 

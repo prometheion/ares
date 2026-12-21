@@ -171,5 +171,7 @@ mod tests {
         let said = old.to_string();
         assert!(said.contains(&format!("CUDA {}.9", major - 1)), "{said}");
         assert!(said.contains(&format!("{major}.0 or newer")), "{said}");
+        // No promise for the GPUs: a newer driver runs only a GPU of a class this build has.
+        assert!(!said.contains("through CUDA"), "{said}");
     }
 }

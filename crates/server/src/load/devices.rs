@@ -538,18 +538,49 @@ pub(crate) fn held_by_others(total: u64, free: u64, own: u64) -> u64 {
 /// log with the reason.
 pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
     let (backend, why) = backend_of(options)?;
-    // A CUDA driver too old for this build runs the GPUs through Vulkan, which is slower: a
-    // warning, since a driver update brings CUDA back. Only a choice of the default asks the
-    // driver (which `default_backend` loaded already); a named backend never loads it here.
+    // Only a choice of the default asks the driver (which `default_backend` loaded already); a
+    // named backend never loads it here.
     let named = options.backend.is_some() || options.device_backend.is_some();
     let too_old =
         || matches!(ares_cuda::driver_version(), Err(ares_cuda::Error::DriverTooOld { .. }));
-    if backend == Backend::Vulkan && !named && too_old() {
+    if warns_of_the_driver(backend, named, ares_cuda::BUILT_CLASSES, too_old) {
         tracing::warn!("backend: {}, {why}", backend_name(backend));
     } else {
         tracing::info!("backend: {}, {why}", backend_name(backend));
     }
     Ok(backend)
+}
+
+/// Whether the choice of `backend` is a warning: a CUDA driver too old for this build runs the
+/// GPUs through Vulkan, which is slower, where a newer driver could run a GPU of a class the
+/// build has code for (`classes`) through CUDA. A build without kernels runs none, so its choice
+/// of Vulkan is no warning, and neither is a backend the operator `named`.
+fn warns_of_the_driver(
+    backend: Backend,
+    named: bool,
+    classes: &[(u32, u32)],
+    too_old: impl FnOnce() -> bool,
+) -> bool {
+    backend == Backend::Vulkan && !named && !classes.is_empty() && too_old()
+}
+
+/// Why the default choice is Vulkan in a build without CUDA kernels.
+const NO_KERNELS: &str = "this build has no CUDA kernels (built without the CUDA toolkit)";
+
+/// Why a CUDA driver older than the build needs ([`ares_cuda::Error::DriverTooOld`]) sends the
+/// load to Vulkan, for a build with code for `classes`. The old driver is not asked for its
+/// devices, so this names the classes a newer driver runs through CUDA without promising that
+/// this machine's GPUs are among them; a build without kernels runs none.
+fn old_driver(error: &ares_cuda::Error, classes: &[(u32, u32)]) -> String {
+    let Some((last, first)) = classes.split_last() else {
+        return NO_KERNELS.to_owned();
+    };
+    let class = |(major, minor): &(u32, u32)| format!("{major}.{minor}");
+    let named = match first {
+        [] => class(last),
+        _ => format!("{} or {}", join(first.iter().map(class), ", "), class(last)),
+    };
+    format!("{error}; a newer driver runs a GPU of compute capability {named} through CUDA")
 }
 
 /// [`backend`], and why.
@@ -610,7 +641,7 @@ pub(crate) fn default_backend(
                 ));
             }
             let why = if ares_cuda::BUILT_CLASSES.is_empty() {
-                "this build has no CUDA kernels (built without the CUDA toolkit)".to_owned()
+                NO_KERNELS.to_owned()
             } else {
                 format!(
                     "the CUDA driver reports no device of a class this build runs: {}",
@@ -632,7 +663,7 @@ pub(crate) fn default_backend(
             Ok((Backend::Vulkan, format!("there is no CUDA driver ({error})")))
         }
         Err(error @ ares_cuda::Error::DriverTooOld { .. }) => {
-            Ok((Backend::Vulkan, error.to_string()))
+            Ok((Backend::Vulkan, old_driver(&error, ares_cuda::BUILT_CLASSES)))
         }
         Err(error) if error.code() == Some(NO_DEVICE) => {
             Ok((Backend::Vulkan, format!("the CUDA driver reports no device ({error})")))
@@ -1494,13 +1525,11 @@ mod tests {
         assert!(refused.contains("cuMemMap"), "{refused}");
         // A driver older than the build needs runs the GPUs through Vulkan and says so, also
         // where ARES_LIBCUDA names it.
+        let too_old = || ares_cuda::Error::DriverTooOld { found: (12, 8), needed: (13, 0) };
         for named in [false, true] {
-            let old = ares_cuda::Error::DriverTooOld { found: (12, 8), needed: (13, 0) };
-            let (backend, why) = default_backend(Err(old), named).unwrap();
+            let (backend, why) = default_backend(Err(too_old()), named).unwrap();
             assert_eq!(backend, Backend::Vulkan);
-            assert!(why.starts_with("the CUDA driver implements CUDA 12.8"), "{why}");
-            assert!(why.contains("13.0 or newer"), "{why}");
-            assert!(why.contains("update the NVIDIA driver"), "{why}");
+            assert_eq!(why, old_driver(&too_old(), ares_cuda::BUILT_CLASSES));
         }
         // The devices the driver reports.
         let (backend, why) = default_backend(Ok(Vec::new()), false).unwrap();
@@ -1515,6 +1544,31 @@ mod tests {
             let both = vec![cuda_card(0, (7, 0)), cuda_card(1, runs)];
             assert_eq!(default_backend(Ok(both), true).unwrap().0, Backend::Cuda);
         }
+    }
+
+    /// A driver too old for the build is not asked for its devices, so what the load says names
+    /// the classes a newer driver runs through CUDA and promises nothing for this machine's
+    /// GPUs; a build without kernels says that, and it is no warning, since no driver brings
+    /// CUDA to it.
+    #[test]
+    fn a_driver_too_old_names_what_a_newer_one_runs() {
+        let old = ares_cuda::Error::DriverTooOld { found: (12, 8), needed: (13, 0) };
+        let why = old_driver(&old, &[(7, 5), (8, 0), (12, 0)]);
+        let driver = "the CUDA driver implements CUDA 12.8, and this build needs 13.0 or newer";
+        assert!(why.starts_with(driver), "{why}");
+        let classes =
+            "a newer driver runs a GPU of compute capability 7.5, 8.0 or 12.0 through CUDA";
+        assert!(why.ends_with(classes), "{why}");
+        assert!(!why.contains("run the GPUs through CUDA"), "{why}");
+        assert!(old_driver(&old, &[(8, 6)]).ends_with("capability 8.6 through CUDA"));
+        assert_eq!(old_driver(&old, &[]), NO_KERNELS);
+
+        let yes = || true;
+        assert!(warns_of_the_driver(Backend::Vulkan, false, &[(8, 6)], yes));
+        assert!(!warns_of_the_driver(Backend::Vulkan, false, &[], yes), "no kernels");
+        assert!(!warns_of_the_driver(Backend::Vulkan, true, &[(8, 6)], yes), "named");
+        assert!(!warns_of_the_driver(Backend::Vulkan, false, &[(8, 6)], || false), "new driver");
+        assert!(!warns_of_the_driver(Backend::Cuda, false, &[(8, 6)], yes));
     }
 
     fn vulkan_card(ordinal: u32, device_type: ares_vulkan::DeviceType) -> ares_vulkan::DeviceInfo {

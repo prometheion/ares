@@ -11,9 +11,10 @@ pub enum Error {
     )]
     MissingSymbol(&'static str),
     /// The driver implements an older CUDA than this build needs ([`crate::DRIVER_NEEDED`]).
+    /// It says nothing of the GPUs: whether a newer driver runs them depends on their classes,
+    /// which this driver is not asked for.
     #[error(
-        "the CUDA driver implements CUDA {}.{}, and this build needs {}.{} or newer{}: update \
-         the NVIDIA driver to run the GPUs through CUDA",
+        "the CUDA driver implements CUDA {}.{}, and this build needs {}.{} or newer{}",
         .found.0,
         .found.1,
         .needed.0,
