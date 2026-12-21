@@ -64,7 +64,9 @@
 //!   `--out DIR` keeps the answers, to compare runs. `--undrafted` asks every
 //!   request again without drafts (`"draft": false`) and a third time with
 //!   them, and says where the texts part; `--requests N` asks the first `N`
-//!   of the seven. `--chat-var name=value`
+//!   of the seven. `--concurrent N` asks the first `N` of them again, all at
+//!   once (`N` sequences), and says whether each answer is the answer it
+//!   gave alone. `--chat-var name=value`
 //!   sets a variable of the chat template (`reasoning_effort=medium`). Reports
 //!   tokens per second, acceptance by draft position, the lengths of the
 //!   drafts and the time of a step by kind.
@@ -207,6 +209,7 @@ struct Args {
     sample: bool,
     undrafted: bool,
     requests: usize,
+    concurrent: usize,
     draft_vocab: Option<PathBuf>,
     /// A DFlash drafter file, and whether the model's MTP block drafts.
     dflash: Option<PathBuf>,
@@ -266,6 +269,7 @@ fn parse() -> Args {
         sample: false,
         undrafted: false,
         requests: usize::MAX,
+        concurrent: 0,
         draft_vocab: None,
         dflash: None,
         mtp: true,
@@ -337,6 +341,7 @@ fn parse() -> Args {
             "--sample" => args.sample = true,
             "--undrafted" => args.undrafted = true,
             "--requests" => args.requests = value().parse().expect("requests"),
+            "--concurrent" => args.concurrent = value().parse().expect("sequences"),
             "--draft-vocab" => args.draft_vocab = Some(value().into()),
             "--dflash" => args.dflash = Some(value().into()),
             "--no-mtp" => args.mtp = false,
@@ -1160,7 +1165,7 @@ fn ask(
     (text, first.map_or(0.0, |t| t.elapsed().as_secs_f64()), tokens)
 }
 
-/// The engine's pool: the pages of `context` tokens for its two sequences, at most what
+/// The engine's pool: the pages of `context` tokens for its `sequences`, at most what
 /// every device holds next to all else the model takes there (the drafters too), as the
 /// server's plan counts it ([`Estimate::footprint`]), with 256 MiB a device left free.
 fn pool_pages(
@@ -1170,19 +1175,19 @@ fn pool_pages(
     devices: &[Device],
     free: &[u64],
     context: u32,
+    sequences: u32,
 ) -> u32 {
     use ares_model::qwen35::device::Estimate;
-    const SEQUENCES: u32 = 2;
-    let wanted = 2 * context.div_ceil(128) + 2;
+    let wanted = sequences * context.div_ceil(128) + 2;
     let estimate = Estimate::for_options(gguf, options).expect("the model's plan");
     let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
-    let footprint = estimate.footprint_of(spread, options, SEQUENCES, &multiprocessors);
+    let footprint = estimate.footprint_of(spread, options, sequences, &multiprocessors);
     let Ok(footprint) = footprint else { return wanted };
     let fit = footprint
         .iter()
         .zip(free)
         .map(|(f, free)| {
-            let room = free.saturating_sub(256 << 20).saturating_sub(f.fixed(SEQUENCES));
+            let room = free.saturating_sub(256 << 20).saturating_sub(f.fixed(sequences));
             (room / f.per_page.max(1)).min(u64::from(u32::MAX)) as u32
         })
         .min()
@@ -1238,7 +1243,9 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         devices.iter().map(|d| d.mem_info().expect("memory").free).collect();
     let begun = Instant::now();
     let gguf = Gguf::open(&args.model).expect("the model file");
-    let pages = pool_pages(&gguf, spread, &options, &devices, &free_before, args.context);
+    let sequences = args.concurrent.max(2) as u32;
+    let pages =
+        pool_pages(&gguf, spread, &options, &devices, &free_before, args.context, sequences);
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let chat = ChatOptions {
         variables: args
@@ -1256,7 +1263,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
     let config = RuntimeConfig {
         pages,
         cells_per_page: 128,
-        max_slots: 2,
+        max_slots: sequences,
         window_rows: window.max(1),
         cache_ram: args.checkpoints.unwrap_or(0) * model.prefix_cache().map_or(0, |c| c.bytes()),
         ..RuntimeConfig::default()
@@ -1351,6 +1358,8 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
     let _ = ask(&runtime, 1, "Say hello.", settings[0].1.clone(), 8, true);
     let mut id = 1;
     let (mut compared, mut parted) = (0u32, 0u32);
+    // What each question gave alone, greedy, to compare with the same asked together.
+    let mut alone: Vec<(&str, &str, String)> = Vec::new();
     for (how, sampling) in &settings {
         for (name, question) in questions.into_iter().take(args.requests) {
             id += 1;
@@ -1407,6 +1416,14 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
                     "RES {name} {how}: {label} windows by drafts verified: {}",
                     shown.join(", ")
                 );
+            }
+            println!(
+                "RES {name} {how}: {} windows verified a draft tree, {} of them took a branch off \
+                 the first row of each node",
+                c.tree_windows, c.tree_branches
+            );
+            if how == &"greedy" {
+                alone.push((name, question, text.clone()));
             }
             if c.model_draft_steps > 0 {
                 println!(
@@ -1524,6 +1541,50 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
                         .expect("write");
                 }
             }
+        }
+    }
+    if args.concurrent > 1 {
+        alone.truncate(args.concurrent);
+        let _ = runtime.take_snapshot();
+        let begun = Instant::now();
+        let together: Vec<(String, u32)> = std::thread::scope(|scope| {
+            let runtime = &runtime;
+            let greedy = &settings[0].1;
+            let asked: Vec<_> = alone
+                .iter()
+                .enumerate()
+                .map(|(i, (_, question, _))| {
+                    let id = 1_000 + i as u64;
+                    scope.spawn(move || {
+                        let (text, _, tokens) =
+                            ask(runtime, id, question, greedy.clone(), args.generate as u32, true);
+                        (text, tokens)
+                    })
+                })
+                .collect();
+            asked.into_iter().map(|handle| handle.join().expect("a request")).collect()
+        });
+        let seconds = begun.elapsed().as_secs_f64();
+        let c = runtime.snapshot().map(|s| s.counters).unwrap_or_default();
+        let tokens: u32 = together.iter().map(|(_, tokens)| tokens).sum();
+        println!(
+            "RES together: {} requests at once, {tokens} tokens in {seconds:.2} s = {:.1} tokens/s \
+             in all; {} steps, {} windows verified a draft tree ({} with a branch)",
+            together.len(),
+            f64::from(tokens) / seconds.max(1e-9),
+            c.steps,
+            c.tree_windows,
+            c.tree_branches
+        );
+        for ((name, _, text), (asked_together, _)) in alone.iter().zip(&together) {
+            println!(
+                "RES together {name}: {}",
+                if text == asked_together {
+                    "the same text as alone"
+                } else {
+                    "NOT the text alone"
+                }
+            );
         }
     }
     if args.undrafted {
