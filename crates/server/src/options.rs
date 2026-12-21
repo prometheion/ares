@@ -383,8 +383,8 @@ pub const OPTIONS: &[Opt] = &[
     Opt::command(
         "--version",
         "",
-        "Print the version, the commit and the date of the build: ares <version> (<commit>, \
-         <date>)",
+        "Print what the build is: ares v<version> (<commit>, <date>) for a release, ares \
+         <commit> (<date>) for any other build",
     )
     .short("-V")
     .switch(None),
@@ -1822,6 +1822,18 @@ mod tests {
             let key = opt["key"].as_str().unwrap();
             assert_eq!(opt["flag"], format!("--{key}"));
             assert_eq!(opt["env"], format!("ARES_{}", key.replace('-', "_").to_uppercase()));
+        }
+    }
+
+    /// A program that reads `ares` of `--help-json` learns its form from the help of
+    /// `--version`, so the help gives both lines `build.rs` makes.
+    #[test]
+    fn the_help_of_version_gives_both_forms_of_the_line() {
+        let help = OPTIONS.iter().find(|opt| opt.flag == "--version").unwrap().help;
+        let release = crate::describe::build_info(Some("v<version>"), "<commit>", "<date>");
+        let other = crate::describe::build_info(None, "<commit>", "<date>");
+        for line in [release, other] {
+            assert!(help.contains(&line), "{line} is not in: {help}");
         }
     }
 

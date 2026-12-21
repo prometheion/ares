@@ -54,8 +54,8 @@ mod base64;
 mod bridge;
 mod chat_body;
 pub mod check;
-// The naming of the build by `build.rs`, here for its tests.
 pub mod defaults;
+// The naming of the build by `build.rs`, here for the tests.
 #[cfg(test)]
 #[path = "../build/describe.rs"]
 mod describe;
