@@ -185,6 +185,10 @@ fn options(
         // Every expert has a slot: none is to be evicted between steps.
         reserve: Some(0),
         cpu_workers: Some(2),
+        // The tests of a pass are of the pass in groups, which the choice of the hand-over would
+        // not take for the first pass of a model: the tests of the choice itself ask for it
+        // ([`start_serving_handing`]).
+        hand_over: HandOver::Groups,
         ..ModelOptions::default()
     }
 }
@@ -1591,8 +1595,12 @@ fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say()
         let (runtime, model) = start(handing, Some(16 << 20));
         let passed = ask(&runtime, 1, &prompt, 16);
         let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        let costs = model.pass_stage_costs().expect("the parts are open");
         runtime.shutdown();
         assert_eq!((groups, why.as_str()), (want, "set by the options"));
+        // What a part waited for experts is measured in a pass read whole only: the groups of a
+        // pass handed over bring the experts again.
+        assert!(costs.iter().all(|c| c.0.is_some() && c.1.is_some() == !want), "{costs:?}");
         assert_near_the_reference_after_drift(&format!("{handing:?}"), &path, &prompt, &passed);
     }
 }
@@ -1610,7 +1618,19 @@ fn a_pass_measures_what_the_layers_of_each_part_take() {
     let prompt = prompt(400, 5);
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
     for placement in placements() {
-        let (runtime, model) = start_passing(&path, placement, 16, 512, 16);
+        let measured = HandOver::Measured;
+        let (runtime, model) = start_serving_handing(
+            &path,
+            placement,
+            16,
+            512,
+            16,
+            Serve::Measured,
+            None,
+            RuntimeConfig::default(),
+            None,
+            measured,
+        );
         let before = model.pass_stage_costs().expect("the parts are open");
         assert!(before.iter().all(|c| *c == (None, None)), "{placement:?}: measured before a pass");
         let _ = ask(&runtime, 1, &prompt, 4);
@@ -2949,7 +2969,7 @@ fn start_serving_with_lag(
     config: RuntimeConfig,
     lag: Option<WorkerLag>,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let handing = HandOver::Measured;
+    let handing = HandOver::Groups;
     start_serving_handing(
         path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
     )
