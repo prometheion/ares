@@ -2310,7 +2310,7 @@ fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
         let held = model.holds_loan().expect("the parts are open");
         runtime.shutdown();
         assert!(!held, "{placement:?}: the loan did not go back");
-        assert_near_the_reference(&format!("{placement:?}"), &path, &prompt, &got);
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &prompt, &got);
     }
 }
 
