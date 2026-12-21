@@ -1997,3 +1997,109 @@ fn a_paused_step_whose_sequence_is_wrong_is_given_up_with_its_request() {
     assert!(s.counters.steps_paused >= 1 && s.counters.requests_faulted == 1, "{s}");
     e.consistent();
 }
+
+/// A branched tree commit on the conductor and the host executor: a tree
+/// whose greedy path leaves the best-first spine is accepted at depth 2, its
+/// multi-row path commits the cells and state at canonical positions, and the
+/// answer is the undrafted text.
+#[test]
+fn a_branched_tree_commit_settles_its_path_like_a_chain() {
+    fn shape(c: &mut SyntheticConfig) {
+        repeating(c);
+        c.mtp_accuracy = vec![1.0; 7];
+    }
+    let model = model(Some(CHECKPOINT), shape);
+    let cfg = RuntimeConfig { window_rows: 8, warm_up: false, ..config(512, 64) };
+    let e = engine_with(&model, cfg, |host| host.with_pool(512, PAGE).with_branch_trees());
+    e.rt.measure_drafts(Some((ares_runtime::DrafterKind::Mtp, 3)));
+    let mut rng = Rng(31);
+    for i in 0..6 {
+        let prompt = rng.prompt(40 + i * 7);
+        let said = e.ask(&prompt, 24);
+        assert_eq!(said.run.text, fresh_run(shape, &prompt, 24).text, "prompt {i}");
+    }
+    let counters = e.snapshot().counters;
+    e.rt.measure_drafts(None);
+    assert!(counters.tree_windows > 0, "no tree ran: {counters:?}");
+    assert!(counters.tree_branches > 0, "no branch off the spine was accepted: {counters:?}");
+    assert!(counters.drafts_accepted_at[1][1] > 0, "no second draft was accepted: {counters:?}");
+    // The trees are two deep: a path that reached the second depth tested no third one, and a
+    // path that stopped at a node with no child tested no deeper one (the account of the
+    // drafter's positions counted a rejection one depth beyond the path wherever the tree had
+    // nodes at all).
+    assert_eq!(
+        counters.drafts_tested_at[1][2..].iter().sum::<u64>(),
+        0,
+        "a depth no tree has was tested: {counters:?}"
+    );
+    e.consistent();
+    e.rt.shutdown();
+}
+
+/// Several sequences whose draft trees all branch share the branch state slots of their step:
+/// a model with fewer slots than the trees want together has the last of them verify a tree
+/// that needs none (a chain) and no step is written that needs more slots than the model has.
+/// Each tree alone fits the slots; their sum, written as bases of one step, did not (the
+/// engine failed with "a step's draft trees need N branch slots").
+#[test]
+fn the_draft_trees_of_one_step_share_the_branch_slots_the_model_has() {
+    fn shape(c: &mut SyntheticConfig) {
+        repeating(c);
+        c.mtp_accuracy = vec![1.0; 7];
+        c.tree_slots = Some(1);
+    }
+    let model = model(Some(CHECKPOINT), shape);
+    let cfg = RuntimeConfig { window_rows: 8, warm_up: false, ..config(1024, 64) };
+    let e = engine_with(&model, cfg, |host| host.with_pool(1024, PAGE).with_branch_trees());
+    e.rt.measure_drafts(Some((ares_runtime::DrafterKind::Mtp, 3)));
+    let mut rng = Rng(53);
+    let prompts: Vec<String> = (0..4).map(|i| rng.prompt(40 + i * 7)).collect();
+    let runs: Vec<_> =
+        prompts.iter().map(|p| start(&e.rt, request(p, Some(24))).unwrap()).collect();
+    for (i, run) in runs.into_iter().enumerate() {
+        assert_eq!(run.finish().text, fresh_run(shape, &prompts[i], 24).text, "prompt {i}");
+    }
+    let counters = e.snapshot().counters;
+    e.rt.measure_drafts(None);
+    assert!(counters.tree_windows > 0, "no tree ran: {counters:?}");
+    assert_eq!(counters.requests_faulted, 0, "{counters:?}");
+    e.consistent();
+    e.rt.shutdown();
+}
+
+/// A tree window whose model left a row without what it would have waited
+/// for: no child at or below the first inexact row is accepted, the window is
+/// counted as left, and the answer is the undrafted text.
+#[test]
+fn a_tree_commit_accepts_no_child_below_an_inexact_row() {
+    fn shape(c: &mut SyntheticConfig) {
+        repeating(c);
+        c.mtp_accuracy = vec![1.0; 7];
+    }
+    let model = model(Some(CHECKPOINT), shape);
+    let cfg = RuntimeConfig { window_rows: 8, warm_up: false, ..config(512, 64) };
+    let e = engine_with(&model, cfg, |host| {
+        host.with_pool(512, PAGE).with_branch_trees().leaving(|_, row| row >= 1)
+    });
+    e.rt.measure_drafts(Some((ares_runtime::DrafterKind::Mtp, 3)));
+    let mut rng = Rng(37);
+    for i in 0..4 {
+        let prompt = rng.prompt(40 + i * 5);
+        let said = e.ask(&prompt, 20);
+        assert_eq!(said.run.text, fresh_run(shape, &prompt, 20).text, "prompt {i}");
+    }
+    let counters = e.snapshot().counters;
+    e.rt.measure_drafts(None);
+    assert!(counters.tree_windows > 0, "no tree ran: {counters:?}");
+    assert!(counters.windows_left > 0, "no inexact window was counted: {counters:?}");
+    assert_eq!(
+        counters.tree_branches, 0,
+        "a branch below an inexact row was accepted: {counters:?}"
+    );
+    assert_eq!(
+        counters.drafts_accepted_at[1][0], 0,
+        "an inexact tree row was accepted: {counters:?}"
+    );
+    e.consistent();
+    e.rt.shutdown();
+}

@@ -1,21 +1,18 @@
 //! The models of the self-check: found in the directories and files the user
 //! names and in the models directory, below them too, told apart by what their
-//! GGUF metadata says, not by their names. The 0.8B the correctness run needs is
-//! fetched into the models directory when none is found (`small`).
+//! GGUF metadata says, not by their names. Nothing is fetched: the correctness
+//! run uses the synthetic `qwen35` model.
 //!
-//! The check knows four models (the small Qwen3.5 0.8B, Qwen3.8 27B, Qwen3.8
-//! Flash-Next and Qwen4 35B-A3B) and Flash-Next's MTP block in a file of its own
-//! (Qwen4 35B-A3B carries its block in every quant). Of
+//! The check knows three models (Qwen3.8 27B, Qwen3.8 Flash-Next and Qwen4
+//! 35B-A3B) and Flash-Next's MTP block in a file of its own (Qwen4 35B-A3B
+//! carries its block in every quant). Of
 //! several files of one model, the files the documentation names come first
 //! in its order, then the others, the largest first: the first that loads is
 //! the one measured.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
-use ares_core::units::Bytes;
-use ares_hub::{Dir, FetchError, Hub, Single};
 use ares_model::qwen4exp::MtpWeights;
 use serde::Serialize;
 
@@ -32,9 +29,6 @@ const MOST_DIRECTORIES: usize = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Role {
-    /// Qwen3.5 0.8B: `qwen35`, 24 blocks of width 1024 (an MTP block not
-    /// counted).
-    Small,
     /// Qwen3.8 27B: `qwen35`, 64 blocks of width 5120.
     Dense,
     /// Qwen3.8 Flash-Next: `qwen4exp`, 48 layers of width 2560.
@@ -49,13 +43,11 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 5] =
-        [Role::Small, Role::Dense, Role::FlashNext, Role::FlashNextDrafter, Role::Qwen4];
+    pub const ALL: [Role; 4] = [Role::Dense, Role::FlashNext, Role::FlashNextDrafter, Role::Qwen4];
 
     /// The model's name in a report.
     pub fn name(self) -> &'static str {
         match self {
-            Role::Small => "Qwen3.5 0.8B",
             Role::Dense => "Qwen3.8 27B",
             Role::FlashNext => "Qwen3.8 Flash-Next",
             Role::FlashNextDrafter => "Qwen3.8 Flash-Next MTP block",
@@ -66,7 +58,6 @@ impl Role {
     /// The files the documentation names for it, first the one to download.
     pub fn known(self) -> &'static [&'static str] {
         match self {
-            Role::Small => &["Qwen3.5-0.8B-Q4_K_M.gguf"],
             Role::Dense => &["Qwen3.8-27B-UD-Q4_K_S.gguf", "Qwen3.8-27B-UD-IQ2_XXS.gguf"],
             Role::FlashNext => &[
                 "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
@@ -80,8 +71,8 @@ impl Role {
         }
     }
 
-    /// The model by name that the role is, in the source table (what `--model` takes); the small
-    /// model and the MTP block are none.
+    /// The model by name that the role is, in the source table (what `--model` takes); the MTP
+    /// block is none.
     pub fn by_name(self) -> Option<&'static ares_hub::table::Named> {
         ares_hub::table::models().iter().find(|named| named.title == self.name())
     }
@@ -89,7 +80,6 @@ impl Role {
     /// Where to get it.
     pub fn source(self) -> &'static str {
         match self {
-            Role::Small => "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF",
             Role::Dense => "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF",
             Role::FlashNext | Role::FlashNextDrafter => {
                 "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF"
@@ -110,7 +100,6 @@ impl Role {
         dense: bool,
     ) -> Option<Role> {
         match (architecture, blocks, width) {
-            ("qwen35", Some(24), Some(1024)) => Some(Role::Small),
             ("qwen35", Some(64), Some(5120)) => Some(Role::Dense),
             ("qwen4exp", ..) if dense => None,
             ("qwen4exp", Some(48), None | Some(2560)) => Some(Role::FlashNext),
@@ -288,58 +277,6 @@ impl Walk<'_> {
     }
 }
 
-/// The 0.8B the correctness run holds the devices to: the first one `found`, else `reference`
-/// fetched from `hub` into the models directory `dir`, where it is kept for the next check. Without a
-/// hub (the tests of the binary), without the network, without room or with a wrong checksum, the
-/// error says why and where to place the file by hand.
-pub(crate) fn small(
-    found: &Found,
-    reference: &Single,
-    dir: Option<&Dir>,
-    hub: Option<&Hub>,
-) -> Result<PathBuf, String> {
-    if let Some(file) = found.of(Role::Small).first() {
-        return Ok(file.path.clone());
-    }
-    let url = format!("https://huggingface.co/{}", reference.source.repository);
-    let by_hand = match dir {
-        Some(dir) => format!(
-            "place {} of {url} as {}, or in a directory of --self-check-models",
-            reference.file.path,
-            dir.path(&reference.source, &reference.file).display()
-        ),
-        None => format!(
-            "download {} from {url} into a directory of --self-check-models",
-            reference.file.path
-        ),
-    };
-    let (Some(dir), Some(hub)) = (dir, hub) else {
-        return Err(format!("the 0.8B is missing: {by_hand}"));
-    };
-    let path = dir.path(&reference.source, &reference.file);
-    tracing::info!(
-        "the 0.8B is missing: fetching {} ({}) of {} at {}, sha256 checked, to {}; it is kept there \
-         for the next check",
-        reference.file.path,
-        Bytes(reference.file.bytes),
-        reference.source.repository,
-        reference.source.revision,
-        path.display()
-    );
-    let files = std::slice::from_ref(&reference.file);
-    // Optional: without the network the check goes on, also where an earlier check left a part.
-    let hub = hub.optional();
-    match crate::load::fetch_files(&hub, dir, &reference.source, files, &AtomicBool::new(false)) {
-        Ok(()) => Ok(path),
-        Err(error @ (FetchError::NoNetwork { .. } | FetchError::Status { .. })) => {
-            Err(format!("the 0.8B is missing and was not fetched: {error}"))
-        }
-        Err(error) => {
-            Err(format!("the 0.8B is missing and was not fetched: {error}; or {by_hand}"))
-        }
-    }
-}
-
 fn look(file: &Path) -> Result<Option<Candidate>, String> {
     let gguf = ares_gguf::Gguf::open(file).map_err(|e| e.to_string())?;
     let Some(architecture) = gguf.architecture() else { return Ok(None) };
@@ -398,7 +335,6 @@ mod tests {
                 .u32(&format!("{arch}.embedding_length"), width)
                 .tensor_f32("x", &[4], &[0.0; 4])
         };
-        model("qwen35", 24, 1024).write(dir.join("small.gguf")).unwrap();
         let mut big = model("qwen35", 64, 5120);
         big = big.tensor_f32("y", &[4096], &[0.0; 4096]);
         big.write(dir.join("other-27b.gguf")).unwrap();
@@ -486,7 +422,6 @@ mod tests {
                 .map(|c| c.path.file_name().unwrap().to_string_lossy().into())
                 .collect()
         };
-        assert_eq!(names(Role::Small), ["small.gguf"]);
         assert_eq!(
             names(Role::Dense),
             ["Qwen3.8-27B-UD-Q4_K_S.gguf", "Qwen3.8-27B-UD-IQ2_XXS.gguf", "other-27b.gguf"]
@@ -509,110 +444,32 @@ mod tests {
     fn directories_are_searched_below_and_each_once() {
         let dir = std::env::temp_dir().join(format!("ares-found-below-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let small = || {
+        let dense = || {
             Builder::new()
                 .str("general.architecture", "qwen35")
-                .u32("qwen35.block_count", 24)
-                .u32("qwen35.embedding_length", 1024)
+                .u32("qwen35.block_count", 64)
+                .u32("qwen35.embedding_length", 5120)
                 .tensor_f32("x", &[4], &[0.0; 4])
         };
         for (below, name) in [
-            ("unsloth/Qwen3.5-0.8B-GGUF", "a.gguf"),
+            ("unsloth/Qwen3.8-27B-GGUF", "a.gguf"),
             ("a/b/c/d", "four.gguf"),
             ("a/b/c/d/e", "five.gguf"),
             (".hidden", "h.gguf"),
         ] {
             std::fs::create_dir_all(dir.join(below)).unwrap();
-            small().write(dir.join(below).join(name)).unwrap();
+            dense().write(dir.join(below).join(name)).unwrap();
         }
         // A link back up is no loop, and a place named twice is searched once.
         std::os::unix::fs::symlink(&dir, dir.join("a/b/up")).unwrap();
         let found = search(&[dir.clone(), dir.join("a")]);
         std::fs::remove_dir_all(&dir).unwrap();
         let names: Vec<String> = found
-            .of(Role::Small)
+            .of(Role::Dense)
             .iter()
             .map(|c| c.path.file_name().unwrap().to_string_lossy().into())
             .collect();
         assert_eq!(names.len(), 2, "{names:?} {:?}", found.passed_over);
         assert!(names.contains(&"a.gguf".to_owned()) && names.contains(&"four.gguf".to_owned()));
-    }
-
-    mod small {
-        use ares_hub::{Dir, Hub, Single};
-
-        use super::super::*;
-        use crate::load::hub_server::{Act, SOURCE, Server, file, leave_part, pace, scratch};
-
-        fn world(name: &str) -> (Server, &'static Single, Dir, Hub, Vec<u8>) {
-            let server = Server::start();
-            let (file, data) = file("Small-Q4_K_M.gguf", 3000, 7);
-            server.add(&SOURCE, &file, &data);
-            let reference: &'static Single = Box::leak(Box::new(Single { source: SOURCE, file }));
-            let hub = Hub::at(&server.origin, pace());
-            (server, reference, Dir::new(scratch(name)), hub, data)
-        }
-
-        #[test]
-        fn the_one_found_is_taken_else_it_is_fetched_once_and_kept() {
-            let (server, reference, dir, hub, data) = world("small-fetched");
-            let found = Found {
-                candidates: vec![Candidate {
-                    role: Role::Small,
-                    path: PathBuf::from("/m/small.gguf"),
-                    bytes: 1,
-                    file_type: None,
-                    known: false,
-                }],
-                passed_over: Vec::new(),
-            };
-            let taken = small(&found, reference, Some(&dir), Some(&hub)).unwrap();
-            assert_eq!(taken, PathBuf::from("/m/small.gguf"));
-            assert!(server.requests().is_empty(), "found: nothing is asked");
-
-            let path = small(&Found::default(), reference, Some(&dir), Some(&hub)).unwrap();
-            assert_eq!(path, dir.path(&SOURCE, &reference.file));
-            assert_eq!(std::fs::read(&path).unwrap(), data);
-            assert!(!server.requests().is_empty());
-            // It is kept, and the next check finds it where it searches.
-            assert!(dir.kept(&SOURCE, &reference.file) == ares_hub::Kept::Ready);
-            let again = search(&[dir.root().to_owned()]);
-            assert!(again.passed_over.iter().any(|said| said.contains("Small-Q4_K_M.gguf")));
-        }
-
-        #[test]
-        fn without_the_network_or_a_client_it_says_where_to_place_the_file() {
-            let (server, reference, dir, hub, _) = world("small-offline");
-            server.leave();
-            let error = small(&Found::default(), reference, Some(&dir), Some(&hub)).unwrap_err();
-            assert!(error.starts_with("the 0.8B is missing and was not fetched: "), "{error}");
-            let place = dir.path(&SOURCE, &reference.file);
-            assert!(error.contains(&format!("place the file by hand as {}", place.display())));
-            assert!(!place.exists());
-
-            // The tests of the binary have no client: nothing is asked.
-            let error = small(&Found::default(), reference, Some(&dir), None).unwrap_err();
-            assert!(
-                error.starts_with(
-                    "the 0.8B is missing: place Small-Q4_K_M.gguf of \
-                     https://huggingface.co/someone/Model-GGUF as "
-                ),
-                "{error}"
-            );
-            let error = small(&Found::default(), reference, None, Some(&hub)).unwrap_err();
-            assert!(error.contains("into a directory of --self-check-models"), "{error}");
-        }
-
-        #[test]
-        fn a_part_an_earlier_check_left_is_no_reason_to_wait_out_an_outage() {
-            let (server, reference, dir, hub, data) = world("small-part");
-            leave_part(&dir, &reference.file, &data[..1000], 1000);
-            server.always(Act::Cut(0));
-            let error = small(&Found::default(), reference, Some(&dir), Some(&hub)).unwrap_err();
-            assert!(error.starts_with("the 0.8B is missing and was not fetched: "), "{error}");
-            // As many tries as a download that never began, not the patience of a model.
-            assert_eq!(server.requests().len(), pace().tries as usize);
-            assert!(dir.part(&SOURCE, &reference.file).exists(), "the part stays");
-        }
     }
 }

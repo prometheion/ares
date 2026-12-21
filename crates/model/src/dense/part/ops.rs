@@ -128,6 +128,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.w.at(r.ssm_a),
                 self.state.ptr(),
                 self.state.slot_bytes(),
+                env.trees.iter().any(|&tree| tree),
             )
         }
     }
@@ -202,6 +203,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let plan = self.attention_plan(n_kv)?;
         // SAFETY: the caller's.
         unsafe {
+            if env.trees.iter().any(|t| *t) {
+                self.kv.save_tree_kv(env.stream, state, k, v, env.dims.n_rows)?;
+            }
             self.kv.append(
                 &kernels,
                 env.stream,

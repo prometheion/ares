@@ -30,10 +30,10 @@ use super::feed::Feed;
 use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
-use super::options::WorkerLag;
+use super::options::{HandOver, WorkerLag};
 use super::part::{HostFlags, Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
-use super::runtime::{PassKey, PassLoan};
+use super::runtime::{Choice, PassKey, PassLoan, StageCost};
 use super::yielding::Yielding;
 use crate::blocks::far::{FarPools, FarTotals, Yield};
 use crate::mixture::backend::prelude::*;
@@ -159,16 +159,21 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// each part keeps of a row, the picks of a row, and the loan of the pass that runs or
     /// ran last.
     pub(super) pass_rows: u32,
+    /// The most rows of a micro-batch of a pass: the parts' own rows, or more where the
+    /// expert slots lend the scratch of wider micro-batches for the pass (#409).
+    pub(super) pass_micro: u32,
     pub(super) pass_sizes: Vec<PassSizes>,
     pub(super) top_k: u32,
     pub(super) pass: Mutex<Option<PassLoan>>,
     /// The number of the pass that read its last rows in the running step (0: none).
     pub(super) pass_completed: AtomicU64,
-    /// In a step of a pass: a part paused it; and by layers, the residuals of micro-batches
-    /// the device before has handed over and the next has released.
+    /// In a step of a pass: a part paused it; and by layers, per hop (the sending device's
+    /// index), the residuals of micro-batches the device before has handed over and the
+    /// next has released, and whether the sender has stopped handing them over in a pause.
     pub(super) pass_paused: AtomicBool,
-    pub(super) pass_sent: AtomicUsize,
-    pub(super) pass_released: AtomicUsize,
+    pub(super) pass_sent: Vec<AtomicUsize>,
+    pub(super) pass_released: Vec<AtomicUsize>,
+    pub(super) pass_stopped: Vec<AtomicBool>,
     /// Both devices on every layer: the pieces of the pass the mixer has let run, and the
     /// picks its router made, which the worker takes.
     pub(super) pass_go: AtomicU64,
@@ -178,8 +183,17 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// Both devices on every layer, at the end of a pass (its number): per micro-batch, what
     /// happens once the mixer has read the worker's share of the last layer's output.
     pub(super) pass_reads: Mutex<(u64, Vec<Arc<B::Event>>)>,
+    /// Per part: what its layers took in the passes read so far (`runtime/hand_over.rs`).
+    pub(super) pass_stage: Mutex<Vec<StageCost>>,
+    /// Whether the parts hold a range of layers each, and how a pass goes from one to the next
+    /// (the option, and what the last pass of several groups chose).
+    pub(super) by_layers: bool,
+    pub(super) hand_over: HandOver,
+    pub(super) pass_choice: Mutex<Option<Choice>>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
+    /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
+    pub(super) layers_lag_at: AtomicBool,
     /// The far pools of the parts and of the MTP block (`blocks/far.rs`), what
     /// of them is in use and locked, and whether a step was prepared
     /// (`blocks/far/pools.rs`).
@@ -335,18 +349,25 @@ impl<B: MixtureGpu> Flow<B> {
             on_loan: AtomicBool::new(false),
             drafter_lent: AtomicBool::new(false),
             pass_rows: 0,
+            pass_micro: own_rows,
             pass_sizes: Vec::new(),
             top_k,
             pass: Mutex::new(None),
             pass_completed: AtomicU64::new(0),
             pass_paused: AtomicBool::new(false),
-            pass_sent: AtomicUsize::new(0),
-            pass_released: AtomicUsize::new(0),
+            pass_sent: (0..parts.saturating_sub(1)).map(|_| AtomicUsize::new(0)).collect(),
+            pass_released: (0..parts.saturating_sub(1)).map(|_| AtomicUsize::new(0)).collect(),
+            pass_stopped: (0..parts.saturating_sub(1)).map(|_| AtomicBool::new(false)).collect(),
             pass_go: AtomicU64::new(0),
             pass_picks: Mutex::new(None),
             pass_count: AtomicU64::new(0),
             pass_reads: Mutex::new((0, Vec::new())),
+            pass_stage: Mutex::new(vec![StageCost::default(); parts]),
+            by_layers: false,
+            hand_over: HandOver::Measured,
+            pass_choice: Mutex::new(None),
             worker_lag: None,
+            layers_lag_at: AtomicBool::new(false),
             far: FarPools::default(),
             far_totals: Vec::new(),
             ram,
@@ -575,6 +596,12 @@ impl<B: MixtureGpu> Flow<B> {
         self.far.page_came_in(page);
     }
 
+    /// The next round verifies these drafted tree nodes (previous token, token,
+    /// path chance): handed to the store as guesses when its step begins.
+    pub(super) fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        self.lock_feed().draft_ahead(nodes);
+    }
+
     pub(super) fn lock_ngram(&self) -> MutexGuard<'_, NgramFeed> {
         self.ngram.lock()
     }
@@ -593,10 +620,12 @@ impl<B: MixtureGpu> Flow<B> {
     /// tier that grows) is counted in the model's steps. Returns, to the part
     /// that began the step, the fault of a sequence whose paused pass the step
     /// gave up ([`Flow::lend_pass`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin(
         &self,
         step: u64,
         rows: u32,
+        tokens: &[u32],
         windows: Option<StepWindows<'_>>,
         index: usize,
         stream: &B::Stream,
@@ -626,6 +655,9 @@ impl<B: MixtureGpu> Flow<B> {
             }
             self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);
+            for stopped in &self.pass_stopped {
+                stopped.store(false, Ordering::Release);
+            }
             let wide = rows > self.own_rows && windows.is_some() && pass.is_none();
             if wide {
                 self.lend(&mut feed)?;
@@ -634,7 +666,7 @@ impl<B: MixtureGpu> Flow<B> {
             self.drafter_lent.store(feed.store.drafter_on_loan(), Ordering::Release);
             match windows {
                 Some((windows, worth)) => {
-                    feed.begin_step(rows)?;
+                    feed.begin_step(rows, tokens)?;
                     feed.store.set_windows(windows, worth);
                 }
                 // The links read the drafter's slots that its table names when each begins:
@@ -789,10 +821,16 @@ impl<B: MixtureGpu> Flow<B> {
             }
             _ => self.ngram_seen.load(Ordering::Relaxed),
         };
-        let pass =
-            self.pass_sent.load(Ordering::Acquire) + self.pass_released.load(Ordering::Acquire);
+        let pass: usize = self
+            .pass_sent
+            .iter()
+            .zip(&self.pass_released)
+            .map(|(sent, released)| sent.load(Ordering::Acquire) + released.load(Ordering::Acquire))
+            .sum();
+        let stopped = self.pass_stopped.iter().filter(|b| b.load(Ordering::Acquire)).count();
         self.progress()
             .wrapping_add(pass as u64)
+            .wrapping_add(stopped as u64)
             .wrapping_add(self.pass_go.load(Ordering::Acquire))
             .wrapping_add(ngram)
     }

@@ -34,12 +34,25 @@ impl Conductor {
                     PartKind::Prefill { completes: false } => {}
                     PartKind::Window => {
                         cursor += part.rows as usize;
-                        if part.rows > 1 {
+                        if let Some(layout) = a.tree_layout.clone() {
+                            self.commits.push(Commit {
+                                row0: first_row,
+                                rows: layout.total_rows,
+                                slot: part.slot,
+                                accepted: 1,
+                                position: part.from as u32,
+                                tree: true,
+                                path: layout.path_rows(&[], first_row),
+                            });
+                        } else if part.rows > 1 {
                             let commit = Commit {
                                 row0: first_row,
                                 rows: part.rows,
                                 slot: part.slot,
                                 accepted: 1,
+                                position: part.from as u32,
+                                tree: false,
+                                path: Vec::new(),
                             };
                             self.commits.push(commit);
                         }
@@ -105,116 +118,295 @@ impl Conductor {
                     let picks = &self.output.picks[cursor..cursor + part.rows as usize];
                     let probs_at = cursor;
                     cursor += part.rows as usize;
-                    // Draft `i` is accepted when it equals what the model
-                    // picked after the row before it, and only if all the
-                    // drafts before it were.
-                    // Every draft of the window is known: an n-gram draft's, and of
-                    // the model's own those its chain made that the round
-                    // took. Their rows carry the masks the drafts before them
-                    // make, so every pick is the request's.
-                    let drafts = part.rows as usize - 1;
-                    // A row the model left without what it would have waited
-                    // for, and every row of the window after it, has no pick
-                    // that counts: the rows before it test the drafts, and the
-                    // last of them gives the token after the accepted ones.
-                    let exact = self
-                        .output
-                        .inexact
-                        .iter()
-                        .find(|row| (first_row + 1..first_row + part.rows).contains(row))
-                        .map_or(part.rows, |row| row - first_row)
-                        as usize;
-                    if exact < part.rows as usize {
-                        self.stats.counters.windows_left += 1;
-                    }
-                    let made = drafts.min(a.draft.len()).min(exact);
-                    let probs: &[f32] =
-                        if a.model_drafter.is_some() { &a.model_probs } else { &[] };
-                    let right = (0..made).take_while(|&i| picks[i].token == a.draft[i]).count();
-                    let accepted = right.min(exact - 1);
-                    if drafts > 0 {
-                        let source = a.model_drafter.map_or(0, |d| self.drafters[d].kind.source());
-                        if let Some(d) = a.model_drafter {
-                            // A draft after the first rejected one was not
-                            // tested.
-                            let tested = made.min(right + 1);
-                            a.model_acceptance[d].observe(tested, right.min(tested));
-                            self.drafting.engines[d].observe(tested, right.min(tested));
-                            // What its probability said of each draft that
-                            // was tested.
-                            let counters = &mut self.stats.counters;
-                            for (i, p) in probs.iter().enumerate().take(tested) {
-                                if i > right {
-                                    break;
-                                }
-                                self.drafting.confidences[d].observe(*p, i < right);
-                                let bin = ares_sched::Confidence::bin(*p);
-                                counters.model_tested_by_p[bin] += 1;
-                                counters.model_accepted_by_p[bin] += u64::from(i < right);
+                    if let Some(layout) = a.tree_layout.clone() {
+                        let nodes = a.tree_nodes.clone();
+                        let n = nodes.len();
+                        let root_id = n;
+                        // A row the model left without what it would have
+                        // waited for, and every row of the segment after it,
+                        // has no pick that counts: the rows before it stay
+                        // exact. No child below such a row is accepted.
+                        let exact = self
+                            .output
+                            .inexact
+                            .iter()
+                            .find(|row| (first_row..first_row + part.rows).contains(row))
+                            .map_or(part.rows, |row| row - first_row)
+                            as usize;
+                        if exact < part.rows as usize {
+                            self.stats.counters.windows_left += 1;
+                        }
+                        self.stats.counters.tree_windows += 1;
+                        let mut pick_of: Vec<Option<crate::exec::Pick>> = vec![None; n + 1];
+                        let mut row_of = vec![0u32; n + 1];
+                        for (r, node) in layout.row_node.iter().enumerate() {
+                            if r >= picks.len() {
+                                break;
                             }
-                        } else {
-                            // The corpus learns what matches like this one
-                            // are worth.
-                            a.drafter.observe(&mut self.corpus, made, right);
+                            let key = node.unwrap_or(root_id);
+                            if pick_of[key].is_none() {
+                                pick_of[key] = Some(picks[r]);
+                                row_of[key] = r as u32;
+                            }
                         }
-                        // The request's own, counted as the engine's totals are:
-                        // the rows of drafts its windows carried.
-                        a.drafts.proposed += drafts as u32;
-                        a.drafts.accepted += accepted as u32;
-                        a.drafts.windows += 1;
-                        let counters = &mut self.stats.counters;
-                        counters.draft_lengths[source][made.min(DRAFT_POSITIONS)] += 1;
-                        counters.drafts_accepted += accepted as u64;
-                        counters.drafts_rejected += (made - accepted) as u64;
-                        // Positions up to the first rejected one were tested;
-                        // a draft no exact row tested was no draft.
-                        a.drafts.count_window(source, made.min(right + 1), right);
-                        for i in 0..made.min(right + 1) {
-                            let at = i.min(counters.drafts_tested_at[source].len() - 1);
-                            counters.drafts_tested_at[source][at] += 1;
-                            counters.drafts_accepted_at[source][at] += u64::from(i < right);
+                        let mut accepted_nodes: Vec<usize> = Vec::new();
+                        let mut cur = root_id;
+                        while let Some(pick) = pick_of[cur] {
+                            let child = (0..n).find(|&i| {
+                                let parent = nodes[i].parent;
+                                let parent = if parent < 0 { root_id } else { parent as usize };
+                                parent == cur
+                                    && nodes[i].token == pick.token
+                                    && (row_of[i] as usize) < exact
+                            });
+                            let Some(child) = child else { break };
+                            accepted_nodes.push(child);
+                            cur = child;
+                            if accepted_nodes.len() > n {
+                                break;
+                            }
                         }
-                    }
-                    // A proposal of the n-gram drafter that was not taken (the model's
-                    // drafts were, or none) learns from the tokens that are now
-                    // known: the first of them is known in every window.
-                    if (a.model_drafter.is_some() || drafts == 0) && !a.ngram.is_empty() {
-                        let known = a.ngram.len().min(accepted + 1);
-                        let right =
-                            (0..known).take_while(|&i| picks[i].token == a.ngram[i]).count();
-                        a.drafter.observe(&mut self.corpus, known, right);
-                    }
-                    self.scratch_tokens.clear();
-                    self.scratch_tokens.extend(picks[..=accepted].iter().map(|p| p.token));
-                    let probs =
-                        self.output.logprobs.get(probs_at..probs_at + accepted + 1).unwrap_or(&[]);
-                    a.sampler.picked(&picks[..=accepted], probs);
-                    a.accept(
-                        &*self.model,
-                        &self.spec,
-                        self.context_length,
-                        &mut self.corpus,
-                        &self.scratch_tokens,
-                    );
-                    // A request that ends inside the accepted rows keeps
-                    // those that came before its end: its state and its cells
-                    // stop there.
-                    let consumed = (a.completion - before) as usize;
-                    // The devices commit the newest token's row and the
-                    // accepted drafts to recurrent state with the next step.
-                    if drafts > 0 {
+                        let mut path_picks: Vec<crate::exec::Pick> =
+                            Vec::with_capacity(accepted_nodes.len() + 1);
+                        let mut path_probs: Vec<ares_sampler::LogprobOut> =
+                            Vec::with_capacity(accepted_nodes.len() + 1);
+                        let mut parent_slot = root_id;
+                        for &child in &accepted_nodes {
+                            if let Some(pick) = pick_of[parent_slot] {
+                                path_picks.push(pick);
+                                if let Some(lp) = self
+                                    .output
+                                    .logprobs
+                                    .get(probs_at + row_of[parent_slot] as usize)
+                                {
+                                    path_probs.push(*lp);
+                                }
+                            }
+                            parent_slot = child;
+                        }
+                        if let Some(pick) = pick_of[parent_slot] {
+                            path_picks.push(pick);
+                            if let Some(lp) =
+                                self.output.logprobs.get(probs_at + row_of[parent_slot] as usize)
+                            {
+                                path_probs.push(*lp);
+                            }
+                        }
+                        self.scratch_tokens.clear();
+                        self.scratch_tokens.extend(path_picks.iter().map(|p| p.token));
+                        a.sampler.picked(&path_picks, &path_probs);
+                        a.accept(
+                            &*self.model,
+                            &self.spec,
+                            self.context_length,
+                            &mut self.corpus,
+                            &self.scratch_tokens,
+                        );
+                        let consumed = (a.completion - before) as usize;
+                        let prefix_len = consumed.saturating_sub(1).min(accepted_nodes.len());
+                        let accepted_path = &accepted_nodes[..prefix_len];
+                        if accepted_path.iter().enumerate().any(|(t, &node)| node != t) {
+                            self.stats.counters.tree_branches += 1;
+                        }
+                        let path = layout.path_rows(accepted_path, first_row);
                         self.commits.push(Commit {
                             row0: first_row,
-                            rows: part.rows,
+                            rows: layout.total_rows,
                             slot: part.slot,
                             accepted: consumed as u32,
+                            position: part.from as u32,
+                            tree: true,
+                            path,
                         });
+                        // The depths the window tested, as the account of the drafter's
+                        // positions counts them: no rejection where no draft was tested.
+                        let tested = layout.tested_depths(accepted_path, exact);
+                        if let Some(d) = a.model_drafter {
+                            let tested = tested.min(self.config.window_rows as usize);
+                            a.model_acceptance[d].observe(tested, prefix_len.min(tested));
+                            self.drafting.engines[d].observe(tested, prefix_len.min(tested));
+                            // Each verified child of an accepted path node is
+                            // a draft tested at its conditional probability,
+                            // as a chain's link is: count it and teach the
+                            // drafter's calibrated chance.
+                            let on_path: Vec<bool> = {
+                                let mut mark = vec![false; n];
+                                for &node in &accepted_nodes {
+                                    if let Some(slot) = mark.get_mut(node) {
+                                        *slot = true;
+                                    }
+                                }
+                                mark
+                            };
+                            let counters = &mut self.stats.counters;
+                            for (i, node) in nodes.iter().enumerate() {
+                                let parent = node.parent;
+                                let parent_on_path =
+                                    parent < 0 || (parent as usize) < n && on_path[parent as usize];
+                                let parent_path = if parent >= 0 && (parent as usize) < n {
+                                    sanitize_chance(nodes[parent as usize].chance)
+                                } else {
+                                    1.0
+                                };
+                                let path = sanitize_chance(node.chance);
+                                let cond = if parent_path > 0.0 {
+                                    (path / parent_path).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                if !parent_on_path || row_of[i] as usize >= exact {
+                                    continue;
+                                }
+                                let hit = on_path[i];
+                                self.drafting.confidences[d].observe(cond as f32, hit);
+                                let bin = ares_sched::Confidence::bin(cond as f32);
+                                counters.model_tested_by_p[bin] += 1;
+                                counters.model_accepted_by_p[bin] += u64::from(hit);
+                            }
+                        }
+                        let source = a.model_drafter.map_or(0, |d| self.drafters[d].kind.source());
+                        a.drafts.proposed += n as u32;
+                        a.drafts.accepted += prefix_len as u32;
+                        a.drafts.windows += 1;
+                        let counters = &mut self.stats.counters;
+                        counters.draft_lengths[source][n.min(DRAFT_POSITIONS)] += 1;
+                        counters.drafts_accepted += prefix_len as u64;
+                        counters.drafts_rejected += (n.saturating_sub(prefix_len)) as u64;
+                        a.drafts.count_window(source, tested, prefix_len);
+                        for i in 0..tested {
+                            let at = i.min(counters.drafts_tested_at[source].len() - 1);
+                            counters.drafts_tested_at[source][at] += 1;
+                            counters.drafts_accepted_at[source][at] += u64::from(i < prefix_len);
+                        }
+                        if !a.ngram.is_empty() {
+                            let known = a.ngram.len().min(self.scratch_tokens.len());
+                            let right = (0..known)
+                                .take_while(|&i| self.scratch_tokens[i] == a.ngram[i])
+                                .count();
+                            a.drafter.observe(&mut self.corpus, known, right);
+                        }
+                        let keep = a.cells.len() - u64::from(part.rows) + consumed as u64;
+                        a.cells.truncate(&mut self.pool, keep);
+                        reached = part.from + consumed as u64;
+                    } else {
+                        // Draft `i` is accepted when it equals what the model
+                        // picked after the row before it, and only if all the
+                        // drafts before it were.
+                        // Every draft of the window is known: an n-gram draft's, and of
+                        // the model's own those its chain made that the round
+                        // took. Their rows carry the masks the drafts before them
+                        // make, so every pick is the request's.
+                        let drafts = part.rows as usize - 1;
+                        // A row the model left without what it would have waited
+                        // for, and every row of the window after it, has no pick
+                        // that counts: the rows before it test the drafts, and the
+                        // last of them gives the token after the accepted ones.
+                        let exact = self
+                            .output
+                            .inexact
+                            .iter()
+                            .find(|row| (first_row + 1..first_row + part.rows).contains(row))
+                            .map_or(part.rows, |row| row - first_row)
+                            as usize;
+                        if exact < part.rows as usize {
+                            self.stats.counters.windows_left += 1;
+                        }
+                        let made = drafts.min(a.draft.len()).min(exact);
+                        let probs: &[f32] =
+                            if a.model_drafter.is_some() { &a.model_probs } else { &[] };
+                        let right = (0..made).take_while(|&i| picks[i].token == a.draft[i]).count();
+                        let accepted = right.min(exact - 1);
+                        if drafts > 0 {
+                            let source =
+                                a.model_drafter.map_or(0, |d| self.drafters[d].kind.source());
+                            if let Some(d) = a.model_drafter {
+                                // A draft after the first rejected one was not
+                                // tested.
+                                let tested = made.min(right + 1);
+                                a.model_acceptance[d].observe(tested, right.min(tested));
+                                self.drafting.engines[d].observe(tested, right.min(tested));
+                                // What its probability said of each draft that
+                                // was tested.
+                                let counters = &mut self.stats.counters;
+                                for (i, p) in probs.iter().enumerate().take(tested) {
+                                    if i > right {
+                                        break;
+                                    }
+                                    self.drafting.confidences[d].observe(*p, i < right);
+                                    let bin = ares_sched::Confidence::bin(*p);
+                                    counters.model_tested_by_p[bin] += 1;
+                                    counters.model_accepted_by_p[bin] += u64::from(i < right);
+                                }
+                            } else {
+                                // The corpus learns what matches like this one
+                                // are worth.
+                                a.drafter.observe(&mut self.corpus, made, right);
+                            }
+                            // The request's own, counted as the engine's totals are:
+                            // the rows of drafts its windows carried.
+                            a.drafts.proposed += drafts as u32;
+                            a.drafts.accepted += accepted as u32;
+                            a.drafts.windows += 1;
+                            let counters = &mut self.stats.counters;
+                            counters.draft_lengths[source][made.min(DRAFT_POSITIONS)] += 1;
+                            counters.drafts_accepted += accepted as u64;
+                            counters.drafts_rejected += (made - accepted) as u64;
+                            // Positions up to the first rejected one were tested;
+                            // a draft no exact row tested was no draft.
+                            a.drafts.count_window(source, made.min(right + 1), right);
+                            for i in 0..made.min(right + 1) {
+                                let at = i.min(counters.drafts_tested_at[source].len() - 1);
+                                counters.drafts_tested_at[source][at] += 1;
+                                counters.drafts_accepted_at[source][at] += u64::from(i < right);
+                            }
+                        }
+                        // A proposal of the n-gram drafter that was not taken (the model's
+                        // drafts were, or none) learns from the tokens that are now
+                        // known: the first of them is known in every window.
+                        if (a.model_drafter.is_some() || drafts == 0) && !a.ngram.is_empty() {
+                            let known = a.ngram.len().min(accepted + 1);
+                            let right =
+                                (0..known).take_while(|&i| picks[i].token == a.ngram[i]).count();
+                            a.drafter.observe(&mut self.corpus, known, right);
+                        }
+                        self.scratch_tokens.clear();
+                        self.scratch_tokens.extend(picks[..=accepted].iter().map(|p| p.token));
+                        let probs = self
+                            .output
+                            .logprobs
+                            .get(probs_at..probs_at + accepted + 1)
+                            .unwrap_or(&[]);
+                        a.sampler.picked(&picks[..=accepted], probs);
+                        a.accept(
+                            &*self.model,
+                            &self.spec,
+                            self.context_length,
+                            &mut self.corpus,
+                            &self.scratch_tokens,
+                        );
+                        // A request that ends inside the accepted rows keeps
+                        // those that came before its end: its state and its cells
+                        // stop there.
+                        let consumed = (a.completion - before) as usize;
+                        // The devices commit the newest token's row and the
+                        // accepted drafts to recurrent state with the next step.
+                        if drafts > 0 {
+                            self.commits.push(Commit {
+                                row0: first_row,
+                                rows: part.rows,
+                                slot: part.slot,
+                                accepted: consumed as u32,
+                                position: part.from as u32,
+                                tree: false,
+                                path: Vec::new(),
+                            });
+                        }
+                        // The newest token's row and the accepted drafts keep
+                        // their cells; the rejected rows are cut from the table.
+                        let keep = a.cells.len() - u64::from(part.rows) + consumed as u64;
+                        a.cells.truncate(&mut self.pool, keep);
+                        reached = part.from + consumed as u64;
                     }
-                    // The newest token's row and the accepted drafts keep
-                    // their cells; the rejected rows are cut from the table.
-                    let keep = a.cells.len() - u64::from(part.rows) + consumed as u64;
-                    a.cells.truncate(&mut self.pool, keep);
-                    reached = part.from + consumed as u64;
                 }
             }
             let produced = a.completion - before;
@@ -373,4 +565,10 @@ impl Conductor {
             }
         }
     }
+}
+
+/// A chance clamped to [0, 1]; an undefined one is no chance.
+fn sanitize_chance(chance: f32) -> f64 {
+    let chance = f64::from(chance);
+    if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) }
 }

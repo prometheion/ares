@@ -17,6 +17,7 @@ What a request means, field by field, is in [API](api.md). The options a user se
 | `POST /v1/systemone` | Flide's System One decisions (Jev mode, see [Overview](overview.md)) | `systemone.rs` |
 | `GET /v1/models`, `/health`, `/metrics` | the model list, liveness, Prometheus text | `routes.rs`, `metrics.rs` |
 | `GET /props`, `POST /tokenize`, `/detokenize` | llama.cpp's model properties and tokenizer routes | `props.rs` |
+| `GET`, `POST /lora-adapters` | llama.cpp's LoRA adapter list and global scales | `lora.rs` |
 | `POST /models/load`, `/models/unload`, `GET /models/sse` | router mode | `routes.rs` |
 | `GET /slots`, `/tools`, `/v1/stream`, `POST /v1/streams/lookup` | llama.cpp's web UI | `webui.rs`, `replay.rs` |
 
@@ -426,7 +427,7 @@ as `is_processing`. `/tools` is `[]`, so the page's agent mode uses the browser'
 into the prompt cache, and the usage and timings are the prompt's.
 
 Tests: `crates/server/tests/webui.rs` (the page's calls over the synthetic model, a reload in the
-middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the 0.8B.
+middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synthetic small model.
 
 ## Documents
 
@@ -471,7 +472,7 @@ reasoning-effort = medium
 load-on-startup = true
 
 [small]
-model = /models/Qwen3.5-0.8B-Q4_K_M.gguf
+model = /models/Qwen3.8-27B-UD-Q4_K_S.gguf
 devices = 0
 context = 16384
 ram = 2G
@@ -665,8 +666,8 @@ measured. `main.rs` sets the VRAM cap as for a server, writes the log beside the
 | --- | --- | --- |
 | Machine | `machine.rs`, `drive.rs` | without opening a device: CUDA devices and links as `load/devices.rs` describes them, NVML's displays and other processes, `/sys` for the PCIe link and the NVIDIA module, `ares_vulkan::devices` (matched to CUDA by UUID), two `O_DIRECT` reads of the largest model file |
 | Kernels | `kernels.rs` | the twin tests of the decode kernels (`crates/vulkan/tests/mmvq.rs`) through `ares-gpu` on every CUDA and Vulkan device: quantized activations bit for bit, every weight type against the CPU. No model needed. A Vulkan device is never destroyed (the process ends with `_exit`). `ares_vulkan::device_reports` adds the driver, subgroup range, f16 and f64, and why the engine cannot use a device |
-| Models | `found.rs` | by metadata: `qwen35` with 24 or 64 blocks, `qwen4exp`, Flash-Next's MTP block (`qwen4exp-mtp`, or a `qwen4exp` file `MtpWeights::is_block_file` takes). A dense `qwen4exp` file is no mixture's role. The files the user docs name are tried first |
-| Correctness | `correct.rs` | the 0.8B on each device and in both splits: a greedy continuation with `n_probs` from `/v1/completions`, read again through `ares_model::qwen35::Reference` once the devices are free; a token passes within a near tie and a bound on its log-probability |
+| Models | `found.rs` | by metadata: `qwen35` with 64 blocks, `qwen4exp`, Flash-Next's MTP block (`qwen4exp-mtp`, or a `qwen4exp` file `MtpWeights::is_block_file` takes). A dense `qwen4exp` file is no mixture's role. The files the user docs name are tried first |
+| Correctness | `correct.rs` | the synthetic `qwen35` model on each device and in both splits: a greedy continuation with `n_probs` from `/v1/completions`, read again through `ares_model::qwen35::Reference` once the devices are free; a token passes within a near tie and a bound on its log-probability |
 | Benchmarks | `bench.rs`, `client.rs`, `text.rs` | each model served as `ares --model` would, one sequence, a fixed context; scenarios over HTTP on `127.0.0.1`, reading the replies' `timings`. Texts are made up and cut to size with `/tokenize` and `/detokenize` |
 
 `serve.rs` serves one model (`Models::start` with the `DeviceLoader`, `serve_models` on a port

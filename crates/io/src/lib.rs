@@ -38,6 +38,12 @@
 //! page-locked staging buffer of a GPU backend ([`Buffer::from_raw`]).
 //! [`Reader::span`] says how large the buffer must be.
 //!
+//! Where the kernel will not read into the destination directly, a read goes through a buffer
+//! of the reader's own and is copied: memory that a GPU driver allocated and the host maps
+//! (amdgpu's, the RAM tier of a Vulkan device on AMD's drivers, #438) answers a direct read
+//! with `EFAULT`. The chunk's later reads take that way, one buffer of 1 MiB for each slot of the
+//! ring, made at the first `EFAULT`; [`Stats::bounced`] counts the chunks.
+//!
 //! # Threads
 //!
 //! The engine's step loop is the one consumer. It queues reads (a mutex held

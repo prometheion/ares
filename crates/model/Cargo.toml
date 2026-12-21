@@ -22,6 +22,8 @@ ares-runtime = { path = "../runtime" }
 ares-sampler.workspace = true
 ares-state.workspace = true
 ares-tokenizer.workspace = true
+# The synthetic qwen35 model files, also shared with the tokenizer tests.
+ares-testing = { path = "../testing" }
 # How far ahead of a layer the experts of a prompt are read.
 ares-weights.workspace = true
 libc.workspace = true

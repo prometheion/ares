@@ -41,6 +41,18 @@ uint64_t ares_group() {
     return uint64_t(gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
 }
 
+// The step record accessors the layer shaders and the LoRA kernels share.
+uint step_token(uint64_t step, uint row) {
+    return WordRef(step + uint64_t(WordRef(step + 20).v[0]) + 4 * uint64_t(row)).v[0];
+}
+int step_pos(uint64_t step, uint row, uint kind) {
+    return int(WordRef(step + uint64_t(WordRef(step + 24).v[0]) + 16 * uint64_t(row) +
+                       4 * uint64_t(kind)).v[0]);
+}
+uint step_out_row(uint64_t step, uint i) {
+    return WordRef(step + uint64_t(WordRef(step + 28).v[0]) + 4 * uint64_t(i)).v[0];
+}
+
 // --- correctly rounded division ---------------------------------------------------------------
 //
 // The quotient a / b rounded to the nearest float, as the CPU's and CUDA's division: GLSL's `/`

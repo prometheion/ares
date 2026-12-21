@@ -231,6 +231,131 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_f32(self, stream, y, x, n) }?)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_rank(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        a: DevicePtr,
+        tmp: DevicePtr,
+        rows: u32,
+        n_in: u32,
+        rank: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_cuda::Kernels::lora_rank(self, stream, x, a, tmp, rows, n_in, rank) }?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_add(
+        &self,
+        stream: &Stream,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::Kernels::lora_add(
+                self,
+                stream,
+                tmp,
+                b,
+                y,
+                scales,
+                rows,
+                rank,
+                n_out,
+                scale_stride,
+            )
+        }?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_add_picked(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        tmp: DevicePtr,
+        b: DevicePtr,
+        y: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_out: u32,
+        scale_stride: u32,
+        row_offset: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::Kernels::lora_add_picked(
+                self,
+                stream,
+                record,
+                tmp,
+                b,
+                y,
+                scales,
+                rows,
+                rank,
+                n_out,
+                scale_stride,
+                row_offset,
+            )
+        }?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn lora_embed_add(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        x: DevicePtr,
+        scales: DevicePtr,
+        rows: u32,
+        rank: u32,
+        n_embd: u32,
+        n_vocab: u32,
+        scale_stride: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::Kernels::lora_embed_add(
+                self,
+                stream,
+                record,
+                a,
+                b,
+                x,
+                scales,
+                rows,
+                rank,
+                n_embd,
+                n_vocab,
+                scale_stride,
+            )
+        }?)
+    }
+
+    unsafe fn silu_mul_f32(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_cuda::Kernels::silu_mul_f32(self, stream, gate, up, out, n) }?)
+    }
+
     unsafe fn copy_bytes(
         &self,
         stream: &Stream,
@@ -652,6 +777,8 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
@@ -671,6 +798,8 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
                 state,
                 state_slot_stride,
                 out,
+                tree_scratch,
+                tree_branch_stride,
             )
         }?)
     }
@@ -789,11 +918,12 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::gated_norm_quant(
-                self, stream, gate, o, z, weight, act, items, width, eps,
+                self, stream, gate, o, z, weight, act, items, width, eps, f32_out,
             )
         }?)
     }
@@ -822,11 +952,12 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::gated_norm_f16(
-                self, stream, gate, o, z, weight, act, n_rows, n_heads, width, eps,
+                self, stream, gate, o, z, weight, act, n_rows, n_heads, width, eps, f32_out,
             )
         }?)
     }
@@ -1160,6 +1291,18 @@ impl crate::Planner<Cuda> for ares_cuda::Planner {
         ranges: &[std::ops::Range<u32>],
     ) {
         ares_cuda::Planner::sparse(self, table, entries, row, pos, ranges)
+    }
+
+    fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_cuda::Planner::tree_row(self, table, entries, row, pos, ranges, swap)
     }
 
     fn finish(self) -> ares_cuda::Plan {
@@ -1615,6 +1758,25 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
                 drafts,
                 probs,
                 sequences,
+            )
+        }?)
+    }
+
+    unsafe fn tree(
+        &self,
+        stream: &Stream,
+        vals: DevicePtr,
+        lattice: DevicePtr,
+        seqs: DevicePtr,
+        k: u32,
+        positions: u32,
+        tree: DevicePtr,
+        sequences: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::tree(
+                self, stream, vals, lattice, seqs, k, positions, tree, sequences,
             )
         }?)
     }

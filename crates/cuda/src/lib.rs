@@ -61,7 +61,7 @@ pub use device::{
 };
 pub use dflash::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,
-    DflashSelect, DflashSeq, Ring, Selector,
+    DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
 };
 pub use driver::{LIBRARY_ENV, devices_lost, driver_version};
 pub use error::{Error, Result};

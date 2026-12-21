@@ -579,6 +579,41 @@ impl Device {
         self.physical().max_buffer_size
     }
 
+    /// How the device takes memory that the host reads and writes too: the RAM tier of experts,
+    /// and K and V beyond VRAM (#438). AMD's drivers take only memory they allocate themselves
+    /// (amdgpu faults imported host pages in again at every submission); the others import the
+    /// host's own pages. `ARES_TEST_VULKAN_HOST_PAGES` (`allocated` or `imported`) overrides it,
+    /// for tests.
+    pub fn host_rule(&self) -> crate::HostRule {
+        self.physical().host_rule
+    }
+
+    /// Whether the device imports the host's own pages ([`Device::host_rule`] is `Import`).
+    pub fn imports_host_pages(&self) -> bool {
+        self.physical().host_rule == crate::HostRule::Import
+    }
+
+    /// Whether the kernel counts the memory this device's driver allocates for the host in the
+    /// process's resident set (`VmRSS`): not for AMD's drivers, whose host memory is the GPU
+    /// driver's own (`amdgpu`'s GTT, outside the process's pages); [`crate::host_bytes_outside_rss`]
+    /// sums what is outside. A rule by driver, checked by a test on the device at hand (#438).
+    pub fn host_memory_in_rss(&self) -> bool {
+        !crate::instance::is_amd_driver(self.info().driver_id)
+    }
+
+    /// Whether the driver can import host pages at all, whatever [`Device::host_rule`] says of
+    /// whether it should: the buffers that several devices share (a step's record) are imports
+    /// into every device that can, as the cost of an import is the more the larger it is.
+    pub fn can_import_host(&self) -> bool {
+        self.physical().can_import_host
+    }
+
+    /// `maxMemoryAllocationCount`: the most allocations the device has live at once (the
+    /// driver's memory for the host takes one per piece).
+    pub fn max_allocations(&self) -> u32 {
+        self.physical().max_allocations
+    }
+
     /// Whether the device's memory is the system's (an integrated GPU): one pool of memory for
     /// the device and the host, so the plan counts it once and nothing is copied from RAM to
     /// "VRAM" (#207).

@@ -8,7 +8,8 @@
 //! Every placement is run: the layers
 //! on one device, a range of layers on each of two, and both devices on every
 //! layer. The model's vocabulary is a placeholder, so the tests give prompts
-//! as the text `t5 t9 ...` and read the answers back the same way.
+//! as the text `t5 t9 ...` and read the answers back the same way. `ARES_TEST_DEVICES` (two or
+//! more numbers, `0,1,0` for three parts on two cards) names the cards of the split by layers.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -17,12 +18,14 @@ use std::time::Duration;
 
 use ares_api::{
     BiasKey, ChatFormat, Engine, EngineError, Event, EventSink, GenerateRequest, Json, LogitBias,
-    LogprobRequest, Prompt, RequestId, Sampling, TokenProbs,
+    LogprobRequest, LoraSelection, Prompt, RequestId, Sampling, TokenProbs,
 };
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
+use ares_model::lora::LoraSet;
+use ares_model::qwen4exp::device::{HandOver, StageReport};
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -35,8 +38,8 @@ use ares_model::qwen4exp::{
 use ares_runtime::expert_store::Serve;
 use ares_runtime::testing::FaultWatch;
 use ares_runtime::{
-    DeviceModel, DeviceTransfer, DrafterKind, EncodedPrompt, GpuConfig, ImageInput, ImageSpan,
-    Logits, Machine, Model, ModelDrafts, ModelError, Pick, RecordView, Rule, Runtime,
+    DeviceModel, DeviceTransfer, DrafterKind, EncodedPrompt, GpuConfig, GraphCounts, ImageInput,
+    ImageSpan, Logits, Machine, Model, ModelDrafts, ModelError, Pick, RecordView, Rule, Runtime,
     RuntimeConfig, SequenceFault, Spans, StepContext, TowerJob, TransferContext, Vision,
 };
 use ares_tokenizer::ChatOptions;
@@ -126,9 +129,43 @@ fn placements() -> Vec<Placement> {
     all
 }
 
+/// The cards a split by layers runs on: the ones `ARES_TEST_DEVICES` names when it names two or
+/// more (`0,1,0` for three parts on two cards, one of them twice), else `0,1`.
+fn layer_cards() -> Vec<u32> {
+    let named: Vec<u32> = std::env::var("ARES_TEST_DEVICES")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| d.trim().parse().expect("ARES_TEST_DEVICES: a list of numbers"))
+        .collect();
+    if named.len() >= 2 { named } else { vec![0, 1] }
+}
+
 fn open_devices(placement: Placement) -> Vec<Device> {
-    let count = if placement == Placement::One { 1 } else { 2 };
-    (0..count).map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
+    let cards = match placement {
+        Placement::One => vec![0],
+        Placement::Layers => layer_cards(),
+        Placement::Shared => vec![0, 1],
+    };
+    cards.into_iter().map(|d| Device::open(d, Wait::Spin).expect("open device")).collect()
+}
+
+thread_local! {
+    /// How the passes of the models this test thread opens are handed over from device to device
+    /// ([`handing_as`]).
+    static HANDING: std::cell::Cell<HandOver> = const { std::cell::Cell::new(HandOver::Groups) };
+}
+
+/// Sets how the passes of the models this thread opens are handed over until the guard drops: the
+/// tests of a pass on a split by layers run in groups and read whole.
+fn handing_as(handing: HandOver) -> impl Drop {
+    struct Restore(HandOver);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HANDING.set(self.0);
+        }
+    }
+    Restore(HANDING.replace(handing))
 }
 
 fn options(
@@ -160,10 +197,17 @@ fn options(
             },
             _ => Spread::Layers,
         },
-        bounds: (placement == Placement::Layers).then(|| vec![0, n_layer / 2, n_layer]),
+        bounds: (placement == Placement::Layers).then(|| {
+            let parts = layer_cards().len();
+            (0..=parts).map(|p| p * n_layer / parts).collect()
+        }),
         // Every expert has a slot: none is to be evicted between steps.
         reserve: Some(0),
         cpu_workers: Some(2),
+        // The tests of a pass are of the pass in groups unless they say otherwise
+        // ([`handing_as`]): the choice of the hand-over would not take it for the first pass of
+        // a model. The tests of the choice itself ask for it ([`start_serving_handing`]).
+        hand_over: HANDING.get(),
         ..ModelOptions::default()
     }
 }
@@ -472,6 +516,7 @@ fn submit_sampled(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling,
@@ -557,6 +602,7 @@ fn submit_text(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(prompt),
                 sampling: Sampling::default(),
@@ -1514,6 +1560,312 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// A prompt read alone in a pass whose micro-batches are wider than the parts' own scratch
+/// (#409): their scratch is VRAM the expert slots lend for the pass, beside the rows it keeps
+/// there, and goes back when the pass has read its rows. The answer starts as the CPU
+/// reference's, as the same prompt in micro-batches of the own rows does; asked again, the
+/// prompt comes from the cache and its last rows run as a step of the own scratch.
+#[test]
+fn a_prompt_read_layer_by_layer_in_lent_micro_batches_gives_the_reference_answer() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let reference = reference_answer_at(&path, &prompt, 16);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    for placement in placements() {
+        let (own, wide) = (16, 64);
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(runtime_rows(&model), (512, own), "{placement:?}");
+        assert_eq!(
+            model.pass_micro(),
+            Some(wide),
+            "{placement:?}: the micro-batches run on VRAM the expert slots lend"
+        );
+        let passed = ask(&runtime, 1, &prompt, 16);
+        // Asked again, the prompt comes from the cache: its last rows run as a step.
+        let again = ask(&runtime, 2, &prompt, 16);
+        assert!(
+            !model.holds_loan().expect("the parts are open"),
+            "{placement:?}: the pass did not give its loan back"
+        );
+        let stats = model.take_store_stats().expect("the parts are open");
+        let wide_stats = model.wide_stats().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!(
+            "LENT MICRO {placement:?}: {} tokens as the reference's before the first difference, \
+             {} loans; {} experts missed, {} of them on the CPU",
+            leading(&passed, &reference),
+            stats.scratch_loans,
+            wide_stats.missing,
+            wide_stats.cpu_experts,
+        );
+        assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
+        let what = format!("{placement:?}, lent micro-batches");
+        assert_near_the_reference_after_drift(&format!("{what}, passed"), &path, &prompt, &passed);
+        assert_near_the_reference_after_drift(
+            &format!("{what}, after the pass"),
+            &path,
+            &prompt,
+            &again,
+        );
+    }
+}
+
+/// A pass of 500 or 512 rows in micro-batches wider than the parts' own 16 rows: its last
+/// micro-batch is split to hold at most the own rows, whose residual is copied into the own
+/// scratch for the MTP block that follows the pass. On one device the slots lend both the
+/// pass's rows and the scratch of wider micro-batches; the MTP block's chains and the answer's
+/// first token agree with the reference's.
+#[test]
+fn a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let placement = Placement::One;
+    let (own, wide) = (16, 64);
+    for rows in [500, 512] {
+        let prompt = prompt(rows, 5);
+        let (runtime, model) = start_passing_wide_mtp(&path, placement, 16, 512, own, wide);
+        assert_eq!(runtime_rows(&model), (512, own), "{placement:?}, {rows} rows");
+        assert_eq!(
+            model.pass_micro(),
+            Some(wide),
+            "{placement:?}, {rows} rows: the micro-batches run on VRAM the expert slots lend"
+        );
+        runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+        model.take_mtp_chains();
+        let answer = ask(&runtime, 1, &prompt, 40);
+        let chains = model.take_mtp_chains();
+        let stats = model.take_store_stats().expect("the parts are open");
+        let what = format!("{placement:?}, {rows} rows in lent micro-batches");
+        assert!(stats.scratch_loans >= 1, "{what}: no pass lent VRAM");
+        runtime.shutdown();
+        let judged =
+            chains_against_the_reference_at(&path, &draft_path(1), &chains, &prompt, &answer, None);
+        let reference = reference_answer_at(&path, &prompt, 16);
+        let leading = answer.iter().zip(&reference).take_while(|(a, b)| *a == *b).count();
+        let share = agreeing(&judged);
+        eprintln!(
+            "LENT MTP {what}: {leading} tokens as the reference's; {} chains, first links \
+             {} of {} the reference's, {} near ties, {} farther; {} wrong; {share:.3} of the \
+             links agree; {} loans",
+            chains.len(),
+            judged.agreed[0],
+            judged.compared[0],
+            judged.tied[0],
+            judged.far[0],
+            judged.wrong.len(),
+            stats.scratch_loans,
+        );
+        assert!(judged.compared[0] >= 20, "{what}: too few chains to compare");
+        assert!(share >= 0.6, "{what}: only {share:.3} of the chains' links agree");
+        assert_near_the_reference(&format!("{what}, after the pass"), &path, &prompt, &answer[..1]);
+    }
+}
+
+/// A prompt read layer by layer on a split by layers is handed from device to device group by
+/// group or read whole as the costs say, and as the options say where they say. The first pass
+/// has measured nothing and reads whole, and says so; the next is decided by what the parts
+/// measured of it (what their layers take, and what they waited for their experts). The options
+/// force either way. Each way answers as the reference does, and the choice says what it rests
+/// on.
+#[test]
+fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let (prompt, other) = (prompt(400, 5), prompt(400, 7));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let start = |handing, slot_bytes| {
+        let config = RuntimeConfig::default();
+        start_serving_handing(
+            &path,
+            Placement::Layers,
+            16,
+            512,
+            16,
+            Serve::Measured,
+            slot_bytes,
+            config,
+            None,
+            handing,
+        )
+    };
+    // With slots for every expert and with small slots (most experts beyond VRAM).
+    for slot_bytes in [None, Some(16 << 20)] {
+        let (runtime, model) = start(HandOver::Measured, slot_bytes);
+        assert_eq!(model.pass_hand_over(), None, "{slot_bytes:?}: chosen before a pass");
+        let first = ask(&runtime, 1, &prompt, 16);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER {slot_bytes:?}, first pass: groups {groups}: {why}");
+        assert!(!groups && why.contains("has not run a pass read whole yet"), "{groups} {why}");
+        // What the layers took and waited for is measured now: the next pass is decided by the
+        // numbers.
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+        let _ = ask(&runtime, 2, &other, 4);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER {slot_bytes:?}, second pass: groups {groups}: {why}");
+        runtime.shutdown();
+        assert!(
+            why.contains("device 0") && why.contains("wait"),
+            "{slot_bytes:?}: the second pass is decided by the parts' numbers: {why}"
+        );
+        assert_near_the_reference_after_drift(&format!("{slot_bytes:?}"), &path, &prompt, &first);
+    }
+
+    // The options force either way.
+    for (handing, want) in [(HandOver::Groups, true), (HandOver::Whole, false)] {
+        let (runtime, model) = start(handing, Some(16 << 20));
+        let passed = ask(&runtime, 1, &prompt, 16);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!((groups, why.as_str()), (want, "set by the options"));
+        // What a part waited for experts is kept for the pass read whole and for the groups of a
+        // pass handed over apart: the groups bring the experts again.
+        assert!(
+            costs.iter().all(|c| {
+                c.own.is_some() && c.whole_wait.is_some() == !want && c.group_wait.is_some() == want
+            }),
+            "{costs:?}"
+        );
+        assert_near_the_reference_after_drift(&format!("{handing:?}"), &path, &prompt, &passed);
+    }
+}
+
+/// A pass in micro-batches wider than the parts' own scratch (#409) has chunks of sixteen of
+/// them, so a prompt of 480 rows in micro-batches of 24 is two chunks (384 and 96 rows) and a
+/// pass of two groups, as one of the own rows' micro-batches is. The first pass of the model
+/// is read whole and measured, the next is decided by what the parts measured of it, and the
+/// options force either way; each answers as the reference does, and the loan is back at the
+/// end. The measurement counts the groups of a quarter of that chunk or more, not of the own
+/// rows'.
+#[test]
+fn a_pass_in_lent_micro_batches_is_handed_over_as_the_costs_and_the_options_say() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let one_chunk = prompt(340, 5);
+    let (prompt, other) = (prompt(480, 7), prompt(480, 9));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 24);
+    {
+        // 340 rows are two chunks of micro-batches of the own 16 rows (256 and 84) but one of
+        // the lent 24 (up to 384): no group to hand over, so no choice; the layers are measured.
+        let _mode = handing_as(HandOver::Measured);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        let _ = ask(&runtime, 1, &one_chunk, 4);
+        let chose = model.pass_hand_over();
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!(chose, None, "a pass of one chunk at the lent width chose a hand-over");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+    }
+    {
+        let _mode = handing_as(HandOver::Measured);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "no lent micro-batches");
+        let first = ask(&runtime, 1, &prompt, 8);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER LENT, first pass: groups {groups}: {why}");
+        assert!(!groups && why.contains("has not run a pass read whole yet"), "{groups} {why}");
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
+        let _ = ask(&runtime, 2, &other, 4);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        eprintln!("HAND-OVER LENT, second pass: groups {groups}: {why}");
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert!(
+            why.contains("device 0") && why.contains("wait"),
+            "the second pass is decided by the parts' numbers: {why}"
+        );
+        assert!(!held, "the loan did not go back");
+        assert_near_the_reference_after_drift("lent, measured", &path, &prompt, &first);
+    }
+    for (handing, want) in [(HandOver::Groups, true), (HandOver::Whole, false)] {
+        let _mode = handing_as(handing);
+        let (runtime, model) = start_passing_wide(&path, Placement::Layers, 16, 512, own, wide);
+        let passed = ask(&runtime, 1, &prompt, 8);
+        let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
+        let costs = model.pass_stage_costs().expect("the parts are open");
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert_eq!((groups, why.as_str()), (want, "set by the options"));
+        assert!(
+            costs.iter().all(|c| {
+                c.own.is_some() && c.whole_wait.is_some() == !want && c.group_wait.is_some() == want
+            }),
+            "{costs:?}"
+        );
+        assert!(!held, "{handing:?}: the loan did not go back");
+        assert_near_the_reference_after_drift(
+            &format!("lent, {handing:?}"),
+            &path,
+            &prompt,
+            &passed,
+        );
+    }
+}
+
+/// A prompt read layer by layer measures what the layers of each part take (`hand_over.rs`), per
+/// row, without a wait for experts, and what its layers waited for their experts in a pass read
+/// whole: the numbers the choice of the hand-over from one part to the next rests on. Nothing is
+/// measured before a pass, and a tensor split (both devices on every layer, which hands nothing
+/// over) measures nothing.
+#[test]
+fn a_pass_measures_what_the_layers_of_each_part_take() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    for placement in placements() {
+        let measured = HandOver::Measured;
+        let (runtime, model) = start_serving_handing(
+            &path,
+            placement,
+            16,
+            512,
+            16,
+            Serve::Measured,
+            None,
+            RuntimeConfig::default(),
+            None,
+            measured,
+        );
+        let before = model.pass_stage_costs().expect("the parts are open");
+        assert!(
+            before.iter().all(|c| *c == StageReport::default()),
+            "{placement:?}: measured before a pass"
+        );
+        let _ = ask(&runtime, 1, &prompt, 4);
+        let after = model.pass_stage_costs().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!("STAGE {placement:?}: {after:?}");
+        for (part, report) in after.iter().enumerate() {
+            let StageReport { own, whole_wait: wait, group_wait: group } = report;
+            match placement {
+                Placement::Shared => {
+                    assert_eq!((*own, *wait), (None, None), "part {part} hands nothing over");
+                    assert_eq!(*group, None, "part {part} hands nothing over");
+                }
+                _ => {
+                    assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}");
+                    assert!(wait.is_some(), "{placement:?}: part {part} read whole: {wait:?}");
+                    assert!(group.is_none(), "{placement:?}: part {part} read whole: {group:?}");
+                }
+            }
+        }
+    }
+}
+
 /// A prompt read layer by layer (a pass) with the K and V of the pages beyond the first in
 /// page-locked host memory (`blocks/far.rs`): every micro-batch's attention reads a copy of
 /// the layer's far slots in the pass's loan, which it brings up to date behind its own append
@@ -1521,8 +1873,7 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
 /// every page in VRAM does, in micro-batches of one chunk and of several, in every placement;
 /// asked again, the prompt comes from the cache and its last rows, a step of their own, read
 /// the far pool in place.
-#[test]
-fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
+fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy_as_set() {
     if !enabled() {
         return;
     }
@@ -1561,6 +1912,17 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
                 again,
             );
         }
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy_as_set();
     }
 }
 
@@ -2048,8 +2410,7 @@ fn a_prompt_with_an_image_read_layer_by_layer_gives_the_reference_answer() {
 /// before that prompt's: the pass pauses between two micro-batches when the engine is asked
 /// something, the new request's prompt runs, and the pass goes on where it stopped. Both
 /// answer as they do alone.
-#[test]
-fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt_as_set() {
     if !enabled() {
         return;
     }
@@ -2096,6 +2457,205 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
     }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_request_cuts_in_between_the_pieces_of_a_long_prompt_as_set();
+    }
+}
+
+/// A request that comes while a long prompt is read layer by layer in micro-batches on lent
+/// scratch (#409): the pass pauses between two micro-batches, whose lent scratch is laid out
+/// anew (`Part::pass_pause`, `pass_resume`), the short request's step runs on the own scratch,
+/// and the pass goes on where it stopped and finds its loan. Both answer as they do alone, and
+/// the loan is back at the end.
+#[test]
+fn a_request_cuts_in_between_the_lent_micro_batches_of_a_long_prompt() {
+    if !enabled() {
+        return;
+    }
+    let long = prompt(480, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
+        let long_alone = ask(&runtime, 1, &long, 8);
+        let short_alone = ask(&runtime, 2, &short, 8);
+        runtime.shutdown();
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        let begun = std::time::Instant::now();
+        let (long_rx, long_first) = submit_timed(&runtime, 3, &long, 8);
+        std::thread::sleep(Duration::from_millis(5));
+        let (short_rx, short_first) = submit_timed(&runtime, 4, &short, 8);
+        let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+        // The loan goes back when the engine idles.
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        let (short_at, long_at) =
+            (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
+        eprintln!(
+            "CUT LENT {placement:?}: short's first token after {:?}, the long prompt's after \
+             {:?}; {paused} steps paused; short {short_got:?} (alone {short_alone:?}); long \
+             {long_got:?} (alone {long_alone:?})",
+            short_at.duration_since(begun),
+            long_at.duration_since(begun),
+        );
+        assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
+        assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
+        assert!(!held, "{placement:?}: the loan did not go back");
+        assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
+        assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
+    }
+}
+
+/// Three passes one after the other on a model that lends the scratch of wider micro-batches
+/// (#409): one longer than the lent width (which takes the scratch), one shorter (which runs
+/// in micro-batches of the own rows and borrows none), one longer again (which lends anew).
+/// Each is a pass of its own, answers as the reference does, and the loan is back at the end.
+#[test]
+fn passes_of_lent_and_own_width_follow_one_another() {
+    if !enabled() {
+        return;
+    }
+    let (wide_a, narrow, wide_b) = (prompt(480, 11), prompt(40, 12), prompt(470, 13));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
+        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
+        let before = model.passes().expect("the parts are open");
+        let answers: Vec<Vec<u32>> = [&wide_a, &narrow, &wide_b]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ask(&runtime, 1 + i as u64, p, 8))
+            .collect();
+        let passes = model.passes().expect("the parts are open") - before;
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!("LENT THEN OWN {placement:?}: {passes} passes; {answers:?}");
+        assert_eq!(passes, 3, "{placement:?}: each prompt is a pass of its own");
+        assert!(!held, "{placement:?}: the loan did not go back");
+        for (i, (p, got)) in [&wide_a, &narrow, &wide_b].iter().zip(&answers).enumerate() {
+            assert_near_the_reference(&format!("{placement:?}, prompt {i}"), &path, p, got);
+        }
+    }
+}
+
+/// A pass no longer than the width the slots could lend for the scratch of wider micro-batches
+/// runs in micro-batches of the own rows (`Flow::lend` then lays out and keeps nothing for the
+/// wider scratch, #409 review): the model reports the own rows as its micro-batch width, the
+/// loan goes back, and the pass answers as the reference does. What `lend` no longer keeps (the
+/// slots of a scratch nothing runs on) is not visible in this made-up model's slot counts; the
+/// load log's slots per card at `-b N -ub N` show it on the 35B (stage 3, T4).
+#[test]
+fn a_pass_no_longer_than_the_lent_width_keeps_no_scratch_for_it() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 64);
+    for placement in placements() {
+        // The pass's rows are the lent width: no pass is longer than it.
+        let (runtime, model) = start_passing_wide(&path, placement, 16, wide, own, wide);
+        assert_eq!(model.pass_micro(), Some(own), "{placement:?}: the width kept for a pass");
+        let got = ask(&runtime, 1, &prompt, 8);
+        std::thread::sleep(Duration::from_millis(500));
+        let held = model.holds_loan().expect("the parts are open");
+        runtime.shutdown();
+        assert!(!held, "{placement:?}: the loan did not go back");
+        assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &prompt, &got);
+    }
+}
+
+/// A DFlash drafter reads the residual of a step's rows, so a model placed for prompts read
+/// layer by layer (its slot plan sized for passes) refuses it by name, instead of opening
+/// frames larger than the placement counted (#409 review).
+#[test]
+fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(41);
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, 64);
+    opts.part.own_rows = 16;
+    opts.pass_rows = 512;
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let Err(refused) = inner.with_dflash(small_dflash()) else {
+        panic!("a model placed for passes took the DFlash drafter");
+    };
+    let said = refused.to_string();
+    assert!(said.contains("layer by layer") && said.contains("512"), "{said}");
+}
+
+/// A pause of a pass split by layers while the device before waits in `await_room` leaves
+/// no parcel of the pass in the link: the last part takes the parcels already sent into its
+/// chunks before it pauses, the short request that cuts in reads its own rows, and the pass
+/// goes on from where it stopped. Both answers are as they are alone. (Before the parcels
+/// were drained, the short request's first step on the last part read the pass's parcel as
+/// its residual and answered with wrong tokens.)
+#[test]
+fn a_pause_with_parcels_in_the_link_keeps_them_for_the_pass() {
+    if !enabled() || !placements().contains(&Placement::Layers) {
+        return;
+    }
+    let long = prompt(480, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let short_reference = reference_answer_at(&path, &short, 8);
+    let long_reference = reference_answer_at(&path, &long, 8);
+    let (runtime, _) = start_passing(&path, Placement::Layers, 16, 512, 16);
+    let long_alone = ask(&runtime, 1, &long, 8);
+    let short_alone = ask(&runtime, 2, &short, 8);
+    runtime.shutdown();
+    let (runtime, model) = start_serving_with_lag(
+        &path,
+        Placement::Layers,
+        16,
+        512,
+        16,
+        Serve::Measured,
+        None,
+        RuntimeConfig { warm_up: false, ..RuntimeConfig::default() },
+        Some(WorkerLag::LayersAwaitAsk),
+    );
+    let long_rx = submit(&runtime, 3, &long, 8);
+    // The long prompt's pass has begun and the last part is held after its first
+    // micro-batch; the short request then asks the pass to pause while the device before
+    // fills the link with the next group's parcels.
+    let waited = std::time::Instant::now();
+    while model.layers_lag_at() != Some(true) {
+        assert!(waited.elapsed() < Duration::from_secs(60), "the last part never reached its hold");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let short_rx = submit(&runtime, 4, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+    runtime.shutdown();
+    eprintln!(
+        "PAUSE LINK Layers: {paused} steps paused; short {short_got:?} (alone {short_alone:?}, \
+         reference {short_reference:?}); long {long_got:?} (alone {long_alone:?}, reference \
+         {long_reference:?})"
+    );
+    assert!(paused >= 1, "the long prompt's pass never paused");
+    assert_near_the_reference("Layers, short", &path, &short, &short_got);
+    assert_near_the_reference("Layers, long", &path, &long, &long_got);
 }
 
 /// A request that cuts in between the pieces of a long prompt whose K and V lie in host
@@ -2263,6 +2823,7 @@ fn submit_timed(
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "made".into(),
                 prompt: Prompt::Text(words.join(" ")),
                 sampling: Sampling::default(),
@@ -2640,8 +3201,7 @@ fn start_passing(
 /// inside it, layer by layer as it goes past them, and is not cut there: a later prompt that
 /// shares the first part resumes from such a checkpoint and answers as the reference does, in
 /// every placement.
-#[test]
-fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
+fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it_as_set() {
     if !enabled() {
         return;
     }
@@ -2684,6 +3244,17 @@ fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
         assert!(saved.checkpoints_saved >= 2, "{placement:?}: no checkpoint inside the pass");
         assert!(counters.checkpoints_restored >= 1, "{placement:?}: nothing was restored");
         assert_near_the_reference_after_drift(&format!("{placement:?}"), &path, &later, &again);
+    }
+}
+
+/// The test above with the passes handed over in groups, and with each device reading all the
+/// rows in turn (what the first pass after a load, and every pass where groups lose, does).
+#[test]
+fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        eprintln!("HAND-OVER {handing:?}");
+        a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it_as_set();
     }
 }
 
@@ -2733,6 +3304,75 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
     }
 }
 
+/// [`start_passing`] with the parts opened for steps of up to `wide` rows, of which those
+/// wider than `own` run on VRAM the expert slots lend: a pass may run its micro-batches
+/// there (#409).
+fn start_passing_wide(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    start_passing_wide_with(path, placement, pages, pass_rows, own, wide, false)
+}
+
+/// [`start_passing_wide`] with the model's MTP block (`with_mtp`).
+fn start_passing_wide_mtp(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    start_passing_wide_with(path, placement, pages, pass_rows, own, wide, true)
+}
+
+/// [`start_passing_wide`], with the model's MTP block when `mtp`, and every miss uploaded so
+/// that the CPU's rows move no near tie a pass's residual left.
+fn start_passing_wide_with(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    wide: u32,
+    mtp: bool,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let cells = if mtp { 600 } else { CELLS };
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, wide);
+    opts.part.cells = cells;
+    opts.part.own_rows = own;
+    opts.pass_rows = pass_rows;
+    opts.serve = match mtp {
+        true => Serve::Stream,
+        false => Serve::Measured,
+    };
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap();
+    let inner = match mtp {
+        true => inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the MTP block fits"),
+        false => inner,
+    };
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        ..Default::default()
+    };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
 /// [`start_passing`] whose misses are served as `serve` says, with `slot_bytes` bytes of
 /// expert slots in VRAM per device when given.
 fn start_serving(
@@ -2761,12 +3401,51 @@ fn start_serving_with(
     slot_bytes: Option<u64>,
     config: RuntimeConfig,
 ) -> (Runtime, Arc<Qwen4Exp>) {
+    start_serving_with_lag(path, placement, pages, pass_rows, own, serve, slot_bytes, config, None)
+}
+
+/// [`start_serving_with`] whose test holds a part back with `lag` ([`WorkerLag`]).
+#[allow(clippy::too_many_arguments)]
+fn start_serving_with_lag(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let handing = HANDING.get();
+    start_serving_handing(
+        path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
+    )
+}
+
+/// [`start_serving_with_lag`] whose passes are handed over from device to device as `handing`
+/// says.
+#[allow(clippy::too_many_arguments)]
+fn start_serving_handing(
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+    handing: HandOver,
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, own);
     opts.pass_rows = pass_rows;
     opts.serve = serve;
+    opts.worker_lag = lag;
+    opts.hand_over = handing;
     if slot_bytes.is_some() {
         opts.slot_bytes = slot_bytes;
         opts.reserve = None;
@@ -3016,6 +3695,7 @@ fn a_cancelled_request_frees_its_place_for_the_next() {
         runtime
             .submit(
                 GenerateRequest {
+                    lora: None,
                     model: "made".into(),
                     prompt: Prompt::Text(words.join(" ")),
                     sampling: Sampling::default(),
@@ -3112,8 +3792,28 @@ fn chains_against_the_reference_over(
     answer: &[u32],
     newest: Option<usize>,
 ) -> Judged {
-    let gguf = Gguf::open(gguf_path(seed)).unwrap();
-    let file = Gguf::open(draft_path(seed)).unwrap();
+    chains_against_the_reference_at(
+        &gguf_path(seed),
+        &draft_path(seed),
+        chains,
+        prompt,
+        answer,
+        newest,
+    )
+}
+
+/// [`chains_against_the_reference`] for the model file at `path` and the MTP block file at
+/// `draft`, whose experts or file may differ from the default made-up one.
+fn chains_against_the_reference_at(
+    path: &std::path::Path,
+    draft: &std::path::Path,
+    chains: &[ares_model::qwen4exp::device::MtpDrafted],
+    prompt: &[u32],
+    answer: &[u32],
+    newest: Option<usize>,
+) -> Judged {
+    let gguf = Gguf::open(path).unwrap();
+    let file = Gguf::open(draft).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let head = MtpWeights::load(&file, &c).unwrap();
@@ -3342,7 +4042,43 @@ fn start_window_on<D: GpuDevice>(
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
-    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    start_window_files_on(
+        devices,
+        (&gguf_path(seed), &draft_path(seed)),
+        placement,
+        (near, pass),
+        window,
+    )
+}
+
+/// [`start_window_on`] for the model in the file `files.0` and the MTP block in `files.1`.
+fn start_window_files_on<D: GpuDevice>(
+    devices: Vec<D>,
+    files: (&std::path::Path, &std::path::Path),
+    placement: Placement,
+    (near, pass): (Option<u32>, bool),
+    window: MtpWindow,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    start_window_files_sized(devices, files, placement, (near, pass), window, None)
+}
+
+/// [`start_window_files_on`] with `slot_bytes` bytes of expert slots in VRAM per device when
+/// given: the experts that have no slot are in the RAM tier, and every miss is uploaded.
+fn start_window_files_sized<D: GpuDevice>(
+    devices: Vec<D>,
+    files: (&std::path::Path, &std::path::Path),
+    placement: Placement,
+    (near, pass): (Option<u32>, bool),
+    window: MtpWindow,
+    slot_bytes: Option<u64>,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let gguf = Gguf::open(files.0).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let pages = 16;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, if pass { 16 } else { MAX_ROWS });
@@ -3351,10 +4087,15 @@ where
         // Every miss uploaded: the CPU's 8-bit rows move a made-up model's near ties.
         opts.serve = Serve::Stream;
     }
+    if slot_bytes.is_some() {
+        opts.slot_bytes = slot_bytes;
+        opts.reserve = None;
+        opts.serve = Serve::Stream;
+    }
     opts.part.near_pages = near;
     opts.part.mtp_window = window;
     let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-    let inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the block fits");
+    let inner = inner.with_mtp(Gguf::open(files.1).unwrap()).expect("the block fits");
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
         pages,
@@ -4389,14 +5130,15 @@ fn flash_next_writes_with_drafts_what_it_writes_without() {
         let stats = model.take_store_stats().expect("the parts are open");
         runtime.shutdown();
         eprintln!(
-            "RES Flash-Next, {view}: {} and {} tokens; draft rows {}, accepted {}, rejected {}; the \
-         block made {} links in {} steps, {:.2} ms a link ({:.2} ms a step that drafts); \
-         verified per link {:?}, accepted {:?}; prefix cache: {} hits, {} rows replayed",
+            "RES Flash-Next, {view}: {} and {} tokens; draft rows {}, accepted {}, rejected {}, {} \
+         tree windows; the block made {} links in {} steps, {:.2} ms a link ({:.2} ms a step that \
+         drafts); verified per link {:?}, accepted {:?}; prefix cache: {} hits, {} rows replayed",
             plain.len(),
             plain_seeded.len(),
             counters.draft_rows,
             counters.drafts_accepted,
             counters.drafts_rejected,
+            counters.tree_windows,
             times.links,
             times.steps,
             times.chain_ms / times.links.max(1) as f64,
@@ -4405,6 +5147,16 @@ fn flash_next_writes_with_drafts_what_it_writes_without() {
             times.accepted,
             counters.prefix_hits,
             counters.replay_rows,
+        );
+        eprintln!(
+            "RES Flash-Next, {view}: the store counted {} picks, {} hits, {} misses from RAM and \
+             {} from the file, {} guesses read, {} uploads",
+            stats.picks,
+            stats.hits,
+            stats.miss_from_ram,
+            stats.miss_from_disk,
+            stats.guess_reads,
+            stats.uploads,
         );
         assert_eq!(stats.cpu_experts, 0, "the CPU computed experts: {stats:?}");
         assert_eq!(plain[..4], FLASH_CONTINUATION, "the reference's first tokens");
@@ -4643,7 +5395,17 @@ fn start_dflash(
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
     away: bool,
+    shape: (u32, u32),
+) -> (Runtime, Arc<Qwen4Exp>) {
+    start_dflash_window(path, file, away, shape, 4)
+}
+
+fn start_dflash_window(
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    away: bool,
     (rows, cells): (u32, u32),
+    window_rows: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::One);
     let gguf = Gguf::open(path).unwrap();
@@ -4663,7 +5425,7 @@ fn start_dflash(
         pages: 16,
         cells_per_page: 128,
         max_slots: SLOTS,
-        window_rows: 4,
+        window_rows,
         warm_up: false,
         ..RuntimeConfig::default()
     };
@@ -4680,6 +5442,464 @@ fn small_dflash() -> Arc<ares_model::dflash::File> {
     std::fs::write(&path, common::dflash::on_device(false).build())
         .expect("the test directory is writable");
     Arc::new(ares_model::dflash::File::open(&path).expect("the made-up drafter opens"))
+}
+
+/// A DFlash drafter's best-first trees verify like chains in the mixture: on a
+/// made-up model with an indexer budget wide enough for trees to be verified,
+/// the drafts change no token of a greedy answer, and a tree's accepted path is
+/// carried into the next step like a chain's.
+fn dflash_tree_answers_unchanged(runtime: Runtime, what: &str) {
+    let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+    let drafted: Vec<Vec<u32>> =
+        prompts.iter().zip(51..).map(|(p, id)| ask(&runtime, id, p, 18)).collect();
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.measure_drafts(None);
+    let plain: Vec<Vec<u32>> = prompts
+        .iter()
+        .zip(71..)
+        .map(|(p, id)| ask_sampled(&runtime, id, p, 18, greedy.clone(), false).0)
+        .collect();
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+    eprintln!(
+        "RES DFlash tree in a mixture {what}: {} passes; tested by position {:?}, accepted {:?}",
+        counters.model_draft_steps,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert_eq!(drafted, plain, "a DFlash tree changed a greedy answer ({what})");
+    assert!(tested[0] >= 100, "the drafter drafted ({what}): {tested:?}");
+    assert!(counters.tree_windows > 0, "no tree segment ran ({what})");
+    assert!(accepted[0] > 0, "a tree's path was accepted ({what}): {tested:?} {accepted:?}");
+}
+
+#[test]
+fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash.gguf");
+    let mut synth = model(43);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let file = small_dflash();
+    // DFlash needs CUDA, and a backend that does not build it refuses the
+    // drafter by name.
+    let (runtime, _) = start_dflash_window(&path, file, false, (MAX_ROWS, CELLS), 8);
+    dflash_tree_answers_unchanged(runtime, "on CUDA");
+}
+
+/// The files of a made-up model and its MTP block whose indexer budget (`top_k` 128: a dense
+/// limit of 2 051 cells) covers the prompts and windows of the tree tests. With the default
+/// made-up indexer (`top_k` 8, a dense limit of 11 cells) every step of a prompt of 40 tokens
+/// stays chains, and no tree is ever verified.
+fn tree_files(seed: u64) -> (PathBuf, PathBuf) {
+    let mut synth = model(seed);
+    synth.shape.top_k = 128;
+    synth.shape.expert_ff = (GgmlType::Q2_0.block_values() as usize).max(64);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (gguf, draft) = (
+        dir.join(format!("q4rt-tree-{seed}.gguf")),
+        dir.join(format!("q4rt-tree-{seed}-draft.gguf")),
+    );
+    std::fs::write(&gguf, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    std::fs::write(&draft, synth.draft_bytes(Some((GgmlType::IQ2_S, GgmlType::Q2_0)))).unwrap();
+    (gguf, draft)
+}
+
+/// The bytes of expert slots per device of the model of [`tree_files`] that leave some of its
+/// experts without a slot in VRAM: a step of 8 rows needs at least 32 slots in a layer of 48
+/// experts (a miss is uploaded into a slot), which is 4 MiB of this model's.
+const TREE_SLOT_BYTES: u64 = 5 << 20;
+
+/// A mixture's own MTP block drafts best-first trees from the sampler's candidates (no tree of
+/// the test's): they change no token of a greedy answer, a tree segment runs, and its accepted
+/// path is carried into the next step. `runtime` is over [`tree_files`]; shuts it down.
+fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<B>, what: &str) {
+    warm(model);
+    mtp_tree_answers(runtime, model, what);
+}
+
+/// [`mtp_tree_answers_unchanged`] for a model whose tiers are filled as they are (its experts
+/// may lack a slot in VRAM): what the store counted over the answers with trees.
+fn mtp_tree_answers<B: MixtureGpu>(
+    runtime: Runtime,
+    model: &Qwen4Exp<B>,
+    what: &str,
+) -> ares_runtime::expert_store::StoreStats {
+    let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    runtime.measure_drafts(Some((DrafterKind::Mtp, 3)));
+    let drafted: Vec<Vec<u32>> =
+        prompts.iter().zip(51..).map(|(p, id)| ask(&runtime, id, p, 18)).collect();
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    let stats = model.take_store_stats().expect("the parts are open");
+    runtime.measure_drafts(None);
+    let plain: Vec<Vec<u32>> = prompts
+        .iter()
+        .zip(71..)
+        .map(|(p, id)| ask_sampled(&runtime, id, p, 18, greedy.clone(), false).0)
+        .collect();
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
+    eprintln!(
+        "RES MTP tree in a mixture {what}: {} passes, {} tree windows; tested by position {:?}, accepted {:?}",
+        counters.model_draft_steps,
+        counters.tree_windows,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert!(counters.tree_windows > 0, "no MTP tree segment ran ({what})");
+    assert_eq!(drafted, plain, "an MTP tree changed a greedy answer ({what})");
+    assert!(tested[0] > 0 && accepted[0] > 0, "the MTP tree drafted nothing ({what}): {tested:?}");
+    stats
+}
+
+/// A mixture's draft trees verify on CUDA through its MTP block, with no tree of the test's.
+#[test]
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain() {
+    if !enabled() {
+        return;
+    }
+    let (gguf, draft) = tree_files(43);
+    let (runtime, model) = start_window_files_on(
+        open_devices(Placement::One),
+        (&gguf, &draft),
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+    );
+    mtp_tree_answers_unchanged(runtime, &model, "on CUDA");
+}
+
+/// A mixture's draft trees verify on Vulkan through its MTP block (DFlash is
+/// CUDA-only): the drafts change no token of a greedy answer, a tree segment
+/// runs, and its accepted path is carried into the next step.
+#[test]
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let (gguf, draft) = tree_files(44);
+    let (runtime, model) = start_window_files_on(
+        vec![device.clone()],
+        (&gguf, &draft),
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+    );
+    mtp_tree_answers_unchanged(runtime, &model, "on Vulkan");
+}
+
+/// A mixture's draft trees verify with experts that have no slot in VRAM, as a Flash-Next
+/// server serves (its experts live in the tiers of VRAM, RAM and the SSD): some experts have no
+/// slot, a tree's rows pick experts that only the RAM tier or the file holds, every miss is
+/// uploaded (the CPU's arithmetic is not the device's), and the drafts change no token of a
+/// greedy answer. The trees' read ahead (`draft_ahead`) runs with them.
+#[test]
+fn an_mtp_tree_in_a_mixture_verifies_like_a_chain_with_experts_beyond_vram() {
+    if !enabled() {
+        return;
+    }
+    let (gguf, draft) = tree_files(45);
+    let (runtime, model) = start_window_files_sized(
+        open_devices(Placement::One),
+        (&gguf, &draft),
+        Placement::One,
+        (None, false),
+        MtpWindow::default(),
+        Some(TREE_SLOT_BYTES),
+    );
+    assert!(!fill_every_slot(&model), "every expert has a slot: the test would prove nothing");
+    let (vram_slots, ram_slots, _) = model.expert_slots().expect("the parts are open");
+    let stats = mtp_tree_answers(runtime, &model, "with experts beyond VRAM");
+    eprintln!(
+        "RES experts beyond VRAM: {vram_slots} slots in VRAM and {ram_slots} in RAM; {} picks, {} \
+         hits, {} misses from RAM and {} from the file, {} guesses read, {} uploads",
+        stats.picks,
+        stats.hits,
+        stats.miss_from_ram,
+        stats.miss_from_disk,
+        stats.guess_reads,
+        stats.uploads,
+    );
+    assert!(stats.picks > stats.hits, "no expert was missed: {stats:?}");
+    assert!(stats.uploads > 0, "no miss was uploaded: {stats:?}");
+    assert_eq!(stats.cpu_experts, 0, "the CPU computed experts: {stats:?}");
+}
+
+/// What a test replaces in the model's draft-tree output, and what the last
+/// draft-only step asked of the model's drafters.
+#[derive(Default)]
+struct TreeForce {
+    /// The whole sequence (prompt and greedy answer): when set, every draft
+    /// tree is replaced by one whose second root child and its children spell
+    /// the next tokens of the sequence, ranked after a wrong root child.
+    full: Option<Vec<u32>>,
+    /// Per window of the last draft-only step: the newest token's position.
+    next_positions: Vec<u32>,
+    /// Per window of the last draft-only step: how many draft places it asked.
+    links: Vec<u32>,
+}
+
+/// A device part of the model's that overrides the draft trees of its model
+/// drafter with a branched tree of the test's own, so the mixture's path commit
+/// takes a branch off the best-first spine and accepts more than one draft.
+struct BranchedPart {
+    part: Box<dyn DeviceModel>,
+    force: Arc<Mutex<TreeForce>>,
+    vocab: u32,
+}
+
+impl DeviceModel for BranchedPart {
+    fn logits_per_row(&self) -> u32 {
+        self.part.logits_per_row()
+    }
+    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+        let result = self.part.enqueue(step);
+        if result.is_ok() {
+            let record = &step.record;
+            let mut force = self.force.lock().unwrap();
+            force.next_positions.clear();
+            force.links.clear();
+            if record.drafts_only() {
+                for i in 0..record.segments() {
+                    if record.drafter(i).is_none() {
+                        continue;
+                    }
+                    let segment = record.segment(i);
+                    force.next_positions.push(record.row(segment.row0).position);
+                    force.links.push(segment.n_rows.saturating_sub(1));
+                }
+            }
+        }
+        result
+    }
+    fn wait(&mut self, end: &ares_cuda::Event) -> Result<(), ModelError> {
+        self.part.wait(end)
+    }
+    fn wait_sharing(
+        &mut self,
+        end: &ares_cuda::Event,
+        share: &std::sync::atomic::AtomicU32,
+    ) -> Result<(), ModelError> {
+        self.part.wait_sharing(end, share)
+    }
+    fn picked(&mut self, picks: &[Pick]) {
+        self.part.picked(picks)
+    }
+    fn logit_tokens(&self) -> ares_cuda::DevicePtr {
+        self.part.logit_tokens()
+    }
+    fn model_drafts(&self) -> Option<ModelDrafts> {
+        self.part.model_drafts()
+    }
+    fn transfer(
+        &mut self,
+        cx: &TransferContext<'_>,
+        item: &mut DeviceTransfer,
+    ) -> Result<(), ModelError> {
+        self.part.transfer(cx, item)
+    }
+    fn tower(&mut self, stream: &ares_cuda::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+        self.part.tower(stream, job)
+    }
+    fn graph_counts(&self) -> GraphCounts {
+        self.part.graph_counts()
+    }
+    fn model_draft_ms(&mut self) -> f64 {
+        self.part.model_draft_ms()
+    }
+    fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
+        self.part.model_draft_probs(out)
+    }
+    fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
+        self.part.model_draft_tree(out);
+        let force = self.force.lock().unwrap();
+        let Some(full) = &force.full else { return };
+        let mut base = 0usize;
+        for (&position, &links) in force.next_positions.iter().zip(&force.links) {
+            let links = links as usize;
+            if links == 0 {
+                continue;
+            }
+            if out.len() < base + links {
+                out.resize(base + links, ares_runtime::DraftTreeNode::default());
+            }
+            for slot in &mut out[base..base + links] {
+                *slot = ares_runtime::DraftTreeNode::default();
+            }
+            let next = position as usize + 1;
+            if links >= 3 && next + 1 < full.len() {
+                let true1 = full[next];
+                let true2 = full[next + 1];
+                let true3 = full.get(next + 2).copied();
+                let mut wrong = (true1 + 1) % self.vocab;
+                while wrong == true1 || wrong == true2 || Some(wrong) == true3 {
+                    wrong = (wrong + 1) % self.vocab;
+                }
+                let node = |token, parent, depth, chance| ares_runtime::DraftTreeNode {
+                    token,
+                    parent,
+                    depth,
+                    chance,
+                };
+                out[base] = node(wrong, -1, 1, 0.9);
+                out[base + 1] = node(true1, -1, 1, 0.8);
+                out[base + 2] = node(true2, 1, 2, 0.7);
+                if links >= 4
+                    && let Some(true3) = true3
+                {
+                    out[base + 3] = node(true3, 2, 3, 0.6);
+                }
+            }
+            base += links;
+        }
+    }
+    fn rows_not_exact(&mut self, out: &mut Vec<u32>) {
+        self.part.rows_not_exact(out)
+    }
+    fn sequence_faults(&mut self, out: &mut Vec<SequenceFault>) {
+        self.part.sequence_faults(out)
+    }
+    fn paused(&self) -> bool {
+        self.part.paused()
+    }
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.part.step_failed(stream)
+    }
+}
+
+/// A mixture whose MTP block drafts with the trees replaced by one whose
+/// accepted path leaves the best-first spine, at depth two and three.
+#[test]
+fn an_mtp_tree_in_a_mixture_accepts_a_branched_path_past_one_draft() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-mtp-branched.gguf");
+    let mut synth = model(48);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_mtp(Gguf::open(draft_path(48)).unwrap())
+        .expect("the block fits");
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let force = Arc::new(Mutex::new(TreeForce::default()));
+    let (shared, part, vocab) = (force.clone(), inner.clone(), inner.vocab());
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+        Ok(Box::new(BranchedPart { part: part.open(cx)?, force: shared.clone(), vocab }))
+    }));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 512 << 20;
+    gpu.vram_headroom += 512 << 20;
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+
+    let prompt = prompt(40, 5);
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let plain = ask_sampled(&runtime, 1, &prompt, 18, greedy, false).0;
+    let mut full = prompt.clone();
+    full.extend_from_slice(&plain);
+    force.lock().unwrap().full = Some(full);
+    runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+    let drafted = ask(&runtime, 2, &prompt, 18);
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
+    eprintln!(
+        "RES branched MTP tree in a mixture: {} tree windows, {} branched; tested by position {:?}, accepted {:?}",
+        counters.tree_windows,
+        counters.tree_branches,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert_eq!(drafted, plain, "a branched MTP tree changed a greedy answer");
+    assert!(counters.tree_windows > 0, "no MTP tree segment ran");
+    assert!(counters.tree_branches > 0, "no branch off the spine was accepted");
+    assert!(
+        accepted[0] > 0 && accepted[1] > 0 && accepted[2] > 0,
+        "the branched path accepted fewer than three drafts: {tested:?} {accepted:?}"
+    );
+}
+
+/// A DFlash drafter's tree in a mixture whose accepted path leaves the
+/// best-first spine past one draft: its ring gets the accepted path from the
+/// step's taps and the answer is the undrafted text.
+#[test]
+fn a_dflash_tree_in_a_mixture_commits_a_branched_multi_row_path() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash-branch.gguf");
+    let mut synth = model(43);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let devices = open_devices(Placement::One);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_dflash(small_dflash())
+        .expect("the drafter fits the model");
+    let inner = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let force = Arc::new(Mutex::new(TreeForce::default()));
+    let (shared, part, vocab) = (force.clone(), inner.clone(), inner.vocab());
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+        Ok(Box::new(BranchedPart { part: part.open(cx)?, force: shared.clone(), vocab }))
+    }));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom += 512 << 20;
+    let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+
+    let prompt = prompt(40, 5);
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let plain = ask_sampled(&runtime, 1, &prompt, 18, greedy, false).0;
+    let mut full = prompt.clone();
+    full.extend_from_slice(&plain);
+    force.lock().unwrap().full = Some(full);
+    runtime.measure_drafts(Some((DrafterKind::Dflash, 4)));
+    let drafted = ask(&runtime, 2, &prompt, 18);
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    runtime.shutdown();
+    let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+    eprintln!(
+        "RES branched DFlash tree in a mixture: {} tree windows, {} branched; tested by position \
+         {:?}, accepted {:?}",
+        counters.tree_windows,
+        counters.tree_branches,
+        &tested[..4],
+        &accepted[..4],
+    );
+    assert_eq!(drafted, plain, "a branched DFlash tree changed a greedy answer");
+    assert!(counters.tree_windows > 0, "no DFlash tree segment ran");
+    assert!(counters.tree_branches > 0, "no branch off the spine was accepted");
+    assert!(
+        accepted[0] > 0 && accepted[1] > 0,
+        "the branched path accepted fewer than two drafts: {tested:?} {accepted:?}"
+    );
 }
 
 /// A DFlash drafter on a device of its own: the model on the first card, the drafter with its
@@ -5571,4 +6791,265 @@ fn a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request() {
         }
         assert_eq!(next, alone, "{placement:?}: the next request");
     }
+}
+
+/// [`submit_text`] with a request's `lora` selection.
+fn submit_text_lora(
+    runtime: &Runtime,
+    id: u64,
+    prompt: String,
+    max_tokens: u32,
+    lora: Option<Vec<LoraSelection>>,
+) -> mpsc::Receiver<Result<Vec<u32>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = {
+        let text = text.clone();
+        EventSink::new(move |event| {
+            match event {
+                Event::Text(piece) => text.lock().unwrap().push_str(&piece),
+                Event::Done { .. } => {
+                    let _ = tx.send(Ok(tokens_of(&text.lock().unwrap())));
+                }
+                Event::Error(error) => {
+                    let _ = tx.send(Err(error.to_string()));
+                }
+                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+            }
+            true
+        })
+    };
+    runtime
+        .submit(
+            GenerateRequest {
+                lora,
+                model: "made".into(),
+                prompt: Prompt::Text(prompt),
+                sampling: Sampling::default(),
+                max_tokens: Some(max_tokens),
+                stop: Vec::new(),
+                draft: true,
+                cache: true,
+                structure: None,
+                priority: 0,
+                id: RequestId(id),
+            },
+            sink,
+        )
+        .unwrap();
+    rx
+}
+
+/// The tokens of a request that carries `lora`.
+fn ask_lora(
+    runtime: &Runtime,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+    lora: Option<Vec<LoraSelection>>,
+) -> Vec<u32> {
+    let words: Vec<String> = prompt.iter().map(|t| format!("t{t}")).collect();
+    let rx = submit_text_lora(runtime, id, words.join(" "), max_tokens, lora);
+    rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+}
+
+/// A LoRA adapter file for the made-up mixture model at `base_path`: a rank 2 pair for a few
+/// dense matrices of the model (attention, shared experts, stream mixers, the output head and
+/// the token embedding).
+fn write_mixture_lora(base_path: &std::path::Path) -> PathBuf {
+    let base = Gguf::open(base_path).unwrap();
+    let r = 2usize;
+    let fill = |seed: usize, n: usize| -> Vec<f32> {
+        (0..n).map(|i| 0.05 * ((((seed + i) * 7) % 11) as f32 - 5.0) / 5.0).collect()
+    };
+    let mut adapter = GgufBuilder::new()
+        .str("general.type", "adapter")
+        .str("general.architecture", "qwen4exp")
+        .str("adapter.type", "lora");
+    let targets = [
+        "blk.3.attn_output.weight",
+        "blk.0.ffn_gate_shexp.weight",
+        "blk.0.ffn_up_shexp.weight",
+        "blk.0.ffn_down_shexp.weight",
+        "blk.0.hc_attn_down.weight",
+        "blk.0.hc_attn_up.weight",
+        "blk.0.hc_ffn_down.weight",
+        "blk.0.hc_ffn_up.weight",
+        "output.weight",
+    ];
+    for (i, name) in targets.iter().enumerate() {
+        if let Some(tensor) = base.tensor(name) {
+            let dims = tensor.dims.as_slice();
+            assert_eq!(dims.len(), 2);
+            let n_in = dims[0] as usize;
+            let n_out = dims[1] as usize;
+            let a = fill(i + 1, r * n_in);
+            let b = fill(i + 3, n_out * r);
+            adapter = adapter
+                .tensor_f32(&format!("{name}.lora_a"), &[dims[0], r as u64], &a)
+                .tensor_f32(&format!("{name}.lora_b"), &[r as u64, dims[1]], &b);
+        }
+    }
+    let tensor = base.tensor("token_embd.weight").expect("the embedding table");
+    let dims = tensor.dims.as_slice();
+    let (n_embd, vocab) = (dims[0] as usize, dims[1] as usize);
+    adapter = adapter
+        .tensor_f32("token_embd.weight.lora_a", &[r as u64, dims[1]], &fill(101, r * vocab))
+        .tensor_f32("token_embd.weight.lora_b", &[r as u64, dims[0]], &fill(103, r * n_embd));
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-lora-adapter.gguf");
+    std::fs::write(&path, adapter.build()).expect("the test directory is writable");
+    path
+}
+
+/// [`start`] with LoRA adapters loaded.
+fn start_lora(
+    seed: u64,
+    placement: Placement,
+    pages: u32,
+    lora: Arc<LoraSet>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
+    opts.part.lora = Some(lora);
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// [`start_lending`] with LoRA adapters loaded.
+fn start_lending_lora(
+    path: &std::path::Path,
+    placement: Placement,
+    rows: u32,
+    own: u32,
+    lora: Arc<LoraSet>,
+) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let pages = 16;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
+    opts.part.own_rows = own;
+    opts.part.lora = Some(lora);
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
+/// slots lend, answers as it does with every step on the own scratch, with an adapter active:
+/// the LoRA temporary of a lent step is its own and not the residual stream's (finding 2 of
+/// the review of #443). The request scales the adapter by 32, as the scale test does: at scale 1
+/// the deltas of this made-up adapter are so small that the reply follows near ties which any
+/// rounding of a product flips. A temporary written over the residual changes the reply within
+/// its first tokens (3 of 16 agree on the head the fix was made against, 16 with it).
+///
+/// Only the placement on one device is held to that: with the layers on two devices the made-up
+/// model's replies are not stable beyond their first tokens even between two runs of the same
+/// configuration (2 to 16 tokens agree, measured at stage 3 of #443), so that placement is held
+/// to the loan alone.
+#[test]
+fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let adapter_path = write_mixture_lora(&path);
+    let base = Gguf::open(&path).unwrap();
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 1.0)]).unwrap());
+    let prompt = prompt(100, 7);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let scaled = || Some(vec![LoraSelection { id: 0, scale: 32.0 }]);
+    // The adapter has pairs on mixer matrices, which two devices on every layer refuse
+    // (`two_devices_on_every_layer_refuse_an_adapter_on_a_mixer`).
+    for placement in placements().into_iter().filter(|p| *p != Placement::Shared) {
+        let (runtime, model) =
+            start_lending_lora(&path, placement, LENT_ROWS, LENT_ROWS, set.clone());
+        let own = ask_lora(&runtime, 1, &prompt, 16, scaled());
+        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+        runtime.shutdown();
+        assert_eq!(loans, 0, "{placement:?}: the steps are on the own scratch");
+        let (runtime, model) =
+            start_lending_lora(&path, placement, LENT_ROWS, MAX_ROWS, set.clone());
+        let lent = ask_lora(&runtime, 2, &prompt, 16, scaled());
+        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+        runtime.shutdown();
+        assert!(loans > 0, "{placement:?}: the prompt ran on no loan");
+        let same = leading(&lent, &own);
+        eprintln!("LENT LORA {placement:?}: {same} of {} tokens as the own scratch's", own.len());
+        if placement == Placement::One {
+            assert!(
+                same >= 12,
+                "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}"
+            );
+        }
+    }
+}
+
+/// Two devices on every layer read the stream mixers fused, which an adapter on a mixer
+/// matrix rules out: the load refuses that spread by name before it allocates anything
+/// (finding 5 of the review of #443), and the split by layers takes the adapter.
+#[test]
+fn two_devices_on_every_layer_refuse_an_adapter_on_a_mixer() {
+    if !enabled() || device_count().expect("the CUDA driver") < 2 {
+        return;
+    }
+    let seed = 11;
+    let path = gguf_path(seed);
+    let adapter_path = write_mixture_lora(&path);
+    let set = Arc::new(LoraSet::load(&Gguf::open(&path).unwrap(), &[(adapter_path, 1.0)]).unwrap());
+    let devices = open_devices(Placement::Shared);
+    let gguf = Gguf::open(&path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, MAX_ROWS);
+    opts.part.lora = Some(set);
+    let refused = match Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS) {
+        Ok(_) => panic!("a split of every layer with an adapter on a mixer is refused"),
+        Err(refused) => refused,
+    };
+    assert!(refused.to_string().contains("LoRA"), "{refused}");
+}
+
+/// A mixture model with a LoRA adapter: scale 0 gives the model without it, a per-request
+/// scale changes the reply, the global scale of `/lora-adapters` gives the same reply for the
+/// same effective configuration, and setting it back to 0 gives the plain reply again.
+#[test]
+fn a_lora_adapter_scales_a_mixture_and_its_cache_follows_the_scales() {
+    if !enabled() {
+        return;
+    }
+    let seed = 11;
+    let base_path = gguf_path(seed);
+    let adapter_path = write_mixture_lora(&base_path);
+    let base = Gguf::open(&base_path).unwrap();
+    let set = Arc::new(LoraSet::load(&base, &[(adapter_path, 0.0)]).unwrap());
+    let prompt = prompt(12, 5);
+    let plain = {
+        let (runtime, _) = start(seed, Placement::One, 16, RuntimeConfig::default());
+        ask(&runtime, 1, &prompt, 16)
+    };
+    let (runtime, _) = start_lora(seed, Placement::One, 16, set);
+    assert_eq!(ask(&runtime, 2, &prompt, 16), plain, "scale 0 is the plain model");
+    let scale = 32.0f32;
+    let high = ask_lora(&runtime, 3, &prompt, 16, Some(vec![LoraSelection { id: 0, scale }]));
+    assert_ne!(high, plain, "a request's lora scale changes the reply");
+    let adapters = runtime.set_lora_adapters(&[(0, scale)]).unwrap();
+    assert_eq!(adapters[0].scale, scale);
+    assert_eq!(ask(&runtime, 4, &prompt, 16), high, "the global and request scales agree");
+    runtime.set_lora_adapters(&[(0, 0.0)]).unwrap();
+    assert_eq!(ask(&runtime, 5, &prompt, 16), plain, "scale 0 again is the plain reply");
 }

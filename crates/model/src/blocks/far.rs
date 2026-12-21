@@ -20,7 +20,11 @@
 //! find the slots through an [`ares_gpu::FarTable`]: on CUDA the layer's
 //! range, which the device reads at its host addresses; on Vulkan a table of
 //! the pieces' addresses, each locked piece being an import at an address of
-//! its own (`docs/dev/architecture/vulkan.md`, "The far pool").
+//! its own (`docs/dev/architecture/vulkan.md`, "The far pool"). On a device
+//! that takes no host pages (AMD's Vulkan drivers, #438) a piece is instead one
+//! allocation of the driver's memory holding the slots of all its layers
+//! ([`ares_runtime::ContextRegion::lock_piece`]), and the region's address space is only
+//! the sizes of the layers' arrays.
 
 pub(crate) mod copies;
 pub(crate) mod pools;
@@ -252,12 +256,21 @@ impl FarPool {
             if wanted.get(piece) != Some(&true) || self.pieces[piece].is_some() {
                 continue;
             }
-            let mut locks = Vec::with_capacity(self.entries.len());
-            for layer in 0..self.entries.len() {
-                let (at, len) = self.span(piece, layer);
-                // A lock that fails gives back the layers before it as they drop.
-                locks.push(self.region.lock(at, len)?);
-            }
+            let locks = if self.region.in_place() {
+                let mut locks = Vec::with_capacity(self.entries.len());
+                for layer in 0..self.entries.len() {
+                    let (at, len) = self.span(piece, layer);
+                    // A lock that fails gives back the layers before it as they drop.
+                    locks.push(self.region.lock(at, len)?);
+                }
+                locks
+            } else {
+                // A device that takes no host pages (AMD's Vulkan drivers) has one allocation of
+                // the driver's for all the layers of the piece (#438).
+                let spans: Vec<(usize, usize)> =
+                    (0..self.entries.len()).map(|layer| self.span(piece, layer)).collect();
+                self.region.lock_piece(&spans)?
+            };
             for (layer, lock) in locks.iter().enumerate() {
                 self.table
                     .set(layer, piece as u32, Some(lock.device_ptr()))

@@ -352,6 +352,12 @@ impl Chain {
         }
     }
 
+    /// The chain's root: the hash that page 0 extends, after the LoRA context
+    /// when the chain is of a LoRA configuration.
+    pub fn root(&self) -> ChainHash {
+        self.root
+    }
+
     /// The names of the full pages, in order.
     pub fn hashes(&self) -> &[ChainHash] {
         &self.hashes

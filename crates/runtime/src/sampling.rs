@@ -401,6 +401,60 @@ impl RequestSampler {
         chances.truncate(allowed);
     }
 
+    /// Cuts the nodes of a draft tree that the request's rule forbids: a node
+    /// whose path of tokens the rule does not admit, and every child of it,
+    /// leave `nodes`; the parent indices of the kept nodes are remapped.
+    pub fn cut_tree(
+        &mut self,
+        tokens: &[u32],
+        prompt_len: usize,
+        nodes: &mut Vec<crate::DraftTreeNode>,
+    ) {
+        let Some(filter) = &mut self.filter else { return };
+        let reply = &tokens[prompt_len.min(tokens.len())..];
+        let n = nodes.len();
+        let mut keep = vec![false; n];
+        for i in 0..n {
+            let parent = nodes[i].parent;
+            if parent >= 0 {
+                if parent as usize >= i || !keep[parent as usize] {
+                    continue;
+                }
+            } else if parent != -1 {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut at = i as i32;
+            while at >= 0 {
+                if at as usize >= n {
+                    path.clear();
+                    break;
+                }
+                path.push(nodes[at as usize].token);
+                at = nodes[at as usize].parent;
+            }
+            path.reverse();
+            if !path.is_empty() && filter.admitted(reply, &path) == path.len() {
+                keep[i] = true;
+            }
+        }
+        let mut remap = vec![None; n];
+        let mut out = Vec::new();
+        for i in 0..n {
+            if !keep[i] {
+                continue;
+            }
+            let mut node = nodes[i];
+            node.parent = match node.parent {
+                -1 => -1,
+                p => remap[p as usize].map_or(-1, |x| x as i32),
+            };
+            remap[i] = Some(out.len());
+            out.push(node);
+        }
+        *nodes = out;
+    }
+
     /// Whether the request's rule ends the reply after `tokens` (the request
     /// so far, the prompt first).
     pub fn cuts(&mut self, tokens: &[u32], prompt_len: usize) -> bool {

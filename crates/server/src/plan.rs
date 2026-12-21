@@ -130,6 +130,13 @@ impl SplitKind {
     }
 }
 
+/// One LoRA adapter a load names (`--lora`, `--lora-scaled`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraOption {
+    pub path: PathBuf,
+    pub scale: f32,
+}
+
 /// A model drafter, as the operator names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drafter {
@@ -235,7 +242,11 @@ pub struct LoadOptions {
     pub batch: Option<u32>,
     /// The most rows of a step in the memory the model keeps for good
     /// (llama.cpp's physical batch), and of a piece of prompt while another
-    /// request waits. `None`: what the devices' memory allows.
+    /// request waits. Above what the devices' memory allows, a mixture of
+    /// experts keeps the devices' rows for both and takes it as the width of
+    /// the micro-batches of a prompt read alone (no wider than `batch`), whose
+    /// scratch the expert slots lend for the prompt. `None`: what the devices'
+    /// memory allows.
     pub ubatch: Option<u32>,
     /// A file with the token ids the model's MTP block may propose.
     pub draft_vocabulary: Option<PathBuf>,
@@ -265,6 +276,10 @@ pub struct LoadOptions {
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
+    /// The LoRA adapters loaded with the model, in their order (their ids are their places).
+    pub loras: Vec<LoraOption>,
+    /// Load the adapters without applying them: their scales start at 0.
+    pub lora_init_without_apply: bool,
     /// Whether a mixture's MTP links attend over a window of the newest cells past the
     /// indexer's dense limit, where the load measures that it costs a link no more than the
     /// indexer's picks (`--mtp-window`, #327). Off by default: on the 35B it drafted no faster
@@ -347,6 +362,8 @@ impl LoadOptions {
             max_request_context: None,
             step_profile: None,
             expert_prune: None,
+            loras: Vec::new(),
+            lora_init_without_apply: false,
             mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
@@ -1087,6 +1104,16 @@ pub fn cache_format(name: &str) -> Option<CacheFormat> {
 /// outlook (what `recommend` reports) both take it from here, so the outlook plans the keys' VRAM
 /// the load will hold.
 pub const SERVED_KEYS: KeyFormat = KeyFormat::F16;
+
+/// Whether the drafters offer best-first draft trees: always. Every step chooses between a tree
+/// and the greedy chain of the same pass by their path chances, in one currency, so it takes a
+/// tree only where it pays. On the 27B with DFlash2 and with the MTP block, and on the 35B
+/// mixture, trees measured within noise or faster than chains on every prompt
+/// (`docs/dev/experiments/draft-trees.md`), and they cost a few MiB of branch state and K/V. On
+/// a mixture whose experts live in RAM and on the SSD (Flash-Next) they verify as chains do, and
+/// their speed there is not measured. A load and its outlook (what `recommend` reports) both
+/// take it from here, so the outlook plans the tree memory the load will hold.
+pub const SERVED_TREES: bool = true;
 
 /// The name of a format of an indexer's pooled keys in the log.
 pub fn key_format_name(format: KeyFormat) -> &'static str {

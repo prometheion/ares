@@ -7,10 +7,10 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | --- | --- | --- |
 | N-gram drafter (`ngram`) | continues the longest earlier occurrence of the current text, in this request or another: one suffix automaton over a corpus all sequences share (`NgramCorpus`, `NgramDrafter`; after TensorRT-LLM, SGLang and vLLM's suffix decoding), with a confidence per proposed token and a bound on memory. llama.cpp's map and cache variants are not built | built; takes part next to a model drafter, never alone |
 | MTP (`mtp`) | the model's own draft block: one more layer of its own kind | built for every model on one driver (`blocks/mtp.rs`) in every placement, from the model file or a file of the block. The chain and its picks stay on the device. A chain has up to the window's rows less one links (7 on the 27B, 3 on the mixtures by default) |
-| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, chains only, not under a layer split. DSpark and DFlash 1 files are refused by name |
+| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
-| Draft trees | several branches verified in one window | not built (#21); the choice is already made over rows ranked by their chance, which is a tree's ranking (`crates/sched/src/window.rs`) |
+| Draft trees | several branches verified in one window, one row per node | built for every drafter (#21): the choice ranks tree offers by path chance, one row per node (`Offer::parents` in `crates/sched/src/window.rs`); DFlash grows a best-first lattice tree on the device (`ares_dflash_tree`; the CPU `dflash::grow_tree` is the reference it is checked against), the MTP block builds a tree from its links' candidate picks (`dflash::mtp_tree`, `blocks/mtp.rs`), and the n-gram drafter branches over suffix-automaton transitions best first by its acceptance table (`sched/src/ngram.rs`). Each tree is one record segment: row 0 is the newest token and rows 1.. are the selected nodes best first, with a per-row parent table and a depth-first traversal step word (`conductor::tree`). Shared blocks verify all nodes in one pass (attention ranges along ancestors, recurrent branch states saved in a device scratch slot, DFS traversal, n-gram and indexer ancestor reads); the accepted path commits its K/V rows at canonical cells and its recurrent/ngram/indexer inputs, MTP follow and DFlash taps by the path's source rows (`Commit::path`). Both the tree and the chain of the same pass compete as offers, in the same path-chance currency; the drafted nodes' first MoE layers' experts are read ahead from the store's online token route memory |
 | Verification | windows of any length for any number of sequences in one step, then commit | built |
 
 Every drafter produces the same thing: a list of proposed tokens, each with a chance of being
@@ -217,11 +217,16 @@ A round in which sequences take model drafts is two records (`Conductor::chains_
    and the draft bars. The model makes the chains and nothing else; nothing is left to commit. What
    else the record carries (the previous step's commit, copies, page tables, freed pages) is
    carried out as in any record. The drafts come back with what the drafter said of each.
-2. **The round.** Now the conductor knows every draft and chooses how many of each chain to verify
-   by the same rate (`Drafting::shorten` over `ares_sched::choose`, the chain already paid for): a
-   draft is worth its probability's chance (`ares_sched::Confidence`) times the chances of the
-   drafts before it. A draft the request's rule forbids is cut with the ones after it. Drafts not
-   taken leave no rows and their cells leave the table.
+2. **The round.** Now the conductor knows every draft and chooses how many of each chain or tree
+   to verify by the same rate (`Drafting::shorten` over `ares_sched::choose`, the chain already
+   paid for): a draft is worth its probability's chance (`ares_sched::Confidence`) times the
+   chances of the drafts before it. A model drafter that made a tree offers both the tree and its
+   greedy chain to the scheduler; when the tree holds the chain's tokens, the chain is priced by
+   the tree's path chances along that path, so the two shapes are compared in one currency (one
+   row per node); a token the tree does not hold falls back to the drafter's calibrated
+   probability. The n-gram drafter offers its tree and chain the same way. A draft the request's
+   rule forbids is cut with the ones after it. Drafts not taken leave no rows and their cells
+   leave the table.
 
 The round verifies the rest as tokens, with the masks and corrections their paths give, like n-gram
 drafts. So a request with a rule takes the model's drafts through the token that makes the rule
@@ -374,7 +379,7 @@ that row alone gives after the `k` rows before it were committed, bit for bit:
 | Test | What |
 | --- | --- |
 | `crates/model/tests/qwen35_windows.rs` | every kind of block, every K/V format, windows with rejected drafts, made-up models: every logit, the recurrent state, the stored K and V |
-| `a_row_of_a_draft_window_picks_what_it_picks_alone_on_every_placement` in `tests/qwen35_device_runtime.rs` | the 0.8B on one card, in a tensor split and in a layer split, every format |
+| `a_row_of_a_draft_window_picks_what_it_picks_alone_on_every_placement` in `tests/qwen35_device_runtime.rs` | the synthetic served model on one card, in a tensor split and in a layer split, every format |
 | `a_row_of_a_window_has_the_bits_it_has_alone` in `ares-cuda` | the kernels and the plan |
 | `tests/real_drafts.rs` in `ares-server` | the 27B over HTTP, by the hash of a reply's tokens |
 
@@ -538,10 +543,47 @@ On both cards the 35B's drafts gained 18 % at one request, 13 % at two and nothi
 Flash-Next's 71 %, 26 % and 6 %
 ([measured](../experiments/speculation.md#dflash-for-several-sequences-at-once-measured-2026-12-16)).
 
+**Trees.** Every drafter can offer a best-first tree per window. DFlash grows its lattice tree on
+the device (`ares_dflash_tree`; the CPU `dflash::grow_tree` is the reference it is checked
+against); the MTP block builds `dflash::mtp_tree` from the candidate picks and logits of its links
+on the host; the n-gram drafter
+walks its suffix automaton's outgoing transitions from the longest matched context, at most four
+children a node, by the corpus's acceptance table (`NgramDrafter::draft_tree`). One row carries one
+node, and a node costs one verification row, so the conductor offers a tree prefix by path chance
+with no leaf-path duplication. After the model's draft pass it lends unused draft-row room to
+tree-capable windows (DFlash asks for every link that room allows since its pass is fixed cost),
+then offers the tree and the chain of the same window to the scheduler in one currency and cuts
+the result to the rows the round grants.
+
+A verified tree is a single record segment: row 0 is the newest token and rows 1.. are the
+selected nodes best first (`conductor::tree`, `RecordWriter::tree_rows`). The record carries a
+parent row per row and a depth-first traversal step word (`node | restore << 16 | save << 24`);
+the step's trees share at most `(rows - 1) / 2` branch states (at most 255, the 8 bits the step
+word has), indexed across the trees of the step; the conductor fits each tree of a step against what
+the trees before it left (`parts_of` for the n-gram's trees, `verify_lengths` for a model drafter's),
+so a step of many bushy trees verifies the last ones as chains and never writes a record that needs
+more.
+Attention plans each row over the canonical cells
+before the window and its ancestor rows only (`kv::tree_row_cells`); the recurrent delta rule
+walks the DFS schedule and saves/restores a branch state in a device scratch buffer; conv, n-gram
+and indexer rows walk their parent rows directly. The tree walk keeps more values alive than the
+row walk (on an RTX 4070 213 and 198 registers a thread against 167 and 168), so the delta rule
+has its own window kernel for it (`ares_delta_tree_*`, `layer_delta_tree_*.comp`), launched only for
+a step that has a tree segment; every other step runs the window kernel without it, with the
+registers it had before trees. The accepted path commits its kept K/V rows at
+canonical cells (`commit_tree_kv`), its recurrent/conv/ngram/indexer inputs through the path-row
+table (`Commit::path` in the record and the host commit record), its MTP follow keys and carry,
+and its DFlash ring taps at canonical positions (`TreeInject`); mixture n-gram table reads use
+each node's ancestor context and settle the accepted path's tokens. Sketched trees outside the
+sparse attention's dense limit stay chains. On mixtures the store keeps, per token, the experts of
+the first two MoE layers its route records saw, and the conductor tells it the tree's drafted
+nodes before the verifying step begins.
+
+The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::trees`): every step chooses between a tree and the greedy chain of the same pass in one currency, so a tree is taken only where it pays, and the trees cost a few MiB of branch state and K/V. The model crates keep `Options::trees` so that a measurement can switch them off (`qwen35_run --no-trees`): every drafter then offers its chain and no tree-only memory is allocated. Alternating tree/chain runs and their numbers are in
+[`../experiments/draft-trees.md`](../experiments/draft-trees.md).
+
 **Not built:**
 
-- Trees (#21): the lattice is computed and kept per pass (`Drafter::lattice`); the walk takes only its
-  first-choice path.
 - On a device of its own: the MTP block, the dense pipeline's drafter, a drafter on a device of
   another backend than the model's (CUDA with a Vulkan integrated GPU), and a device the model uses
   too.

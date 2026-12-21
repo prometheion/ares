@@ -51,7 +51,7 @@ void main() {
             }
             FloatRef(state + 4 * i).v[0] =
                 at < kk ? kept
-                        : ldf(pc.qkv + 4 * ((uint64_t(seg.row0) + (at - kk)) * pc.conv_dim + c));
+                        : ldf(pc.qkv + 4 * (uint64_t(step_commit_row(pc.step, seg, at - kk)) * uint64_t(pc.conv_dim) + c));
         }
     }
 }

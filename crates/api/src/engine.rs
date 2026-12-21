@@ -7,6 +7,14 @@ use crate::{
     GenerateRequest, Prompt, RequestId,
 };
 
+/// A LoRA adapter the engine holds, as `GET /lora-adapters` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoraAdapter {
+    pub id: u32,
+    pub path: String,
+    pub scale: f32,
+}
+
 /// A model the engine serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCard {
@@ -182,5 +190,17 @@ pub trait Engine: Send + Sync + 'static {
     /// is an engine that cannot.
     fn end_thinking(&self, _id: RequestId) -> Result<bool, EngineError> {
         Err(EngineError::Unsupported("this engine cannot end the thinking of a reply".into()))
+    }
+
+    /// The LoRA adapters the model was loaded with, with their current global scales
+    /// (llama.cpp's `GET /lora-adapters`). Empty when the model has none.
+    fn lora_adapters(&self) -> Vec<LoraAdapter> {
+        Vec::new()
+    }
+
+    /// Sets the global scales of the LoRA adapters (llama.cpp's `POST /lora-adapters`),
+    /// `(id, scale)` pairs; the answer is the list as `lora_adapters` gives it afterwards.
+    fn set_lora_adapters(&self, _scales: &[(u32, f32)]) -> Result<Vec<LoraAdapter>, EngineError> {
+        Err(EngineError::Unsupported("this engine has no LoRA adapters".into()))
     }
 }

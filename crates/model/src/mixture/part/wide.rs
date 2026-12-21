@@ -510,6 +510,7 @@ impl<B: MixtureGpu> Part<B> {
                 at: router,
                 layout: ares_gpu::WeightLayout::File,
                 range: w.router_range,
+                lora: crate::pipeline::weights::NO_LORA,
             };
             self.wide_float(stream, &router, m, self.at(s.logits), rows)?;
             if let Some((chunk, row0, chunk_rows)) = self.pass_record() {
@@ -538,7 +539,8 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.mark(stream, Phase::Experts)?;
             if let Some(shared) = &w.shared {
-                self.product(stream, &shared.inp, m, self.at(s.s), rows)?;
+                let src = self.act_f32(m, self.n, rows);
+                self.product(stream, &shared.inp, m, src, self.at(s.s), rows)?;
                 self.shared(stream, shared, m, rows)?;
                 self.q4.mixer.gate_scale(
                     stream,
@@ -571,12 +573,12 @@ impl<B: MixtureGpu> Part<B> {
     unsafe fn copy_cpu_act(&mut self, stream: &B::Stream, rows: u32) -> Result<(), ModelError> {
         let m = self.at(self.f.s.m);
         let n = self.n as usize;
-        // A micro-batch of a pass copies its rows where they are among the pass's, whose
-        // experts the CPU takes part in when the pass has few enough rows.
-        let (first, all) = self.pass_rows().unwrap_or((0, rows));
+        // A micro-batch of a pass copies its rows where they are among the running group's,
+        // whose experts the CPU takes part in when the whole pass has few enough rows.
+        let (first, all, pass_rows) = self.pass_rows().unwrap_or((0, rows, rows));
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         wide.act_pending = false;
-        if all > wide.cpu_rows {
+        if pass_rows > wide.cpu_rows {
             return Ok(());
         }
         wide.act_ready.record(stream)?;

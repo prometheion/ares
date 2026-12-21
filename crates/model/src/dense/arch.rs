@@ -65,6 +65,13 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     /// The shape the pipeline reads.
     fn shape(config: &Self::Config) -> Shape;
 
+    /// The longest sequence (in cells) in which the model verifies a draft tree:
+    /// a model whose sparse attention selects cells past a dense limit verifies
+    /// chains there, not trees. `None`: a tree can be verified anywhere.
+    fn attention_tree_rows(_config: &Self::Config) -> Option<u32> {
+        None
+    }
+
     /// The tensors of `gguf` by role, checked against the configuration.
     fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error>;
 

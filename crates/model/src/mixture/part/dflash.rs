@@ -66,6 +66,7 @@ impl<B: MixtureGpu> Part<B> {
             max_rows: self.opts.max_rows,
             window_rows: self.opts.window_rows,
             head_rows,
+            trees: self.opts.trees,
         };
         let n = self.n as usize;
         self.dflash = match away {
@@ -111,11 +112,22 @@ impl<B: MixtureGpu> Part<B> {
 
     /// The start of a step: the drafter is told its rows.
     pub fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        self.dflash.begin(env.stream, env.segments)
+        self.dflash.begin(env.stream, env.segments, env.trees)
     }
 
     /// After the read of the first mixer of model layer `layer`: its tap, when
     /// the drafter reads it.
+    /// Puts the accepted paths of a draft tree from the last step into the
+    /// drafter's ring at their canonical cells.
+    pub fn dflash_tree_commit(
+        &mut self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        commits: &[crate::dflash::TreeInject],
+    ) -> Result<(), ModelError> {
+        self.dflash.inject_tree(kernels, stream, commits)
+    }
+
     pub(super) fn dflash_tap(
         &mut self,
         env: &StepEnv<'_, B>,

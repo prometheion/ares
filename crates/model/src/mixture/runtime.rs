@@ -22,7 +22,8 @@
 //! when every device has ended; a step that misses experts is a longer step.
 //! Cancellation and new requests are handled between steps, as for any model.
 
-use std::sync::atomic::AtomicBool;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -31,8 +32,8 @@ use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
 use ares_runtime::{
-    DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec, Model,
-    ModelError, PrefixCache, RecordView, Split,
+    DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec,
+    LoraModel, Model, ModelError, PrefixCache, RecordView, Split,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -44,7 +45,7 @@ use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch};
 use super::ngram;
 use super::open::PartReport;
 use super::options::ModelOptions;
-use super::part::{Frame, MTP_KV, PartShape, Pieces};
+use super::part::{Frame, MTP_KV, Part, PartShape, Pieces};
 use super::placement::{PartPlan, Placement};
 use super::prune::PruneMask;
 use super::usage::{Log, ProfileReport, Usage, UsageStats};
@@ -60,6 +61,7 @@ use crate::qwen4exp::weights::{MtpWeights, Weights};
 use crate::qwen4exp::{Config, Error as FileError};
 
 mod device;
+mod hand_over;
 mod near;
 mod parts;
 mod pass;
@@ -70,6 +72,7 @@ use crate::pipeline::away::AwayReport;
 use crate::pipeline::meeting::Meeting;
 use ares_gpu::GpuDevice;
 use ares_gpu::{Cuda, Vulkan};
+pub(super) use hand_over::{Choice, StageCost};
 pub use near::{NearPrice, WindowPrice, near_price, window_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
@@ -174,6 +177,13 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     /// The order of the output head's rows and the draft head's rows, which
     /// every drafter reads (`blocks/head.rs`).
     view: HeadView,
+    /// The adapters' dequantized matrices, kept only until every part has uploaded their slices.
+    lora_set: Mutex<Option<Arc<crate::lora::LoraSet>>>,
+    /// The adapters' metadata, for the model's listing and cache keys.
+    lora_info: Option<LoraModel>,
+    /// Which pairs the opened parts bound, and how many parts have opened.
+    lora_bound: Mutex<HashSet<(u32, String)>>,
+    lora_opened: AtomicUsize,
     /// Says when everything above has been dropped. It stays the last field.
     gone: DropLatch,
 }
@@ -186,6 +196,17 @@ impl<B: MixtureGpu> std::fmt::Debug for Qwen4Exp<B> {
             .field("shared", &self.placement.tensor.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// What a part measured of its layers ([`Qwen4Exp::pass_stage_costs`]), in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageReport {
+    /// A row of a layer, without the wait for experts, in the passes read so far.
+    pub own: Option<f64>,
+    /// What its first layer waited for experts in the last pass read whole.
+    pub whole_wait: Option<f64>,
+    /// What its first layer waited in a group of the last pass handed over in groups.
+    pub group_wait: Option<f64>,
 }
 
 impl<B: MixtureGpu> Qwen4Exp<B> {
@@ -223,8 +244,13 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         // The sampler reads the logits on the device.
         opts.part.host_logits = false;
-        // The parts read prompts layer by layer up to this many rows.
-        opts.part.pass_rows = opts.pass_rows;
+        // The parts read prompts layer by layer up to this many rows. A model that cannot
+        // read them layer by layer (own rows below a micro-batch, exact K/V tiles) takes
+        // steps on lent VRAM, whose frame carries the wide step's far copy and predictions;
+        // it gets no pass rows to size its frames for passes.
+        let pass_rows = plan::pass_rows_in_effect(opts.pass_rows, &opts.part, false);
+        opts.pass_rows = pass_rows;
+        opts.part.pass_rows = pass_rows;
         let weights = Weights::load(&gguf, &config)?;
         let (placement, page_bytes) = place_in::<B>(&gguf, &config, &weights, devices, &opts)?;
         let (layout, _map) = Layout::new(&gguf, &config, &weights, &placement, None)?;
@@ -272,6 +298,22 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         // step's gathers are the engine's memory to run, counted in `--ram`.
         let widest = opts.pass_rows.max(opts.part.max_rows);
         pinned += ngram::most_bytes(config.ngram.as_ref(), opts.row_cache, widest);
+        let lora_info = opts.part.lora.as_ref().map(|set| LoraModel {
+            files: set
+                .adapters
+                .iter()
+                .zip(set.fingerprints())
+                .map(|(a, fingerprint)| ares_runtime::LoraFile {
+                    path: a.path.display().to_string(),
+                    fingerprint,
+                    initial_scale: a.initial_scale,
+                })
+                .collect(),
+        });
+        // The runtime keeps only the rank in its options, so that the frames of lent VRAM it
+        // plans after the parts opened (`lend`) carry the temporary the parts' own do.
+        let lora_set = opts.part.lora.take();
+        opts.part.lora = lora_set.as_ref().map(|set| Arc::new(set.rank_only()));
         let n = placement.n_devices();
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         let gguf = Arc::new(gguf);
@@ -309,6 +351,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             pass_span: OnceLock::new(),
             drive_passes: OnceLock::new(),
             view: HeadView::new(config_vocab, config_vocab, None).map_err(OpenError::Choice)?,
+            lora_set: Mutex::new(lora_set),
+            lora_info,
+            lora_bound: Mutex::new(HashSet::new()),
+            lora_opened: AtomicUsize::new(0),
             gone: DropLatch::new(),
         })
     }
@@ -457,6 +503,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
+        if !B::DFLASH {
+            return choice("the DFlash drafter's kernels are not built on this backend".into());
+        }
         if self.opts.part.window_rows < 2 {
             return choice("the DFlash drafter needs windows of at least two rows".into());
         }
@@ -468,6 +517,18 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let c = &self.config;
         if let Err(e) = file.config.fits(c.n_embd, c.n_layer, c.n_vocab) {
             return choice(e.to_string());
+        }
+        // A DFlash drafter reads the residual of a step's rows, so a model placed for prompts
+        // read layer by layer (its frames and its slot plan sized for passes) cannot take it:
+        // the parts would open with the larger frames of a lent step, which the placement did
+        // not count.
+        if self.opts.part.pass_rows > 0 {
+            return choice(format!(
+                "the DFlash drafter reads the residual of a step's rows, which a prompt read layer \
+                 by layer does not give: the model was placed for passes of {} rows, open it \
+                 with no pass rows",
+                self.opts.part.pass_rows
+            ));
         }
         if self.placement.tensor.is_none() && self.placement.n_devices() > 1 {
             return choice(
@@ -640,6 +701,36 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// For tests with the layers lag: whether the last part of a split by layers has
+    /// reached its hold; `None` before the parts are open.
+    pub fn layers_lag_at(&self) -> Option<bool> {
+        Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Per part, what its layers took and waited in the passes read so far (what the choice of
+    /// the hand-over from one part to the next rests on); `None` before the parts are open.
+    pub fn pass_stage_costs(&self) -> Option<Vec<StageReport>> {
+        let costs = self.flow.get()?.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(
+            costs
+                .iter()
+                .map(|c| StageReport {
+                    own: c.own_per_row(),
+                    whole_wait: c.wait(0),
+                    group_wait: c.group_wait(0),
+                })
+                .collect(),
+        )
+    }
+
+    /// How the last pass of several groups on a split by layers was handed over, and what decided
+    /// it: `true` for group by group, `false` for each device reading all its rows in turn;
+    /// `None` before such a pass.
+    pub fn pass_hand_over(&self) -> Option<(bool, String)> {
+        let choice = self.flow.get()?.pass_choice.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        choice.map(|choice| (choice.groups, choice.why))
+    }
+
     /// Whether a device has VRAM of its expert slots lent now (for wide steps or a pass);
     /// `None` before the parts are open.
     pub fn holds_loan(&self) -> Option<bool> {
@@ -780,8 +871,15 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// DFlash drafter (which reads the residual of a step's rows at some layers), and a
     /// placement the pass is built for.
     fn reads_layer_by_layer(&self) -> bool {
-        self.opts.pass_rows > self.opts.part.own_rows()
+        self.opts.part.pass_rows > self.opts.part.own_rows()
             && reads_layer_by_layer(&self.opts.part, self.dflash.is_some())
+    }
+
+    /// The most rows of a micro-batch of a prompt read layer by layer, once the parts are
+    /// open: the parts' own rows, or more where the expert slots lend the scratch of wider
+    /// micro-batches for the pass (#409). `None` before the parts are open.
+    pub fn pass_micro(&self) -> Option<u32> {
+        Some(self.flow.get()?.pass_micro)
     }
 
     /// Everything besides the tokens that changes the bytes of a page or of a
@@ -841,6 +939,14 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 
     fn devices(&self) -> usize {
         self.placement.n_devices()
+    }
+
+    fn lora(&self) -> Option<ares_runtime::LoraModel> {
+        self.lora_info.clone()
+    }
+
+    fn lora_count(&self) -> u32 {
+        self.lora_info.as_ref().map_or(0, |l| l.files.len() as u32)
     }
 
     fn links(&self) -> LinkSpec {
@@ -932,7 +1038,6 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
     fn own_rows(&self) -> u32 {
         self.opts.part.own_rows()
     }
-
     fn logit_rows(&self) -> u32 {
         self.opts.part.logit_rows
     }
@@ -956,6 +1061,14 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 
     fn attention_span(&self) -> u32 {
         self.config.indexer.dense_limit() as u32
+    }
+
+    fn attention_tree_rows(&self) -> Option<u32> {
+        Some(self.config.indexer.dense_limit() as u32)
+    }
+
+    fn draft_trees(&self) -> bool {
+        self.opts.part.trees
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
@@ -1005,6 +1118,12 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         }
     }
 
+    fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        if let Some(flow) = self.flow.get() {
+            flow.draft_ahead(nodes);
+        }
+    }
+
     fn idle(&self) {
         if let Some(flow) = self.flow.get() {
             flow.idle();
@@ -1047,6 +1166,25 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
 }
 
 impl<B: MixtureGpu> Qwen4Exp<B> {
+    /// Records the pairs one part bound, and once every part has opened checks that every
+    /// adapter pair was bound somewhere and drops the host's dequantized copies.
+    pub(super) fn note_lora_part(&self, part: &Part<B>) -> Result<(), ModelError> {
+        let Some(set) = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Ok(());
+        };
+        {
+            let mut bound = self.lora_bound.lock().unwrap_or_else(|e| e.into_inner());
+            bound.extend(part.lora_bound_pairs().iter().cloned());
+        }
+        let opened = self.lora_opened.fetch_add(1, Ordering::AcqRel) + 1;
+        if opened == self.placement.n_devices() {
+            let bound = self.lora_bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            set.check_bound(&bound).map_err(|e| ModelError::Invalid(e.to_string()))?;
+            *self.lora_set.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(())
+    }
+
     /// [`Model::open`] on a device of the model's backend.
     pub(crate) fn open_here(
         &self,

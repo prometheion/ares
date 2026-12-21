@@ -325,7 +325,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 eps,
             )?;
             self.prepare(stream, normed, n, rows, &[&input.fc_embedding], Prepared::default())?;
-            self.product(stream, &input.fc_embedding, rows, e)?;
+            self.product(stream, &input.fc_embedding, normed, rows, e)?;
             st.kernels.stream_norm(
                 stream,
                 residual,
@@ -343,7 +343,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 let (src, dst) = (u64::from(done * n) * 4, u64::from(done * n) * 4);
                 let mats = [&input.fc_hidden];
                 self.prepare(stream, normed.offset(src), n, count, &mats, Prepared::default())?;
-                self.product(stream, &input.fc_hidden, count, x.offset(dst))?;
+                self.product(stream, &input.fc_hidden, normed.offset(src), count, x.offset(dst))?;
                 done += count;
             }
             st.kernels.stream_write(stream, x, e, zeros, rows, hc, n)?;

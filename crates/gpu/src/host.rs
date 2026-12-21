@@ -47,15 +47,50 @@ impl HostDevice {
         }
     }
 
+    /// Whether the device takes host pages where they lie ([`HostDevice::register`],
+    /// [`HostDevice::mapped`]): CUDA's always, a Vulkan device's by its driver (AMD's drivers
+    /// re-fault every page of imported memory at each submission and take only memory they
+    /// allocate themselves, [`HostDevice::allocated`], #438).
+    pub fn imports_host_pages(&self) -> bool {
+        match self {
+            HostDevice::Cuda(_) => true,
+            HostDevice::Vulkan(device) => device.imports_host_pages(),
+        }
+    }
+
+    /// `len` bytes of memory that the driver allocated for the host and only this device copies
+    /// from and to, and where the device's kernels read and write it: for a device that takes no
+    /// host pages ([`HostDevice::imports_host_pages`]). The memory is in a type the CPU caches
+    /// (it reads and writes it at the speed of RAM) and is zeroed when `zeroed`; otherwise its
+    /// pages are untouched, and the caller writes a byte before anything reads it. A CUDA device
+    /// refuses it by name: it locks the host's own memory.
+    pub fn allocated(&self, len: usize, zeroed: bool) -> Result<(HostPinned, DevicePtr)> {
+        match self {
+            HostDevice::Cuda(_) => Err(crate::Error::from(ares_cuda::Error::Invalid {
+                what: "host allocation",
+                detail: "CUDA locks the host's own pages in place and allocates none".into(),
+            })),
+            HostDevice::Vulkan(device) => {
+                let fill =
+                    if zeroed { ares_vulkan::HostFill::Zero } else { ares_vulkan::HostFill::Any };
+                let buffer = ares_vulkan::PinnedBuffer::allocated(device, len, fill)?;
+                let at = buffer.device_ptr(device)?;
+                Ok((HostPinned::Vulkan(buffer), crate::vulkan::ptr(at)))
+            }
+        }
+    }
+
     /// `len` bytes of page-locked memory that every device of the backend copies from and to
-    /// (`ares_cuda::PinnedBuffer::new`, `ares_vulkan::PinnedBuffer::new`).
-    pub fn pinned(&self, len: usize) -> Result<HostPinned> {
+    /// (`ares_cuda::PinnedBuffer::new`, `ares_vulkan::PinnedBuffer::shared`): a few bytes per
+    /// step, as on Vulkan each device imports them (an import costs RADV's every submission the
+    /// more the larger it is, #438).
+    pub fn shared_pinned(&self, len: usize) -> Result<HostPinned> {
         Ok(match self {
             HostDevice::Cuda(device) => {
                 HostPinned::Cuda(ares_cuda::PinnedBuffer::new(device, len)?)
             }
             HostDevice::Vulkan(device) => {
-                HostPinned::Vulkan(ares_vulkan::PinnedBuffer::new(device, len)?)
+                HostPinned::Vulkan(ares_vulkan::PinnedBuffer::shared(device, len)?)
             }
         })
     }
@@ -63,7 +98,7 @@ impl HostDevice {
     /// `len` bytes of page-locked memory that only this device copies from and to: on Vulkan
     /// the device's own memory that the host maps, which costs its submissions nothing
     /// (`ares_vulkan::PinnedBuffer::for_device`: an import of host pages costs RADV's every
-    /// submission, #182); on CUDA [`HostDevice::pinned`].
+    /// submission, #182); on CUDA [`HostDevice::shared_pinned`].
     pub fn pinned_for_device(&self, len: usize) -> Result<HostPinned> {
         Ok(match self {
             HostDevice::Cuda(device) => {
@@ -157,6 +192,14 @@ impl HostDevice {
             }
         })
     }
+}
+
+/// The bytes of memory the drivers of this process allocated for the host that the kernel does
+/// not count in the process's resident set (AMD's Vulkan drivers' memory, #438): what the
+/// engine's view of the machine's memory adds to the process's resident memory to know what it
+/// holds itself. 0 on CUDA and wherever a driver's host memory is in the process's pages.
+pub fn driver_host_bytes_outside_rss() -> u64 {
+    ares_vulkan::host_bytes_outside_rss()
 }
 
 /// Page-locked memory of either backend, freed when dropped.

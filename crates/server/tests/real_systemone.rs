@@ -1,20 +1,20 @@
-//! `POST /v1/systemone` with a real model on a GPU: a request as a client of
-//! Flide sends it, answered, and every question's choice checked against a chat
+//! `POST /v1/systemone` with a model on a GPU: a request as a client of Flide
+//! sends it, answered, and every question's choice checked against a chat
 //! completion of that question alone (the same prompt, written out here as
 //! Flide's `next_token` format writes it, greedy, one token): where the chat
 //! reply starts with a label of the question, the decision chose that option.
-//! Several requests in one body give the answers they give one at a time.
+//! Several requests in one body give the answers they give one at a time. The
+//! model is the synthetic served `qwen35`.
 //!
 //! The server runs in this process over the real engine (requests go through
-//! the router without a socket). Needs `ARES_TEST_CUDA=1` and
-//! `ARES_TEST_QWEN35_0_8B` (the 0.8B); with `ARES_TEST_API_MODEL` the tests run
-//! on that file instead, loaded as `ares --model` loads it (the 27B,
-//! Flash-Next: see `gpu/mod.rs`). Lines that start with `RES` are the
-//! measurements.
+//! the router without a socket). Needs `ARES_TEST_CUDA=1`; the synthetic model
+//! needs no file. With `ARES_TEST_API_MODEL` the tests run on that real model
+//! instead (Qwen3.8-27B, Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as
+//! `ares --model` loads it: see `gpu/mod.rs`). Lines that start with `RES` are
+//! the measurements.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_systemone -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_systemone -- --test-threads=1 --nocapture
 //! ```
 
 use std::time::Instant;
@@ -144,7 +144,17 @@ async fn a_decision_chooses_what_each_question_alone_starts_its_reply_with() {
         }
     }
     eprintln!("RES {checked} of 3 questions start their reply with a label alone");
-    assert!(checked >= 2, "the model answers most of these with a label");
+    if gpu::synthetic() {
+        // The synthetic model writes the same first token whatever is asked,
+        // so it matches a label only when that token is one of them. The
+        // answers still have their shapes and probabilities.
+        for (id, _, labels) in &written {
+            let decided = &answer["answers"][id];
+            assert!(chosen(decided, labels.len()) < labels.len(), "{id}: {decided}");
+        }
+    } else {
+        assert!(checked >= 2, "the model answers most of these with a label");
+    }
 
     // Several requests in one body: each answered as alone.
     let other = "Hi, can you tell me when my parcel arrives? No hurry. Thanks!";

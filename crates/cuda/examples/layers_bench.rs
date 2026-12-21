@@ -176,6 +176,16 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
     let delta32 = rig.buf(layers_n as u64 * u64::from(max_seqs) * (delta_len + 16) * 4, 0);
     let delta16 = rig.buf(layers_n as u64 * u64::from(max_seqs) * (delta_len + 16) * 2, 0);
     let (conv_stride, delta_stride) = (conv_len + 16, delta_len + 16);
+    // No row of the bench is a tree: the scratch only makes a launch name one.
+    let tree_scratch = rig.buf(1 << 20, 0);
+    for format in [StateFormat::F32, StateFormat::F16] {
+        let [chain, tree] = rig.layers.delta_window_resources(format).unwrap();
+        println!(
+            "delta window kernel {format:?}: {} registers and {} B shared; with the tree walk {} \
+             and {}",
+            chain.0, chain.1, tree.0, tree.1
+        );
+    }
     // Embedding table of the 27B's type (q3_K), a thousand rows.
     let table_rows = 1000u64;
     let table = rig.buf(table_rows * (u64::from(D) / 256) * 110, 0x11);
@@ -314,11 +324,16 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
         let bytes = f64::from(c.seqs) * conv_len as f64 * 8.0;
         (us, gbs(bytes, us))
     });
-    for (name, format, direct) in [
-        ("delta_window f32, deferred", StateFormat::F32, false),
-        ("delta_window f32, direct", StateFormat::F32, true),
-        ("delta_window f16, deferred", StateFormat::F16, false),
-        ("delta_window f16, direct", StateFormat::F16, true),
+    // The window kernel every step without a tree segment runs, and (`tree kernel`) the one a
+    // step with a tree segment runs, on the same chain rows: the tree walk's registers show in
+    // the second.
+    for (name, format, direct, trees) in [
+        ("delta_window f32, deferred", StateFormat::F32, false, false),
+        ("delta_window f32, direct", StateFormat::F32, true, false),
+        ("delta_window f16, deferred", StateFormat::F16, false, false),
+        ("delta_window f16, direct", StateFormat::F16, true, false),
+        ("delta_window f32, deferred, tree kernel", StateFormat::F32, false, true),
+        ("delta_window f16, deferred, tree kernel", StateFormat::F16, false, true),
     ] {
         add(name, &mut |c| {
             let rec = record(c, direct);
@@ -351,6 +366,8 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                         state.ptr().offset(off),
                         delta_stride,
                         out.ptr(),
+                        if trees { tree_scratch.ptr() } else { DevicePtr::NULL },
+                        0,
                     )
                     .unwrap()
             });
@@ -421,6 +438,8 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                                 state.ptr().offset(off),
                                 delta_stride,
                                 out.ptr(),
+                                DevicePtr::NULL,
+                                0,
                             )
                             .unwrap()
                     });
@@ -482,6 +501,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                     items,
                     128,
                     1e-6,
+                    None,
                 )
                 .unwrap()
         });

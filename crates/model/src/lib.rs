@@ -22,11 +22,13 @@ pub mod dense;
 pub mod dflash;
 pub mod drafters;
 pub mod files;
+pub mod lora;
 pub mod mixture;
 pub mod pipeline;
 pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen4exp;
 pub mod reference;
+pub mod synthetic;
 
 pub use blocks::far::copies::pause_far_copies;

@@ -2,7 +2,8 @@
 //! what it is and builds a [`Part`] on each device's thread, and the
 //! [`DeviceModel`] that turns the runtime's step into the part's.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,8 +12,8 @@ use ares_gpu::Device as _;
 use ares_gpu::{DevicePtr, ENTRY_CELLS, Gpu, Vulkan};
 use ares_runtime::{
     DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, FarPages, GraphCounts, LinkSpec,
-    Logits, Model, ModelDrafts, ModelError, PrefixCache, RecordView, Split, StepContext, TowerJob,
-    TransferContext, TransferKind,
+    Logits, LoraModel, Model, ModelDrafts, ModelError, PrefixCache, RecordView, Split, StepContext,
+    TowerJob, TransferContext, TransferKind,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -154,6 +155,14 @@ pub struct Dense<A: DenseArchitecture> {
     /// lock before they run.
     far_pages: Option<FarPages>,
     far: Arc<FarPools>,
+    /// The adapters' dequantized matrices, kept only until every device part has uploaded its
+    /// slices; then dropped so they do not stay in host RAM.
+    lora_set: Mutex<Option<Arc<crate::lora::LoraSet>>>,
+    /// The adapters' metadata, for the model's listing and cache keys.
+    lora_info: Option<LoraModel>,
+    /// Which pairs the opened parts bound, and how many parts have opened.
+    lora_bound: Mutex<HashSet<(u32, String)>>,
+    lora_opened: AtomicUsize,
 }
 
 impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
@@ -185,7 +194,7 @@ impl<A: DenseArchitecture> Dense<A> {
         tokenizer: Tokenizer,
         name: impl Into<String>,
         spread: &Spread,
-        options: Options,
+        mut options: Options,
         context: u32,
     ) -> Result<Self, OpenError> {
         // Where the weights and the drafter go: the placement the server's
@@ -218,6 +227,19 @@ impl<A: DenseArchitecture> Dense<A> {
                 .map(|d| page_parts(&shape, &placement, d, &options).0)
                 .sum(),
         });
+        let lora_info = options.lora.as_ref().map(|set| LoraModel {
+            files: set
+                .adapters
+                .iter()
+                .zip(set.fingerprints())
+                .map(|(a, fingerprint)| ares_runtime::LoraFile {
+                    path: a.path.display().to_string(),
+                    fingerprint,
+                    initial_scale: a.initial_scale,
+                })
+                .collect(),
+        });
+        let lora_set = options.lora.take();
         Ok(Self {
             gguf,
             config,
@@ -232,6 +254,10 @@ impl<A: DenseArchitecture> Dense<A> {
             mtp_chains: Arc::default(),
             far_pages,
             far: Arc::default(),
+            lora_set: Mutex::new(lora_set),
+            lora_info,
+            lora_bound: Mutex::new(HashSet::new()),
+            lora_opened: AtomicUsize::new(0),
         })
     }
 
@@ -377,6 +403,14 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         self.placement.n_devices()
     }
 
+    fn lora(&self) -> Option<ares_runtime::LoraModel> {
+        self.lora_info.clone()
+    }
+
+    fn lora_count(&self) -> u32 {
+        self.lora_info.as_ref().map_or(0, |l| l.files.len() as u32)
+    }
+
     fn links(&self) -> LinkSpec {
         let d = self.shape.n_embd as u32;
         let o = &self.options;
@@ -439,6 +473,14 @@ impl<A: DenseArchitecture> Model for Dense<A> {
 
     fn draft_rows(&self) -> u32 {
         self.options.window_rows
+    }
+
+    fn attention_tree_rows(&self) -> Option<u32> {
+        A::attention_tree_rows(&self.config)
+    }
+
+    fn draft_trees(&self) -> bool {
+        self.options.trees
     }
 
     fn drafters(&self) -> Vec<Drafter> {
@@ -506,6 +548,25 @@ impl<A: DenseArchitecture> Model for Dense<A> {
 }
 
 impl<A: DenseArchitecture> Dense<A> {
+    /// Records the pairs one part bound, and once every device part has opened checks that
+    /// every adapter pair was bound somewhere and drops the host's dequantized copies.
+    fn note_lora_part<B: Gpu>(&self, part: &Part<B, A>) -> Result<(), ModelError> {
+        let Some(set) = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Ok(());
+        };
+        {
+            let mut bound = self.lora_bound.lock().unwrap_or_else(|e| e.into_inner());
+            bound.extend(part.lora_bound_pairs().iter().cloned());
+        }
+        let opened = self.lora_opened.fetch_add(1, Ordering::AcqRel) + 1;
+        if opened == self.placement.n_devices() {
+            let bound = self.lora_bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            set.check_bound(&bound).map_err(|e| ModelError::Invalid(e.to_string()))?;
+            *self.lora_set.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(())
+    }
+
     /// [`Model::open`] on a device of either backend.
     fn open_on<B: Gpu>(
         &self,
@@ -548,11 +609,13 @@ impl<A: DenseArchitecture> Dense<A> {
             }
             _ => None,
         };
+        let mut load_options = self.options.clone();
+        load_options.lora = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut part = Part::<B, A>::open_balanced(
             &self.shape,
             &weights,
             &self.placement,
-            &self.options,
+            &load_options,
             PartSetup {
                 index,
                 device: cx.device,
@@ -572,6 +635,7 @@ impl<A: DenseArchitecture> Dense<A> {
         for pool in part.open_far(cx.ram)? {
             self.far.add(pool, cx.ram);
         }
+        self.note_lora_part(&part)?;
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(PartReport {
             index,
             device: cx.device.name().to_owned(),
@@ -657,12 +721,46 @@ impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B,
         // The draft windows of the step before settle the cells they accepted (in the tables
         // of that step, which this record's updates may replace), and are committed to
         // recurrent state.
-        self.part.commit_windows((0..record.commits()).map(|i| {
-            let commit = record.commit(i);
-            (commit.slot, commit.accepted)
-        }));
+        let commits: Vec<ares_runtime::Commit> =
+            (0..record.commits()).map(|i| record.commit(i)).collect();
+        let accepted: Vec<(u32, u32, u32)> = commits
+            .iter()
+            .filter(|c| c.accepted > 0)
+            .map(|c| (c.slot, c.position, c.accepted))
+            .collect();
+        self.part.commit_windows(accepted);
+        let trees: Vec<crate::blocks::kv::TreeCommit> = commits
+            .iter()
+            .filter(|c| c.tree && !c.path.is_empty())
+            .map(|c| crate::blocks::kv::TreeCommit {
+                slot: c.slot,
+                position: c.position,
+                rows: c.path.clone(),
+            })
+            .collect();
+        if !trees.is_empty() {
+            self.part.commit_tree_kv(step.stream, &trees, step.tables, step.pages)?;
+        }
+        let injects: Vec<crate::dflash::TreeInject> = trees
+            .iter()
+            .map(|w| crate::dflash::TreeInject {
+                slot: w.slot,
+                rows: w.rows.clone(),
+                position: w.position,
+            })
+            .collect();
+        self.part.dflash_tree_commit(step.kernels, step.stream, &injects)?;
+        self.part.commit_tree_windows(
+            commits.iter().map(|c| (c.slot, c.row0, c.accepted, c.position, c.path.clone())),
+        );
         if let Some((offset, dims)) = record.commit_record() {
-            self.part.enqueue_commit(step.stream, step.record_on_device.offset(offset), dims)?;
+            self.part.enqueue_commit(
+                step.stream,
+                step.record_on_device.offset(offset),
+                dims,
+                !trees.is_empty(),
+                step.pages,
+            )?;
         }
         Ok(())
     }
@@ -716,6 +814,17 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
                 record.step()
             )));
         }
+        // The LoRA scales of the step's rows, from its record's section.
+        self.part.set_lora_step(
+            (record.rows() > 0)
+                .then(|| {
+                    record
+                        .lora_section()
+                        .map(|(at, count)| (step.record_on_device.offset(at as u64), count))
+                })
+                .flatten(),
+            record.lora_active(),
+        );
         // The commit of the step before, the pages, the tables, the MTP block's following
         // and the copies of the prefix cache (`pipeline::step`); then this step.
         pipeline::step::settle(self, record, step)?;
@@ -760,6 +869,8 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
             // the DFlash drafter's passes into the same list.
             if self.part.has_mtp() {
                 self.part.enqueue_chains(&StepEnv {
+                    trees: &self.inputs.trees,
+                    tree_parents: &self.inputs.tree_parents,
                     stream: step.stream,
                     step: step.record_on_device,
                     dims: record.dims(),
@@ -783,6 +894,8 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // over the rows it gathers.
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.width()));
         self.part.enqueue(&StepEnv {
+            trees: &self.inputs.trees,
+            tree_parents: &self.inputs.tree_parents,
             stream: step.stream,
             step: step.record_on_device,
             dims: record.dims(),
@@ -829,6 +942,10 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
 
     fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
         self.part.drafters().probs(out);
+    }
+
+    fn model_draft_tree(&mut self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
+        self.part.drafters().tree(out);
     }
 
     fn model_draft_ms(&mut self) -> f64 {

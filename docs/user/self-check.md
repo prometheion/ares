@@ -5,8 +5,8 @@ computes right on it, and how fast it runs a few fixed scenarios. It writes a JS
 short Markdown summary for a
 [hardware report](https://github.com/prometheion/ares/issues/new?template=hardware-report.yml).
 
-Ares sends nothing anywhere: what you post is up to you. The one thing it may fetch is the small
-model of the correctness run, when it finds none ([The models](#the-models)).
+Ares sends nothing anywhere and fetches no model: what you post is up to you. The correctness
+run uses a generated synthetic `qwen35` model ([The models](#the-models)).
 
 Most hardware Ares will meet was never tested by its developers: other NVIDIA classes, AMD and
 Intel through Vulkan, little RAM, slow drives. A report says what runs on your machine and how
@@ -46,20 +46,17 @@ the first that loads with the check's context is measured.
 
 | Model | File to download | From |
 | --- | --- | --- |
-| Qwen3.5 0.8B: the correctness run and its scenarios | `Qwen3.5-0.8B-Q4_K_M.gguf` (508 MiB) | [unsloth/Qwen3.5-0.8B-GGUF](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) |
 | Qwen3.8 27B | `Qwen3.8-27B-UD-Q4_K_S.gguf` (14.3 GiB); with less than about 20 GiB of VRAM `Qwen3.8-27B-UD-IQ2_XXS.gguf` (6.7 GiB) | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) |
 | Qwen3.8 Flash-Next | `Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf` and its two other parts (70 GiB), or `Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf` and its other parts; its MTP block `MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf` | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) |
 | Qwen4 35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` and its other part (33.8 GiB), or `Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` and its other part (21.8 GiB); every quant carries its MTP block | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 
 - **A missing model** is skipped, and the check says how to get it: a model by name with the
   quant recommended here (`ares setup`, or `--model <name> --quant <quant>`; where no quant runs
-  here it says why), the 0.8B and the MTP block with the file and where it is.
-- **The 0.8B is fetched** when none is found and a device would run it: without it there is no
-  correctness run. It comes from Hugging Face at the revision Ares names, is checked by sha256,
-  and is kept in the models directory (`unsloth/Qwen3.5-0.8B-GGUF/`) for the next check. The log
-  says what was fetched, from where, how large, and where it is. Without the network, with too
-  little room or with a wrong checksum, the check goes on and the correctness run counts as
-  skipped, with the reason and where to place the file by hand. Nothing else is fetched.
+  here it says why), the MTP block with the file and where it is.
+- **The synthetic correctness model** is written when a device would run it: a small `qwen35`
+  file from `ares_model::qwen35::synthetic` with the widths the device kernels take and unbiased
+  weights, so its output depends on every block and on the prompt. It needs no download; the
+  check removes it when the correctness run ends.
 - **A file that does not fit** is named in the report with the reason the server gave.
 - **Flash-Next's MTP block** is any file of architecture `qwen4exp-mtp` in the same places, and
   any file of `qwen4exp` that holds the block alone (`mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`, and the
@@ -74,7 +71,7 @@ the first that loads with the check's context is measured.
 | 1. The machine | the OS, CPU, RAM, every GPU through CUDA and through Vulkan, peer access |
 | 2. The drive | how fast the largest model file in the first place named reads, and the recommended quants |
 | 3. The kernels | every device of both backends against the CPU, without a model |
-| 4. Correctness | the 0.8B on every device and placement against the CPU reference |
+| 4. Correctness | the synthetic `qwen35` model on every device and placement against the CPU reference |
 | 5. The scenarios | decode, prompt and agent turns on each model found |
 
 <details>
@@ -103,7 +100,8 @@ the first that loads with the check's context is measured.
    runs. A device whose driver lacks what the kernels need is named with what it lacks. A device
    the server would not serve on (an integrated GPU beside a discrete one) is checked too, but
    kept apart in the summary ("Not used by the server") and left out of the verdict.
-4. **Correctness.** The 0.8B is loaded on each CUDA device the build runs; on two or more devices
+4. **Correctness.** The synthetic `qwen35` model is loaded on each CUDA device the build runs; on
+   two or more devices
    also in a tensor split and a layer split; and on each Vulkan device the server would choose,
    as `--backend vulkan` loads it (a GPU that CUDA also runs gets both rows). Each writes 24
    tokens of a fixed prompt, greedy, with each token's probability. The CPU reference then reads
@@ -132,8 +130,8 @@ the first that loads with the check's context is measured.
 - The texts are made up by the check, the same on every machine.
 - The requests go to the server's own routes on a port of `127.0.0.1` that the system picks.
   Every number is what the replies' `timings` say, as a client sees them.
-- A scenario with drafts is skipped for a model without a drafter (the 0.8B, and Flash-Next
-  without its MTP block file).
+- A scenario with drafts is skipped for a model without a drafter (Flash-Next without its MTP
+  block file).
 - Flash-Next uses and keeps its usage profile of the experts as the server does
   ([options.md](options.md#prompt-cache-on-the-ssd)).
 - The check keeps inside `--ram` and `--vram` as the server does; a card that drives a display
@@ -161,11 +159,11 @@ does not tell is `null`.
 | `schema`, `kind` | `1`, `"ares-self-check"` |
 | `mode` | `"quick"` or `"full"` |
 | `started`, `seconds` | when the check began (UTC) and how long it took (until the file was written) |
-| `result` | `"passed"` when nothing failed and at least one placement of the correctness run passed; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but no model ran against the reference (the 0.8B is missing, or no device the loader serves it on), so that only the machine and the kernels were checked; `"running"` in a file the check did not finish |
+| `result` | `"passed"` when nothing failed and at least one placement of the correctness run passed; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but no model ran against the reference (no device the loader serves it on), so that only the machine and the kernels were checked; `"running"` in a file the check did not finish |
 | `step` | the step the check was in when it wrote the file, as it printed it: in a finished report `null`, in a `"running"` one where it stopped |
 | `problems` | what failed, a line each |
 | `ares` | `info` (as `ares --version`), `version`, `commit` |
-| `settings` | `ram_bytes`, `vram`, `devices` as given; `places`; `models_dir` (searched too, and where a missing 0.8B goes); the `context`, the tokens a decode writes (`generate`) and the `runs` of a scenario |
+| `settings` | `ram_bytes`, `vram`, `devices` as given; `places`; `models_dir` (searched too); the `context`, the tokens a decode writes (`generate`) and the `runs` of a scenario |
 | `machine.os` | `name`, `kernel`, `arch` |
 | `machine.cpu` | `model`, `cores` (physical), `threads`, `features` (`avx2`, `fma`, `f16c`, `avx_vnni`, `avx512f`, `avx512_vnni`) |
 | `machine.ram` | `total_bytes`, `available_bytes` at the start, `limit_bytes` (`--ram`) |

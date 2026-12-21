@@ -7,6 +7,7 @@ and another output width). It sits beside `qwen35` and `qwen4exp` with the same 
 | Part | What it is |
 | --- | --- |
 | `config`, `weights` | read strictly: an unknown `clip.*` key, another projector type, deepstack layers, an activation other than GELU, a merge other than 2 x 2, and a missing, misshapen or foreign tensor are refused by name |
+| `synthetic` | `ares_model::qwen3vl::synthetic` writes a made-up `clip` projector (patches, position table, tower and merger) for the host and device tests and the server's synthetic image path |
 | `image` | the pixel work in front of the pass (reading image files is the server's) |
 | `reference` | a CPU pass, the test oracle, as the language models' references are |
 | `device` | the pass on a device ([below](#on-the-device)) |

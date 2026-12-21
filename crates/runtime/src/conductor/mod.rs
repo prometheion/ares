@@ -122,13 +122,14 @@ use crate::cache::{Cache, Checks};
 use crate::config::RuntimeConfig;
 use crate::exec::{Clock, ExecError, Executor, SequenceFault, StepMeta, StepOutput};
 use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};
-use crate::model::{ContextSpec, Drafter, DrafterKind, Model, TowerJob, Vision};
+use crate::model::{ContextSpec, Drafter, DrafterKind, LoraModel, Model, TowerJob, Vision};
 use crate::record::{self, Commit, ImageRun, RecordWriter, Row, TableUpdate};
 use crate::sampling::{Context, RequestSampler, StepRows, TokenFilter};
 use crate::timing::{Calibration, DRAFT_POSITIONS, Phase, RequestReport, Snapshot, Stats};
 use crate::watch::Watch;
 use decisions::Decision;
 pub(crate) use decisions::{DecisionSubmission, Role};
+use tree::TreeLayout;
 
 /// The variable of the environment that names a file while which the
 /// conductor holds every step between its dispatch and its collection, as a
@@ -149,6 +150,7 @@ mod progress;
 mod regression;
 mod room;
 mod step_record;
+mod tree;
 mod worth;
 
 /// How long the conductor sleeps on its channel when requests wait and none
@@ -286,6 +288,10 @@ pub(crate) struct Submission {
     /// is refused as overloaded, or is refused itself.
     pub displace: bool,
     pub sink: EventSink,
+    /// The LoRA scales each row of the request applies, in the adapters' order.
+    pub lora: Vec<f32>,
+    /// The chain-key words of that LoRA configuration.
+    pub lora_key: Vec<u64>,
     /// What the request is for: a client's, or a part of a decision.
     pub role: Role,
 }
@@ -404,6 +410,10 @@ struct Active {
     priority: i32,
     /// Whether the request was counted as one that had to wait.
     counted_waiting: bool,
+    /// The LoRA scales of the request, and the words that name its configuration in the
+    /// prefix cache's chain.
+    lora: Vec<f32>,
+    lora_key: Vec<u64>,
     /// Drafts for the coming step; cut to the rows the plan grants. When one
     /// of the model's drafters makes them (`own`, its place in the model's
     /// list), placeholders until it has run (the step that only drafts), and
@@ -411,6 +421,12 @@ struct Active {
     /// it gave each (`model_probs`; empty from a drafter that does not say).
     draft: Vec<u32>,
     model_drafter: Option<usize>,
+    /// The links the step that only drafts asked of the model drafter,
+    /// before the window was granted room to verify a tree beyond them.
+    draft_links: Option<u32>,
+    /// The most drafts the coming step's window may ask for, from the
+    /// request, context and checkpoint bounds.
+    draft_cap: u32,
     model_probs: Vec<f32>,
     /// What the n-gram drafter proposes for the coming step, with the chance of each
     /// token (the n-gram drafter still learns from what turns out to be right when
@@ -419,11 +435,20 @@ struct Active {
     /// taken (`model_chances`).
     ngram: Vec<u32>,
     ngram_chances: Vec<f64>,
+    /// The n-gram drafter's best-first tree offer for the coming step, its
+    /// path chances and parents, and the tree selected for verification.
+    ngram_tree: Vec<crate::DraftTreeNode>,
+    ngram_tree_chances: Vec<f64>,
+    ngram_tree_parents: Vec<i32>,
     offered: Vec<Vec<f64>>,
     model_chances: Vec<f64>,
     /// For a window that takes the model's own drafts: the reach its chain
     /// needs for each link ([`ares_sched::need`]).
     model_needs: Vec<f32>,
+    /// The selected nodes of a model drafter's best-first tree for the round,
+    /// and the leaf path segments written into the record for it.
+    tree_nodes: Vec<crate::DraftTreeNode>,
+    tree_layout: Option<TreeLayout>,
     /// Bytes of generated text that are not whole characters yet.
     pending: Vec<u8>,
     /// Text produced this step, not yet delivered.
@@ -801,6 +826,10 @@ pub(crate) struct Conductor {
     stage_rows: u32,
     image_runs: Vec<ImageRun>,
     staged: Vec<(Arc<ImageRows>, u32, u32)>,
+    /// The LoRA adapters the model has.
+    lora: Option<LoraModel>,
+    /// The per-row LoRA scales written into the step record being built.
+    lora_rows: Vec<f32>,
     /// Who runs, who waits and who gives way.
     admission: Admission,
     /// The running requests, by their slot on the devices.
@@ -916,11 +945,17 @@ pub(crate) struct Conductor {
 }
 
 impl Conductor {
+    /// The number of LoRA adapters the model has.
+    pub(crate) fn lora_count(&self) -> u32 {
+        self.lora.as_ref().map_or(0, |l| l.files.len() as u32)
+    }
+
     pub(crate) fn new(
         model: Arc<dyn Model>,
         config: RuntimeConfig,
         mut exec: Box<dyn Executor>,
         rx: Receiver<Command>,
+        lora: Option<LoraModel>,
     ) -> Self {
         let asks = exec.asks();
         let max_rows = match config.max_rows {
@@ -947,6 +982,8 @@ impl Conductor {
             vision.map_or(0, |v| (exec.image_stage().len() / v.width.max(1) as usize) as u32);
         Self {
             vision,
+            lora,
+            lora_rows: Vec::new(),
             images: ImageStore::new(config.image_rows),
             pass: None,
             unit_ms_per_row: None,
@@ -986,6 +1023,7 @@ impl Conductor {
                 scores: Vec::new(),
                 drafts: Vec::with_capacity(max_rows as usize),
                 draft_probs: Vec::with_capacity(max_rows as usize),
+                draft_tree: Vec::with_capacity(max_rows as usize),
                 draft_ms: 0.0,
                 inexact: Vec::new(),
                 devices: Vec::with_capacity(exec.devices()),
@@ -1458,12 +1496,65 @@ impl Conductor {
     /// rows, the checkpoints there are taken and the step goes on).
     fn parts_of(&mut self, planned: &Plan) {
         let mut stage_room = self.stage_rows;
+        // The branch state slots the step's trees share: each tree is fitted against what the
+        // trees before it in the step left, so that together they never need more than the
+        // model has (a model that caps its slots, as the 8-bit slot numbers of the step words
+        // do, has fewer than the rows of a bushy forest could need).
+        let mut slots_left = self.model.tree_branch_slots();
+        // A tree window the plan granted fewer rows than its layout needs, or that needs more
+        // branch slots than the trees before it left, is cut to the largest tree that fits
+        // those rows and slots, and a model-drafted window's links are clipped to the rows the
+        // plan granted.
+        for part in &planned.parts {
+            if !matches!(part.kind, PartKind::Window) {
+                continue;
+            }
+            let Some(a) = self.slots[part.seq.0 as usize].as_mut() else { continue };
+            if a.tree_layout
+                .as_ref()
+                .is_some_and(|layout| layout.total_rows > part.rows || layout.slots > slots_left)
+            {
+                if let Some((layout, fit)) = TreeLayout::fit(&a.tree_nodes, part.rows, slots_left) {
+                    a.tree_nodes.truncate(fit);
+                    a.tree_layout = Some(layout);
+                } else {
+                    a.tree_nodes.clear();
+                    a.tree_layout = None;
+                }
+            }
+            if let Some(layout) = &a.tree_layout {
+                slots_left -= layout.slots;
+            }
+            if a.model_drafter.is_some() {
+                let cap = part.rows.saturating_sub(1);
+                if a.draft_links.is_none_or(|links| links > cap) {
+                    if cap == 0 {
+                        a.model_drafter = None;
+                        a.draft_links = None;
+                        a.draft.clear();
+                        a.model_probs.clear();
+                        a.model_chances.clear();
+                        a.model_needs.clear();
+                    } else {
+                        a.draft_links = Some(cap);
+                        a.draft.truncate(cap as usize);
+                        a.model_chances.truncate(cap as usize);
+                        a.model_needs.truncate(cap as usize);
+                    }
+                }
+            }
+        }
         for part in &planned.parts {
             let Some(a) = &self.slots[part.seq.0 as usize] else { continue };
+            let rows = if matches!(part.kind, PartKind::Window) {
+                a.tree_layout.as_ref().map_or(part.rows, |layout| layout.total_rows)
+            } else {
+                part.rows
+            };
             let mut step = StepPart {
                 slot: part.seq.0,
                 seq: a.seq,
-                rows: part.rows,
+                rows,
                 kind: part.kind,
                 from: a.state_pos(),
                 replay: false,
@@ -1553,6 +1644,11 @@ impl Conductor {
             if outcome.cut.contains(&part.seq) {
                 self.stats.counters.draft_rows_cut += u64::from(part.rows - 1);
                 part.rows = 1;
+                a.tree_nodes.clear();
+                a.tree_layout = None;
+                a.draft.clear();
+                a.model_drafter = None;
+                a.draft_links = None;
             }
             let writes = if part.replay { 0 } else { u64::from(part.rows) };
             let mut grown = a.cells.append(&mut self.pool, writes);

@@ -237,6 +237,8 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     layer: usize,
     /// The store's layer.
     at: usize,
+    /// The first row of the pass's rows that this Misses covers and its rows (0 for a step).
+    first: u32,
     rows: u32,
     /// The board that has the layer's picks: the part's own, or the mixer's for a worker,
     /// which does not route. `relay` says the first round waits for them. In a pass, the
@@ -301,12 +303,14 @@ impl<B: MixtureGpu> Misses<B> {
         source: Option<Arc<Board<B>>>,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
-        Self::begin_with(part, env, feed, index, layer, source, None, owned)
+        let rows = env.record.dims().n_rows;
+        Self::begin_with(part, env, feed, index, layer, 0, rows, source, None, owned)
     }
 
-    /// [`Misses::begin`] for a layer of a pass: the picks of all its rows reach the host in
-    /// `span` (`env` is the step of all the rows), from this part's router or, with `relay`,
-    /// from the part that routes, whose picks the first round waits for.
+    /// [`Misses::begin`] for a layer of a pass: the picks of the group's rows (`first` in the
+    /// pass, `rows` of them) reach the host in `span` (`env` is the step of all the pass's
+    /// rows), from this part's router or, with `relay`, from the part that routes, whose picks
+    /// the first round waits for.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_pass(
         part: &mut Part<B>,
@@ -314,12 +318,14 @@ impl<B: MixtureGpu> Misses<B> {
         feed: &Feed<B>,
         index: usize,
         layer: usize,
+        first: u32,
+        rows: u32,
         span: Arc<SpanPicks<B>>,
         relay: bool,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
         let board = relay.then(|| part.board());
-        Self::begin_with(part, env, feed, index, layer, board, Some(span), owned)
+        Self::begin_with(part, env, feed, index, layer, first, rows, board, Some(span), owned)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,6 +335,8 @@ impl<B: MixtureGpu> Misses<B> {
         feed: &Feed<B>,
         index: usize,
         layer: usize,
+        first: u32,
+        rows: u32,
         source: Option<Arc<Board<B>>>,
         span: Option<Arc<SpanPicks<B>>>,
         owned: &dyn Fn(u32) -> bool,
@@ -355,7 +363,8 @@ impl<B: MixtureGpu> Misses<B> {
             part: index,
             layer,
             at,
-            rows: env.record.dims().n_rows,
+            first,
+            rows,
             stage: Stage::Record,
             since: Instant::now(),
             resident,
@@ -371,6 +380,11 @@ impl<B: MixtureGpu> Misses<B> {
             cpu_sums: None,
             rounds_ended: None,
         })
+    }
+
+    /// What the layer found and waited for so far.
+    pub(super) fn stats(&self) -> WideStats {
+        self.stats
     }
 
     /// Takes the next step of the layer that does not wait: reads the record when it has
@@ -624,7 +638,7 @@ impl<B: MixtureGpu> Misses<B> {
         for (p, id) in ids.as_chunks::<4>().0.iter().enumerate() {
             let expert = u32::from_le_bytes(*id);
             let Some((_, largest)) = beyond.iter().find(|(b, _)| *b == expert) else { continue };
-            let row = (p / top_k) as u32;
+            let row = self.first + (p / top_k) as u32;
             let message = beyond_message(expert, layer, *largest);
             match env.segments.iter().find(|s| (s.row0..s.row0 + s.n_rows).contains(&row)) {
                 Some(segment) => feed.fault(SequenceFault::new(segment.slot, message)),

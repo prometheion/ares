@@ -923,8 +923,8 @@ mod tests {
 
     /// The tools of a request, the calls of an assistant message and their
     /// results come out of the chat template of a model file, when one is
-    /// named: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B` or
-    /// `ARES_TEST_FLASH_NEXT`. Reading the metadata of a file needs no GPU.
+    /// named: `ARES_TEST_QWEN38_27B`, `ARES_TEST_FLASH_NEXT` or
+    /// `ARES_TEST_QWEN4_35B`. Reading the metadata of a file needs no GPU.
     #[test]
     fn tools_calls_and_results_reach_the_template_of_a_model_file() {
         let schema = Json::object([
@@ -957,12 +957,7 @@ mod tests {
             variables: Vec::new(),
             continue_final: false,
         };
-        for variable in MODEL_FILES {
-            let Some(path) = std::env::var_os(variable) else {
-                eprintln!("skipped: set {variable} to a model file");
-                continue;
-            };
-            let tokenizer = Tokenizer::from_gguf(&ares_gguf::Gguf::open(path).unwrap()).unwrap();
+        for (variable, tokenizer) in model_tokenizers() {
             let chat = ChatOptions::default();
             let format = chat_format(&tokenizer, &chat).tools.expect("a format for calls");
             assert_eq!(format.trigger(), "<tool_call>", "{variable}");
@@ -983,19 +978,16 @@ mod tests {
         }
     }
 
-    /// The variables that name model files: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B),
-    /// `ARES_TEST_QWEN38_27B`, `ARES_TEST_FLASH_NEXT`, `ARES_TEST_QWEN4_35B`.
-    const MODEL_FILES: [&str; 4] = [
-        "ARES_TEST_QWEN35_0_8B",
-        "ARES_TEST_QWEN38_27B",
-        "ARES_TEST_FLASH_NEXT",
-        "ARES_TEST_QWEN4_35B",
-    ];
+    /// The variables that name model files: `ARES_TEST_QWEN38_27B`,
+    /// `ARES_TEST_FLASH_NEXT`, `ARES_TEST_QWEN4_35B`.
+    const MODEL_FILES: [&str; 3] =
+        ["ARES_TEST_QWEN38_27B", "ARES_TEST_FLASH_NEXT", "ARES_TEST_QWEN4_35B"];
 
     /// The tokenizers of the model files the tests name ([`MODEL_FILES`]), with the name of
-    /// the variable. Reading the metadata of a file needs no GPU.
+    /// the variable, and always the synthetic byte-level `qwen35` file with Qwen3.5's
+    /// template. Reading the metadata of a file needs no GPU.
     fn model_tokenizers() -> Vec<(&'static str, Tokenizer)> {
-        let mut found = Vec::new();
+        let mut found = vec![("synthetic qwen35", synthetic_qwen35_tokenizer())];
         for variable in MODEL_FILES {
             match std::env::var_os(variable) {
                 Some(path) => found.push((
@@ -1006,6 +998,14 @@ mod tests {
             }
         }
         found
+    }
+
+    /// The tokenizer of a fresh synthetic byte-level `qwen35` file with
+    /// Qwen3.5's chat template; the file is removed after it has been read.
+    fn synthetic_qwen35_tokenizer() -> Tokenizer {
+        let file =
+            ares_testing::synthetic::qwen35_file(crate::qwen35::synthetic::Shape::byte_vocab());
+        Tokenizer::from_gguf(&ares_gguf::Gguf::open(&*file).unwrap()).unwrap()
     }
 
     fn rendered(tokenizer: &Tokenizer, chat: &ChatOptions, prompt: &Prompt) -> String {

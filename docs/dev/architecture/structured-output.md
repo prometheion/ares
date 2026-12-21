@@ -59,11 +59,11 @@ The answer starts at the token after the closing tag. The blank line the templat
 not allowed to the model. A closing tag that shares a token with the start of the answer is not
 checked against the rule for the rest of that token.
 
-`crates/server/tests/real_structured.rs` (the 0.8B): the thinking under a `response_format` is
-the thinking of the same request without one, character for character, and the answer obeys the
-schema. When the thinking ends is the model's business: greedy, the 0.8B thinks about that test's
-question in a loop with the rule and without, so the test biases the closing tag's token by the
-least step of a ladder with which the reply ends by itself (1 for the 0.8B).
+`crates/server/tests/real_structured.rs` (the synthetic small model, or a real model named by
+`ARES_TEST_API_MODEL`): the thinking under a `response_format` is the thinking of the same
+request without one, character for character, and the answer obeys the schema. When the thinking
+ends is the model's business: greedy, the model is given the closing tag's token with a bias, the
+least step of a ladder with which the reply ends by itself.
 
 ## The end of a reply that thinks
 
@@ -189,7 +189,7 @@ drafts: 20 of 27 and 37 of 37 n-gram drafts were accepted.
 
 ## Cost
 
-Host time on the 0.8B's vocabulary, one core
+Host time on the Qwen3.5 family's vocabulary, one core
 (`cargo run --release -p ares-grammar --example mask_cost`):
 
 | Work | Time |
@@ -208,7 +208,7 @@ built; it would hide a character grammar's 6.8 ms behind a large model's step. M
 are one lexeme (a quoted string) into regular expressions was tried and gave nothing for
 `json.gbnf`, whose string rule ends in optional white space.
 
-On the device the mask costs a pass ([Sampling](sampling.md#cost)). Through the server, the 0.8B
+On the device the mask costs a pass ([Sampling](sampling.md#cost)). Through the server, the synthetic model
 on the RTX 4070 wrote 400 tokens under a JSON schema at 412 tokens a second and 400 tokens of free
 text at 415 (`the_grammar_costs_what_the_mask_costs_per_step` in
 `crates/server/tests/real_structured.rs`, best of three).

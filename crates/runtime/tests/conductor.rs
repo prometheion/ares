@@ -982,7 +982,8 @@ fn generating_at(steps: &Steps, floor: f64, priority: i32) -> (Runtime, Handle) 
         e.with_row_cost(Duration::from_micros(3000), Duration::from_micros(30))
             .with_observer(observer)
     });
-    let sequence = GenerateRequest { priority, ..request("a sequence that goes on", None) };
+    let sequence =
+        GenerateRequest { lora: None, priority, ..request("a sequence that goes on", None) };
     let generating = start(&rt, sequence).unwrap();
     generating.wait_for_text(60);
     (rt, generating)
@@ -1058,7 +1059,11 @@ fn a_prompt_of_a_worse_priority_takes_less_beside_generation_of_a_better_one() {
         let steps: Steps = Arc::default();
         let (rt, generating) = generating_at(&steps, 20.0, generation);
         let before = steps.lock().unwrap().len();
-        let long = GenerateRequest { priority: prompt, ..request(&Rng(6).prompt(2400), Some(1)) };
+        let long = GenerateRequest {
+            lora: None,
+            priority: prompt,
+            ..request(&Rng(6).prompt(2400), Some(1))
+        };
         start(&rt, long).unwrap().finish();
         let after = steps.lock().unwrap().len();
         let ours: Vec<Seen> = steps.lock().unwrap()[before..after].to_vec();
@@ -1548,6 +1553,46 @@ fn the_calibration_finds_the_edge_of_a_launch_and_the_cost_of_a_link() {
     assert_eq!(chain.len(), 7, "{chain:?}");
     assert!(chain.iter().all(|(links, ms)| (ms / f64::from(*links) - 0.3).abs() < 1e-9));
     assert!(calibration.steps > 30 && calibration.seconds > 0.0, "{calibration:?}");
+}
+
+/// The steps that measure a price carry the adapters' starting scales on every row (finding 6
+/// of the review of #443): a probe without them would price the model without its deltas.
+#[test]
+fn the_steps_that_measure_carry_the_scales_of_the_adapters() {
+    let mut synthetic = SyntheticConfig::small(Split::Single, 1);
+    synthetic.context_length = 512;
+    synthetic.max_rows = 64;
+    let model = Arc::new(SyntheticModel::new(synthetic).unwrap().with_lora(&[1.0, 0.5]));
+    let measuring = Arc::new(AtomicBool::new(false));
+    // The rows of each step that ran, with the scales of its rows, row after row.
+    type Seen = Arc<Mutex<Vec<(u32, Vec<f32>)>>>;
+    let seen: Seen = Arc::default();
+    let rt = runtime_with(
+        &model,
+        RuntimeConfig { warm_up: false, warm_up_prices: false, ..config(true, 4096) },
+        |e| {
+            let (measuring, seen) = (measuring.clone(), seen.clone());
+            e.with_step_cost(launches).without_sleeping().with_observer(move |view| {
+                if measuring.load(Ordering::Relaxed) {
+                    let scales = (0..view.rows())
+                        .flat_map(|row| (0..2).map(move |a| (row, a)))
+                        .map(|(row, a)| view.lora_scale(row, a).unwrap_or(f32::NAN))
+                        .collect();
+                    seen.lock().unwrap().push((view.rows(), scales));
+                }
+            })
+        },
+    );
+    measuring.store(true, Ordering::Relaxed);
+    rt.measure_prices().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the measurement ran steps");
+    for (rows, scales) in seen.iter() {
+        assert_eq!(scales.len(), *rows as usize * 2, "{rows} rows");
+        for pair in scales.chunks(2) {
+            assert_eq!(pair, [1.0, 0.5], "a row of a probe of {rows} rows");
+        }
+    }
 }
 
 /// An engine whose owner measures the price of a step later (#70): the warm-up runs its first

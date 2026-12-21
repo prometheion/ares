@@ -16,6 +16,7 @@
 //! output projection, gathered here into matrices of their own.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
@@ -26,8 +27,9 @@ use ares_runtime::ModelError;
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::invalid;
+use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
-use crate::pipeline::weights::Arena;
+use crate::pipeline::weights::{Arena, LoraEmbed, LoraGroup, NO_LORA};
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{
     Layer, Matrix, Mixer, MtpWeights, Projection, RecurrentWeights, StreamMixer, Weights,
@@ -370,6 +372,7 @@ impl<'g> Layout<'g> {
                 at: self.floats(&moe.shared_gate_inp),
                 layout: WeightLayout::File,
                 range: WeightRange::of_largest(largest),
+                lora: NO_LORA,
             },
             gate: self.matrix(&moe.shared_gate),
             up: self.matrix(&moe.shared_up),
@@ -418,22 +421,28 @@ impl<'g> Layout<'g> {
     }
 }
 
-/// Bytes of what a part of `role` holds of layer `layer` in an arena.
+/// Bytes of what a part of `role` holds of layer `layer` in an arena, with the `lora` adapters'
+/// pairs of its matrices (and, in layer 0 of a part that is not a worker, the embedding's).
 pub(crate) fn layer_bytes(
     c: &Config,
     w: &Weights<'_>,
+    lora: Option<&Arc<LoraSet>>,
     layer: usize,
     role: Role,
     share: &LayerShare,
 ) -> Result<u64, ModelError> {
-    let mut layout = Layout::default();
+    let mut layout = Layout { arena: Arena::sizing(lora.cloned()) };
     layout.layer(c, layer, &w.layers[layer], role, share)?;
+    if layer == 0 && role != Role::Worker {
+        layout.arena.lora_embedding();
+    }
     Ok(layout.arena.len.next_multiple_of(ALIGN))
 }
 
-/// Bytes of the final mixer and the output head in an arena.
-pub(crate) fn head_bytes(w: &Weights<'_>) -> u64 {
-    let mut layout = Layout::default();
+/// Bytes of the final mixer and the output head in an arena, with the `lora` adapters' pairs of
+/// the head.
+pub(crate) fn head_bytes(w: &Weights<'_>, lora: Option<&Arc<LoraSet>>) -> u64 {
+    let mut layout = Layout { arena: Arena::sizing(lora.cloned()) };
     layout.head(w, None);
     layout.arena.len.next_multiple_of(ALIGN)
 }
@@ -464,6 +473,14 @@ pub(crate) struct DeviceWeights<B: MixtureGpu = Cuda> {
     /// the same device, which outlives this one.
     borrowed: DevicePtr,
     upload: Duration,
+    /// The LoRA entries of each matrix, indexed by `Mat::lora`.
+    pub lora_groups: Vec<LoraGroup>,
+    /// The embedding table's LoRA pairs.
+    pub lora_embed: Vec<LoraEmbed>,
+    /// Which `(adapter, tensor)` pairs this device bound.
+    pub lora_bound: Vec<(u32, String)>,
+    /// Number of adapters the model was loaded with.
+    pub lora_adapters: u32,
 }
 
 impl<B: MixtureGpu> DeviceWeights<B> {
@@ -508,14 +525,24 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         shares: &[LayerShare],
         head: bool,
         order: Option<&[u32]>,
+        lora: Option<Arc<LoraSet>>,
     ) -> Result<Self, ModelError> {
-        let mut layout = Layout { arena: Arena::with_ranges(Ranges::default()) };
+        let mut layout = Layout { arena: Arena::with_ranges(Ranges::default(), lora.clone()) };
         let on_device = shares
             .iter()
             .enumerate()
             .map(|(i, share)| layout.layer(c, first + i, &w.layers[first + i], role, share))
             .collect::<Result<Vec<_>, _>>()?;
         let head = head.then(|| layout.head(w, order));
+        // Only the part that gathers the embedding table from the host reads its LoRA pair.
+        let lora_embed = if first == 0 && role != Role::Worker {
+            layout.arena.lora_embedding()
+        } else {
+            Vec::new()
+        };
+        let lora_groups = std::mem::take(&mut layout.arena.lora_groups);
+        let lora_bound: Vec<(u32, String)> =
+            layout.arena.lora_bound.drain().map(|(adapter, name)| (adapter as u32, name)).collect();
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp dense weights", len)?;
         let arena = layout.allocate::<B>(device, len)?;
@@ -531,6 +558,10 @@ impl<B: MixtureGpu> DeviceWeights<B> {
             mtp_in: None,
             borrowed: DevicePtr::NULL,
             upload: started.elapsed(),
+            lora_groups,
+            lora_embed,
+            lora_bound,
+            lora_adapters: lora.as_ref().map_or(0, |l| l.len()),
         })
     }
 
@@ -544,11 +575,16 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         c: &Config,
         w: &MtpWeights<'_>,
         output: (Mat, DevicePtr),
+        lora: Option<Arc<LoraSet>>,
     ) -> Result<Self, ModelError> {
-        let mut layout = Layout { arena: Arena::with_ranges(Ranges::default()) };
+        let mut layout = Layout { arena: Arena::with_ranges(Ranges::default(), lora.clone()) };
         let layer = layout.layer(c, 0, &w.layer, Role::Whole, &LayerShare::whole(c, 0))?;
         let mixer = layout.mixer(&w.output_mixer);
         let mtp_in = layout.mtp_in(w)?;
+        let lora_embed = layout.arena.lora_embedding();
+        let lora_groups = std::mem::take(&mut layout.arena.lora_groups);
+        let lora_bound: Vec<(u32, String)> =
+            layout.arena.lora_bound.drain().map(|(adapter, name)| (adapter as u32, name)).collect();
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp MTP block weights", len)?;
         let arena = layout.allocate::<B>(device, len)?;
@@ -560,10 +596,14 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         Ok(Self {
             arena,
             layers: vec![layer],
-            head: Some(HeadW { mixer, output: Mat { at: BORROWED, ..output.0 } }),
+            head: Some(HeadW { mixer, output: Mat { at: BORROWED, lora: NO_LORA, ..output.0 } }),
             mtp_in: Some(mtp_in),
             borrowed: output.1,
             upload: started.elapsed(),
+            lora_groups,
+            lora_embed,
+            lora_bound,
+            lora_adapters: lora.as_ref().map_or(0, |l| l.len()),
         })
     }
 }

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use ares_api::{
     ChatFormat, DecisionRequest, DecisionSink, Engine, EngineError, EngineStats, EventSink,
-    GenerateRequest, Json, Labels, ModelCard, Prompt, RequestId, SINGLE_LABELS, ThinkingFormat,
+    GenerateRequest, Json, Labels, LoraAdapter, ModelCard, Prompt, RequestId, SINGLE_LABELS,
+    ThinkingFormat,
 };
 use ares_gpu::GpuDevice;
 
@@ -20,7 +21,7 @@ use crate::error::RuntimeError;
 use crate::exec::{ExecError, Executor};
 use crate::gpu::{GpuConfig, GpuExecutor};
 use crate::guard::Guard;
-use crate::model::{Backend, EncodedPrompt, Model};
+use crate::model::{Backend, EncodedPrompt, LoraModel, Model};
 use crate::sampling::TokenFilter;
 use crate::structured::Grammars;
 use crate::timing::Snapshot;
@@ -79,6 +80,9 @@ pub struct Runtime {
     /// The labels a decision reads its options by, found in the model's
     /// tokenizer at the first decision.
     labels: OnceLock<Result<Labels, String>>,
+    /// The model's LoRA adapters and their current global scales.
+    lora: Option<LoraModel>,
+    lora_scales: Arc<Mutex<Vec<f32>>>,
 }
 
 /// One request the engine holds; gives its place up when the sink that
@@ -162,7 +166,12 @@ impl Runtime {
             });
         }
         let asks = executor.asks();
-        let mut conductor = Conductor::new(model.clone(), config, executor, rx);
+        let lora = model.lora();
+        let lora_scales = Arc::new(Mutex::new(
+            lora.as_ref()
+                .map_or_else(Vec::new, |l| l.files.iter().map(|f| f.initial_scale).collect()),
+        ));
+        let mut conductor = Conductor::new(model.clone(), config, executor, rx, lora.clone());
         let failure = conductor.failure();
         let heartbeat = conductor.heartbeat();
         let published = conductor.published();
@@ -235,6 +244,8 @@ impl Runtime {
             slots,
             template: None,
             labels: OnceLock::new(),
+            lora,
+            lora_scales,
         })
     }
 
@@ -370,6 +381,11 @@ impl Runtime {
             None => Vec::new(),
         };
         let limits = request.sampling.loop_limits()?;
+        let lora = {
+            let global = self.lora_scales.lock().unwrap_or_else(|e| e.into_inner());
+            crate::lora::resolve(self.lora.as_ref(), &global, request.lora.as_deref())?
+        };
+        let lora_key = crate::lora::lora_key(self.lora.as_ref(), &lora);
         let model = self.model.clone();
         let filter: Option<Box<dyn TokenFilter>> = Some(Box::new(Guard::new(
             Arc::new(move |token, text: &mut Vec<u8>| model.piece(token, text)),
@@ -394,6 +410,8 @@ impl Runtime {
             displace,
             sink: events,
             role: Role::Request,
+            lora,
+            lora_key,
         });
         let sent = match self.commands.lock().expect("commands").as_ref() {
             Some(sender) => sender.send(Command::Submit(submission)).is_ok(),
@@ -468,6 +486,11 @@ impl Runtime {
                 limit: self.limit,
             });
         }
+        let lora = {
+            let global = self.lora_scales.lock().unwrap_or_else(|e| e.into_inner());
+            crate::lora::resolve(self.lora.as_ref(), &global, None)?
+        };
+        let lora_key = crate::lora::lora_key(self.lora.as_ref(), &lora);
         let submission = Box::new(DecisionSubmission {
             id: request.id,
             questions: request.questions,
@@ -476,6 +499,8 @@ impl Runtime {
             shared,
             priority: request.priority,
             sink: outcome,
+            lora,
+            lora_key,
         });
         let sent = match self.commands.lock().expect("commands").as_ref() {
             Some(sender) => sender.send(Command::Decide(submission)).is_ok(),
@@ -745,6 +770,52 @@ impl Engine for Runtime {
     fn end_thinking(&self, id: RequestId) -> Result<bool, EngineError> {
         self.ask(|reply| Command::EndThinking { id, reply })
             .ok_or_else(|| EngineError::Internal("the engine is not running".into()))
+    }
+
+    fn lora_adapters(&self) -> Vec<LoraAdapter> {
+        let Some(info) = &self.lora else { return Vec::new() };
+        let scales = self.lora_scales.lock().unwrap_or_else(|e| e.into_inner());
+        info.files
+            .iter()
+            .enumerate()
+            .map(|(id, file)| LoraAdapter {
+                id: id as u32,
+                path: file.path.clone(),
+                scale: scales.get(id).copied().unwrap_or(0.0),
+            })
+            .collect()
+    }
+
+    fn set_lora_adapters(&self, updates: &[(u32, f32)]) -> Result<Vec<LoraAdapter>, EngineError> {
+        let Some(info) = &self.lora else {
+            if updates.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err(EngineError::InvalidRequest(
+                "the model has no LoRA adapters loaded (start it with --lora)".into(),
+            ));
+        };
+        let mut scales = self.lora_scales.lock().unwrap_or_else(|e| e.into_inner());
+        // As llama.cpp's `construct_lora_list`, the update names every adapter that is to be
+        // applied: all of them start at zero and the named ones take their scales.
+        let mut changed = vec![0.0f32; scales.len()];
+        for &(id, scale) in updates {
+            let Some(slot) = changed.get_mut(id as usize) else {
+                return Err(EngineError::InvalidRequest(format!(
+                    "lora-adapters: adapter id {id} does not exist; the model has {} adapter(s)",
+                    info.files.len()
+                )));
+            };
+            if !scale.is_finite() {
+                return Err(EngineError::InvalidRequest(format!(
+                    "lora-adapters: adapter {id} has scale {scale}, which is not a finite number"
+                )));
+            }
+            *slot = scale;
+        }
+        *scales = changed;
+        drop(scales);
+        Ok(self.lora_adapters())
     }
 
     fn stats(&self) -> Option<EngineStats> {

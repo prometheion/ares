@@ -251,9 +251,11 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
 // for every (row, head) of `w` values (w a multiple of 32, at most 256):
 //   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (gate_kind 0) or sigmoid (1)
 // and y quantized for the output projection into `q` in the layout of
-// ares_quantize_act over all rows * heads * w values. One warp per item.
+// ares_quantize_act over all rows * heads * w values, and, when `f32_out` is
+// not null, y itself in f32 at `f32_out` (which may be `o`). One warp per item.
 ARES_KERNEL ares_gated_norm_quant(const float* o, const float* z, const float* weight, int8_t* q,
-                                  uint32_t items, uint32_t w, float eps, uint32_t gate_kind) {
+                                  uint32_t items, uint32_t w, float eps, uint32_t gate_kind,
+                                  float* f32_out) {
     const uint32_t lane = threadIdx.x & 31;
     const size_t item = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     // Whole warps stay in the shuffles; a warp past the end does nothing at all.
@@ -291,6 +293,9 @@ ARES_KERNEL ares_gated_norm_quant(const float* o, const float* z, const float* w
             }
         }
         ares_quant_chunk(y, c < chunks, item * chunks + c, q, n_values);
+        if (f32_out != nullptr && c < chunks) {
+            reinterpret_cast<float4*>(f32_out + item * w)[c] = y;
+        }
     }
 }
 

@@ -267,6 +267,9 @@ struct Sparse {
     row: u32,
     pos: u32,
     ranges: Vec<Range<u32>>,
+    /// Planned as a row alone (a draft tree's row).
+    alone: bool,
+    swap: Option<(u32, u32)>,
 }
 
 /// A piece: cells in entries of one kind, as ranges.
@@ -425,6 +428,36 @@ impl Planner {
             row,
             pos,
             ranges: ranges.to_vec(),
+            alone: false,
+            swap: None,
+        });
+    }
+
+    /// A row of a draft tree that must have the bits it has alone in a step,
+    /// with an optional swapped tile.
+    pub fn tree_row(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        let need = (pos + 1).div_ceil(ENTRY_CELLS) as usize;
+        assert!(
+            entries.len() >= need,
+            "the table has {} entries, {need} are needed",
+            entries.len()
+        );
+        self.sparse.push(Sparse {
+            table,
+            kinds: Self::kinds(entries),
+            row,
+            pos,
+            ranges: ranges.to_vec(),
+            alone: true,
+            swap,
         });
     }
 
@@ -684,13 +717,28 @@ impl Planner {
         }
         for s in &self.sparse {
             let cells: u64 = s.ranges.iter().map(|r| u64::from(r.end - r.start)).sum();
-            let pieces = Self::pieces_of_ranges(
-                &s.kinds,
-                &s.ranges,
-                pieces_for(cells),
-                self.cfg.min_piece_cells,
-            );
+            let pieces = if s.alone {
+                if s.ranges.len() == 1 && s.ranges[0].start == 0 {
+                    Self::pieces_of_entries(&s.kinds, 0..s.ranges[0].end, alone_pieces)
+                } else {
+                    Self::pieces_of_ranges(
+                        &s.kinds,
+                        &s.ranges,
+                        alone_pieces,
+                        self.cfg.min_piece_cells,
+                    )
+                }
+            } else {
+                Self::pieces_of_ranges(
+                    &s.kinds,
+                    &s.ranges,
+                    pieces_for(cells),
+                    self.cfg.min_piece_cells,
+                )
+            };
+            b.swap = s.swap;
             b.tile(s.table, s.row, 1, s.pos, pieces, false, 0);
+            b.swap = None;
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
         for (shape, mut items) in AttnShape::ALL.into_iter().zip(groups) {
@@ -1017,6 +1065,37 @@ mod tests {
             .collect();
         items.sort_by_key(|i| (i.0, i.1));
         items
+    }
+
+    #[test]
+    fn a_tree_row_is_cut_as_the_chain_row_alone() {
+        let geo = geometry();
+        let cfg = PlanConfig::new(84, 16);
+        // Entries exact at both ends, converted in between, and a row past
+        // an entry boundary so the cut has pieces on both kinds.
+        let entries: Vec<u32> = (0..40u32)
+            .map(|e| if e == 0 || e >= 37 { 500 + e } else { e | CONVERTED_BIT })
+            .collect();
+        let base = 300u32;
+        let n = 4u32;
+        // The chain, a window of four rows alone.
+        let mut chain = Planner::new(geo, cfg, n);
+        chain.window(0, &entries, 0, n, base, None);
+        let chain = chain.finish();
+        // The root row and a straight-line tree of the same four rows.
+        for r in 0..n {
+            let mut tree = Planner::new(geo, cfg, 1);
+            tree.tree_row(0, &entries, 0, base + r, std::slice::from_ref(&(0..base + r + 1)), None);
+            let tree = tree.finish();
+            let strip = |v: Vec<(u32, u32, u32, Vec<std::ops::Range<u32>>)>| {
+                v.into_iter().map(|(h, s, f, r)| (h, s, f & !ITEM_CAUSAL, r)).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                strip(seen(&tree, 0, base + r)),
+                strip(seen(&chain, r, base + r)),
+                "tree row {r} differs from its chain row"
+            );
+        }
     }
 
     #[test]

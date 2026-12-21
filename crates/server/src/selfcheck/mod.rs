@@ -5,19 +5,18 @@
 //! The check is a mode of the server, not a tool beside it: it loads the
 //! models with the server's own loader and asks them over the server's own
 //! routes on a port of this machine (the `serve` module), so that its numbers are what
-//! a client of `ares --model` gets. It sends nothing; the one thing it may fetch
-//! is the 0.8B of the correctness run, when it finds none (`found::small`).
+//! a client of `ares --model` gets. It sends nothing and fetches nothing.
 //!
 //! In order:
 //! 1. the machine ([`machine`]) and the drive of the models ([`drive`]), and
 //!    for each model by name what its quants would mean here and which one Ares
-//!    recommends ([`crate::recommend`]; nothing is fetched for it);
+//!    recommends ([`crate::recommend`]);
 //! 2. the models in the places the user names and in the models directory
 //!    ([`found`]);
 //! 3. the decode kernels on every device of both backends, against the CPU
 //!    ([`kernels`]);
-//! 4. the small model on every device and placement, against the CPU
-//!    reference ([`correct`]), fetched first where it is missing;
+//! 4. the synthetic `qwen35` model on every device and placement, against the
+//!    CPU reference ([`correct`]);
 //! 5. the scenarios of the mode on each model that is there ([`bench`](mod@bench)).
 
 pub mod bench;
@@ -92,8 +91,8 @@ pub struct Options {
     pub mode: Mode,
     /// Directories and files to find the models in.
     pub places: Vec<PathBuf>,
-    /// `--models-dir`: where models by name are kept, searched too, and where a missing 0.8B is
-    /// fetched to; the default one where it is not named.
+    /// `--models-dir`: where models by name are kept, searched too; the default one where it is
+    /// not named.
     pub models_dir: Option<PathBuf>,
     /// The JSON file to write; the summary goes beside it (`.md`).
     pub out: PathBuf,
@@ -153,7 +152,7 @@ pub struct Settings {
     pub vram: Option<String>,
     pub devices: Option<Vec<u32>>,
     pub places: Vec<String>,
-    /// The models directory, searched besides the places and where a missing 0.8B goes.
+    /// The models directory, searched besides the places.
     pub models_dir: Option<String>,
     /// The context each model is loaded with, tokens a decode writes, and
     /// runs of a scenario.
@@ -262,9 +261,8 @@ impl Progress<'_> {
     }
 }
 
-/// Runs the check and writes its files. Returns the report. `hub` is the one client there is, which
-/// fetches the 0.8B where none is found; without one nothing is fetched.
-pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report, String> {
+/// Runs the check and writes its files. Returns the report.
+pub async fn run(options: &Options) -> Result<Report, String> {
     let begun = Instant::now();
     let started = utc(SystemTime::now());
     let plan = options.mode.plan();
@@ -328,7 +326,7 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
     places.extend(models_dir.as_ref().map(|dir| dir.root().to_owned()).filter(|dir| dir.is_dir()));
     let looked: Vec<String> = places.iter().map(|place| place.display().to_string()).collect();
     say(&format!("looking in {} and below", looked.join(", ")));
-    let mut found = tokio::task::spawn_blocking(move || found::search(&places))
+    let found = tokio::task::spawn_blocking(move || found::search(&places))
         .await
         .map_err(|e| format!("the search for models failed: {e}"))?;
     progress.report.models = models_found(&found, &[]);
@@ -339,21 +337,15 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
 
     // After the recommendations: a model that is missing is pointed to the quant recommended here.
     progress.report.models = models_found(&found, &progress.report.recommendations);
-    // The 0.8B is fetched below where a device would run it and there is where to keep it.
-    let fetches =
-        hub.is_some() && models_dir.is_some() && runs_somewhere(options, &progress.report.machine);
     for model in &progress.report.models {
-        say(&found_line(model, fetches, &progress.report.recommendations));
+        say(&found_line(model, &progress.report.recommendations));
     }
 
     kernel_checks(options, &mut progress).await;
 
-    // The 0.8B, where it is missing and a device would run it.
-    let reference = ares_hub::table::reference();
-    let missing = small_step(options, &mut found, reference, models_dir, hub, &mut progress).await;
-    correctness(options, &found, missing, &mut progress).await;
+    correctness(options, &mut progress).await;
 
-    for role in [Role::Small, Role::Dense, Role::FlashNext, Role::Qwen4] {
+    for role in [Role::Dense, Role::FlashNext, Role::Qwen4] {
         let run = benchmark(options, &plan, &found, role, &mut progress).await;
         progress.report.benchmarks.push(run);
     }
@@ -367,54 +359,15 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
 }
 
 /// What the terminal says of a model after the search: its first file, or that it is missing.
-/// `fetches`: a missing 0.8B is fetched before the correctness run; `recommendations` say which quant
-/// of a model by name is the one to get.
-fn found_line(model: &ModelFound, fetches: bool, recommendations: &[Recommendation]) -> String {
+/// `recommendations` say which quant of a model by name is the one to get.
+fn found_line(model: &ModelFound, recommendations: &[Recommendation]) -> String {
     match model.files.first() {
         Some(file) => format!("{}: {}", model.name, file.path.display()),
-        None if model.role == Role::Small && fetches => format!(
-            "{}: not found; it is fetched into the models directory before the correctness run",
-            model.name
-        ),
         None => format!(
             "{}: not found; it is skipped ({})",
             model.name,
             found::how_to_get(model.role, recommendations)
         ),
-    }
-}
-
-/// The 0.8B where the search found none and a device of the correctness run would run it: `reference`
-/// fetched with `hub` into the models directory, where it is kept, and then one of `found` and of the
-/// report's models. Returns why the correctness run goes without it, where it is still missing.
-async fn small_step(
-    options: &Options,
-    found: &mut Found,
-    reference: &'static ares_hub::Single,
-    models_dir: Option<ares_hub::Dir>,
-    hub: Option<ares_hub::Hub>,
-    progress: &mut Progress<'_>,
-) -> Option<String> {
-    if !found.of(Role::Small).is_empty() || !runs_somewhere(options, &progress.report.machine) {
-        return None;
-    }
-    progress.at("the 0.8B: it is missing, and fetched into the models directory".into());
-    let fetched = tokio::task::spawn_blocking(move || {
-        found::small(&Found::default(), reference, models_dir.as_ref(), hub.as_ref())
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("the fetch of the 0.8B failed: {e}")));
-    match fetched {
-        Ok(path) => {
-            say(&format!("Qwen3.5 0.8B: fetched to {}", path.display()));
-            found.candidates.extend(found::search(&[path]).candidates);
-            progress.report.models = models_found(found, &progress.report.recommendations);
-            None
-        }
-        Err(why) => {
-            say(&why);
-            Some(why)
-        }
     }
 }
 
@@ -431,14 +384,6 @@ fn models_found(found: &Found, recommendations: &[Recommendation]) -> Vec<ModelF
             download: found::download(role, recommendations),
         })
         .collect()
-}
-
-/// Whether the correctness run has a device to load the 0.8B on: one of those `--devices` leaves
-/// that this build runs, of either backend.
-fn runs_somewhere(options: &Options, machine: &Machine) -> bool {
-    let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
-    machine.cuda.devices.iter().any(|d| wanted(d.ordinal) && d.refused.is_none())
-        || machine.vulkan.devices.iter().any(|d| d.cuda_ordinal.is_none_or(wanted))
 }
 
 /// Writes the JSON file and the summary beside it.
@@ -740,14 +685,63 @@ fn split_name(split: SplitKind) -> &'static str {
     }
 }
 
-/// The correctness run, each placement written into the report as it ends. `missing` is why there is
-/// no 0.8B, where it was looked for and could not be fetched.
-async fn correctness(
-    options: &Options,
-    found: &Found,
-    missing: Option<String>,
-    progress: &mut Progress<'_>,
-) {
+/// The synthetic `qwen35` file of the correctness run and the directory that
+/// holds it; the directory is removed when the guard is dropped, also when a
+/// panic leaves the run.
+struct CorrectnessModel {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for CorrectnessModel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A synthetic `qwen35` file for the correctness run, written into a fresh
+/// directory of its own in the temporary directory. The directory is made by
+/// `create_dir` under a nonce, never by `create_dir_all`, so an existing entry
+/// (such as a symbolic link) is not taken over.
+fn synthetic_correctness_model() -> Result<CorrectnessModel, String> {
+    let mut unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut dir = None;
+    for _ in 0..16 {
+        let candidate =
+            std::env::temp_dir().join(format!("ares-self-check-{}-{unique}", std::process::id()));
+        unique = unique.wrapping_add(1);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                dir = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("cannot make {}: {error}", candidate.display()));
+            }
+        }
+    }
+    let dir = dir.ok_or_else(|| "cannot make a temporary directory for the model".to_owned())?;
+    let path = dir.join("synthetic-qwen35.gguf");
+    let shape = ares_model::qwen35::synthetic::Shape::served();
+    let bytes = ares_model::qwen35::synthetic::Synthetic::new(shape).bytes();
+    if let Err(error) = std::fs::write(&path, bytes) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    Ok(CorrectnessModel { dir, path })
+}
+
+/// The correctness run, each placement written into the report as it ends.
+async fn correctness(options: &Options, progress: &mut Progress<'_>) {
     let machine = &progress.report.machine;
     let mut checks = Vec::new();
     let skipped = |backend, devices: Vec<u32>, reason: String| Check {
@@ -776,30 +770,32 @@ async fn correctness(
             None => vulkan.push(ordinal),
         }
     }
-    let Some(small) = found.of(Role::Small).first().map(|c| c.path.clone()) else {
-        let why = missing.unwrap_or_else(|| {
-            format!(
-                "the 0.8B is missing: download {} from {}",
-                Role::Small.known()[0],
-                Role::Small.source()
-            )
-        });
-        if !runnable.is_empty() || vulkan.is_empty() {
-            checks.push(skipped("cuda", runnable, why.clone()));
-        }
-        if !vulkan.is_empty() {
-            checks.push(skipped("vulkan", vulkan, why));
-        }
+    let planned = placements(&runnable, &vulkan);
+    if planned.is_empty() {
         progress.report.correctness = checks;
         return;
+    }
+    let small = match synthetic_correctness_model() {
+        Ok(model) => model,
+        Err(why) => {
+            if !runnable.is_empty() || vulkan.is_empty() {
+                checks.push(skipped("cuda", runnable, why.clone()));
+            }
+            if !vulkan.is_empty() {
+                checks.push(skipped("vulkan", vulkan, why));
+            }
+            progress.report.correctness = checks;
+            return;
+        }
     };
     progress.report.correctness = checks;
+    say(&format!("the synthetic qwen35 correctness model is {}", small.path.display()));
 
     // Every placement answers first; the reference reads the answers after,
     // when no model holds the devices.
     let mut answered = Vec::new();
-    for (backend, devices, split) in placements(&runnable, &vulkan) {
-        let mut model = model_options(&small, options, 4096);
+    for (backend, devices, split) in planned {
+        let mut model = model_options(&small.path, options, 4096);
         model.load.devices = Some(devices.clone());
         model.load.split = Some(split);
         model.load.drafters = Some(Vec::new());
@@ -815,7 +811,7 @@ async fn correctness(
         };
         on_backend(&mut model, backend);
         progress.at(format!(
-            "correctness: the 0.8B on {backend} devices {devices:?}, {} placement",
+            "correctness: the small model on {backend} devices {devices:?}, {} placement",
             split_name(split)
         ));
         match serve::serve(model).await {
@@ -845,7 +841,7 @@ async fn correctness(
             Some((_, rows)) => rows.clone(),
             None => {
                 progress.at("correctness: the CPU reference reads the answer".into());
-                let (path, given) = (small.clone(), reply.clone());
+                let (path, given) = (small.path.clone(), reply.clone());
                 let rows = tokio::task::spawn_blocking(move || correct::reference(&path, &given))
                     .await
                     .unwrap_or_else(|e| Err(format!("the reference failed: {e}")));
@@ -1112,22 +1108,59 @@ mod tests {
         // Not asked (the recommendations are not there yet): still by name.
         let asked = found::how_to_get(Role::FlashNext, &recommendations);
         assert!(asked.contains("--model qwen3.8-flash-next"), "{asked}");
-        // The 0.8B and the MTP block are no models by name: their files, as before.
-        let small = found::how_to_get(Role::Small, &recommendations);
-        assert!(small.starts_with("download Qwen3.5-0.8B-Q4_K_M.gguf from "), "{small}");
+        // The MTP block is no model by name: its file, as before.
+        let drafter = found::how_to_get(Role::FlashNextDrafter, &recommendations);
+        assert!(
+            drafter.starts_with("download mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf from "),
+            "{drafter}"
+        );
 
         // The report's file to take is the recommended quant's first file.
         let file = found::download(Role::Dense, &recommendations).unwrap();
         let named = ares_hub::table::named("qwen3.8-27b").unwrap();
         assert_eq!(file, named.quant("UD-IQ3_XXS").unwrap().files[0].path);
         assert_eq!(found::download(Role::Qwen4, &recommendations), None);
-        assert_eq!(found::download(Role::Small, &[]), Some("Qwen3.5-0.8B-Q4_K_M.gguf"));
+        assert_eq!(
+            found::download(Role::FlashNextDrafter, &[]),
+            Some("mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf")
+        );
 
         // The line of the terminal and the reason of the benchmark say it.
         let models = models_found(&Found::default(), &recommendations);
         let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
-        assert!(found_line(dense, false, &recommendations).contains("--quant UD-IQ3_XXS"));
+        assert!(found_line(dense, &recommendations).contains("--quant UD-IQ3_XXS"));
         assert_eq!(dense.download, Some(file));
+    }
+
+    /// #138: on a machine with a Vulkan device and no CUDA, the correctness
+    /// row names the Vulkan device, not `cuda []`.
+    #[tokio::test]
+    async fn a_vulkan_only_machine_names_the_vulkan_device() {
+        let dir = crate::load::hub_server::scratch("selfcheck-vulkan-only");
+        let out = dir.join("report.json");
+        let options = Options {
+            mode: Mode::Quick,
+            places: Vec::new(),
+            models_dir: None,
+            out: out.clone(),
+            ram: None,
+            vram: None,
+            devices: None,
+        };
+        let mut report = blank_report();
+        let mut device = vulkan_device(0, "discrete");
+        device.unusable = Some("it implements Vulkan 1.1".into());
+        report.machine.vulkan.devices = vec![device];
+        let mut progress = Progress { out: &out, begun: Instant::now(), report };
+        correctness(&options, &mut progress).await;
+        let [check] = progress.report.correctness.as_slice() else {
+            panic!("{:?}", progress.report.correctness)
+        };
+        assert_eq!((check.backend, check.devices.as_slice()), ("vulkan", &[0][..]));
+        assert_eq!(check.names, ["GPU 0"]);
+        let summary = report::summary(&progress.report);
+        assert!(summary.contains("| vulkan [0] (GPU 0) single | skipped: "), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #129: a device the server would not serve on (an integrated GPU beside a discrete one) is
@@ -1312,7 +1345,7 @@ mod tests {
     #[test]
     fn the_drive_of_a_place_is_its_directory_made_absolute() {
         let candidate = |path: &str, bytes| Candidate {
-            role: Role::Small,
+            role: Role::Dense,
             path: PathBuf::from(path),
             bytes,
             file_type: None,
@@ -1330,209 +1363,5 @@ mod tests {
         // A place that is not there keeps its name, and has no file to read.
         let (dir, file) = drive_place(Path::new("/no/such/dir/m.gguf"), &[]);
         assert_eq!((dir, file), (PathBuf::from("/no/such/dir"), None));
-    }
-
-    /// The fetch of a missing 0.8B as `run` does it, against the local test server.
-    mod small_step {
-        use ares_gguf::GgufBuilder;
-        use ares_hub::{Dir, Hub, Single};
-
-        use super::super::*;
-        use super::blank_report;
-        use crate::load::hub_server::{SOURCE, Server, file_of, pace, scratch};
-
-        fn card(ordinal: u32) -> machine::CudaDevice {
-            machine::CudaDevice {
-                ordinal,
-                name: "a card".into(),
-                compute_capability: "8.9".into(),
-                class: "Ada",
-                runs: true,
-                refused: None,
-                vram_bytes: 12 << 30,
-                multiprocessors: 40,
-                memory_bus_bits: 192,
-                memory_clock_mhz: 10_500,
-                l2_cache_bytes: 32 << 20,
-                pci: "0000:01:00.0".into(),
-                pcie: None,
-                display: None,
-                others_bytes: None,
-            }
-        }
-
-        struct World {
-            server: Server,
-            reference: &'static Single,
-            dir: Dir,
-            hub: Hub,
-            here: PathBuf,
-        }
-
-        /// A local hub that serves a 0.8B the search knows by its metadata.
-        fn world(name: &str) -> World {
-            let here = scratch(name);
-            let made = here.join("made.gguf");
-            GgufBuilder::new()
-                .str("general.architecture", "qwen35")
-                .u32("qwen35.block_count", 24)
-                .u32("qwen35.embedding_length", 1024)
-                .tensor_f32("x", &[4], &[0.0; 4])
-                .write(&made)
-                .unwrap();
-            let data = std::fs::read(&made).unwrap();
-            std::fs::remove_file(&made).unwrap();
-            let file = file_of("Small-Q4_K_M.gguf", &data);
-            let server = Server::start();
-            server.add(&SOURCE, &file, &data);
-            let reference: &'static Single = Box::leak(Box::new(Single { source: SOURCE, file }));
-            let hub = Hub::at(&server.origin, pace());
-            World { server, reference, dir: Dir::new(here.join("models")), hub, here }
-        }
-
-        fn options(world: &World, devices: Option<Vec<u32>>) -> Options {
-            Options {
-                mode: Mode::Quick,
-                places: Vec::new(),
-                models_dir: Some(world.dir.root().to_owned()),
-                out: world.here.join("report.json"),
-                ram: None,
-                vram: None,
-                devices,
-            }
-        }
-
-        fn report(cards: u32) -> Report {
-            let mut report = blank_report();
-            report.machine.cuda.devices = (0..cards).map(card).collect();
-            report.models = models_found(&Found::default(), &[]);
-            report
-        }
-
-        #[tokio::test]
-        async fn a_missing_0_8b_is_fetched_and_becomes_one_of_the_models() {
-            let world = world("step-fetched");
-            let options = options(&world, None);
-            let mut progress =
-                Progress { out: &options.out, begun: Instant::now(), report: report(1) };
-            let mut found = Found::default();
-            let dir = Some(world.dir.clone());
-            let hub = Some(world.hub.clone());
-            let missing =
-                small_step(&options, &mut found, world.reference, dir, hub, &mut progress).await;
-            assert_eq!(missing, None);
-            let path = world.dir.path(&SOURCE, &world.reference.file);
-            assert_eq!(found.of(Role::Small)[0].path, path);
-            let small = progress.report.models.iter().find(|m| m.role == Role::Small).unwrap();
-            assert_eq!(small.files[0].path, path);
-            assert!(!world.server.requests().is_empty());
-            let _ = std::fs::remove_dir_all(&world.here);
-        }
-
-        #[tokio::test]
-        async fn without_the_network_the_correctness_run_is_skipped_with_the_reason() {
-            let world = world("step-offline");
-            world.server.leave();
-            let options = options(&world, None);
-            let mut progress =
-                Progress { out: &options.out, begun: Instant::now(), report: report(2) };
-            let mut found = Found::default();
-            let dir = Some(world.dir.clone());
-            let hub = Some(world.hub.clone());
-            let missing =
-                small_step(&options, &mut found, world.reference, dir, hub, &mut progress).await;
-            let why = missing.clone().unwrap();
-            assert!(why.starts_with("the 0.8B is missing and was not fetched: "), "{why}");
-            let place = world.dir.path(&SOURCE, &world.reference.file);
-            assert!(why.contains(&format!("place the file by hand as {}", place.display())));
-            assert!(found.of(Role::Small).is_empty());
-
-            correctness(&options, &found, missing, &mut progress).await;
-            let [check] = progress.report.correctness.as_slice() else {
-                panic!("{:?}", progress.report.correctness)
-            };
-            assert_eq!((check.status, check.devices.as_slice()), ("skipped", &[0, 1][..]));
-            assert_eq!(check.reason.as_deref(), Some(why.as_str()));
-            let _ = std::fs::remove_dir_all(&world.here);
-        }
-
-        /// #138 (and #129's report): on a machine with a Vulkan device and no CUDA, a missing
-        /// 0.8B is said of the Vulkan device, not of `cuda []`.
-        #[tokio::test]
-        async fn a_missing_0_8b_on_a_vulkan_machine_names_the_vulkan_device() {
-            let world = world("step-vulkan");
-            let options = options(&world, None);
-            let mut progress =
-                Progress { out: &options.out, begun: Instant::now(), report: report(0) };
-            progress.report.machine.vulkan.devices = vec![super::vulkan_device(0, "discrete")];
-            let why = "the 0.8B is missing".to_owned();
-            correctness(&options, &Found::default(), Some(why.clone()), &mut progress).await;
-            let [check] = progress.report.correctness.as_slice() else {
-                panic!("{:?}", progress.report.correctness)
-            };
-            assert_eq!((check.backend, check.devices.as_slice()), ("vulkan", &[0][..]));
-            assert_eq!(check.names, ["GPU 0"]);
-            let summary = report::summary(&progress.report);
-            assert!(summary.contains("| vulkan [0] (GPU 0) single | skipped: "), "{summary}");
-            assert_eq!((check.status, check.reason.as_deref()), ("skipped", Some(why.as_str())));
-            let _ = std::fs::remove_dir_all(&world.here);
-        }
-
-        #[tokio::test]
-        async fn nothing_is_fetched_where_a_0_8b_was_found_or_no_device_would_run_it() {
-            let world = world("step-none");
-            let dir = || Some(world.dir.clone());
-            let hub = || Some(world.hub.clone());
-            // No device; and the one device there is left out by --devices.
-            for (cards, devices) in [(0, None), (1, Some(vec![1]))] {
-                let options = options(&world, devices);
-                let mut progress =
-                    Progress { out: &options.out, begun: Instant::now(), report: report(cards) };
-                let mut found = Found::default();
-                let missing =
-                    small_step(&options, &mut found, world.reference, dir(), hub(), &mut progress)
-                        .await;
-                assert_eq!(missing, None);
-                assert!(found.candidates.is_empty());
-            }
-            // A 0.8B that was found.
-            let options = options(&world, None);
-            let mut progress =
-                Progress { out: &options.out, begun: Instant::now(), report: report(1) };
-            let candidate = Candidate {
-                role: Role::Small,
-                path: PathBuf::from("/m/small.gguf"),
-                bytes: 1,
-                file_type: None,
-                known: false,
-            };
-            let mut found = Found { candidates: vec![candidate], passed_over: Vec::new() };
-            let missing =
-                small_step(&options, &mut found, world.reference, dir(), hub(), &mut progress)
-                    .await;
-            assert_eq!(missing, None);
-            assert_eq!(found.candidates.len(), 1);
-            assert!(world.server.requests().is_empty(), "nothing is asked");
-            assert!(!world.dir.path(&SOURCE, &world.reference.file).exists());
-            let _ = std::fs::remove_dir_all(&world.here);
-        }
-
-        #[test]
-        fn a_0_8b_that_is_fetched_is_not_said_to_be_skipped() {
-            let models = models_found(&Found::default(), &[]);
-            let small = models.iter().find(|m| m.role == Role::Small).unwrap();
-            let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
-            assert_eq!(
-                found_line(small, true, &[]),
-                "Qwen3.5 0.8B: not found; it is fetched into the models directory before the \
-                 correctness run"
-            );
-            assert!(
-                found_line(small, false, &[]).starts_with("Qwen3.5 0.8B: not found; it is skipped")
-            );
-            assert!(
-                found_line(dense, true, &[]).starts_with("Qwen3.8 27B: not found; it is skipped")
-            );
-        }
     }
 }

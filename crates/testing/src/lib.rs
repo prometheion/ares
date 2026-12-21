@@ -1,11 +1,18 @@
-//! What the tests of both backends share, so that the CUDA and the Vulkan kernels are held to
-//! one standard: a generator with a fixed sequence ([`Rng`]), weight blocks of every type
-//! ([`blocks`]), and the CPU emulation of a weight product against which a kernel's result is
-//! measured ([`matvec`]). Nothing here opens a device; the tests' own `common` modules open
-//! their backend's and copy values to and from it.
+//! What the tests of the crates share, so that the CUDA and the Vulkan kernels
+//! are held to one standard and the synthetic model files need no higher
+//! crate: a generator with a fixed sequence ([`Rng`]), weight blocks of every
+//! type ([`blocks`]), the CPU emulation of a weight product against which a
+//! kernel's result is measured ([`matvec`]), the comparison of two runs of a
+//! request by their picks ([`picks`]), the synthetic `qwen35` file
+//! ([`synthetic`]) and temporary directories ([`temp`]). Nothing here opens a
+//! device; the tests' own `common` modules open their backend's and copy values
+//! to and from it.
 
 pub mod blocks;
 pub mod matvec;
+pub mod picks;
+pub mod synthetic;
+pub mod temp;
 
 /// A small generator with a fixed sequence (xorshift), so that failures reproduce.
 #[derive(Clone, Debug)]

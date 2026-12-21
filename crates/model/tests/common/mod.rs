@@ -19,11 +19,17 @@ pub mod gpu;
 pub mod helpers;
 pub mod model;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use ares_core::GgmlType;
-use ares_gguf::{Gguf, GgufBuilder};
+use ares_gguf::Gguf;
+use ares_model::qwen35::synthetic::Shape as SyntheticShape;
+use ares_testing::synthetic::qwen35_file;
+#[allow(unused_imports)]
+pub use ares_testing::temp::{ModelFile, TempDir};
 use ares_tokenizer::Tokenizer;
+
+#[allow(unused_imports)]
+pub use ares_model::qwen35::synthetic::{Shape as Spec, Synthetic as Synth, Tensor};
 
 /// The model file at `path` and its tokenizer, which a model is opened with.
 pub fn opened(path: impl AsRef<Path>) -> (Gguf, Tokenizer) {
@@ -32,352 +38,24 @@ pub fn opened(path: impl AsRef<Path>) -> (Gguf, Tokenizer) {
     (gguf, tokenizer)
 }
 
-/// The shape of a made-up model. Defaults give eight blocks (blocks 3 and 7 are
-/// attention), three value heads per key head and two query heads per
-/// key/value head, which is the grouping of the 27B model.
-#[derive(Clone, Debug)]
-pub struct Spec {
-    pub n_layer: usize,
-    pub n_embd: usize,
-    pub n_ff: usize,
-    pub n_vocab: usize,
-    pub n_ctx: usize,
-    pub n_head: usize,
-    pub n_head_kv: usize,
-    pub head_dim: usize,
-    pub rope_dim: usize,
-    pub sections: [u32; 4],
-    pub rope_base: f32,
-    pub eps: f32,
-    pub interval: usize,
-    pub conv_kernel: usize,
-    pub k_heads: usize,
-    pub v_heads: usize,
-    pub state: usize,
-    /// Adds the next-token-prediction block after the model's blocks.
-    pub nextn: bool,
-    /// Leaves out `output.weight`, so the head is `token_embd.weight`.
-    pub tied: bool,
-    /// How the matrices are stored: `F32` or `Q8_0`.
-    pub matrix_type: GgmlType,
-    pub seed: u64,
+/// A freshly written synthetic served `qwen35` file with `q4_K` matrices, the
+/// byte-level vocabulary and unbiased weights (`Shape::served`), removed when
+/// the guard is dropped.
+pub fn synthetic_qwen35_path() -> ModelFile {
+    qwen35_file(SyntheticShape::served())
 }
 
-impl Default for Spec {
-    fn default() -> Self {
-        Self {
-            n_layer: 8,
-            n_embd: 64,
-            n_ff: 96,
-            n_vocab: 128,
-            n_ctx: 512,
-            n_head: 4,
-            n_head_kv: 2,
-            head_dim: 32,
-            rope_dim: 16,
-            sections: [3, 3, 2, 0],
-            rope_base: 10_000_000.0,
-            eps: 1e-6,
-            interval: 4,
-            conv_kernel: 4,
-            k_heads: 2,
-            v_heads: 6,
-            state: 16,
-            nextn: false,
-            tied: false,
-            matrix_type: GgmlType::F32,
-            seed: 7,
-        }
-    }
+/// The served synthetic `qwen35` file with its next-token block in the file
+/// (`Shape::nextn = true`), removed when the guard is dropped.
+pub fn synthetic_qwen35_nextn_path() -> ModelFile {
+    let shape = SyntheticShape { nextn: true, ..SyntheticShape::served() };
+    qwen35_file(shape)
 }
 
-impl Spec {
-    pub fn is_attention(&self, layer: usize) -> bool {
-        (layer + 1).is_multiple_of(self.interval)
-    }
-    pub fn key_dim(&self) -> usize {
-        self.k_heads * self.state
-    }
-    pub fn value_dim(&self) -> usize {
-        self.v_heads * self.state
-    }
-    pub fn conv_dim(&self) -> usize {
-        2 * self.key_dim() + self.value_dim()
-    }
-}
-
-/// One tensor as generated: its GGUF dimensions and the values it holds when
-/// decoded.
-#[derive(Clone, Debug)]
-pub struct Tensor {
-    pub name: String,
-    pub dims: Vec<u64>,
-    pub values: Vec<f32>,
-    pub ty: GgmlType,
-}
-
-/// A generated model.
-#[derive(Clone, Debug)]
-pub struct Synth {
-    pub spec: Spec,
-    pub tensors: Vec<Tensor>,
-    /// The number of tokens the vocabulary lists, when it is not `n_vocab`.
-    pub listed_tokens: Option<usize>,
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn uniform(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.uniform().max(1e-300), self.uniform());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
-impl Synth {
-    pub fn new(spec: Spec) -> Self {
-        let mut rng = Rng(spec.seed);
-        let mut tensors = Vec::new();
-        let s = &spec;
-        let matrix = |rng: &mut Rng,
-                      tensors: &mut Vec<Tensor>,
-                      name: String,
-                      cols: usize,
-                      rows: usize,
-                      gain: f64| {
-            let sigma = gain / (cols as f64).sqrt();
-            let values: Vec<f32> =
-                (0..cols * rows).map(|_| (rng.normal() * sigma) as f32).collect();
-            let (ty, values) = if s.matrix_type == GgmlType::Q8_0 {
-                // Store as Q8_0 and keep what it decodes to.
-                let mut bytes =
-                    vec![0u8; GgmlType::Q8_0.bytes_for(values.len() as u64).unwrap() as usize];
-                ares_quant::quantize(GgmlType::Q8_0, &values, &mut bytes).unwrap();
-                let mut decoded = vec![0.0f32; values.len()];
-                ares_quant::dequantize(GgmlType::Q8_0, &bytes, &mut decoded).unwrap();
-                (GgmlType::Q8_0, decoded)
-            } else {
-                (GgmlType::F32, values)
-            };
-            tensors.push(Tensor { name, dims: vec![cols as u64, rows as u64], values, ty });
-        };
-        let vector = |rng: &mut Rng,
-                      tensors: &mut Vec<Tensor>,
-                      name: String,
-                      dims: Vec<u64>,
-                      f: &dyn Fn(&mut Rng) -> f64| {
-            let n: u64 = dims.iter().product();
-            let values: Vec<f32> = (0..n).map(|_| f(rng) as f32).collect();
-            tensors.push(Tensor { name, dims, values, ty: GgmlType::F32 });
-        };
-        let norm = |r: &mut Rng| 1.0 + 0.1 * r.normal();
-
-        matrix(&mut rng, &mut tensors, "token_embd.weight".into(), s.n_embd, s.n_vocab, 1.0);
-        vector(&mut rng, &mut tensors, "output_norm.weight".into(), vec![s.n_embd as u64], &norm);
-        if !s.tied {
-            matrix(&mut rng, &mut tensors, "output.weight".into(), s.n_embd, s.n_vocab, 1.0);
-        }
-        let blocks = s.n_layer + usize::from(s.nextn);
-        for l in 0..blocks {
-            let p = |what: &str| format!("blk.{l}.{what}");
-            let attention = l >= s.n_layer || s.is_attention(l);
-            vector(&mut rng, &mut tensors, p("attn_norm.weight"), vec![s.n_embd as u64], &norm);
-            vector(
-                &mut rng,
-                &mut tensors,
-                p("post_attention_norm.weight"),
-                vec![s.n_embd as u64],
-                &norm,
-            );
-            matrix(&mut rng, &mut tensors, p("ffn_gate.weight"), s.n_embd, s.n_ff, 1.0);
-            matrix(&mut rng, &mut tensors, p("ffn_up.weight"), s.n_embd, s.n_ff, 1.0);
-            matrix(&mut rng, &mut tensors, p("ffn_down.weight"), s.n_ff, s.n_embd, 1.0);
-            if attention {
-                let q = s.n_head * s.head_dim;
-                let kv = s.n_head_kv * s.head_dim;
-                matrix(&mut rng, &mut tensors, p("attn_q.weight"), s.n_embd, q * 2, 1.5);
-                matrix(&mut rng, &mut tensors, p("attn_k.weight"), s.n_embd, kv, 1.5);
-                matrix(&mut rng, &mut tensors, p("attn_v.weight"), s.n_embd, kv, 1.0);
-                matrix(&mut rng, &mut tensors, p("attn_output.weight"), q, s.n_embd, 1.0);
-                vector(
-                    &mut rng,
-                    &mut tensors,
-                    p("attn_q_norm.weight"),
-                    vec![s.head_dim as u64],
-                    &norm,
-                );
-                vector(
-                    &mut rng,
-                    &mut tensors,
-                    p("attn_k_norm.weight"),
-                    vec![s.head_dim as u64],
-                    &norm,
-                );
-            } else {
-                matrix(&mut rng, &mut tensors, p("attn_qkv.weight"), s.n_embd, s.conv_dim(), 1.0);
-                matrix(&mut rng, &mut tensors, p("attn_gate.weight"), s.n_embd, s.value_dim(), 1.0);
-                vector(
-                    &mut rng,
-                    &mut tensors,
-                    p("ssm_conv1d.weight"),
-                    vec![s.conv_kernel as u64, s.conv_dim() as u64],
-                    &|r| 0.5 * r.normal(),
-                );
-                vector(&mut rng, &mut tensors, p("ssm_dt.bias"), vec![s.v_heads as u64], &|r| {
-                    0.3 * r.normal()
-                });
-                vector(&mut rng, &mut tensors, p("ssm_a"), vec![s.v_heads as u64], &|r| {
-                    -(0.2 + 2.0 * r.uniform())
-                });
-                matrix(&mut rng, &mut tensors, p("ssm_beta.weight"), s.n_embd, s.v_heads, 1.0);
-                matrix(&mut rng, &mut tensors, p("ssm_alpha.weight"), s.n_embd, s.v_heads, 1.0);
-                vector(&mut rng, &mut tensors, p("ssm_norm.weight"), vec![s.state as u64], &norm);
-                matrix(&mut rng, &mut tensors, p("ssm_out.weight"), s.value_dim(), s.n_embd, 1.0);
-            }
-            if l >= s.n_layer {
-                matrix(
-                    &mut rng,
-                    &mut tensors,
-                    p("nextn.eh_proj.weight"),
-                    2 * s.n_embd,
-                    s.n_embd,
-                    1.0,
-                );
-                vector(
-                    &mut rng,
-                    &mut tensors,
-                    p("nextn.enorm.weight"),
-                    vec![s.n_embd as u64],
-                    &norm,
-                );
-                vector(
-                    &mut rng,
-                    &mut tensors,
-                    p("nextn.hnorm.weight"),
-                    vec![s.n_embd as u64],
-                    &norm,
-                );
-                vector(
-                    &mut rng,
-                    &mut tensors,
-                    p("nextn.shared_head_norm.weight"),
-                    vec![s.n_embd as u64],
-                    &norm,
-                );
-            }
-        }
-        Synth { spec, tensors, listed_tokens: None }
-    }
-
-    pub fn tensor(&self, name: &str) -> &Tensor {
-        self.tensors.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tensor {name}"))
-    }
-
-    /// The metadata as the real files have it (plus a vocabulary of the right
-    /// size, so that llama.cpp can load the file too), without the key `skip`.
-    pub fn metadata(&self, skip: Option<&str>) -> GgufBuilder {
-        enum Kv {
-            U(usize),
-            F(f32),
-            Sections([i32; 4]),
-        }
-        let s = &self.spec;
-        let mut keys = vec![
-            ("block_count", Kv::U(s.n_layer + usize::from(s.nextn))),
-            ("context_length", Kv::U(s.n_ctx)),
-            ("embedding_length", Kv::U(s.n_embd)),
-            ("feed_forward_length", Kv::U(s.n_ff)),
-            ("attention.head_count", Kv::U(s.n_head)),
-            ("attention.head_count_kv", Kv::U(s.n_head_kv)),
-            ("attention.key_length", Kv::U(s.head_dim)),
-            ("attention.value_length", Kv::U(s.head_dim)),
-            ("attention.layer_norm_rms_epsilon", Kv::F(s.eps)),
-            ("rope.dimension_count", Kv::U(s.rope_dim)),
-            ("rope.dimension_sections", Kv::Sections(s.sections.map(|n| n as i32))),
-            ("rope.freq_base", Kv::F(s.rope_base)),
-            ("ssm.conv_kernel", Kv::U(s.conv_kernel)),
-            ("ssm.state_size", Kv::U(s.state)),
-            ("ssm.group_count", Kv::U(s.k_heads)),
-            ("ssm.time_step_rank", Kv::U(s.v_heads)),
-            ("ssm.inner_size", Kv::U(s.value_dim())),
-            ("full_attention_interval", Kv::U(s.interval)),
-        ];
-        if s.nextn {
-            keys.push(("nextn_predict_layers", Kv::U(1)));
-        }
-        let mut b = GgufBuilder::new().str("general.architecture", "qwen35");
-        for (key, value) in keys {
-            if Some(key) == skip {
-                continue;
-            }
-            let full = format!("qwen35.{key}");
-            b = match value {
-                Kv::U(v) => b.u32(&full, v as u32),
-                Kv::F(v) => b.f32(&full, v),
-                Kv::Sections(v) => b.i32_array(&full, &v),
-            };
-        }
-        let listed = self.listed_tokens.unwrap_or(s.n_vocab);
-        let tokens: Vec<String> = (0..listed).map(|i| format!("t{i}")).collect();
-        b.str("tokenizer.ggml.model", "gpt2")
-            .str_array("tokenizer.ggml.tokens", &tokens)
-            .i32_array("tokenizer.ggml.token_type", &vec![1; listed])
-            .str_array::<&str>("tokenizer.ggml.merges", &[])
-    }
-
-    pub fn builder(&self) -> GgufBuilder {
-        let mut b = self.metadata(None);
-        for t in &self.tensors {
-            b = if t.ty == GgmlType::F32 {
-                b.tensor_f32(&t.name, &t.dims, &t.values)
-            } else {
-                let mut bytes = vec![0u8; t.ty.bytes_for(t.values.len() as u64).unwrap() as usize];
-                ares_quant::quantize(t.ty, &t.values, &mut bytes).unwrap();
-                b.tensor(&t.name, &t.dims, t.ty, bytes)
-            };
-        }
-        b
-    }
-}
-
-/// A fresh directory under the system temp dir, removed when dropped.
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn new(tag: &str) -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("ares-model-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-
-    pub fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// A deterministic prompt of `n` token ids for a synthetic `qwen35` model of
+/// `n_vocab` tokens.
+pub fn synthetic_prompt(n: usize, n_vocab: usize, seed: u64) -> Vec<u32> {
+    (0..n).map(|i| ((i * 37 + seed as usize * 11 + 5) % n_vocab) as u32).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -422,7 +100,7 @@ fn silu(x: f64) -> f64 {
 }
 
 pub fn naive(m: &Synth, tokens: &[u32]) -> Naive {
-    let s = &m.spec;
+    let s = &m.shape;
     let eps = f64::from(s.eps);
     let n = tokens.len();
     let embd = mat(m, "token_embd.weight");
@@ -468,7 +146,7 @@ pub fn naive(m: &Synth, tokens: &[u32]) -> Naive {
 }
 
 fn naive_recurrent(m: &Synth, l: usize, h: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let s = &m.spec;
+    let s = &m.shape;
     let p = |what: &str| format!("blk.{l}.{what}");
     let eps = f64::from(s.eps);
     let (qkv_w, z_w) = (mat(m, &p("attn_qkv.weight")), mat(m, &p("attn_gate.weight")));
@@ -549,7 +227,7 @@ fn naive_recurrent(m: &Synth, l: usize, h: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 
 fn naive_attention(m: &Synth, l: usize, h: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let s = &m.spec;
+    let s = &m.shape;
     let p = |what: &str| format!("blk.{l}.{what}");
     let eps = f64::from(s.eps);
     let (qw, kw, vw, ow) = (

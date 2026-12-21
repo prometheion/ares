@@ -20,25 +20,29 @@
 //!   as it would follow steps of those rows; the last micro-batch's residual is copied to
 //!   the part's own scratch, where the next step's start follows it, so the loan is free.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ares_gpu::{Segment, StepRecord};
+use ares_runtime::expert_store::{ExpertStore, SlotDevice};
 use ares_runtime::{Logits, ModelError, SequenceFault, StepContext};
 
 use super::super::feed::Feed;
 use super::super::flow::{Flow, Routing, Turn};
 use super::super::invalid;
-use super::super::misses::{Misses, SpanPicks};
+use super::super::misses::{Misses, SpanPicks, WideStats};
 use super::super::options::WorkerLag;
 use super::super::part::{
     MicroPlan, PASS_RING, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
     micro_batches_at,
 };
 use super::device::Qwen4ExpDevice;
+use super::hand_over::{Choice, PartLoad, choose, counts_for};
 use crate::blocks::rows;
 use crate::mixture::backend::prelude::*;
+use crate::mixture::options::HandOver;
 use ares_gpu::Cuda;
 
 /// The prompt rows a pass reads: its sequence's slot, its first position and its rows, and
@@ -68,7 +72,16 @@ pub(in super::super) struct PassLoan {
     /// Per device: the bytes of each piece lent (in the order of the store's pieces), and
     /// where the pass keeps its rows.
     held: Vec<Vec<u64>>,
+    /// Per device: the bytes of each piece that the loan holds for the scratch of
+    /// micro-batches wider than the parts' own, at the end of each piece's slots.
+    top: Vec<Vec<u64>>,
     at: Vec<PassAt>,
+    /// How the pass is handed from device to device, chosen when it took the loan, so that
+    /// every part reads it the same way (`hand_over.rs`): group by group (else whole).
+    grouped: bool,
+    /// The width of the pass's micro-batches, as the loan was laid out for it: the lent
+    /// width, or the own rows where the slots could not lend the scratch for the pass now.
+    width: u32,
     /// The pass has read its rows: the loan may serve the next pass or go back.
     done: bool,
 }
@@ -86,10 +99,16 @@ impl PassLoan {
     }
 
     /// The loan of a pass that is done serves the pass `key`, numbered `generation`, whose
-    /// rows lie at `at`.
-    fn lend_to(&mut self, key: &PassKey, at: Vec<PassAt>, generation: u64) {
+    /// rows lie where `placed` says (its loan holds `top` for the scratch of wider
+    /// micro-batches, and its micro-batches have the width it names) and which is handed over
+    /// in groups if `grouped`.
+    fn lend_to(&mut self, key: &PassKey, placed: PassPlaced, grouped: bool, generation: u64) {
+        let PassPlaced { at, top, width, .. } = placed;
         self.key = key.clone();
         self.at = at;
+        self.top = top;
+        self.width = width;
+        self.grouped = grouped;
         self.done = false;
         self.generation = generation;
     }
@@ -101,31 +120,154 @@ impl PassLoan {
     }
 }
 
+/// Where a pass keeps its rows on every part, the bytes of each piece of its loan, and what
+/// the loan holds for the scratch of micro-batches wider than the parts' own.
+struct PassPlaced {
+    at: Vec<PassAt>,
+    held: Vec<Vec<u64>>,
+    top: Vec<Vec<u64>>,
+    /// The width of the pass's micro-batches that the loan was laid out for.
+    width: u32,
+}
+
 /// The parcels a split by layers hands the residual over in (`Model::links`).
 pub(super) const PARCELS: usize = super::super::placement::PARCELS;
 
-/// The rows of a pass of `rows` rows on parts whose own scratch holds `own` rows: its
-/// micro-batches and the rows of each of its chunks.
-fn shape_of(rows: u32, own: u32, cuts: &[u32]) -> (Vec<(u32, u32)>, Vec<u32>) {
-    let micro = micro_batches_at(rows, own, cuts);
-    let chunks = chunks_of(&micro, chunk_rows(own))
-        .into_iter()
-        .map(|range| micro[range].iter().map(|(_, n)| n).sum())
-        .collect();
-    (micro, chunks)
+/// How many chunks of a pass a split by layers hands over at once, where it hands them over in
+/// groups. One chunk is handed to the next device as soon as this device has run its layers for
+/// it, so the next device computes it while this one goes on with the next chunk.
+const GROUP_CHUNKS: usize = 1;
+
+/// A range of a pass's chunks that one device hands to the next as one piece: the chunks,
+/// the micro-batches in them, and the rows of the pass they cover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PassGroup {
+    pub(super) chunks: Range<usize>,
+    pub(super) micro: Range<usize>,
+    pub(super) first: u32,
+    pub(super) rows: u32,
 }
 
-/// Whether a pass of `rows` rows on parts whose own scratch holds `own` rows keeps them in
-/// what each device can lend (`lendable`, per device the bytes of each piece), for parts that
-/// keep `sizes`, beside a copy of `far_slots` far slots of a layer where a part has them.
+/// The ranges of a pass's chunks (their `rows`) that form its groups: one group of all of them,
+/// unless the pass is `handed` over in groups of [`GROUP_CHUNKS`] chunks. A small last chunk
+/// (less than a quarter of the group before it) is merged into that group: a group of its own
+/// would bring nearly every expert of each layer again for its few rows, which costs more than
+/// the overlap with the group before gains.
+fn chunk_groups(rows: &[u32], handed: bool) -> Vec<Range<usize>> {
+    let stride = if handed { GROUP_CHUNKS.max(1) } else { rows.len().max(1) };
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    while start < rows.len() {
+        let end = (start + stride).min(rows.len());
+        groups.push(start..end);
+        start = end;
+    }
+    if handed && groups.len() >= 2 {
+        let sum =
+            |group: &Range<usize>| rows[group.clone()].iter().map(|r| u64::from(*r)).sum::<u64>();
+        let last = groups.len() - 1;
+        if sum(&groups[last]) * 4 < sum(&groups[last - 1]) {
+            let tail = groups.pop().expect("a last group");
+            groups.last_mut().expect("a group before the last").end = tail.end;
+        }
+    }
+    groups
+}
+
+/// The groups of a pass's chunks ([`chunk_groups`]): one group for a pass that is not `handed`
+/// over group by group.
+fn groups_of(
+    at: &PassAt,
+    micro: &[(u32, u32)],
+    handed: bool,
+) -> Result<Vec<PassGroup>, ModelError> {
+    // The micro-batches of each chunk: chunks are whole micro-batches in order.
+    let mut micro_ranges: Vec<Range<usize>> = Vec::with_capacity(at.chunks.len());
+    let mut m = 0usize;
+    for (k, c) in at.chunks.iter().enumerate() {
+        let start = m;
+        let mut rows = 0u32;
+        while m < micro.len() && rows < c.rows {
+            rows = rows
+                .checked_add(micro[m].1)
+                .ok_or_else(|| invalid(format!("the rows of chunk {k} of a pass overflow u32")))?;
+            m += 1;
+        }
+        if rows != c.rows {
+            return Err(invalid(format!(
+                "chunk {k} of a pass has {} rows; its micro-batches cover {rows}",
+                c.rows
+            )));
+        }
+        micro_ranges.push(start..m);
+    }
+    if m != micro.len() {
+        return Err(invalid(format!(
+            "{} micro-batches of a pass lie in no chunk",
+            micro.len() - m
+        )));
+    }
+    let chunk_rows: Vec<u32> = at.chunks.iter().map(|c| c.rows).collect();
+    Ok(chunk_groups(&chunk_rows, handed)
+        .into_iter()
+        .map(|chunks| PassGroup {
+            first: at.chunks[chunks.start].first,
+            rows: chunk_rows[chunks.clone()].iter().sum(),
+            micro: micro_ranges[chunks.start].start..micro_ranges[chunks.end - 1].end,
+            chunks,
+        })
+        .collect())
+}
+
+/// How far a pass has got, as this part knows it, for the progress of its prompt: the
+/// micro-batches' work of the layers of the parts before it (`before`, in micro-batch times
+/// layers: the micro-batches this part has received times the layers ahead of it), then the
+/// groups before `group` done on this part's `own_layers`, `layer` layers of this group for
+/// all its micro-batches, and `done_in_layer` micro-batches of the layer. Counted out of the
+/// pass's micro-batches times the model's layers. Each part counts only what it has seen done
+/// (the device before may be a group ahead of the next one, which has not run that group's
+/// layers), so the largest count of the parts, which the step's share keeps, never runs
+/// ahead of the work.
+fn pass_share(
+    group: &PassGroup,
+    own_layers: usize,
+    layer: usize,
+    done_in_layer: usize,
+    before: u64,
+    micro_n: usize,
+    model_layers: usize,
+) -> u32 {
+    let done = before
+        + group.micro.start as u64 * own_layers as u64
+        + layer as u64 * group.micro.len() as u64
+        + done_in_layer as u64;
+    ares_runtime::share_of(done, (micro_n * model_layers) as u64)
+}
+
+/// The rows of a pass of `rows` rows in micro-batches of up to `width` rows (the last of at
+/// most `keep` rows): its micro-batches and the rows of each of its chunks.
+fn shape_of(rows: u32, width: u32, keep: u32, cuts: &[u32]) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let micro_batches = micro_batches_at(rows, width, keep, cuts);
+    let chunks = chunks_of(&micro_batches, chunk_rows(width))
+        .into_iter()
+        .map(|range| micro_batches[range].iter().map(|(_, n)| n).sum())
+        .collect();
+    (micro_batches, chunks)
+}
+
+/// Whether a pass of `rows` rows in micro-batches of up to `width` rows (the last of at most
+/// `keep` rows) keeps them in what each device can lend (`lendable`, per device the bytes of
+/// each piece), for parts that keep `sizes`, beside a copy of `far_slots` far slots of a layer
+/// where a part has them.
 pub(super) fn pass_fits(
     sizes: &[PassSizes],
     lendable: &[Vec<u64>],
-    own: u32,
+    width: u32,
+    keep: u32,
     rows: u32,
     far_slots: u32,
 ) -> bool {
-    let (_, chunks) = shape_of(rows, own, &[]);
+    let (_, chunks) = shape_of(rows, width, keep, &[]);
     sizes.iter().zip(lendable).all(|(s, l)| PassLayout::new(s, &chunks, l, far_slots).is_some())
 }
 
@@ -135,12 +277,54 @@ pub(super) fn pass_fits(
 pub(super) fn pass_held(
     sizes: &PassSizes,
     lendable: &[u64],
-    own: u32,
+    width: u32,
+    keep: u32,
     rows: u32,
     far_slots: u32,
 ) -> Option<Vec<u64>> {
-    let (_, chunks) = shape_of(rows, own, &[]);
+    let (_, chunks) = shape_of(rows, width, keep, &[]);
     PassLayout::new(sizes, &chunks, lendable, far_slots).map(|layout| layout.held)
+}
+
+/// The width of the micro-batches of a pass of `rows` rows whose parts keep `own` rows of
+/// scratch and may lend `lent` rows of it for a pass (#409): the lent width for a pass of
+/// more rows than that, the own rows for a shorter one, which then borrows nothing.
+pub(super) fn micro_width(own: u32, lent: u32, rows: u32) -> u32 {
+    if lent > own && rows > lent { lent } else { own }
+}
+
+/// The widths a pass of `rows` rows may be laid out at, the one the model chose at load
+/// first, then, where that is wider than the own rows, the own rows (#409).
+pub(super) fn widths_to_try(own: u32, lent: u32, rows: u32) -> Vec<u32> {
+    match micro_width(own, lent, rows) {
+        width if width > own => vec![width, own],
+        width => vec![width],
+    }
+}
+
+/// What each piece of a loan of `device` keeps for the scratch of micro-batches wider than
+/// the parts' own: the whole slots at the end of the piece's pool that the scratch's bytes
+/// take (`scratch`, per piece, as the frame laid it out when the parts were opened). The
+/// scratch lies there whatever else the loan holds, so the addresses the parts were opened
+/// with hold. `None` when the slots cannot lend the scratch.
+pub(super) fn scratch_top<D: SlotDevice>(
+    store: &ExpertStore<D>,
+    device: usize,
+    scratch: &[u64],
+) -> Option<Vec<u64>> {
+    if scratch.iter().all(|bytes| *bytes == 0) {
+        return Some(vec![0; scratch.len()]);
+    }
+    let loans = store.scratch_pieces_at(device, scratch)?;
+    let mut top = vec![0u64; scratch.len()];
+    let mut loans = loans.iter();
+    for (k, bytes) in scratch.iter().enumerate() {
+        if *bytes == 0 {
+            continue;
+        }
+        top[k] = loans.next()?.bytes();
+    }
+    Some(top)
 }
 
 /// The most rows up to `asked` (and above `own`) that `fits`, which holds for fewer rows
@@ -214,11 +398,17 @@ impl<B: MixtureGpu> Flow<B> {
         }
         if let (Some(loan), Some(key)) = (current.as_mut(), pass)
             && loan.done
-            && let Some(at) = self.place_pass(feed, key, &loan.held, false, far_slots)?
+            && let Some(placed) =
+                self.place_pass_at_a_width(feed, key, &loan.held, Some(&loan.top), far_slots)?
         {
-            loan.lend_to(key, at, self.pass_count.fetch_add(1, Ordering::AcqRel) + 1);
-            self.pass_sent.store(0, Ordering::Release);
-            self.pass_released.store(0, Ordering::Release);
+            let grouped = self.choose_hand_over(feed, key, placed.width);
+            loan.lend_to(key, placed, grouped, self.pass_count.fetch_add(1, Ordering::AcqRel) + 1);
+            for sent in &self.pass_sent {
+                sent.store(0, Ordering::Release);
+            }
+            for released in &self.pass_released {
+                released.store(0, Ordering::Release);
+            }
             self.pass_go.store(0, Ordering::Release);
             return Ok(fault);
         }
@@ -229,54 +419,170 @@ impl<B: MixtureGpu> Flow<B> {
             *current = None;
         }
         let Some(key) = pass else { return Ok(fault) };
-        self.pass_sent.store(0, Ordering::Release);
-        self.pass_released.store(0, Ordering::Release);
+        for sent in &self.pass_sent {
+            sent.store(0, Ordering::Release);
+        }
+        for released in &self.pass_released {
+            released.store(0, Ordering::Release);
+        }
         self.pass_go.store(0, Ordering::Release);
         let lendable: Vec<Vec<u64>> =
             (0..self.pass_sizes.len()).map(|d| feed.store.lendable_pieces(d)).collect();
-        let at = self.place_pass(feed, key, &lendable, true, far_slots)?.ok_or_else(|| {
-            invalid(format!("the expert slots cannot lend for a prompt of {} rows", key.rows))
-        })?;
-        let held = (0..self.pass_sizes.len())
-            .map(|d| {
-                let (_, chunks) = shape_of(key.rows, self.own_rows, &key.cuts);
-                PassLayout::new(&self.pass_sizes[d], &chunks, &lendable[d], far_slots)
-                    .map(|layout| layout.held)
-                    .unwrap_or_default()
-            })
-            .collect();
+        let PassPlaced { at, held, top, width } = self
+            .place_pass_at_a_width(feed, key, &lendable, None, far_slots)?
+            .ok_or_else(|| {
+                invalid(format!("the expert slots cannot lend for a prompt of {} rows", key.rows))
+            })?;
         let generation = self.pass_count.fetch_add(1, Ordering::AcqRel) + 1;
-        *current = Some(PassLoan { key: key.clone(), generation, held, at, done: false });
+        let grouped = self.choose_hand_over(feed, key, width);
+        *current = Some(PassLoan {
+            key: key.clone(),
+            generation,
+            held,
+            top,
+            at,
+            width,
+            grouped,
+            done: false,
+        });
         Ok(fault)
     }
 
-    /// Lays the rows of the pass `key` out in `pieces` (per device, the bytes of each piece
-    /// of its loan as the store orders them), beside a copy of `far_slots` far slots of a
-    /// layer, and, with `lend`, lends them; returns where each part keeps the rows, or `None`
-    /// when they do not fit.
-    fn place_pass(
+    /// Whether the pass `key`, whose loan the devices have just lent, is handed from device to
+    /// device group by group, decided for all its parts at once from what the parts and the
+    /// tiers measured (`hand_over.rs`), and logged where it is a choice. A pass that is no
+    /// split by layers, or has no second group, is not handed over at all.
+    fn choose_hand_over(&self, feed: &Feed<B>, key: &PassKey, width: u32) -> bool {
+        let (_, chunks) = shape_of(key.rows, width, self.own_rows, &key.cuts);
+        let groups = chunk_groups(&chunks, true);
+        if !self.by_layers || self.pass_sizes.len() < 2 || groups.len() < 2 {
+            return true;
+        }
+        let rows: Vec<u32> = groups.iter().map(|g| chunks[g.clone()].iter().sum()).collect();
+        let choice = match self.hand_over {
+            HandOver::Groups => Choice::forced(true),
+            HandOver::Whole => Choice::forced(false),
+            HandOver::Measured => match self.hand_over_parts(feed) {
+                Ok(parts) => choose(&parts, &rows),
+                Err(why) => Choice::whole(why),
+            },
+        };
+        if let Some(log) = &self.log {
+            log(&choice.line(key.rows, rows.len()));
+        }
+        let grouped = choice.groups;
+        *self.pass_choice.lock().unwrap_or_else(|e| e.into_inner()) = Some(choice);
+        grouped
+    }
+
+    /// What the choice of the hand-over needs of each part: what its layers took in the passes
+    /// before, and what each waited for its experts in the last pass read whole and in the last
+    /// pass in groups. Or why something is not measured.
+    fn hand_over_parts(&self, feed: &Feed<B>) -> Result<Vec<PartLoad>, String> {
+        let costs = self.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut parts = Vec::with_capacity(costs.len());
+        for (index, cost) in costs.iter().enumerate() {
+            let layers = feed.part_layers(index);
+            let first = layers.start;
+            parts.push(
+                cost.load(layers.len()).map_err(|at| {
+                    format!("layer {} has not run a pass read whole yet", first + at)
+                })?,
+            );
+        }
+        Ok(parts)
+    }
+
+    /// `place_pass` at the width the model chose for the pass at load; where the slots lend
+    /// less now than they did then (the tier gave slots back to other programs, #409) and
+    /// cannot lend the scratch of that width beside the pass's rows, at the own rows, which
+    /// needs no scratch beside the parts' own.
+    fn place_pass_at_a_width(
         &self,
         feed: &mut Feed<B>,
         key: &PassKey,
         pieces: &[Vec<u64>],
-        lend: bool,
+        before: Option<&[Vec<u64>]>,
         far_slots: u32,
-    ) -> Result<Option<Vec<PassAt>>, ModelError> {
-        let (_, chunks) = shape_of(key.rows, self.own_rows, &key.cuts);
+    ) -> Result<Option<PassPlaced>, ModelError> {
+        for width in widths_to_try(self.own_rows, self.pass_micro, key.rows) {
+            if let Some(placed) = self.place_pass(feed, key, width, pieces, before, far_slots)? {
+                return Ok(Some(placed));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lays the rows of the pass `key` out in `pieces` (per device, the bytes of each piece
+    /// of its loan as the store orders them: what the device can lend, or what the loan of
+    /// the pass before holds), beside a copy of `far_slots` far slots of a layer, and lends
+    /// them unless `before` names the loan of the pass before (per device, what it holds for
+    /// the scratch of wider micro-batches); returns where each part keeps the rows, the bytes
+    /// of each piece of the loan and what it holds for the scratch, or `None` when they do
+    /// not fit. Where the micro-batches of the pass are wider than the parts' own scratch,
+    /// the loan holds their scratch as well: it takes the last slots of each pool, where the
+    /// parts found it when they were opened, and the rows of the pass lie in the slots below.
+    fn place_pass(
+        &self,
+        feed: &mut Feed<B>,
+        key: &PassKey,
+        width: u32,
+        pieces: &[Vec<u64>],
+        before: Option<&[Vec<u64>]>,
+        far_slots: u32,
+    ) -> Result<Option<PassPlaced>, ModelError> {
+        let (_, chunks) = shape_of(key.rows, width, self.own_rows, &key.cuts);
+        let lend = before.is_none();
         let mut layouts = Vec::with_capacity(self.pass_sizes.len());
-        for (sizes, pieces) in self.pass_sizes.iter().zip(pieces) {
-            match PassLayout::new(sizes, &chunks, pieces, far_slots) {
-                Some(layout) => layouts.push(layout),
+        let mut free: Vec<Vec<u64>> = Vec::with_capacity(self.pass_sizes.len());
+        let mut tops: Vec<Vec<u64>> = Vec::with_capacity(self.pass_sizes.len());
+        for (device, sizes) in self.pass_sizes.iter().enumerate() {
+            // Only a pass whose micro-batches are wider than the own rows takes the scratch;
+            // a loan that is taken over keeps what it holds for it, and serves a pass that
+            // takes the scratch only where it holds it as a new loan would.
+            let scratch = self.lent.get(device).map_or(&[][..], |pieces| pieces.as_slice());
+            let top = match (before, width > self.own_rows) {
+                (Some(top), true) => match scratch_top(&feed.store, device, scratch) {
+                    Some(needed) if top.get(device) == Some(&needed) => needed,
+                    _ => return Ok(None),
+                },
+                (Some(top), false) => top.get(device).cloned().unwrap_or_default(),
+                (None, true) => match scratch_top(&feed.store, device, scratch) {
+                    Some(top) => top,
+                    None => return Ok(None),
+                },
+                (None, false) => Vec::new(),
+            };
+            let left: Vec<u64> = pieces[device]
+                .iter()
+                .enumerate()
+                .map(|(k, bytes)| bytes.saturating_sub(top.get(k).copied().unwrap_or(0)))
+                .collect();
+            match PassLayout::new(sizes, &chunks, &left, far_slots) {
+                Some(layout) => {
+                    layouts.push(layout);
+                    free.push(left);
+                    tops.push(top);
+                }
                 None => return Ok(None),
             }
         }
         let started = Instant::now();
         let mut placed = Vec::with_capacity(layouts.len());
+        let mut held = Vec::with_capacity(layouts.len());
         for (device, layout) in layouts.iter().enumerate() {
+            let top = &tops[device];
+            // What the loan of the pass before holds, which this pass is laid out in.
+            let taken = pieces[device].clone();
+            let asked: Vec<u64> = (0..pieces[device].len())
+                .map(|k| {
+                    layout.held.get(k).copied().unwrap_or(0) + top.get(k).copied().unwrap_or(0)
+                })
+                .collect();
             if lend {
                 while feed
                     .store
-                    .lend_pieces(device, &layout.held)
+                    .lend_pieces(device, &asked)
                     .map_err(|e| invalid(e.to_string()))?
                     .is_none()
                 {
@@ -291,38 +597,48 @@ impl<B: MixtureGpu> Flow<B> {
                 }
             }
             // Piece `k` of the layout starts where the pieces before it end; its loan is
-            // the last slots of its pool.
+            // the last slots of its pool, the scratch's at their end.
             let loans = feed.store.scratch_loans(device).unwrap_or_default();
-            let starts = PassLayout::starts(&pieces[device]);
+            let starts = PassLayout::starts(&free[device]);
             let mut map = Vec::with_capacity(loans.len());
             let mut loans = loans.iter();
-            for (k, bytes) in pieces[device].iter().enumerate() {
-                let lent = if lend { layout.held.get(k).copied().unwrap_or(0) } else { *bytes };
-                if lent == 0 {
+            let lent = if lend { &asked } else { &taken };
+            for (k, bytes) in lent.iter().enumerate() {
+                if *bytes == 0 {
                     continue;
                 }
                 let loan =
                     loans.next().ok_or_else(|| invalid("a piece of a pass without its loan"))?;
+                if layout.held.get(k).copied().unwrap_or(0) == 0 {
+                    continue;
+                }
                 let (base, _) = feed.store.device(device).pool(loan.pool);
                 map.push((starts[k], base.offset(u64::from(loan.first) * loan.stride)));
             }
             let pieces = super::Pieces(map);
             placed.push(layout.place(|offset| pieces.address(offset)));
+            // A loan that was taken over keeps what it holds; the next pass is laid out in
+            // that.
+            held.push(if lend { asked } else { taken });
         }
-        Ok(Some(placed))
+        Ok(Some(PassPlaced { at: placed, held, top: tops, width }))
     }
 
-    /// Where part `index` keeps the rows of the pass of the step being begun.
-    fn pass_at(&self, index: usize, key: &PassKey) -> Result<PassAt, ModelError> {
+    /// Where part `index` keeps the rows of the pass of the step being begun, the width of its
+    /// micro-batches the loan was laid out for, and whether the pass is handed over group by
+    /// group.
+    fn pass_at(&self, index: usize, key: &PassKey) -> Result<(PassAt, u32, bool), ModelError> {
         let current = self.pass.lock().unwrap_or_else(|e| e.into_inner());
         let loan = current
             .as_ref()
             .filter(|l| l.key.same(key))
             .ok_or_else(|| invalid("no loan for the pass"))?;
-        loan.at
+        let at = loan
+            .at
             .get(index)
             .cloned()
-            .ok_or_else(|| invalid(format!("no rows of the pass on part {index}")))
+            .ok_or_else(|| invalid(format!("no rows of the pass on part {index}")))?;
+        Ok((at, loan.width, loan.grouped))
     }
 
     /// The next layer of a pass of `rows` rows (`layer` of the model, on part `index`): the
@@ -376,6 +692,25 @@ impl<B: MixtureGpu> Flow<B> {
     /// The number of the pass that holds the loan now (0: none).
     pub(super) fn pass_generation(&self) -> u64 {
         self.pass.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |l| l.generation)
+    }
+
+    /// Layer `at` of part `index` (counted from its first) took `layer` for a pass's group of
+    /// `rows` rows, and found and waited for what `stats` says: the measurement the choice of
+    /// the hand-over rests on (`hand_over.rs`; the caller measures only groups that
+    /// [`counts_for`]).
+    pub(super) fn observe_stage(
+        &self,
+        index: usize,
+        at: usize,
+        rows: u32,
+        layer: Duration,
+        stats: &WideStats,
+        whole: bool,
+    ) {
+        let mut costs = self.pass_stage.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cost) = costs.get_mut(index) {
+            cost.observe(at, rows, layer, stats, whole);
+        }
     }
 
     /// Both devices on every layer: the picks of the pass numbered `generation` that the
@@ -443,11 +778,11 @@ impl<B: MixtureGpu> Flow<B> {
     }
 
     /// By layers: waits, serving the store, until the device before has handed over the
-    /// residual of micro-batch `m` (`true`) or paused the pass (`false`).
-    fn await_parcel(&self, m: usize) -> Result<bool, ModelError> {
+    /// residual of micro-batch `m` on `hop` (`true`) or paused the pass (`false`).
+    fn await_parcel(&self, hop: usize, m: usize) -> Result<bool, ModelError> {
         let started = Instant::now();
         loop {
-            if self.pass_sent.load(Ordering::Acquire) > m {
+            if self.pass_sent[hop].load(Ordering::Acquire) > m {
                 return Ok(true);
             }
             if self.pass_paused.load(Ordering::Acquire) {
@@ -459,16 +794,20 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// By layers: waits, serving the store, until a parcel slot is free for micro-batch `m`:
-    /// the next device has released all but one of the parcels before it.
-    fn await_room(&self, m: usize) -> Result<(), ModelError> {
+    /// By layers: waits, serving the store, until a parcel slot of `hop` is free for
+    /// micro-batch `m`: the next device has released all but one of the parcels before it.
+    /// `false` when the pass paused meanwhile.
+    fn await_room(&self, hop: usize, m: usize) -> Result<bool, ModelError> {
         let started = Instant::now();
-        while m >= self.pass_released.load(Ordering::Acquire) + PARCELS {
+        while m >= self.pass_released[hop].load(Ordering::Acquire) + PARCELS {
+            if self.pass_paused.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             self.check(started, "the next device took a pass's rows")?;
             self.pump()?;
             std::hint::spin_loop();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// For tests: holds the worker's thread back as `lag` says before the experts of layer
@@ -488,6 +827,7 @@ impl<B: MixtureGpu> Flow<B> {
                     && !self.pass_paused.load(Ordering::Acquire)
             }
             WorkerLag::Stuck(from) => layer >= from,
+            WorkerLag::LayersAwaitAsk => false,
         } {
             self.check(started, "a test held the worker's thread back")?;
             self.pump()?;
@@ -556,6 +896,11 @@ pub(super) struct PassRun<B: MixtureGpu = Cuda> {
     /// The rows of the n-gram table of all rows, read when the pass starts (a step that
     /// runs while the pass is paused asks for its own).
     fetched: Option<Vec<u8>>,
+    /// The rows of a full chunk of the pass (`chunk_rows` of its micro-batches' width).
+    chunk: u32,
+    /// The groups of the pass's chunks, and the one this part is on.
+    groups: Vec<PassGroup>,
+    group: usize,
     /// Where the pass goes on: the layer of the part and the micro-batch of it.
     layer: usize,
     next: usize,
@@ -563,6 +908,9 @@ pub(super) struct PassRun<B: MixtureGpu = Cuda> {
     /// before, and those it has handed over to the next.
     received: usize,
     sent: usize,
+    /// The end of the current group's micro-batches has run on this part (its outputs are
+    /// written to the pass's rows) and the group's rows are ready to hand over.
+    ended: bool,
     /// This part's share of the pass is done (a part before the last waits for the others).
     done: bool,
     /// The layer of the part whose experts the pass has guessed last.
@@ -666,14 +1014,102 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     }
 
     /// Pauses the pass `run` (between two micro-batches, or before this part's first when the
-    /// device before paused it): it goes on where it stopped in a later step.
-    fn pause_pass(&mut self, mut run: PassRun<B>) -> Result<Option<Logits>, ModelError> {
+    /// device before paused it): it goes on where it stopped in a later step. By layers, every
+    /// parcel the device before has already sent is taken into the chunk buffer it belongs
+    /// to (each chunk has its own), so the link is empty for the steps that run between the
+    /// pieces, and a part before the last waits until the next device has taken everything it
+    /// sent. A pause completes only when no parcel of the pass is in a link.
+    fn pause_pass(
+        &mut self,
+        mut run: PassRun<B>,
+        step: &StepContext<'_, B>,
+    ) -> Result<Option<Logits>, ModelError> {
+        self.flow.pass_paused.store(true, Ordering::Release);
+        if self.by_layers && self.index + 1 < self.devices {
+            self.flow.pass_stopped[self.index].store(true, Ordering::Release);
+        }
+        // Take every parcel the device before has sent, into its micro-batch's chunk
+        // buffer, until it says it has stopped sending in this pause.
+        if self.by_layers && self.index > 0 {
+            let hop = self.index - 1;
+            let started = Instant::now();
+            loop {
+                let sent = self.flow.pass_sent[hop].load(Ordering::Acquire);
+                if run.received < sent {
+                    let m = run.received;
+                    if m >= run.micro.len() {
+                        return Err(invalid(format!(
+                            "parcel {m} of a pass of {} micro-batches",
+                            run.micro.len()
+                        )));
+                    }
+                    let from = step.links.receive(hop, step.stream)?;
+                    let bytes = run.micro[m].rows as usize * self.wide as usize * 4;
+                    // SAFETY: the parcel holds the residual of the micro-batch's rows, and
+                    // its chunk's kept rows have room for them.
+                    unsafe { step.stream.copy(self.part.pass_residual(m)?, from, bytes)? };
+                    step.links.release(hop, step.stream)?;
+                    self.flow.pass_released[hop].fetch_add(1, Ordering::AcqRel);
+                    run.received += 1;
+                    continue;
+                }
+                if self.flow.pass_stopped[hop].load(Ordering::Acquire) {
+                    // The sender raises `stopped` after its last send of the pause: look at
+                    // `sent` again after seeing it.
+                    if run.received >= self.flow.pass_sent[hop].load(Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                }
+                self.flow.check(started, "the device before stopped a paused pass")?;
+                self.flow.pump()?;
+                std::hint::spin_loop();
+            }
+        }
+        // Wait until the next device has taken every parcel this part sent.
+        if self.by_layers && self.index + 1 < self.devices {
+            let hop = self.index;
+            let sent = self.flow.pass_sent[hop].load(Ordering::Acquire);
+            let started = Instant::now();
+            while self.flow.pass_released[hop].load(Ordering::Acquire) < sent {
+                self.flow.check(started, "the next device took a paused pass's rows")?;
+                self.flow.pump()?;
+                std::hint::spin_loop();
+            }
+        }
         self.fetch_rows(&mut run)?;
         self.part.pass_pause();
         self.pass_run = Some(run);
         self.paused = true;
-        self.flow.pass_paused.store(true, Ordering::Release);
         Ok(None)
+    }
+
+    /// For tests: holds the last part of a split by layers after the first micro-batch of
+    /// its first group until the engine has been asked something and the device before has
+    /// filled the link with the next group's parcels ([`WorkerLag::LayersAwaitAsk`]).
+    fn hold_layers_until_ask(
+        &self,
+        step: &StepContext<'_, B>,
+        asked: u32,
+    ) -> Result<(), ModelError> {
+        let hop = self.index.saturating_sub(1);
+        let started = Instant::now();
+        let mut full = false;
+        loop {
+            let in_flight = self.flow.pass_sent[hop]
+                .load(Ordering::Acquire)
+                .saturating_sub(self.flow.pass_released[hop].load(Ordering::Acquire));
+            if !full && in_flight >= PARCELS {
+                full = true;
+                self.flow.layers_lag_at.store(true, Ordering::Release);
+            }
+            if full && step.asks.load(Ordering::Acquire) as u32 != asked {
+                return Ok(());
+            }
+            self.flow.check(started, "a test held the last part back in a pass")?;
+            self.flow.pump()?;
+            std::hint::spin_loop();
+        }
     }
 
     /// Drops what this part keeps of a pass that has ended or was given up meanwhile.
@@ -729,6 +1165,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         let mut run = match self.pass_run.take().filter(|run| run.is(&key)) {
             // A part before the last that has handed its rows over waits for the others.
             Some(run) if run.done => {
+                if self.by_layers && self.index + 1 < self.devices {
+                    self.flow.pass_stopped[self.index].store(true, Ordering::Release);
+                }
                 self.pass_run = Some(run);
                 return Ok(None);
             }
@@ -737,208 +1176,313 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 run
             }
             None => {
-                let at = self.flow.pass_at(self.index, &key)?;
-                self.open_pass(step, key.clone(), at)?
+                let (at, width, grouped) = self.flow.pass_at(self.index, &key)?;
+                self.open_pass(step, key.clone(), at, width, grouped)?
             }
         };
-        // By layers: the residual of every micro-batch comes from the device before, once it
-        // has run its layers (unless it paused the pass).
-        if self.by_layers && self.index > 0 {
-            while run.received < run.micro.len() {
-                let m = run.received;
-                if !self.flow.await_parcel(m)? {
-                    return self.pause_pass(run);
-                }
-                let from = step.links.receive(self.index - 1, stream)?;
-                let bytes = run.micro[m].rows as usize * self.wide as usize * 4;
-                // SAFETY: the parcel holds the residual of the micro-batch's rows, and its
-                // kept rows have room for them.
-                unsafe { stream.copy(self.part.pass_residual(m)?, from, bytes)? };
-                step.links.release(self.index - 1, stream)?;
-                self.flow.pass_released.fetch_add(1, Ordering::AcqRel);
-                run.received += 1;
-            }
-        }
         let n_layers = self.part.n_layers();
         let ngram_at = self.part.ngram_layer();
-        let mut ran = 0usize;
-        // The rows of a pass pick nearly every expert of a layer (a row picks ten of 512), and
-        // a layer's picks reach the host only when all its micro-batches have run: what no
-        // tier holds of it is read ahead meanwhile, and what RAM holds goes up into transit
-        // slots that are free, once the first micro-batches are on their way.
-        let ahead = PASS_RING.min(run.micro.len());
         // Both devices on every layer: the exchanges of a piece with the peer are numbered by
         // the pieces in the order they run, a block of eight each (the output of a layer's
         // experts crosses in the next layer's piece of the same micro-batch, first), and the
         // mixer decides for both whether a piece runs.
         let shared = self.routing.shared();
         let follows = self.routing.mixer.is_some();
-        let micro_n = run.micro.len() as u64;
+        let micro_count = run.micro.len();
+        let micro_n = micro_count as u64;
         let base = token.wrapping_mul(self.per_step).wrapping_add(1);
         let block =
             |i: usize, m: usize| base.wrapping_add(((i as u64 * micro_n + m as u64) * 8) as u32);
-        // The pass says how far it has got from its start (from where it stopped,
-        // when it goes on), before its first micro-batch, which may wait long for
-        // the drive.
-        let model_pieces = self.model_layers as u64 * micro_n;
-        let at = (self.part.layer_range().start + run.layer) as u64 * micro_n + run.next as u64;
-        step.share.fetch_max(ares_runtime::share_of(at, model_pieces), Ordering::Relaxed);
-        while run.layer < n_layers {
-            let i = run.layer;
-            // The rows of the n-gram table arrive while the layers before theirs compute.
-            if ngram_at == Some(i) && run.next == 0 {
-                self.fetch_rows(&mut run)?;
+        let model_layers = self.model_layers;
+        let mut n_out = 0u32;
+        let mut ran = 0usize;
+        while run.group < run.groups.len() {
+            let group = run.groups[run.group].clone();
+            self.part.pass_group(group.chunks.clone())?;
+            // By layers: the residual of this group's micro-batches comes from the device
+            // before, once it has run its layers for them (unless it paused the pass).
+            if self.by_layers && self.index > 0 {
+                let hop = self.index - 1;
+                while run.received < group.micro.end {
+                    let m = run.received;
+                    if !self.flow.await_parcel(hop, m)? {
+                        return self.pause_pass(run, step);
+                    }
+                    let from = step.links.receive(hop, stream)?;
+                    let bytes = run.micro[m].rows as usize * self.wide as usize * 4;
+                    // SAFETY: the parcel holds the residual of the micro-batch's rows, and its
+                    // kept rows have room for them.
+                    unsafe { stream.copy(self.part.pass_residual(m)?, from, bytes)? };
+                    step.links.release(hop, stream)?;
+                    self.flow.pass_released[hop].fetch_add(1, Ordering::AcqRel);
+                    run.received += 1;
+                }
             }
-            while run.next < run.micro.len() {
-                let m = run.next;
-                let piece = i as u64 * micro_n + m as u64;
-                if follows {
-                    if !self.flow.await_go(piece)? {
-                        return self.pause_pass(run);
-                    }
-                } else {
-                    let pause = (budget > 0 && begun.elapsed().as_millis() >= u128::from(budget))
-                        || step.asks.load(Ordering::Acquire) as u32 != asked;
-                    if ran > 0 && pause {
-                        return self.pause_pass(run);
-                    }
-                    self.flow.pass_go.store(piece + 1, Ordering::Release);
+            // The rows of a pass pick nearly every expert of a layer (a row picks ten of 512),
+            // and a layer's picks reach the host only when all its micro-batches have run:
+            // what no tier holds of it is read ahead meanwhile, and what RAM holds goes up into
+            // transit slots that are free, once the first micro-batches are on their way.
+            let ahead = PASS_RING.min(group.micro.len());
+            // The pass says how far it has got from its start (from where it stopped,
+            // when it goes on), before its first micro-batch, which may wait long for
+            // the drive.
+            let before = run.received as u64 * self.part.layer_range().start as u64;
+            let at = pass_share(
+                &group,
+                n_layers,
+                run.layer,
+                run.next - group.micro.start,
+                before,
+                micro_count,
+                model_layers,
+            );
+            step.share.fetch_max(at, Ordering::Relaxed);
+            while run.layer < n_layers {
+                let i = run.layer;
+                // A layer that this call runs from its first micro-batch to its experts' end
+                // is timed (one that a pause cut in two is not).
+                let layer_began = (run.next == group.micro.start).then(Instant::now);
+                // The rows of the n-gram table arrive while the layers before theirs compute.
+                if ngram_at == Some(i) && run.next == group.micro.start {
+                    self.fetch_rows(&mut run)?;
                 }
-                let layer_no = self.part.layer_range().start + i;
-                let xbase = if shared {
-                    self.part.pass_renumber(m, block(i, m));
-                    block(i, m).wrapping_add(1).wrapping_sub(8 * layer_no as u32)
-                } else {
-                    0
-                };
-                let micro = &mut run.micro[m];
-                // At the part's first layer the rows start from their embeddings, and an
-                // image's cells from the rows the runtime staged.
-                if i == 0 {
-                    self.part.splice_rows(micro.splices.clone());
-                }
-                let ngram = match &run.fetched {
-                    Some(rows) if ngram_at == Some(i) => {
-                        let each = rows.len() / key.rows as usize;
-                        let start = micro.first as usize * each;
-                        Some(&rows[start..start + micro.rows as usize * each])
+                while run.next < group.micro.end {
+                    let m = run.next;
+                    let piece = i as u64 * micro_n + m as u64;
+                    if follows {
+                        if !self.flow.await_go(piece)? {
+                            return self.pause_pass(run, step);
+                        }
+                    } else {
+                        let asked_or_budget = (budget > 0
+                            && begun.elapsed().as_millis() >= u128::from(budget))
+                            || step.asks.load(Ordering::Acquire) as u32 != asked;
+                        let paused = self.flow.pass_paused.load(Ordering::Acquire)
+                            || (ran > 0 && asked_or_budget);
+                        if paused {
+                            return self.pause_pass(run, step);
+                        }
+                        self.flow.pass_go.store(piece + 1, Ordering::Release);
                     }
-                    _ => None,
-                };
+                    let layer_no = self.part.layer_range().start + i;
+                    let xbase = if shared {
+                        self.part.pass_renumber(m, block(i, m));
+                        block(i, m).wrapping_add(1).wrapping_sub(8 * layer_no as u32)
+                    } else {
+                        0
+                    };
+                    let micro = &mut run.micro[m];
+                    // At the part's first layer the rows start from their embeddings, and an
+                    // image's cells from the rows the runtime staged.
+                    if i == 0 {
+                        self.part.splice_rows(micro.splices.clone());
+                    }
+                    let ngram = match &run.fetched {
+                        Some(rows) if ngram_at == Some(i) => {
+                            let each = rows.len() / key.rows as usize;
+                            let start = micro.first as usize * each;
+                            Some(&rows[start..start + micro.rows as usize * each])
+                        }
+                        _ => None,
+                    };
+                    let env = StepEnv {
+                        trees: &[],
+                        tree_parents: &[],
+                        stream,
+                        record: &micro.record,
+                        segments: &micro.segments,
+                        token,
+                        tokens: &micro.tokens,
+                        ngram,
+                        inbound: None,
+                        xbase,
+                        pools: step.pages,
+                        replay: &micro.replay,
+                    };
+                    self.wait_for_the_inbox()?;
+                    self.part.pass_layer(&env, i, m, &mut micro.plan)?;
+                    // A checkpoint where this micro-batch ends: the layer's state there.
+                    let end = micro.first + micro.rows;
+                    if let Some(&(_, place)) = run.saves.iter().find(|(row, _)| *row == end) {
+                        self.resume.save_layer(stream, &self.part, i, key.slot, place)?;
+                    }
+                    self.flow.pump()?;
+                    run.next += 1;
+                    ran += 1;
+                    if self.flow.worker_lag == Some(WorkerLag::LayersAwaitAsk)
+                        && self.by_layers
+                        && self.index + 1 == self.devices
+                        && run.group == 0
+                        && i == 0
+                        && run.next == group.micro.start + 1
+                    {
+                        self.hold_layers_until_ask(step, asked)?;
+                    }
+                    // The layer's experts are guessed once its first micro-batches are enqueued,
+                    // as many as the ring of inboxes sends ahead: the uploads overlap the layer's
+                    // micro-batches, whose inboxes the device's cores read (`Part::pass_enter`),
+                    // so they do not queue behind them at the link's copy engine. Guessed before
+                    // the layer, with the inbox on the copy engine, the uploads held the layer's
+                    // first inbox back, and no kernel ran until they had all arrived (3.4 to 4.1 ms
+                    // a layer of a 4K prompt on an RTX 4070; `docs/dev/experiments/qwen4-35b.md`,
+                    // "The inbox by the cores").
+                    if run.next == group.micro.start + ahead && run.guessed != Some(i) {
+                        run.guessed = Some(i);
+                        let layer = self.part.layer_range().start + i;
+                        self.flow.guess_layer(self.index, layer, group.rows, &self.routing)?;
+                    }
+                    // How far the pass has got, for the progress of its prompt: what this part
+                    // has seen done, the layers of the parts before for the micro-batches it
+                    // has received and its own.
+                    let before = run.received as u64 * self.part.layer_range().start as u64;
+                    let done = pass_share(
+                        &group,
+                        n_layers,
+                        i,
+                        m - group.micro.start + 1,
+                        before,
+                        micro_count,
+                        model_layers,
+                    );
+                    step.share.fetch_max(done, Ordering::Relaxed);
+                }
+                // Every micro-batch of the group has routed: the picks of its rows go to the
+                // host, and the layer's experts run for all of them.
+                self.part.pass_routed(stream, i)?;
+                if !follows {
+                    let (host, copied) = run.picks.target();
+                    // SAFETY: the buffer holds the picks of the group's rows. The copies run
+                    // behind this layer's routers, which the device runs once the worker has
+                    // sent its output of the layer before: until then the buffer holds that
+                    // layer's picks, and no thread reads them any more (`SpanPicks`).
+                    unsafe { self.part.pass_record_to_host(i, host, copied)? };
+                    run.picks.mark(i);
+                }
+                self.flow.mark_enqueued(self.index, i + 1);
                 let env = StepEnv {
+                    trees: &[],
+                    tree_parents: &[],
                     stream,
-                    record: &micro.record,
-                    segments: &micro.segments,
+                    record: &run.span,
+                    segments: &run.segments,
                     token,
-                    tokens: &micro.tokens,
-                    ngram,
+                    tokens: &run.tokens,
+                    ngram: None,
                     inbound: None,
-                    xbase,
+                    xbase: 0,
                     pools: step.pages,
-                    replay: &micro.replay,
+                    replay: &self.inputs.replay,
                 };
-                self.wait_for_the_inbox()?;
-                self.part.pass_layer(&env, i, m, &mut micro.plan)?;
-                // A checkpoint where this micro-batch ends: the layer's state there.
-                let end = micro.first + micro.rows;
-                if let Some(&(_, place)) = run.saves.iter().find(|(row, _)| *row == end) {
-                    self.resume.save_layer(stream, &self.part, i, key.slot, place)?;
-                }
+                let found = pass_experts(
+                    &mut self.part,
+                    &self.flow,
+                    self.index,
+                    &env,
+                    i,
+                    group.first,
+                    group.rows,
+                    &self.routing,
+                    &run.picks,
+                )?;
                 self.flow.pump()?;
-                run.next += 1;
-                ran += 1;
-                // The layer's experts are guessed once its first micro-batches are enqueued,
-                // as many as the ring of inboxes sends ahead: the uploads overlap the layer's
-                // micro-batches, whose inboxes the device's cores read (`Part::pass_enter`),
-                // so they do not queue behind them at the link's copy engine. Guessed before
-                // the layer, with the inbox on the copy engine, the uploads held the layer's
-                // first inbox back, and no kernel ran until they had all arrived (3.4 to 4.1 ms
-                // a layer of a 4K prompt on an RTX 4070; `docs/dev/experiments/qwen4-35b.md`,
-                // "The inbox by the cores").
-                if run.next == ahead && run.guessed != Some(i) {
-                    run.guessed = Some(i);
-                    let layer = self.part.layer_range().start + i;
-                    self.flow.guess_layer(self.index, layer, key.rows, &self.routing)?;
+                if let Some(began) = layer_began
+                    && self.by_layers
+                    && counts_for(group.rows, run.chunk)
+                {
+                    let whole = run.groups.len() == 1;
+                    self.flow.observe_stage(
+                        self.index,
+                        i,
+                        group.rows,
+                        began.elapsed(),
+                        &found,
+                        whole,
+                    );
                 }
-                // How far the pass has got, for the progress of its prompt: the
-                // micro-batches of the layers of the model done, on every part.
-                let done = layer_no as u64 * micro_n + m as u64 + 1;
-                step.share.fetch_max(ares_runtime::share_of(done, model_pieces), Ordering::Relaxed);
+                run.layer += 1;
+                run.next = group.micro.start;
             }
-            // Every micro-batch has routed: the picks of all rows go to the host, and the
-            // layer's experts run for all of them.
-            self.part.pass_routed(stream, i)?;
-            if !follows {
-                let (host, copied) = run.picks.target();
-                // SAFETY: the buffer holds the picks of the pass's rows. The copies run behind
-                // this layer's routers, which the device runs once the worker has sent its
-                // output of the layer before: until then the buffer holds that layer's picks,
-                // and no thread reads them any more (`SpanPicks`).
-                unsafe { self.part.pass_record_to_host(i, host, copied)? };
-                run.picks.mark(i);
+            // The last layer's output into every micro-batch's streams of the group, and the
+            // logits of the rows that are wanted.
+            if !run.ended {
+                for m in group.micro.clone() {
+                    let micro = &mut run.micro[m];
+                    if shared {
+                        self.part.pass_renumber(m, block(n_layers, m));
+                    }
+                    let env = StepEnv {
+                        trees: &[],
+                        tree_parents: &[],
+                        stream,
+                        record: &micro.record,
+                        segments: &micro.segments,
+                        token,
+                        tokens: &micro.tokens,
+                        ngram: None,
+                        inbound: None,
+                        xbase: 0,
+                        pools: step.pages,
+                        replay: &micro.replay,
+                    };
+                    self.wait_for_the_inbox()?;
+                    // Both devices on every layer: the mixer has one buffer for the worker's
+                    // shares that arrive, and the shares of the last layer's output follow each
+                    // other with nothing in between, so each waits until the mixer has read the
+                    // one before (GitHub issue #72: only the MTP block reads those rows, and it
+                    // followed a mix of two micro-batches' outputs).
+                    if shared && follows && m > 0 {
+                        let read = self.flow.await_pass_read(run.generation, m - 1)?;
+                        stream.wait_event(&read)?;
+                    }
+                    n_out += self.part.pass_end(&env, m, &mut micro.plan)?;
+                    if shared && !follows && m + 1 < micro_count {
+                        let read = B::Event::new(self.part.device())?;
+                        read.record(stream)?;
+                        self.flow.mark_pass_read(run.generation, m, read);
+                    }
+                }
+                run.ended = true;
             }
-            self.flow.mark_enqueued(self.index, i + 1);
-            let env = StepEnv {
-                stream,
-                record: &run.span,
-                segments: &run.segments,
-                token,
-                tokens: &run.tokens,
-                ngram: None,
-                inbound: None,
-                xbase: 0,
-                pools: step.pages,
-                replay: &self.inputs.replay,
-            };
-            pass_experts(
-                &mut self.part,
-                &self.flow,
-                self.index,
-                &env,
-                i,
-                &self.routing,
-                &run.picks,
-            )?;
-            self.flow.pump()?;
-            run.layer += 1;
-            run.next = 0;
+            // By layers: the residual of every micro-batch of the group goes to the next
+            // device, two parcels at a time, before this device goes on with the next group.
+            if self.by_layers && self.index + 1 < self.devices {
+                let hop = self.index;
+                while run.sent < group.micro.end {
+                    let m = run.sent;
+                    if self.flow.pass_paused.load(Ordering::Acquire) {
+                        return self.pause_pass(run, step);
+                    }
+                    if !self.flow.await_room(hop, m)? {
+                        return self.pause_pass(run, step);
+                    }
+                    if self.flow.pass_paused.load(Ordering::Acquire) {
+                        return self.pause_pass(run, step);
+                    }
+                    let values = run.micro[m].rows * self.wide;
+                    step.links.send(hop, stream, self.part.pass_residual(m)?, values)?;
+                    self.flow.pass_sent[hop].fetch_add(1, Ordering::AcqRel);
+                    run.sent += 1;
+                }
+            }
+            run.group += 1;
+            run.layer = 0;
+            run.ended = false;
+            run.guessed = None;
+            if run.group < run.groups.len() {
+                run.next = run.groups[run.group].micro.start;
+                if self.by_layers && self.routing.mixer.is_none() {
+                    let rows = run.groups[run.group].rows;
+                    run.picks.reset(rows, self.flow.top_k);
+                }
+            }
         }
-        // The last layer's output into every micro-batch's streams, and the logits of the
-        // rows that are wanted.
-        let mut n_out = 0;
-        let micro_count = run.micro.len();
-        for (m, micro) in run.micro.iter_mut().enumerate() {
-            if shared {
-                self.part.pass_renumber(m, block(n_layers, m));
-            }
-            let env = StepEnv {
-                stream,
-                record: &micro.record,
-                segments: &micro.segments,
-                token,
-                tokens: &micro.tokens,
-                ngram: None,
-                inbound: None,
-                xbase: 0,
-                pools: step.pages,
-                replay: &micro.replay,
-            };
-            self.wait_for_the_inbox()?;
-            // Both devices on every layer: the mixer has one buffer for the worker's shares
-            // that arrive, and the shares of the last layer's output follow each other with
-            // nothing in between, so each waits until the mixer has read the one before
-            // (GitHub issue #72: only the MTP block reads those rows, and it followed a mix of
-            // two micro-batches' outputs).
-            if shared && follows && m > 0 {
-                let read = self.flow.await_pass_read(run.generation, m - 1)?;
-                stream.wait_event(&read)?;
-            }
-            n_out += self.part.pass_end(&env, m, &mut micro.plan)?;
-            if shared && !follows && m + 1 < micro_count {
-                let read = B::Event::new(self.part.device())?;
-                read.record(stream)?;
-                self.flow.mark_pass_read(run.generation, m, read);
-            }
+        // By layers: this part's share is done; it waits until the pass is.
+        if self.by_layers && self.index + 1 < self.devices {
+            self.part.pass_pause();
+            self.flow.pass_stopped[self.index].store(true, Ordering::Release);
+            run.done = true;
+            self.pass_run = Some(run);
+            return Ok(None);
         }
         // The MTP block follows the rows micro-batch by micro-batch, as it follows steps;
         // the next step follows the last one, whose residual is copied to the own scratch.
@@ -967,29 +1511,12 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             self.residual =
                 Some(self.part.keep_residual(stream, residual, run.micro[last].rows)?);
         }
-        // By layers: the residual of every micro-batch goes to the next device, two parcels
-        // at a time; this part's share is then done until the pass is.
-        if self.by_layers && self.index + 1 < self.devices {
-            while run.sent < run.micro.len() {
-                let m = run.sent;
-                self.flow.await_room(m)?;
-                let values = run.micro[m].rows * self.wide;
-                step.links.send(self.index, stream, self.part.pass_residual(m)?, values)?;
-                self.flow.pass_sent.fetch_add(1, Ordering::AcqRel);
-                run.sent += 1;
-            }
-            self.part.pass_pause();
-            run.done = true;
-            self.pass_run = Some(run);
-            return Ok(None);
-        }
+        // Where the logits lie, before the scratch goes back to the part's own: they are in
+        // the scratch the micro-batches ran on, which the loan keeps until the next step.
+        let logits = (n_out > 0 && self.part.has_head()).then(|| self.part.head_logits());
         self.part.pass_close();
         self.flow.pass_completed.store(run.generation, Ordering::Release);
-        Ok((n_out > 0 && self.part.has_head()).then(|| Logits {
-            ptr: self.part.head_logits(),
-            stride: self.n_vocab,
-            first_token: 0,
-        }))
+        Ok(logits.map(|ptr| Logits { ptr, stride: self.n_vocab, first_token: 0 }))
     }
 
     /// Opens the pass `key` on the part, its rows kept at `at`: the micro-batches as steps of
@@ -999,9 +1526,12 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         step: &StepContext<'_, B>,
         key: PassKey,
         at: PassAt,
+        width: u32,
+        grouped: bool,
     ) -> Result<PassRun<B>, ModelError> {
         let stream = step.stream;
-        let micro = micro_batches_at(key.rows, self.flow.own_rows, &key.cuts);
+        let micro = micro_batches_at(key.rows, width, self.flow.own_rows, &key.cuts);
+        let groups = groups_of(&at, &micro, grouped && self.by_layers && self.devices > 1)?;
         self.part.pass_open(
             stream,
             &self.inputs.segments,
@@ -1038,6 +1568,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             let replay: Vec<std::ops::Range<u32>> =
                 if replay { std::iter::once(0..rows).collect() } else { Vec::new() };
             let env = StepEnv {
+                trees: &[],
+                tree_parents: &[],
                 stream,
                 record: &record,
                 segments: &segments,
@@ -1088,7 +1620,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                         )));
                     }
                 };
-                picks.reset(key.rows, top_k);
+                let rows = groups.first().map_or(key.rows, |group| group.rows);
+                picks.reset(rows, top_k);
                 *self.flow.pass_picks.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((self.flow.pass_generation(), picks.clone()));
                 picks
@@ -1119,10 +1652,14 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             tokens: self.inputs.tokens.clone(),
             picks,
             fetched: None,
+            chunk: chunk_rows(width),
+            groups,
+            group: 0,
             layer: 0,
             next: 0,
             received: 0,
             sent: 0,
+            ended: false,
             done: false,
             guessed: None,
         })
@@ -1131,16 +1668,19 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
 
 /// The routed experts of layer `layer` of `part` (the `index`-th) for all rows of a pass,
 /// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
-/// they are computed.
+/// they are computed. Returns what the layer found and waited for.
+#[allow(clippy::too_many_arguments)]
 fn pass_experts<B: MixtureGpu>(
     part: &mut Part<B>,
     flow: &Flow<B>,
     index: usize,
     env: &StepEnv<'_, B>,
     layer: usize,
+    first: u32,
+    rows: u32,
     routing: &Routing,
     picks: &Arc<SpanPicks<B>>,
-) -> Result<(), ModelError> {
+) -> Result<WideStats, ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
     if let Some(lag) = flow.worker_lag.filter(|_| relay) {
@@ -1149,10 +1689,23 @@ fn pass_experts<B: MixtureGpu>(
     let misses = {
         let feed = flow.lock_feed();
         let owned = |expert: u32| routing.owns(layer, expert);
-        Misses::begin_pass(part, env, &feed, index, layer, picks.clone(), relay, &owned)?
+        Misses::begin_pass(
+            part,
+            env,
+            &feed,
+            index,
+            layer,
+            first,
+            rows,
+            picks.clone(),
+            relay,
+            &owned,
+        )?
     };
     let mut turns = [Turn { part, index, env, routing, pass: true }];
-    flow.complete(layer, &mut turns, &mut [misses], "the experts of a layer of a pass were brought")
+    let mut layers = [misses];
+    flow.complete(layer, &mut turns, &mut layers, "the experts of a layer of a pass were brought")?;
+    Ok(layers[0].stats())
 }
 
 #[cfg(test)]
@@ -1174,25 +1727,41 @@ mod tests {
             key: old.clone(),
             generation: 1,
             held: Vec::new(),
+            top: Vec::new(),
             at: Vec::new(),
+            width: 512,
+            grouped: true,
             done: false,
         };
+        let placed =
+            || PassPlaced { at: Vec::new(), held: Vec::new(), top: Vec::new(), width: 512 };
         // The second part gives up after the first has begun the step and lent.
         let mut loan = paused();
         loan.end(1);
         assert!(loan.done && !loan.live(&old, 1));
-        loan.lend_to(&new, Vec::new(), 2);
+        loan.lend_to(&new, placed(), true, 2);
         loan.end(1);
         assert!(loan.live(&new, 2));
         // Both give up before the step begins.
         let mut loan = paused();
         loan.end(1);
         loan.end(1);
-        loan.lend_to(&new, Vec::new(), 2);
+        loan.lend_to(&new, placed(), true, 2);
         assert!(loan.live(&new, 2));
         // The new pass, once it has read its rows, lets its loan go.
         loan.end(2);
         assert!(!loan.live(&new, 2));
+    }
+
+    /// A pass longer than the lent scratch is tried at the lent width and then at the own
+    /// rows (the slots may lend less than they did at load); a shorter one, or a model
+    /// without lent micro-batches, has the own rows alone.
+    #[test]
+    fn a_wide_pass_falls_back_to_the_own_rows() {
+        assert_eq!(widths_to_try(512, 8192, 20000), vec![8192, 512]);
+        assert_eq!(widths_to_try(512, 8192, 8192), vec![512]);
+        assert_eq!(widths_to_try(512, 8192, 600), vec![512]);
+        assert_eq!(widths_to_try(512, 512, 20000), vec![512]);
     }
 
     #[test]
@@ -1201,5 +1770,120 @@ mod tests {
         assert_eq!(pass_span(512, 32768, |rows| rows <= 20000), 20000);
         assert_eq!(pass_span(512, 32768, |_| false), 512);
         assert_eq!(pass_span(512, 256, |_| true), 512);
+    }
+
+    fn pass_at(rows: &[u32]) -> PassAt {
+        let mut first = 0;
+        let chunks = rows
+            .iter()
+            .map(|&rows| {
+                let chunk = crate::mixture::part::ChunkAt {
+                    first,
+                    rows,
+                    r: ares_gpu::DevicePtr::NULL,
+                    out: ares_gpu::DevicePtr::NULL,
+                    inj: ares_gpu::DevicePtr::NULL,
+                    xf16: ares_gpu::DevicePtr::NULL,
+                    record: ares_gpu::DevicePtr::NULL,
+                    plan: ares_gpu::DevicePtr::NULL,
+                };
+                first += rows;
+                chunk
+            })
+            .collect();
+        PassAt { chunks, hidden: ares_gpu::DevicePtr::NULL, far_stage: None }
+    }
+
+    #[test]
+    fn groups_cover_whole_chunks_and_keep_a_small_last_chunk_with_the_one_before() {
+        let at = pass_at(&[8, 8, 8]);
+        let micro = [(0, 8), (8, 8), (16, 8)];
+        let groups = groups_of(&at, &micro, true).unwrap();
+        assert_eq!(
+            groups,
+            [
+                PassGroup { chunks: 0..1, micro: 0..1, first: 0, rows: 8 },
+                PassGroup { chunks: 1..2, micro: 1..2, first: 8, rows: 8 },
+                PassGroup { chunks: 2..3, micro: 2..3, first: 16, rows: 8 },
+            ]
+        );
+        // A pass that is not handed over in groups (read whole, or no split by layers) is
+        // one group of all the chunks.
+        let groups = groups_of(&at, &micro, false).unwrap();
+        assert_eq!(groups, [PassGroup { chunks: 0..3, micro: 0..3, first: 0, rows: 24 }]);
+        // Several micro-batches in a chunk.
+        let at = pass_at(&[16, 8]);
+        let micro = [(0, 8), (8, 8), (16, 8)];
+        let groups = groups_of(&at, &micro, true).unwrap();
+        assert_eq!(
+            groups,
+            [
+                PassGroup { chunks: 0..1, micro: 0..2, first: 0, rows: 16 },
+                PassGroup { chunks: 1..2, micro: 2..3, first: 16, rows: 8 },
+            ]
+        );
+        // A last chunk under a quarter of the one before joins it; one at a quarter does not.
+        let at = pass_at(&[8192, 8192, 300]);
+        let micro = [(0, 8192), (8192, 8192), (16384, 300)];
+        let groups = groups_of(&at, &micro, true).unwrap();
+        assert_eq!(
+            groups,
+            [
+                PassGroup { chunks: 0..1, micro: 0..1, first: 0, rows: 8192 },
+                PassGroup { chunks: 1..3, micro: 1..3, first: 8192, rows: 8492 },
+            ]
+        );
+        let at = pass_at(&[8192, 8192, 3000]);
+        let micro = [(0, 8192), (8192, 8192), (16384, 3000)];
+        assert_eq!(groups_of(&at, &micro, true).unwrap().len(), 3);
+    }
+
+    /// A pass handed over in groups has a group a chunk; read whole it is one group of all its
+    /// chunks, whatever the chunks are.
+    #[test]
+    fn chunks_form_groups_of_one_when_handed_over_and_one_group_when_read_whole() {
+        // One group of the first `end` chunks (a one-element array of a range is a lint).
+        let first = |end: usize| vec![Range { start: 0, end }];
+        assert_eq!(chunk_groups(&[8192, 8192, 8192], true), [0..1, 1..2, 2..3]);
+        assert_eq!(chunk_groups(&[8192, 8192, 8192], false), first(3));
+        assert_eq!(chunk_groups(&[8192, 8192, 300], true), [0..1, 1..3]);
+        assert_eq!(chunk_groups(&[8192, 8192, 300], false), first(3));
+        assert_eq!(chunk_groups(&[8192], true), first(1));
+        assert!(chunk_groups(&[], true).is_empty() && chunk_groups(&[], false).is_empty());
+    }
+
+    #[test]
+    fn a_pass_whose_chunks_do_not_cover_its_micro_batches_is_refused() {
+        let at = pass_at(&[8]);
+        assert!(groups_of(&at, &[(0, 4)], true).is_err());
+        assert!(groups_of(&at, &[(0, 8), (8, 8)], true).is_err());
+    }
+
+    #[test]
+    fn a_passes_progress_counts_what_each_part_has_seen_done() {
+        let micro: Vec<(u32, u32)> = (0..64).map(|i| (i * 512, 512)).collect();
+        let at = pass_at(&[8192, 8192, 8192, 8192]);
+        let groups = groups_of(&at, &micro, true).unwrap();
+        assert_eq!(groups.len(), 4);
+        // The first device (36 of 40 layers) has run 16 micro-batches through 35 layers and
+        // one more: it has seen 36 * 16 + 16 = 592 of 2560 done, not 88 %.
+        let first = pass_share(&groups[0], 36, 35, 16, 0, 64, 40);
+        assert_eq!(first, ares_runtime::share_of(576, 2560));
+        // In its second group it counts its own layers of the group before, not all the
+        // model's: 16 * 36 + 20 * 16 = 896 of 2560 (35 %), where the model's layers would
+        // give 16 * 40 + 20 * 16 = 960.
+        let ahead = pass_share(&groups[1], 36, 20, 0, 0, 64, 40);
+        assert_eq!(ahead, ares_runtime::share_of(896, 2560));
+        // The next device (4 layers) has received the first group's 16 micro-batches, which
+        // the 36 layers before it have run: 576 done before it runs a layer. The device
+        // ahead's second group does not count for it.
+        let behind = pass_share(&groups[0], 4, 0, 0, 16 * 36, 64, 40);
+        assert_eq!(behind, ares_runtime::share_of(576, 2560));
+        assert!(ahead > behind);
+        // The first group done on all the model's layers is a quarter, and the next group
+        // starts where it ended.
+        let done = pass_share(&groups[0], 4, 4, 0, 16 * 36, 64, 40);
+        assert_eq!(done, ares_runtime::share_of(640, 2560));
+        assert_eq!(pass_share(&groups[1], 4, 0, 0, 16 * 36, 64, 40), done);
     }
 }

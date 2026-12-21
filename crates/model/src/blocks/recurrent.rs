@@ -57,18 +57,21 @@ pub(crate) struct Layout {
     /// The most rows of a draft window.
     window: u64,
     kept: u64,
+    /// The largest delta-rule state of one layer and slot, in bytes.
+    max_delta: u64,
 }
 
 impl Layout {
     /// No layers yet, for windows of up to `window_rows` rows (0: no windows).
     pub(crate) fn new(format: StateFormat, window_rows: u32) -> Self {
-        Self { format, window: u64::from(window_rows), kept: 0 }
+        Self { format, window: u64::from(window_rows), kept: 0, max_delta: 0 }
     }
 
     /// Places a layer of `shape` in `slot`, behind the extents declared there
     /// before, and its kept inputs behind those of the layers before.
     pub(crate) fn layer(&mut self, shape: RecurrentShape, slot: &mut SlotLayout) -> Layer {
         let (conv, delta) = place(&shape, self.format, slot);
+        self.max_delta = self.max_delta.max(shape.delta_state_len() * self.format.bytes());
         let mut kept = [0u64; 4];
         let sizes = [
             u64::from(shape.conv_dim()),
@@ -86,6 +89,22 @@ impl Layout {
     /// Bytes of the kept inputs of the layers placed so far.
     pub(crate) fn kept_bytes(&self) -> u64 {
         self.kept
+    }
+
+    /// Branch state slots all the trees of a step can need: every row of the
+    /// step's windows belongs to at most one tree, and a forest of `rows`
+    /// rows has at most `(rows - 1) / 2` branching nodes.
+    fn branch_slots(&self) -> u32 {
+        if self.window <= 1 {
+            0
+        } else {
+            ((self.window - 1) / 2).min(u64::from(ares_runtime::MAX_TREE_BRANCH_SLOTS)) as u32
+        }
+    }
+
+    /// Bytes of the branch state slots ([`Layout::branch_slots`]).
+    pub(crate) fn tree_bytes(&self) -> u64 {
+        self.max_delta * u64::from(self.branch_slots())
     }
 }
 
@@ -106,6 +125,11 @@ pub(crate) struct Inputs {
 pub(crate) struct Recurrent<B: Gpu = Cuda> {
     format: StateFormat,
     kept: Option<B::DeviceBuffer>,
+    /// Branch states of tree rows, one layer's delta matrices per branch
+    /// slot, reused by every layer in turn. Every tree of a step uses a
+    /// branch slot range of its own (assigned when the record is written).
+    tree: Option<B::DeviceBuffer>,
+    tree_branch_stride: u64,
 }
 
 impl<B: Gpu> Recurrent<B> {
@@ -117,6 +141,7 @@ impl<B: Gpu> Recurrent<B> {
         ledger: &mut Ledger,
         label: &str,
         layout: &Layout,
+        trees: bool,
     ) -> Result<Self, ModelError> {
         let bytes = layout.kept_bytes();
         if bytes > 0 {
@@ -124,7 +149,19 @@ impl<B: Gpu> Recurrent<B> {
         }
         let device = ares_gpu::device_of(device);
         let kept = (bytes > 0).then(|| B::DeviceBuffer::new(device, bytes)).transpose()?;
-        Ok(Self { format: layout.format, kept })
+        let branch_slots = layout.branch_slots();
+        let format = layout.format;
+        let elements = layout.max_delta / format.bytes();
+        let (tree, tree_branch_stride) = if trees && branch_slots > 0 && elements > 0 {
+            let branch_stride = elements;
+            let bytes = branch_stride * u64::from(branch_slots) * format.bytes();
+            ledger.reserve(format!("{label} tree branch state"), bytes)?;
+            let buffer = B::DeviceBuffer::new(device, bytes)?;
+            (Some(buffer), branch_stride)
+        } else {
+            (None, 0)
+        };
+        Ok(Self { format, kept, tree, tree_branch_stride })
     }
 
     /// Bytes a draft window's kept inputs take.
@@ -157,6 +194,8 @@ impl<B: Gpu> Recurrent<B> {
     /// the layer's `dt_bias` and `ssm_a`), and the commit of the convolution
     /// windows of the direct rows. Window rows leave the state as it is.
     /// `arena` is the state arena, `slot_bytes` the bytes of one of its slots.
+    /// `trees`: some segment of the step is a draft tree; only then does the delta rule run
+    /// the kernel that walks trees, the one every other step runs has no tree walk.
     ///
     /// # Safety
     ///
@@ -180,9 +219,15 @@ impl<B: Gpu> Recurrent<B> {
         ssm_a: DevicePtr,
         arena: DevicePtr,
         slot_bytes: u64,
+        trees: bool,
     ) -> Result<(), ModelError> {
         let shape = layer.shape;
         let (conv, delta) = (arena.offset(layer.conv), arena.offset(layer.delta));
+        let tree_scratch = match (&self.tree, trees) {
+            (_, false) => DevicePtr::NULL,
+            (Some(scratch), true) => scratch.ptr(),
+            (None, true) => return Err(invalid("a draft tree in a step, but no tree scratch")),
+        };
         let (conv_stride, delta_stride) = (slot_bytes / 4, slot_bytes / self.format.bytes());
         // SAFETY: the caller's contract.
         unsafe {
@@ -214,6 +259,8 @@ impl<B: Gpu> Recurrent<B> {
                 delta,
                 delta_stride,
                 out,
+                tree_scratch,
+                self.tree_branch_stride,
             )?;
             kernels.conv_commit(
                 stream,

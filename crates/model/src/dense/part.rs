@@ -149,6 +149,10 @@ pub struct Options {
     /// A DFlash drafter from a file of its own: it drafts when windows may
     /// carry drafts, on the device that embeds (not under a layer split).
     pub dflash: Option<Arc<crate::dflash::File>>,
+    /// Whether the drafters offer best-first draft trees and the model
+    /// verifies them. False offers chains only, for alternating measurements;
+    /// tree-only memory is then not allocated.
+    pub trees: bool,
     /// Under a layer split, the rows a device hands to the next at a time: a
     /// step of at least twice as many certain rows is cut into groups of this
     /// size, and the devices work on different groups of the step at once.
@@ -170,6 +174,8 @@ pub struct Options {
     /// tool of the tests and of `qwen35_run --launches`, which hold the graphs to the bits of
     /// the launches.
     pub graphs: bool,
+    /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
+    pub lora: Option<Arc<crate::lora::LoraSet>>,
     /// Pages of the pool of K/V and keys as the runtime lays it out (`DeviceContext::pages`):
     /// what the bytes of a page in VRAM are counted over where some pages are far
     /// ([`Options::near_pages`]); 0 where every page is in VRAM.
@@ -207,9 +213,11 @@ impl Default for Options {
             mtp: true,
             mtp_file: None,
             dflash: None,
+            trees: true,
             pipeline_rows: 256,
             profile: None,
             graphs: true,
+            lora: None,
             pool_pages: 0,
             near_pages: None,
         }
@@ -326,6 +334,10 @@ pub struct StepEnv<'a, B: Gpu = Cuda> {
     pub tokens: &'a [u32],
     /// The segments of the record.
     pub segments: &'a [Segment],
+    /// Per segment: whether it is one draft tree (empty: none).
+    pub trees: &'a [bool],
+    /// Per row: its parent row in a tree segment (empty: none).
+    pub tree_parents: &'a [i32],
     /// The page tables on the device (`table_stride` entries per slot) and the
     /// memory of the pages.
     pub tables: DevicePtr,
@@ -386,6 +398,21 @@ struct Group {
     record: u64,
 }
 
+/// How a draft window of the last step ended, for the MTP block to follow it.
+#[derive(Clone, Debug)]
+struct WindowEnd {
+    slot: u32,
+    /// The window's first row in its step, where the commit names it; `None` where the caller
+    /// knows only its cells.
+    row0: Option<u32>,
+    /// The rows of the window that count.
+    rows: u32,
+    /// The window's first cell.
+    position: u32,
+    /// The step rows of a tree's accepted path; empty for a chain.
+    path: Vec<u32>,
+}
+
 /// One device's part of the model, which runs the layer graph of architecture `A`.
 pub struct Part<B: Gpu, A: DenseArchitecture> {
     index: usize,
@@ -431,9 +458,9 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     rec: Recurrent<B>,
     /// The step whose deferred segments wait for their commit.
     has_deferred: bool,
-    /// The outcome of the last step's draft windows, as (slot, rows that
-    /// count), until the MTP block has followed that step.
-    outcomes: Vec<(u32, u32)>,
+    /// The outcome of the last step's draft windows, until the MTP block has
+    /// followed that step.
+    outcomes: Vec<WindowEnd>,
     /// Whether every row of the step being enqueued is generated: a single
     /// row or a row of a draft window, none of a prompt.
     generating: bool,
@@ -473,6 +500,11 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// Whether the last [`Part::prepare`] or fused kernel prepared for the
     /// decode kernels in several launches ([`Part::in_batches`]).
     batched: std::cell::Cell<bool>,
+    /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
+    /// count), or `None` for a step without adapters.
+    lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
+    /// The adapters with a non-zero scale on some row of the step.
+    lora_active: Vec<bool>,
     page_bytes: u64,
     /// The model's MTP block, on the device that holds it.
     mtp: Option<mtp::Mtp<B, A>>,
@@ -773,6 +805,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             index,
             LoadOptions {
                 layouts: opts.layouts,
+                lora: opts.lora.clone(),
                 precision: opts.precision,
                 decode_rows,
                 prompt_rows,
@@ -831,6 +864,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // page by its far slot (`kv::converted_entry`), the step's by its page, and without
             // exact entries nothing else would write the far slots (Q9).
             block.is_some_and(|b| b.main_exact || exact_slots > 0) || opts.near_of(pages).is_some(),
+            if opts.trees { opts.window_rows } else { 0 },
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
@@ -891,7 +925,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let state_label = format!("{name} recurrent state");
         let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout)?;
+        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, opts.trees)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
@@ -983,11 +1017,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let places =
             Places::new(device, ram, checkpoint.bytes(), checkpoints, opts.profile.is_some())?;
         let rope = &c.attention.rope;
+        // The device weights hold the adapter slices; the part does not need the host's
+        // dequantized copies after this point.
+        let mut stored_opts = opts.clone();
+        stored_opts.lora = None;
         Ok(Self {
             index,
             n_devices: placement.n_devices(),
             split: placement.split,
-            opts: opts.clone(),
+            opts: stored_opts,
             device: device.clone(),
             kernels: kernels.clone(),
             layers,
@@ -1037,6 +1075,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             parcels: Vec::new(),
             normed: Normed::No,
             batched: std::cell::Cell::new(false),
+            lora_step: std::cell::Cell::new(None),
+            lora_active: Vec::new(),
             page_bytes,
             mtp,
             inbound: None,
@@ -1271,6 +1311,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // A group with a row past the indexer's dense limit reads device-made lists.
             let last = group.segments.iter().map(|s| s.pos0 as u32 + s.n_rows).max().unwrap_or(0);
             if self.indexer.is_some() && self.dense_limit.is_some_and(|limit| last > limit) {
+                if env.trees.iter().any(|&tree| tree) {
+                    return Err(invalid(
+                        "a draft tree row past the indexer's dense limit is verified as a chain",
+                    ));
+                }
                 self.plan_lists(env.stream, g, group, last, &mut planned)?;
                 continue;
             }
@@ -1280,6 +1325,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.plan_config,
                 group.dims.n_rows,
                 &group.segments,
+                env.trees,
+                env.tree_parents,
                 &self.page_tab,
                 self.table_stride,
                 self.s.attn_state_bytes,
@@ -1418,7 +1465,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// name them. The conversions are queued here, in front of the step's
     /// kernels.
     fn prepare_kv(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        let reaches = kv::reaches(env.segments, env.replay);
+        let reaches = kv::reaches(env.segments, env.replay, env.trees);
         let (kernels, status) = (self.attention.as_ref(), self.at(self.s.status));
         let (stream, tables, pages) = (env.stream, env.tables, env.pages);
         self.kv.prepare(kernels, stream, &reaches, &self.page_tab, tables, pages, status, true)?;
@@ -1455,7 +1502,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             ));
         }
         self.mtp_follow(env.stream, env.tables, env.pages)?;
-        let reaches = kv::reaches(env.segments, env.replay);
+        let reaches = kv::reaches(env.segments, env.replay, env.trees);
         self.prepare_mtp_kv(env, &reaches)?;
         self.mtp_before(env, true)
     }
@@ -1494,16 +1541,69 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// Tells the part how the draft windows of the last step ended: for each,
-    /// the slot and the rows of its window that count. The cells of its
-    /// sequence up to them are settled, and the MTP block follows those rows.
-    pub fn commit_windows(&mut self, accepted: impl IntoIterator<Item = (u32, u32)>) {
-        let accepted: Vec<(u32, u32)> = accepted.into_iter().collect();
-        self.kv.commit_windows(&accepted, &self.page_tab);
+    /// the slot, the first cell of its window and the rows of it that count.
+    /// The cells of its sequence up to them are settled, and the MTP block
+    /// follows those rows.
+    pub fn commit_windows(&mut self, accepted: impl IntoIterator<Item = (u32, u32, u32)>) {
+        let accepted: Vec<(u32, u32, u32)> = accepted.into_iter().collect();
+        let settled: Vec<(u32, u32)> =
+            accepted.iter().map(|&(slot, _, rows)| (slot, rows)).collect();
+        self.kv.commit_windows(&settled, &self.page_tab);
         if let Some(m) = &mut self.mtp {
             let (kv, page_tab) = m.kv_mut(&self.page_tab);
-            kv.commit_windows(&accepted, page_tab);
+            kv.commit_windows(&settled, page_tab);
         }
-        self.outcomes = accepted;
+        // The caller names the cells of a window, not its rows in the step: the block finds
+        // the outcome of a slot by the slot alone.
+        self.outcomes = accepted
+            .into_iter()
+            .map(|(slot, position, rows)| WindowEnd {
+                slot,
+                row0: None,
+                rows,
+                position,
+                path: Vec::new(),
+            })
+            .collect();
+    }
+
+    /// The windows of the step before as the runtime's commit names them, each as (slot, its
+    /// first row in that step, rows that count, its first cell, the rows of its accepted path
+    /// for a tree, none for a chain): their accepted paths commit their K and V at the
+    /// canonical cells, and the MTP block follows them.
+    pub fn commit_tree_windows(
+        &mut self,
+        commits: impl IntoIterator<Item = (u32, u32, u32, u32, Vec<u32>)>,
+    ) {
+        self.outcomes = commits
+            .into_iter()
+            .map(|(slot, row0, rows, position, path)| WindowEnd {
+                slot,
+                row0: Some(row0),
+                rows,
+                position,
+                path,
+            })
+            .collect();
+    }
+
+    /// Appends the accepted paths of trees at their canonical K and V cells.
+    pub fn commit_tree_kv(
+        &mut self,
+        stream: &B::Stream,
+        windows: &[kv::TreeCommit],
+        tables: DevicePtr,
+        pages: DevicePtr,
+    ) -> Result<(), ModelError> {
+        if !self.kv.has_tree() {
+            return Ok(());
+        }
+        let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
+        // SAFETY: the caller's; the kept tree rows are the step before's and the
+        // tables now hold its entries.
+        unsafe {
+            self.kv.commit_tree_kv(&kernels, stream, windows, tables, pages, self.at(self.s.status))
+        }
     }
 
     /// Cuts a step into groups of rows, which a layer split hands over one by
@@ -1625,6 +1725,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let mut result = Ok(());
             for (g, group) in groups.iter().enumerate() {
                 let group_env = StepEnv {
+                    trees: env.trees,
+                    tree_parents: &[],
                     stream: env.stream,
                     step: self.group_records.ptr().offset(group.record),
                     dims: group.dims,
@@ -1714,6 +1816,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
+        trees: bool,
+        pages: DevicePtr,
     ) -> Result<(), ModelError> {
         if !std::mem::take(&mut self.has_deferred) {
             return Err(invalid("there is no draft window to commit"));
@@ -1741,7 +1845,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         // SAFETY: nothing of the next step was enqueued yet: the kept keys, the plan and the
         // rotary rows are the last step's.
-        unsafe { self.commit_index(stream, step, dims) }
+        unsafe { self.commit_index(stream, step, dims, trees, pages) }
     }
 
     /// The first stage of [`Part::enqueue`], for tests that drive a block
@@ -1813,6 +1917,27 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.rotary = rotary;
     }
 
+    /// The LoRA scales of the next step: the device pointer to the per-row scales and the
+    /// number of adapters each row has, or `None` for no LoRA on this step.
+    pub fn set_lora_step(&mut self, lora: Option<(DevicePtr, u32)>, active: Vec<bool>) {
+        self.lora_step.set(lora);
+        self.lora_active = if lora.is_some() { active } else { Vec::new() };
+    }
+
+    /// Which `(adapter, tensor)` pairs the part's device bound.
+    pub(crate) fn lora_bound_pairs(&self) -> &[(u32, String)] {
+        &self.w.lora_bound
+    }
+
+    /// Whether the adapter group `id` has any adapter active on this step.
+    pub(crate) fn lora_group_active(&self, id: u32) -> bool {
+        let Some(group) = self.w.lora_groups.get(id as usize) else { return false };
+        group
+            .entries
+            .iter()
+            .any(|e| self.lora_active.get(e.adapter as usize).copied().unwrap_or(false))
+    }
+
     /// The rotary positions of the step's rows, as [`Part::set_rotary`] gave them.
     pub(super) fn rotary_of_step(&self) -> Vec<[i32; 4]> {
         self.rotary.clone()
@@ -1847,6 +1972,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // caller's.
             unsafe {
                 self.layers.embed_gather(stream, env.step, dims, &source, x)?;
+                self.lora_embed(stream, env.step, x, dims.n_rows)?;
                 rows::splice(stream, x, self.d, &std::mem::take(&mut self.spliced))?;
             }
             if self.streams.is_some() {
@@ -1896,12 +2022,19 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         unsafe {
             self.prepare(stream, picked, self.d, dims.n_out, &parts, Prepared::default())?;
             match (parts.as_slice(), dims.n_out) {
-                ([whole], n) => self.product(stream, whole, n, logits)?,
+                ([whole], n) => self.product_picked(stream, whole, picked, n, logits, env.step)?,
                 // One row: every part writes its columns where they belong.
                 (parts, 1) => {
                     let mut at = 0u64;
                     for part in parts {
-                        self.product(stream, part, 1, logits.offset(at * 4))?;
+                        self.product_picked(
+                            stream,
+                            part,
+                            picked,
+                            1,
+                            logits.offset(at * 4),
+                            env.step,
+                        )?;
                         at += u64::from(part.n_out);
                     }
                 }
@@ -1910,7 +2043,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 (parts, n) => {
                     let (mut aside, mut at) = (self.at(self.s.logit_parts), 0u32);
                     for part in parts {
-                        self.product(stream, part, n, aside)?;
+                        self.product_picked(stream, part, picked, n, aside, env.step)?;
                         self.layers
                             .place_rows(stream, aside, logits, n, part.n_out, head.n_out, at)?;
                         aside = aside.offset(u64::from(n) * u64::from(part.n_out) * 4);
@@ -2109,9 +2242,15 @@ fn streams_of<B: Gpu>(
         .flat_map(|m| [Some(m.down.ty), Some(m.up.ty), m.inject.map(|i| i.ty)])
         .flatten()
         .collect();
-    // A device without the fused read for these mixers reads through the chain of separate
+    // A device without the fused read for these mixers, or a mixer matrix adapted by LoRA
+    // (whose delta the chain of separate products adds), reads through the chain of separate
     // kernels (`part/streams.rs`).
-    let fused = kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
+    let lora_mixers = streams.blocks.iter().flatten().chain(&streams.head).any(|m| {
+        m.down.lora != crate::pipeline::weights::NO_LORA
+            || m.up.lora != crate::pipeline::weights::NO_LORA
+            || m.inject.is_some_and(|i| i.lora != crate::pipeline::weights::NO_LORA)
+    });
+    let fused = !lora_mixers && kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
     if fused {
         // Whether each shape's fused read is faster in one launch or in two, on this device; a
         // probe that fails leaves the shape on the two launches.

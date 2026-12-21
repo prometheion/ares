@@ -15,6 +15,7 @@ use super::profile::Phase;
 use super::{Part, StepEnv};
 use crate::blocks::invalid;
 use crate::dense::DenseArchitecture;
+use crate::pipeline::weights::NO_LORA;
 
 /// The prepared forms of an input that the products of a group of matrices
 /// read.
@@ -213,13 +214,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         n: u32,
     ) -> Result<(), ModelError> {
         let shape = r.shape;
-        let forms = self.forms(&[&r.out], n)?;
-        self.batched.set(forms.batched);
+        let form = self.forms(&[&r.out], n)?;
+        self.batched.set(form.batched);
         let weight = self.w.at(r.ssm_norm);
+        // An adapted output projection reads the gated norm's f32 values as its low-rank
+        // delta's input; the fused kernels write them too when this matrix is adapted.
+        let f32_out = (r.out.lora != crate::pipeline::weights::NO_LORA
+            && self.lora_group_active(r.out.lora))
+        .then_some(o);
         // SAFETY: the scratch holds either form of the widest input for the
         // most rows; the weight is in the arena.
         unsafe {
-            if forms.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
+            if form.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
                 self.layers.gated_norm_f16(
                     stream,
                     self.gate,
@@ -231,11 +237,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     shape.n_v_heads,
                     shape.head_dim,
                     self.eps,
+                    f32_out,
                 )?;
                 return Ok(());
             }
-            for (first, rows, act) in self.act_ranges(forms.batched, shape.value_dim(), n) {
+            for (first, rows, act) in self.act_ranges(form.batched, shape.value_dim(), n) {
                 let at = u64::from(first) * u64::from(shape.value_dim()) * 4;
+                let out = f32_out.map(|p| p.offset(at));
                 self.layers.gated_norm_quant(
                     stream,
                     self.gate,
@@ -246,11 +254,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     rows * shape.n_v_heads,
                     shape.head_dim,
                     self.eps,
+                    out,
                 )?;
             }
             // More heads than the fused kernel for f16 keeps: converted from
             // the copy the quantizing one left.
-            if forms.f16 {
+            if form.f16 {
                 let have = Prepared { int8: true, f16: false };
                 self.prepare(stream, o, shape.value_dim(), n, &[&r.out], have)?;
             }
@@ -334,12 +343,54 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// `y = m x` for the `n` rows that [`Part::prepare`] or a fused kernel
-    /// prepared.
+    /// prepared, with `x` the plain f32 rows the products (and a LoRA delta) read.
+    ///
+    /// # Safety
+    ///
+    /// `x` must address `n * m.n_in` f32 values and `y` `n * m.n_out` f32 values on the
+    /// stream's device.
+    pub(crate) unsafe fn product(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        n: u32,
+        y: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { self.product_weight(stream, m, n, y)? };
+        // SAFETY: the caller's.
+        unsafe { self.lora_add(stream, m, x, y, n) }
+    }
+
+    /// [`Part::product`] for the wanted rows of the output head, whose scales are those of
+    /// the record rows `record`'s list of picked rows names.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::product`], with `record` addressing the step record on the device and `n`
+    /// the number of its picked rows.
+    pub(crate) unsafe fn product_picked(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        n: u32,
+        y: DevicePtr,
+        record: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { self.product_weight(stream, m, n, y)? };
+        // SAFETY: the caller's.
+        unsafe { self.lora_add_picked(stream, m, x, y, n, record) }
+    }
+
+    /// The weight product of [`Part::product`], without its LoRA delta.
     ///
     /// # Safety
     ///
     /// `y` must address `n * m.n_out` f32 values on the stream's device.
-    pub(crate) unsafe fn product(
+    unsafe fn product_weight(
         &self,
         stream: &B::Stream,
         m: &Mat,
@@ -369,47 +420,273 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if self.batched.get() {
             for (first, rows, act) in self.act_ranges(true, m.n_in, n) {
                 let at = y.offset(u64::from(first) * u64::from(m.n_out) * 4);
-                // SAFETY: as below; the range is inside the caller's rows.
+                // SAFETY: the activations were prepared for this path and the range is
+                // inside the caller's rows.
                 unsafe {
                     self.kernels.matvec(stream, m.ty, w, act, at, m.n_in, m.n_out, rows)?;
                 }
             }
-            return Ok(());
-        }
-        // SAFETY: the matrix is in the arena as the file stores it and the
-        // activations were prepared for this path by `prepare`.
-        unsafe {
-            match self.path(m, n)? {
-                None => self.kernels.matvec(
-                    stream,
-                    m.ty,
-                    w,
-                    self.at(self.s.act_q),
-                    y,
-                    m.n_in,
-                    m.n_out,
-                    n,
-                )?,
-                Some(path) => {
-                    let act = match path {
-                        PrefillPath::Int8 => self.s.act_q,
-                        PrefillPath::F16 | PrefillPath::F16Flush => self.s.act_h,
-                    };
-                    self.kernels.matmul(
+        } else {
+            // SAFETY: the matrix is in the arena as the file stores it and the
+            // activations were prepared for this path by `prepare`.
+            unsafe {
+                match self.path(m, n)? {
+                    None => self.kernels.matvec(
                         stream,
                         m.ty,
-                        path,
                         w,
-                        self.at(act),
+                        self.at(self.s.act_q),
                         y,
                         m.n_in,
                         m.n_out,
                         n,
-                    )?
+                    )?,
+                    Some(path) => {
+                        let act = match path {
+                            PrefillPath::Int8 => self.s.act_q,
+                            PrefillPath::F16 | PrefillPath::F16Flush => self.s.act_h,
+                        };
+                        self.kernels.matmul(
+                            stream,
+                            m.ty,
+                            path,
+                            w,
+                            self.at(act),
+                            y,
+                            m.n_in,
+                            m.n_out,
+                            n,
+                        )?
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Adds the LoRA delta of `m` to the product `y` from the plain f32 rows `x` (`n` rows).
+    ///
+    /// # Safety
+    ///
+    /// `x` must address `n * m.n_in` f32 values, `y` `n * m.n_out` f32 values, and the scratch
+    /// must hold the low-rank temporary.
+    pub(crate) unsafe fn lora_add(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { self.lora_add_rows(stream, m, x, y, n, 0) }
+    }
+
+    /// [`Part::lora_add`] for rows starting at `row_offset` of the group being enqueued (a
+    /// chunk of a stream read); the step's rows of the group start at `self.row_base`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::lora_add`].
+    pub(crate) unsafe fn lora_add_rows(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        row_offset: u32,
+    ) -> Result<(), ModelError> {
+        if m.lora == NO_LORA || n == 0 {
+            return Ok(());
+        }
+        let Some((scales, count)) = self.lora_step.get() else {
+            return Ok(());
+        };
+        if count != self.w.lora_adapters {
+            return Err(invalid(format!(
+                "a step names {count} LoRA adapters and the model holds {}",
+                self.w.lora_adapters
+            )));
+        }
+        if scales == DevicePtr::NULL {
+            return Ok(());
+        }
+        let Some(group) = self.w.lora_groups.get(m.lora as usize) else {
+            return Err(invalid("a LoRA group past the model's groups"));
+        };
+        let first_row = u64::from(self.row_base) + u64::from(row_offset);
+        let scales = scales.offset(first_row * u64::from(count) * 4);
+        let tmp = self.at(self.s.lora);
+        for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
+            // entry's shape; the scales address `n * count` f32 values from the group's first
+            // row, with the adapter's at each row.
+            unsafe {
+                self.kernels.lora_rank(
+                    stream,
+                    x,
+                    self.w.at(entry.a),
+                    tmp,
+                    n,
+                    entry.n_in,
+                    entry.rank,
+                )?;
+                self.kernels.lora_add(
+                    stream,
+                    tmp,
+                    self.w.at(entry.b),
+                    y,
+                    scales.offset(u64::from(entry.adapter) * 4),
+                    n,
+                    entry.rank,
+                    entry.n_out,
+                    count,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Part::lora_add`] for the wanted rows of the output head: the scale of row `row` is
+    /// that of record row `picked[row]` in the record's list of picked rows.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::lora_add`], with `record` addressing the full step record on the device.
+    unsafe fn lora_add_picked(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        x: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        record: DevicePtr,
+    ) -> Result<(), ModelError> {
+        if m.lora == NO_LORA || n == 0 {
+            return Ok(());
+        }
+        let Some((scales, count)) = self.lora_step.get() else {
+            return Ok(());
+        };
+        if count != self.w.lora_adapters {
+            return Err(invalid(format!(
+                "a step names {count} LoRA adapters and the model holds {}",
+                self.w.lora_adapters
+            )));
+        }
+        if scales == DevicePtr::NULL {
+            return Ok(());
+        }
+        let Some(group) = self.w.lora_groups.get(m.lora as usize) else {
+            return Err(invalid("a LoRA group past the model's groups"));
+        };
+        let tmp = self.at(self.s.lora);
+        for entry in &group.entries {
+            if !self.lora_active.get(entry.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            // SAFETY: the adapter matrices and the scratch are in the arena and sized for the
+            // entry's shape; `record` is the step's record whose picked rows name the scales.
+            unsafe {
+                self.kernels.lora_rank(
+                    stream,
+                    x,
+                    self.w.at(entry.a),
+                    tmp,
+                    n,
+                    entry.n_in,
+                    entry.rank,
+                )?;
+                self.kernels.lora_add_picked(
+                    stream,
+                    record,
+                    tmp,
+                    self.w.at(entry.b),
+                    y,
+                    scales.offset(u64::from(entry.adapter) * 4),
+                    n,
+                    entry.rank,
+                    entry.n_out,
+                    count,
+                    0,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The plain f32 rows of a half block's input (the normed residual stream, or the streams
+    /// read of qwen4exp), at this group's rows.
+    pub(crate) fn half_input(&self) -> DevicePtr {
+        self.rows(self.s.xn, self.d)
+    }
+
+    /// The plain f32 rows of a core half's output (`width` values a row) before its output
+    /// projection, at this group's rows.
+    pub(crate) fn core_input(&self, width: u32) -> DevicePtr {
+        self.rows(self.s.o, width)
+    }
+
+    /// Adds the embedding table's LoRA delta to the gathered rows at `x` from the step record
+    /// at `record`.
+    pub(crate) unsafe fn lora_embed(
+        &self,
+        stream: &B::Stream,
+        record: DevicePtr,
+        x: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some((scales, count)) = self.lora_step.get() else { return Ok(()) };
+        if count != self.w.lora_adapters {
+            return Err(invalid(format!(
+                "a step names {count} LoRA adapters and the model holds {}",
+                self.w.lora_adapters
+            )));
+        }
+        if scales == DevicePtr::NULL || self.w.lora_embed.is_empty() {
+            return Ok(());
+        }
+        let scales = scales.offset(u64::from(self.row_base) * u64::from(count) * 4);
+        for e in &self.w.lora_embed {
+            if !self.lora_active.get(e.adapter as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            // SAFETY: the adapter table and the rows are on the device; `x` holds `rows` rows
+            // of `d` values.
+            unsafe {
+                self.kernels.lora_embed_add(
+                    stream,
+                    record,
+                    self.w.at(e.a),
+                    self.w.at(e.b),
+                    x,
+                    scales.offset(u64::from(e.adapter) * 4),
+                    rows,
+                    e.rank,
+                    self.d,
+                    self.w.embedding.map_or(0, |e| e.table.n_vocab),
+                    count,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `gate = silu(gate) * up` in place, as the f32 activation a LoRA delta on a down
+    /// projection reads after the quantized/f16 form was prepared for the base product.
+    pub(crate) unsafe fn silu_mul_f32(
+        &self,
+        stream: &B::Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        n: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's buffers hold `n` f32 values.
+        unsafe { Ok(self.kernels.silu_mul_f32(stream, gate, up, gate, n)?) }
     }
 
     // --- exchange ----------------------------------------------------------------

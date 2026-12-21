@@ -1074,6 +1074,20 @@ mod tests {
     }
 
     #[test]
+    fn draft_trees_are_always_on_and_have_no_option() {
+        // Every load offers trees: there is no switch, so the name is an unknown option like any
+        // other, in each of its spellings.
+        assert!(options::find("--draft-trees").is_none());
+        for (args, name) in [
+            (&["--model=m", "--draft-trees", "on"][..], "--draft-trees"),
+            (&["--model=m", "--draft-trees=off"], "--draft-trees=off"),
+            (&["--draft-trees", "--model=m"], "--draft-trees"),
+        ] {
+            assert_eq!(parse_strs(args), Err(unknown(name)), "{args:?}");
+        }
+    }
+
+    #[test]
     fn drafters_are_named_one_by_one_by_their_kind_or_a_file() {
         let drafters = |list: &str| run(&["--model=m", "--drafters", list]).model.load.drafters;
         assert_eq!(drafters("mtp"), Some(vec![Drafter::Mtp]));
@@ -1473,6 +1487,7 @@ mod tests {
             ("[m]\nmodel = /m.gguf\n", ":1: a configuration file has no sections"),
             ("model /m.gguf\n", ":1: 'model /m.gguf' is not a key"),
             ("model = /m.gguf\nctx-size = 1\n", ":2: Ares has no option 'ctx-size': the context"),
+            ("model = /m.gguf\ndraft-trees = on\n", ":2: Ares has no option 'draft-trees'"),
             ("model = /m.gguf\nhelp = true\n", ":2: 'help' is not an option to keep in a file"),
             (
                 "model = /m.gguf\nno-reasoning-preserve = true\n",

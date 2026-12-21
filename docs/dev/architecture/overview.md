@@ -14,7 +14,7 @@ compatibility.
 
 | Architecture (`general.architecture`) | Files | Pipeline |
 | --- | --- | --- |
-| `qwen35` | Qwen3.8-27B; Qwen3.5-0.8B for the tests | dense: every weight on the GPUs |
+| `qwen35` | Qwen3.8-27B (the tests use synthetic `qwen35` files) | dense: every weight on the GPUs |
 | `qwen4exp` with experts | Qwen3.8-Flash-Next, Qwen4-35B-A3B | mixture: experts in VRAM slots, a RAM tier and the file on the SSD |
 | `qwen4exp` without experts | a dense Qwen4 (Qwen4-27B is announced, not released; the tests use made-up files) | dense |
 
