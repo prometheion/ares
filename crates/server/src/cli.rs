@@ -463,6 +463,14 @@ pub fn parse_with(
         let mut value = |flag: &'static str| {
             inline.clone().or_else(|| args.next()).ok_or(CliError::MissingValue(flag))
         };
+        if name.strip_prefix("--") == Some(options::RETIRED_KEYS) {
+            // Removed, but still accepted: its value is not read.
+            if inline.is_none() && args.next().is_none() {
+                return Err(CliError::MissingValue("--keys"));
+            }
+            options::ignore_retired("--keys");
+            continue;
+        }
         let Some((opt, kind)) = options::find(name) else { return Err(unknown(whole)) };
         let flag = opt.flag;
         let value = match kind {
@@ -560,6 +568,9 @@ pub fn parse_with(
             let value = text(value)?;
             environ.push(Given { flag, value, place: Some(name) });
         }
+    }
+    if environment("ARES_KEYS").is_some() {
+        options::ignore_retired("ARES_KEYS");
     }
     if config.is_none()
         && let Some(file) = environment("ARES_CONFIG")
@@ -761,6 +772,10 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
     }
     let mut given: Vec<Given> = Vec::new();
     for key in file.keys {
+        if key.name == options::RETIRED_KEYS {
+            options::ignore_retired(place(key.line));
+            continue;
+        }
         let opt = options::of_key(&key.name, "'ares --help' lists the options")
             .map_err(|message| fail(key.line, message))?;
         match opt.flag {
@@ -783,7 +798,7 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
 mod tests {
     use ares_api::Json;
     use ares_core::GgmlType;
-    use ares_cuda::{CacheFormat, KeyFormat, PruneRule};
+    use ares_cuda::{CacheFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
     use ares_server::plan::{
@@ -968,10 +983,6 @@ mod tests {
             assert!(parse_strs(&["--model=m", "--draft-device", value]).is_err(), "{value:?}");
         }
         // The formats that keep exact cells are accepted, for K and V apart.
-        // The indexer's pooled keys: the model's default unless named.
-        assert_eq!(run(&["--model=m"]).model.load.keys, None);
-        assert_eq!(run(&["--model=m", "--keys", "f16"]).model.load.keys, Some(KeyFormat::F16));
-        assert_eq!(run(&["--model=m", "--keys=f32"]).model.load.keys, Some(KeyFormat::F32));
         let load = run(&["--model=m", "--kv", "q5,q4"]).model.load;
         assert_eq!(load.kv, Some((CacheFormat::Q5, CacheFormat::Q4)));
         assert_eq!(
@@ -1195,6 +1206,36 @@ mod tests {
     }
 
     #[test]
+    fn the_removed_keys_option_is_accepted_and_changes_nothing() {
+        let plain = run(&["--model=m"]);
+        options::take_ignored();
+        for args in [
+            &["--model=m", "--keys", "f16"][..],
+            &["--model=m", "--keys=f32"],
+            &["--keys", "anything", "--model=m"],
+        ] {
+            let got = run(args);
+            assert_eq!(got.model, plain.model);
+        }
+        assert_eq!(options::take_ignored(), ["--keys"; 3]);
+        // No value: still the usual mistake.
+        assert!(matches!(
+            parse_strs(&["--model=m", "--keys"]),
+            Err(CliError::MissingValue("--keys"))
+        ));
+        options::take_ignored();
+        // The environment.
+        let env = |name: &str| (name == "ARES_KEYS").then(|| OsString::from("f32"));
+        parse_with([OsString::from("--model=m")], &env).unwrap();
+        assert_eq!(options::take_ignored(), ["ARES_KEYS"]);
+        // A configuration file.
+        let path = file("keys-retired.ini", "keys = f16\n");
+        let args = [OsString::from("--model=m"), OsString::from("--config"), path.clone().into()];
+        parse_with(args, &|_| None).unwrap();
+        assert_eq!(options::take_ignored(), [format!("{}:1", path.display())]);
+    }
+
+    #[test]
     fn mistakes_say_what_to_change() {
         assert_eq!(
             parse_strs(&["--prot", "1"]),
@@ -1230,8 +1271,6 @@ mod tests {
             (&["--window", "wide"], "--window"),
             (&["--kv", "q3"], "--kv"),
             (&["--kv", "q8,q8,q8"], "--kv"),
-            (&["--keys", "q8"], "--keys"),
-            (&["--keys", "f32,f16"], "--keys"),
             (&["--ram", "lots"], "--ram"),
             (&["--ram", "-1"], "--ram"),
             (&["--cache", ""], "--cache"),

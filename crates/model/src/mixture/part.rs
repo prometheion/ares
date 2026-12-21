@@ -249,7 +249,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             kv: (CacheFormat::Q8, CacheFormat::Q8),
-            keys: KeyFormat::F32,
+            keys: KeyFormat::F16,
             state: StateFormat::F32,
             rule: SelectionRule::CellBudget,
             max_rows: MAX_BATCH,

@@ -83,9 +83,36 @@ use crate::plan::LoadOptions;
 /// code) and for whatever else lives on the card.
 pub(crate) const VRAM_HEADROOM: u64 = 256 * MIB;
 
-/// The architectures that have an implementation on the devices.
-pub const IMPLEMENTED: &[&str] =
-    &[ares_model::qwen35::config::ARCHITECTURE, ares_model::qwen4exp::config::ARCHITECTURE];
+/// The signature of every model's load, called from `load_until`.
+type ModelLoad =
+    fn(Gguf, &LoadOptions, &Site, &Arc<AtomicBool>, Instant) -> Result<Loaded, LoadError>;
+
+/// One architecture of a model this build loads as a main model: its `general.architecture`
+/// and the load that runs it. [`MODEL_ARCHITECTURES`] is the one table `load_until` dispatches
+/// through and `ares --help-json` lists, so an architecture cannot be loaded without being
+/// named there.
+struct ModelArchitecture {
+    name: &'static str,
+    load: ModelLoad,
+}
+
+/// The architectures that have an implementation on the devices, in the stable order
+/// `ares --help-json` lists them. Drafter files (`dflash`, the MTP blocks) are not main models.
+const MODEL_ARCHITECTURES: &[ModelArchitecture] = &[
+    ModelArchitecture { name: ares_model::qwen35::config::ARCHITECTURE, load: load_qwen35 },
+    ModelArchitecture { name: ares_model::qwen4exp::config::ARCHITECTURE, load: load_qwen4exp },
+];
+
+/// The `general.architecture` values of the models this build loads as a main model, in a
+/// stable order: the list `ares --help-json` gives as `architectures`.
+pub fn architectures() -> impl Iterator<Item = &'static str> {
+    MODEL_ARCHITECTURES.iter().map(|architecture| architecture.name)
+}
+
+/// Whether `architecture` is one of the models this build loads as a main model.
+pub fn is_implemented(architecture: &str) -> bool {
+    architectures().any(|name| name == architecture)
+}
 
 /// Why a model could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -101,7 +128,7 @@ pub enum LoadError {
     #[error(
         "the model architecture '{0}' has no implementation on the devices: this build runs \
          {implemented}",
-        implemented = IMPLEMENTED.join(", ")
+        implemented = architecture_names()
     )]
     Architecture(String),
     /// What the operator asked for cannot be done; the message says why.
@@ -134,6 +161,11 @@ fn alone(options: &LoadOptions) -> Site {
 
 pub(crate) fn refuse(message: impl Into<String>) -> LoadError {
     LoadError::Options(message.into())
+}
+
+/// The architectures of [`MODEL_ARCHITECTURES`] as one line, for the refusal of an unknown one.
+fn architecture_names() -> String {
+    architectures().collect::<Vec<_>>().join(", ")
 }
 
 /// An error of the model as the load reports it.
@@ -670,9 +702,7 @@ pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
     if architecture == host::ARCHITECTURE {
         return Ok(());
     }
-    if ![ares_model::qwen35::config::ARCHITECTURE, ares_model::qwen4exp::config::ARCHITECTURE]
-        .contains(&architecture.as_str())
-    {
+    if !is_implemented(&architecture) {
         return Err(LoadError::Architecture(architecture));
     }
     check_ngram_table(&gguf, options, &architecture)?;
@@ -715,33 +745,47 @@ fn load_until(
     check_ngram_table(&gguf, options, &architecture)?;
     // Planned against what the loaded models hold: their tiers of experts make room first.
     let _holds = make_room_beside(options);
-    match architecture.as_str() {
-        ares_model::qwen35::config::ARCHITECTURE => {
-            dense::load::<ares_model::qwen35::Architecture>(
-                gguf,
-                options,
-                site,
-                begun,
-                &dense::QWEN35,
-            )
-        }
-        // A file whose layers have no experts goes to the dense pipeline, by the file.
-        ares_model::qwen4exp::config::ARCHITECTURE if dense_qwen4(&gguf)? => {
-            tracing::info!("load: a qwen4exp file without experts, on the dense pipeline");
-            dense::load::<ares_model::qwen4exp::Architecture>(
-                gguf,
-                options,
-                site,
-                begun,
-                &dense::QWEN4_DENSE,
-            )
-        }
-        ares_model::qwen4exp::config::ARCHITECTURE => {
-            qwen4exp::load(gguf, options, site, stop, begun)
-        }
-        host::ARCHITECTURE => host::load(options, begun),
-        _ => Err(LoadError::Architecture(architecture)),
+    if architecture == host::ARCHITECTURE {
+        return host::load(options, begun);
     }
+    let model = MODEL_ARCHITECTURES
+        .iter()
+        .find(|model| model.name == architecture)
+        .ok_or(LoadError::Architecture(architecture))?;
+    (model.load)(gguf, options, site, stop, begun)
+}
+
+/// Loads a `qwen35` model on the dense pipeline.
+fn load_qwen35(
+    gguf: Gguf,
+    options: &LoadOptions,
+    site: &Site,
+    _stop: &Arc<AtomicBool>,
+    begun: Instant,
+) -> Result<Loaded, LoadError> {
+    dense::load::<ares_model::qwen35::Architecture>(gguf, options, site, begun, &dense::QWEN35)
+}
+
+/// Loads a `qwen4exp` model: a file whose layers have no experts goes to the dense pipeline, by
+/// the file; the others to the mixture pipeline.
+fn load_qwen4exp(
+    gguf: Gguf,
+    options: &LoadOptions,
+    site: &Site,
+    stop: &Arc<AtomicBool>,
+    begun: Instant,
+) -> Result<Loaded, LoadError> {
+    if dense_qwen4(&gguf)? {
+        tracing::info!("load: a qwen4exp file without experts, on the dense pipeline");
+        return dense::load::<ares_model::qwen4exp::Architecture>(
+            gguf,
+            options,
+            site,
+            begun,
+            &dense::QWEN4_DENSE,
+        );
+    }
+    qwen4exp::load(gguf, options, site, stop, begun)
 }
 
 /// How long a load waits for the loaded models' tiers of experts to make room on a device.
@@ -937,5 +981,25 @@ mod tests {
         assert!(freed.lock().unwrap().is_none());
         drop(request);
         drop(tier);
+    }
+
+    /// `--help-json` lists these names and the loader dispatches through the same table, so an
+    /// architecture the build runs cannot be left out of the list. Drafter files are not models
+    /// the server loads as its main model.
+    #[test]
+    fn the_model_architectures_are_the_loaders_dispatch_table() {
+        let names: Vec<&str> = architectures().collect();
+        assert_eq!(names, ["qwen35", "qwen4exp"]);
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "each architecture once");
+        for name in &names {
+            assert!(is_implemented(name), "{name}");
+        }
+        assert!(!is_implemented(host::ARCHITECTURE));
+        assert!(!is_implemented(ares_model::dflash::ARCHITECTURE));
+        assert!(!is_implemented(ares_model::qwen35::MTP_ARCHITECTURE));
+        assert!(!is_implemented(ares_model::qwen4exp::weights::MTP_ARCHITECTURE));
     }
 }
