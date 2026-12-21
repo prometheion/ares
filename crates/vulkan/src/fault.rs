@@ -45,7 +45,7 @@ pub struct VendorFault {
     pub data: u64,
 }
 
-/// What [`crate::Device::fault_report`] found.
+/// What the driver reported of the fault of a lost device (`VK_EXT_device_fault`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FaultReport {
     /// The device does not report faults (no `VK_EXT_device_fault`, or its driver is not safe

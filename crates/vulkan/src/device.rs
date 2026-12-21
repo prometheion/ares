@@ -377,7 +377,7 @@ impl Device {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             features = features.push_next(&mut coop_features);
         }
-        // What the driver knows of a lost device (`Device::fault_report`), where it lists it.
+        // What the driver knows of a lost device (`Device::lost_report`), where it lists it.
         let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         if physical.device_fault {
             extensions.push(ash::ext::device_fault::NAME.as_ptr());
@@ -738,13 +738,14 @@ impl Device {
 
     /// What the driver reports of the faults of this device (`VK_EXT_device_fault`): the
     /// description, the addresses that faulted (with the buffer of this device that holds a read
-    /// or a write) and the vendor's codes. Asked of a lost device it says why; asked of a healthy
-    /// one it finds nothing ([`FaultReport::Empty`]), or a driver refuses it
-    /// ([`FaultReport::Unreadable`]: NVIDIA's answers `ERROR_UNKNOWN`, which no fault is behind,
-    /// and which leaves the device as it was). [`FaultReport::Unavailable`] where the
-    /// device is not opened with the extension. It asks the driver every time; the error of a
-    /// lost device carries the answer of the first time (`Device::lost_report`).
-    pub fn fault_report(&self) -> FaultReport {
+    /// or a write) and the vendor's codes. [`FaultReport::Unavailable`] where the device is not
+    /// opened with the extension. It asks the driver every time.
+    ///
+    /// Only for a device that is lost: the Vulkan specification makes it invalid to ask
+    /// `vkGetDeviceFaultInfoEXT` of any other (VUID-vkGetDeviceFaultInfoEXT-device-07336), and
+    /// what a driver does then is undefined (NVIDIA's answers `ERROR_UNKNOWN`; another may
+    /// crash). It is not public for that reason; the only caller is [`Device::lost_report`].
+    fn fault_report(&self) -> FaultReport {
         let Some(fault) = &self.0.fault else {
             return FaultReport::Unavailable;
         };
@@ -753,8 +754,9 @@ impl Device {
         crate::fault::query(fault, |address| crate::fault::buffer_of(&buffers, address))
     }
 
-    /// [`Device::fault_report`] as it was when the device was first found lost: the driver is
-    /// asked once per device, however many streams see the loss.
+    /// What the driver reports of the fault of this device, which has just been found lost
+    /// (`ERROR_DEVICE_LOST`): the driver is asked once per device, however many streams see the
+    /// loss, and the answer of the first time is kept.
     pub(crate) fn lost_report(&self) -> FaultReport {
         self.0.lost.get_or_init(|| self.fault_report()).clone()
     }

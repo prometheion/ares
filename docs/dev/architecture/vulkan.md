@@ -353,9 +353,13 @@ it). Qualcomm's own driver is left out: its `vkGetDeviceFaultInfoEXT` crashed on
 (llama.cpp #30649, `gate::fault_reports_safe`). The load log says per device whether it reports
 faults. Enabling it changes no kernel and no submission: the GPU tests run unchanged with it on.
 
-`Device::fault_report()` asks the driver (the counts, then the description, the address faults
-and the vendor faults) and returns a `FaultReport`: `Unavailable` (no extension), `Empty`,
-`Unreadable` (the call failed) or the report. The fields and their order are llama.cpp's
+The device asks the driver (the counts, then the description, the address faults and the vendor
+faults) only after it has been found lost, because the specification allows
+`vkGetDeviceFaultInfoEXT` on a lost device only (VUID-vkGetDeviceFaultInfoEXT-device-07336; what
+a driver does on a healthy one is undefined, and NVIDIA's answers `ERROR_UNKNOWN`). The question
+is private to the device (`Device::lost_report` is its one caller) and the answer is a
+`FaultReport`: `Unavailable` (no extension), `Empty`, `Unreadable` (the call failed) or the
+report. The fields and their order are llama.cpp's
 `ggml_vk_print_device_fault_info`. The text, for a write outside any buffer of the device layer:
 
 ```
@@ -378,10 +382,9 @@ with the report at the end of its detail. The calls that can see a loss take the
 `no fault report (the device does not report faults)`.
 
 The report is never provoked on the local cards (an out-of-bounds kernel or an endless loop
-would take the owner's production down with it): the text is tested with synthetic driver
-structures, and a healthy device is asked to show that it reports nothing. NVIDIA's driver
-refuses the question on a device that is not lost (`ERROR_UNKNOWN`, shown as "could not be
-read"), which changes nothing in the device. Numbers of the gate, the check and the fault
+would take the owner's production down with it), and a healthy device is never asked for it: the
+text is tested with synthetic driver structures, and the GPU tests show that a device opened with
+the extension submits and finishes as before. Numbers of the gate, the check and the fault
 extension on the RTX cards:
 [vulkan-kernels.md, "The cooperative-matrix gate and device faults"](../experiments/vulkan-kernels.md#the-cooperative-matrix-gate-and-device-faults-440-441-2026-12-20).
 

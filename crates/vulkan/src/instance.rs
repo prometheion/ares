@@ -284,7 +284,7 @@ pub(crate) struct Physical {
     #[allow(dead_code)]
     pub(crate) architecture: gate::Architecture,
     /// Whether the device is opened with `VK_EXT_device_fault` (its feature `deviceFault`), so
-    /// that the cause of a lost device can be asked of the driver (`Device::fault_report`).
+    /// that the cause of a lost device can be asked of the driver (`Device::lost_report`).
     pub(crate) device_fault: bool,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit

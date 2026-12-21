@@ -216,11 +216,13 @@ Decode with `--drafters none` and short prompts, which the gate does not touch, 
 is the faster, in every pair). The VRAM in use after the load: 8750 and 8754 MiB (A1, B1), 8682
 and 8669 MiB (A2, B2).
 
-**What a healthy device says to `vkGetDeviceFaultInfoEXT`:** NVIDIA's driver answers
-`ERROR_UNKNOWN` on both cards where the device is not lost (other drivers may say "empty"), so
-`Device::fault_report` is `Unreadable("ERROR_UNKNOWN")` there and nothing changes in the
-device. No device was lost on purpose: the cards also run the production, so the text a lost
-device gives is checked by host tests of the report's fields only.
+**What a healthy device says to `vkGetDeviceFaultInfoEXT`:** the first version of this lane asked
+both cards, and NVIDIA's driver answered `ERROR_UNKNOWN`. That call is invalid on a device that
+is not lost (VUID-vkGetDeviceFaultInfoEXT-device-07336), so the answer is the driver refusing a
+bad call, not a "no fault" reply, and what another driver does is undefined. The question is now
+private to the device and asked only after `ERROR_DEVICE_LOST`; the GPU test no longer asks it.
+No device was lost on purpose: the cards also run the production, so the text a lost device
+gives is checked by host tests of the report's fields only.
 
 ## Other numbers from the architecture page
 

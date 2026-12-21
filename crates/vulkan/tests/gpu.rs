@@ -823,40 +823,47 @@ fn copies_and_fills_refuse_what_vulkan_cannot_do() {
     }
 }
 
-/// A device is opened with `VK_EXT_device_fault` where the driver lists it, and the extension
-/// changes nothing: a healthy device reports no fault, and its kernels run and finish as before.
-/// (A real loss is never provoked here: the cards also run the owner's production.)
+/// NVIDIA keeps its paths, and a device is opened with `VK_EXT_device_fault` where the driver
+/// lists it and is safe to ask: the gate trusts NVIDIA's proprietary driver on cards with
+/// matrices (so the load runs no check), the extension changes nothing in submissions, and the
+/// kernels run and finish as before. (The driver is never asked for a report here: the
+/// specification allows `vkGetDeviceFaultInfoEXT` on a lost device only, and a real loss is never
+/// provoked, because the cards also run the owner's production.)
 #[test]
-fn a_healthy_device_reports_no_fault_and_keeps_working_with_the_fault_extension_on() {
+fn nvidia_keeps_its_paths_and_a_device_works_with_the_fault_extension_on() {
     let Some(gpus) = gpus() else { return };
     let reports = ares_vulkan::device_reports().unwrap();
+    let switched = std::env::var_os("ARES_TEST_VULKAN_CHECK_MATRICES").is_some();
     for Gpu { device, kernels } in gpus {
         let info = device.info();
         let report = &reports[info.ordinal as usize];
-        // NVIDIA's proprietary driver (VkDriverId 4) lists it with the feature.
-        if info.vendor_id == 0x10de && info.driver_id == 4 {
+        // NVIDIA's proprietary driver (VkDriverId 4) lists the fault extension with its
+        // feature; Qualcomm's own driver (VkDriverId 8) is never asked (llama.cpp #30649).
+        let nvidia = info.vendor_id == 0x10de && info.driver_id == 4;
+        if nvidia {
             assert!(report.device_faults, "{}: the fault extension is off", info.name);
         }
-        let asked = device.fault_report();
-        if report.device_faults {
-            // A device that is not lost has nothing to report. NVIDIA's driver answers the
-            // question with `ERROR_UNKNOWN` (seen on both RTX cards) where others say it is
-            // empty; what it must never do is describe a fault that did not happen.
-            let refused = ares_vulkan::FaultReport::Unreadable("ERROR_UNKNOWN".into());
+        if info.vendor_id == 0x5143 && info.driver_id == 8 {
+            assert!(!report.device_faults, "{}: asked of Qualcomm's own driver", info.name);
+        }
+        // On NVIDIA's proprietary driver with matrices the gate trusts the kernels it was
+        // tested with, and the load runs no check. (With the test switch every device is
+        // checked: the whole suite also runs that way.)
+        if nvidia && !report.cooperative_matrix.is_empty() && !switched {
+            let family = kernels.prefill_family().expect("prefill kernels on a card with matrices");
             assert!(
-                asked == ares_vulkan::FaultReport::Empty
-                    || (info.vendor_id == 0x10de && asked == refused),
-                "{}: {asked:?}",
-                info.name
+                matches!(report.matrix_gate, ares_vulkan::MatrixGate::Trusted(_)),
+                "{}: {:?}",
+                info.name,
+                report.matrix_gate
             );
-        } else {
-            assert_eq!(asked, ares_vulkan::FaultReport::Unavailable, "{}", info.name);
+            assert_eq!(family.matrix_check, ares_vulkan::MatrixCheck::NotChecked, "{}", info.name);
         }
         eprintln!(
-            "{}: device faults {}, a healthy device says: {asked}",
-            info.name, report.device_faults
+            "{}: matrix gate {:?}, device faults {}",
+            info.name, report.matrix_gate, report.device_faults
         );
-        // Submission works with the extension on, and the report is still empty after it.
+        // Submission works with the extension on.
         let stream = Stream::new(device).unwrap();
         let n = 4096u32;
         let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
@@ -867,7 +874,6 @@ fn a_healthy_device_reports_no_fault_and_keeps_working_with_the_fault_extension_
         device.synchronize().unwrap();
         let want: Vec<f32> = x.iter().map(|v| v + v).collect();
         assert_eq!(read_f32(&dy, n as usize), want);
-        assert_eq!(device.fault_report(), asked, "{}", info.name);
     }
 }
 
