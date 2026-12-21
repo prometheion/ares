@@ -196,6 +196,21 @@ fn read_f32(buffer: &DeviceBuffer, count: usize) -> Result<Vec<f32>> {
     Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
+/// Fills the result buffer with a pattern that reads as NaN, so that an element the kernel does
+/// not write fails the check as not finite. Without it an unwritten element would keep what the
+/// buffer held before: for the second f16 kernel, the first one's correct value (a kernel that
+/// skipped the store of its partial tiles would pass), and for the first, whatever the fresh
+/// allocation held.
+///
+/// # Safety
+///
+/// `buffer` must hold `count` f32 values on `stream`'s device.
+unsafe fn fill_with_nan(stream: &Stream, buffer: &DeviceBuffer, count: usize) -> Result<()> {
+    // SAFETY: the caller sized the buffer; 0xffffffff is a NaN in f32, and the length is a
+    // multiple of 4 at the start of the allocation, as `fill` needs.
+    unsafe { stream.fill(buffer.ptr(), 0xff, count * 4) }
+}
+
 /// What a check ran with.
 pub(crate) struct Run<'a> {
     pub(crate) device: &'a Device,
@@ -204,7 +219,8 @@ pub(crate) struct Run<'a> {
 
 /// The f16 paths: `exact` (f32 sums) and `flush` (f16 sums flushed to f32) on cooperative
 /// matrices, after the activations went through `convert`. One outcome for both: they share the
-/// kernels' loads and stores, so one failing turns both off.
+/// kernels' loads and stores, so one failing turns both off. The result buffer is filled with
+/// NaNs before each kernel, so that an element a kernel leaves unwritten fails.
 pub(crate) fn check_f16(
     run: &Run<'_>,
     convert: &Function,
@@ -248,9 +264,13 @@ pub(crate) fn check_f16(
             .u32(N_OUT as u32)
             .u32(N_ROWS as u32)
             .u32(group_of(N_IN as u32, n_bt));
-        // SAFETY: the argument list matches mm_{f,h}_q4_K.comp, and the buffers hold the
-        // matrix, the converted activations and the result of the problem's shape.
-        unsafe { function.launch(&stream, crate::kernels::grid_1d(groups, limit), args)? };
+        // SAFETY: `y` holds N_ROWS * N_OUT values; the argument list matches mm_{f,h}_q4_K.comp,
+        // and the buffers hold the matrix, the converted activations and the result of the
+        // problem's shape.
+        unsafe {
+            fill_with_nan(&stream, &y, N_ROWS * N_OUT)?;
+            function.launch(&stream, crate::kernels::grid_1d(groups, limit), args)?
+        };
         stream.synchronize()?;
         let got = read_f32(&y, N_ROWS * N_OUT)?;
         let this = compare(&got, &want, &magnitude, limits);
@@ -282,9 +302,12 @@ pub(crate) fn check_int8(run: &Run<'_>, kernel: &Function) -> Result<Outcome> {
         .u32(N_ROWS as u32);
     let groups = (N_OUT as u32).div_ceil(TILE) * (N_ROWS as u32).div_ceil(TILE);
     let limit = device.physical().max_work_group_count[0];
-    // SAFETY: the argument list matches mm_q4_K.comp; the buffers hold the matrix, the
-    // quantized activations and the result of the problem's shape.
-    unsafe { kernel.launch(&stream, crate::kernels::grid_1d(groups, limit), args)? };
+    // SAFETY: `y` holds N_ROWS * N_OUT values; the argument list matches mm_q4_K.comp; the
+    // buffers hold the matrix, the quantized activations and the result of the problem's shape.
+    unsafe {
+        fill_with_nan(&stream, &y, N_ROWS * N_OUT)?;
+        kernel.launch(&stream, crate::kernels::grid_1d(groups, limit), args)?
+    };
     stream.synchronize()?;
     let got = read_f32(&y, N_ROWS * N_OUT)?;
     Ok(compare(&got, &want, &magnitude, INT8))
