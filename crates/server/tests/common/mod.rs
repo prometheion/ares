@@ -4,7 +4,11 @@
 //! for it ([`model_file`]).
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+
+#[allow(unused_imports)]
+pub use ares_testing::temp::ModelFile;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -766,6 +770,119 @@ pub fn parse_sse(body: &str) -> Stream {
         .map(|p| serde_json::from_str(p).unwrap_or_else(|e| panic!("chunk is not JSON ({e}): {p}")))
         .collect();
     Stream { chunks, done }
+}
+
+/// The real model of `ARES_TEST_API_MODEL` if one is named (and the GPU tests
+/// are enabled), else the synthetic small model. It dereferences to its path.
+#[derive(Debug)]
+pub enum ModelPath {
+    Synthetic(ModelFile),
+    Real(PathBuf),
+}
+
+impl ModelPath {
+    pub fn is_real(&self) -> bool {
+        matches!(self, ModelPath::Real(_))
+    }
+}
+
+impl Deref for ModelPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        match self {
+            ModelPath::Synthetic(file) => file,
+            ModelPath::Real(path) => path,
+        }
+    }
+}
+
+impl AsRef<Path> for ModelPath {
+    fn as_ref(&self) -> &Path {
+        self
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for ModelPath {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.as_os_str()
+    }
+}
+
+impl std::fmt::Display for ModelPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.deref().display().fmt(f)
+    }
+}
+
+/// The file `ARES_TEST_API_MODEL` names, when the GPU tests are enabled.
+pub fn api_model_file() -> Option<PathBuf> {
+    std::env::var_os("ARES_TEST_CUDA")?;
+    std::env::var_os("ARES_TEST_API_MODEL").map(PathBuf::from)
+}
+
+/// A model for a suite's content checks: `ARES_TEST_API_MODEL` if one is
+/// named, else the synthetic small model.
+pub fn content_model_file() -> Option<ModelPath> {
+    if let Some(path) = api_model_file() {
+        return Some(ModelPath::Real(path));
+    }
+    small_model_file().map(ModelPath::Synthetic)
+}
+
+/// The small `qwen35` model for a suite that tests the engine or the server
+/// on a GPU: a synthetic byte-level `qwen35` file with a Qwen3.5 chat template
+/// and the printable output head (`Shape::served_printable`), in a temporary
+/// directory removed when the returned guard is dropped. `None`, and a note,
+/// unless `ARES_TEST_CUDA` enables those tests. A real model is
+/// `ARES_TEST_API_MODEL` where a suite takes it.
+pub fn small_model_file() -> Option<ares_testing::temp::ModelFile> {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+        return None;
+    }
+    Some(ares_testing::synthetic::qwen35_file(
+        ares_model::qwen35::synthetic::Shape::served_printable(),
+    ))
+}
+
+/// The synthetic model for a suite that compares two runs of a request (a
+/// restored cache against a computed prompt, a batch against a request alone,
+/// a checkpoint against a replay): [`Shape::served`] with its unbiased head, so
+/// that the model's output depends on the whole context and a wrong state
+/// shows. [`small_model_file`]'s printable head hardly depends on it. `None`,
+/// and a note, unless `ARES_TEST_CUDA` enables those tests.
+///
+/// [`Shape::served`]: ares_model::qwen35::synthetic::Shape::served
+pub fn compared_model_file() -> Option<ares_testing::temp::ModelFile> {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+        return None;
+    }
+    Some(ares_testing::synthetic::qwen35_file(ares_model::qwen35::synthetic::Shape::served()))
+}
+
+/// How many of the most probable tokens a request asks for with each token
+/// when its picks are compared (`n_probs`).
+pub const PICK_TOP: u32 = 8;
+
+/// The picks (`choices[].logprobs.content[]`) of a reply or of the chunks of a
+/// stream, asked for with `n_probs`.
+pub fn picks_of(content: &[serde_json::Value]) -> Vec<ares_testing::picks::TokenPick> {
+    let lp = |v: &serde_json::Value| v["logprob"].as_f64().expect("a log-probability") as f32;
+    content
+        .iter()
+        .map(|token| ares_testing::picks::TokenPick {
+            token: token["id"].as_u64().expect("a token id") as u32,
+            logprob: lp(token),
+            top: token["top_logprobs"]
+                .as_array()
+                .expect("the most probable tokens")
+                .iter()
+                .map(|t| (t["id"].as_u64().expect("a token id") as u32, lp(t)))
+                .collect(),
+        })
+        .collect()
 }
 
 /// The model file `variable` names, for a test that opens GPUs: `None`, and

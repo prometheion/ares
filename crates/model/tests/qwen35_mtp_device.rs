@@ -1,12 +1,14 @@
-//! The MTP block on a device against its CPU reference, on the real 27B.
+//! The MTP block on a device against its CPU reference.
 //!
-//! Needs a GPU (`ARES_TEST_CUDA=1`, or `ARES_TEST_VULKAN=1` for the Vulkan device), the model (`ARES_TEST_QWEN38_27B`) and a
-//! capture of it made by `tools/capture` (`ARES_TEST_QWEN35_CAPTURE27`, with
-//! `german/base` and `english/base`): the tokens of a prompt and of what
-//! follows it, and the model's final hidden state of every position. Only the
-//! MTP block, the embedding rows it keeps and the output head go to the device
-//! (two gigabytes); the hidden states the model would compute are put there by the
-//! test, so the block is compared on its own:
+//! Needs a GPU (`ARES_TEST_CUDA=1`, or `ARES_TEST_VULKAN=1` for the Vulkan device).
+//! With `ARES_TEST_QWEN38_27B` and a capture of it made by `tools/capture`
+//! (`ARES_TEST_QWEN35_CAPTURE27`, with `german/base` and `english/base`) it
+//! runs on the real 27B: the tokens of a prompt and of what follows it, and the
+//! model's final hidden state of every position. Otherwise it runs on the
+//! synthetic next-token model, whose prompts, replies and hidden states the
+//! reference computes. Only the MTP block, the embedding rows it keeps and the
+//! output head go to the device; the hidden states the model would compute are
+//! put there by the test, so the block is compared on its own:
 //!
 //! - it follows the prompt (its keys and values of every position);
 //! - a chain of drafts from the prompt's end equals the reference's chain
@@ -33,7 +35,7 @@ use ares_model::qwen35::device::{
     MtpChain, MtpStep, Options, PAGE_ENTRY, Part, PartSetup, Placement, Profile, StepEnv,
     page_bytes,
 };
-use ares_model::qwen35::{Config, MtpState, Reference, Weights};
+use ares_model::qwen35::{Config, LogitRows, MtpState, Reference, SequenceState, Weights};
 use ares_runtime::{DraftChances, PinnedRam};
 use ares_sampler::{SAMPLE_CANDIDATES, SampleParams, SamplePick, SampleRow, sample_reference};
 use common::gpu::{TestDevice, vulkan_enabled};
@@ -274,14 +276,34 @@ fn the_mtp_block_on_the_device_drafts_what_the_reference_drafts() {
 }
 
 fn mtp_block_on<D: TestDevice>() {
-    let Some(model) = env_path("ARES_TEST_QWEN38_27B") else { return };
-    let Some(capture) = env_path("ARES_TEST_QWEN35_CAPTURE27") else { return };
-    let fork = std::env::var_os("ARES_TEST_QWEN35_MTP_CAPTURE").map(PathBuf::from);
+    let (model_path, _synthetic_file, capture) = match (
+        std::env::var_os("ARES_TEST_QWEN38_27B").map(PathBuf::from),
+        env_path("ARES_TEST_QWEN35_CAPTURE27"),
+    ) {
+        (Some(model), Some(capture)) => (model, None, Some(capture)),
+        (None, None) => {
+            let file = common::synthetic_qwen35_nextn_path();
+            let path = file.path().to_owned();
+            (path, Some(file), None)
+        }
+        _ => {
+            eprintln!(
+                "skipped: set both ARES_TEST_QWEN38_27B and ARES_TEST_QWEN35_CAPTURE27 for \
+                     the real 27B, or neither for the synthetic model"
+            );
+            return;
+        }
+    };
+    let model = model_path.as_path();
+    // The fork's capture belongs to the real 27B's hidden states.
+    let fork = capture
+        .as_ref()
+        .and_then(|_| std::env::var_os("ARES_TEST_QWEN35_MTP_CAPTURE").map(PathBuf::from));
     let vocabulary =
         std::env::var_os("ARES_TEST_DRAFT_VOCAB").map(|p| read_vocabulary(Path::new(&p)));
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
 
-    let gguf = Gguf::open(&model).unwrap();
+    let gguf = Gguf::open(model).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
@@ -296,20 +318,44 @@ fn mtp_block_on<D: TestDevice>() {
     let draft_tokens: Vec<u32> = (0..draft.head_rows).map(|r| placement.head_token(r)).collect();
     const LINKS: usize = 4;
     const WINDOW: usize = 5;
+    // The tokens and the model's final hidden states of two prompts and what
+    // follows them: the capture's on the real model, the reference's on the
+    // synthetic one.
+    let mut prompts = Vec::new();
+    for (i, prompt_name) in ["german", "english"].into_iter().enumerate() {
+        let (prompt, generated, h_prompt, h_steps) = match &capture {
+            Some(capture) => {
+                let base = capture.join(prompt_name).join("base");
+                (
+                    read_ids(&base.join("prompt.tokens")),
+                    read_ids(&base.join("generated.tokens")),
+                    read_f32(&base.join("prefill.result_norm.f32")),
+                    read_f32(&base.join("steps.result_norm.f32")),
+                )
+            }
+            None => {
+                let prompt = common::synthetic_prompt(140, config.n_vocab, 100 + i as u64);
+                let generated = common::synthetic_prompt(12, config.n_vocab, 200 + i as u64);
+                let mut state = SequenceState::new(&config);
+                let window = reference.forward(&mut state, &prompt, LogitRows::All).unwrap();
+                let h_prompt = window.final_norm;
+                let window = reference.forward(&mut state, &generated, LogitRows::All).unwrap();
+                let h_steps = window.final_norm;
+                (prompt, generated, h_prompt, h_steps)
+            }
+        };
+        prompts.push((prompt_name, prompt, generated, h_prompt, h_steps));
+    }
+
     // The reference's chains, before a device is opened: per prompt the chain
     // from the prompt's end and the chain after a window of WINDOW rows.
     let mut wanted = Vec::new();
-    for prompt_name in ["german", "english"] {
-        let base = capture.join(prompt_name).join("base");
-        let prompt = read_ids(&base.join("prompt.tokens"));
-        let generated = read_ids(&base.join("generated.tokens"));
-        let h_prompt = read_f32(&base.join("prefill.result_norm.f32"));
-        let h_steps = read_f32(&base.join("steps.result_norm.f32"));
+    for (_, prompt, generated, h_prompt, h_steps) in &prompts {
         let n = prompt.len();
         let mut hidden = vec![0.0f32; d];
         hidden.extend_from_slice(&h_prompt[..(n - 1) * d]);
         let mut state = MtpState::new();
-        let rows = reference.mtp_rows(&state, &prompt, &hidden, false).unwrap();
+        let rows = reference.mtp_rows(&state, prompt, &hidden, false).unwrap();
         reference.mtp_commit(&mut state, &rows, n).unwrap();
         let first = reference
             .mtp_draft(&state, generated[0], &h_prompt[(n - 1) * d..], LINKS, Some(&draft_tokens))
@@ -364,12 +410,9 @@ fn mtp_block_on<D: TestDevice>() {
             bytes.step_scratch as f64 / 1048576.0,
         );
 
-        for (prompt_name, wanted) in ["german", "english"].into_iter().zip(&wanted) {
-            let base = capture.join(prompt_name).join("base");
-            let prompt = read_ids(&base.join("prompt.tokens"));
-            let generated = read_ids(&base.join("generated.tokens"));
-            let h_prompt = read_f32(&base.join("prefill.result_norm.f32"));
-            let h_steps = read_f32(&base.join("steps.result_norm.f32"));
+        for ((prompt_name, prompt, generated, h_prompt, h_steps), wanted) in
+            prompts.iter().zip(&wanted)
+        {
             let n = prompt.len();
 
             // The device follows the prompt in two steps (the second starts
@@ -381,7 +424,7 @@ fn mtp_block_on<D: TestDevice>() {
             let greedy = vec![SampleParams::GREEDY.row(0); LINKS];
             let fork_chain = fork
                 .as_ref()
-                .map(|dir| read_i32(&dir.join(prompt_name).join("mtp.chain.tokens.i32")));
+                .map(|dir| read_i32(&dir.join(*prompt_name).join("mtp.chain.tokens.i32")));
             // The second chain starts after a window of WINDOW accepted rows.
             let starts = [(n, generated[0]), (n + WINDOW, generated[WINDOW])];
             let mut second = None;

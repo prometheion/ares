@@ -3,8 +3,8 @@
 `capture.cpp` links the shared libraries of a llama.cpp build (read only, nothing is
 written there), runs a prompt and then generates tokens one at a time, and writes
 the output of every block, the output of the final norm and the logits. The Rust
-reference (`crates/model`) is compared with it by `examples/compare.rs` and by the
-tests in `tests/real_models.rs`. This directory is not a workspace member and has
+reference (`crates/model`) is compared with it by `examples/compare.rs` and, for the
+27B's tokens and hidden states, by `tests/qwen35_mtp.rs` and `tests/qwen35_mtp_device.rs`. This directory is not a workspace member and has
 no Cargo project. Everything below is CPU only: `CUDA_VISIBLE_DEVICES=""`,
 `-ngl 0 -dev none`, 6 threads at `nice -n 10`. (llama.cpp still prints that it
 found no CUDA device; that is the point.)
@@ -25,7 +25,7 @@ cmake --build $L/build -j 6 --target llama llama-common
 ```sh
 W=/var/tmp/ares-model-capture                  # about 0.8 GB for all runs below
 T=$(git rev-parse --show-toplevel)/crates/model/tools/capture
-M=$HOME/Services/models/test-small/Qwen3.5-0.8B-Q4_K_M.gguf
+M=/path/to/Qwen3.8-27B-UD-Q4_K_S.gguf
 mkdir -p $W/build
 ```
 
@@ -69,7 +69,7 @@ picked greedily from the logits and fed back one at a time.
 run() {  # run NAME PROMPT [llama args...]
   name=$1 p=$2; shift 2; mkdir -p $W/$p/$name
   CAP_OUT=$W/$p/$name CAP_TOKENS=$W/$p.tokens CAP_GEN=40 CUDA_VISIBLE_DEVICES="" \
-    systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 -- nice -n 10 \
+    systemd-run --user --scope -q -p MemoryMax=32G -p MemorySwapMax=0 -- nice -n 10 \
     $W/build/capture -m $M -ngl 0 -dev none -t 6 -c 4096 -b 512 -ub 512 "$@" > $W/$p/$name.log
 }
 for p in english german code; do
@@ -103,9 +103,8 @@ $C --captures $W/english/base $W/english/t3  # llama.cpp against itself
 The tests that use these files skip with a message unless the variables are set:
 
 ```sh
-ARES_TEST_QWEN35_0_8B=$M ARES_TEST_QWEN35_CAPTURE=$W \
-ARES_TEST_QWEN38_27B=$HOME/Services/models/llama-cpp/Qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_S.gguf \
-  cargo test --release -p ares-model --test real_models
+ARES_TEST_QWEN38_27B=$M ARES_TEST_QWEN35_CAPTURE27=$W \
+  cargo test --release -p ares-model --test qwen35_mtp --test qwen35_mtp_device
 ```
 
 ## 5. The made-up model

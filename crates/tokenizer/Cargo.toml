@@ -18,6 +18,10 @@ sha2 = "0.10"
 # The arguments of a call written as a JSON object are found by reading it (`tools.rs`).
 serde_json = "1"
 
+[dev-dependencies]
+# The synthetic model files of the chat-template and template tests.
+ares-testing = { path = "../testing" }
+
 [[example]]
 name = "draft_vocab"
 # Its tests run with the crate's.

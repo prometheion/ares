@@ -58,6 +58,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+# The synthetic model files and temporary directories of the tests.
+ares-testing = { path = "../testing" }
 # The server of the hub's tests, which the tests of a fetch share.
 sha2 = "0.10"
 # The sampler settings and the page layout a test model reports

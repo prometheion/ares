@@ -807,7 +807,7 @@ mod tests {
     }
 
     /// The ready files: what the server needs of them (ids of the vocabulary,
-    /// each once), ascending, with a header; with `ARES_TEST_QWEN35_0_8B`, the
+    /// each once), ascending, with a header; with `ARES_TEST_QWEN38_27B`, the
     /// tokenizer they name is that model's and they hold the kept tokens.
     #[test]
     fn the_pieces_of_a_text_have_the_tokens_of_the_whole() {
@@ -827,11 +827,11 @@ mod tests {
     }
 
     /// The same with the tokenizer of a real model on the texts of the
-    /// crate's corpus (`ARES_TEST_QWEN35_0_8B`).
+    /// crate's corpus (`ARES_TEST_QWEN38_27B`).
     #[test]
     fn the_pieces_of_real_text_have_the_tokens_of_the_whole() {
-        let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") else {
-            eprintln!("skipped: set ARES_TEST_QWEN35_0_8B=<model.gguf>");
+        let Some(path) = std::env::var_os("ARES_TEST_QWEN38_27B") else {
+            eprintln!("skipped: set ARES_TEST_QWEN38_27B=<model.gguf>");
             return;
         };
         let model = Model::open(&path.to_string_lossy()).unwrap();
@@ -1001,7 +1001,7 @@ mod tests {
     fn the_ready_files_fit_their_tokenizer() {
         let files = ready_files();
         assert!(!files.is_empty(), "no ready files");
-        let model = std::env::var_os("ARES_TEST_QWEN35_0_8B")
+        let model = std::env::var_os("ARES_TEST_QWEN38_27B")
             .map(|path| Model::open(&path.to_string_lossy()).unwrap());
         for file in files {
             let name = file.display().to_string();
@@ -1020,7 +1020,7 @@ mod tests {
             }
         }
         if model.is_none() {
-            eprintln!("the tokenizer not compared: set ARES_TEST_QWEN35_0_8B=<model.gguf>");
+            eprintln!("the tokenizer not compared: set ARES_TEST_QWEN38_27B=<model.gguf>");
         }
     }
 }

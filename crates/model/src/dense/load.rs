@@ -1011,12 +1011,8 @@ mod tests {
     //! The arenas the loader lays out, compared with the layouts recorded before the pipeline
     //! read the tensors by role (`docs/dev/architecture/pipelines.md`, step 5). They open a GPU
     //! (the chooser measures its paths even when the layouts are fixed), so they run only with
-    //! `ARES_TEST_CUDA=1` and the model files: `ARES_TEST_QWEN35_0_8B` (the 0.8B, no MTP block)
-    //! and `ARES_TEST_DRAFT_MODEL` (a 27B with its MTP block, for the block's layouts):
-    //!
-    //! ```sh
-    //! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=... cargo test -p ares-model --lib dense::load
-    //! ```
+    //! `ARES_TEST_CUDA=1`: the cut-arena test uses the synthetic served `qwen35` model, and the
+    //! recorded-layout test `ARES_TEST_DRAFT_MODEL` (a 27B with its MTP block).
 
     use ares_cuda::Wait;
     use ares_gguf::Gguf;
@@ -1027,9 +1023,13 @@ mod tests {
     use crate::dense::Placement;
     use crate::qwen35::{Config, Weights};
 
-    /// What the arenas of the 0.8B and of the 27B with its MTP block hashed to before step 5.
-    const SMALL_BEFORE: &str = "9a529fb8982edc8ef3c51ccadf7ccacb5d6c53f923512fbc959eab0a3b842789";
+    /// What the arenas of the 27B with its MTP block hashed to before step 5.
     const MTP_BEFORE: &str = "f13ababddb7541961ec801d5d159e62e3325445b5bf11f5462731291a4bc5212";
+
+    /// What the arenas of the synthetic served model with a tied head and no
+    /// MTP block hash to; the old small model's hash was dropped with it.
+    const SYNTHETIC_BEFORE: &str =
+        "7ffd9e30a6631336f61fdb99411913c47110797aa0b90a6b93a0cea655b9bc86";
 
     /// Feeds what `source` puts into the arena to `hash`: the bytes of the model file by where
     /// they are in it (`base` is the start of its mapping) and which of them are taken, the
@@ -1162,12 +1162,16 @@ mod tests {
     /// moment, or a scratch buffer where that end lies across a cut).
     #[test]
     fn an_arena_cut_into_buffers_holds_every_tensor_as_one_buffer_does() {
-        let (Some(_), Some(path)) =
-            (std::env::var_os("ARES_TEST_CUDA"), std::env::var_os("ARES_TEST_QWEN35_0_8B"))
-        else {
-            eprintln!("skipped: set ARES_TEST_CUDA=1 and ARES_TEST_QWEN35_0_8B");
+        if std::env::var_os("ARES_TEST_CUDA").is_none() {
+            eprintln!("skipped: set ARES_TEST_CUDA=1");
             return;
-        };
+        }
+        let dir = ares_testing::temp::TempDir::new("dense-load");
+        let path = dir.file(
+            "served.gguf",
+            &crate::qwen35::synthetic::Synthetic::new(crate::qwen35::synthetic::Shape::served())
+                .bytes(),
+        );
         let gguf = Gguf::open(&path).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         let c = config.shape();
@@ -1212,12 +1216,10 @@ mod tests {
     #[test]
     fn the_arenas_are_laid_out_byte_for_byte_as_before() {
         let Some(_) = std::env::var_os("ARES_TEST_CUDA") else {
-            eprintln!("skipped: set ARES_TEST_CUDA=1 and the model files");
+            eprintln!("skipped: set ARES_TEST_CUDA=1");
             return;
         };
-        for (variable, before) in
-            [("ARES_TEST_QWEN35_0_8B", SMALL_BEFORE), ("ARES_TEST_DRAFT_MODEL", MTP_BEFORE)]
-        {
+        for (variable, before) in [("ARES_TEST_DRAFT_MODEL", MTP_BEFORE)] {
             let Some(path) = std::env::var_os(variable) else {
                 eprintln!("skipped: set {variable}");
                 continue;
@@ -1226,5 +1228,18 @@ mod tests {
             eprintln!("{variable}: {all}");
             assert_eq!(all, before, "the arenas of {variable} are laid out differently");
         }
+        let dir = ares_testing::temp::TempDir::new("layout-synthetic");
+        let shape = crate::qwen35::synthetic::Shape {
+            tied: true,
+            ..crate::qwen35::synthetic::Shape::served()
+        };
+        let path =
+            dir.file("served-tied.gguf", &crate::qwen35::synthetic::Synthetic::new(shape).bytes());
+        let all = digest(path.as_os_str());
+        eprintln!("synthetic served tied: {all}");
+        assert_eq!(
+            all, SYNTHETIC_BEFORE,
+            "the arenas of the synthetic served model are laid out differently"
+        );
     }
 }

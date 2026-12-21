@@ -199,9 +199,9 @@ impl Hub {
         Self { agent, base, hosts, pace }
     }
 
-    /// The same client for a file that is optional (a drafter, the self-check's 0.8B): a part an
-    /// earlier fetch left is no reason to wait out an outage, so that without the network it gives
-    /// up after `tries`, as a download that never began, and whoever waits goes on without it.
+    /// The same client for a file that is optional (a drafter): a part an earlier fetch left is
+    /// no reason to wait out an outage, so that without the network it gives up after `tries`,
+    /// as a download that never began, and whoever waits goes on without it.
     pub fn optional(&self) -> Self {
         Self { pace: Pace { patient_with_a_part: false, ..self.pace }, ..self.clone() }
     }

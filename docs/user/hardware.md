@@ -266,7 +266,7 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. Where its pages come back often, it also takes the room of the tier's experts that are picked more seldom than they are worth (measured while the engine runs). |
 
 The two checkpoint places are the newest and the one its request resumed from. Where a place is
-16 MiB or less, as for the 0.8B split over two cards, they are place 0 and a chunk of 32 MiB per
+16 MiB or less, as for a small model split over two cards, they are place 0 and a chunk of 32 MiB per
 card.
 
 Below the limit, the engine holds what the machine has available less a small headroom. When

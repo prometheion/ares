@@ -17,11 +17,6 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
     }
 }
 
-/// The real 0.8B (`ARES_TEST_QWEN35_0_8B`, Qwen3.5-0.8B-Q4_K_M.gguf).
-pub fn model_path() -> Option<PathBuf> {
-    env_path("ARES_TEST_QWEN35_0_8B")
-}
-
 /// The `f32` values of a file, as a capture writes them.
 pub fn read_f32(path: &Path) -> Vec<f32> {
     floats(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
@@ -150,4 +145,40 @@ impl Rng {
     pub fn below(&mut self, n: u64) -> u64 {
         (self.next() >> 20) % n
     }
+}
+
+/// How many of the most probable tokens a request that is compared with
+/// [`assert_logprobs_close`] asks for with each token.
+pub const PICK_TOP: u32 = 8;
+
+/// The request for the probabilities [`assert_logprobs_close`] reads.
+pub const fn pick_request() -> ares_api::LogprobRequest {
+    ares_api::LogprobRequest { top: PICK_TOP, after_chain: false }
+}
+
+/// The pick `probs` reports.
+pub fn pick_of(probs: &ares_api::TokenProbs) -> TokenPick {
+    TokenPick {
+        token: probs.token,
+        logprob: probs.logprob,
+        top: probs.alternatives.iter().map(|a| (a.token, a.logprob)).collect(),
+    }
+}
+
+pub use ares_testing::picks::TokenPick;
+
+/// [`ares_testing::picks::assert_close`]: two runs of a request give the same
+/// tokens and log-probabilities within `limit` nats, or a near tie where both
+/// runs agree on both tokens.
+#[track_caller]
+pub fn assert_logprobs_close(what: &str, got: &[TokenPick], want: &[TokenPick], limit: f32) {
+    ares_testing::picks::assert_close(what, got, want, limit);
+}
+
+/// The log-probabilities of a row of logits, as the self-check judges them.
+pub fn log_softmax(logits: &[f32]) -> Vec<f64> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|&l| (f64::from(l) - max).exp()).sum();
+    let base = sum.ln() + max;
+    logits.iter().map(|&l| f64::from(l) - base).collect()
 }

@@ -39,8 +39,8 @@ A list is read at load:
 
 ## The ready lists
 
-Qwen3.8 27B, Qwen3.8 Flash-Next and Qwen3.5 0.8B share one tokenizer (the files of all three have
-the fingerprint `c2a79d23...`), so one set of lists serves them all.
+Qwen3.8 27B and Qwen3.8 Flash-Next share the Qwen3.5/Qwen3.8 tokenizer (their files have the
+fingerprint `c2a79d23...`), so one set of lists serves them all.
 
 The lists in [`draft-vocab/`](draft-vocab/) are English: English prose, code, and the text of
 tools (shell commands, configuration files, logs). Each is made at coverage 0.995 of its corpus.

@@ -36,7 +36,7 @@
 //! route does it. `instructions` and the messages of the roles `system` and
 //! `developer` that stand before the conversation are one system message,
 //! joined by an empty line: Codex puts its instructions at the head of
-//! `input`, and the chat template of Qwen3.5-0.8B refuses a system message
+//! `input`, and Qwen3.5's chat template refuses a system message
 //! that is not the first one. Such a message inside a conversation is a
 //! message of the user with its text for such a template, as on every route
 //! (`generate::place_system_messages`). The items one reply returned for a

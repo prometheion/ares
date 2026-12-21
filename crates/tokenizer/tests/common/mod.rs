@@ -6,8 +6,6 @@
 
 #![allow(dead_code)] // every test file uses some of it
 
-use std::path::PathBuf;
-
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_tokenizer::Tokenizer;
 
@@ -244,27 +242,7 @@ impl Tiny {
     }
 }
 
-/// A fresh directory under the system temp dir, removed when dropped.
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("ares-tokenizer-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub use ares_testing::temp::TempDir;
 
 /// Opens the model a builder describes.
 pub fn open(builder: &GgufBuilder, tag: &str) -> (TempDir, Gguf) {
@@ -294,4 +272,29 @@ impl Rng {
     pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
+}
+
+// ---------------------------------------------------------------------------
+// The synthetic qwen35 model file with a byte-level vocabulary and Qwen3.5's
+// chat template, so the template tests do not need a real model file.
+// ---------------------------------------------------------------------------
+
+use ares_testing::synthetic::qwen35::Shape as SyntheticShape;
+use ares_testing::synthetic::qwen35_file;
+use ares_testing::temp::ModelFile;
+
+/// The tokenizer of a fresh synthetic qwen35 file, which is removed at once
+/// after the tokenizer has read its vocabulary and template.
+pub fn synthetic_qwen35() -> Tokenizer {
+    let file = qwen35_file(SyntheticShape::byte_vocab());
+    let gguf = Gguf::open(&*file).unwrap();
+    Tokenizer::from_gguf(&gguf).unwrap()
+}
+
+/// The file and its tokenizer; the file stays until the guard is dropped.
+pub fn synthetic_qwen35_parts() -> (ModelFile, Gguf, Tokenizer) {
+    let file = qwen35_file(SyntheticShape::byte_vocab());
+    let gguf = Gguf::open(&*file).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    (file, gguf, tokenizer)
 }
