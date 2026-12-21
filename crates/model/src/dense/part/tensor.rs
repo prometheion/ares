@@ -262,12 +262,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         let (norm, normed, norm_weight, lora_rows) = match (readers, post) {
             (None, None) => (MergeNorm::None, Normed::No, DevicePtr::NULL, false),
-            (None, Some((post_weight, post_eps))) => (
-                MergeNorm::PostNone { post_weight, post_eps },
-                Normed::No,
-                DevicePtr::NULL,
-                false,
-            ),
+            (None, Some((post_weight, post_eps))) => {
+                (MergeNorm::PostNone { post_weight, post_eps }, Normed::No, DevicePtr::NULL, false)
+            }
             (Some(readers), post) => {
                 let weight = readers.weight;
                 let forms = self.forms(readers.mats(), n)?;
