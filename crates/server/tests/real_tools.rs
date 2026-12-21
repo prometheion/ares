@@ -1,24 +1,22 @@
-//! Tool calls through the server, with the real Qwen3.5-0.8B on a GPU and
-//! with the 27B on two: the template's tools reach the model, a required call
-//! and a named function come back as valid calls, `auto` calls when the
-//! question needs the tool and the reply is the same streamed, a history with
-//! calls and results is answered, a call the model opens inside its thinking
-//! is a call, and the reply with drafts is the reply without, also where the
-//! 27B thinks before it calls and takes the drafts of its MTP block. Lines
-//! that start with `RES` say what the models did.
+//! Tool calls through the server, with the synthetic served `qwen35` model on
+//! a GPU and with the 27B on two: the template's tools reach the model, a
+//! required call and a named function come back as valid calls, `auto` calls
+//! when the question needs the tool and the reply is the same streamed, a
+//! history with calls and results is answered, a call the model opens inside
+//! its thinking is a call, and the reply with drafts is the reply without,
+//! also where the 27B thinks before it calls and takes the drafts of its MTP
+//! block. Lines that start with `RES` say what the models did.
 //!
 //! The server runs in this process over the real engine (requests go through
-//! the router without a socket). Needs `ARES_TEST_CUDA=1` and
-//! `ARES_TEST_QWEN35_0_8B` (the 0.8B); `ARES_TEST_DEVICE` names the device
-//! (default 0). With `ARES_TEST_API_MODEL` the tests that are not about one
-//! model run on that file instead, loaded as `ares --model` loads it
-//! (Flash-Next, the 27B: see `gpu/mod.rs`). The tests on the 27B with
-//! its drafts need `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and
-//! two GPUs.
+//! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
+//! `gpu/mod.rs`). The tests on the 27B with its drafts need
+//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B-UD-Q4_K_S.gguf) and two GPUs.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     ARES_TEST_QWEN38_27B=Qwen3.8-27B-UD-Q4_K_S.gguf \
+//! ARES_TEST_CUDA=1 ARES_TEST_QWEN38_27B=Qwen3.8-27B-UD-Q4_K_S.gguf \
 //!     cargo test --release -p ares-server --test real_tools -- --test-threads=1 --nocapture
 //! ```
 
@@ -43,8 +41,8 @@ impl std::ops::Deref for Served {
 }
 
 impl Served {
-    /// The model of `ARES_TEST_API_MODEL` if one is named, else the 0.8B;
-    /// `None` (and a note) when neither is.
+    /// The model of `ARES_TEST_API_MODEL` if one is named, else the synthetic
+    /// small model; `None` (and a note) when neither is.
     async fn any() -> Option<Self> {
         gpu::Served::any(None).await.map(Self)
     }
@@ -169,7 +167,7 @@ struct Reply {
 }
 
 fn tools() -> Value {
-    json!([
+    let mut tools = json!([
         {"type": "function", "function": {
             "name": "get_weather",
             "description": "Get the weather forecast for a city.",
@@ -188,7 +186,15 @@ fn tools() -> Value {
             "description": "Get the current time.",
             "parameters": {"type": "object", "properties": {}},
         }},
-    ])
+    ]);
+    if gpu::synthetic() {
+        // A bound on the free string lets the grammar close the argument; the
+        // synthetic model writes one letter again and again. `unit` stays
+        // optional, so the call grammar's optional arguments are exercised.
+        tools[0]["function"]["parameters"]["properties"]["city"]["maxLength"] = json!(12);
+        tools[0]["function"]["parameters"]["properties"]["city"]["pattern"] = json!("^[a-z]+$");
+    }
+    tools
 }
 
 fn request(question: &str, extra: Value) -> Value {
@@ -200,6 +206,14 @@ fn request(question: &str, extra: Value) -> Value {
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": false},
     });
+    if gpu::synthetic() {
+        // The synthetic model writes printable letters when the grammar leaves
+        // a choice: after the required arguments it would repeat the optional
+        // `unit` forever instead of closing the call. A bias on `/` makes the
+        // closing tag (`</function>`) win over another `parameter=` (`p`).
+        body["logit_bias"] = json!([[47, 1000.0]]);
+        body["parallel_tool_calls"] = json!(false);
+    }
     body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     body
 }
@@ -242,7 +256,7 @@ async fn the_template_of_the_model_declares_the_tagged_calls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_is_required_or_named_is_a_valid_call() {
     let Some(served) = Served::any().await else { return };
-    for (what, extra) in [
+    for (what, mut extra) in [
         ("required", json!({"tool_choice": "required"})),
         ("required, one call", json!({"tool_choice": "required", "parallel_tool_calls": false})),
         (
@@ -257,6 +271,9 @@ async fn a_call_that_is_required_or_named_is_a_valid_call() {
         ),
         ("required, sampled", json!({"tool_choice": "required", "temperature": 0.8, "seed": 3})),
     ] {
+        if gpu::synthetic() && what.contains("thinking") {
+            extra["reasoning_budget_tokens"] = json!(16);
+        }
         let reply = served.ask(&request(WEATHER, extra)).await;
         println!("RES {what}: {reply:?}");
         assert_eq!(reply.finish, "tool_calls", "{what}: {reply:?}");
@@ -331,7 +348,13 @@ async fn with_auto_the_model_calls_or_answers_and_a_stream_is_the_same_reply() {
         let reply = served.ask(&body).await;
         println!("RES auto {question:?}: {reply:?}");
         check(&reply);
-        let expected = if reply.calls.is_empty() { "stop" } else { "tool_calls" };
+        let expected = if !reply.calls.is_empty() {
+            "tool_calls"
+        } else if gpu::synthetic() {
+            "length"
+        } else {
+            "stop"
+        };
         assert_eq!(reply.finish, expected, "{reply:?}");
         called += usize::from(!reply.calls.is_empty());
         let streamed = served.stream(&body).await;
@@ -339,7 +362,9 @@ async fn with_auto_the_model_calls_or_answers_and_a_stream_is_the_same_reply() {
         served.agree(&streamed, &reply, "the stream is the whole reply");
     }
     println!("RES auto: {called} of 3 questions were answered with calls");
-    assert!(called >= 1, "the model never called a tool it was offered for the weather");
+    if !gpu::synthetic() {
+        assert!(called >= 1, "the model never called a tool it was offered for the weather");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -431,8 +456,9 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
     // call it makes it has to open inside the thinking. The tag and the
     // marker are the template's.
     //
-    // Whether a model does that is the model's business: the 0.8B under the
-    // ban alone thinks on to any limit and never writes the marker. So the
+    // Whether a model does that is the model's business: the synthetic model
+    // under the ban alone writes one letter on to any limit and never writes
+    // the marker. So the
     // marker's token gets a bias, the least of a ladder with which the reply
     // has a call. With the first steps the model thinks before it calls; the
     // last is more than any logit is apart from another, and the marker is
@@ -539,7 +565,12 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
         served.agree(&without, &reply, &same);
     }
     println!("RES in the thinking: {thought} of 4 replies thought before the call");
-    assert!(thought > 0, "no reply thought before its call: the reasoning before one is not shown");
+    if !gpu::synthetic() {
+        assert!(
+            thought > 0,
+            "no reply thought before its call: the reasoning before one is not shown"
+        );
+    }
 
     // A reply that must call cannot end while it thinks, and one that never
     // writes the marker thinks to the limit: under the ban alone the reply is

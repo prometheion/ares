@@ -93,9 +93,16 @@ impl Drafting {
         prior: f64,
         window_rows: u32,
     ) -> Vec<Choice> {
-        let chain = |drafter: usize, links: u32| match drafter {
-            NGRAM => 0.0,
-            d => expected_chain_ms(&self.chains[d - 1], &passes[d - 1], links),
+        let chain = |drafter: usize, links: u32| {
+            let count = self.chains.len();
+            let plain = |d: usize| expected_chain_ms(&self.chains[d], &passes[d], links);
+            if drafter == NGRAM || (count > 0 && drafter == 1 + 2 * count) {
+                0.0
+            } else if count > 0 && (1..=2 * count).contains(&drafter) {
+                plain((drafter - 1) % count)
+            } else {
+                0.0
+            }
         };
         let prices = Prices { step, chain: &chain, spare_rows };
         let choices = choose(wishes, &prices);

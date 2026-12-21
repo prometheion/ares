@@ -3,29 +3,27 @@
 //! model's template declares. Nothing here touches a device: the model is set
 //! up (`Qwen35::new`) and asked for tokens.
 //!
-//! Needs `ARES_TEST_QWEN35_0_8B`, the Qwen3.5-0.8B file. Its template writes
-//! the thinking of an assistant turn into the prompt only after the last user
-//! message, so the tests put the reply last.
+//! The model is the synthetic `qwen35` file with a byte-level vocabulary and
+//! Qwen3.5's chat template (`ares_model::qwen35::synthetic`). Its template
+//! writes the thinking of an assistant turn into the prompt only after the
+//! last user message, so the tests put the reply last.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use ares_api::{ChatFormat, Json, Message, Prompt, Role};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::qwen35::synthetic::Shape;
 use ares_runtime::Model;
+use ares_testing::synthetic::qwen35_file;
+use ares_testing::temp::ModelFile;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Tokenizer};
 
-fn path() -> Option<PathBuf> {
-    match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
-        Some(path) => Some(path.into()),
-        None => {
-            eprintln!("skipped: set ARES_TEST_QWEN35_0_8B to run this test");
-            None
-        }
-    }
+fn path() -> ModelFile {
+    qwen35_file(Shape::byte_vocab())
 }
 
-fn model(path: &PathBuf, chat: ChatOptions) -> Qwen35 {
+fn model(path: &Path, chat: ChatOptions) -> Qwen35 {
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     Qwen35::new(gguf, tokenizer, "q", &Spread::Single, Options::default(), 4096)
@@ -45,14 +43,14 @@ fn prompt(messages: Vec<Message>, variables: Vec<(String, Json)>) -> Prompt {
 }
 
 /// The tokens of the same text with `text`'s own tokenizer.
-fn tokens(path: &PathBuf, text: &str) -> Vec<u32> {
+fn tokens(path: &Path, text: &str) -> Vec<u32> {
     let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     tokenizer.encode(text, EncodeOptions { add_special: true, parse_special: true })
 }
 
 #[test]
 fn the_reasoning_of_an_assistant_message_is_written_into_the_prompt() {
-    let Some(path) = path() else { return };
+    let path = path();
     let qwen = model(&path, ChatOptions::default());
     let with = qwen.encode(&prompt(conversation(Some("Two and two.")), Vec::new())).unwrap();
     let without = qwen.encode(&prompt(conversation(None), Vec::new())).unwrap();
@@ -79,7 +77,7 @@ fn the_reasoning_of_an_assistant_message_is_written_into_the_prompt() {
 
 #[test]
 fn the_variables_of_a_request_win_over_the_ones_the_server_started_with() {
-    let Some(path) = path() else { return };
+    let path = path();
     let started = ChatOptions {
         variables: vec![("enable_thinking".to_owned(), Json::Bool(false))],
         ..ChatOptions::default()
@@ -99,7 +97,7 @@ fn the_variables_of_a_request_win_over_the_ones_the_server_started_with() {
 
 #[test]
 fn the_model_declares_what_its_template_says_about_thinking() {
-    let Some(path) = path() else { return };
+    let path = path();
     let thinking = |chat: ChatOptions| {
         let ChatFormat { thinking, .. } =
             model(&path, chat).chat_format().expect("a model with a template");

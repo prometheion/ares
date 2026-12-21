@@ -322,6 +322,7 @@ fn warm_up<B: MixtureGpu>(
         })
     };
     let request = GenerateRequest {
+        lora: None,
         model: name.to_owned(),
         prompt: Prompt::Text(WARM_UP.to_owned()),
         sampling: Sampling::default(),

@@ -188,11 +188,14 @@ enum Note {
     /// A page that left the devices, into RAM.
     ToRam(Leaving),
     /// A page or tail from RAM into the transfer's page of the pool, which
-    /// enters the index under `owner` with the checkpoint that hangs on it.
+    /// enters the index under `owner` with the checkpoint that hangs on it;
+    /// `root` is the chain root the run's pages extend (which the model's root
+    /// differs from for a LoRA configuration).
     FromRam {
         hash: ChainHash,
         parent: ChainHash,
         owner: Owner,
+        root: ChainHash,
     },
     /// A page of the devices on its way to the drive, through a buffer of
     /// RAM: when the engine ends.
@@ -1119,16 +1122,33 @@ impl Cache {
         self.reserved.len()
     }
 
+    /// The root a LoRA configuration's chain starts from: the model's root, extended by the
+    /// configuration's words (`lora_key`), so two configurations never share state.
+    fn chain_root(&self, lora_key: &[u64]) -> ChainHash {
+        if lora_key.is_empty() { self.root } else { self.root.extend(lora_key) }
+    }
+
+    #[cfg(test)]
     pub(crate) fn chain(&self, tokens: &[u64]) -> Chain {
-        let mut chain = Chain::new(self.root, self.cells_per_page);
+        self.chain_for(tokens, &[])
+    }
+
+    /// [`Cache::chain`] for a LoRA configuration named by `lora_key`.
+    pub(crate) fn chain_for(&self, tokens: &[u64], lora_key: &[u64]) -> Chain {
+        let mut chain = Chain::new(self.chain_root(lora_key), self.cells_per_page);
         chain.name(tokens);
         chain
     }
 
-    /// The chain of a sequence that starts from `found`, with the full pages of
-    /// `tokens` named.
-    pub(crate) fn chain_after(&self, found: &PrefixMatch, tokens: &[u64]) -> Chain {
-        let mut chain = Chain::resumed(self.root, self.cells_per_page, found);
+    /// The chain of a sequence that starts from `found`, for a LoRA configuration named by
+    /// `lora_key`, with the full pages of `tokens` named.
+    pub(crate) fn chain_after_for(
+        &self,
+        found: &PrefixMatch,
+        tokens: &[u64],
+        lora_key: &[u64],
+    ) -> Chain {
+        let mut chain = Chain::resumed(self.chain_root(lora_key), self.cells_per_page, found);
         chain.name(tokens);
         chain
     }

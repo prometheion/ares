@@ -13,7 +13,7 @@
 use ash::vk;
 
 use crate::device::{Device, lock};
-use crate::error::{Check, Result};
+use crate::error::{Check, CheckLost, Result};
 use crate::memory::HostMemory;
 
 /// Bytes per chunk. Large enough that a chunk's submission cost is lost in
@@ -149,7 +149,8 @@ impl Transfer {
         let fence = self.fences[slot];
         // SAFETY: the fence belongs to this device and was submitted with the
         // chunk.
-        unsafe { raw.wait_for_fences(&[fence], true, u64::MAX) }.check("vkWaitForFences")?;
+        unsafe { raw.wait_for_fences(&[fence], true, u64::MAX) }
+            .check_lost(device, "vkWaitForFences")?;
         // SAFETY: the fence has signalled, so nothing waits on it.
         unsafe { raw.reset_fences(&[fence]) }.check("vkResetFences")?;
         if let (Some((start, len)), Host::Sink(sink)) = (out, host) {

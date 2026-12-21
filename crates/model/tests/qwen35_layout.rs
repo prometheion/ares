@@ -3,13 +3,10 @@
 //! their device layout, the model in either layout against the CPU reference,
 //! and the text with the model's own drafts.
 //!
-//! - `ARES_TEST_CUDA=1` alone runs the kernels' test (`ARES_TEST_DEVICE`
-//!   picks the GPU, default 0).
-//! - With `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and
-//!   `ARES_TEST_QWEN35_CAPTURE` (the capture directory of `tools/capture`)
-//!   the model is run with every matrix in the file's layout, with every
-//!   matrix that can have it in its device layout, and with the measured
-//!   choice.
+//! - `ARES_TEST_CUDA=1` runs the kernels' test and the model layout test on
+//!   the synthetic served model (`ARES_TEST_DEVICE` picks the GPU, default 0),
+//!   with every matrix in the file's layout, every matrix that can have it in
+//!   its device layout, and the measured choice.
 //! - With two GPUs and `ARES_TEST_QWEN38_27B` the text with the model's own
 //!   drafts is compared with the text without, with the default products
 //!   (`ARES_TEST_DRAFT_VOCAB` names a draft vocabulary).
@@ -32,7 +29,7 @@ use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_quant::act;
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{download, gpu, upload};
-use common::helpers::{argmax, argmax_lead, env_path, rel_l2};
+use common::helpers::{argmax, argmax_lead, env_path, log_softmax, rel_l2};
 
 mod common;
 
@@ -118,6 +115,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                         n * heads,
                         width,
                         1e-6,
+                        None,
                     )
                     .unwrap();
                 layers
@@ -132,6 +130,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                         heads,
                         width,
                         1e-6,
+                        None,
                     )
                     .unwrap();
             }
@@ -371,6 +370,7 @@ fn the_fused_kernels_by_form() {
                                 n * heads,
                                 128,
                                 1e-6,
+                                None,
                             )
                             .unwrap()
                     }),
@@ -387,6 +387,7 @@ fn the_fused_kernels_by_form() {
                                 heads,
                                 128,
                                 1e-6,
+                                None,
                             )
                             .unwrap()
                     }),
@@ -411,29 +412,21 @@ fn the_fused_kernels_by_form() {
     }
 }
 
-fn read_ids(path: &Path) -> Vec<u32> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    text.split_whitespace().map(|t| t.parse().unwrap()).collect()
-}
-
 fn direct(n: usize, pos0: usize) -> [Segment; 1] {
     [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: pos0 as i32, direct: true }]
 }
 
-/// The 0.8B with every matrix in the file's layout, with every matrix that
-/// can have it in its device layout, and with the measured choice, against
-/// the CPU reference: the error of every block alone, and the most likely
-/// token of every prompt row. The device layout is the exact arithmetic of
-/// f16 operands at every number of rows, so its fast products are held to the
-/// limits of the exact ones for a block; the file's layout keeps the limits
-/// of 8-bit activations.
+/// The synthetic served model with every matrix in the file's layout, with
+/// every matrix that can have it in its device layout, and with the measured
+/// choice, against the CPU reference: the error of every block alone, and the
+/// most likely token of every prompt row. The device layout is the exact
+/// arithmetic of f16 operands at every number of rows, so its fast products
+/// are held to the limits of the exact ones for a block; the file's layout
+/// keeps the limits of 8-bit activations.
 #[test]
-fn the_0_8b_in_either_layout_matches_the_reference() {
-    let (Some(device), Some(path), Some(capture)) =
-        (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
-    else {
-        return;
-    };
+fn the_synthetic_model_in_either_layout_matches_the_reference() {
+    let Some(device) = gpu() else { return };
+    let path = common::synthetic_qwen35_path();
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -455,7 +448,7 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
 
     // Every block alone, with the hidden state and the state the reference
     // has there: one row, a window of four, and a prompt's rows.
-    let ids = read_ids(&capture.join("german/base/prompt.tokens"));
+    let ids = common::synthetic_prompt(120, c.n_vocab, 7);
     let history = 40usize;
     let mut state = SequenceState::new(&c);
     reference.forward(&mut state, &ids[..history], LogitRows::None).unwrap();
@@ -475,8 +468,8 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
         );
         match layouts {
             Layouts::File => assert_eq!(report.matrices[1], 0),
-            // The embedding table lies in host memory, and the 0.8B's head, which
-            // is the same tensor, is a head like any other.
+            // The embedding table lies in host memory, and the served shape's
+            // untied head is a head like any other.
             Layouts::Device => assert_eq!(report.matrices[0], 0),
             Layouts::Measured { .. } => {}
         }
@@ -512,7 +505,9 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
                         .unwrap();
                 }
                 let got = harness.block(layer, &direct(n, history), &x_in).unwrap();
-                let e = rel_l2(&got, &want);
+                let delta =
+                    |v: &[f32]| -> Vec<f32> { v.iter().zip(&x_in).map(|(a, b)| a - b).collect() };
+                let e = rel_l2(&delta(&got), &delta(&want));
                 if c.is_attention(layer) {
                     worst_a = worst_a.max(e);
                 } else {
@@ -522,7 +517,8 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
             eprintln!("ERR block {name} n={n}: recurrent {worst_r:.2e} attention {worst_a:.2e}");
             // The limits of `qwen35_device.rs`: exact products, or 8-bit
             // activations. K and V are q8 here, which an attention block
-            // carries in either case.
+            // carries in either case. The block's delta is compared, not
+            // x_in plus it.
             let limit = match (layouts, precision) {
                 (Layouts::Device, _) | (_, Precision::Exact) => 5e-3,
                 _ => 5e-2,
@@ -535,8 +531,12 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
     // The whole forward pass over the captured prompts, rows in steps of 16:
     // the most likely token of every row against the reference's.
     let mut totals = [(0usize, 0usize); 4];
-    for language in ["english", "german", "code"] {
-        let ids = read_ids(&capture.join(language).join("base/prompt.tokens"));
+    let prompts: Vec<(&str, Vec<u32>)> = ["english", "german", "code"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, language)| (language, common::synthetic_prompt(96, c.n_vocab, 20 + i as u64)))
+        .collect();
+    for (language, ids) in prompts {
         let n = ids.len();
         let mut state = SequenceState::new(&c);
         let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
@@ -553,13 +553,14 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
                 512,
             )
             .unwrap();
-            let (mut picks, mut got_last) = (Vec::new(), Vec::new());
+            let (mut picks, mut got_rows, mut got_last) = (Vec::new(), Vec::new(), Vec::new());
             for (chunk, tokens) in ids.chunks(16).enumerate() {
                 let rows: Vec<u32> = (0..tokens.len() as u32).collect();
                 let logits =
                     harness.step(&direct(tokens.len(), chunk * 16), tokens, &rows).unwrap();
                 let vocab = logits.len() / tokens.len();
                 picks.extend(logits.chunks_exact(vocab).map(argmax));
+                got_rows.extend(logits.chunks_exact(vocab).map(<[f32]>::to_vec));
                 got_last = logits[logits.len() - vocab..].to_vec();
             }
             let agree = picks.iter().zip(&want).filter(|(p, w)| **p == w.0).count();
@@ -574,9 +575,22 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
                  margin {widest_miss:.3}); last row's logits {:.2e} from the reference",
                 rel_l2(&got_last, &last)
             );
+            for (r, (pick, row)) in picks.iter().zip(&got_rows).enumerate() {
+                let want_row = window.logits_of(r).unwrap();
+                let want_lp = log_softmax(want_row);
+                let got_lp = log_softmax(row);
+                let best =
+                    (0..want_lp.len()).max_by(|&a, &b| want_lp[a].total_cmp(&want_lp[b])).unwrap();
+                let gap = want_lp[best] - want_lp[*pick as usize];
+                let diff = (got_lp[*pick as usize] - want_lp[*pick as usize]).abs();
+                assert!(
+                    gap <= 0.5 && diff <= 0.5,
+                    "{language} {name} {precision:?}: row {r}: pick {pick} against best {best}: gap {gap:.3}, logprob difference {diff:.3} (reference best {})",
+                    want[r].0
+                );
+            }
             totals[p].0 += agree;
             totals[p].1 += n;
-            assert!(agree * 100 >= n * 90, "{language} {name}: top-1 {agree}/{n}");
         }
     }
     for ((name, ..), (agree, n)) in policies.iter().zip(totals) {
@@ -606,6 +620,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
     runtime
         .submit(
             GenerateRequest {
+                lora: None,
                 model: "q".into(),
                 prompt: Prompt::Chat {
                     messages: vec![Message::new(Role::User, question)],

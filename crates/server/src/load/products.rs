@@ -9,7 +9,7 @@
 use ares_cuda::{
     ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
 };
-use ares_gpu::{LayoutSummary, PrefillFamily, PrefillKernels};
+use ares_gpu::{LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels};
 
 use super::join;
 
@@ -27,7 +27,7 @@ pub(crate) fn products_line(
     tables: &[LayoutSummary],
 ) -> String {
     let units = if nvidia { "the tensor cores" } else { "the matrix units" };
-    let rate = if let Some(tiles @ PrefillFamily { kernels: PrefillKernels::Tiles, .. }) = family {
+    let rate = if let Some(tiles @ PrefillFamily { kernels: PrefillKernels::Tiles, .. }) = &family {
         let units = if tiles.matrix_units { "" } else { "no matrix units: " };
         match tiles.accumulation_ms {
             Some([f32_sums, f16_sums]) if full_rate => format!(
@@ -82,6 +82,14 @@ pub(crate) fn products_line(
             ares_vulkan::PROBE_ROWS
         ));
     }
+    if let Some(PrefillFamily {
+        kernels,
+        matrix_check: MatrixCheck::Checked { f16, int8, tiles, error },
+        ..
+    }) = &family
+    {
+        parts.push(check_text(*kernels, *f16, *int8, *tiles, error.as_deref()));
+    }
     if !paths.is_empty() {
         parts.push(format!(
             "tile kernels of the file's layout per weight type (a probe product in ms: int8 / \
@@ -96,6 +104,47 @@ pub(crate) fn products_line(
         ));
     }
     parts.join("; ")
+}
+
+/// What the load's check of the cooperative matrices against the host found: how far each path
+/// the device has was from the limit, why a check could not run where one did not, and what
+/// serves when one failed.
+fn check_text(
+    kernels: PrefillKernels,
+    f16: Option<MatrixOutcome>,
+    int8: Option<MatrixOutcome>,
+    tiles: bool,
+    error: Option<&str>,
+) -> String {
+    let found: Vec<(&str, MatrixOutcome)> =
+        [("f16", f16), ("int8", int8)].into_iter().filter_map(|(n, o)| Some((n, o?))).collect();
+    let mut text = join(found.iter().map(|(name, outcome)| format!("{name} {outcome}")), ", ");
+    if let Some(error) = error {
+        text.push_str(&format!("; {error}"));
+    }
+    if found.iter().all(|(_, outcome)| outcome.passed) {
+        return format!("cooperative matrices checked at load against the host: {text}");
+    }
+    let failed = join(found.iter().filter(|(_, o)| !o.passed).map(|(name, _)| *name), ", ");
+    // What serves the f16 prompt kernels, said only where the device has them: an int8-only
+    // device has no f16 shape, and a device whose f16 passed may still run the tiles, which the
+    // probe found faster.
+    let served = match f16 {
+        Some(outcome) if !outcome.passed && tiles => {
+            Some("the prompt kernels run on tiles in shared memory")
+        }
+        Some(outcome) if !outcome.passed => Some("no f16 prompt kernels"),
+        Some(_) if kernels == PrefillKernels::Tiles => {
+            Some("the f16 prompt kernels run on tiles in shared memory")
+        }
+        Some(_) => Some("the f16 prompt kernels run on the matrices"),
+        None => None,
+    };
+    let served = served.map(|text| format!(": {text}")).unwrap_or_default();
+    format!(
+        "cooperative matrices failed the load's check against the host ({text}); {failed} \
+         not used{served}"
+    )
 }
 
 fn path_name(path: PrefillPath) -> &'static str {
@@ -272,14 +321,15 @@ mod tests {
             accumulation_ms: Some([2.5, 1.25]),
             matrix_units: false,
             matrix_full_rate: None,
+            matrix_check: MatrixCheck::NotChecked,
         };
         assert_eq!(
-            products_line(false, false, Some(tiles), &[], &[]),
+            products_line(false, false, Some(tiles.clone()), &[], &[]),
             "no matrix units: the tile kernels in shared memory sum f16 products in f16 (flushed \
              to f32 every 64 values), faster than in f32 (a probe product: 2.500 ms with f32 \
              sums, 1.250 ms with f16)"
         );
-        let unmeasured = PrefillFamily { accumulation_ms: None, ..tiles };
+        let unmeasured = PrefillFamily { accumulation_ms: None, ..tiles.clone() };
         assert_eq!(
             products_line(true, false, Some(unmeasured), &[], &[]),
             "no matrix units: the tile kernels in shared memory sum f16 products in f32"
@@ -290,6 +340,7 @@ mod tests {
             accumulation_ms: None,
             matrix_units: true,
             matrix_full_rate: Some(true),
+            matrix_check: MatrixCheck::NotChecked,
         };
         assert_eq!(
             products_line(true, true, Some(both), &[], &[]),
@@ -305,6 +356,7 @@ mod tests {
             accumulation_ms: Some([0.25, 0.24]),
             matrix_units: true,
             matrix_full_rate: Some(false),
+            matrix_check: MatrixCheck::NotChecked,
         };
         assert_eq!(
             products_line(true, false, Some(tiles_won), &[], &[]),
@@ -319,6 +371,127 @@ mod tests {
         assert_eq!(
             products_line(true, false, Some(int8_only), &[], &[]),
             "the tile kernels in shared memory sum f16 products in f32"
+        );
+    }
+
+    /// The check of the cooperative matrices against the host, passed and failed.
+    #[test]
+    fn the_check_of_the_matrices_is_told_in_the_line_of_products() {
+        let passed = |worst: f32| MatrixOutcome { passed: true, worst };
+        let cooperative = PrefillFamily {
+            kernels: PrefillKernels::Cooperative,
+            probe_ms: None,
+            accumulation_ms: None,
+            matrix_units: true,
+            matrix_full_rate: Some(true),
+            matrix_check: MatrixCheck::Checked {
+                f16: Some(passed(0.03)),
+                int8: Some(passed(0.012)),
+                tiles: true,
+                error: None,
+            },
+        };
+        assert_eq!(
+            products_line(true, false, Some(cooperative.clone()), &[], &[]),
+            "the matrix units add f16 products into f32 at full rate; cooperative matrices \
+             checked at load against the host: f16 at 3 % of the limit, int8 at 1 % of the limit"
+        );
+        // A device without the int8 shape is told of the f16 paths alone.
+        let f16_only = PrefillFamily {
+            matrix_check: MatrixCheck::Checked {
+                f16: Some(passed(0.03)),
+                int8: None,
+                tiles: true,
+                error: None,
+            },
+            ..cooperative.clone()
+        };
+        assert_eq!(
+            products_line(true, false, Some(f16_only), &[], &[]),
+            "the matrix units add f16 products into f32 at full rate; cooperative matrices \
+             checked at load against the host: f16 at 3 % of the limit"
+        );
+        // A failed f16 path: the tiles serve where the device has them.
+        let failed = |tiles| PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            matrix_check: MatrixCheck::Checked {
+                f16: Some(MatrixOutcome { passed: false, worst: 8.4 }),
+                int8: Some(passed(0.01)),
+                tiles,
+                error: None,
+            },
+            matrix_full_rate: None,
+            ..cooperative.clone()
+        };
+        assert_eq!(
+            products_line(true, false, Some(failed(true)), &[], &[]),
+            "the tile kernels in shared memory sum f16 products in f32; cooperative matrices \
+             failed the load's check against the host (f16 at 840 % of the limit, int8 at 1 % \
+             of the limit); f16 not used: the prompt kernels run on tiles in shared memory"
+        );
+        assert!(
+            products_line(true, false, Some(failed(false)), &[], &[])
+                .ends_with("f16 not used: no f16 prompt kernels")
+        );
+        // A path whose values were not finite.
+        let not_finite = PrefillFamily {
+            matrix_check: MatrixCheck::Checked {
+                f16: Some(passed(0.03)),
+                int8: Some(MatrixOutcome { passed: false, worst: f32::INFINITY }),
+                tiles: true,
+                error: None,
+            },
+            ..cooperative.clone()
+        };
+        assert!(products_line(true, false, Some(not_finite), &[], &[]).ends_with(
+            "(f16 at 3 % of the limit, int8 past any limit (a value was not finite, or the run \
+             failed)); int8 not used: the f16 prompt kernels run on the matrices"
+        ));
+        // The text of a check that could not run is in the line.
+        let broke = PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            matrix_check: MatrixCheck::Checked {
+                f16: Some(MatrixOutcome { passed: false, worst: f32::INFINITY }),
+                int8: None,
+                tiles: true,
+                error: Some("the f16 check: vkQueueSubmit failed: ERROR_UNKNOWN".into()),
+            },
+            ..cooperative.clone()
+        };
+        assert!(products_line(true, false, Some(broke), &[], &[]).ends_with(
+            "(f16 past any limit (a value was not finite, or the run failed); the f16 check: \
+             vkQueueSubmit failed: ERROR_UNKNOWN); f16 not used: the prompt kernels run on \
+             tiles in shared memory"
+        ));
+        // A device with no f16 shape whose int8 failed says nothing of the f16 kernels.
+        let int8_failed = PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            matrix_check: MatrixCheck::Checked {
+                f16: None,
+                int8: Some(MatrixOutcome { passed: false, worst: 3.0 }),
+                tiles: true,
+                error: None,
+            },
+            ..cooperative.clone()
+        };
+        let line = products_line(true, false, Some(int8_failed), &[], &[]);
+        assert!(line.ends_with("(int8 at 300 % of the limit); int8 not used"), "{line}");
+        // The f16 path passed and the probe then picked the tiles: the line says the tiles
+        // serve, not the matrices.
+        let tiles_won = PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            matrix_check: MatrixCheck::Checked {
+                f16: Some(passed(0.03)),
+                int8: Some(MatrixOutcome { passed: false, worst: 3.0 }),
+                tiles: true,
+                error: None,
+            },
+            ..cooperative
+        };
+        let line = products_line(true, false, Some(tiles_won), &[], &[]);
+        assert!(
+            line.ends_with("int8 not used: the f16 prompt kernels run on tiles in shared memory"),
+            "{line}"
         );
     }
 

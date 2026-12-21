@@ -399,8 +399,25 @@ pub(crate) struct Driver<B: Gpu = Cuda> {
     /// The links each sequence's chain made, by its slot, until the model's
     /// step that verifies them is kept.
     chain_links: Vec<(u32, u32)>,
+    /// Per window of the step that drafted last: where its places start and
+    /// how many links were asked, for the tree the host builds of its picks.
+    chain_places: Vec<(u32, u32)>,
     clock: Clock<B>,
     times: MtpTimes,
+}
+
+/// Writes the nodes of an MTP tree into a window's places.
+fn window_tree(tree: &crate::dflash::DraftTree, out: &mut [ares_runtime::DraftTreeNode]) {
+    for (i, node) in tree.nodes.iter().enumerate() {
+        if let Some(slot) = out.get_mut(i) {
+            *slot = ares_runtime::DraftTreeNode {
+                token: node.token,
+                parent: node.parent.map_or(-1, |p| p as i32),
+                depth: node.depth,
+                chance: node.chance as f32,
+            };
+        }
+    }
 }
 
 fn words(buf: &mut [u8], at: u64, values: impl IntoIterator<Item = u32>) -> u64 {
@@ -515,6 +532,7 @@ impl<B: Gpu> Driver<B> {
             made: 0,
             layout: Vec::new(),
             chain_links: Vec::new(),
+            chain_places: Vec::new(),
             clock: Clock {
                 chain: [B::Event::timed(device)?, B::Event::timed(device)?],
                 pending: false,
@@ -905,7 +923,7 @@ impl<B: Gpu> Driver<B> {
         layer: &mut dyn MtpLayer<B>,
         layers: &B::LayerKernels,
         stream: &B::Stream,
-        accepted: &dyn Fn(u32, u32) -> Option<u32>,
+        accepted: &dyn Fn(u32, u32) -> Option<(u32, u32, Vec<u32>)>,
         tap: DevicePtr,
         tables: DevicePtr,
         pages: DevicePtr,
@@ -921,39 +939,57 @@ impl<B: Gpu> Driver<B> {
         let mut carries: Vec<(u32, u32)> = Vec::new();
         for tail in &tails {
             let n = tail.tokens.len() as u32;
-            let counted = if tail.direct {
-                n
+            let (counted, base, path) = if tail.direct {
+                (n, tail.pos0, Vec::new())
             } else {
-                accepted(tail.slot, tail.row0)
-                    .ok_or_else(|| {
-                        invalid(format!("no outcome for the window of slot {}", tail.slot))
-                    })?
-                    .min(n)
+                let (accepted, pos0, path) = accepted(tail.slot, tail.row0).ok_or_else(|| {
+                    invalid(format!("no outcome for the window of slot {}", tail.slot))
+                })?;
+                (accepted.min(n), pos0, path)
             };
             if counted == 0 {
                 continue;
             }
+            // A tree's accepted path names its step rows; a chain's rows are
+            // the first `counted` rows of its window.
+            let local = |r: u32| -> u32 {
+                if path.is_empty() {
+                    r
+                } else {
+                    path.get(r as usize).copied().unwrap_or(r).saturating_sub(tail.row0)
+                }
+            };
             // Draft `j` was verified when every draft before it was accepted.
             for link in 0..tail.links.min(counted).min(MAX_BATCH) as usize {
                 self.times.offered[link] += 1;
                 self.times.accepted[link] += u64::from(link as u32 + 1 < counted);
             }
-            let cells = tail.pos0 + counted;
+            let cells = base + counted;
             if lag > 0 && cells.is_multiple_of(ENTRY_CELLS) {
                 at_page_end.push((tail.slot, cells));
             }
             // The cells of a replay are cached, the block's with them.
             if !tail.replay {
-                rows.extend((1..counted).map(|r| KeyRow {
-                    slot: tail.slot,
-                    pair: tail.pos0 + r,
-                    token: tail.tokens[r as usize],
-                    hidden: tail.row0 + r - 1,
-                    // The cell `lag` before the pair's, a row of this tail.
-                    rotary: tail.rotary.get((r as usize).wrapping_sub(lag as usize)).copied(),
-                }));
+                for r in 1..counted {
+                    let row = local(r);
+                    let parent = local(r - 1);
+                    let token = tail.tokens.get(row as usize).copied().ok_or_else(|| {
+                        invalid(format!(
+                            "row {row} of a window of {} rows in the block's follow",
+                            tail.tokens.len()
+                        ))
+                    })?;
+                    rows.push(KeyRow {
+                        slot: tail.slot,
+                        pair: base + r,
+                        token,
+                        hidden: tail.row0 + parent,
+                        // The cell `lag` before the pair's, a row of this tail.
+                        rotary: tail.rotary.get(local(r.saturating_sub(lag)) as usize).copied(),
+                    });
+                }
             }
-            carries.push((tail.slot, tail.row0 + counted - 1));
+            carries.push((tail.slot, tail.row0 + local(counted - 1)));
         }
         self.times.key_rows += rows.len() as u64;
         if !rows.is_empty() {
@@ -1134,6 +1170,85 @@ impl<B: Gpu> Driver<B> {
         }
     }
 
+    /// Reads the pick record of `link` of `row` of the chains of a step that
+    /// ran.
+    fn pick(&self, link: u32, row: u32) -> SamplePick {
+        let at = (link as usize * self.setup.max_slots as usize + row as usize) * SamplePick::BYTES;
+        // SAFETY: the buffer holds a record for every row of every link, and
+        // the device is not writing it any more.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.picks_host.as_ptr().add(at), SamplePick::BYTES)
+        };
+        SamplePick::from_bytes(bytes)
+    }
+
+    /// Fills the best-first trees of the windows of the step that ran last
+    /// into `out` at the windows' places: the MTP chain as the spine and its
+    /// other candidates as siblings ([`crate::dflash::mtp_tree`]). Places a
+    /// tree does not fill stay the default node (the chain ended before
+    /// them). The step has ended.
+    pub(crate) fn tree(&self, out: &mut [ares_runtime::DraftTreeNode]) {
+        if self.drafted == 0 || self.made == 0 {
+            return;
+        }
+        for &(base, asked) in &self.chain_places {
+            if asked == 0 {
+                continue;
+            }
+            let mut rows: Vec<Option<u32>> = vec![None; asked as usize];
+            for &(link, row, place) in &self.layout {
+                if link >= self.made || place < base || place >= base + asked {
+                    continue;
+                }
+                let at = (place - base) as usize;
+                if link == at as u32 {
+                    rows[at] = Some(row);
+                }
+            }
+            let available = rows.iter().take_while(|r| r.is_some()).count();
+            if available == 0 {
+                continue;
+            }
+            let picks: Vec<SamplePick> =
+                (0..available).map(|j| self.pick(j as u32, rows[j].expect("a row"))).collect();
+            let tokens: Vec<Vec<u32>> = picks
+                .iter()
+                .map(|p| {
+                    p.cand_token
+                        .iter()
+                        .copied()
+                        .zip(p.cand_logit)
+                        .take_while(|(t, _)| *t != u32::MAX)
+                        .map(|(t, _)| t)
+                        .collect()
+                })
+                .collect();
+            let logits: Vec<Vec<f32>> = picks
+                .iter()
+                .map(|p| {
+                    p.cand_token
+                        .iter()
+                        .copied()
+                        .zip(p.cand_logit)
+                        .take_while(|(t, _)| *t != u32::MAX)
+                        .map(|(_, l)| l)
+                        .collect()
+                })
+                .collect();
+            let links: Vec<crate::dflash::MtpLink<'_>> = (0..available)
+                .map(|j| crate::dflash::MtpLink {
+                    tokens: &tokens[j],
+                    logits: &logits[j],
+                    pick: picks[j].token,
+                })
+                .collect();
+            let tree = crate::dflash::mtp_tree(&links, available);
+            if let Some(slice) = out.get_mut(base as usize..) {
+                window_tree(&tree, slice);
+            }
+        }
+    }
+
     /// Lays out the records of the step's chains, longest first, so that the
     /// chains of a link are the first rows of the link before. Returns the
     /// links, where the carry index of link 0 is and where its staged rows
@@ -1150,6 +1265,7 @@ impl<B: Gpu> Driver<B> {
         self.drafted = 0;
         self.made = 0;
         self.layout.clear();
+        self.chain_places.clear();
         layer.forget_links();
         if step.chains.is_empty() {
             return Ok(None);
@@ -1170,6 +1286,7 @@ impl<B: Gpu> Driver<B> {
             }
             first.push(chain.place);
             total = total.max(chain.place + chain.rows.len() as u32);
+            self.chain_places.push((chain.place, chain.rows.len() as u32));
         }
         let mut order: Vec<usize> = (0..step.chains.len()).collect();
         order.sort_by_key(|&c| std::cmp::Reverse(step.chains[c].rows.len()));
@@ -1485,5 +1602,75 @@ impl<B: Gpu> Driver<B> {
         self.clock.links = u64::from(self.made);
         self.clock.chain[1].record(stream)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use ares_sampler::SamplePick;
+
+    #[test]
+    fn an_mtp_tree_is_best_first_with_the_spine_and_the_siblings() {
+        let pick = |token: u32, cand: [u32; 8], logits: [f32; 8]| SamplePick {
+            token,
+            status: 0,
+            value: logits[0],
+            aux: 0.0,
+            cand_token: cand,
+            cand_logit: logits,
+        };
+        let links = [
+            pick(
+                10,
+                [10, 11, 12, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+                [5.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            pick(
+                20,
+                [20, 21, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+                [4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            pick(
+                30,
+                [30, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+                [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+        ];
+        let tokens: Vec<Vec<u32>> = links
+            .iter()
+            .map(|p| p.cand_token.iter().copied().take_while(|t| *t != u32::MAX).collect())
+            .collect();
+        let logits: Vec<Vec<f32>> = links
+            .iter()
+            .map(|p| {
+                p.cand_logit
+                    .iter()
+                    .copied()
+                    .zip(p.cand_token)
+                    .take_while(|(_, t)| *t != u32::MAX)
+                    .map(|(l, _)| l)
+                    .collect()
+            })
+            .collect();
+        let mtp: Vec<crate::dflash::MtpLink<'_>> = links
+            .iter()
+            .enumerate()
+            .map(|(j, p)| crate::dflash::MtpLink {
+                tokens: &tokens[j],
+                logits: &logits[j],
+                pick: p.token,
+            })
+            .collect();
+        let tree = crate::dflash::mtp_tree(&mtp, 5);
+        assert_eq!(tree.nodes[0].token, 10, "the chain pick is the likeliest root");
+        assert!(tree.nodes.windows(2).all(|w| w[0].chance >= w[1].chance));
+        let spine = tree.nodes.iter().position(|n| n.token == 20).expect("the chain's second link");
+        assert_eq!(tree.nodes[spine].parent, Some(0));
+        let mut out = vec![ares_runtime::DraftTreeNode::default(); 8];
+        window_tree(&tree, &mut out);
+        assert_eq!((out[0].token, out[0].parent, out[0].depth), (10, -1, 1));
+        assert_eq!((out[spine].token, out[spine].parent), (20, 0));
+        assert_eq!(out[tree.nodes.len()].parent, -2, "unused places stay the default");
     }
 }

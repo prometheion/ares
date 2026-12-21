@@ -20,6 +20,7 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 | `POST` | `/v1/chat/completions/control` | llama.cpp's control of a running completion: `{"id", "action": "reasoning_end", "model"}` ends its thinking ([Thinking](#thinking)) |
 | any | `/v1/responses/{id}`, `/v1/responses/{id}/{what}` | 404: no response is kept |
 | `GET` | `/props` | what a model is (llama.cpp's shape); `?model=<id>` with several models, without it the server's own |
+| `GET`, `POST` | `/lora-adapters` | the LoRA adapters of a model and their global scales; `POST` sets the scales (`?model=<id>` with several models) |
 | `GET` | `/slots` | the sequences of a model that run at once: `id`, `n_ctx`, `is_processing`; `?model=<id>` with several models |
 | `GET`, `POST` | `/tools` | the tools the server runs itself, none: `[]`, and a 403 for a call |
 | `GET`, `DELETE` | `/v1/stream?conv_id=<id>&from=<byte>` | a streamed chat that went on after its connection: read again from a byte, or stopped ([llama.cpp's web UI](#llamacpps-web-ui)) |
@@ -84,6 +85,7 @@ prompt and those marked "chat".
 | `n`, `n_cmpl` | completions of one prompt | 1 to 16; the prompt is read once; both with different values are refused |
 | `logprobs`, `top_logprobs`; `n_probs`, `post_sampling_probs` | probabilities of the tokens, in OpenAI's or llama.cpp's form | chat: `logprobs: true` and 0 to 20 alternatives; completions: `logprobs` is the number; `n_probs` (`0` is none) with OpenAI's fields must ask for the same, and the answer is then llama.cpp's |
 | `priority` | the request's priority | see [Priorities](#priorities) |
+| `lora` | the LoRA adapters this request applies: an array of `{id, scale}` objects | `id` is the adapter's number as `/lora-adapters` lists it; `scale` defaults to 0; an adapter left out has scale 0; omitted or empty uses the global scales. Different requests may use different adapters or scales at once. Needs `--lora`; an unknown id is a 400 |
 | `draft` | `false` turns drafting off for this request | default `true` |
 | `cache_prompt` | `false`: the request neither starts from the prompt cache nor leaves anything in it (llama.cpp's) | default `true`; see [The same request again](#the-same-request-again) |
 | `continue_final_message`, `add_generation_prompt` | chat: continue the last assistant message, or begin a new turn | a last assistant message is continued by default, unless it calls tools |
@@ -176,6 +178,7 @@ the prompt cache:
 | `tool_choice` | `auto`, `any`, `tool` with `name`, `none`; `disable_parallel_tool_use` |
 | `thinking` | see [Thinking](#thinking) |
 | `stop_sequences` | stop strings; `stop_reason` is `stop_sequence` and `stop_sequence` names it |
+| `lora` | the LoRA adapters and scales of this request, as on the chat route |
 | `sse_ping_interval` | llama.cpp's member: the seconds of silence before a `ping` event; `0` or `-1`: none |
 | `output_config` | `format: {"type": "json_schema", "schema": ...}`; `effort` is the reasoning effort |
 | `context_management` | the edits `clear_thinking_20251015` and `clear_tool_uses_20250919`, as Anthropic's service makes them; the response's `context_management.applied_edits` lists those that changed the prompt, with what they cleared; `count_tokens` adds `context_management.original_input_tokens`, the count before the edits |
@@ -204,6 +207,7 @@ state: every response says `"store": false`.
 | `input` | a string, or items: messages (`user`, `assistant`, `system`, `developer`; parts `input_text`, `output_text`, `input_image`), `function_call`, `function_call_output`, `reasoning` |
 | `tools`, `tool_choice`, `parallel_tool_calls` | functions only; `tool_choice` `auto`, `none`, `required`, `{"type": "function", "name"}` |
 | `max_output_tokens` | at least 1; a reply it cuts is `incomplete` |
+| `lora` | the LoRA adapters and scales of this request, as on the chat route |
 | `reasoning` | `effort`; `summary: "auto"` is accepted, no summary is written |
 | `thinking_token_budget` | a budget of thinking tokens (vLLM's field) |
 | `text.format` | `text`, `json_object`, `json_schema` |
@@ -515,6 +519,7 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 | Route | Fields and answer |
 | --- | --- |
 | `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning" or "uploading", "bytes_done", "bytes_total"}`, the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
+| `/lora-adapters` | `GET` answers `[{"id", "path", "scale"}, ...]` of the loaded model, without loading an unloaded one; `POST` takes an array of `{"id", "scale"}` entries and sets the global scales as llama.cpp does: every adapter not named is set to 0, an empty array turns every adapter off, and an entry without `scale` sets it to 0, answering `{"success": true}`; an unknown id or a malformed entry is a 400 and changes nothing. A request's own `lora` field overrides the global scales for that request. The global scales belong to the load: a reload or `idle-unload` starts them again at the `--lora` / `--lora-scaled` scales (or all 0 with `--lora-init-without-apply`). |
 | `/props` | `model`, `build_info` (what the binary is, as `ares --version` prints it), `loaded`, `context_length`, `default_generation_settings` (`params`, `n_ctx`), `chat_template`, `chat_template_caps` (tools, reasoning, effort, `enable_thinking`, thinks by default), `reasoning` (its tags), `modalities` (`vision` true when the model was loaded with `--mmproj`, or its preset names one; `audio` false), `drafters` (Ares' own: `active`, the drafters the model drafts with, and `left_out`, each with `name`, `why` and `named`, true where `--drafters` named it); a model that is not loaded is described from its file without a load |
 | `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters); at most 1,000,000 tokens and 16 MiB of pieces |
 | `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing; at most 1,000,000 tokens and 16 MiB of text |

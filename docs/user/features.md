@@ -12,15 +12,16 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
 | Weight types | all 28 GGUF types | all 28, in every tensor |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
-| The indexer's pooled keys | none (full attention) | `f32` or `f16` (`--keys`) |
+| The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
 | Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
 | MTP drafts | the block in the model file or in a file of its own | the same, also Strata's packing ([models.md](models.md#drafters)) |
-| DFlash2 drafts | chains, one card or tensor split | chains, one card or both cards on every layer |
+| DFlash2 drafts | chains or best-first draft trees, one card or tensor split | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj` | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (`--backend vulkan`) | one card; no image tower, no DFlash2 | one card or split by layers, K and V in RAM, steps of up to eight rows, the MTP block; no tensor split, DFlash2 or image tower ([hardware.md](hardware.md#vulkan)) |
+| LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
 
 ## Speed
 
@@ -32,6 +33,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | An MTP block on a mixture only where it pays | drafts by default where the first load measures that it pays ([models.md](models.md#when-the-mtp-block-drafts)) |
 | An older MTP block is named | a 35B file whose block its makers replaced drafts with none by default and says so at load, with the remedies ([models.md](models.md#an-older-mtp-block-of-qwen4-35b-a3b)) |
 | DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one as a `dflash` file in BF16, Q8_0 or Q4_K_M; causal drafters run beside Inco AI's ([models.md](models.md#a-dflash2-drafter-made-for-sglang)) |
+| Draft trees | DFlash2, MTP and n-gram windows verify a best-first tree one row per node, or the greedy chain, whichever the step's rate chooses; DFlash2, MTP and n-gram run on CUDA and Vulkan (DFlash2 CUDA only); always on, with no option: on the 27B and the 35B they measure within noise or faster than chains on every prompt; on a mixture whose experts are in RAM and on the SSD (Flash-Next) they verify and answer as chains do, and their speed there is not measured |
 | Exact drafts | on the 27B the text with drafts is token for token the text without |
 | A drafter on a card of its own | a mixture's DFlash drafter on a card the model does not use, where the first load measures it faster, or as `--draft-device` says; the model's card keeps the room for experts ([hardware.md](hardware.md#a-drafter-on-a-card-of-its-own)) |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists and a tool for your own ([draft-vocab.md](draft-vocab.md)) |
@@ -64,7 +66,8 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 
 | Feature | In one line |
 | --- | --- |
-| Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize` ([api.md](api.md#routes)) |
+| Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize`, `/lora-adapters` ([api.md](api.md#routes)) |
+| LoRA scales | per request with `lora` (all three APIs) or globally with `POST /lora-adapters` ([api.md](api.md#other-routes)) |
 | Sampling | temperature, dynamic temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, penalties, DRY, logit bias, mirostat, seed, `n`, logprobs; on the device |
 | Defaults per model | every sampling field has an option; without one a reply is greedy |
 | Thinking | `reasoning_content` in and out, efforts, a token budget, ending it while it runs, a loop guard ([api.md](api.md#thinking)) |
@@ -92,7 +95,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go ([options.md](options.md#the-line-of-requests)) |
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
-| The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope ([options.md](options.md)) |
+| The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope, and the build's model architectures ([options.md](options.md)) |
 | Version | `ares --version` names the version, the commit and the build day; so do the log's first line and `/props` |
 | Turing on CUDA | a build with `ARES_CUDA_ARCHS=75` runs RTX 20 and GTX 16 cards on CUDA; untested on a real card ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the engine against its CPU reference, fixed benchmarks; a report sent nowhere ([self-check.md](self-check.md)) |

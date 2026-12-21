@@ -11,10 +11,11 @@
 //! vocabulary of a model file, and counts the tokens of the previous sequence
 //! (prompt and reply) that the next prompt does not repeat: the tokens the
 //! cache cannot give. The models say what they say in the tests; the engine is
-//! not run. The model files are named by `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B),
-//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B), `ARES_TEST_FLASH_NEXT`
-//! (Qwen3.8-Flash-Next, first part) and `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B, first
-//! part); a test says so and passes when the file it needs is not named.
+//! not run. The templates are those of the synthetic byte-level `qwen35` file
+//! and of the model files named by `ARES_TEST_QWEN38_27B` (Qwen3.8-27B),
+//! `ARES_TEST_FLASH_NEXT` (Qwen3.8-Flash-Next, first part) and
+//! `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B, first part); a test says so and passes
+//! when the file it needs is not named.
 
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
@@ -48,12 +49,23 @@ pub(crate) fn streamed(tokenizer: &Tokenizer, ids: &[u32]) -> Vec<String> {
         .collect()
 }
 
+const SYNTHETIC: &str = "synthetic qwen35";
+
 fn rig(variable: &str, name: &'static str) -> Option<Rig> {
-    let Some(path) = std::env::var_os(variable) else {
-        eprintln!("skipped: set {variable} to the model file of {name}");
-        return None;
+    let tokenizer = if variable == SYNTHETIC {
+        let file = ares_testing::synthetic::qwen35_file(
+            ares_model::qwen35::synthetic::Shape::byte_vocab(),
+        );
+        Tokenizer::from_gguf(&Gguf::open(&*file).unwrap()).unwrap()
+    } else {
+        match std::env::var_os(variable) {
+            Some(path) => Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap(),
+            None => {
+                eprintln!("skipped: set {variable} to the model file of {name}");
+                return None;
+            }
+        }
     };
-    let tokenizer = Tokenizer::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     Some(Rig { name, tokenizer })
 }
 
@@ -213,7 +225,7 @@ fn preserving() -> Vec<Rig> {
 
 #[test]
 fn the_models_template_declares_the_thinking_the_splitter_needs() {
-    for rig in preserving().iter().chain(&rig("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B")) {
+    for rig in preserving().iter().chain(&rig(SYNTHETIC, "synthetic qwen35")) {
         let chat = ares_model::chat::chat_format(&rig.tokenizer, &rig.options(true));
         let format: ThinkingFormat = chat.thinking.expect(rig.name);
         assert_eq!(format.prompt_on, "<think>\n", "{}", rig.name);
@@ -302,8 +314,8 @@ fn tokens_that_are_not_the_tokenizers_own_for_their_text_part_where_they_differ(
         // A model that samples tokens may write a text with other tokens than the
         // tokenizer would make of it. Here the quotation mark goes with the question
         // mark and not with the dots; the text is the same, the next prompt has the
-        // tokenizer's. A sampled reply of 1500 tokens from the 0.8B had exactly this
-        // when the engine was tested through the server.
+        // tokenizer's. A sampled reply of a real model had exactly this when the
+        // engine was tested through the server.
         let before = rig.tokens("Is it a whole number...");
         let after = rig.tokens("\"? Yes.\n</think>\n\nFour.");
         let whole = rig.tokens("Is it a whole number...\"? Yes.\n</think>\n\nFour.");
@@ -415,13 +427,14 @@ fn a_client_that_sends_only_the_content_back_parts_where_the_reasoning_began() {
     }
 }
 
-/// What Qwen3.5-0.8B's own template does, which is another one: it writes the
-/// thinking of a turn into the prompt only after the last user message. Earlier
-/// turns lose it, `preserve_reasoning` or not, so no reply is repeated, whatever
-/// it is and whatever the client sends back.
+/// Qwen3.5's own template does another thing: it writes the thinking of a turn
+/// into the prompt only after the last user message. Earlier turns lose it,
+/// `preserve_reasoning` or not, so no reply is repeated, whatever it is and
+/// whatever the client sends back.
 #[test]
-fn the_template_of_qwen35_0_8b_never_repeats_the_thinking_of_an_earlier_turn() {
-    let Some(rig) = rig("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B") else { return };
+fn the_template_of_qwen35_never_repeats_the_thinking_of_an_earlier_turn() {
+    let Some(rig) = rig(SYNTHETIC, "synthetic qwen35") else { return };
+    let thinking_tokens = rig.tokens("<think>\n").len();
     for say in [
         stops("The user asks for a sum.\n2 and 2 are 4.\n</think>\n\nThe answer is 4."),
         stops("\n</think>\n\nThe answer is 4."),
@@ -432,17 +445,18 @@ fn the_template_of_qwen35_0_8b_never_repeats_the_thinking_of_an_earlier_turn() {
         // The prompt ended with "assistant\n<think>\n"; the next one has "assistant\n"
         // and the answer: it parts after the newline that follows "assistant", and
         // the whole reply is computed again.
-        assert_eq!(trip.kept(), trip.prompt - 2, "{}", rig.parting(&trip));
+        assert_eq!(trip.kept(), trip.prompt - thinking_tokens, "{}", rig.parting(&trip));
     }
     // With thinking off the prompt has the empty block, which the next one does not.
     let trip = rig.trip(&rig.question(), &stops("The answer is 4."), false);
-    assert_eq!(trip.kept(), trip.prompt - 4, "{}", rig.parting(&trip));
+    let empty = rig.tokens("<think>\n\n</think>\n\n");
+    assert_eq!(trip.kept(), trip.prompt - empty.len(), "{}", rig.parting(&trip));
 
     // The same in every turn of a conversation.
     let mut history = rig.question();
     for _ in 0..3 {
         let trip = rig.trip(&history, &stops("Add.\n</think>\n\n4."), true);
-        assert_eq!(trip.kept(), trip.prompt - 2, "{}", rig.parting(&trip));
+        assert_eq!(trip.kept(), trip.prompt - thinking_tokens, "{}", rig.parting(&trip));
         history.push(trip.reply);
         history.push(Message::new("user", "And 3 + 3?"));
     }

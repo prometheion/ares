@@ -57,6 +57,9 @@ pub struct Stats {
     pub peak_in_flight: usize,
     /// Reads submitted whose completion has not been taken yet.
     pub outstanding: usize,
+    /// Chunks the kernel would not read into directly (`EFAULT`: memory a GPU driver allocated
+    /// and the host maps, #438), read through the reader's buffer instead.
+    pub bounced: u64,
     /// Latency of demand reads, the number the engine's step time depends on.
     pub demand_latency: Latency,
     pub prefetch_latency: Latency,

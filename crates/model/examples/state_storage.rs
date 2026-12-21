@@ -1,12 +1,12 @@
 //! What it costs in error to hold the delta-rule matrices of the recurrent
-//! blocks in a smaller type between steps, over a long sequence on the real
-//! 0.8B. The arithmetic of a step is the reference's (f32 storage of results,
+//! blocks in a smaller type between steps, over a long sequence on a real
+//! qwen35 model. The arithmetic of a step is the reference's (f32 storage of results,
 //! f64 sums) in every case; after each commit the matrices are rounded to the
 //! format (`Reference::state_storage`), which is exactly what a state held in
 //! that format does. The exact run keeps them in f32.
 //!
-//! It reads the model (Qwen3.5-0.8B-Q4_K_M.gguf) and the directory of the model
-//! crate's capture tool (for the token ids of three real prompts). It is slow
+//! It reads the model (for example Qwen3.8-27B-UD-Q4_K_S.gguf) and the directory
+//! of the model crate's capture tool (for the token ids of three real prompts). It is slow
 //! (the CPU reference decodes every weight at every call); `ARES_STATE_TOKENS`
 //! sets the length of the sequence (default 1000), `ARES_STATE_ROWS` the rows
 //! of a step (default 1), and `ARES_STATE_MODE=checkpoint` rounds the state

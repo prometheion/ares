@@ -1,22 +1,21 @@
-//! The Anthropic Messages API through the server, with the real Qwen3.5-0.8B
-//! on a GPU: a message comes back as blocks, a stream put together is the
-//! message that is returned whole, a required call of a tool has an input of
-//! its schema and its result is answered, a conversation that is sent back
-//! (thinking blocks included) is counted and run, and the count of a request
-//! is the input it reports when it runs. Lines that start with `RES` say what
-//! the model did.
+//! The Anthropic Messages API through the server, with the synthetic served
+//! `qwen35` model on a GPU: a message comes back as blocks, a stream put
+//! together is the message that is returned whole, a required call of a tool
+//! has an input of its schema and its result is answered, a conversation that
+//! is sent back (thinking blocks included) is counted and run, and the count
+//! of a request is the input it reports when it runs. Lines that start with
+//! `RES` say what the model did.
 //!
 //! The server runs in this process over the real engine (requests go through
-//! the router without a socket). Needs `ARES_TEST_CUDA=1` and
-//! `ARES_TEST_QWEN35_0_8B` (the 0.8B); `ARES_TEST_DEVICE` names the device
-//! (default 0). With `ARES_TEST_API_MODEL` the tests run on that file instead,
-//! loaded as `ares --model` loads it (Flash-Next, the 27B: see
-//! `gpu/mod.rs`); a message of a model whose replies are not repeatable
-//! is compared with its stream only when the two are the same.
+//! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B, Qwen4-35B-A3B
+//! or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see `gpu/mod.rs`);
+//! a message of a model whose replies are not repeatable is compared with its
+//! stream only when the two are the same.
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_messages -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_messages -- --test-threads=1 --nocapture
 //! ```
 
 use axum::Router;
@@ -154,7 +153,7 @@ fn prompt_tokens(message: &Value) -> u64 {
 }
 
 fn weather() -> Value {
-    json!([{
+    let mut tools = json!([{
         "name": "get_weather",
         "description": "Get the current weather of a city.",
         "input_schema": {
@@ -165,7 +164,13 @@ fn weather() -> Value {
             },
             "required": ["city", "unit"],
         },
-    }])
+    }]);
+    if gpu::synthetic() {
+        // The synthetic model writes one letter again and again: the bound
+        // lets the grammar close the argument rather than run to the limit.
+        tools[0]["input_schema"]["properties"]["city"]["maxLength"] = json!(12);
+    }
+    tools
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -180,8 +185,13 @@ async fn a_message_is_blocks_and_its_stream_is_the_same_message() {
     let content = plain["content"].as_array().unwrap();
     assert_eq!(content.len(), 1, "{plain}");
     assert_eq!(content[0]["type"], "text");
-    assert!(content[0]["text"].as_str().unwrap().contains("Paris"), "{plain}");
-    assert_eq!(plain["stop_reason"], "end_turn");
+    if gpu::synthetic() {
+        assert!(!content[0]["text"].as_str().unwrap().is_empty(), "{plain}");
+        assert!(["end_turn", "max_tokens"].contains(&plain["stop_reason"].as_str().unwrap()));
+    } else {
+        assert!(content[0]["text"].as_str().unwrap().contains("Paris"), "{plain}");
+        assert_eq!(plain["stop_reason"], "end_turn");
+    }
     assert!(plain["usage"]["output_tokens"].as_u64().unwrap() > 0);
     agree(&served, streamed(app, &body).await, plain, "plain");
 

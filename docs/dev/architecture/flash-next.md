@@ -381,12 +381,11 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   (`kv::Group::device_entry`). The attention, append and convert kernels take the far pool next to
   the converted pool and read the same bytes from either (`conv_entry` in `attn_layout.cuh`): same
   arithmetic, same output. The indexer's pooled keys of every page stay in VRAM (the block scores
-  read all of them), as do the tile formats' exact entries. The server keeps them in f32
-  unless `--keys f16` asks for half the VRAM and the scores' time (`plan::SERVED_KEYS`); f16 swaps
-  only blocks within about 3e-4 of the edge of a selection, and its change of the next-token
-  distribution on the 35B at 128K equals that of q8 against f16 K and V within the
-  measurement ("f16 pooled keys" in [`qwen4-35b.md`](../experiments/qwen4-35b.md), #333; not
-  measured on Flash-Next).
+  read all of them), as do the tile formats' exact entries. The server keeps them in f16
+  (`plan::SERVED_KEYS`), half the VRAM and the scores' time; f16 swaps only blocks within about
+  3e-4 of the edge of a selection, and its change of the next-token distribution on the 35B at
+  128K equals that of q8 against f16 K and V within the measurement ("f16 pooled keys" in
+  [`qwen4-35b.md`](../experiments/qwen4-35b.md), #333; not measured on Flash-Next).
 - *The MTP block's K and V* (one layer, `q4`) lie where the model's do: its part opens a far pool
   of its own (`MtpBlock::open_far`), which the flow locks with the parts' (`Flow::far`), and the
   load counts them in what `--ram` must hold (`mtp_page_bytes`). In VRAM they took 720 MiB with
@@ -617,12 +616,12 @@ What its files differ in:
 - **The MTP block in every quant**, as layer 40 (`nextn_predict_layers` 1, `block_count` 41, the
   per-layer arrays one entry longer). The configuration keeps 40 layers (`Config::n_nextn`), and
   `MtpForm::Named { in_model }` reads the block from the model file; unsloth's
-  `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. As a model by name the 35B drafts with it by
-  default (`Named::mtp_by_default`), weighed at the first load as Flash-Next's block is; as a file
-  only when asked (`--drafters mtp`). The table's quants are unsloth's revision 252c8a4e. A file
-  of the revision before (85a51187), which the table also takes, carries an older block that was
-  slower than none on one 12 GiB card: by name it drafts with none by default, and the load says
-  so ([`models-by-name.md`](models-by-name.md), [`qwen4-35b.md`](../experiments/qwen4-35b.md)).
+  `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. The 35B drafts with it by default
+  (`Named::mtp_by_default`), by name or by file, weighed at the first load as Flash-Next's block
+  is. The table's quants are unsloth's revision 252c8a4e. A file of the revision before
+  (85a51187), which the table also takes, carries an older block that was slower than none on one
+  12 GiB card: by name or by file it drafts with none by default, and the load says so
+  ([`models-by-name.md`](models-by-name.md), [`qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second part of every quant, the same file for the
   quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16). It is read row by row as on Flash-Next,
   never in VRAM and never whole in RAM: a token's rows come from the drive through a 16 MiB row

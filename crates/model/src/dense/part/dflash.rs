@@ -49,6 +49,7 @@ pub(super) fn open<B: Gpu>(
         max_rows: opts.max_rows,
         window_rows: opts.window_rows,
         head_rows: plan.head_rows,
+        trees: opts.trees,
     };
     let (n_embd, n_layer, n_vocab) = (c.n_embd, c.n_layer(), c.n_vocab);
     Ok(Some(file.open_drafter(n_embd, n_layer, n_vocab, device, ledger, setup, mask_row)?))
@@ -84,7 +85,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The start of a step: the drafter is told its rows, whose taps the
     /// blocks give it and which it injects at the end.
     pub(super) fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        self.dflash.begin(env.stream, env.segments)
+        self.dflash.begin(env.stream, env.segments, env.trees)
+    }
+
+    /// Puts the accepted paths of a draft tree from the last step into the
+    /// drafter's ring at their canonical cells.
+    pub fn dflash_tree_commit(
+        &mut self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        commits: &[crate::dflash::TreeInject],
+    ) -> Result<(), ModelError> {
+        self.dflash.inject_tree(kernels, stream, commits)
     }
 
     /// Before block `i` (of the model, this part holds every block on the
@@ -123,8 +135,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             return Err(invalid("no DFlash drafter"));
         }
         // The draft head is the part's own products, which need the part while the drafter
-        // runs: the hooks are out of it for the pass.
+        // runs: the hooks are out of it for the pass. Its rows are the drafter's own records,
+        // not the step's rows whose scales `lora_step` names: it drafts without adapter deltas.
         let mut hooks = std::mem::take(&mut self.dflash);
+        let lora = self.lora_step.take();
+        self.lora_step.set(None);
+        let active = std::mem::take(&mut self.lora_active);
         let result = (|| {
             let embed = self.embed.as_ref().ok_or_else(|| {
                 invalid("the DFlash drafter needs the embedding table in host memory")
@@ -146,10 +162,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // scratch holds a step of `max_rows` rows, more than `rows`.
             unsafe {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
-                self.product(stream, &head, rows, hooks.logits())?;
+                self.product(stream, &head, h, rows, hooks.logits())?;
             }
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
+        self.lora_step.set(lora);
+        self.lora_active = active;
         self.dflash = hooks;
         result
     }

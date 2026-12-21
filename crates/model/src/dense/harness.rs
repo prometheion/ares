@@ -214,6 +214,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         self.part.set_rotary(rotary.map_or_else(Vec::new, <[[i32; 4]]>::to_vec));
         let dims = self.upload(&record)?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -252,6 +254,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let record = StepRecord::new(&segments, tokens, None, &[])?;
         let dims = self.upload(&record)?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -285,6 +289,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let tokens_at = u64::from(record.tokens_offset());
         let dims = self.upload(&record)?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -338,6 +344,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let e = B::DeviceBuffer::new(&self.device, embedding.len() as u64 * 4)?;
         e.write(0, &bytes_of(embedding))?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -385,13 +393,13 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
                 .iter()
                 .zip(accepted)
                 .filter(|(s, _)| !s.direct)
-                .map(|(s, rows)| (s.slot, *rows)),
+                .map(|(s, rows)| (s.slot, s.pos0 as u32, *rows)),
         );
         for (segment, rows) in accepted.iter().enumerate() {
             record.set_accepted(segment, *rows)?;
         }
         let dims = self.upload(&record)?;
-        self.part.enqueue_commit(&self.stream, self.record.ptr(), dims)?;
+        self.part.enqueue_commit(&self.stream, self.record.ptr(), dims, false, self.pages.ptr())?;
         self.stream.synchronize()?;
         Ok(())
     }
@@ -411,6 +419,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let dims = self.upload(&record)?;
         self.part.scratch().write(self.part.x_offset(), &bytes_of(x))?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -449,6 +459,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let record = StepRecord::new(segments, &tokens, None, &[])?;
         let dims = self.upload(&record)?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,
@@ -658,6 +670,8 @@ impl<A: DenseArchitecture> Harness<Cuda, A> {
         self.part.set_rotary(Vec::new());
         let dims = self.upload(&record)?;
         let env = StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: &self.stream,
             step: self.record.ptr(),
             dims,

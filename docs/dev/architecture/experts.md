@@ -259,6 +259,15 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
   expert the record did not pick is cancelled, and a pick whose read is on its way is promoted to
   a demand read. Whoever else counted on a cancelled read (a fill between steps, a prediction)
   gets the expert read again for it.
+- *From the drafts of a tree.* For the first two MoE layers, whose experts no router prediction
+  reaches, the feed remembers per token the experts its row last picked in each layer (a bounded
+  table of tokens, shared across the request). Before the step that verifies a draft tree begins,
+  the conductor hands the tree's nodes with their path chances to the model
+  (`Model::draft_ahead`); the feed looks them up and queues the experts of the likeliest paths as
+  guesses of the store (`ExpertStore::guess_experts`), which start reading as the step begins and
+  stay behind every demand read. The tokens on rejected branches are guesses too, so nothing is
+  changed in what a step computes.
+
 - *The text is unchanged.* `qwen4exp_run --fingerprint` (the logits of a 600-token prompt, 24
   generated tokens and draft windows, bit for bit; split pinned, every miss uploaded) gives the
   same fingerprint with and without the predictions and reads ahead, at `--ram-gib 8` and 4

@@ -366,7 +366,41 @@ fn every_layer_matches_the_reference_on_vulkan() {
 #[test]
 fn every_layer_matches_the_reference_on_vulkan_devices_split_by_layers() {
     let Some(devices) = common::gpu::vulkan_list().filter(|d| d.len() >= 2) else { return };
+    if let Some(refusing) = devices.iter().find(|d| !d.imports_host_pages()) {
+        eprintln!(
+            "skipped: {} takes no host pages, so the RAM tier over several devices is refused \
+             (the next test)",
+            refusing.info().name
+        );
+        return;
+    }
     every_layer_matches(devices, None);
+}
+
+/// #438: one tier of experts in RAM serves every device of a model, and a device that takes no
+/// host pages (AMD's drivers; any device with `ARES_TEST_VULKAN_HOST_PAGES=allocated`) reads only
+/// memory its own driver allocated, so a model over several devices where one takes no host pages
+/// is refused by name, at the open.
+#[test]
+fn a_ram_tier_over_several_vulkan_devices_is_refused_where_one_takes_no_host_pages() {
+    let Some(devices) = common::gpu::vulkan_list().filter(|d| d.len() >= 2) else { return };
+    if devices.iter().all(|d| d.imports_host_pages()) {
+        eprintln!("skipped: every device takes host pages (ARES_TEST_VULKAN_HOST_PAGES=allocated)");
+        return;
+    }
+    let synthetic = model(11);
+    let gguf = open("refused", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+    let error = match Session::open(&gguf, &c, &w, devices, opts) {
+        Ok(_) => panic!("the model opened over devices that cannot share a RAM tier"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("#438") && error.contains("takes no host pages"),
+        "the refusal names its reason: {error}"
+    );
 }
 
 /// The load's price of K and V in RAM (`near_price`, the input of how many pages stay in VRAM)

@@ -200,6 +200,8 @@ impl<B: MixtureGpu> BlockLayer<'_, B> {
         // same for two steps that follow each other.
         *self.serial = self.serial.wrapping_add(1).max(1);
         StepEnv {
+            trees: &[],
+            tree_parents: &[],
             stream: rows.stream,
             record: rows.record,
             segments: rows.segments,
@@ -473,7 +475,7 @@ impl<B: MixtureGpu> MtpBlock<B> {
     pub(super) fn follow(
         &mut self,
         stream: &B::Stream,
-        accepted: &dyn Fn(u32, u32) -> Option<u32>,
+        accepted: &dyn Fn(u32, u32) -> Option<(u32, u32, Vec<u32>)>,
         residual: DevicePtr,
     ) -> Result<(), ModelError> {
         self.with_layer(|driver, layer, layers| {

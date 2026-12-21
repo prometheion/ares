@@ -27,7 +27,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, KeyFormat};
+use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::mixture::placement::layer_bounds;
@@ -47,7 +47,9 @@ use ares_tokenizer::Tokenizer;
 use super::devices::{
     DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
-use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
+use super::files::{
+    MtpFiles, chat_options, drafter_files, lora_set, open_projector, read_vocabulary,
+};
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{experts_line, mixer_reads_line, products_line};
@@ -99,6 +101,13 @@ const TRIAL_CONTEXT: u32 = 8192;
 /// 0.2 s on a slow one.
 const NEAR_DRIVE_READ: u64 = 32 << 20;
 
+/// The rows of the micro-batches a prompt read alone runs in (#409): `asked` (the own rows, or
+/// what `--ubatch-size` asks above them), never more than `--batch-size` `batch` where it is
+/// given, and never fewer than the `own` rows.
+fn micro_rows(asked: u32, own: u32, batch: Option<u32>) -> u32 {
+    batch.map_or(asked, |batch| asked.min(batch.max(own)))
+}
+
 /// The configuration of a `qwen4exp` file this load runs: one whose layers have experts. A
 /// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is the dense
 /// pipeline's (`super::dense_qwen4`), which the dispatch sends there; here it is refused by name.
@@ -144,6 +153,8 @@ struct MixtureLoad<'a> {
 struct MixturePlan {
     config: Config,
     asked: Asked,
+    /// The LoRA adapters loaded with the model.
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
 }
 
 impl Pipeline for MixtureLoad<'_> {
@@ -167,7 +178,8 @@ impl Pipeline for MixtureLoad<'_> {
         // holds what of it.
         ares_runtime::expert_store::ExpertPool::system()
             .on_log(Arc::new(|line| tracing::info!("{line}")));
-        Ok(MixturePlan { config, asked })
+        let lora = lora_set(&self.gguf, self.options)?;
+        Ok(MixturePlan { config, asked, lora })
     }
 
     fn hold_devices(&mut self, plan: &MixturePlan) -> Result<Vec<Held>, LoadError> {
@@ -191,7 +203,7 @@ impl Pipeline for MixtureLoad<'_> {
         D::Gpu: MixtureGpu + ares_runtime::Backend,
     {
         let MixtureLoad { gguf, options, site, stop, spread, draft } = self;
-        let MixturePlan { config, asked } = plan;
+        let MixturePlan { config, asked, lora } = plan;
         let (spread, why_split, tower_at) =
             spread.expect("the devices are held before they are placed on");
         // The drafter on a device of its own (`--draft-device`), the last of those held: the
@@ -226,7 +238,12 @@ impl Pipeline for MixtureLoad<'_> {
             (spread, _) => spread,
         };
         // The rows of a step in the memory the parts keep: the devices decide, by
-        // the memory a step's scratch may take, unless --ubatch-size says.
+        // the memory a step's scratch may take, unless --ubatch-size says. Above what
+        // the devices would give a mixture of experts, --ubatch-size asks for the
+        // width of the micro-batches a prompt read layer by layer runs in: their
+        // scratch is VRAM the expert slots lend for the pass and give back after it,
+        // where a scratch kept for good takes slots from every step that decodes
+        // (#409).
         let wide = <D::Gpu as MixtureGpu>::EXPERT_ROWS;
         for (rows, option) in [(options.ubatch, "--ubatch-size"), (options.batch, "--batch-size")] {
             if let Some(rows) = rows.filter(|rows| !wide && *rows > MAX_ROWS) {
@@ -237,23 +254,37 @@ impl Pipeline for MixtureLoad<'_> {
                 )));
             }
         }
-        let own_rows = match options.ubatch {
-            Some(rows) => rows,
-            None if !wide => MAX_ROWS,
-            None => step_rows::<D::Gpu>(
+        let default_rows = match wide {
+            false => MAX_ROWS,
+            true => step_rows::<D::Gpu>(
                 &options.open_model()?,
                 &devices,
                 &Options {
                     kv: asked.kv,
-                    keys: asked.keys,
+                    keys: plan::SERVED_KEYS,
                     logit_rows: asked.logit_rows(),
                     window_rows: asked.window_rows(),
                     max_slots: parallel,
+                    trees: plan::SERVED_TREES,
                     ..Options::default()
                 },
             )
             .map_err(model_error)?,
         };
+        let (own_rows, prompt_rows) = match options.ubatch {
+            Some(rows) if wide && rows > default_rows => (default_rows, rows),
+            Some(rows) => (rows, rows),
+            None => (default_rows, default_rows),
+        };
+        let asked_rows = prompt_rows;
+        let prompt_rows = micro_rows(prompt_rows, own_rows, options.batch);
+        if prompt_rows < asked_rows {
+            tracing::info!(
+                "--ubatch-size {asked_rows}: micro-batches are no wider than --batch-size {}: \
+                 they take {prompt_rows} rows",
+                options.batch.unwrap_or(0)
+            );
+        }
         let bounds = shares_bounds(options, config.n_layer, devices.len())?;
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
@@ -265,8 +296,10 @@ impl Pipeline for MixtureLoad<'_> {
             devices: &devices,
             bounds,
             own_rows,
+            prompt_rows,
             model_context: config.n_ctx as u32,
             heap,
+            lora: lora.clone(),
         };
 
         // Context: tokens of state for all sequences together, then the rows of
@@ -281,10 +314,8 @@ impl Pipeline for MixtureLoad<'_> {
         let longest = context.tokens.min(config.n_ctx as u32);
         let (spread, max_rows, pass_rows) =
             planning.steps(longest, pages, near, context.spread.clone())?;
-        let (placement, page_bytes) =
-            planning.place(&planning.session(longest, pages, near, spread.clone(), max_rows))?;
-        let opts =
-            ModelOptions { pass_rows, ..planning.session(longest, pages, near, spread, max_rows) };
+        let opts = planning.session(longest, pages, near, spread, max_rows, pass_rows);
+        let (placement, page_bytes) = planning.place(&opts)?;
         // What a load measured: every device on every layer, or by layers where a trial chose it.
         let measured = match &placement.tensor {
             Some(tensor) => Some(Some(&tensor.choice)),
@@ -492,8 +523,6 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
 /// What the operator asked for, read and checked before a device is touched.
 struct Asked {
     kv: (CacheFormat, CacheFormat),
-    /// The format of the indexer's pooled keys.
-    keys: KeyFormat,
     parallel: u32,
     /// The most rows of a sequence's window.
     window: u32,
@@ -525,7 +554,6 @@ impl Asked {
         promised: bool,
     ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
-        let keys = plan::served_keys(options.keys);
         if options.shares.is_some() && options.split != Some(SplitKind::Layer) {
             return Err(refuse(
                 "--shares does nothing for this model unless --split layer: two devices that \
@@ -631,18 +659,7 @@ impl Asked {
         }
         let prune = expert_prune(options, gguf, config)?;
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self {
-            kv,
-            keys,
-            parallel,
-            window,
-            mtp,
-            dflash,
-            drafter_bytes,
-            vocabulary,
-            prune,
-            projector,
-        })
+        Ok(Self { kv, parallel, window, mtp, dflash, drafter_bytes, vocabulary, prune, projector })
     }
 
     /// Whether a model drafter takes part.
@@ -711,6 +728,17 @@ impl Asked {
     }
 }
 
+/// Whether a load that was left to choose (no `--split`, no `--devices`) takes one device only:
+/// several are open and one takes no host pages (AMD's Vulkan drivers), so the model's RAM tier
+/// of experts, which every mixture has, would be refused over them (#438). A load that named its
+/// devices or its split keeps what it asked for, and is refused by name where that cannot be.
+fn one_device_for_ram_tier(options: &LoadOptions, takes_host_pages: &[bool]) -> bool {
+    options.split.is_none()
+        && options.devices.is_none()
+        && takes_host_pages.len() > 1
+        && takes_host_pages.contains(&false)
+}
+
 /// The devices of a load and how the model is spread over them.
 struct OnDevices {
     held: Vec<Held>,
@@ -765,6 +793,16 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         // fastest by the copy rate measured at load), which the dense parts go to first.
         held.truncate(1);
         tracing::info!("one device, as --split single asks: {}, the main device", held[0].name());
+    }
+    let takes: Vec<bool> = held.iter().map(|h| h.device.imports_host_pages()).collect();
+    if one_device_for_ram_tier(options, &takes) {
+        held.truncate(1);
+        tracing::info!(
+            "one device: {}, the main device. A device of the load takes no host pages, so the \
+             RAM tier of experts could not be shared between the devices (#438); --devices \
+             names the one to use",
+            held[0].name()
+        );
     }
     let (spread, why_split) = match options.split {
         Some(SplitKind::Tensor) => {
@@ -910,6 +948,7 @@ impl FarBlocksMap {
 /// step in the parts' own memory.
 struct Planning<'a, B: MixtureGpu> {
     options: &'a LoadOptions,
+    lora: Option<Arc<ares_model::lora::LoraSet>>,
     site: &'a Site,
     asked: &'a Asked,
     held: &'a [Held],
@@ -919,6 +958,10 @@ struct Planning<'a, B: MixtureGpu> {
     /// split the placement chooses.
     bounds: Option<Vec<usize>>,
     own_rows: u32,
+    /// The rows a prompt read alone takes in micro-batches where the model reads layer by
+    /// layer, or in a step on lent VRAM where it does not: the own rows, or what
+    /// `--ubatch-size` asks above them (#409).
+    prompt_rows: u32,
     model_context: u32,
     /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
     heap: Option<HeapCap>,
@@ -927,7 +970,9 @@ struct Planning<'a, B: MixtureGpu> {
 impl<B: MixtureGpu> Planning<'_, B> {
     /// The model's options for `context` tokens in `pages` pages (`near` of
     /// them in VRAM, with `far_copies` copies of far blocks a layer, and the MTP block's links
-    /// over `mtp_window`), spread as `spread`, with steps of up to `max_rows` rows.
+    /// over `mtp_window`), spread as `spread`, with steps of up to `max_rows` rows and, where
+    /// the model reads prompts layer by layer, passes of up to `pass_rows` rows (0 for none).
+    /// The frames the planner builds from these options carry `pass_rows` as the model's do.
     fn session(
         &self,
         context: u32,
@@ -935,14 +980,16 @@ impl<B: MixtureGpu> Planning<'_, B> {
         (near, far_copies, mtp_window): (Option<u32>, u32, MtpWindow),
         spread: Spread,
         max_rows: u32,
+        pass_rows: u32,
     ) -> ModelOptions {
         let asked = self.asked;
         ModelOptions {
             part: Options {
                 kv: asked.kv,
-                keys: asked.keys,
+                keys: plan::SERVED_KEYS,
                 max_rows,
                 own_rows: self.own_rows,
+                pass_rows,
                 logit_rows: asked.logit_rows(),
                 window_rows: asked.window_rows(),
                 max_slots: asked.parallel,
@@ -953,13 +1000,32 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
                 mtp_window,
+                trees: plan::SERVED_TREES,
+                lora: self.lora.clone(),
                 ..Options::default()
             },
+            pass_rows,
             headroom: VRAM_HEADROOM,
             spread,
             roles_dir: profile_dir(self.options),
             bounds: self.bounds.clone(),
             ..ModelOptions::default()
+        }
+    }
+
+    /// The pass rows the model of a probe `ModelOptions` reads prompts layer by layer in, as
+    /// [`steps`](Self::steps) plans them: what `--batch-size` asks or the default pass, at
+    /// least the own rows, where the model can read prompts layer by layer and the passes are
+    /// wider than the own rows; 0 otherwise.
+    fn planned_pass_rows(&self, probe: &ModelOptions) -> u32 {
+        let rows = self.options.batch.unwrap_or(DEFAULT_PASS).max(self.own_rows);
+        if B::EXPERT_ROWS
+            && rows > self.own_rows
+            && reads_layer_by_layer(&probe.part, self.asked.dflash.is_some())
+        {
+            rows
+        } else {
+            0
         }
     }
 
@@ -1010,12 +1076,23 @@ impl<B: MixtureGpu> Planning<'_, B> {
                  the mixture pipeline keeps the K and V of an indexed attention only",
             ));
         }
-        let trial_options = self.session(
+        let trial_pages = plan::pool_pages(trial, parallel);
+        let probe = self.session(
             trial,
-            plan::pool_pages(trial, parallel),
+            trial_pages,
             (None, 0, MtpWindow::default()),
             spread.clone(),
             self.own_rows,
+            0,
+        );
+        let pass_rows = self.planned_pass_rows(&probe);
+        let trial_options = self.session(
+            trial,
+            trial_pages,
+            (None, 0, MtpWindow::default()),
+            spread.clone(),
+            self.own_rows,
+            pass_rows,
         );
         let (placement, page_bytes) =
             place::<B>(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
@@ -1589,11 +1666,12 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// read alone runs layer by layer where the model can
     /// (`device/runtime/pass.rs`): its steps are passes of up to as many rows
     /// as asked or the default, as far as the expert slots lend for the rows
-    /// they keep, and the parts' steps never take more than their own
-    /// scratch. Elsewhere it takes steps as many rows wide as asked or the
-    /// default, as far as the expert slots can lend the scratch for them.
-    /// Returns the spread with the split pinned, the most rows of a step and
-    /// the most rows of a pass (0 for none).
+    /// they keep, in micro-batches of the parts' own rows or, where that costs
+    /// the pass no rows, of as many rows as `--ubatch-size` asks above them,
+    /// whose scratch the slots lend for the pass. Elsewhere it takes steps as
+    /// many rows wide as asked or the default, as far as the expert slots can
+    /// lend the scratch for them. Returns the spread with the split pinned, the
+    /// most rows of a step and the most rows of a pass (0 for none).
     fn steps(
         &self,
         longest: u32,
@@ -1602,11 +1680,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
         spread: Spread,
     ) -> Result<(Spread, u32, u32), LoadError> {
         let (own_rows, batch) = (self.own_rows, self.options.batch);
-        let (placement, page_bytes) =
-            self.place(&self.session(longest, pages, near, spread.clone(), own_rows))?;
+        let probe = self.session(longest, pages, near, spread.clone(), own_rows, 0);
+        let planned_pass_rows = self.planned_pass_rows(&probe);
+        let passes = planned_pass_rows > 0;
+        let trial = self.session(longest, pages, near, spread.clone(), own_rows, planned_pass_rows);
+        let (placement, page_bytes) = self.place(&trial)?;
         log_trial(&placement, self.held);
         let spread = pinned(spread, &placement);
-        let own = self.session(longest, pages, near, spread.clone(), own_rows);
+        let own = self.session(longest, pages, near, spread.clone(), own_rows, planned_pass_rows);
         if !B::EXPERT_ROWS {
             tracing::info!(
                 "steps of up to {own_rows} rows: the many-row expert kernels are not built on \
@@ -1615,11 +1696,57 @@ impl<B: MixtureGpu> Planning<'_, B> {
             );
             return Ok((spread, own_rows, 0));
         }
-        let passes = reads_layer_by_layer(&own.part, self.asked.dflash.is_some());
         let (max_rows, pass_rows) = if passes {
-            (own_rows, batch.unwrap_or(DEFAULT_PASS).max(own_rows))
+            // The parts are opened for micro-batches of up to `prompt_rows` rows: the own
+            // rows, or what --ubatch-size asks above them (never more than a pass's rows),
+            // whose scratch the expert slots lend for a pass. The plan sizes it by what the
+            // slots would lend for such a step (`batch_rows`); the model takes the rows the
+            // slots lend beside the rows of the pass, or else the own rows.
+            let pass_rows = planned_pass_rows;
+            let asked = self.prompt_rows.max(own_rows).min(pass_rows);
+            // Only a pass longer than the micro-batches takes them wider than the own rows
+            // (`micro_width`): where `--batch-size` is not wider than the width asked, no
+            // pass would run on the scratch, and nothing is laid out for it.
+            let wide = asked > own_rows && asked < pass_rows;
+            let max_rows = match wide {
+                true => batch_rows::<B>(
+                    &self.options.open_model()?,
+                    self.devices,
+                    &own,
+                    &placement,
+                    pages,
+                    &page_bytes,
+                    asked,
+                )
+                .map_err(model_error)?,
+                false => own_rows,
+            };
+            if self.prompt_rows > own_rows && !wide {
+                tracing::info!(
+                    "--ubatch-size {}: not taken, a prompt read layer by layer is read in passes \
+                     of up to {pass_rows} rows (--batch-size), which the micro-batches would not \
+                     be narrower than: they take {own_rows} rows",
+                    self.prompt_rows
+                );
+            } else if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
+                if max_rows > own_rows {
+                    tracing::info!(
+                        "--ubatch-size {}: the expert slots can lend the scratch of micro-batches \
+                         of {max_rows} rows at most, beside steps of {own_rows} rows in the parts' \
+                         own memory",
+                        self.prompt_rows
+                    );
+                } else {
+                    tracing::info!(
+                        "--ubatch-size {}: no wider scratch fits beside the rows of a prompt read \
+                         layer by layer, so its micro-batches take {own_rows} rows",
+                        self.prompt_rows
+                    );
+                }
+            }
+            (max_rows, pass_rows)
         } else {
-            let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
+            let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows).max(self.prompt_rows);
             let max_rows = batch_rows::<B>(
                 &self.options.open_model()?,
                 self.devices,
@@ -1631,11 +1758,36 @@ impl<B: MixtureGpu> Planning<'_, B> {
             )
             .map_err(model_error)?;
             if batch.is_some_and(|b| max_rows < b) {
-                return Err(refuse(format!(
-                    "--batch-size {asked}: the expert slots can lend the scratch of a step of \
-                     {max_rows} rows at most, beside steps of {own_rows} rows in the parts' own \
-                     memory"
-                )));
+                return Err(refuse(if max_rows > own_rows {
+                    format!(
+                        "--batch-size {asked}: the expert slots can lend the scratch of a step of \
+                         {max_rows} rows at most, beside steps of {own_rows} rows in the parts' own \
+                         memory"
+                    )
+                } else {
+                    format!(
+                        "--batch-size {asked}: no wider scratch fits beside steps of {own_rows} \
+                         rows in the parts' own memory"
+                    )
+                }));
+            }
+            // A prompt read alone takes the rows the slots lend, as the passes' micro-batches
+            // do, where that is fewer than `--ubatch-size` asked: the load goes on.
+            if self.prompt_rows > own_rows && max_rows < self.prompt_rows {
+                if max_rows > own_rows {
+                    tracing::info!(
+                        "--ubatch-size {}: the expert slots can lend the scratch of a step of \
+                         {max_rows} rows at most, beside steps of {own_rows} rows in the parts' \
+                         own memory",
+                        self.prompt_rows
+                    );
+                } else {
+                    tracing::info!(
+                        "--ubatch-size {}: no wider scratch fits beside steps of {own_rows} rows \
+                         in the parts' own memory",
+                        self.prompt_rows
+                    );
+                }
             }
             (max_rows, 0)
         };
@@ -1644,7 +1796,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
             if pass_rows > own_rows {
                 format!(
                     ", and a prompt read alone layer by layer in steps of up to {pass_rows} rows, \
-                     its rows kept on VRAM the expert slots lend for the step"
+                     its rows kept on VRAM the expert slots lend for the step{}",
+                    match max_rows > own_rows {
+                        true => format!(
+                            ", in micro-batches of up to {max_rows} rows where the slots can lend \
+                             their scratch as well (the parts' own line says what they lent)"
+                        ),
+                        false => String::new(),
+                    }
                 )
             } else if max_rows > own_rows {
                 format!(
@@ -1780,11 +1939,12 @@ pub(super) fn outlook(
     let window_rows = if drafter_bytes > 0 { MAX_ROWS } else { 0 };
     let base = Options {
         kv: options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8)),
-        keys: plan::served_keys(options.keys),
+        keys: plan::SERVED_KEYS,
         logit_rows: window_rows.max(parallel),
         window_rows,
         max_slots: parallel,
         drafter_bytes,
+        trees: plan::SERVED_TREES,
         ..Options::default()
     };
     let total: Vec<(u64, u64)> = devices
@@ -1794,10 +1954,18 @@ pub(super) fn outlook(
             (total, device.largest_buffer)
         })
         .collect();
+    let default_rows = match vulkan {
+        true => MAX_ROWS,
+        false => step_rows_for(&config, &total, &base).map_err(failed)?,
+    };
+    // Above what the devices would give, --ubatch-size asks for the width of the
+    // micro-batches a prompt read alone runs in, whose scratch the expert slots lend for
+    // the pass (#409): the parts keep their own rows, the device default. Below a load
+    // without the flag, --ubatch-size still sizes the scratch they keep.
     let rows = match options.ubatch {
+        Some(rows) if !vulkan && rows > default_rows => default_rows,
         Some(rows) => rows,
-        None if vulkan => MAX_ROWS,
-        None => step_rows_for(&config, &total, &base).map_err(failed)?,
+        None => default_rows,
     };
     let base = Options { max_rows: rows, own_rows: rows, ..base };
     // `--split layer --shares` places the layers as a load does.
@@ -2014,7 +2182,7 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
         "plan: K in {}, V in {}, the indexer's pooled keys in {}; {}",
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
-        plan::key_format_name(asked.keys),
+        plan::key_format_name(plan::SERVED_KEYS),
         match (&asked.mtp, &asked.dflash) {
             (None, None) =>
                 "no speculation: the model drafts with its MTP block (--drafters mtp), \
@@ -2435,5 +2603,41 @@ impl SavedSpread {
                 worker_shares: Some(choice.worker_shares.clone()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #438: a load left to choose takes one device where several are open and one takes no host
+    /// pages (AMD's Vulkan drivers), as the RAM tier of a mixture cannot be shared with it. A
+    /// load that named a split or its devices keeps them, and is refused by name where they
+    /// cannot be had.
+    #[test]
+    fn a_load_left_to_choose_takes_one_device_where_one_takes_no_host_pages() {
+        let options = LoadOptions::new("m.gguf");
+        assert!(one_device_for_ram_tier(&options, &[true, false]));
+        assert!(one_device_for_ram_tier(&options, &[false, true]));
+        assert!(one_device_for_ram_tier(&options, &[false, false, false]));
+        assert!(!one_device_for_ram_tier(&options, &[true, true]), "both take host pages");
+        assert!(!one_device_for_ram_tier(&options, &[false]), "one device already");
+        assert!(!one_device_for_ram_tier(&options, &[]));
+        let split = LoadOptions { split: Some(SplitKind::Layer), ..options.clone() };
+        assert!(!one_device_for_ram_tier(&split, &[true, false]), "a split was asked for");
+        let devices = LoadOptions { devices: Some(vec![0, 1]), ..options };
+        assert!(!one_device_for_ram_tier(&devices, &[true, false]), "devices were named");
+    }
+
+    /// `--ubatch-size` above the device default is the width of the micro-batches of a prompt
+    /// read alone, which `--batch-size` bounds, and never below the parts' own rows (#409).
+    #[test]
+    fn micro_batches_are_no_wider_than_the_batch_size() {
+        assert_eq!(micro_rows(8192, 512, None), 8192);
+        assert_eq!(micro_rows(8192, 512, Some(32768)), 8192);
+        assert_eq!(micro_rows(8192, 512, Some(4096)), 4096);
+        assert_eq!(micro_rows(8192, 512, Some(512)), 512);
+        assert_eq!(micro_rows(8192, 512, Some(64)), 512);
+        assert_eq!(micro_rows(512, 512, Some(64)), 512);
     }
 }

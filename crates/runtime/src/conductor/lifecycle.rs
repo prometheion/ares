@@ -35,6 +35,8 @@ impl Conductor {
             displace,
             sink,
             role,
+            lora,
+            lora_key,
         } = submission;
         let refuse = |error: EngineError| {
             let _ = sink.send(Event::Error(error));
@@ -52,6 +54,15 @@ impl Conductor {
             return refuse(EngineError::Internal(
                 "the executor has no image stage for the rows of images".into(),
             ));
+        }
+        if let Some(info) = &self.lora
+            && lora.len() != info.files.len()
+        {
+            return refuse(EngineError::Internal(format!(
+                "the request names {} LoRA scales and the model has {} adapters",
+                lora.len(),
+                info.files.len()
+            )));
         }
         if displace {
             // The line is full: the worst request in it of a worse priority
@@ -101,7 +112,7 @@ impl Conductor {
         let (chain, cached, idle_full, idle_tail, waits_for, brought_back) =
             match self.cache.as_mut().filter(|_| uses_cache) {
                 Some(cache) => {
-                    let chain = cache.chain(&names);
+                    let chain = cache.chain_for(&names, &lora_key);
                     // What RAM has of it comes back now, before the step is
                     // planned, so that the accounting sees the pages it took.
                     let probe = cache.probe(&mut self.pool, Some(&mut *self.exec), &chain, &names);
@@ -193,14 +204,23 @@ impl Conductor {
             waited_steps: 0,
             priority,
             counted_waiting: false,
+            lora,
+            lora_key,
             draft: Vec::with_capacity(self.config.window_rows as usize),
             model_drafter: None,
+            draft_links: None,
+            draft_cap: 0,
             ngram: Vec::with_capacity(self.config.window_rows as usize),
             ngram_chances: Vec::with_capacity(self.config.window_rows as usize),
+            ngram_tree: Vec::with_capacity(self.config.window_rows as usize),
+            ngram_tree_chances: Vec::with_capacity(self.config.window_rows as usize),
+            ngram_tree_parents: Vec::with_capacity(self.config.window_rows as usize),
             offered: (0..self.drafters.len()).map(|_| Vec::new()).collect(),
             model_chances: Vec::with_capacity(self.config.window_rows as usize),
             model_needs: Vec::with_capacity(self.config.window_rows as usize),
             model_probs: Vec::with_capacity(self.config.window_rows as usize),
+            tree_nodes: Vec::with_capacity(self.config.window_rows as usize),
+            tree_layout: None,
             pending: Vec::new(),
             emitted: String::new(),
             finished: None,
@@ -269,7 +289,8 @@ impl Conductor {
             let counters = &mut self.stats.counters;
             let Resume { cached_cells: cached, restore, replay, .. } = probe.resume;
             a.cells = Sequence::from_shared(&mut self.pool, &probe.found.table(), cached);
-            a.chain = cache.chain_after(&probe.found, &a.names[..a.known as usize]);
+            a.chain =
+                cache.chain_after_for(&probe.found, &a.names[..a.known as usize], &a.lora_key);
             // The pages this sequence will fill are its to announce; a fork's
             // stay its own.
             if a.enters_cache() {

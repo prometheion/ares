@@ -1,19 +1,19 @@
-//! The calls of llama.cpp's web UI against the real Qwen3.5-0.8B on a GPU
-//! (the same calls as `webui.rs`, whose host model means nothing): the page's
-//! properties, a streamed chat with thinking and a tool, the stream read again
-//! from a byte, a prompt-only request that fills the prompt cache, the stop,
-//! and the thresholds of the loop guard. Lines that start with `RES` say what
-//! the model did.
+//! The calls of llama.cpp's web UI against the synthetic served `qwen35` model
+//! on a GPU (the same calls as `webui.rs`, whose host model means nothing):
+//! the page's properties, a streamed chat with thinking and a tool, the
+//! stream read again from a byte, a prompt-only request that fills the prompt
+//! cache, the stop, and the thresholds of the loop guard. Lines that start
+//! with `RES` say what the model did.
 //!
 //! The server runs in this process over the real engine (requests go through
-//! the router without a socket). Needs `ARES_TEST_CUDA=1` and
-//! `ARES_TEST_QWEN35_0_8B`; `ARES_TEST_DEVICE` names the device (default 0).
-//! With `ARES_TEST_API_MODEL` the tests run on that file instead, loaded as
-//! `ares --model` loads it (Flash-Next, Qwen4-35B-A3B, the 27B: see `gpu/mod.rs`).
+//! the router without a socket). Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE`
+//! names the device (default 0). The synthetic model needs no file; real-model
+//! quality assertions run with `ARES_TEST_API_MODEL` (Qwen3.8-27B,
+//! Qwen4-35B-A3B or Qwen3.8-Flash-Next, loaded as `ares --model` loads it: see
+//! `gpu/mod.rs`).
 //!
 //! ```sh
-//! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
-//!     cargo test --release -p ares-server --test real_webui -- --test-threads=1 --nocapture
+//! ARES_TEST_CUDA=1 cargo test --release -p ares-server --test real_webui -- --test-threads=1 --nocapture
 //! ```
 
 use axum::Router;
@@ -303,7 +303,12 @@ async fn the_model_reads_a_text_document_on_every_route() {
     let reply: Value = serde_json::from_str(&text).unwrap();
     let said = reply["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
     println!("RES chat: {said:?}, prompt {} tokens", reply["usage"]["prompt_tokens"]);
-    assert!(said.contains("7342"), "{reply}");
+    if gpu::synthetic() {
+        assert!(!said.is_empty(), "{reply}");
+        assert!(reply["usage"]["prompt_tokens"].as_u64().unwrap() > 100, "{reply}");
+    } else {
+        assert!(said.contains("7342"), "{reply}");
+    }
 
     // Messages
     let body = json!({"model": "q", "temperature": 0, "max_tokens": 60, "messages": [{
@@ -321,7 +326,11 @@ async fn the_model_reads_a_text_document_on_every_route() {
         .filter_map(|block| block["text"].as_str())
         .collect();
     println!("RES messages: {said:?}");
-    assert!(said.contains("7342"), "{reply}");
+    if gpu::synthetic() {
+        assert!(!said.is_empty(), "{reply}");
+    } else {
+        assert!(said.contains("7342"), "{reply}");
+    }
 
     // Responses
     let body = json!({"model": "q", "temperature": 0, "max_output_tokens": 60, "input": [{
@@ -339,7 +348,11 @@ async fn the_model_reads_a_text_document_on_every_route() {
         .filter_map(|part| part["text"].as_str().map(str::to_owned))
         .collect();
     println!("RES responses: {said:?}");
-    assert!(said.contains("7342"), "{reply}");
+    if gpu::synthetic() {
+        assert!(!said.is_empty(), "{reply}");
+    } else {
+        assert!(said.contains("7342"), "{reply}");
+    }
 
     // The same document counts the same prompt on the route that counts.
     let count = json!({"model": "q", "messages": [{"role": "user", "content": [

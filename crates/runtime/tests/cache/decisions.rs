@@ -206,6 +206,7 @@ fn every_question_is_answered_as_its_prompt_alone_from_one_computation_of_the_st
         let run = run_one(
             &e.rt,
             GenerateRequest {
+                lora: None,
                 model: "synthetic".into(),
                 prompt: prompt.clone(),
                 sampling: Sampling::default(),

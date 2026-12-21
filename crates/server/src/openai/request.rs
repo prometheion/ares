@@ -12,8 +12,8 @@
 //! "no limit", whole numbers written as `100.0`).
 
 use ares_api::{
-    BiasKey, GenerateRequest, Image, Json, LogitBias, LogprobRequest, Message, Prompt, RequestId,
-    Role, SamplerKind, Sampling, TOP_LOGPROBS_MAX, ToolCall,
+    BiasKey, GenerateRequest, Image, Json, LogitBias, LogprobRequest, LoraSelection, Message,
+    Prompt, RequestId, Role, SamplerKind, Sampling, TOP_LOGPROBS_MAX, ToolCall,
 };
 
 use crate::chat_body::cache_control;
@@ -220,6 +220,7 @@ const SERVED: &[&str] = &[
     "min_keep",
     "priority",
     "cache_prompt",
+    "lora",
     "return_progress",
     "sse_ping_interval",
     "timings_per_token",
@@ -364,6 +365,7 @@ pub(crate) fn from_json(
         draft: fields.bool("draft")?.unwrap_or(true),
         // llama.cpp's: `false` leaves the prompt cache out of the request.
         cache: fields.bool("cache_prompt")?.unwrap_or(true),
+        lora: lora(&fields)?,
         structure: structured::asked(&fields)?,
         priority: 0,
         id,
@@ -395,6 +397,46 @@ pub(crate) fn from_json(
         ping: ping_interval(&fields)?,
         timings_per_token: fields.bool("timings_per_token")?.unwrap_or(false),
     })
+}
+
+/// llama.cpp's `lora`: an array of `{id, scale}` objects selecting the adapters of this
+/// request; an empty list takes the model's global adapters. An entry left out of the list has
+/// scale 0.
+fn lora(fields: &Fields<'_>) -> Result<Option<Vec<LoraSelection>>, ApiError> {
+    let Some(value) = fields.get("lora") else { return Ok(None) };
+    let Json::Array(items) = value else {
+        return Err(wrong_type("lora", "an array of {id, scale} objects", value));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Json::Object(members) = item else {
+            return Err(ApiError::invalid_param(
+                "lora",
+                format!("lora[{i}] must be an object with id and scale, got {}", item.kind()),
+            ));
+        };
+        for (name, _) in members {
+            if !matches!(name.as_str(), "id" | "scale") {
+                return Err(ApiError::invalid_param(
+                    "lora",
+                    format!("lora[{i}].{name} is not supported: an entry has id and scale"),
+                ));
+            }
+        }
+        let entry = Fields(members);
+        let id = entry
+            .uint("id")?
+            .ok_or_else(|| ApiError::invalid_param("lora", format!("lora[{i}].id is required")))?;
+        let scale = entry.f32("scale")?.unwrap_or(0.0);
+        if !scale.is_finite() {
+            return Err(ApiError::invalid_param(
+                "lora",
+                format!("lora[{i}].scale must be a finite number"),
+            ));
+        }
+        out.push(LoraSelection { id, scale });
+    }
+    Ok(Some(out))
 }
 
 /// llama.cpp's `sse_ping_interval`: whole seconds from -1 (no pings) up.
@@ -1715,6 +1757,47 @@ mod tests {
         let json = chat_with(("top_p", Json::Float(f64::NAN)));
         let error = from_json(Endpoint::Chat, &json, RequestId(1)).unwrap_err();
         assert_eq!(error.param.as_deref(), Some("top_p"));
+    }
+
+    #[test]
+    fn the_lora_field_selects_adapters_and_scales() {
+        use ares_api::LoraSelection;
+        use serde_json::json;
+        let messages = json!([{"role": "user", "content": "hi"}]);
+        let parsed = text(body(
+            messages.clone(),
+            json!({
+                "lora": [{"id": 0, "scale": 1.5}, {"id": 2}]
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed.request.lora,
+            Some(vec![LoraSelection { id: 0, scale: 1.5 }, LoraSelection { id: 2, scale: 0.0 },])
+        );
+        // Absent and null are no selection; an empty list is passed on as one.
+        assert_eq!(text(body(messages.clone(), json!({}))).unwrap().request.lora, None);
+        assert_eq!(text(body(messages.clone(), json!({"lora": null}))).unwrap().request.lora, None);
+        assert_eq!(
+            text(body(messages.clone(), json!({"lora": []}))).unwrap().request.lora,
+            Some(Vec::new())
+        );
+        let parsed =
+            text(body(messages.clone(), json!({"lora": [{"id": 3, "scale": 2}]}))).unwrap();
+        assert_eq!(parsed.request.lora, Some(vec![LoraSelection { id: 3, scale: 2.0 }]));
+
+        for (field, param, words) in [
+            (json!({"lora": {"id": 0, "scale": 1}}), "lora", "must be an array"),
+            (json!({"lora": [1]}), "lora", "lora[0] must be an object"),
+            (json!({"lora": [{"scale": 1}]}), "lora", "lora[0].id is required"),
+            (json!({"lora": [{"id": 0, "other": 1}]}), "lora", "lora[0].other is not supported"),
+            (json!({"lora": [{"id": 0, "scale": "big"}]}), "scale", "scale must be a number"),
+            (json!({"lora": [{"id": -1, "scale": 1}]}), "id", "id must be at least 0"),
+        ] {
+            let error = text(body(messages.clone(), field.clone())).unwrap_err();
+            assert_eq!(error.param.as_deref(), Some(param), "{field}: {error:?}");
+            assert!(error.message.contains(words), "{field}: {}", error.message);
+        }
     }
 
     #[test]

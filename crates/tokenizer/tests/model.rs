@@ -1,12 +1,12 @@
 //! The tokenizer of a real model against llama.cpp's results.
 //!
-//! These tests need a model file, so they run only when `ARES_TEST_QWEN35_0_8B` (a
-//! Qwen3.5 or Qwen3.8 file) or `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
+//! These tests need a model file, so they run only when `ARES_TEST_QWEN38_27B` (a
+//! Qwen3.8-27B file) or `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
 //! its file, or any file with its vocabulary) names one, for each model named, and say
 //! so otherwise:
 //!
 //! ```text
-//! ARES_TEST_QWEN35_0_8B=/path/to/Qwen3.5-0.8B-Q4_K_M.gguf \
+//! ARES_TEST_QWEN38_27B=/path/to/Qwen3.8-27B-UD-Q4_K_S.gguf \
 //!     cargo test -p ares-tokenizer --test model
 //! ```
 //!
@@ -21,6 +21,8 @@ use ares_api::{Json, Tool, ToolCall};
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
 
+mod common;
+
 /// A model file the environment names, and the golden token ids of its vocabulary.
 struct Model {
     gguf: Gguf,
@@ -33,7 +35,7 @@ struct Model {
 
 fn models() -> Vec<Model> {
     let named = [
-        ("ARES_TEST_QWEN35_0_8B", "qwen35", "qwen35_ids.txt"),
+        ("ARES_TEST_QWEN38_27B", "qwen35", "qwen35_ids.txt"),
         ("ARES_TEST_QWEN4_35B", "qwen4", "qwen4_ids.txt"),
     ];
     let mut found = Vec::new();
@@ -108,6 +110,7 @@ fn decodes_the_corpus_to_the_text_it_came_from() {
     for Model { tokenizer, .. } in models() {
         decodes_the_corpus(&tokenizer);
     }
+    decodes_the_corpus(&common::synthetic_qwen35());
 }
 
 fn decodes_the_corpus(tokenizer: &Tokenizer) {
@@ -290,6 +293,10 @@ fn renders_the_prompts_of_llama_cpp() {
     for Model { gguf, tokenizer, .. } in models() {
         renders_the_prompts(&gguf, &tokenizer);
     }
+    // The synthetic byte-level qwen35 file carries the same template, so the
+    // golden fixture of its hash runs without a real model file.
+    let (_file, gguf, tokenizer) = common::synthetic_qwen35_parts();
+    renders_the_prompts(&gguf, &tokenizer);
 }
 
 fn renders_the_prompts(gguf: &Gguf, tokenizer: &Tokenizer) {
@@ -332,7 +339,7 @@ fn renders_the_prompts(gguf: &Gguf, tokenizer: &Tokenizer) {
 fn agrees_with_llama_tokenize() {
     let Some(binary) = std::env::var_os("ARES_TEST_LLAMA_TOKENIZE") else {
         eprintln!(
-            "skipped: set ARES_TEST_LLAMA_TOKENIZE=<llama-tokenize> (and ARES_TEST_QWEN35_0_8B \
+            "skipped: set ARES_TEST_LLAMA_TOKENIZE=<llama-tokenize> (and ARES_TEST_QWEN38_27B \
              or ARES_TEST_QWEN4_35B) to compare with the program"
         );
         return;
@@ -393,10 +400,9 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
         texts.push((format!("generated-{i}"), text));
     }
 
-    let dir = std::env::temp_dir().join(format!("ares-tokenizer-model-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("model-llama-tokenize");
     let run = |binary: &Path, name: &str, text: &[u8], special: bool| -> Vec<u32> {
-        let file = dir.join(format!("{name}-{special}"));
+        let file = dir.path().join(format!("{name}-{special}"));
         std::fs::write(&file, text).unwrap();
         let mut command = std::process::Command::new(binary);
         command
@@ -439,5 +445,4 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
             });
         }
     });
-    let _ = std::fs::remove_dir_all(dir);
 }

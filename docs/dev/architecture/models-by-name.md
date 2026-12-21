@@ -87,7 +87,7 @@ It is the data directory, not the cache directory: 80 GB a user asked for should
 | Locked | while written; a second process is told. After the lock the part must still be the file of its name: another process may have renamed it between opening and lock. |
 | Ranges | the first is 64 MiB, the next as much as the rate so far brings in 60 s (16 MiB to 4 GiB), each with a new `resolve`, since the signed URL expires. A cut range keeps what came. |
 | Outages | While nothing of a file is there, five failures in a row end it, so a machine without the network is told within seconds. Once a byte of it came, or its part was there at the start, or another file of the same download came, it tries for 30 minutes without a new byte, waiting 1 s doubling to 60 s (`Pace`; the log says the numbers). A byte is new when the part was never that long. A wrong certificate then counts as an outage too (a portal in place of the host); a status such as 404, a redirect elsewhere and another file under the name still end it at once. |
-| Optional files | `Hub::optional` (a drafter, the self-check's 0.8B) waits so only once a byte came in this fetch, not for an earlier start's part alone: without the network the model loads without its drafter and the self-check goes on within seconds. |
+| Optional files | `Hub::optional` (a drafter) waits so only once a byte came in this fetch, not for an earlier start's part alone: without the network the model loads without its drafter. |
 | Own thread | A request runs on a thread of its own that hands over what comes, so a stop ends a hanging wait, connect or read within 50 ms. Whatever ends a download, `Progress::Kept` says how much stays and where. |
 | Links and space | A file whose bytes are ready under another name is hard-linked; free space for everything else is checked before the first byte, with 1 GiB to spare. |
 
@@ -160,11 +160,13 @@ drafter is the model file's block, a file the operator named, or the model's **o
 - **Family.** The official drafter belongs to every file of the model's family: `table::family`
   compares the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the
   norms, gets it, and a model with other norms never does (`--drafters mtp` refuses it by name).
-- **Default.** For a model by name the default is `mtp` where the table says so
-  (`Named::mtp_by_default`, true for every model of the table), else none. A mixture's block by
-  default is weighed at its first load with a setup ([speculation.md](speculation.md), "The
-  policy"). `tools/hub-table.py` refuses true where the family's quant at the table's revision
-  carries another block than `Named::mtp`.
+- **Default.** For a model the table knows, by name or by a file whose family it matches, the
+  default is `mtp` where the table says so (`Named::mtp_by_default`, true for every model of the
+  table), else none. A file of a model the table does not know that carries an MTP block drafts
+  with it by default too. A mixture's block by default is weighed at its first load with a
+  setup ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
+  `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
+  another block than `Named::mtp`.
 - **Setup's preset.** `ares setup` writes `drafters = none` where the field is false and no
   `drafters` key where it is true, so the preset loads as the model by name does (a named
   `drafters = mtp` would skip the weighing of a mixture's block).
@@ -180,9 +182,10 @@ with the MTP block).
   the table's revision.
 - `Named::older_mtp` holds a norm of each older block (`blk.40.nextn.enorm.weight`, read by the
   tool at each older revision).
-- By name, a file with an older block drafts with none by default (`older_by_default`: the older
-  block measured slower than none on one 12 GiB card). The plan says so with the remedies: move
-  the file away so a load by name fetches the quant at the table's revision, or name the new
+- By name or by a file of the model's family, a file with an older block drafts with none by
+  default (`older_by_default`: the older block measured slower than none on one 12 GiB card). The
+  plan says so with the remedies: by name, move the file away so a load fetches the quant at the
+  table's revision; by file, update the file or fetch it again at that revision; or name the new
   block's file with `--drafters FILE`. As where a default block does not pay, `--window` and
   `--draft-vocab` are then dropped from the load with a warning, not refused.
 - Asked for (`--drafters mtp`, or a named file with the older block), `older_block` says once in

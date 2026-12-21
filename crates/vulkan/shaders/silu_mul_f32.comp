@@ -1,0 +1,25 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    FloatRefRO gate;
+    FloatRefRO up;
+    FloatRef y;
+    uint n;
+} pc;
+
+float silu(float x) {
+    precise float d = 1.0 + exp(-x);
+    return div_rn(x, d);
+}
+
+// out[i] = silu(gate[i]) * up[i]. out may be gate.
+void main() {
+    const uint64_t g = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (g < pc.n) {
+        const uint i = uint(g);
+        pc.y.v[i] = silu(pc.gate.v[i]) * pc.up.v[i];
+    }
+}

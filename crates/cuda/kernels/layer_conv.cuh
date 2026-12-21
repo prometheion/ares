@@ -57,6 +57,55 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
     // win[j][ch] is the input j + 1 places before the first of the chunk's tap window.
     float win[ARES_CONV_MAX_TAPS - 1][4];
     const float* state = conv_state + static_cast<size_t>(seg.slot) * slot_stride;
+    if ((seg.flags & ARES_SEG_TREE) != 0) {
+        for (uint32_t t = t0; t < t1; t++) {
+            const size_t row = static_cast<size_t>(seg.row0) + t;
+            float y[4];
+#pragma unroll
+            for (int ch = 0; ch < 4; ch++) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int i = 0; i < ARES_CONV_MAX_TAPS; i++) {
+                    if (i >= static_cast<int>(kernel)) break;
+                    const int behind = static_cast<int>(kk) - i;
+                    int cur = static_cast<int>(t);
+                    int steps = 0;
+                    while (cur >= 0 && steps < behind) {
+                        cur = ares_tree_parent(step, seg.row0 + static_cast<uint32_t>(cur));
+                        steps++;
+                    }
+                    float input;
+                    if (cur >= 0) {
+                        input = qkv[(static_cast<size_t>(seg.row0) + static_cast<uint32_t>(cur)) *
+                                        conv_dim + c0 + ch];
+                    } else {
+                        const int depth = steps - 1;
+                        const int past = behind - depth;
+                        input = state[static_cast<size_t>(c0 + ch) * kk + (kk - past)];
+                    }
+                    acc = fmaf(w[ch][i], input, acc);
+                }
+                y[ch] = ares_silu(acc);
+            }
+            if (normed) {
+                float ssq = y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3];
+                ssq = ares_warp_sum(ssq);
+                const float scale = rsqrtf(ssq + norm_eps);
+                y[0] *= scale;
+                y[1] *= scale;
+                y[2] *= scale;
+                y[3] *= scale;
+            }
+            const float4 out = make_float4(y[0], y[1], y[2], y[3]);
+            if (c0 < key_dim) {
+                *reinterpret_cast<float4*>(q_out + row * key_dim + c0) = out;
+            } else {
+                *reinterpret_cast<float4*>(kv_out + row * (conv_dim - key_dim) + (c0 - key_dim)) =
+                    out;
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int j = 0; j < ARES_CONV_MAX_TAPS - 1; j++) {
 #pragma unroll
@@ -152,7 +201,7 @@ ARES_KERNEL ares_conv_commit(const AresStep* step, const float* qkv, float* conv
                     kept = old[j];
                 }
             }
-            state[i] = at < kk ? kept : qkv[(static_cast<size_t>(seg.row0) + (at - kk)) * conv_dim + c];
+            state[i] = at < kk ? kept : qkv[static_cast<size_t>(ares_commit_row(step, seg, at - kk)) * conv_dim + c];
         }
     }
 }

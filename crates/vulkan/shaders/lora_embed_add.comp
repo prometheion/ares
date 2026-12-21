@@ -1,0 +1,39 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t step;
+    FloatRefRO a;
+    FloatRefRO b;
+    FloatRef x;
+    FloatRefRO scales;
+    uint rows;
+    uint rank;
+    uint n_embd;
+    uint n_vocab;
+    uint scale_stride;
+} pc;
+
+// x[row][j] += scales[row * scale_stride] * sum_r b[r][j] * a[token][r].
+void main() {
+    const uint64_t row = ares_group();
+    const uint j = gl_WorkGroupID.z * 256u + gl_LocalInvocationID.x;
+    if (row >= uint64_t(pc.rows) || j >= pc.n_embd) {
+        return;
+    }
+    const uint token = step_token(pc.step, uint(row));
+    if (token >= pc.n_vocab) {
+        return;
+    }
+    const float scale = pc.scales.v[uint(row * uint64_t(pc.scale_stride))];
+    FloatRefRO ar = FloatRefRO(uint64_t(pc.a) + uint64_t(token) * uint64_t(pc.rank) * 4);
+    float sum = 0.0;
+    for (uint r = 0; r < pc.rank; r++) {
+        sum += pc.b.v[uint(uint64_t(r) * uint64_t(pc.n_embd) + uint64_t(j))] * ar.v[r];
+    }
+    const uint64_t at = (row * uint64_t(pc.n_embd) + uint64_t(j)) * 4;
+    FloatRef xref = FloatRef(uint64_t(pc.x) + at);
+    xref.v[0] += scale * sum;
+}

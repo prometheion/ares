@@ -125,7 +125,8 @@ pub(super) fn open_feed<B: MixtureGpu>(
     device: &B::Device,
 ) -> Result<FeedAndMask<B>, ModelError> {
     let firsts = (0..placement.n_devices()).map(|d| placement.part(c, d).first).collect();
-    let mut feed = Feed::new(store, boards, firsts, layout.clone(), c.experts().used as u32);
+    let mut feed =
+        Feed::new(store, boards, firsts, layout.clone(), c.experts().used as u32, opts.part.trees);
     feed.set_read_ahead(opts.read_ahead);
     let mask = match opts.part.prune {
         Some(_) => {

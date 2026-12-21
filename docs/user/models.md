@@ -9,7 +9,7 @@ Ares runs two model architectures from GGUF files. A model's id is one of:
 
 | `general.architecture` | Models | Kind |
 | --- | --- | --- |
-| `qwen35` | Qwen3.8 27B; Qwen3.5 (the tests use the small Qwen3.5 0.8B) | dense, with its MTP block; all of it on the devices |
+| `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp"), and so is a
@@ -189,13 +189,15 @@ model drafter.
 
 | Case | MTP block |
 | --- | --- |
-| A dense model file that carries a block | drafts by default |
-| A model by name | drafts by default, except a Qwen4 35B-A3B file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) |
-| A mixture by name (Flash-Next, Qwen4 35B-A3B) without `--drafters` | the first load with a setup measures whether the block pays (below) |
-| A mixture by path | drafts only when asked: `--drafters mtp` for the block in the file |
+| A model the table knows, by name or by file | drafts with its block by default where the table says so, except a Qwen4 35B-A3B file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) |
+| A mixture that drafts with its block by default, by name or by file | the first load with a setup measures whether the block pays (below) |
+| A dense model file the table does not know that carries a block | drafts by default |
+| A mixture file the table does not know that carries a block | drafts by default; the block is weighed like a named model's |
 | `--drafters mtp` named | drafts; whether it pays is not measured |
 | A file without a block, whose model Ares does not know | `--drafters mtp` is refused |
 | A dense model under a layer split | drafts with the block its file carries, on the split's last card, and with no other; none is fetched |
+
+DFlash is never a default; name it with `--drafters dflash`.
 
 <details><summary>Whether a mixture's block pays</summary>
 
@@ -243,7 +245,7 @@ which drafts worse:
 | revision 252c8a4e | 1.37 to 1.53 |
 | older (85a51187) | 1.09 to 1.14; slower than no block |
 
-So by name, a file with the older block drafts with no block by default:
+So a file with the older block, by name or by file, drafts with no block by default:
 - The load says so once.
 - `--drafters mtp` drafts with the older block, and says that too.
 - `--window` and `--draft-vocab` are then left out of the load with a warning.
@@ -261,8 +263,6 @@ are named by the block itself.
   - update the model file with unsloth's `MTP/graft_mtp.py`, which fetches only the block's bytes;
   - fetch the file again from unsloth at that revision or later;
   - name the new block's file with `--drafters FILE`.
-
-  A mixture by path drafts only when asked: add `--drafters mtp` for the block in the file.
 
 </details>
 

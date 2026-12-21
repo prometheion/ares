@@ -59,6 +59,12 @@ pub(crate) struct StepInputs {
     /// have no token yet.
     pub tokens: Vec<u32>,
     pub segments: Vec<Segment>,
+    /// Per segment: whether it is one draft tree.
+    pub trees: Vec<bool>,
+    /// Per row: its parent row in a tree segment (`-1` outside).
+    pub tree_parents: Vec<i32>,
+    /// Per row: the traversal step word of a tree segment.
+    pub tree_steps: Vec<u32>,
     /// The rows that are a replay.
     pub replay: Vec<Range<u32>>,
     /// The rows' rotary positions where they are not their cells (a sequence
@@ -84,6 +90,12 @@ impl StepInputs {
         let rows = record.rows();
         self.segments.clear();
         self.segments.extend((0..record.segments()).map(|i| record.segment(i)));
+        self.trees.clear();
+        self.trees.extend((0..record.segments()).map(|i| record.tree(i)));
+        self.tree_parents.clear();
+        self.tree_parents.extend((0..rows).map(|i| record.tree_parent(i)));
+        self.tree_steps.clear();
+        self.tree_steps.extend((0..rows).map(|i| record.tree_step(i)));
         self.replay.clear();
         for (i, segment) in self.segments.iter().enumerate() {
             if record.replay(i as u32) {
@@ -210,11 +222,32 @@ pub(crate) fn table_updates<'r>(
 /// How many rows of the window of `slot` whose first row was `row0` in the
 /// step before the record's commits accepted; `None` when it says nothing of
 /// that window.
-pub(crate) fn accepted(record: &RecordView<'_>, slot: u32, row0: u32) -> Option<u32> {
+/// What the commit record says of a window of the step before: its accepted
+/// rows and the canonical cell of its first row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowOutcome {
+    pub accepted: u32,
+    pub position: u32,
+    /// For a tree window: the step rows of the accepted path.
+    pub path: Vec<u32>,
+}
+
+pub(crate) fn accepted(
+    record: &RecordView<'_>,
+    slot: u32,
+    row0: u32,
+) -> Option<(u32, u32, Vec<u32>)> {
     (0..record.commits())
         .map(|i| record.commit(i))
         .find(|c| c.slot == slot && c.row0 == row0)
-        .map(|c| c.accepted)
+        .map(|c| (c.accepted, c.position, c.path))
+}
+
+pub(crate) fn outcome(record: &RecordView<'_>, slot: u32, row0: u32) -> Option<WindowOutcome> {
+    (0..record.commits())
+        .map(|i| record.commit(i))
+        .find(|c| c.slot == slot && c.row0 == row0)
+        .map(|c| WindowOutcome { accepted: c.accepted, position: c.position, path: c.path.clone() })
 }
 
 /// The drafters of a part, as far as it holds them: the model's MTP block's
@@ -228,6 +261,8 @@ pub(crate) struct Drafters<'a, B: Gpu = Cuda> {
     /// Where the drafts of a drafter on a device of its own came back to on this part's
     /// (`pipeline::away`).
     pub away: Option<DevicePtr>,
+    /// Whether the drafters offer best-first trees, not chains only.
+    pub trees: bool,
 }
 
 impl<B: Gpu> Drafters<'_, B> {
@@ -250,6 +285,38 @@ impl<B: Gpu> Drafters<'_, B> {
         let dflash = self.dflash.map_or(0, Drafter::drafted);
         let tokens = mtp.max(dflash);
         (tokens > 0).then(|| ModelDrafts { ptr: self.list(), tokens })
+    }
+
+    /// The best-first trees of the model drafters for the step that ran
+    /// last, one node per place of the step's list: the default node (parent
+    /// -2) outside the drafters' windows. The step has ended.
+    pub(crate) fn tree(&self, out: &mut Vec<ares_runtime::DraftTreeNode>) {
+        out.clear();
+        let Some(drafted) = self.drafted() else { return };
+        out.resize(drafted.tokens as usize, ares_runtime::DraftTreeNode::default());
+        if !self.trees {
+            return;
+        }
+        if let Some(mtp) = self.mtp.filter(|m| m.drafted() > 0) {
+            mtp.tree(out);
+        }
+        if let Some(dflash) = self.dflash.filter(|d| d.drafted() > 0) {
+            for s in dflash.last_pass() {
+                for j in 0..s.wanted {
+                    let place = s.place + j;
+                    if let Some(node) = dflash.tree_node(place)
+                        && let Some(slot) = out.get_mut(place as usize)
+                    {
+                        *slot = ares_runtime::DraftTreeNode {
+                            token: node.token,
+                            parent: node.parent,
+                            depth: node.depth,
+                            chance: node.chance,
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// The probability the drafter gave each draft of the step that ran last,

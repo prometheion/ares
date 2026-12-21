@@ -177,7 +177,7 @@ fn replay_ngram(
         if by_confidence {
             let step = |load: Load| Some(BASE_MS + PER_ROW_MS * f64::from(load.rows));
             let prices = Prices { step: &step, chain: &|_, _| 0.0, spare_rows: MAX_DRAFT as u32 };
-            let offers = [Offer { drafter: 0, chances: &confidence }];
+            let offers = [Offer { drafter: 0, chances: &confidence, parents: None }];
             let len = choose(&[Wish { reads: 0, offers: &offers }], &prices)[0].drafts;
             draft.truncate(len as usize);
         }

@@ -68,6 +68,11 @@ const FLAG_DIRECT: u32 = 1;
 /// The rows of the segment are a replay: their cells are cached already, and
 /// they write none (the runtime's record has the same bit).
 const FLAG_REPLAY: u32 = 4;
+/// One path of a draft tree: its rows are a chain from the slot's state and its
+/// cells are temporary (the accepted prefix commits at the canonical position).
+const FLAG_TREE: u32 = 8;
+/// A segment of a commit record (the runtime record's bit 4).
+const FLAG_COMMIT: u32 = 16;
 
 /// One sequence's rows in a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +159,18 @@ impl StepRecord {
         positions: Option<&[[i32; 4]]>,
         out_rows: &[u32],
     ) -> Result<Self> {
+        Self::new_with_trees(segments, tokens, positions, out_rows, &[])
+    }
+
+    /// Builds a record whose tree table is written when some segment is a
+    /// draft tree (one flag per segment; empty: none).
+    pub fn new_with_trees(
+        segments: &[Segment],
+        tokens: &[u32],
+        positions: Option<&[[i32; 4]]>,
+        out_rows: &[u32],
+        trees: &[bool],
+    ) -> Result<Self> {
         let n_rows = tokens.len();
         let bad = |detail: String| Error::Invalid { what: "step record", detail };
         if let Some(p) = positions
@@ -176,12 +193,18 @@ impl StepRecord {
         if let Some(&r) = out_rows.iter().find(|&&r| r as usize >= n_rows) {
             return Err(bad(format!("output row {r} of {n_rows}")));
         }
+        if !trees.is_empty() && trees.len() != segments.len() {
+            return Err(bad(format!("{} tree flags for {} segments", trees.len(), segments.len())));
+        }
+        let has_trees = trees.iter().any(|&tree| tree);
         let align = |n: usize| n.next_multiple_of(16);
         let off_segs = HEADER_BYTES;
         let off_tokens = align(off_segs + segments.len() * SEG_BYTES);
         let off_pos = align(off_tokens + n_rows * 4);
         let off_out = align(off_pos + n_rows * 16);
-        let total = align(off_out + out_rows.len() * 4).max(HEADER_BYTES + 16);
+        let off_tree = if has_trees { align(off_out + out_rows.len() * 4) } else { 0 };
+        let end = if has_trees { off_tree + n_rows * 8 } else { off_out + out_rows.len() * 4 };
+        let total = align(end).max(HEADER_BYTES + 16);
         let mut bytes = vec![0u8; total];
         let put = |bytes: &mut [u8], at: usize, v: u32| {
             bytes[at..at + 4].copy_from_slice(&v.to_le_bytes())
@@ -189,6 +212,7 @@ impl StepRecord {
         put(&mut bytes, 0, n_rows as u32);
         put(&mut bytes, 4, segments.len() as u32);
         put(&mut bytes, 8, out_rows.len() as u32);
+        put(&mut bytes, 12, off_tree as u32);
         put(&mut bytes, 16, off_segs as u32);
         put(&mut bytes, 20, off_tokens as u32);
         put(&mut bytes, 24, off_pos as u32);
@@ -295,6 +319,145 @@ impl StepRecord {
         }
         self.bytes[at + 12..at + 16].copy_from_slice(&accepted.to_le_bytes());
         Ok(())
+    }
+
+    /// Marks segment `segment` as one draft tree: its rows run with their
+    /// branch states saved in the tree scratch and their cells are temporary.
+    pub fn mark_tree(&mut self, segment: usize) -> Result<()> {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 20;
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        if u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) == 0 {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: "a tree segment in a record without a tree table".into(),
+            });
+        }
+        let flags = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) | FLAG_TREE;
+        self.bytes[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+        Ok(())
+    }
+
+    /// Appends the accepted path rows of a tree commit segment to the record
+    /// bytes and names them in the segment's first reserved word (a byte
+    /// offset from the start of the record).
+    pub fn set_commit_path(&mut self, segment: usize, path: &[u32]) -> Result<()> {
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        while !self.bytes.len().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+        let at = self.bytes.len();
+        for &row in path {
+            self.bytes.extend_from_slice(&row.to_le_bytes());
+        }
+        let segment_at = HEADER_BYTES + segment * SEG_BYTES + 24;
+        self.bytes[segment_at..segment_at + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        Ok(())
+    }
+
+    /// Writes the whole tree table: the parent row and traversal step word of
+    /// every row of the record.
+    pub fn set_tree_arrays(&mut self, parents: &[i32], steps: &[u32]) {
+        assert_eq!(parents.len(), steps.len(), "a parent and a step per row");
+        assert_eq!(parents.len(), self.dims.n_rows as usize, "one tree entry per row");
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        assert!(off_tree != 0, "the record has no tree table");
+        for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
+            let at = off_tree + i * 8;
+            self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
+            self.bytes[at + 4..at + 8].copy_from_slice(&step.to_le_bytes());
+        }
+    }
+
+    /// Writes the tree table rows of a tree segment (parent row and traversal
+    /// step word per row).
+    pub fn set_tree_rows(&mut self, first_row: u32, parents: &[i32], steps: &[u32]) {
+        assert_eq!(parents.len(), steps.len(), "a parent and a step per tree row");
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        assert!(off_tree != 0, "the record has no tree table");
+        for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
+            let at = off_tree + (first_row as usize + i) * 8;
+            self.bytes[at..at + 4].copy_from_slice(&(parent as u32).to_le_bytes());
+            self.bytes[at + 4..at + 8].copy_from_slice(&step.to_le_bytes());
+        }
+    }
+
+    /// The parent row of tree row `i` (`-1` for the root of a segment).
+    pub fn tree_parent(&self, i: u32) -> i32 {
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        let at = off_tree + i as usize * 8;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) as i32
+    }
+
+    /// The traversal step word of tree row `i`.
+    pub fn tree_step(&self, i: u32) -> u32 {
+        let off_tree = u32::from_le_bytes(self.bytes[12..16].try_into().unwrap()) as usize;
+        let at = off_tree + i as usize * 8 + 4;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap())
+    }
+
+    /// Whether segment `segment` is one path of a draft tree.
+    pub fn tree(&self, segment: usize) -> bool {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 20;
+        segment < self.dims.n_segs as usize
+            && u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) & FLAG_TREE != 0
+    }
+
+    /// Sets the canonical position of segment `segment`.
+    pub fn set_position(&mut self, segment: usize, position: i32) -> Result<()> {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 16;
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        self.bytes[at..at + 4].copy_from_slice(&position.to_le_bytes());
+        Ok(())
+    }
+
+    /// Marks segment `segment` as one of a commit record.
+    pub fn mark_commit(&mut self, segment: usize) -> Result<()> {
+        let at = HEADER_BYTES + segment * SEG_BYTES + 20;
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        let flags = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) | FLAG_COMMIT;
+        self.bytes[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+        Ok(())
+    }
+
+    /// The segment `segment` as the record carries it.
+    pub fn segment(&self, segment: usize) -> Result<Segment> {
+        if segment >= self.dims.n_segs as usize {
+            return Err(Error::Invalid {
+                what: "step record",
+                detail: format!("segment {segment} of {}", self.dims.n_segs),
+            });
+        }
+        let at = HEADER_BYTES + segment * SEG_BYTES;
+        let get = |off: usize| -> u32 {
+            u32::from_le_bytes(self.bytes[at + off..at + off + 4].try_into().unwrap())
+        };
+        Ok(Segment {
+            row0: get(0),
+            n_rows: get(4),
+            slot: get(8),
+            pos0: get(16) as i32,
+            direct: get(20) & FLAG_DIRECT != 0,
+        })
     }
 
     /// The byte offset of the `accepted` field of segment `segment` in the
@@ -420,6 +583,11 @@ pub struct AttentionShape {
 struct DeltaKernels {
     window_f32: Function,
     window_f16: Function,
+    /// The window kernels that also walk the segments of draft trees: launched only for a step
+    /// that has one, because the tree walk costs registers that the chain kernels above do not
+    /// pay.
+    tree_f32: Function,
+    tree_f16: Function,
     commit_f32: Function,
     commit_f16: Function,
     prepare: Function,
@@ -560,6 +728,8 @@ impl LayerKernels {
         let delta = DeltaKernels {
             window_f32: module.function("ares_delta_window_f32_d128")?,
             window_f16: module.function("ares_delta_window_f16_d128")?,
+            tree_f32: module.function("ares_delta_tree_f32_d128")?,
+            tree_f16: module.function("ares_delta_tree_f16_d128")?,
             commit_f32: module.function("ares_delta_commit_f32_d128")?,
             commit_f16: module.function("ares_delta_commit_f16_d128")?,
             prepare: module.function("ares_delta_chunk_prepare_d128")?,
@@ -956,10 +1126,17 @@ impl LayerKernels {
     /// Nothing reads those after the window: a commit replays only segments that were not
     /// direct.
     ///
+    /// `tree_scratch` is the branch-state memory of the draft trees (`tree_branch_stride`
+    /// values of `format` between two branch slots) and is null for a step with no tree
+    /// segment: that step runs the window kernel that has no tree walk, which keeps the
+    /// registers of the row walk. A step with a tree segment passes the scratch and runs the
+    /// kernel that walks its trees and the chains beside them.
+    ///
     /// # Safety
     ///
     /// All buffers on the stream's device and big enough; `state` addresses
-    /// `n_slots * state_slot_stride` values of `format`.
+    /// `n_slots * state_slot_stride` values of `format`; a step with a tree segment has a
+    /// `tree_scratch`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn delta_window(
         &self,
@@ -977,6 +1154,8 @@ impl LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         let path = self.delta_path(shape, dims);
         // SAFETY: the caller's guarantees.
@@ -997,8 +1176,24 @@ impl LayerKernels {
                 state,
                 state_slot_stride,
                 out,
+                tree_scratch,
+                tree_branch_stride,
             )
         }
+    }
+
+    /// What the compiler made of the delta rule's two window kernels for `format`, each as
+    /// registers per thread and static shared bytes per block: first the kernel every step
+    /// without a tree segment runs, then the one that also walks draft trees. The first keeps
+    /// the registers of the row walk (the blocks an SM holds); the tree walk costs the second
+    /// more, which is why a step pays for it only when it has a tree.
+    pub fn delta_window_resources(&self, format: StateFormat) -> Result<[(u32, u32); 2]> {
+        let k = &self.delta;
+        let (chain, tree) = match format {
+            StateFormat::F32 => (&k.window_f32, &k.tree_f32),
+            StateFormat::F16 => (&k.window_f16, &k.tree_f16),
+        };
+        Ok([chain.resources()?, tree.resources()?])
     }
 
     /// How [`LayerKernels::delta_window`] runs the rows of a step of `dims` with the heads of
@@ -1048,6 +1243,8 @@ impl LayerKernels {
         state: DevicePtr,
         state_slot_stride: u64,
         out: DevicePtr,
+        tree_scratch: DevicePtr,
+        tree_branch_stride: u64,
     ) -> Result<()> {
         shape.check()?;
         for p in [q, kv, out, state] {
@@ -1128,9 +1325,14 @@ impl LayerKernels {
                 min_rows
             }
         };
-        let function = match format {
-            StateFormat::F32 => &k.window_f32,
-            StateFormat::F16 => &k.window_f16,
+        // A step with a tree segment runs the kernel that walks trees (and the chains beside
+        // them); every other step runs the kernel without the tree walk.
+        let trees = tree_scratch != DevicePtr::NULL;
+        let function = match (trees, format) {
+            (false, StateFormat::F32) => &k.window_f32,
+            (false, StateFormat::F16) => &k.window_f16,
+            (true, StateFormat::F32) => &k.tree_f32,
+            (true, StateFormat::F16) => &k.tree_f16,
         };
         let args = Args::new()
             .ptr(step)
@@ -1146,8 +1348,9 @@ impl LayerKernels {
             .u32(shape.n_k_heads)
             .u32(shape.n_v_heads)
             .u32(chunk_min);
+        let args = if trees { args.ptr(tree_scratch).u64(tree_branch_stride) } else { args };
         let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
-        // SAFETY: the argument list matches ares_delta_window_*.
+        // SAFETY: the argument list matches ares_delta_window_* or ares_delta_tree_*.
         unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [DELTA_THREADS, 1, 1], 0, args) }
     }
 
@@ -1311,7 +1514,9 @@ impl LayerKernels {
     /// # Safety
     ///
     /// `o` and `z` must address `items * width` f32 values (16-byte aligned),
-    /// `weight` `width` values, `act` the bytes above.
+    /// `weight` `width` values, `act` the bytes above; `f32_out`, when given,
+    /// must address `items * width` f32 values (16-byte aligned) and receives
+    /// the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_quant(
         &self,
@@ -1324,12 +1529,16 @@ impl LayerKernels {
         items: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         if !matches!(width, 64 | 128 | 256) {
             return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
         }
         for p in [o, z, weight, act] {
             check_align("gated norm", p, 16)?;
+        }
+        if let Some(out) = f32_out {
+            check_align("gated norm f32 output", out, 16)?;
         }
         if items == 0 {
             return Ok(());
@@ -1342,7 +1551,8 @@ impl LayerKernels {
             .u32(items)
             .u32(width)
             .f32(eps)
-            .u32(gate as u32);
+            .u32(gate as u32)
+            .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // SAFETY: the argument list matches ares_gated_norm_quant.
         unsafe {
             self.gated_norm_quant.launch(stream, [items.div_ceil(8), 1, 1], [256, 1, 1], 0, args)
@@ -1413,7 +1623,8 @@ impl LayerKernels {
     /// `o` and `z` must address `n_rows * n_heads * width` f32 values,
     /// `weight` `width` values and `act` the f16 activations of `n_rows` rows
     /// of `n_heads * width` values, all 16-byte aligned, on the stream's
-    /// device.
+    /// device; `f32_out`, when given, must address `n_rows * n_heads * width`
+    /// f32 values and receives the same values in f32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gated_norm_f16(
         &self,
@@ -1427,6 +1638,7 @@ impl LayerKernels {
         n_heads: u32,
         width: u32,
         eps: f32,
+        f32_out: Option<DevicePtr>,
     ) -> Result<()> {
         if !matches!(width, 64 | 128 | 256) {
             return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
@@ -1440,6 +1652,9 @@ impl LayerKernels {
         for p in [o, z, weight, act] {
             check_align("gated norm", p, 16)?;
         }
+        if let Some(out) = f32_out {
+            check_align("gated norm f32 output", out, 16)?;
+        }
         if n_rows == 0 || n_heads == 0 {
             return Ok(());
         }
@@ -1452,7 +1667,8 @@ impl LayerKernels {
             .u32(n_heads)
             .u32(width)
             .f32(eps)
-            .u32(gate as u32);
+            .u32(gate as u32)
+            .ptr(f32_out.unwrap_or(DevicePtr::NULL));
         // A warp per head, up to the 32 warps of a block; with more heads the
         // warps keep several each.
         let threads = 32 * n_heads.min(32);

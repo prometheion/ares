@@ -159,6 +159,9 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// each part keeps of a row, the picks of a row, and the loan of the pass that runs or
     /// ran last.
     pub(super) pass_rows: u32,
+    /// The most rows of a micro-batch of a pass: the parts' own rows, or more where the
+    /// expert slots lend the scratch of wider micro-batches for the pass (#409).
+    pub(super) pass_micro: u32,
     pub(super) pass_sizes: Vec<PassSizes>,
     pub(super) top_k: u32,
     pub(super) pass: Mutex<Option<PassLoan>>,
@@ -346,6 +349,7 @@ impl<B: MixtureGpu> Flow<B> {
             on_loan: AtomicBool::new(false),
             drafter_lent: AtomicBool::new(false),
             pass_rows: 0,
+            pass_micro: own_rows,
             pass_sizes: Vec::new(),
             top_k,
             pass: Mutex::new(None),
@@ -592,6 +596,12 @@ impl<B: MixtureGpu> Flow<B> {
         self.far.page_came_in(page);
     }
 
+    /// The next round verifies these drafted tree nodes (previous token, token,
+    /// path chance): handed to the store as guesses when its step begins.
+    pub(super) fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
+        self.lock_feed().draft_ahead(nodes);
+    }
+
     pub(super) fn lock_ngram(&self) -> MutexGuard<'_, NgramFeed> {
         self.ngram.lock()
     }
@@ -610,10 +620,12 @@ impl<B: MixtureGpu> Flow<B> {
     /// tier that grows) is counted in the model's steps. Returns, to the part
     /// that began the step, the fault of a sequence whose paused pass the step
     /// gave up ([`Flow::lend_pass`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin(
         &self,
         step: u64,
         rows: u32,
+        tokens: &[u32],
         windows: Option<StepWindows<'_>>,
         index: usize,
         stream: &B::Stream,
@@ -654,7 +666,7 @@ impl<B: MixtureGpu> Flow<B> {
             self.drafter_lent.store(feed.store.drafter_on_loan(), Ordering::Release);
             match windows {
                 Some((windows, worth)) => {
-                    feed.begin_step(rows)?;
+                    feed.begin_step(rows, tokens)?;
                     feed.store.set_windows(windows, worth);
                 }
                 // The links read the drafter's slots that its table names when each begins:

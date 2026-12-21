@@ -40,16 +40,13 @@ Run the tests one card at a time, each with `--test-threads=1` (the variables ar
    --test mesh_merge`: the attention in every shape Turing holds (at a head size of 256 the
    planner cuts the items of Decode48 and Wide64 into Decode16's and the prompt kernel takes 64
    vectors), the experts, the qwen4exp kernels, the sampler and the image tower.
-3. With `ARES_TEST_QWEN35_0_8B` and `ARES_TEST_QWEN35_CAPTURE` named: `cargo test -p
-   ares-model --test qwen35_device --test qwen35_device_runtime` (a dense model end to end
-   against the reference). The capture is what llama.cpp computes for the 0.8B, block by block,
-   made on the CPU by `crates/model/tools/capture` ([its README](../../crates/model/tools/capture/README.md), about 0.8 GB). Without it every
-   test of `qwen35_device` and four of `qwen35_device_runtime` return at once and report `ok`
-   with nothing run: with `-- --nocapture`, no line may say `skipped: set ... to run this
-   test`. Then, with `ARES_TEST_QWEN4_35B` (and `ARES_TEST_FLASH_NEXT` where it fits): `--test qwen4exp_device
-   --test qwen4exp_gpu --test qwen4exp_real`.
-4. `ares --self-check quick` with a models directory: the 0.8B against the CPU reference on the
-   card, and a summary to send.
+3. `cargo test -p ares-model --test qwen35_device --test qwen35_device_runtime --test
+   qwen35_prefix --test qwen35_prefix_part --test qwen35_failure` (dense models end to end
+   against the reference, on the synthetic served model). Then, with `ARES_TEST_QWEN4_35B` (and
+   `ARES_TEST_FLASH_NEXT` where it fits): `--test qwen4exp_device --test qwen4exp_gpu --test
+   qwen4exp_real`.
+4. `ares --self-check quick` with a models directory: the synthetic `qwen35` model against the
+   CPU reference on every device, and a summary to send.
 
 A test that fails is worth more than a fast kernel: send its output first.
 
@@ -58,7 +55,6 @@ A test that fails is worth more than a fast kernel: send its output first.
 Serve one model at a time on the card, with nothing else on it:
 
 ```sh
-target/release/ares --model Qwen3.5-0.8B-Q4_K_M.gguf --devices 0 --port 8000 --step-profile 64
 target/release/ares --model Qwen3.8-27B-UD-IQ2_XXS.gguf --devices 0 --port 8000 --step-profile 64
 target/release/ares --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --devices 0 --ram 24G \
     --port 8000 --step-profile 64

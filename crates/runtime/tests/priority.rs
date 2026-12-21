@@ -47,7 +47,7 @@ fn runtime_with_gap(
 }
 
 fn ranked(prompt: &str, max_tokens: u32, priority: i32) -> ares_api::GenerateRequest {
-    ares_api::GenerateRequest { priority, ..request(prompt, Some(max_tokens)) }
+    ares_api::GenerateRequest { lora: None, priority, ..request(prompt, Some(max_tokens)) }
 }
 
 #[test]

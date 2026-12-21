@@ -16,18 +16,19 @@
 //!
 //! | section | words | content |
 //! | --- | --- | --- |
-//! | kernel header | 8 | rows, segments, wanted rows, 0, byte offsets of segments, tokens, positions, wanted rows |
+//! | kernel header | 8 | rows, segments, wanted rows, byte offset of the tree table (0 without one), byte offsets of segments, tokens, positions, wanted rows |
 //! | runtime header | 40 | magic, step number, counts of runs, updates, entries, commits, copies, corrections, masks and freed pages, byte offsets of the sections below, the longest segment, the longest commit, the words of a mask, the record's flags (1: drafts only, 2: the paused step is given up), the rows of the row worth and its offset, the image runs and their offset, the milliseconds a step that pauses may run before it pauses (0: no bound), what the engine had been asked when the conductor last took its commands (the low 32 bits), the count and the offset of the saves inside the step, the count and the offset of the scores, two words unused |
-//! | segments | 8 each | first row, rows, sequence slot, accepted rows, first position, flags (1: direct), the drafter of a window whose drafts the model makes, 0 |
+//! | segments | 8 each | first row, rows, sequence slot, accepted rows, first position, flags (1: direct, 2: the model's own drafts, 4: replay, 8: draft tree), the drafter of a window whose drafts the model makes, 0 |
 //! | tokens | 1 per row | |
 //! | positions | 4 per row | the rotary position: time, height, width, extra; `(p, p, p, 0)` for text at rotary position `p` (see [Images](#images)) |
 //! | row extras | 3 per row | sequence slot, context, cell (the row's place in its sequence) |
+//! | tree table | 2 per row | for a tree segment's row (one segment of the newest token and every node, parents before children): its parent row (`-1` for the newest token) and its traversal step word (`node + (restore << 16) + (save << 24)`); header word 3 names the table |
 //! | wanted rows | 1 each | the rows whose logits are wanted, in order |
 //! | runs | 2 each | first row, number of rows: the wanted rows as ranges |
 //! | sampler rows | 32 each | how each wanted row is picked ([`SampleRow`]), in the order of the wanted rows |
 //! | corrections | 4 each | the logit corrections of the wanted rows ([`Entry`]); a sampler row names its own |
 //! | masks | mask words each | the sets of tokens the wanted rows may pick, a bit per token; a sampler row names its own |
-//! | commit record | 8 + 8 each | a kernel header and the segments of the last step whose rows were drafts, with the rows that were accepted |
+//! | commit record | 8 + 8 each | a kernel header and the segments of the last step whose rows were drafts, with the rows that were accepted; a tree segment's first reserved word names its accepted path rows (a byte offset from the commit record), root first |
 //! | updates | 3 each | sequence slot, first page-table entry, number of entries |
 //! | entries | 1 each | page-table entries, for the updates in order |
 //! | state copies | 3 each | 0 save or 1 restore, sequence slot, checkpoint place |
@@ -38,6 +39,7 @@
 //! | row worth | 1 per row | what each row is worth in milliseconds (`f32`): for a row of a window past its first, the chance that the window's drafts up to the row's own are all accepted times the milliseconds a token costs; 0 for every other row |
 //! | image runs | 3 each | first row, rows, first row of the image stage: the rows whose values the host staged, in order |
 //! | scores | 2 each | a wanted row (its place among the wanted rows) and a token: the logits the step reads back besides the picks, in order ([`StepOutput::scores`](crate::StepOutput)) |
+//! | lora scales | one f32 per adapter per row | the scale each row applies to each loaded adapter, in the adapters' order (none when the model has no adapters) |
 //!
 //! A segment is **direct** when all of its rows are certain to be accepted (a
 //! slice of a prompt, a generation row without drafts): the recurrent kernels
@@ -52,6 +54,12 @@
 //! drafters makes them (word 6 of the segment names which, as its place in
 //! [`Model::drafters`](crate::Model::drafters) plus one), and the host reads
 //! them back.
+//!
+//! A **tree** segment (flag 8) is one window verifying a selected tree: row 0
+//! is the newest token and the following rows are the selected nodes best
+//! first. Its rows' cells are temporary; the tree table names each row's parent
+//! row and its depth-first traversal step word, and the commit record carries
+//! the accepted path's source rows (`Commit::path`) for the canonical cells.
 //!
 //! # A step that only drafts
 //!
@@ -171,6 +179,12 @@ const FLAG_DIRECT: u32 = 1;
 const FLAG_OWN_DRAFTS: u32 = 2;
 /// The rows rebuild recurrent state from cached cells and append nothing.
 const FLAG_REPLAY: u32 = 4;
+/// One draft tree segment: the newest token's row and its selected nodes best
+/// first, the accepted path committed at its canonical cells.
+const FLAG_TREE: u32 = 8;
+/// A segment of a commit record: its accepted rows are certain and the kernels
+/// that pool blocks or settle keys run over them (the indexer does, on a tree).
+const FLAG_COMMIT: u32 = 16;
 
 // Word indices in the runtime header.
 const H_MAGIC: usize = 8;
@@ -211,6 +225,8 @@ const H_INNER: usize = 42;
 const H_OFF_INNER: usize = 43;
 const H_SCORES: usize = 44;
 const H_OFF_SCORES: usize = 45;
+const H_LORA_COUNT: usize = 46;
+const H_OFF_LORA: usize = 47;
 /// The record's step makes the chains of its own-draft windows and nothing
 /// else.
 const RECORD_DRAFTS_ONLY: u32 = 1;
@@ -295,12 +311,20 @@ pub struct PageCopy {
 /// The outcome of a draft window of the step before: of the rows
 /// `row0..row0 + rows` that step ran for the sequence in `slot`, the first
 /// `accepted` are committed to its recurrent state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     pub row0: u32,
     pub rows: u32,
     pub slot: u32,
     pub accepted: u32,
+    /// The cell of the window's first row (canonical, not the temporary cell of a
+    /// tree row).
+    pub position: u32,
+    /// The segment is one draft tree.
+    pub tree: bool,
+    /// For a tree: the step rows of the accepted path, root first. Empty
+    /// only when the tree accepted its root row alone.
+    pub path: Vec<u32>,
 }
 
 fn align(n: usize) -> usize {
@@ -310,7 +334,7 @@ fn align(n: usize) -> usize {
 /// The bytes the record can take at most, for buffer sizes: a step of up to
 /// `max_rows` rows of at most `max_slots` sequences, of which `wanted` rows
 /// at most have their logits wanted, with a vocabulary of `vocab` tokens.
-pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32) -> usize {
+pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32, loras: u32) -> usize {
     let (rows, slots) = (max_rows as usize, max_slots as usize);
     let wanted = (wanted as usize).min(rows);
     // A segment and a commit per sequence at worst, a run per wanted row; a
@@ -338,8 +362,12 @@ pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32) -> usiz
         + (BAR_CHANCES + rows) * 4
         + rows * 4
         + rows * 12
+        + rows * 8
+        + rows * 4
+        + slots * 16
         + (rows / 16 + slots) * 12
-        + wanted * SCORES_PER_ROW * 8;
+        + wanted * SCORES_PER_ROW * 8
+        + align(rows * loras as usize * 4);
     bytes.next_multiple_of(256)
 }
 
@@ -371,19 +399,35 @@ pub struct RecordWriter<'a> {
     off_tokens: usize,
     off_pos: usize,
     off_extra: usize,
+    off_tree: usize,
     /// The end of what is written after the row arrays.
     end: usize,
     header: [u32; HEADER_WORDS],
 }
 
 impl<'a> RecordWriter<'a> {
-    /// Starts a record of `n_segs` segments with `n_rows` rows in all.
+    /// Starts a record of `n_segs` segments with `n_rows` rows in all,
+    /// including the tree table.
     pub fn new(buf: &'a mut [u8], step: u64, n_segs: u32, n_rows: u32) -> Result<Self, RecordFull> {
+        Self::new_with_trees(buf, step, n_segs, n_rows, true)
+    }
+
+    /// Starts a record; the tree table is laid out only when `trees` is set,
+    /// and header word 3 names it (0 without one).
+    pub fn new_with_trees(
+        buf: &'a mut [u8],
+        step: u64,
+        n_segs: u32,
+        n_rows: u32,
+        trees: bool,
+    ) -> Result<Self, RecordFull> {
         let off_segs = HEADERS;
         let off_tokens = align(off_segs + n_segs as usize * SEG_BYTES);
         let off_pos = align(off_tokens + n_rows as usize * 4);
         let off_extra = align(off_pos + n_rows as usize * 16);
-        let end = align(off_extra + n_rows as usize * 12);
+        let row_end = align(off_extra + n_rows as usize * 12);
+        let off_tree = if trees { row_end } else { 0 };
+        let end = if trees { align(row_end + n_rows as usize * 8) } else { row_end };
         if end > buf.len() {
             return Err(RecordFull { capacity: buf.len() });
         }
@@ -393,6 +437,9 @@ impl<'a> RecordWriter<'a> {
         header[4] = off_segs as u32;
         header[5] = off_tokens as u32;
         header[6] = off_pos as u32;
+        // The fourth header word (reserved by the layer kernels) names the tree
+        // table, when one is written.
+        header[3] = off_tree as u32;
         header[7] = end as u32;
         header[H_MAGIC] = MAGIC;
         header[H_STEP] = step as u32;
@@ -424,6 +471,7 @@ impl<'a> RecordWriter<'a> {
             off_tokens,
             off_pos,
             off_extra,
+            off_tree,
             end,
             header,
         })
@@ -454,6 +502,40 @@ impl<'a> RecordWriter<'a> {
         self.put(at, &[row0, rows, slot, rows, position, flags, 0, 0])?;
         self.segs_written += 1;
         self.header[H_MAX_SEG_ROWS] = self.header[H_MAX_SEG_ROWS].max(rows);
+        Ok(())
+    }
+
+    /// Marks the segment written last as one draft tree.
+    pub fn tree(&mut self) -> Result<(), RecordFull> {
+        assert!(self.segs_written > 0, "a segment was written");
+        let at = HEADERS + (self.segs_written as usize - 1) * SEG_BYTES + 20;
+        let capacity = self.buf.len();
+        let word = self.buf.get_mut(at..at + 4).ok_or(RecordFull { capacity })?;
+        let flags = u32::from_le_bytes([word[0], word[1], word[2], word[3]]) | FLAG_TREE;
+        word.copy_from_slice(&flags.to_le_bytes());
+        Ok(())
+    }
+
+    /// Writes the tree table rows of a tree segment starting at `first_row`:
+    /// the parent row of every row of the segment and the traversal step word
+    /// of every traversal position (see `tree_steps`).
+    pub fn tree_rows(
+        &mut self,
+        first_row: u32,
+        parents: &[i32],
+        steps: &[u32],
+    ) -> Result<(), RecordFull> {
+        assert_eq!(parents.len(), steps.len(), "a parent and a step per tree row");
+        assert!(self.off_tree != 0, "the record has no tree table");
+        let capacity = self.buf.len();
+        for (i, (&parent, &step)) in parents.iter().zip(steps).enumerate() {
+            let at = self.off_tree + (first_row as usize + i) * 8;
+            let words = [parent as u32, step];
+            let dst = self.buf.get_mut(at..at + 8).ok_or(RecordFull { capacity })?;
+            for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        }
         Ok(())
     }
 
@@ -554,6 +636,26 @@ impl<'a> RecordWriter<'a> {
         self.put(off, &words)?;
         self.header[H_SCORES] = scores.len() as u32;
         self.header[H_OFF_SCORES] = off as u32;
+        self.end = align(off + words.len() * 4);
+        Ok(())
+    }
+
+    /// The per-row LoRA scales: `adapters` values for each of the record's rows, row after
+    /// row, in the order the rows were written.
+    pub fn lora_scales(&mut self, adapters: u32, scales: &[f32]) -> Result<(), RecordFull> {
+        if adapters == 0 {
+            return Ok(());
+        }
+        assert_eq!(
+            scales.len(),
+            self.n_rows as usize * adapters as usize,
+            "one scale per adapter and row"
+        );
+        let off = self.end;
+        let words: Vec<u32> = scales.iter().map(|scale| scale.to_bits()).collect();
+        self.put(off, &words)?;
+        self.header[H_LORA_COUNT] = adapters;
+        self.header[H_OFF_LORA] = off as u32;
         self.end = align(off + words.len() * 4);
         Ok(())
     }
@@ -663,16 +765,47 @@ impl<'a> RecordWriter<'a> {
         let off = self.end;
         let mut longest = 0;
         self.put(off, &[0, commits.len() as u32, 0, 0, KERNEL_HEADER as u32, 0, 0, 0])?;
-        let mut at = off + KERNEL_HEADER;
+        let mut path_at = align(off + KERNEL_HEADER + commits.len() * SEG_BYTES);
+        let mut paths = Vec::new();
         for c in commits {
-            self.put(at, &[c.row0, c.rows, c.slot, c.accepted.min(c.rows), 0, 0, 0, 0])?;
+            assert!(
+                !c.tree
+                    || (c.path.is_empty() && c.accepted <= 1)
+                    || c.path.len() == c.accepted as usize,
+                "a tree commit path has one row per accepted row"
+            );
+            let reserved0 = if c.tree && !c.path.is_empty() {
+                let at = path_at;
+                self.put(path_at, &c.path)?;
+                path_at = align(path_at + c.path.len() * 4);
+                (at - off) as u32
+            } else {
+                0
+            };
+            paths.push(reserved0);
             longest = longest.max(c.rows);
+        }
+        let mut at = off + KERNEL_HEADER;
+        for (c, &reserved0) in commits.iter().zip(&paths) {
+            self.put(
+                at,
+                &[
+                    c.row0,
+                    c.rows,
+                    c.slot,
+                    c.accepted.min(c.rows),
+                    c.position,
+                    FLAG_COMMIT | if c.tree { FLAG_TREE } else { 0 },
+                    reserved0,
+                    0,
+                ],
+            )?;
             at += SEG_BYTES;
         }
         self.header[H_COMMITS] = commits.len() as u32;
         self.header[H_OFF_COMMIT] = off as u32;
         self.header[H_MAX_COMMIT_ROWS] = longest;
-        self.end = align(at);
+        self.end = align(path_at.max(at));
         Ok(())
     }
 
@@ -838,7 +971,9 @@ impl<'a> RecordView<'a> {
         }
         let view = Self { bytes, header };
         let (rows, segs) = (header[0] as usize, header[1] as usize);
+        let tree_end = if header[3] != 0 { header[3] as usize + rows * 8 } else { 0 };
         let ends = [
+            tree_end,
             header[4] as usize + segs * SEG_BYTES,
             header[5] as usize + rows * 4,
             header[6] as usize + rows * 16,
@@ -865,6 +1000,7 @@ impl<'a> RecordView<'a> {
             header[H_OFF_WORTH] as usize + header[H_WORTH] as usize * 4,
             header[H_OFF_IMAGES] as usize + header[H_IMAGES] as usize * 12,
             header[H_OFF_INNER] as usize + header[H_INNER] as usize * 12,
+            header[H_OFF_LORA] as usize + header[H_LORA_COUNT] as usize * rows * 4,
         ];
         if ends.iter().any(|end| *end > bytes.len()) {
             return Err(RecordError::Truncated);
@@ -1116,6 +1252,38 @@ impl<'a> RecordView<'a> {
         self.header[H_OFF_SCORES] as usize
     }
 
+    /// The LoRA section of the record: the byte offset of the per-row scales and the number of
+    /// adapters each row names, or `None` when the record carries none.
+    pub fn lora_section(&self) -> Option<(usize, u32)> {
+        let count = self.header[H_LORA_COUNT];
+        (count > 0).then(|| (self.header[H_OFF_LORA] as usize, count))
+    }
+
+    /// The scale of row `row` for adapter `adapter`.
+    pub fn lora_scale(&self, row: u32, adapter: u32) -> Option<f32> {
+        let (at, count) = self.lora_section()?;
+        if row >= self.rows() || adapter >= count {
+            return None;
+        }
+        let i = at + (row as usize * count as usize + adapter as usize) * 4;
+        Some(f32::from_bits(self.word(i)))
+    }
+
+    /// Which adapters have a non-zero scale on any row of this step. An adapter not named here
+    /// is skipped by the device's low-rank kernels.
+    pub fn lora_active(&self) -> Vec<bool> {
+        let Some((_, count)) = self.lora_section() else { return Vec::new() };
+        let mut active = vec![false; count as usize];
+        for row in 0..self.rows() {
+            for (adapter, slot) in active.iter_mut().enumerate() {
+                if self.lora_scale(row, adapter as u32) != Some(0.0) {
+                    *slot = true;
+                }
+            }
+        }
+        active
+    }
+
     /// `(first row, rows)` of run `i`.
     pub fn run(&self, i: u32) -> (u32, u32) {
         assert!(i < self.runs(), "run {i} of {}", self.runs());
@@ -1134,7 +1302,51 @@ impl<'a> RecordView<'a> {
         assert!(i < self.commits(), "commit {i} of {}", self.commits());
         let at = self.header[H_OFF_COMMIT] as usize + KERNEL_HEADER + i as usize * SEG_BYTES;
         let (segment, accepted) = self.segment_at(at);
-        Commit { row0: segment.row0, rows: segment.n_rows, slot: segment.slot, accepted }
+        let tree = self.word(at + 20) & FLAG_TREE != 0;
+        let reserved0 = self.word(at + 24) as usize;
+        let mut path = Vec::new();
+        if tree && reserved0 != 0 {
+            let base = self.header[H_OFF_COMMIT] as usize + reserved0;
+            for t in 0..accepted as usize {
+                path.push(self.word(base + t * 4));
+            }
+        }
+        Commit {
+            row0: segment.row0,
+            rows: segment.n_rows,
+            slot: segment.slot,
+            accepted,
+            position: self.word(at + 16),
+            tree,
+            path,
+        }
+    }
+
+    /// The parent row of row `i` in a tree segment (`-1` for the root). Rows
+    /// outside tree segments, and every row of a record without a tree table,
+    /// have 0.
+    pub fn tree_parent(&self, i: u32) -> i32 {
+        if self.header[3] == 0 {
+            return 0;
+        }
+        let at = self.header[3] as usize + i as usize * 8;
+        self.word(at) as i32
+    }
+
+    /// The traversal step word of row `i` in a tree segment (0 without a
+    /// tree table).
+    pub fn tree_step(&self, i: u32) -> u32 {
+        if self.header[3] == 0 {
+            return 0;
+        }
+        let at = self.header[3] as usize + i as usize * 8 + 4;
+        self.word(at)
+    }
+
+    /// Whether segment `i` is one draft tree.
+    pub fn tree(&self, i: u32) -> bool {
+        assert!(i < self.segments(), "segment {i} of {}", self.segments());
+        self.word(self.header[4] as usize + i as usize * SEG_BYTES + 20) & FLAG_TREE != 0
     }
 
     /// The commit record, when the step before had draft windows: its byte
@@ -1289,7 +1501,16 @@ mod tests {
         w.segment(5, 0, 1, true).unwrap();
         w.row(Row { slot: 5, position: 0, token: 67, context: 902 }).unwrap();
         w.runs(&[(0, 2), (2, 1)]).unwrap();
-        w.commits(&[Commit { row0: 4, rows: 3, slot: 3, accepted: 2 }]).unwrap();
+        w.commits(&[Commit {
+            row0: 4,
+            rows: 3,
+            slot: 3,
+            accepted: 2,
+            position: 0,
+            tree: false,
+            path: Vec::new(),
+        }])
+        .unwrap();
         w.updates([TableUpdate { slot: 3, first: 1, count: 2 }].into_iter(), [40, 41].into_iter())
             .unwrap();
         let used = w.finish().unwrap();
@@ -1317,9 +1538,83 @@ mod tests {
             Segment { row0: 2, n_rows: 1, slot: 5, pos0: 0, direct: true }
         );
         assert_eq!(record.dims(), StepDims { n_rows: 3, n_segs: 2, max_seg_rows: 2, n_out: 3 });
-        assert_eq!(record.commit(0), Commit { row0: 4, rows: 3, slot: 3, accepted: 2 });
+        assert_eq!(
+            record.commit(0),
+            Commit {
+                row0: 4,
+                rows: 3,
+                slot: 3,
+                accepted: 2,
+                position: 0,
+                tree: false,
+                path: Vec::new()
+            }
+        );
         let (_, dims) = record.commit_record().unwrap();
         assert_eq!((dims.n_segs, dims.max_seg_rows), (1, 3));
+    }
+
+    #[test]
+    fn a_record_without_trees_leaves_the_tree_table_out() {
+        let mut buf = vec![0u8; 512];
+        let mut w = RecordWriter::new_with_trees(&mut buf, 1, 1, 1, false).unwrap();
+        w.segment(2, 7, 1, true).unwrap();
+        w.row(Row { slot: 2, position: 7, token: 5, context: 0 }).unwrap();
+        let used = w.finish().unwrap();
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(record.row(0), Row { slot: 2, position: 7, token: 5, context: 0 });
+        assert_eq!(record.header[3], 0, "the record has no tree table");
+        assert_eq!((record.tree_parent(0), record.tree_step(0)), (0, 0));
+        // The table with it is larger by its rows.
+        let mut with = vec![0u8; 512];
+        let mut w = RecordWriter::new_with_trees(&mut with, 1, 1, 1, true).unwrap();
+        w.segment(2, 7, 1, true).unwrap();
+        w.row(Row { slot: 2, position: 7, token: 5, context: 0 }).unwrap();
+        let larger = w.finish().unwrap();
+        assert!(larger > used, "{larger} against {used}");
+        assert!(RecordView::new(&with[..larger]).unwrap().header[3] != 0);
+    }
+
+    #[test]
+    fn tree_rows_and_commit_paths_read_back_as_written() {
+        let mut buf = vec![0u8; 2048];
+        let mut w = RecordWriter::new(&mut buf, 9, 1, 3).unwrap();
+        w.segment(7, 20, 3, false).unwrap();
+        w.tree().unwrap();
+        let parents = [-1, 0, 1];
+        let steps = [(1u32 << 24), 0, 0];
+        w.tree_rows(0, &parents, &steps).unwrap();
+        for i in 0..3 {
+            w.row(Row { slot: 7, position: 20 + i, token: 10 + i, context: 0 }).unwrap();
+        }
+        w.runs(&[(0, 3)]).unwrap();
+        w.commits(&[Commit {
+            row0: 0,
+            rows: 3,
+            slot: 7,
+            accepted: 2,
+            position: 20,
+            tree: true,
+            path: vec![0, 2],
+        }])
+        .unwrap();
+        let used = w.finish().unwrap();
+        assert_eq!(used % 16, 0);
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert!(record.tree(0));
+        assert!(!record.segment(0).direct);
+        assert_eq!(
+            (record.tree_parent(0), record.tree_parent(1), record.tree_parent(2)),
+            (-1, 0, 1)
+        );
+        assert_eq!(record.tree_step(0), 1 << 24);
+        assert_eq!(record.tree_step(2), 0);
+        let commit = record.commit(0);
+        assert!(commit.tree);
+        assert_eq!(commit.accepted, 2);
+        assert_eq!(commit.path, vec![0, 2]);
+        assert_eq!(commit.row0, 0);
+        assert_eq!(commit.rows, 3);
     }
 
     #[test]
@@ -1415,14 +1710,14 @@ mod tests {
             [word(commit, 32), word(commit, 36), word(commit, 40), word(commit, 44)],
             [4, 3, 3, 2]
         );
-        assert_eq!(word(commit, 52), 0, "a commit segment is not direct");
+        assert_eq!(word(commit, 52), FLAG_COMMIT, "a commit segment is commit, not direct");
     }
 
     #[test]
     fn a_record_that_does_not_fit_is_an_error_and_not_a_panic() {
         let mut buf = vec![0u8; HEADERS + 32 + 16 + 16];
         assert!(RecordWriter::new(&mut buf, 1, 1, 1).is_err());
-        let mut buf = vec![0u8; HEADERS + 32 + 16 + 16 + 16];
+        let mut buf = vec![0u8; HEADERS + 32 + 16 + 16 + 16 + 16];
         let mut w = RecordWriter::new(&mut buf, 1, 1, 1).unwrap();
         w.segment(0, 0, 1, true).unwrap();
         w.row(Row { slot: 0, position: 0, token: 0, context: 0 }).unwrap();
@@ -1442,8 +1737,10 @@ mod tests {
     fn the_buffer_size_covers_a_full_step() {
         // 64 rows of 64 sequences, every row wanted on its own, each sequence
         // with a new page, a commit and a table update: the worst case the
-        // planner can build.
-        let bytes = max_bytes(64, 256, 64, 248_320);
+        // planner can build, with LoRA scales whose section adds alignment
+        // padding after the sections before it.
+        let loras = 2;
+        let bytes = max_bytes(64, 256, 64, 248_320, loras);
         let mut buf = vec![0u8; bytes];
         let mut w = RecordWriter::new(&mut buf, 1, 64, 64).unwrap();
         for i in 0..64 {
@@ -1452,8 +1749,17 @@ mod tests {
         }
         let runs: Vec<(u32, u32)> = (0..64).map(|r| (r, 1)).collect();
         w.runs(&runs).unwrap();
-        let commits: Vec<Commit> =
-            (0..256).map(|s| Commit { row0: 0, rows: 1, slot: s, accepted: 1 }).collect();
+        let commits: Vec<Commit> = (0..256)
+            .map(|s| Commit {
+                row0: 0,
+                rows: 1,
+                slot: s,
+                accepted: 1,
+                position: 0,
+                tree: false,
+                path: Vec::new(),
+            })
+            .collect();
         w.commits(&commits).unwrap();
         w.updates((0..256).map(|slot| TableUpdate { slot, first: 0, count: 1 }), 0..(64 + 2 * 256))
             .unwrap();
@@ -1467,11 +1773,14 @@ mod tests {
             .collect();
         let pages: Vec<PageCopy> =
             (0..64).map(|i| PageCopy { from: i, to: 64 + i, cells: 3 }).collect();
-        w.copies(&states, &pages).unwrap();
-        // Every row an image run of its own.
+        // Every row an image run of its own, then the LoRA scales before the copies as the
+        // conductor writes them: the scales' alignment padding must be counted too.
         let images: Vec<ImageRun> =
             (0..64).map(|row| ImageRun { row, rows: 1, stage: row }).collect();
         w.images(&images).unwrap();
+        let scales = vec![0.25f32; 64 * loras as usize];
+        w.lora_scales(loras, &scales).unwrap();
+        w.copies(&states, &pages).unwrap();
         assert!(w.finish().unwrap() <= bytes);
     }
 
@@ -1632,8 +1941,61 @@ mod tests {
     }
 
     #[test]
+    fn the_lora_scales_of_each_row_read_back_as_written() {
+        let scales = [1.0f32, 0.0, 0.25, -0.5, 2.0, 0.75];
+        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let mut buf = vec![0u8; bytes];
+        let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
+        w.segment(0, 0, 3, true).unwrap();
+        for i in 0..3 {
+            w.row(Row { slot: 0, position: i, token: i, context: 0 }).unwrap();
+        }
+        w.lora_scales(2, &scales).unwrap();
+        w.runs(&[(0, 3)]).unwrap();
+        let used = w.finish().unwrap();
+        assert!(used <= bytes);
+        let record = RecordView::new(&buf[..used]).unwrap();
+        let (at, count) = record.lora_section().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(at % 16, 0, "the scales are aligned");
+        for row in 0..3u32 {
+            for adapter in 0..2u32 {
+                let want = scales[(row * 2 + adapter) as usize];
+                let got = record.lora_scale(row, adapter).unwrap();
+                assert_eq!(got.to_bits(), want.to_bits(), "row {row} adapter {adapter}");
+            }
+        }
+        assert_eq!(record.lora_scale(3, 0), None);
+        assert_eq!(record.lora_scale(0, 2), None);
+        // A record whose scales are cut off is refused.
+        assert_eq!(RecordView::new(&buf[..used - 16]).unwrap_err(), RecordError::Truncated);
+
+        // Without adapters there is no section.
+        let (plain, used) = sample();
+        let view = RecordView::new(&plain[..used]).unwrap();
+        assert_eq!(view.lora_section(), None);
+        assert_eq!(view.lora_scale(0, 0), None);
+    }
+
+    #[test]
+    fn the_active_adapters_are_those_with_a_non_zero_scale_on_a_row() {
+        let scales = [0.0f32, -0.0, 0.0, 0.5, 0.0, 0.0];
+        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let mut buf = vec![0u8; bytes];
+        let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
+        w.segment(0, 0, 3, true).unwrap();
+        for i in 0..3 {
+            w.row(Row { slot: 0, position: i, token: i, context: 0 }).unwrap();
+        }
+        w.lora_scales(2, &scales).unwrap();
+        let used = w.finish().unwrap();
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(record.lora_active(), vec![false, true]);
+    }
+
+    #[test]
     fn a_record_has_room_for_the_freed_pages_it_may_name() {
-        let mut buf = vec![0u8; max_bytes(8, 2, 8, 64)];
+        let mut buf = vec![0u8; max_bytes(8, 2, 8, 64, 0)];
         let mut w = RecordWriter::new(&mut buf, 1, 1, 1).unwrap();
         w.segment(0, 0, 1, true).unwrap();
         w.row(Row { slot: 0, position: 0, token: 0, context: 0 }).unwrap();

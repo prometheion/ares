@@ -407,3 +407,144 @@ extern "C" __global__ void ares_dflash_select(
         __syncthreads();
     }
 }
+
+// One node of the best-first draft tree of a pass.
+struct AresDflashTree {
+    uint32_t token;
+    int32_t parent;   // node index in this window, -1 for a child of the newest token
+    uint32_t depth;   // draft position, 1-based
+    float chance;     // chance of the whole path
+};
+
+#define ARES_DFLASH_TREE_CAP 64
+
+// Appends the children of a node at draft position `depth` after candidate `pred`
+// (the head's logits alone with `weight = 0.6` and temperature `1.5`, at most four
+// children) to the best-first heap. One thread runs the whole kernel for a sequence.
+static __device__ void ares_dflash_tree_children(
+    const float* vals, const float* lattice, uint32_t q, uint32_t k, uint32_t positions,
+    uint32_t depth, uint32_t pred, int parent, float parent_logp,
+    float* h_logp, uint32_t* h_seq, int* h_parent, uint32_t* h_depth,
+    uint32_t* h_token, uint32_t* h_pred, uint32_t* heap, uint32_t* seq) {
+    if (depth >= positions) return;
+    const uint32_t at = q * positions + depth;
+    const uint32_t stride = k + k * k;
+    const float* row = lattice + uint64_t(at) * stride;
+    const float* scores = row + k;
+    const float* unary = vals + uint64_t(at) * k;
+    float logits[32];
+    float best = -FLT_MAX;
+    for (uint32_t c = 0; c < k; ++c) {
+        const float u = unary[c];
+        const float s = u + 0.6f * (scores[uint64_t(pred) * k + c] - u);
+        logits[c] = s / 1.5f;
+        best = fmaxf(best, logits[c]);
+    }
+    float sum = 0.0f;
+    for (uint32_t c = 0; c < k; ++c) sum += __expf(logits[c] - best);
+    if (isnan(best) || isnan(sum)) return;
+    sum = fmaxf(sum, FLT_MIN);
+    bool used[32];
+    for (uint32_t c = 0; c < k; ++c) used[c] = false;
+    const uint32_t branch = min(k, 4u);
+    for (uint32_t r = 0; r < branch; ++r) {
+        int pick = -1;
+        float pbest = -1.0f;
+        for (uint32_t c = 0; c < k; ++c) {
+            if (used[c]) continue;
+            const float p = __expf(logits[c] - best) / sum;
+            if (p > pbest) { pbest = p; pick = (int)c; }
+        }
+        if (pick < 0 || pbest <= 0.0f) break;
+        used[pick] = true;
+        if (*heap >= ARES_DFLASH_TREE_CAP) break;
+        const uint32_t idx = *heap;
+        h_logp[idx] = parent_logp + logf(pbest);
+        h_seq[idx] = (*seq)++;
+        h_parent[idx] = parent;
+        h_depth[idx] = depth + 1;
+        h_token[idx] = (uint32_t)row[pick];
+        h_pred[idx] = (uint32_t)pick;
+        *heap += 1;
+        // Sift up (max-heap by logp, ties by lower sequence number).
+        uint32_t i = idx;
+        while (i > 0) {
+            const uint32_t up = (i - 1) >> 1;
+            const bool better = h_logp[i] > h_logp[up] ||
+                (h_logp[i] == h_logp[up] && h_seq[i] < h_seq[up]);
+            if (!better) break;
+            {
+                float t = h_logp[i]; h_logp[i] = h_logp[up]; h_logp[up] = t;
+                uint32_t s = h_seq[i]; h_seq[i] = h_seq[up]; h_seq[up] = s;
+                int ti = h_parent[i]; h_parent[i] = h_parent[up]; h_parent[up] = ti;
+                uint32_t td = h_depth[i]; h_depth[i] = h_depth[up]; h_depth[up] = td;
+                uint32_t tt = h_token[i]; h_token[i] = h_token[up]; h_token[up] = tt;
+                uint32_t tp = h_pred[i]; h_pred[i] = h_pred[up]; h_pred[up] = tp;
+            }
+            i = up;
+        }
+    }
+}
+
+// Fills the best-first draft tree of each sequence of a pass from the lattice the
+// selector kept: per place one `AresDflashTree` per node, the nodes in best-first
+// order (a parent's index is below every child's). A window that runs out of
+// candidates has nodes with parent -2 after its last node. Grid (sequences).
+extern "C" __global__ void ares_dflash_tree(
+    const float* vals, const float* lattice, const AresDflashSelect* seqs,
+    uint32_t k, uint32_t positions, AresDflashTree* out) {
+    if (threadIdx.x != 0) return;
+    const uint32_t q = blockIdx.x;
+    const AresDflashSelect seq = seqs[q];
+    float h_logp[ARES_DFLASH_TREE_CAP];
+    uint32_t h_seq[ARES_DFLASH_TREE_CAP];
+    int h_parent[ARES_DFLASH_TREE_CAP];
+    uint32_t h_depth[ARES_DFLASH_TREE_CAP];
+    uint32_t h_token[ARES_DFLASH_TREE_CAP];
+    uint32_t h_pred[ARES_DFLASH_TREE_CAP];
+    uint32_t heap = 0, order = 0;
+    ares_dflash_tree_children(vals, lattice, q, k, positions, 0, 0, -1, 0.0f,
+                              h_logp, h_seq, h_parent, h_depth, h_token, h_pred, &heap, &order);
+    uint32_t made = 0;
+    while (heap > 0 && made < seq.wanted) {
+        // Pop the root of the heap.
+        const float logp = h_logp[0];
+        const uint32_t parent = h_parent[0];
+        const uint32_t depth = h_depth[0];
+        const uint32_t token = h_token[0];
+        const uint32_t pred = h_pred[0];
+        --heap;
+        if (heap > 0) {
+            h_logp[0] = h_logp[heap]; h_seq[0] = h_seq[heap]; h_parent[0] = h_parent[heap];
+            h_depth[0] = h_depth[heap]; h_token[0] = h_token[heap]; h_pred[0] = h_pred[heap];
+            uint32_t i = 0;
+            for (;;) {
+                const uint32_t l = 2 * i + 1, r = l + 1;
+                uint32_t top = i;
+                if (l < heap && (h_logp[l] > h_logp[top] ||
+                    (h_logp[l] == h_logp[top] && h_seq[l] < h_seq[top]))) top = l;
+                if (r < heap && (h_logp[r] > h_logp[top] ||
+                    (h_logp[r] == h_logp[top] && h_seq[r] < h_seq[top]))) top = r;
+                if (top == i) break;
+                float tl = h_logp[i]; h_logp[i] = h_logp[top]; h_logp[top] = tl;
+                uint32_t ts = h_seq[i]; h_seq[i] = h_seq[top]; h_seq[top] = ts;
+                int tp = h_parent[i]; h_parent[i] = h_parent[top]; h_parent[top] = tp;
+                uint32_t td = h_depth[i]; h_depth[i] = h_depth[top]; h_depth[top] = td;
+                uint32_t tt = h_token[i]; h_token[i] = h_token[top]; h_token[top] = tt;
+                uint32_t tq = h_pred[i]; h_pred[i] = h_pred[top]; h_pred[top] = tq;
+                i = top;
+            }
+        }
+        const AresDflashTree node = {
+            token, (int32_t)parent, depth, fminf(expf(logp), 1.0f)};
+        out[seq.place + made] = node;
+        const int node_index = (int32_t)made;
+        ++made;
+        ares_dflash_tree_children(vals, lattice, q, k, positions, depth, pred, node_index, logp,
+                                  h_logp, h_seq, h_parent, h_depth, h_token, h_pred, &heap, &order);
+    }
+    for (uint32_t j = made; j < seq.wanted; ++j) {
+        AresDflashTree empty = {0u, -2, 0u, 0.0f};
+        out[seq.place + j] = empty;
+    }
+}

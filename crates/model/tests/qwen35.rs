@@ -256,7 +256,7 @@ fn values_that_do_not_describe_a_model_are_refused() {
     ];
     for (spec, what) in cases {
         let mut synth = Synth::new(Spec::default());
-        synth.spec = spec;
+        synth.shape = spec;
         let mut b = synth.metadata(None);
         for t in &synth.tensors {
             b = b.tensor_f32(&t.name, &t.dims, &t.values);
@@ -323,12 +323,12 @@ fn a_missing_tensor_is_named() {
 #[test]
 fn a_tensor_the_architecture_has_no_use_for_is_named() {
     let mut synth = Synth::new(Spec::default());
-    synth.tensors.push(common::Tensor {
-        name: "blk.0.attn_q.weight".into(),
-        dims: vec![64, 64],
-        values: vec![0.0; 64 * 64],
-        ty: GgmlType::F32,
-    });
+    synth.tensors.push(common::Tensor::new(
+        "blk.0.attn_q.weight".into(),
+        vec![64, 64],
+        GgmlType::F32,
+        vec![0.0; 64 * 64],
+    ));
     let e = load_error(&synth.builder());
     assert!(
         matches!(&e, Error::File(FileError::UnexpectedTensor { name, .. }) if name == "blk.0.attn_q.weight"),
@@ -390,7 +390,7 @@ fn every_block_matches_an_independent_implementation() {
 
 #[test]
 fn a_model_with_the_other_head_layout_matches_too() {
-    // One value head per key head (the 0.8B), one query head per key/value head, tied embeddings.
+    // One value head per key head (a small qwen35 shape), one query head per key/value head, tied embeddings.
     let spec = Spec {
         v_heads: 2,
         n_head: 2,
@@ -413,6 +413,48 @@ fn a_model_with_the_other_head_layout_matches_too() {
             assert!(max_relative(window.hidden_row(block, last), &hidden[last]) < 2e-5);
         }
     });
+}
+
+/// The independent implementation against the reference at the served widths
+/// (head 256, rope 64 / [11, 11, 10, 0], state 128, `Q4_K` matrices) and
+/// without the printable head's bias. The device tests run the same shape
+/// against the reference; this holds the reference itself to a literal CPU
+/// implementation of the architecture.
+#[test]
+fn the_served_dimensions_match_the_independent_implementation() {
+    let synth = Synth::new(Spec { printable_output: false, ..Spec::served() });
+    let dir = TempDir::new("served-reference");
+    let path = dir.file("served.gguf", &synth.bytes());
+    let gguf = Gguf::open(&path).unwrap();
+    // The independent implementation reads the generator's values; the file
+    // decodes to the same values, `Q4_K` blocks included.
+    for tensor in &synth.tensors {
+        let info = gguf.tensor(&tensor.name).unwrap();
+        let mut decoded = vec![0.0f32; tensor.values.len()];
+        ares_quant::dequantize(info.ty, gguf.data(info), &mut decoded).unwrap();
+        assert_eq!(decoded, tensor.values, "{} decodes to what the generator holds", tensor.name);
+    }
+    let prompt = common::synthetic_prompt(8, synth.shape.n_vocab, 3);
+    let expected = naive(&synth, &prompt);
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let mut state = SequenceState::new(&c);
+    let window = reference.forward(&mut state, &prompt, LogitRows::All).unwrap();
+    let mut worst = 0.0f64;
+    for (block, hidden) in expected.hidden.iter().enumerate().take(c.n_layer) {
+        for (row, want) in hidden.iter().enumerate().take(prompt.len()) {
+            let err = max_relative(window.hidden_row(block, row), want);
+            worst = worst.max(err);
+            assert!(err < 2e-5, "served block {block} row {row}: relative error {err:e}");
+        }
+    }
+    for (row, want) in expected.logits.iter().enumerate().take(prompt.len()) {
+        let err = max_relative(window.logits_of(row).unwrap(), want);
+        worst = worst.max(err);
+        assert!(err < 2e-5, "served logits of row {row}: relative error {err:e}");
+    }
+    eprintln!("served: worst relative difference to the independent implementation {worst:e}");
 }
 
 /// The same weights and prompt were run by llama.cpp-native (f8f346786) on the

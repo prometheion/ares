@@ -11,6 +11,7 @@
 // `cluster`, `cluster + 8`, ... The row's power of two needs its largest magnitude before any
 // value is written, so the heads are computed twice, the second time to be written: the same
 // `precise` arithmetic (`gated_item`) gives the same values, those the int8 form keeps.
+// When `f32_out` is not zero, y is also written there in f32 (it may be `o`).
 layout(local_size_x = 256) in;
 
 layout(push_constant, std430) uniform Push {
@@ -23,6 +24,7 @@ layout(push_constant, std430) uniform Push {
     uint w;
     float eps;
     uint gate_kind;
+    uint64_t f32_out;
 } pc;
 
 shared float peak[8];
@@ -69,6 +71,9 @@ void main() {
             const uint c = lane + 32 * k;
             if (c < chunks) {
                 f16_act_store(pc.out_, first + uint64_t(h) * pc.w + 4 * c, y[k], down);
+                if (pc.f32_out != 0) {
+                    LVec4(pc.f32_out).v[uint(first / 4 + uint64_t(h) * chunks + c)] = y[k];
+                }
             }
         }
     }

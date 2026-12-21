@@ -19,26 +19,78 @@
 //! a sequence uses is tried by changing one sequence's drafter at a time and
 //! keeping the change when the rate of the step rises, since drafters that run
 //! on the devices share a chain.
-
-// A tree of drafts would be chosen the same way: a row's chance is the product
-// of the chances along the path from the newest token to it, the rows are
-// ranked by that, and the step takes the first `m`. A chain is the tree whose
-// every row has the row before it for its parent; what changes is that an
-// offer then names a parent for each of its rows, and that the rows taken
-// must include the parent of every row taken (which ranking by path chance
-// gives, since a child is never likelier than its parent).
+//!
+//! A tree of drafts is chosen the same way. A row's chance is the product of
+//! the chances along the path from the newest token to it ([`Offer::parents`]),
+//! the rows of every offer are in best-first order, and the step takes the
+//! first `m` of them. A chain is the tree whose every row has the row before
+//! it for its parent; an offer names its parents when it is a tree, and the
+//! rows taken include the parent of every row taken because a child is never
+//! likelier than its parent and the offers are ordered with parents first.
 
 use crate::timing::Load;
 
-/// What one drafter offers one sequence: the chance that each of its drafts,
-/// in order, is accepted given that the ones before it were.
+/// What one drafter offers one sequence: a chain, or a tree ranked best first
+/// (see [`Offer::parents`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Offer<'a> {
     /// The drafter, as the caller numbers them. A drafter that costs nothing
     /// to ask (the n-gram drafter) has a chain that costs nothing, see
     /// [`Prices::chain`].
     pub drafter: usize,
+    /// A chain: the chance that each draft, in order, is accepted given that
+    /// the ones before it were. A tree (`parents` is `Some`): the chance that
+    /// the path from the newest token to each node is accepted, in
+    /// non-increasing order.
     pub chances: &'a [f64],
+    /// A chain when `None`. A tree when `Some`: per row the row's parent in
+    /// this offer, `-1` for a child of the newest token, in the same order as
+    /// `chances`, with every parent before its children.
+    pub parents: Option<&'a [i32]>,
+}
+
+impl<'a> Offer<'a> {
+    /// An offer that is a chain: `chances` are the chances of its drafts in
+    /// order, each given that the ones before it were.
+    pub fn chain(drafter: usize, chances: &'a [f64]) -> Self {
+        Self { drafter, chances, parents: None }
+    }
+
+    /// An offer that is a tree, its rows in best-first order: `chances` are
+    /// the chances of the nodes' paths, `parents` their parents. Every node
+    /// costs one row.
+    pub fn tree(drafter: usize, chances: &'a [f64], parents: &'a [i32]) -> Self {
+        debug_assert_eq!(chances.len(), parents.len(), "every tree row has a parent");
+        debug_assert!(
+            parents.iter().enumerate().all(|(i, &p)| p == -1 || (p >= 0 && (p as usize) < i)),
+            "every tree node's parent comes before it"
+        );
+        debug_assert!(chances.windows(2).all(|w| w[0] >= w[1]), "tree rows are offered best first");
+        Self { drafter, chances, parents: Some(parents) }
+    }
+
+    /// The chances of the first `len` rows, in order: the path chance of every
+    /// row taken. For a tree the rows are its first `len` nodes; for a chain
+    /// they are the reach after each draft.
+    fn reaches(&self, len: usize) -> impl Iterator<Item = f64> + '_ {
+        let len = len.min(self.chances.len());
+        let mut reach = 1.0;
+        (0..len).map(move |row| {
+            let chance = finite_chance(self.chances[row]);
+            match self.parents {
+                Some(_) => chance,
+                None => {
+                    reach *= chance;
+                    reach
+                }
+            }
+        })
+    }
+}
+
+/// A chance clamped to [0, 1]; a value that is not a number is no chance.
+fn finite_chance(chance: f64) -> f64 {
+    if chance.is_nan() { 0.0 } else { chance.clamp(0.0, 1.0) }
 }
 
 /// A generating sequence in the step.
@@ -156,15 +208,13 @@ fn score(
     let mut cells = 0u64;
     let mut longest: Vec<u32> = Vec::new();
     for ((wish, drafter), &len) in wishes.iter().zip(assigned).zip(drafts) {
-        cells += wish.reads * (1 + u64::from(len));
-        rows += len;
+        let cost =
+            drafter.and_then(|d| wish.offers.iter().find(|o| o.drafter == d)).map_or(len, |_| len);
+        cells += wish.reads * (1 + u64::from(cost));
+        rows += cost;
         let Some(drafter) = drafter.filter(|_| len > 0) else { continue };
         let Some(offer) = wish.offers.iter().find(|o| o.drafter == drafter) else { continue };
-        let mut reach = 1.0;
-        for p in offer.chances.iter().take(len as usize) {
-            reach *= p.clamp(0.0, 1.0);
-            tokens += reach;
-        }
+        tokens += offer.reaches(len as usize).sum::<f64>();
         if longest.len() <= drafter {
             longest.resize(drafter + 1, 0);
         }
@@ -195,9 +245,18 @@ fn refine(wishes: &[Wish<'_>], prices: &Prices<'_>, best: &mut Tried) {
             let Some(offer) = wishes[i].offers.iter().find(|o| o.drafter == drafter) else {
                 continue;
             };
+            let cost_of = |drafts: &[u32]| -> u32 {
+                (0..wishes.len())
+                    .map(|j| if best.assigned[j].is_some() { drafts[j] } else { 0 })
+                    .sum()
+            };
             for len in [best.drafts[i].saturating_sub(1), best.drafts[i] + 1] {
-                let used: u32 = best.drafts.iter().sum::<u32>() - best.drafts[i] + len;
-                if len == best.drafts[i] || len as usize > offer.chances.len() || used > spare {
+                if len == best.drafts[i] || len as usize > offer.chances.len() {
+                    continue;
+                }
+                let used = cost_of(&best.drafts) - best.drafts[i] + len;
+                let _ = offer;
+                if used > spare {
                     continue;
                 }
                 let before = best.drafts[i];
@@ -228,16 +287,7 @@ fn refine(wishes: &[Wish<'_>], prices: &Prices<'_>, best: &mut Tried) {
 fn unpriced(wishes: &[Wish<'_>], spare_rows: u32) -> Vec<Choice> {
     let mut picks: Vec<(usize, &Offer<'_>)> = Vec::new();
     for (i, wish) in wishes.iter().enumerate() {
-        let promise = |o: &Offer<'_>| {
-            let mut reach = 1.0;
-            o.chances
-                .iter()
-                .map(|p| {
-                    reach *= p.clamp(0.0, 1.0);
-                    reach
-                })
-                .sum::<f64>()
-        };
+        let promise = |o: &Offer<'_>| o.reaches(o.chances.len()).sum::<f64>();
         if let Some(best) = wish.offers.iter().max_by(|a, b| promise(a).total_cmp(&promise(b))) {
             picks.push((i, best));
         }
@@ -247,7 +297,21 @@ fn unpriced(wishes: &[Wish<'_>], spare_rows: u32) -> Vec<Choice> {
         .collect();
     let rows = ranked(wishes, &assigned);
     let mut out = vec![NONE; wishes.len()];
-    for (_, i, _) in rows.into_iter().take(spare_rows as usize) {
+    let mut used = 0u32;
+    let mut blocked = vec![false; wishes.len()];
+    for (_, i, _) in rows {
+        if blocked[i] {
+            continue;
+        }
+        if assigned[i].and_then(|d| wishes[i].offers.iter().find(|o| o.drafter == d)).is_none() {
+            continue;
+        }
+        let delta = 1;
+        if used + delta > spare_rows {
+            blocked[i] = true;
+            continue;
+        }
+        used += delta;
         out[i].drafts += 1;
         out[i].drafter = assigned[i];
     }
@@ -262,7 +326,9 @@ struct Tried {
 }
 
 /// The rows of the windows of the sequences that draft, likeliest first:
-/// `(chance the row and every row before it is accepted, sequence, position)`.
+/// `(chance the row and every row before it is accepted, sequence, row of the
+/// offer)`. A tree's offer rows are already in best-first order, and a tie
+/// keeps the earlier offer row, so a row's parent is picked before it.
 fn ranked(wishes: &[Wish<'_>], assigned: &[Option<usize>]) -> Vec<(f64, usize, usize)> {
     let mut rows = Vec::new();
     for (i, wish) in wishes.iter().enumerate() {
@@ -270,11 +336,9 @@ fn ranked(wishes: &[Wish<'_>], assigned: &[Option<usize>]) -> Vec<(f64, usize, u
         else {
             continue;
         };
-        let mut reach = 1.0;
-        for (position, p) in offer.chances.iter().enumerate() {
-            reach *= p.clamp(0.0, 1.0);
-            rows.push((reach, i, position));
-        }
+        rows.extend(
+            offer.reaches(offer.chances.len()).enumerate().map(|(row, reach)| (reach, i, row)),
+        );
     }
     rows.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
     rows
@@ -287,10 +351,12 @@ fn evaluate(wishes: &[Wish<'_>], prices: &Prices<'_>, assigned: &[Option<usize>]
     let drafters = assigned.iter().flatten().max().map_or(0, |d| d + 1);
     let mut longest = vec![0u32; drafters];
     let mut drafts = vec![0u32; n];
+    let mut costs = vec![0u32; n];
+    let mut blocked = vec![false; n];
     let mut cells: u64 = wishes.iter().map(|w| w.reads).sum();
     let mut tokens = n as f64;
-    let rate_of = |taken: usize, cells: u64, tokens: f64, longest: &[u32]| {
-        let load = Load { rows: (n + taken) as u32, cells };
+    let rate_of = |extra: u32, cells: u64, tokens: f64, longest: &[u32]| {
+        let load = Load { rows: n as u32 + extra, cells };
         let step = (prices.step)(load).unwrap_or(f64::INFINITY);
         let chains: f64 = longest
             .iter()
@@ -301,23 +367,36 @@ fn evaluate(wishes: &[Wish<'_>], prices: &Prices<'_>, assigned: &[Option<usize>]
         let ms = step + chains;
         if ms > 0.0 { tokens / ms } else { f64::INFINITY }
     };
-    let mut best = (rate_of(0, cells, tokens, &longest), 0usize);
-    for (taken, (reach, i, _)) in rows.iter().take(prices.spare_rows as usize).enumerate() {
-        drafts[*i] += 1;
-        cells += wishes[*i].reads;
+    let mut best = (rate_of(0, cells, tokens, &longest), drafts.clone());
+    let mut used = 0u32;
+    for (reach, i, _) in &rows {
+        let i = *i;
+        if blocked[i] {
+            continue;
+        }
+        let _ = assigned[i]
+            .and_then(|d| wishes[i].offers.iter().find(|o| o.drafter == d))
+            .expect("a ranked row belongs to a drafting sequence");
+        let after = drafts[i] + 1;
+        let delta = after.saturating_sub(costs[i]);
+        if used + delta > prices.spare_rows {
+            blocked[i] = true;
+            continue;
+        }
+        used += delta;
+        drafts[i] += 1;
+        costs[i] = after;
+        cells += wishes[i].reads * u64::from(delta);
         tokens += reach;
-        let d = assigned[*i].expect("a ranked row belongs to a drafting sequence");
-        longest[d] = longest[d].max(drafts[*i]);
-        let rate = rate_of(taken + 1, cells, tokens, &longest);
+        let d = assigned[i].expect("a ranked row belongs to a drafting sequence");
+        longest[d] = longest[d].max(drafts[i]);
+        let rate = rate_of(used, cells, tokens, &longest);
         if rate > best.0 * (1.0 + EPSILON) {
-            best = (rate, taken + 1);
+            best = (rate, drafts.clone());
         }
     }
     // The counts at the best number of rows.
-    drafts.iter_mut().for_each(|d| *d = 0);
-    for (_, i, _) in rows.iter().take(best.1) {
-        drafts[*i] += 1;
-    }
+    let drafts = best.1;
     // A sequence that drafts nothing has no drafter.
     let assigned =
         assigned.iter().zip(&drafts).map(|(a, d)| if *d > 0 { *a } else { None }).collect();
@@ -349,7 +428,7 @@ mod tests {
         // 25 ms for the weights, 0.15 ms a row, 6 ms for a second launch.
         let price = step(25.0, 0.15, 6.0);
         let sure = [0.97; 16];
-        let offers = [Offer { drafter: NGRAM, chances: &sure }];
+        let offers = [Offer { drafter: NGRAM, chances: &sure, parents: None }];
         let wishes = [Wish { reads: 1000, offers: &offers }];
         let prices = Prices { step: &price, chain: &free, spare_rows: 15 };
         let pick = choose(&wishes, &prices);
@@ -363,7 +442,7 @@ mod tests {
         let dear = step(25.0, 1.1, 6.0);
         let prices = Prices { step: &dear, chain: &free, spare_rows: 15 };
         let half = [0.55; 16];
-        let offers = [Offer { drafter: NGRAM, chances: &half }];
+        let offers = [Offer { drafter: NGRAM, chances: &half, parents: None }];
         let wishes = [Wish { reads: 1000, offers: &offers }];
         assert_eq!(choose(&wishes, &prices)[0].drafts, 4);
 
@@ -372,7 +451,7 @@ mod tests {
         let cliff = step(25.0, 0.15, 14.0);
         let prices = Prices { step: &cliff, chain: &free, spare_rows: 15 };
         let strong = [0.92; 16];
-        let offers = [Offer { drafter: NGRAM, chances: &strong }];
+        let offers = [Offer { drafter: NGRAM, chances: &strong, parents: None }];
         let wishes = [Wish { reads: 1000, offers: &offers }];
         assert_eq!(choose(&wishes, &prices)[0].drafts, 7);
     }
@@ -381,7 +460,7 @@ mod tests {
     fn drafts_that_do_not_pay_are_not_made() {
         let price = step(25.0, 1.1, 0.0);
         let poor = [0.05, 0.02];
-        let offers = [Offer { drafter: CHAIN, chances: &poor }];
+        let offers = [Offer { drafter: CHAIN, chances: &poor, parents: None }];
         let wishes = [Wish { reads: 100, offers: &offers }];
         let chain = |_: usize, links: u32| 1.5 * f64::from(links);
         let prices = Prices { step: &price, chain: &chain, spare_rows: 7 };
@@ -397,8 +476,8 @@ mod tests {
         let chain = |_: usize, links: u32| 2.5 * f64::from(links);
         let strong = [0.9, 0.9, 0.9];
         let faint = [0.08];
-        let a = [Offer { drafter: CHAIN, chances: &strong }];
-        let b = [Offer { drafter: CHAIN, chances: &faint }];
+        let a = [Offer { drafter: CHAIN, chances: &strong, parents: None }];
+        let b = [Offer { drafter: CHAIN, chances: &faint, parents: None }];
         let prices = Prices { step: &price, chain: &chain, spare_rows: 30 };
         let alone = choose(&[Wish { reads: 100, offers: &b }], &prices);
         assert_eq!(alone, [NONE]);
@@ -414,9 +493,11 @@ mod tests {
         let chain = |d: usize, links: u32| if d == CHAIN { f64::from(links) } else { 0.0 };
         let copy = [0.95; 8];
         let guess = [0.55, 0.4, 0.3];
-        let a =
-            [Offer { drafter: NGRAM, chances: &copy }, Offer { drafter: CHAIN, chances: &guess }];
-        let b = [Offer { drafter: CHAIN, chances: &guess }];
+        let a = [
+            Offer { drafter: NGRAM, chances: &copy, parents: None },
+            Offer { drafter: CHAIN, chances: &guess, parents: None },
+        ];
+        let b = [Offer { drafter: CHAIN, chances: &guess, parents: None }];
         let wishes = [Wish { reads: 100, offers: &a }, Wish { reads: 100, offers: &b }];
         let prices = Prices { step: &price, chain: &chain, spare_rows: 12 };
         let pick = choose(&wishes, &prices);
@@ -429,8 +510,8 @@ mod tests {
         let price = step(25.0, 0.1, 0.0);
         let strong = [0.9, 0.9, 0.9, 0.9];
         let weak = [0.6, 0.6, 0.6, 0.6];
-        let a = [Offer { drafter: NGRAM, chances: &weak }];
-        let b = [Offer { drafter: NGRAM, chances: &strong }];
+        let a = [Offer { drafter: NGRAM, chances: &weak, parents: None }];
+        let b = [Offer { drafter: NGRAM, chances: &strong, parents: None }];
         let wishes = [Wish { reads: 10, offers: &a }, Wish { reads: 10, offers: &b }];
         let prices = Prices { step: &price, chain: &free, spare_rows: 5 };
         let pick = choose(&wishes, &prices);
@@ -446,7 +527,10 @@ mod tests {
         let none = |_: Load| None;
         let a = [0.9, 0.9, 0.9];
         let b = [0.2, 0.2];
-        let offers = [Offer { drafter: CHAIN, chances: &b }, Offer { drafter: NGRAM, chances: &a }];
+        let offers = [
+            Offer { drafter: CHAIN, chances: &b, parents: None },
+            Offer { drafter: NGRAM, chances: &a, parents: None },
+        ];
         let wishes = [Wish { reads: 10, offers: &offers }];
         let prices = Prices { step: &none, chain: &free, spare_rows: 10 };
         assert_eq!(choose(&wishes, &prices), [Choice { drafter: Some(NGRAM), drafts: 3 }]);
@@ -459,7 +543,7 @@ mod tests {
         let price = step(25.0, 0.5, 0.0);
         let chain = |_: usize, links: u32| 1.5 * f64::from(links);
         let chances = [0.8, 0.5];
-        let offers = [Offer { drafter: CHAIN, chances: &chances }];
+        let offers = [Offer { drafter: CHAIN, chances: &chances, parents: None }];
         let wishes = [Wish { reads: 0, offers: &offers }];
         let prices = Prices { step: &price, chain: &chain, spare_rows: 7 };
         // Two drafts: 1 + 0.8 + 0.4 tokens in 26.5 ms of step and 3 of chain.
@@ -488,11 +572,7 @@ mod tests {
             rows += pick.drafts;
             if let Some(d) = pick.drafter {
                 let offer = wish.offers.iter().find(|o| o.drafter == d).unwrap();
-                let mut reach = 1.0;
-                for p in &offer.chances[..pick.drafts as usize] {
-                    reach *= p;
-                    tokens += reach;
-                }
+                tokens += offer.reaches(pick.drafts as usize).sum::<f64>();
                 longest[d] = longest[d].max(pick.drafts);
             }
         }
@@ -524,8 +604,8 @@ mod tests {
             let offers: Vec<[Offer<'_>; 2]> = (0..2)
                 .map(|i| {
                     [
-                        Offer { drafter: 0, chances: &chances[i] },
-                        Offer { drafter: 1 + i % 2, chances: &chances[2 + i] },
+                        Offer { drafter: 0, chances: &chances[i], parents: None },
+                        Offer { drafter: 1 + i % 2, chances: &chances[2 + i], parents: None },
                     ]
                 })
                 .collect();
@@ -560,5 +640,60 @@ mod tests {
         }
         eprintln!("RES {worse} of {cases} choices were not the best, the worst at {least:.3}");
         assert!(worse * 20 <= cases, "{worse} of {cases} choices were not the best");
+    }
+
+    #[test]
+    fn a_tree_offer_ranks_nodes_by_their_path_chance_and_keeps_parents() {
+        // Root's two children: A 0.6, B 0.3. A's child A1 has path chance
+        // 0.6 * 0.6 = 0.36, likelier than B but only with A before it.
+        let chances = [0.6, 0.36, 0.3];
+        let parents = [-1, 0, -1];
+        let offers = [Offer::tree(CHAIN, &chances, &parents)];
+        let wishes = [Wish { reads: 100, offers: &offers }];
+        let price = step(25.0, 0.1, 0.0);
+        let prices = Prices { step: &price, chain: &free, spare_rows: 2 };
+        let pick = choose(&wishes, &prices);
+        assert_eq!(pick, [Choice { drafter: Some(CHAIN), drafts: 2 }]);
+        // The two nodes taken are A and A1: their path chances are added whole,
+        // not multiplied as a chain's conditional chances would be.
+        assert!((rate(&wishes, &prices, &pick) - (1.0 + 0.6 + 0.36) / 25.3).abs() < 1e-12);
+        let prices = Prices { spare_rows: 3, ..prices };
+        assert_eq!(choose(&wishes, &prices)[0].drafts, 3);
+    }
+
+    #[test]
+    fn a_tree_node_and_a_chain_row_compete_by_their_path_chance_across_sequences() {
+        let tree_chances = [0.5, 0.45];
+        let tree_parents = [-1, 0];
+        let chain_chances = [0.48, 0.1];
+        let a = [Offer::tree(CHAIN, &tree_chances, &tree_parents)];
+        let b = [Offer::chain(NGRAM, &chain_chances)];
+        let wishes = [Wish { reads: 100, offers: &a }, Wish { reads: 100, offers: &b }];
+        let price = step(25.0, 0.1, 0.0);
+        let prices = Prices { step: &price, chain: &free, spare_rows: 2 };
+        let pick = choose(&wishes, &prices);
+        // 0.5 (tree root), 0.48 (chain head), then 0.45 (tree child).
+        assert_eq!((pick[0].drafts, pick[1].drafts), (1, 1), "{pick:?}");
+        let prices = Prices { spare_rows: 3, ..prices };
+        let pick = choose(&wishes, &prices);
+        assert_eq!((pick[0].drafts, pick[1].drafts), (2, 1), "{pick:?}");
+    }
+
+    #[test]
+    fn an_equal_chance_child_is_never_taken_before_its_parent() {
+        // Every node has path chance 0.5; the first two rows of the step are
+        // the parent and its child, and the child cannot be taken without
+        // the parent even on a tie.
+        let chances = [0.5, 0.5];
+        let parents = [-1, 0];
+        let other = [0.5];
+        let a = [Offer::tree(CHAIN, &chances, &parents)];
+        let b = [Offer::chain(CHAIN, &other)];
+        let wishes = [Wish { reads: 10, offers: &a }, Wish { reads: 10, offers: &b }];
+        let price = step(25.0, 0.1, 0.0);
+        let prices = Prices { step: &price, chain: &free, spare_rows: 2 };
+        let pick = choose(&wishes, &prices);
+        assert_eq!(pick[0].drafts, 2, "the closed prefix of the tree is taken: {pick:?}");
+        assert_eq!(pick[1], NONE);
     }
 }

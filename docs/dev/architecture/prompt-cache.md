@@ -265,7 +265,13 @@ It covers everything besides the tokens that changes the stored bytes:
   recurrent state's format;
 - how products round (exact products, a test tool, are another store);
 - the page size, and which heads of every block each device holds (bytes are stored per
-  device, so another split or other shares are another store).
+  device, so another split or other shares are another store);
+- the LoRA configuration a request applies, when the model was loaded with adapters: each
+  adapter's file fingerprint and the scale of every adapter (`ares_runtime::lora::lora_key`,
+  where `0.0` and `-0.0` are the same scale), which extends the chain's root, so different
+  adapters or scales never share cached pages or checkpoints. A first page whose parent is a
+  LoRA configuration's chain root is a start like the model's root when it comes back from RAM
+  or the drive.
 
 Page names start from the fingerprint, not the model's id, so a renamed model keeps its store.
 State of another fingerprint is never read; it counts against the size limit and goes first.

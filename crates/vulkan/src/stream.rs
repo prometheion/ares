@@ -122,7 +122,7 @@ use std::sync::{Arc, Mutex, Weak};
 use ash::vk;
 
 use crate::device::{Counts, Device, lock};
-use crate::error::{Check, Error, Result};
+use crate::error::{Check, CheckLost, Error, Result};
 use crate::memory::{DevicePtr, StagingBuffer};
 use crate::module::{Args, Function};
 use crate::profile::{self, Label, Stamp, WorkProfile};
@@ -1474,7 +1474,7 @@ impl Event {
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                 )
             }
-            .check("vkGetQueryPoolResults")?;
+            .check_lost(&self.device, "vkGetQueryPoolResults")?;
             Ok(ticks[0])
         };
         let (end, begin) = (read(end_pool)?, read(start_pool)?);
