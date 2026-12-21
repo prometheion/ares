@@ -469,8 +469,23 @@ embedding table and no head (those are the model's).
 
 **Attention inside the block** follows the file (`dflash.attention.causal`, SGLang's `is_causal`):
 Inco AI's drafters let every row see every row of the block; RadixArk's drafter of Qwen4-35B-A3B is
-causal (SGLang runs it as a decoder layer). The reference and the kernel (`ares_dflash_attend`) take
-the flag; a row's window of the block is the first `r + 1` rows or all of them.
+causal (SGLang runs it as a decoder layer). The reference and the kernel (`ares_dflash_attend_part`)
+take the flag; a row's window of the block is the first `r + 1` rows or all of them.
+
+**Attention over the ring, split over its cells.** A block of one sequence, one K/V head and one
+chunk of 256 ring cells is one thread block (`ares_dflash_attend_part`; the grid has one more chunk
+for the block's own rows, in f32): the chunk's keys and values go through shared memory once, 32 cells
+a tile, for every query that reads the head (the heads per K/V head times the rows of the block, at
+most 64: 32 on the 27B, 64 on Muse Glimmer and the 35B), and each warp keeps an online softmax for
+its queries. A chunk leaves the maximum score, the sum and the 128 weighted values of each query;
+`ares_dflash_attend_merge` combines them in the order of the chunks, a warp per query, so the bits do
+not depend on the launch. The kernel before it was a block per head and row walking the ring a cell at a
+time, which read every K/V cell once per query head and filled 32 blocks of a 46-multiprocessor card.
+The partials are scratch (`dflash_attend_scratch_bytes`: 132 floats per
+query and chunk, 9 chunks). `the_split_attention_is_the_attention` (`crates/cuda/tests/dflash.rs`)
+holds the pair to a host attention in f64 to 1e-5 (measured 1.1e-6) over a ring that has wrapped,
+a window clipped by the sequence's first position and by the window's, blocks of 8 and 16 rows, 1, 2
+and 4 query heads per K/V head, with and without the causal block.
 
 **Files from SGLang.** A drafter published only for SGLang (`DFlash2DraftModel`, safetensors) is
 converted by `tools/dflash-gguf.py`. Its target layers are written one higher than the config names

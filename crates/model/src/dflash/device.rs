@@ -35,9 +35,10 @@
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{Kernels, MAX_BATCH, WeightRange};
 use ares_gpu::{
-    ActivationForm, Cuda, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K,
-    DevicePtr, DflashSelect, DflashSeq, Gpu, GpuDevice, LayoutSummary, Precision, PrefillPath,
-    Ring, Selector, WeightLayout, dflash_top_scratch_bytes,
+    ActivationForm, Cuda, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK,
+    DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr, DflashSelect, DflashSeq, Gpu, GpuDevice,
+    LayoutSummary, Precision, PrefillPath, Ring, Selector, WeightLayout,
+    dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 use ares_gpu::{
     DeviceBuffer as _, DflashKernels as _, Event as _, Kernels as _, PinnedBuffer as _, Stream as _,
@@ -131,6 +132,8 @@ struct Scratch {
     vals: u64,
     /// The candidates of the chunks of the top's first stage.
     top: u64,
+    /// The partial results of the attention's chunks.
+    attend: u64,
     gate: u64,
     lattice: u64,
     drafts: u64,
@@ -320,6 +323,12 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.cols = take(drafted * k * 4);
     s.vals = take(drafted * k * 4);
     s.top = take(dflash_top_scratch_bytes(drafted as u32, setup.head_rows, k as u32));
+    s.attend = take(dflash_attend_scratch_bytes(
+        setup.max_slots,
+        c.n_head as u32,
+        c.block as u32,
+        c.window as u32,
+    ));
     s.gate = take(drafted * c.selector_rank as u64 * 4);
     s.lattice = take(drafted * (k + k * k) * 4);
     s.drafts = take(drafted * 4);
@@ -410,13 +419,17 @@ impl<B: Gpu> Drafter<B> {
             || c.block as u32 > DFLASH_MAX_BLOCK
             || c.top_k as u32 > DFLASH_MAX_TOP_K
             || c.selector_rank as u32 > DFLASH_MAX_RANK
+            || c.n_head_kv == 0
+            || !c.n_head.is_multiple_of(c.n_head_kv)
+            || (c.n_head / c.n_head_kv * c.block) as u32 > DFLASH_ATTEND_QUERIES
         {
             return Err(invalid(format!(
-                "a DFlash drafter with heads of {}, blocks of {}, {} candidates and a selector of \
-                 rank {}: the kernels take heads of {DFLASH_HEAD_DIM}, blocks up to \
-                 {DFLASH_MAX_BLOCK}, up to {DFLASH_MAX_TOP_K} candidates and a rank up to \
-                 {DFLASH_MAX_RANK}",
-                c.head_dim, c.block, c.top_k, c.selector_rank
+                "a DFlash drafter with heads of {}, blocks of {}, {} heads over {} K/V heads, {} \
+                 candidates and a selector of rank {}: the kernels take heads of \
+                 {DFLASH_HEAD_DIM}, blocks up to {DFLASH_MAX_BLOCK}, up to \
+                 {DFLASH_ATTEND_QUERIES} queries (heads per K/V head times the block) for each \
+                 K/V head, up to {DFLASH_MAX_TOP_K} candidates and a rank up to {DFLASH_MAX_RANK}",
+                c.head_dim, c.block, c.n_head, c.n_head_kv, c.top_k, c.selector_rank
             )));
         }
         if mask_row.len() != c.n_embd {
@@ -1338,6 +1351,7 @@ impl<B: Gpu> Drafter<B> {
                 &ring,
                 o,
                 self.rec(self.pass_seqs),
+                self.at(s.attend),
                 l as u32,
                 c.window as u32,
                 b,

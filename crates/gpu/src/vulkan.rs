@@ -2859,6 +2859,7 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
         _: &crate::Ring,
         _: DevicePtr,
         _: DevicePtr,
+        _: DevicePtr,
         _: u32,
         _: u32,
         _: u32,

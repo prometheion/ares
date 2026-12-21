@@ -1722,6 +1722,7 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         ring: &ares_cuda::Ring,
         out: DevicePtr,
         seqs: DevicePtr,
+        scratch: DevicePtr,
         layer: u32,
         window: u32,
         block: u32,
@@ -1733,8 +1734,8 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         // SAFETY: as above.
         Ok(unsafe {
             ares_cuda::DflashKernels::attend(
-                self, stream, q, k, v, ring, out, seqs, layer, window, block, causal, heads,
-                kv_heads, sequences,
+                self, stream, q, k, v, ring, out, seqs, scratch, layer, window, block, causal,
+                heads, kv_heads, sequences,
             )
         }?)
     }

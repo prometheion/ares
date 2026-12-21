@@ -9,9 +9,11 @@
 //   rotary turn of its pairs (i, i + head_dim / 2) by the row's position;
 // - ares_dflash_ring_write: the keys and values of rows into the ring of
 //   their sequence, in f16, at the cell of their position;
-// - ares_dflash_attend: each row of a block over the ring's cells of the last
-//   `window` positions before it and over the rows of the block (every row,
-//   or with `causal` the rows up to its own);
+// - ares_dflash_attend_part and ares_dflash_attend_merge: each row of a block
+//   over the ring's cells of the last `window` positions before it and over
+//   the rows of the block (every row, or with `causal` the rows up to its
+//   own), in two stages (the partial result of each chunk of 256 cells, then
+//   the chunks' combined);
 // - ares_dflash_swiglu: silu(gate) * up;
 // - ares_dflash_top_part and ares_dflash_top_merge: the best k columns of each
 //   row of logits, in two stages (the best k of each chunk of 2048 columns, then
@@ -137,102 +139,294 @@ struct AresDflashSeq {
     uint32_t unused;
 };
 
-// Attention of the rows of each block. Row r of sequence q (rows q * block +
-// r of `qv`, `kb`, `vb`) at position P = position + r, head h, reads the ring
-// cells of positions [max(from, P - window + 1), position) and the keys and
-// values of the rows of its block (every row; with `causal` rows 0 to r),
-// head h / (heads / kv_heads); out = softmax(q k * scale) v. Head size 128.
-// Grid (sequences, heads), one warp per row of the block (block * 32
-// threads).
-extern "C" __global__ void ares_dflash_attend(const float* qv, const float* kb, const float* vb,
-                                              const __half* ring, float* out,
-                                              const AresDflashSeq* seqs, uint32_t layer,
-                                              uint32_t layers, uint32_t cells, uint32_t window,
-                                              uint32_t block, uint32_t heads, uint32_t kv_heads,
-                                              uint32_t causal, float scale) {
-    constexpr uint32_t DIM = 128;
-    constexpr uint32_t PER = DIM / ARES_DFLASH_WARP;
-    __shared__ float qs[16][DIM];
-    const uint32_t q = blockIdx.x, h = blockIdx.y;
-    const uint32_t r = threadIdx.x / ARES_DFLASH_WARP, lane = threadIdx.x % ARES_DFLASH_WARP;
-    if (r >= block) return;
-    const AresDflashSeq seq = seqs[q];
-    const uint32_t kh = h / (heads / kv_heads);
-    const uint32_t kv = kv_heads * DIM;
-    const uint64_t row = uint64_t(q) * block + r;
-    const float* qrow = qv + row * heads * DIM + h * DIM;
-    for (uint32_t i = lane; i < DIM; i += ARES_DFLASH_WARP) qs[r][i] = qrow[i] * scale;
-    __syncwarp();
-    const int64_t at = int64_t(seq.position) + r;
-    int64_t lo = at - int64_t(window) + 1;
+// Attention of the rows of each block, split over the ring's cells in two kernels. Row r of
+// sequence q (rows q * block + r of `qv`, `kb`, `vb`) at position P = position + r, head h, reads
+// the ring cells of positions [max(from, P - window + 1), position) and the keys and values of
+// the rows of its block (every row; with `causal` rows 0 to r), head h / (heads / kv_heads);
+// out = softmax(q k * scale) v. Head size 128.
+//
+// `ares_dflash_attend_part`: grid (sequences, kv_heads, chunks), 8 warps. A block takes one chunk
+// of 256 ring cells of one K/V head (the last chunk of the grid is the block's own rows, in f32)
+// and every query that reads that head: the `heads / kv_heads` heads of each row of the block, at
+// most 64. The chunk's K and V go through shared memory once, 32 cells at a time, and each warp
+// scores its queries over them (a lane a cell), keeping an online softmax per query. What it
+// leaves is a partial result per (sequence, head, row, chunk): the chunk's maximum score, its sum
+// of exp(score - maximum) and its 128 values of the weighted V, in `ARES_DFLASH_ATT_PART` floats.
+// `ares_dflash_attend_merge`: one warp per (sequence, head, row) combines its partials in the order
+// of the chunks: the same bits whatever the launch.
+//
+// A chunk past the position of the block holds no cell and leaves nothing (the merge counts the
+// chunks that hold some by the same rule); a row that attends no cell of a chunk (the chunk lies
+// before its window) leaves a maximum of -FLT_MAX, which weighs nothing.
+#define ARES_DFLASH_ATT_DIM 128
+// Ring cells of one block of the first kernel (`DFLASH_ATTEND_CHUNK` in src/dflash.rs).
+#define ARES_DFLASH_ATT_CHUNK 256
+// Cells a tile holds in shared memory: a lane a cell.
+#define ARES_DFLASH_ATT_TILE 32
+#define ARES_DFLASH_ATT_WARPS 8
+// Queries a warp keeps: 8 warps of 8, the 64 queries of a block (`DFLASH_ATTEND_QUERIES`).
+#define ARES_DFLASH_ATT_QPW 8
+// Halves between the rows of the K tile in shared memory: a row's 256 bytes and 16 more, so the
+// 8 lanes of a 16-byte load (a quarter of the warp) read 8 different groups of banks.
+#define ARES_DFLASH_ATT_KSTRIDE 136
+// Floats of a partial result: the maximum, the sum, two unused, then the 128 values.
+#define ARES_DFLASH_ATT_PART 132
+
+// The first position that row `r` of the block attends in the ring.
+static __device__ __forceinline__ int64_t ares_dflash_att_lo(const AresDflashSeq& seq,
+                                                             uint32_t window, uint32_t r) {
+    int64_t lo = int64_t(seq.position) + int64_t(r) - int64_t(window) + 1;
     if (lo < int64_t(seq.from)) lo = seq.from;
     if (lo < 0) lo = 0;
-    const int64_t hi = seq.position;
-    const __half* keys = ring + ((uint64_t(seq.slot) * layers + layer) * 2) * cells * kv;
-    const __half* values = keys + uint64_t(cells) * kv;
-    float m = -FLT_MAX, sum = 0.0f;
-    float acc[PER];
+    return lo;
+}
+
+// A group of up to 32 scores (a lane each, `valid` where the cell is attended) into a query's
+// running softmax: its maximum `m`, this lane's share of the sum `ls`, and the 4 values `acc`
+// this lane holds. Returns the lane's weight (0 where not attended), which the caller applies to
+// the values of the cells.
+static __device__ __forceinline__ float ares_dflash_att_step(float s, bool valid, float& m,
+                                                             float& ls, float* acc) {
+    const float mn = fmaxf(m, ares_dflash_warp_max(valid ? s : -FLT_MAX));
+    const float p = valid ? __expf(s - mn) : 0.0f;
+    const float fix = __expf(m - mn);
+    ls = ls * fix + p;
 #pragma unroll
-    for (uint32_t e = 0; e < PER; ++e) acc[e] = 0.0f;
-    // The ring's cells, 32 at a time: lane l scores cell `first + l`.
-    for (int64_t first = lo; first < hi; first += ARES_DFLASH_WARP) {
-        const int64_t mine = first + lane;
-        float s = -FLT_MAX;
-        if (mine < hi) {
-            const __half* kr = keys + uint64_t(mine % cells) * kv + kh * DIM;
-            float dot = 0.0f;
+    for (uint32_t e = 0; e < 4; ++e) acc[e] *= fix;
+    m = mn;
+    return p;
+}
+
+extern "C" __global__ void __launch_bounds__(ARES_DFLASH_ATT_WARPS * 32)
+ares_dflash_attend_part(const float* qv, const float* kb, const float* vb, const __half* ring,
+                        float* part, const AresDflashSeq* seqs, uint32_t layer, uint32_t layers,
+                        uint32_t cells, uint32_t window, uint32_t block, uint32_t heads,
+                        uint32_t kv_heads, uint32_t causal, float scale) {
+    constexpr uint32_t DIM = ARES_DFLASH_ATT_DIM;
+    constexpr uint32_t QPW = ARES_DFLASH_ATT_QPW;
+    constexpr uint32_t TILE = ARES_DFLASH_ATT_TILE;
+    constexpr uint32_t KSTRIDE = ARES_DFLASH_ATT_KSTRIDE;
+    // Each thread brings 16-byte pieces of the K and the V rows of a tile: TILE * 16 of each.
+    constexpr uint32_t PIECES = TILE * (DIM / 8) / (ARES_DFLASH_ATT_WARPS * 32);
+    extern __shared__ __align__(16) unsigned char attend_smem[];
+    const uint32_t q = blockIdx.x, kh = blockIdx.y, chunk = blockIdx.z, chunks = gridDim.z;
+    const bool tail = chunk + 1 == chunks;
+    const AresDflashSeq seq = seqs[q];
+    const int64_t hi = seq.position;
+    const int64_t start = ares_dflash_att_lo(seq, window, 0) + int64_t(chunk) * ARES_DFLASH_ATT_CHUNK;
+    if (!tail && start >= hi) return;
+    const int64_t end = hi < start + ARES_DFLASH_ATT_CHUNK ? hi : start + ARES_DFLASH_ATT_CHUNK;
+    const uint32_t group = heads / kv_heads;
+    const uint32_t nq = group * block;
+    const uint32_t kv = kv_heads * DIM;
+    const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    float* qs = reinterpret_cast<float*>(attend_smem);
+    __half* ks = reinterpret_cast<__half*>(attend_smem + size_t(nq) * DIM * sizeof(float));
+    __half* vs = ks + TILE * KSTRIDE;
+    // The queries, scaled; query qi is row qi / group, head kh * group + qi % group.
+    for (uint32_t idx = tid; idx < nq * (DIM / 4); idx += blockDim.x) {
+        const uint32_t qi = idx / (DIM / 4), piece = idx % (DIM / 4);
+        const uint32_t r = qi / group, h = kh * group + qi % group;
+        float4 v = *reinterpret_cast<const float4*>(
+            qv + (uint64_t(q) * block + r) * heads * DIM + uint64_t(h) * DIM + piece * 4);
+        v.x *= scale;
+        v.y *= scale;
+        v.z *= scale;
+        v.w *= scale;
+        reinterpret_cast<float4*>(qs)[idx] = v;
+    }
+    // This warp's queries: qi = warp + 8 j for j < nqw.
+    const uint32_t nqw = warp < nq ? (nq - warp + 7) / 8 : 0;
+    int64_t lor[QPW];
+    float m[QPW], ls[QPW], acc[QPW][4];
+#pragma unroll
+    for (uint32_t j = 0; j < QPW; ++j) {
+        lor[j] = j < nqw ? ares_dflash_att_lo(seq, window, (warp + 8 * j) / group) : 0;
+        m[j] = -FLT_MAX;
+        ls[j] = 0.0f;
+#pragma unroll
+        for (uint32_t e = 0; e < 4; ++e) acc[j][e] = 0.0f;
+    }
+    if (!tail) {
+        const __half* keys = ring + ((uint64_t(seq.slot) * layers + layer) * 2) * cells * kv;
+        const __half* values = keys + uint64_t(cells) * kv;
+        uint4 kreg[PIECES], vreg[PIECES];
+        // The tile at `first`: piece u of this thread is 16 bytes of cell n = idx / 16.
+#define ARES_DFLASH_ATT_FETCH(first)                                                            \
+    _Pragma("unroll") for (uint32_t u = 0; u < PIECES; ++u) {                                  \
+        const uint32_t idx = tid + u * (ARES_DFLASH_ATT_WARPS * 32);                           \
+        const int64_t at = (first) + idx / (DIM / 8);                                          \
+        kreg[u] = make_uint4(0, 0, 0, 0);                                                      \
+        vreg[u] = make_uint4(0, 0, 0, 0);                                                      \
+        if (at < end) {                                                                        \
+            const uint64_t from = uint64_t(at % cells) * kv + kh * DIM + (idx % (DIM / 8)) * 8; \
+            kreg[u] = *reinterpret_cast<const uint4*>(keys + from);                            \
+            vreg[u] = *reinterpret_cast<const uint4*>(values + from);                          \
+        }                                                                                      \
+    }
+        ARES_DFLASH_ATT_FETCH(start)
+        for (int64_t first = start; first < end; first += TILE) {
+            __syncthreads();
+#pragma unroll
+            for (uint32_t u = 0; u < PIECES; ++u) {
+                const uint32_t idx = tid + u * (ARES_DFLASH_ATT_WARPS * 32);
+                const uint32_t n = idx / (DIM / 8), piece = idx % (DIM / 8);
+                *reinterpret_cast<uint4*>(ks + n * KSTRIDE + piece * 8) = kreg[u];
+                *reinterpret_cast<uint4*>(vs + n * DIM + piece * 8) = vreg[u];
+            }
+            __syncthreads();
+            if (first + TILE < end) {
+                ARES_DFLASH_ATT_FETCH(first + TILE)
+            }
+            const int64_t at = first + lane;
+            float s[QPW];
+#pragma unroll
+            for (uint32_t j = 0; j < QPW; ++j) s[j] = 0.0f;
+            const __half* kr = ks + lane * KSTRIDE;
             for (uint32_t i = 0; i < DIM; i += 8) {
                 const uint4 raw = *reinterpret_cast<const uint4*>(kr + i);
-                const __half2* p = reinterpret_cast<const __half2*>(&raw);
+                const __half2* hp = reinterpret_cast<const __half2*>(&raw);
+                float kf[8];
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e) {
-                    const float2 f = __half22float2(p[e]);
-                    dot += f.x * qs[r][i + 2 * e] + f.y * qs[r][i + 2 * e + 1];
+                    const float2 f = __half22float2(hp[e]);
+                    kf[2 * e] = f.x;
+                    kf[2 * e + 1] = f.y;
+                }
+#pragma unroll
+                for (uint32_t j = 0; j < QPW; ++j) {
+                    if (j < nqw) {
+                        const float4* qq = reinterpret_cast<const float4*>(qs + (warp + 8 * j) * DIM + i);
+                        const float4 a = qq[0], b = qq[1];
+                        s[j] += kf[0] * a.x + kf[1] * a.y + kf[2] * a.z + kf[3] * a.w +
+                                kf[4] * b.x + kf[5] * b.y + kf[6] * b.z + kf[7] * b.w;
+                    }
                 }
             }
-            s = dot;
-        }
-        const float mn = fmaxf(m, ares_dflash_warp_max(s));
-        const float p = mine < hi ? __expf(s - mn) : 0.0f;
-        const float fix = __expf(m - mn);
-        sum = sum * fix + ares_dflash_warp_sum(p);
+            float pr[QPW];
 #pragma unroll
-        for (uint32_t e = 0; e < PER; ++e) acc[e] *= fix;
-        m = mn;
-        const int64_t count = hi - first < ARES_DFLASH_WARP ? hi - first : ARES_DFLASH_WARP;
-        for (int64_t j = 0; j < count; ++j) {
-            const float wj = __shfl_sync(0xffffffffu, p, uint32_t(j));
-            const __half* vr = values + uint64_t((first + j) % cells) * kv + kh * DIM + lane * PER;
+            for (uint32_t j = 0; j < QPW; ++j) {
+                pr[j] = 0.0f;
+                if (j < nqw)
+                    pr[j] = ares_dflash_att_step(s[j], at < end && at >= lor[j], m[j], ls[j],
+                                                 acc[j]);
+            }
+            const int64_t count = end - first < TILE ? end - first : TILE;
+            for (int64_t c = 0; c < count; ++c) {
+                const uint2 raw = *reinterpret_cast<const uint2*>(vs + c * DIM + lane * 4);
+                const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
 #pragma unroll
-            for (uint32_t e = 0; e < PER; ++e) acc[e] += wj * __half2float(vr[e]);
+                for (uint32_t j = 0; j < QPW; ++j) {
+                    if (j < nqw) {
+                        const float w = __shfl_sync(0xffffffffu, pr[j], uint32_t(c));
+                        acc[j][0] += w * v01.x;
+                        acc[j][1] += w * v01.y;
+                        acc[j][2] += w * v23.x;
+                        acc[j][3] += w * v23.y;
+                    }
+                }
+            }
         }
-    }
-    // The rows of the block: all of them, or with `causal` those up to r.
-    {
-        const uint32_t seen = causal ? r + 1 : block;
-        float s = -FLT_MAX;
-        if (lane < seen) {
+#undef ARES_DFLASH_ATT_FETCH
+    } else {
+        // The rows of the block: a lane a key row (the first `block` lanes), values in f32.
+        __syncthreads();
+        float s[QPW];
+#pragma unroll
+        for (uint32_t j = 0; j < QPW; ++j) s[j] = 0.0f;
+        if (lane < block) {
             const float* kr = kb + (uint64_t(q) * block + lane) * kv + kh * DIM;
-            float dot = 0.0f;
-            for (uint32_t i = 0; i < DIM; ++i) dot += kr[i] * qs[r][i];
-            s = dot;
+            for (uint32_t i = 0; i < DIM; i += 4) {
+                const float4 kf = *reinterpret_cast<const float4*>(kr + i);
+#pragma unroll
+                for (uint32_t j = 0; j < QPW; ++j) {
+                    if (j < nqw) {
+                        const float4 a =
+                            *reinterpret_cast<const float4*>(qs + (warp + 8 * j) * DIM + i);
+                        s[j] += kf.x * a.x + kf.y * a.y + kf.z * a.z + kf.w * a.w;
+                    }
+                }
+            }
         }
-        const float mn = fmaxf(m, ares_dflash_warp_max(s));
-        const float p = lane < seen ? __expf(s - mn) : 0.0f;
-        const float fix = __expf(m - mn);
-        sum = sum * fix + ares_dflash_warp_sum(p);
+        float pr[QPW];
 #pragma unroll
-        for (uint32_t e = 0; e < PER; ++e) acc[e] *= fix;
-        for (uint32_t j = 0; j < seen; ++j) {
-            const float wj = __shfl_sync(0xffffffffu, p, j);
-            const float* vr = vb + (uint64_t(q) * block + j) * kv + kh * DIM + lane * PER;
+        for (uint32_t j = 0; j < QPW; ++j) {
+            pr[j] = 0.0f;
+            if (j < nqw) {
+                const uint32_t seen = causal ? (warp + 8 * j) / group + 1 : block;
+                pr[j] = ares_dflash_att_step(s[j], lane < seen, m[j], ls[j], acc[j]);
+            }
+        }
+        for (uint32_t c = 0; c < block; ++c) {
+            const float4 v = *reinterpret_cast<const float4*>(
+                vb + (uint64_t(q) * block + c) * kv + kh * DIM + lane * 4);
 #pragma unroll
-            for (uint32_t e = 0; e < PER; ++e) acc[e] += wj * vr[e];
+            for (uint32_t j = 0; j < QPW; ++j) {
+                if (j < nqw) {
+                    const float w = __shfl_sync(0xffffffffu, pr[j], c);
+                    acc[j][0] += w * v.x;
+                    acc[j][1] += w * v.y;
+                    acc[j][2] += w * v.z;
+                    acc[j][3] += w * v.w;
+                }
+            }
         }
     }
-    float* o = out + row * heads * DIM + h * DIM + lane * PER;
 #pragma unroll
-    for (uint32_t e = 0; e < PER; ++e) o[e] = acc[e] / sum;
+    for (uint32_t j = 0; j < QPW; ++j) {
+        if (j < nqw) {
+            const uint32_t qi = warp + 8 * j;
+            const uint32_t r = qi / group, h = kh * group + qi % group;
+            const float sum = ares_dflash_warp_sum(ls[j]);
+            float* dst =
+                part + ((((uint64_t(q) * heads + h) * block + r) * chunks) + chunk) * ARES_DFLASH_ATT_PART;
+            if (lane == 0) {
+                dst[0] = m[j];
+                dst[1] = sum;
+            }
+            *reinterpret_cast<float4*>(dst + 4 + lane * 4) =
+                make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+        }
+    }
+}
+
+// The partials of each (sequence, head, row) into its output row: grid (sequences * heads * block),
+// one warp, a lane 4 of the 128 values. The chunks that hold ring cells in the order of the ring
+// (counted by the rule of the first kernel), then the block's own.
+extern "C" __global__ void ares_dflash_attend_merge(const float* part, float* out,
+                                                    const AresDflashSeq* seqs, uint32_t window,
+                                                    uint32_t block, uint32_t heads,
+                                                    uint32_t chunks) {
+    constexpr uint32_t DIM = ARES_DFLASH_ATT_DIM;
+    const uint32_t b = blockIdx.x, lane = threadIdx.x;
+    const uint32_t r = b % block, h = (b / block) % heads, q = b / (block * heads);
+    const AresDflashSeq seq = seqs[q];
+    const int64_t lo = ares_dflash_att_lo(seq, window, 0), hi = seq.position;
+    uint32_t ring = hi > lo ? uint32_t((hi - lo + ARES_DFLASH_ATT_CHUNK - 1) / ARES_DFLASH_ATT_CHUNK)
+                            : 0;
+    if (ring > chunks - 1) ring = chunks - 1;
+    const float* base = part + ((uint64_t(q) * heads + h) * block + r) * chunks * ARES_DFLASH_ATT_PART;
+    float top = -FLT_MAX;
+    for (uint32_t c = 0; c <= ring; ++c) {
+        const uint32_t at = c < ring ? c : chunks - 1;
+        top = fmaxf(top, base[at * ARES_DFLASH_ATT_PART]);
+    }
+    float sum = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t c = 0; c <= ring; ++c) {
+        const float* p = base + (c < ring ? c : chunks - 1) * ARES_DFLASH_ATT_PART;
+        const float w = __expf(p[0] - top);
+        sum += w * p[1];
+        const float4 v = *reinterpret_cast<const float4*>(p + 4 + lane * 4);
+        acc.x += w * v.x;
+        acc.y += w * v.y;
+        acc.z += w * v.z;
+        acc.w += w * v.w;
+    }
+    const float inv = 1.0f / sum;
+    *reinterpret_cast<float4*>(out + ((uint64_t(q) * block + r) * heads + h) * DIM + lane * 4) =
+        make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
 }
 
 // out[i] = silu(gate[i]) * up[i]. Grid ceil(n / 256), 256 threads.

@@ -18,8 +18,18 @@ const THREADS: u32 = 256;
 
 /// The head size the attention takes.
 pub const DFLASH_HEAD_DIM: u32 = 128;
-/// The longest block the attention takes (a warp per row).
+/// The longest block the attention takes.
 pub const DFLASH_MAX_BLOCK: u32 = 16;
+/// The most queries of one K/V head the attention takes: the heads it serves times the rows of the
+/// block (`ARES_DFLASH_ATT_WARPS * ARES_DFLASH_ATT_QPW` in the kernel).
+pub const DFLASH_ATTEND_QUERIES: u32 = 64;
+/// The ring cells of one block of the attention's first stage (`ARES_DFLASH_ATT_CHUNK`).
+pub const DFLASH_ATTEND_CHUNK: u32 = 256;
+/// The floats of the attention's partial result of one query and chunk (`ARES_DFLASH_ATT_PART`).
+const ATTEND_PART_FLOATS: u64 = 132;
+/// The shared memory of a block of the attention's first stage, besides its queries: a tile of 32
+/// cells of K (rows padded to 136 halves) and V.
+const ATTEND_TILE_BYTES: u32 = 32 * 136 * 2 + 32 * 128 * 2;
 /// The most candidates per position and the largest rank of the selector.
 pub const DFLASH_MAX_TOP_K: u32 = 16;
 pub const DFLASH_MAX_RANK: u32 = 256;
@@ -34,6 +44,23 @@ const TOP_MAX_CHUNKS: u32 = 384;
 /// `k`: the candidates of every chunk, a column and a value each.
 pub fn dflash_top_scratch_bytes(rows: u32, n: u32, k: u32) -> u64 {
     u64::from(rows) * u64::from(n.div_ceil(DFLASH_TOP_CHUNK)) * u64::from(k) * 8
+}
+
+/// The chunks of the attention's first stage over a ring window of `window` cells: those of the
+/// ring's cells, and one for the block's own rows.
+fn attend_chunks(window: u32) -> u32 {
+    window.div_ceil(DFLASH_ATTEND_CHUNK) + 1
+}
+
+/// The scratch bytes [`DflashKernels::attend`] needs for `sequences` blocks of `block` rows of
+/// `heads` heads over a window of `window` cells: the partial result of every query and chunk.
+pub fn dflash_attend_scratch_bytes(sequences: u32, heads: u32, block: u32, window: u32) -> u64 {
+    u64::from(sequences)
+        * u64::from(heads)
+        * u64::from(block)
+        * u64::from(attend_chunks(window))
+        * ATTEND_PART_FLOATS
+        * 4
 }
 
 /// One sequence of a pass, as [`DflashKernels::attend`] reads it: its slot,
@@ -143,7 +170,8 @@ pub struct DflashKernels {
     conv: Function,
     head_norm_rope: Function,
     ring_write: Function,
-    attend: Function,
+    attend_part: Function,
+    attend_merge: Function,
     swiglu: Function,
     top_part: Function,
     top_merge: Function,
@@ -158,12 +186,16 @@ fn blocks(values: u32) -> u32 {
 impl DflashKernels {
     pub fn load(device: &Device) -> Result<Self> {
         let module = Module::load(device, IMAGE)?;
+        let attend_part = module.function("ares_dflash_attend_part")?;
+        // The queries of a block go to shared memory with a tile: past the 48 KiB of a launch.
+        attend_part.allow_dynamic_shared(DFLASH_ATTEND_QUERIES * 128 * 4 + ATTEND_TILE_BYTES)?;
         Ok(Self {
             tap: module.function("ares_dflash_tap")?,
             conv: module.function("ares_dflash_conv")?,
             head_norm_rope: module.function("ares_dflash_head_norm_rope")?,
             ring_write: module.function("ares_dflash_ring_write")?,
-            attend: module.function("ares_dflash_attend")?,
+            attend_part,
+            attend_merge: module.function("ares_dflash_attend_merge")?,
             swiglu: module.function("ares_dflash_swiglu")?,
             top_part: module.function("ares_dflash_top_part")?,
             top_merge: module.function("ares_dflash_top_merge")?,
@@ -329,6 +361,11 @@ impl DflashKernels {
     /// A row attends every row of its block, or with `causal` the rows up to
     /// its own.
     ///
+    /// Two launches: a block per K/V head and chunk of 256 ring cells (and one for the block's
+    /// rows) reads its cells once for all the queries of the head and leaves a partial result per
+    /// query in `scratch`, which the second launch combines in the order of the chunks
+    /// ([`dflash_attend_scratch_bytes`] bytes).
+    ///
     /// # Safety
     ///
     /// Every buffer holds what is named above, on the stream's device.
@@ -342,6 +379,7 @@ impl DflashKernels {
         ring: &Ring,
         out: DevicePtr,
         seqs: DevicePtr,
+        scratch: DevicePtr,
         layer: u32,
         window: u32,
         block: u32,
@@ -350,22 +388,37 @@ impl DflashKernels {
         kv_heads: u32,
         sequences: u32,
     ) -> Result<()> {
-        if ring.kv != kv_heads * DFLASH_HEAD_DIM || block > DFLASH_MAX_BLOCK || block > 32 {
+        if kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || ring.kv != kv_heads * DFLASH_HEAD_DIM
+            || block == 0
+            || block > DFLASH_MAX_BLOCK
+            || window == 0
+            || heads / kv_heads * block > DFLASH_ATTEND_QUERIES
+        {
             return Err(invalid(
                 "dflash attention",
-                format!("{kv_heads} K/V heads in rows of {}, blocks of {block}", ring.kv),
+                format!(
+                    "{heads} heads over {kv_heads} K/V heads in rows of {}, blocks of {block}, \
+                     a window of {window}: the kernel takes blocks of 1 to {DFLASH_MAX_BLOCK} \
+                     rows and at most {DFLASH_ATTEND_QUERIES} queries per K/V head",
+                    ring.kv
+                ),
             ));
         }
         if sequences == 0 {
             return Ok(());
         }
         let scale = 1.0 / (DFLASH_HEAD_DIM as f32).sqrt();
+        let chunks = attend_chunks(window);
+        let queries = heads / kv_heads * block;
+        let shared = queries * DFLASH_HEAD_DIM * 4 + ATTEND_TILE_BYTES;
         let args = Args::new()
             .ptr(q)
             .ptr(k)
             .ptr(v)
             .ptr(ring.ptr)
-            .ptr(out)
+            .ptr(scratch)
             .ptr(seqs)
             .u32(layer)
             .u32(ring.layers)
@@ -377,7 +430,27 @@ impl DflashKernels {
             .u32(causal.into())
             .f32(scale);
         // SAFETY: as documented.
-        unsafe { self.attend.launch(stream, [sequences, heads, 1], [block * 32, 1, 1], 0, args) }
+        unsafe {
+            self.attend_part.launch(
+                stream,
+                [sequences, kv_heads, chunks],
+                [THREADS, 1, 1],
+                shared,
+                args,
+            )?;
+        }
+        let args = Args::new()
+            .ptr(scratch)
+            .ptr(out)
+            .ptr(seqs)
+            .u32(window)
+            .u32(block)
+            .u32(heads)
+            .u32(chunks);
+        // SAFETY: as documented.
+        unsafe {
+            self.attend_merge.launch(stream, [sequences * heads * block, 1, 1], [32, 1, 1], 0, args)
+        }
     }
 
     /// `out = silu(gate) * up` over `n` values.

@@ -71,6 +71,7 @@ pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         ring: &Ring,
         out: DevicePtr,
         seqs: DevicePtr,
+        scratch: DevicePtr,
         layer: u32,
         window: u32,
         block: u32,
