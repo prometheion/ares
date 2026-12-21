@@ -1511,6 +1511,7 @@ mod tests {
             subgroup_size: 64,
             cooperative_matrix: Vec::new(),
             integer_dot_product: true,
+            transfer_queue: None,
         }
     }
 

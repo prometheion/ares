@@ -93,6 +93,23 @@ pub struct DeviceInfo {
     /// The quantized weight kernels use them; without the hardware they would
     /// still give the same results, with four multiplications.
     pub integer_dot_product: bool,
+    /// The queue the engine copies on beside its compute queue, where the device has one: a
+    /// family of its own that only copies, else the second queue of the compute family
+    /// (`None` where the device has neither: everything then runs on the compute queue).
+    pub transfer_queue: Option<TransferQueueInfo>,
+}
+
+/// Where the engine's copy queue is on a device ([`DeviceInfo::transfer_queue`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferQueueInfo {
+    /// The queue family.
+    pub family: u32,
+    /// The queue's index in the family.
+    pub index: u32,
+    /// Whether the family is one of its own (it copies and neither computes nor draws: a
+    /// hardware copy engine, where the driver has one), not the second queue of the compute
+    /// family.
+    pub dedicated: bool,
 }
 
 /// The element type of a cooperative matrix.
@@ -547,6 +564,12 @@ impl Device {
 
     pub fn info(&self) -> &DeviceInfo {
         &self.0.physical.info
+    }
+
+    /// Whether the device implements `VK_KHR_internally_synchronized_queues` and says its queues
+    /// need no lock of the host's (its feature `internallySynchronizedQueues`).
+    pub fn internally_synchronized(&self) -> bool {
+        self.0.physical.internally_synchronized
     }
 
     pub fn ordinal(&self) -> u32 {

@@ -154,6 +154,31 @@ fn describes_devices_without_opening_them() {
     ));
 }
 
+/// What the loader says of the queues: the copy queue of a device, if it has one, is a queue of
+/// a family it lists, and a device that implements internally synchronized queues says so.
+#[test]
+fn the_devices_name_the_queue_they_copy_on() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in gpus {
+        let info = device.info();
+        eprintln!(
+            "{}: copy queue {:?}, internally synchronized queues: {}",
+            info.name,
+            info.transfer_queue,
+            device.internally_synchronized()
+        );
+        if let Some(queue) = info.transfer_queue {
+            // A queue of its own is a family; the second queue of the compute family has index 1.
+            assert_eq!(queue.index, if queue.dedicated { 0 } else { 1 }, "{info:?}");
+        }
+        if info.vendor_id == 0x10de {
+            // NVIDIA lists a family of two queues that only copies (the hardware's copy engines).
+            let queue = info.transfer_queue.expect("an NVIDIA device has a queue to copy on");
+            assert!(queue.dedicated, "{info:?}");
+        }
+    }
+}
+
 #[test]
 fn buffers_round_trip_and_check_their_bounds() {
     let Some(gpus) = gpus() else { return };

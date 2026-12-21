@@ -128,8 +128,8 @@ pub use attention::{
     FAR_ENTRY, FarTable, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
 };
 pub use device::{
-    ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress, Wait,
-    device_count, devices,
+    ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress,
+    TransferQueueInfo, Wait, device_count, devices,
 };
 pub use error::{Error, HeapState, Result};
 pub use experts::{

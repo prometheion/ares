@@ -9,7 +9,9 @@ use std::sync::OnceLock;
 
 use ash::{Entry, vk};
 
-use crate::device::{ComponentType, CooperativeMatrix, DeviceInfo, DeviceType, PciAddress};
+use crate::device::{
+    ComponentType, CooperativeMatrix, DeviceInfo, DeviceType, PciAddress, TransferQueueInfo,
+};
 use crate::error::{Check, Error, Result};
 use crate::gate::{self, DeviceFacts, DotFacts, MatrixGate};
 
@@ -265,9 +267,12 @@ pub(crate) struct Physical {
     /// The heap that `info.total_memory` is the size of, and that `mem_info`
     /// reports on.
     pub(crate) device_heap: usize,
-    /// The queue family the engine submits to; `u32::MAX` when there is none.
+    /// The queue family the engine runs its kernels on; `u32::MAX` when there is none.
     pub(crate) queue_family: u32,
     pub(crate) timestamp_valid_bits: u32,
+    /// Whether the device implements `VK_KHR_internally_synchronized_queues` and says it can
+    /// run its queues without the host's locks ([`InternallySynchronizedQueues`]).
+    pub(crate) internally_synchronized: bool,
     /// Nanoseconds per timestamp tick.
     pub(crate) timestamp_period: f32,
     pub(crate) max_work_group_count: [u32; 3],
@@ -447,6 +452,107 @@ pub(crate) fn host_rule(driver_id: i32, can_import: bool, switch: Option<&str>) 
     }
     HostRule::Import
 }
+
+/// The queue families the engine uses, as [`pick_queues`] chose them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueuePicks {
+    /// The family the kernels run on.
+    pub(crate) compute: Option<u32>,
+    /// The queue the copies run on.
+    pub(crate) transfer: Option<TransferQueueInfo>,
+}
+
+/// Flags of a family whose queues do other work than copies for the engine: video coding and
+/// optical flow. A family with one of them is no queue for copies.
+fn other_work() -> vk::QueueFlags {
+    vk::QueueFlags::VIDEO_DECODE_KHR
+        | vk::QueueFlags::VIDEO_ENCODE_KHR
+        | vk::QueueFlags::OPTICAL_FLOW_NV
+}
+
+/// Picks the queue families of a device from what it lists.
+///
+/// Ported from llama.cpp's `ggml_vk_find_queue_family_index` (repository
+/// <https://github.com/ggml-org/llama.cpp>, `ggml/src/ggml-vulkan/ggml-vulkan.cpp` at commit
+/// 075e6c75d97b12089026c8cfa78256ae3ba183da, MIT) and the way its device setup uses it, with
+/// two changes of Ares': a family of video coding or optical flow is never chosen (it also lists
+/// transfer, and among the transfer families the one with the fewest other capabilities wins,
+/// not the first), and the result is a plain function of the list.
+///
+/// - **Compute:** the first family that can compute and cannot draw, which keeps the long
+///   kernels clear of the desktop's graphics work; else the first that can compute.
+/// - **Transfer:** a family that can copy and can neither compute nor draw, with no video or
+///   optical-flow capability: the one with the fewest other capabilities (the first of
+///   them); else, where the compute family has two queues or more, its second queue; else
+///   none, and everything stays on the compute queue.
+pub(crate) fn pick_queues(families: &[vk::QueueFamilyProperties]) -> QueuePicks {
+    let can = |f: &vk::QueueFamilyProperties, flags: vk::QueueFlags| f.queue_flags.contains(flags);
+    let compute = families
+        .iter()
+        .position(|f| can(f, vk::QueueFlags::COMPUTE) && !can(f, vk::QueueFlags::GRAPHICS))
+        .or_else(|| families.iter().position(|f| can(f, vk::QueueFlags::COMPUTE)))
+        .map(|family| family as u32);
+    let Some(compute_family) = compute else {
+        return QueuePicks { compute, transfer: None };
+    };
+    let busy = vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS | other_work();
+    let dedicated = families
+        .iter()
+        .enumerate()
+        .filter(|(index, f)| {
+            *index as u32 != compute_family
+                && f.queue_count > 0
+                && can(f, vk::QueueFlags::TRANSFER)
+                && (f.queue_flags & busy).is_empty()
+        })
+        .min_by_key(|(_, f)| f.queue_flags.as_raw().count_ones())
+        .map(|(family, _)| TransferQueueInfo { family: family as u32, index: 0, dedicated: true });
+    let transfer = dedicated.or_else(|| {
+        (families[compute_family as usize].queue_count >= 2).then_some(TransferQueueInfo {
+            family: compute_family,
+            index: 1,
+            dedicated: false,
+        })
+    });
+    QueuePicks { compute, transfer }
+}
+
+/// `VK_KHR_internally_synchronized_queues`: the device's queues synchronize themselves, so the
+/// host needs no lock around a submission to one, and threads submit to one queue at once. The
+/// bindings this crate builds on predate the extension.
+pub(crate) const INTERNALLY_SYNCHRONIZED_QUEUES: &std::ffi::CStr =
+    c"VK_KHR_internally_synchronized_queues";
+
+/// `VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR`, which `ash` does not know: its
+/// first raw structure in this crate. It is chained like the ones `ash` has.
+#[repr(C)]
+pub(crate) struct InternallySynchronizedQueues {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    pub(crate) internally_synchronized_queues: vk::Bool32,
+}
+
+impl InternallySynchronizedQueues {
+    pub(crate) fn new(on: bool) -> Self {
+        Self {
+            s_type: <Self as vk::TaggedStructure>::STRUCTURE_TYPE,
+            p_next: std::ptr::null_mut(),
+            internally_synchronized_queues: vk::Bool32::from(on),
+        }
+    }
+}
+
+// SAFETY: the structure is `repr(C)` and starts with `s_type` and `p_next` like every Vulkan
+// structure that is chained; its type is `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_
+// SYNCHRONIZED_QUEUES_FEATURES_KHR` (1000504000), and the specification lets it extend
+// `VkPhysicalDeviceFeatures2` and `VkDeviceCreateInfo`.
+unsafe impl vk::TaggedStructure for InternallySynchronizedQueues {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_504_000);
+}
+// SAFETY: see above.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for InternallySynchronizedQueues {}
+// SAFETY: see above.
+unsafe impl vk::ExtendsDeviceCreateInfo for InternallySynchronizedQueues {}
 
 /// What a device can export and import, as the loader reports it (reading it
 /// opens nothing). That a handle type is listed does not mean data crosses:
@@ -648,19 +754,16 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
 
     // SAFETY: as above.
     let families = unsafe { instance.get_physical_device_queue_family_properties(raw) };
-    // A family that can compute but not draw is kept clear of the desktop's
-    // graphics work, which is where the engine's long kernels belong.
-    let compute = |f: &vk::QueueFamilyProperties| f.queue_flags.contains(vk::QueueFlags::COMPUTE);
-    let family = families
-        .iter()
-        .position(|f| compute(f) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-        .or_else(|| families.iter().position(compute));
+    let picks = pick_queues(&families);
+    let family = picks.compute.map(|family| family as usize);
+    let has_internal_sync = has_extension(INTERNALLY_SYNCHRONIZED_QUEUES);
 
     let mut unusable = None;
     let mut fail = |reason: String| {
         unusable.get_or_insert(reason);
     };
     let mut coop_supported = false;
+    let mut internally_synchronized = false;
     let mut device_fault = false;
     let mut full_subgroups = false;
     let mut storage_16bit = false;
@@ -713,8 +816,12 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let mut coop_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let mut internal_features = InternallySynchronizedQueues::new(false);
         let mut features =
             vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
+        if has_internal_sync {
+            features = features.push_next(&mut internal_features);
+        }
         if has_size_control {
             features = features.push_next(&mut size_features);
         }
@@ -737,6 +844,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
         // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes
         // it. Qualcomm's own driver is left out (`gate::fault_reports_safe`).
+        internally_synchronized =
+            has_internal_sync && internal_features.internally_synchronized_queues == vk::TRUE;
         device_fault = has_fault
             && fault_features.device_fault == vk::TRUE
             && gate::fault_reports_safe(&facts);
@@ -933,6 +1042,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         storage_16bit,
         subgroup_size: lanes,
         cooperative_matrix,
+        transfer_queue: picks.transfer,
         integer_dot_product: has_dot_product
             && dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE
             && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
@@ -945,6 +1055,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         device_heap,
         queue_family: family.map_or(u32::MAX, |f| f as u32),
         timestamp_valid_bits: families.get(family_index).map_or(0, |f| f.timestamp_valid_bits),
+        internally_synchronized,
         timestamp_period: props.limits.timestamp_period,
         max_work_group_count: props.limits.max_compute_work_group_count,
         memory_budget,
@@ -1216,5 +1327,127 @@ mod tests {
     fn a_device_that_has_what_the_sampler_needs_is_accepted() {
         assert_eq!(sampler_requirements(true, SAMPLER_SHARED_BYTES, SAMPLER_WORKGROUP), None);
         assert_eq!(sampler_requirements(true, 65536, 1024), None);
+    }
+    /// One family as `vkGetPhysicalDeviceQueueFamilyProperties` lists it.
+    fn family(flags: vk::QueueFlags, queues: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties::default().queue_flags(flags).queue_count(queues)
+    }
+
+    const GRAPHICS: vk::QueueFlags = vk::QueueFlags::GRAPHICS;
+    const COMPUTE: vk::QueueFlags = vk::QueueFlags::COMPUTE;
+    const TRANSFER: vk::QueueFlags = vk::QueueFlags::TRANSFER;
+    const SPARSE: vk::QueueFlags = vk::QueueFlags::SPARSE_BINDING;
+
+    fn transfer(family: u32, index: u32, dedicated: bool) -> Option<TransferQueueInfo> {
+        Some(TransferQueueInfo { family, index, dedicated })
+    }
+
+    /// The families of the RTX 4070 and the RTX 3060 (`vulkaninfo`, driver 620.85): a family that
+    /// draws, a family of two queues that only copies, a family that only computes, and three
+    /// of copies with video coding or optical flow.
+    fn nvidia_families() -> Vec<vk::QueueFamilyProperties> {
+        vec![
+            family(GRAPHICS | COMPUTE | TRANSFER | SPARSE, 16),
+            family(TRANSFER | SPARSE, 2),
+            family(COMPUTE | TRANSFER | SPARSE, 8),
+            family(TRANSFER | SPARSE | vk::QueueFlags::VIDEO_DECODE_KHR, 1),
+            family(TRANSFER | SPARSE | vk::QueueFlags::VIDEO_ENCODE_KHR, 1),
+            family(TRANSFER | SPARSE | vk::QueueFlags::OPTICAL_FLOW_NV, 1),
+        ]
+    }
+
+    #[test]
+    fn nvidia_computes_on_its_compute_only_family_and_copies_on_the_one_that_only_copies() {
+        let picks = pick_queues(&nvidia_families());
+        // Not the family that draws, and not the three of video coding and optical flow.
+        assert_eq!(picks.compute, Some(2));
+        assert_eq!(picks.transfer, transfer(1, 0, true));
+    }
+
+    #[test]
+    fn a_family_of_video_coding_or_optical_flow_is_no_queue_for_copies() {
+        // Only the compute family and the three that code video or flow: no queue to copy on,
+        // the compute family has one queue.
+        let mut families = nvidia_families();
+        let _ = families.remove(1);
+        let _ = families.remove(0);
+        families[0].queue_count = 1;
+        let picks = pick_queues(&families);
+        assert_eq!((picks.compute, picks.transfer), (Some(0), None));
+        // With two queues in it, the second is the copy queue.
+        families[0].queue_count = 2;
+        assert_eq!(pick_queues(&families).transfer, transfer(0, 1, false));
+    }
+
+    #[test]
+    fn the_family_with_the_fewest_other_capabilities_is_the_copy_queue() {
+        // RADV with a copy engine (SDMA): graphics and compute in one family, copies and
+        // sparse binding in another; and a family with a few more capabilities before it.
+        let families = [
+            family(GRAPHICS | COMPUTE | TRANSFER | SPARSE, 1),
+            family(TRANSFER | SPARSE | vk::QueueFlags::PROTECTED, 2),
+            family(TRANSFER, 2),
+            family(COMPUTE | TRANSFER, 4),
+        ];
+        let picks = pick_queues(&families);
+        // The compute family is the first that cannot draw.
+        assert_eq!(picks.compute, Some(3));
+        assert_eq!(picks.transfer, transfer(2, 0, true));
+        // With equal counts of capabilities, the first family.
+        let families = [
+            family(GRAPHICS | COMPUTE | TRANSFER, 1),
+            family(TRANSFER | SPARSE, 1),
+            family(TRANSFER | vk::QueueFlags::PROTECTED, 1),
+        ];
+        assert_eq!(pick_queues(&families).transfer, transfer(1, 0, true));
+    }
+
+    #[test]
+    fn a_device_with_one_family_of_one_queue_copies_on_its_compute_queue() {
+        // Intel's iGPUs: everything in one family of one queue.
+        let picks = pick_queues(&[family(GRAPHICS | COMPUTE | TRANSFER | SPARSE, 1)]);
+        assert_eq!((picks.compute, picks.transfer), (Some(0), None));
+    }
+
+    #[test]
+    fn a_compute_family_of_two_queues_gives_its_second_to_the_copies() {
+        let picks = pick_queues(&[family(GRAPHICS | COMPUTE | TRANSFER, 2)]);
+        assert_eq!((picks.compute, picks.transfer), (Some(0), transfer(0, 1, false)));
+        // A family of its own wins over the second queue.
+        let picks = pick_queues(&[family(COMPUTE | TRANSFER, 4), family(TRANSFER, 1)]);
+        assert_eq!((picks.compute, picks.transfer), (Some(0), transfer(1, 0, true)));
+        // A family of no queues is none.
+        let picks = pick_queues(&[family(COMPUTE | TRANSFER, 1), family(TRANSFER, 0)]);
+        assert_eq!(picks.transfer, None);
+    }
+
+    #[test]
+    fn a_device_that_cannot_compute_has_no_queues_to_pick() {
+        let picks = pick_queues(&[family(TRANSFER, 2), family(GRAPHICS | TRANSFER, 1)]);
+        assert_eq!((picks.compute, picks.transfer), (None, None));
+        assert_eq!(pick_queues(&[]), QueuePicks { compute: None, transfer: None });
+    }
+
+    #[test]
+    fn the_features_structure_of_the_extension_is_chained_like_ash_s() {
+        let mut features = InternallySynchronizedQueues::new(false);
+        assert_eq!(features.s_type.as_raw(), 1_000_504_000);
+        let mut chain = vk::PhysicalDeviceFeatures2::default().push_next(&mut features);
+        assert!(!chain.p_next.is_null());
+        // The structure `ash` knows chains in front of it, and the raw one stays in the list.
+        let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        chain = chain.push_next(&mut fault);
+        // SAFETY: the chain holds the two structures above, alive in this frame.
+        let types: Vec<vk::StructureType> = unsafe {
+            let mut types = Vec::new();
+            let mut at = chain.p_next.cast::<vk::BaseOutStructure>();
+            while !at.is_null() {
+                types.push((*at).s_type);
+                at = (*at).p_next;
+            }
+            types
+        };
+        assert_eq!(types.len(), 2);
+        assert_eq!(types[1].as_raw(), 1_000_504_000);
     }
 }

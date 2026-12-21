@@ -99,6 +99,21 @@ Results are the same either way.
 A device has one queue, so its streams do not run concurrently. Separate devices have no events
 between them: data between devices goes through the host.
 
+What the loader reports of the queues is read at start (`pick_queues` in `instance.rs`, ported
+from llama.cpp's `ggml_vk_find_queue_family_index`), and shown as `DeviceInfo::transfer_queue`
+(#439):
+
+- **Compute:** the first family that computes and does not draw (the desktop's graphics work stays
+  clear of the long kernels), else the first that computes.
+- **Copies:** a family that copies and neither computes nor draws (a hardware copy engine, where
+  the driver has one), the one with the fewest other capabilities. A family that also codes video
+  or runs optical flow is never chosen. Else the second queue of the compute family, where it has
+  two queues. Else none, and every copy runs on the compute queue as before.
+- **Internally synchronized queues:** `VK_KHR_internally_synchronized_queues` and its feature are
+  read too (`Device::internally_synchronized`). Both NVIDIA cards here list it, and have a copy
+  family of two queues, a compute family of eight, and three families of copies with video coding
+  or optical flow that are not chosen.
+
 ### Subgroup width
 
 The kernels are written for subgroups of 32 or a multiple (the tile kernels for exactly 32; the
