@@ -3,7 +3,6 @@
 //! says so: what the store does can then be checked at every point a device
 //! could be at.
 
-use std::any::Any;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,10 +10,10 @@ use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_io::{Config, ExpertMap, Reader};
 use ares_runtime::expert_store::{
-    ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Locker, ScratchLoan, StoreConfig,
-    StoreError, StorePlan,
+    ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Locked, Locker, ScratchLoan,
+    StoreConfig, StoreError, StorePlan,
 };
-use ares_runtime::testing::HostSlots;
+use ares_runtime::testing::{DisplacedLocker, HostSlots};
 
 mod expert_rig;
 
@@ -213,10 +212,35 @@ fn steps_that_teach_nothing_leave_the_heat_as_it_was() {
     assert!(after[0][7] > 0.0 && after[0][1] < before[0][1], "{after:?}");
 }
 
+/// A RAM tier whose pieces have memory of their own (the driver's, on a device that takes no host
+/// pages, #438), in pieces of 3 slots, all locked at the start. `live` counts the bytes of the
+/// pieces' memory that are alive.
+fn rig_displaced(
+    vram_slots: u64,
+    ram_slots: u64,
+    tune: impl FnOnce(&mut StoreConfig),
+) -> (Rig, DisplacedLocker) {
+    let locker = DisplacedLocker::new();
+    let pieces = (3 * ram_slots as usize * LAYERS).div_ceil(3 * 3);
+    let rig = rig_locked(vram_slots, ram_slots, (3, pieces), Box::new(locker.clone()), tune);
+    assert!(locker.bytes() > 0, "the pieces the store was built with have memory");
+    (rig, locker)
+}
+
 #[test]
 fn an_evicted_expert_goes_down_to_ram_and_comes_back_without_a_read() {
     // 3 slots per layer in VRAM (2 for a step, 1 free), 6 in RAM.
-    let mut rig = rig(3, 6, recent_first);
+    an_evicted_expert_comes_back_from_ram(rig(3, 6, recent_first));
+}
+
+#[test]
+fn an_evicted_expert_comes_back_from_the_memory_of_its_piece() {
+    let (rig, live) = rig_displaced(3, 6, recent_first);
+    assert_eq!(live.bytes() as u64, rig.store.ram_bytes().0);
+    an_evicted_expert_comes_back_from_ram(rig);
+}
+
+fn an_evicted_expert_comes_back_from_ram(mut rig: Rig) {
     rig.step(&[&[0, 1][..]]);
     rig.step(&[&[2, 3][..]]);
     rig.step(&[&[4, 5][..]]);
@@ -240,7 +264,15 @@ fn an_evicted_expert_goes_down_to_ram_and_comes_back_without_a_read() {
 fn what_vram_evicts_and_ram_has_lost_is_copied_down() {
     // RAM holds 2 experts per layer: the copies of the first experts are
     // long gone when VRAM evicts them, so they must come down from the slot.
-    let mut rig = rig(4, 2, recent_first);
+    what_vram_evicts_is_copied_down(rig(4, 2, recent_first));
+}
+
+#[test]
+fn what_vram_evicts_is_copied_down_into_the_memory_of_a_piece() {
+    what_vram_evicts_is_copied_down(rig_displaced(4, 2, recent_first).0);
+}
+
+fn what_vram_evicts_is_copied_down(mut rig: Rig) {
     rig.step(&[&[0, 1][..]]);
     rig.step(&[&[2, 3][..]]);
     assert!(!rig.store.in_ram(0, 0) || !rig.store.in_ram(0, 1), "RAM has two slots");
@@ -743,6 +775,18 @@ mod hybrid {
     }
 
     fn rig(vram_slots: u64, ram_slots: u64, serve: Serve) -> Rig {
+        rig_in(vram_slots, ram_slots, serve, |plan| {
+            HostRegion::unpinned(plan.ram_bytes(), plan.block())
+        })
+    }
+
+    /// [`rig`] with the RAM tier in the region that `region` makes for the plan.
+    fn rig_in(
+        vram_slots: u64,
+        ram_slots: u64,
+        serve: Serve,
+        region: impl FnOnce(&StorePlan) -> HostRegion,
+    ) -> Rig {
         let (dir, map, reader, layers) = model();
         let slot_bytes = layers[0].slot_bytes;
         let mut config =
@@ -755,7 +799,7 @@ mod hybrid {
         let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
         assert_eq!(plan.slots(0), (vram_slots as usize, ram_slots as usize));
         let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
-        let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+        let region = region(&plan);
         let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
         let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
         store.enable_cpu(pool, vec![SHAPE; LAYERS], serve).unwrap();
@@ -975,7 +1019,24 @@ mod hybrid {
 
     #[test]
     fn the_cpu_computes_what_a_step_misses() {
-        let mut rig = rig(4, 4, Serve::Cpu);
+        cpu_computes_what_a_step_misses(rig(4, 4, Serve::Cpu));
+    }
+
+    /// The test above with the RAM tier in pieces of memory of their own, as the driver's memory
+    /// is on AMD's Vulkan drivers (#438): the CPU reads each expert where its piece has it, and
+    /// the promotion uploads what the reads wrote there.
+    #[test]
+    fn the_cpu_computes_what_a_step_misses_from_pieces_with_memory_of_their_own() {
+        let locker = DisplacedLocker::new();
+        let live = locker.clone();
+        let rig = rig_in(4, 4, Serve::Cpu, |plan| {
+            HostRegion::elastic(plan.ram_bytes(), plan.ram_bytes(), Box::new(locker)).unwrap()
+        });
+        assert!(live.bytes() > 0, "the pieces were locked when the store was built");
+        cpu_computes_what_a_step_misses(rig);
+    }
+
+    fn cpu_computes_what_a_step_misses(mut rig: Rig) {
         fast_link(&mut rig);
         let act = rig.act.clone();
         let groups = [group(3, 0.25), group(5, 0.75)];
@@ -2517,8 +2578,27 @@ fn a_tier_that_starts_small_has_slots_for_what_is_locked_and_every_layer_its_sha
 
 #[test]
 fn the_tier_gives_pieces_back_keeps_what_is_hot_and_takes_the_pieces_again() {
-    let mut rig = rig_in_pieces(3, 8, Some((3, 8)), recent_first);
+    the_tier_gives_pieces_back(rig_in_pieces(3, 8, Some((3, 8)), recent_first), || None);
+}
+
+/// The test above with the pieces in memory of their own: the slots that move out of a piece
+/// that is given up move into the memory of another piece, a piece given up holds its memory
+/// until its release is dropped, and the pieces taken again have memory of their own again.
+#[test]
+fn the_tier_with_pieces_of_memory_of_their_own_gives_pieces_back_and_takes_them_again() {
+    let (rig, live) = rig_displaced(3, 8, recent_first);
+    the_tier_gives_pieces_back(rig, move || Some(live.bytes() as u64));
+}
+
+/// `held` tells the bytes of memory the pieces have, where they have memory of their own.
+fn the_tier_gives_pieces_back(mut rig: Rig, held: impl Fn() -> Option<u64>) {
     assert_eq!(ram_slots(&rig), [8; LAYERS]);
+    let agree = |rig: &Rig, more: u64, what: &str| {
+        if let Some(bytes) = held() {
+            assert_eq!(bytes, rig.store.ram_bytes().0 + more, "{what}");
+        }
+    };
+    agree(&rig, 0, "the pieces the tier holds have memory");
     let whole = rig.store.ram_bytes().0;
     // Eight experts per layer pass through RAM; 6 and 7 are used most, and 0
     // and 1 are in VRAM at the end, so their copies in RAM are worth least.
@@ -2549,8 +2629,11 @@ fn the_tier_gives_pieces_back_keeps_what_is_hot_and_takes_the_pieces_again() {
     assert_eq!(*heard.lock().unwrap(), [want]);
     let released = rig.store.take_released();
     assert_eq!(released.len(), given);
-    assert_eq!(released.iter().map(|piece| piece.len() as u64).sum::<u64>(), whole - locked);
+    let given_bytes = released.iter().map(|piece| piece.len() as u64).sum::<u64>();
+    assert_eq!(given_bytes, whole - locked);
+    agree(&rig, given_bytes, "a release holds the memory of its piece");
     drop(released);
+    agree(&rig, 0, "and gives it back when it is dropped");
     let slots = ram_slots(&rig);
     assert!(slots.iter().all(|n| (3..=4).contains(n)), "every layer gave its share: {slots:?}");
     for (layer, n) in slots.iter().enumerate() {
@@ -2577,6 +2660,7 @@ fn the_tier_gives_pieces_back_keeps_what_is_hot_and_takes_the_pieces_again() {
     assert_eq!(rig.store.grow_ram(usize::MAX).unwrap(), given - 1);
     assert_eq!(rig.store.ram_bytes().0, whole);
     assert_eq!(ram_slots(&rig), [8; LAYERS]);
+    agree(&rig, 0, "every piece has memory again");
     for pair in [[8, 9], [10, 11], [12, 13], [2, 3], [6, 7], [8, 9], [12, 13]] {
         rig.step(&[&pair[..], &pair[..], &pair[..]]);
     }
@@ -2670,11 +2754,11 @@ impl Books {
 }
 
 impl Locker for Books {
-    unsafe fn lock(&mut self, _: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
+    unsafe fn lock(&mut self, _: *mut u8, len: usize) -> Result<Locked, StoreError> {
         if self.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(StoreError::NoRoom(format!("no room for {len} bytes more")));
         }
-        Ok(Box::new(()))
+        Ok(Locked::here(Box::new(())))
     }
 }
 
@@ -2707,6 +2791,39 @@ fn a_piece_the_ram_limit_has_no_room_for_leaves_the_tier_as_it_is() {
     rig.step(&[&[6, 7][..], &[6, 7][..], &[6, 7][..]]);
 }
 
+// --- pieces of the RAM tier in memory of their own (#438) -----------------------
+
+/// A device that takes no host pages (AMD's Vulkan drivers) gives every piece of the tier memory
+/// of its own: the file's reads land in the pieces' memory and the uploads carry what they wrote,
+/// not the fill of the memory, and the address space of the region is never touched.
+#[test]
+fn a_missing_pick_comes_from_the_file_into_a_piece_with_memory_of_its_own() {
+    let (mut rig, live) = rig_displaced(4, 4, |_| {});
+    assert!(live.bytes() > 0 && live.bytes() as u64 == rig.store.ram_bytes().0);
+    rig.store.begin_step().unwrap();
+    assert_eq!(rig.store.routed(0, &[3, 5]).unwrap(), 2);
+    rig.settle();
+    rig.assert_usable(0, 3);
+    rig.assert_usable(0, 5);
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let stats = rig.store.take_stats();
+    assert_eq!((stats.picks, stats.hits, stats.miss_from_disk), (2, 0, 2));
+    assert_eq!((stats.demand_reads, stats.uploads), (2, 2));
+}
+
+/// The test of two pools whose pieces differ in size, with memory of the pieces' own.
+#[test]
+fn a_piece_with_memory_of_its_own_that_is_given_up_is_not_made_again_before_its_release_is_dropped()
+{
+    let displaced = DisplacedLocker::new();
+    let live = displaced.clone();
+    let region = |plan: &StorePlan| {
+        HostRegion::elastic(plan.ram_bytes(), plan.ram_bytes(), Box::new(displaced)).unwrap()
+    };
+    give_up_pieces_of_two_pools(region, || Some(live.bytes() as u64));
+}
+
 // --- pools whose pieces differ in size, locked as the driver locks -----------
 
 /// Ranges locked the way `cuMemHostRegister` locks them: a range that
@@ -2734,7 +2851,7 @@ impl Drop for DriverLock {
 }
 
 impl Locker for DriverLocks {
-    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
+    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
         let (start, end) = (ptr as usize, ptr as usize + len);
         let mut locked = self.0.lock().unwrap();
         if locked.iter().any(|(s, e)| *s < end && start < *e) {
@@ -2743,7 +2860,7 @@ impl Locker for DriverLocks {
             )));
         }
         locked.push((start, end));
-        Ok(Box::new(DriverLock { locks: self.clone(), start }))
+        Ok(Locked::here(Box::new(DriverLock { locks: self.clone(), start })))
     }
 }
 

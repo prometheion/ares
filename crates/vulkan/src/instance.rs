@@ -11,6 +11,7 @@ use ash::{Entry, vk};
 
 use crate::device::{ComponentType, CooperativeMatrix, DeviceInfo, DeviceType, PciAddress};
 use crate::error::{Check, Error, Result};
+use crate::gate::{self, DeviceFacts, DotFacts, MatrixGate};
 
 /// The Vulkan version this crate is written against. Buffer device addresses,
 /// timeline semaphores and subgroup operations are core in it, so a device
@@ -46,6 +47,24 @@ pub fn without_cooperative_matrices() -> Result<()> {
         ));
     }
     PLAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Whether [`check_cooperative_matrices`] was asked for.
+static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A switch for tests: devices whose cooperative matrices are trusted ([`MatrixGate::Trusted`])
+/// are checked at load as if they were not ([`MatrixGate::Checked`]), so that the check against
+/// the host runs on the cards there are. It must be called before the first device is described
+/// or opened, and is refused after.
+pub fn check_cooperative_matrices() -> Result<()> {
+    if INSTANCE.get().is_some() {
+        return Err(Error::invalid(
+            "check_cooperative_matrices",
+            "the devices were described already; call it before anything else of the crate",
+        ));
+    }
+    CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -257,6 +276,16 @@ pub(crate) struct Physical {
     pub(crate) memory_budget: bool,
     /// Why the engine cannot use this device, if it cannot.
     pub(crate) unusable: Option<String>,
+    /// What the engine does with the device's cooperative matrices, and why (`gate::matrix_gate`).
+    pub(crate) matrix_gate: MatrixGate,
+    /// The class of the device's architecture, as far as its properties tell it. Kept for a
+    /// kernel that must stay off on an architecture (attention on cooperative matrices, on
+    /// Turing).
+    #[allow(dead_code)]
+    pub(crate) architecture: gate::Architecture,
+    /// Whether the device is opened with `VK_EXT_device_fault` (its feature `deviceFault`), so
+    /// that the cause of a lost device can be asked of the driver (`Device::lost_report`).
+    pub(crate) device_fault: bool,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit
     /// buffer access and clustered subgroup operations; every desktop GPU of the
@@ -316,6 +345,13 @@ pub(crate) struct Physical {
     pub(crate) full_subgroups: bool,
     /// What the device can share with other devices and with host memory.
     pub(crate) sharing: Sharing,
+    /// How the device takes memory the host uses too ([`host_rule`], #438).
+    pub(crate) host_rule: HostRule,
+    /// Whether the driver can import host pages at all (`VK_EXT_external_memory_host`), whatever
+    /// the rule says of whether it should.
+    pub(crate) can_import_host: bool,
+    /// `maxMemoryAllocationCount`: the most allocations the device has live at once.
+    pub(crate) max_allocations: u32,
 }
 
 impl Physical {
@@ -325,6 +361,91 @@ impl Physical {
     pub(crate) fn tiles_require_32(&self) -> bool {
         !(self.info.subgroup_size == 32 && self.width_fixed)
     }
+}
+
+/// How a device takes memory that the host reads and writes too: the engine's RAM tier of
+/// experts, and K and V beyond VRAM (#438).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRule {
+    /// The host's own pages are imported in place (`VK_EXT_external_memory_host`): no copy,
+    /// and the device reads what the host maps.
+    Import,
+    /// Only memory the driver allocates, which the host maps. The host's own pages are
+    /// refused by name.
+    Allocate(AllocateWhy),
+}
+
+/// Why a device takes only memory the driver allocates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocateWhy {
+    /// AMD's drivers (the `VkDriverId`): amdgpu faults every page of every imported allocation
+    /// in again at each submission, so a step takes seconds once gigabytes are imported (#438).
+    AmdDriver(i32),
+    /// The driver has no `VK_EXT_external_memory_host`, so it cannot import at all.
+    NoImport,
+    /// The test switch `ARES_TEST_VULKAN_HOST_PAGES=allocated`.
+    TestSwitch,
+}
+
+impl std::fmt::Display for HostRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostRule::Import => f.write_str("host pages are imported in place"),
+            HostRule::Allocate(AllocateWhy::AmdDriver(id)) => write!(
+                f,
+                "AMD's driver (driver id {id}) faults imported host pages in again at every \
+                 submission"
+            ),
+            HostRule::Allocate(AllocateWhy::NoImport) => {
+                f.write_str("the driver has no VK_EXT_external_memory_host")
+            }
+            HostRule::Allocate(AllocateWhy::TestSwitch) => {
+                f.write_str("ARES_TEST_VULKAN_HOST_PAGES=allocated")
+            }
+        }
+    }
+}
+
+/// `VkDriverId` of AMD's proprietary driver.
+const DRIVER_AMD_PROPRIETARY: i32 = 1;
+/// `VkDriverId` of AMDVLK.
+const DRIVER_AMD_OPEN_SOURCE: i32 = 2;
+/// `VkDriverId` of Mesa's RADV.
+const DRIVER_MESA_RADV: i32 = 3;
+
+/// Whether `driver_id` is one of AMD's drivers (the proprietary one, AMDVLK, RADV): all of them
+/// run on amdgpu, which treats imported host pages as userptr buffers and looks every page of
+/// each up again in every submission, and puts memory the driver allocates outside the
+/// kernel's process accounting (#438).
+pub(crate) fn is_amd_driver(driver_id: i32) -> bool {
+    matches!(driver_id, DRIVER_AMD_PROPRIETARY | DRIVER_AMD_OPEN_SOURCE | DRIVER_MESA_RADV)
+}
+
+/// How a device takes host memory: by its driver, and by the test switch
+/// (`ARES_TEST_VULKAN_HOST_PAGES`, read like `ARES_TEST_VULKAN_MAX_BUFFER`; any other value
+/// counts as unset). In this order:
+///
+/// 1. `allocated`: the driver's memory, on any device (the paths of an AMD card on another).
+/// 2. `imported`, where the device can import at all: imports, even on AMD's drivers (the
+///    comparison with the rule, and the benchmark of imports).
+/// 3. AMD's drivers: the driver's memory.
+/// 4. A driver without `VK_EXT_external_memory_host`: the driver's memory, as it cannot import.
+/// 5. Otherwise imports.
+pub(crate) fn host_rule(driver_id: i32, can_import: bool, switch: Option<&str>) -> HostRule {
+    let switch = switch.map(str::trim);
+    if switch == Some("allocated") {
+        return HostRule::Allocate(AllocateWhy::TestSwitch);
+    }
+    if switch == Some("imported") && can_import {
+        return HostRule::Import;
+    }
+    if is_amd_driver(driver_id) {
+        return HostRule::Allocate(AllocateWhy::AmdDriver(driver_id));
+    }
+    if !can_import {
+        return HostRule::Allocate(AllocateWhy::NoImport);
+    }
+    HostRule::Import
 }
 
 /// What a device can export and import, as the loader reports it (reading it
@@ -461,6 +582,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
     let has_dot_product = has_extension(ash::khr::shader_integer_dot_product::NAME);
     let has_coop = has_extension(ash::khr::cooperative_matrix::NAME);
+    let has_fault = has_extension(ash::ext::device_fault::NAME);
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
@@ -471,6 +593,11 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     // The largest buffer (`maxBufferSize`, VK_KHR_maintenance4 or 1.3) and the largest
     // allocation (`maxMemoryAllocationSize`, 1.1) the driver promises (#257).
     let has_maintenance4 = has_extension(ash::khr::maintenance4::NAME);
+    // What tells the architecture of an AMD or an NVIDIA GPU (`gate::architecture`).
+    let has_core_properties = has_extension(ash::amd::shader_core_properties::NAME);
+    let has_sm_builtins = has_extension(ash::nv::shader_sm_builtins::NAME);
+    let mut core_properties = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
+    let mut sm_builtins = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
     let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
     let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
     {
@@ -496,8 +623,14 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         if has_size_control {
             props2 = props2.push_next(&mut size_control);
         }
+        if has_core_properties {
+            props2 = props2.push_next(&mut core_properties);
+        }
+        if has_sm_builtins {
+            props2 = props2.push_next(&mut sm_builtins);
+        }
         // SAFETY: the chain holds only structures of properties this device
-        // reports (the PCI one only when its extension is listed).
+        // reports (each other one only when its extension is listed).
         unsafe { instance.get_physical_device_properties2(raw, &mut props2) };
     }
 
@@ -528,6 +661,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         unusable.get_or_insert(reason);
     };
     let mut coop_supported = false;
+    let mut device_fault = false;
     let mut full_subgroups = false;
     let mut storage_16bit = false;
     // The width the kernels see, and the one their pipelines require when it is not the
@@ -542,6 +676,27 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         .limits
         .max_compute_work_group_invocations
         .min(props.limits.max_compute_work_group_size[0]);
+    let facts = DeviceFacts {
+        vendor_id: props.vendor_id,
+        device_id: props.device_id,
+        driver: if props.api_version >= REQUIRED_API {
+            v12_properties.driver_id
+        } else {
+            vk::DriverId::from_raw(0)
+        },
+        discrete: device_type == DeviceType::Discrete,
+        subgroup_range: has_size_control
+            .then_some((size_control.min_subgroup_size, size_control.max_subgroup_size)),
+        wavefronts_per_simd: has_core_properties.then_some(core_properties.wavefronts_per_simd),
+        warps_per_sm: has_sm_builtins.then_some(sm_builtins.shader_warps_per_sm),
+        float8: has_extension(c"VK_EXT_shader_float8"),
+        dot_product: has_dot_product.then_some(DotFacts {
+            signed: dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+            mixed: dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE,
+        }),
+        cooperative_matrix: has_coop,
+        qualcomm_conversion: has_extension(c"VK_QCOM_cooperative_matrix_conversion"),
+    };
     let mut shader_float64 = false;
     let mut shader_float16 = false;
     let mut quantized_unsupported = None;
@@ -557,6 +712,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
         let mut coop_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut features =
             vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
         if has_size_control {
@@ -568,14 +724,22 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         if has_coop {
             features = features.push_next(&mut coop_features);
         }
+        if has_fault {
+            features = features.push_next(&mut fault_features);
+        }
         // SAFETY: the device reports Vulkan 1.2, which defines the structures
-        // (the dot product one only when its extension is listed).
+        // (the others only when their extensions are listed).
         unsafe { instance.get_physical_device_features2(raw, &mut features) };
         let int64 = features.features.shader_int64 == vk::TRUE;
         shader_float64 = features.features.shader_float64 == vk::TRUE;
         let int16 = features.features.shader_int16 == vk::TRUE;
         storage_16bit = v11.storage_buffer16_bit_access == vk::TRUE;
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
+        // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes
+        // it. Qualcomm's own driver is left out (`gate::fault_reports_safe`).
+        device_fault = has_fault
+            && fault_features.device_fault == vk::TRUE
+            && gate::fault_reports_safe(&facts);
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         full_subgroups = size_features.compute_full_subgroups == vk::TRUE;
@@ -620,6 +784,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             no_quantized(
                 "it lacks shaderIntegerDotProduct (VK_KHR_shader_integer_dot_product)".into(),
             );
+        } else if let Some(reason) = gate::integer_dot_broken(&facts) {
+            no_quantized(reason.into());
         }
         shader_float16 = v12.shader_float16 == vk::TRUE;
         if v12.vulkan_memory_model != vk::TRUE {
@@ -690,28 +856,39 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
 
     // The shapes of matrix the tensor cores multiply for a whole subgroup, if the device
     // exposes them through VK_KHR_cooperative_matrix.
-    let cooperative_matrix = if coop_supported && !PLAIN.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
-        // SAFETY: the extension is supported and `raw` belongs to the instance.
-        unsafe { loader.get_physical_device_cooperative_matrix_properties(raw) }
-            .unwrap_or_default()
-            .iter()
-            .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
-            .map(|p| CooperativeMatrix {
-                m: p.m_size,
-                n: p.n_size,
-                k: p.k_size,
-                a: ComponentType::from_raw(p.a_type),
-                b: ComponentType::from_raw(p.b_type),
-                c: ComponentType::from_raw(p.c_type),
-                result: ComponentType::from_raw(p.result_type),
-                saturating: p.saturating_accumulation == vk::TRUE,
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let shapes: Vec<CooperativeMatrix> =
+        if coop_supported && !PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
+            let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+            // SAFETY: the extension is supported and `raw` belongs to the instance.
+            unsafe { loader.get_physical_device_cooperative_matrix_properties(raw) }
+                .unwrap_or_default()
+                .iter()
+                .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
+                .map(|p| CooperativeMatrix {
+                    m: p.m_size,
+                    n: p.n_size,
+                    k: p.k_size,
+                    a: ComponentType::from_raw(p.a_type),
+                    b: ComponentType::from_raw(p.b_type),
+                    c: ComponentType::from_raw(p.c_type),
+                    result: ComponentType::from_raw(p.result_type),
+                    saturating: p.saturating_accumulation == vk::TRUE,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    // Whether the driver and the architecture are ones whose matrices the engine uses; where
+    // not, the device has none for the engine's purposes (`gate::matrix_gate`).
+    let architecture = gate::architecture(&facts);
+    let matrix_gate = match gate::matrix_gate(&facts, architecture, shapes.len()) {
+        MatrixGate::Trusted(why) if CHECKED.load(std::sync::atomic::Ordering::Relaxed) => {
+            MatrixGate::Checked(format!("{why}; checked at load as the test switch asks"))
+        }
+        gate => gate,
     };
+    let cooperative_matrix =
+        if matches!(matrix_gate, MatrixGate::Off(_)) { Vec::new() } else { shapes };
     let sharing = describe_sharing(
         instance,
         raw,
@@ -733,6 +910,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     );
     let device_heap = device_heap.unwrap_or(0);
     let family_index = family.unwrap_or(0);
+    let driver_id =
+        if props.api_version >= REQUIRED_API { v12_properties.driver_id.as_raw() } else { 0 };
     let info = DeviceInfo {
         ordinal: 0,
         name,
@@ -750,17 +929,14 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         }),
         uuid: id.device_uuid,
         luid: (id.device_luid_valid == vk::TRUE).then_some(id.device_luid),
-        driver_id: if props.api_version >= REQUIRED_API {
-            v12_properties.driver_id.as_raw()
-        } else {
-            0
-        },
+        driver_id,
         storage_16bit,
         subgroup_size: lanes,
         cooperative_matrix,
         integer_dot_product: has_dot_product
             && dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE
-            && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+            && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+            && gate::integer_dot_broken(&facts).is_none(),
     };
     Some(Physical {
         raw,
@@ -773,6 +949,9 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         max_work_group_count: props.limits.max_compute_work_group_count,
         memory_budget,
         unusable,
+        matrix_gate,
+        architecture,
+        device_fault,
         attention_unsupported,
         sampler_unsupported,
         shader_float64,
@@ -792,6 +971,13 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             .filter_map(|e| e.extension_name_as_c_str().ok())
             .map(|name| name.to_string_lossy().into_owned())
             .collect(),
+        host_rule: host_rule(
+            driver_id,
+            sharing.host_pointer,
+            std::env::var("ARES_TEST_VULKAN_HOST_PAGES").ok().as_deref(),
+        ),
+        max_allocations: props.limits.max_memory_allocation_count,
+        can_import_host: sharing.host_pointer,
         sharing,
         required_subgroup,
         width_fixed,
@@ -884,6 +1070,40 @@ mod tests {
         for unset in [None, Some(""), Some("4G"), Some("0")] {
             assert_eq!(test_max_buffer(unset), u64::MAX, "{unset:?}");
         }
+    }
+
+    #[test]
+    fn the_host_rule_is_the_drivers_and_the_switch_overrides_it() {
+        use AllocateWhy::*;
+        // AMD's three drivers take only memory the driver allocates, imports or not.
+        for id in [1, 2, 3] {
+            assert_eq!(host_rule(id, true, None), HostRule::Allocate(AmdDriver(id)), "{id}");
+        }
+        // NVIDIA's driver (4) imports.
+        assert_eq!(host_rule(4, true, None), HostRule::Import);
+        // The switch forces the driver's memory anywhere, and imports where they can be made.
+        assert_eq!(host_rule(4, true, Some("allocated")), HostRule::Allocate(TestSwitch));
+        assert_eq!(host_rule(3, true, Some("allocated")), HostRule::Allocate(TestSwitch));
+        assert_eq!(host_rule(3, true, Some("imported")), HostRule::Import);
+        // A device that cannot import cannot be made to.
+        assert_eq!(host_rule(3, false, Some("imported")), HostRule::Allocate(AmdDriver(3)));
+        assert_eq!(host_rule(4, false, Some("imported")), HostRule::Allocate(NoImport));
+        assert_eq!(host_rule(5, false, None), HostRule::Allocate(NoImport));
+        // Any other value is as unset.
+        for other in [Some("bogus"), Some(""), Some("ALLOCATED")] {
+            assert_eq!(host_rule(4, true, other), HostRule::Import, "{other:?}");
+            assert_eq!(host_rule(3, true, other), HostRule::Allocate(AmdDriver(3)), "{other:?}");
+        }
+        assert_eq!(host_rule(4, true, Some(" allocated\n")), HostRule::Allocate(TestSwitch));
+    }
+
+    #[test]
+    fn the_host_rule_names_its_reason() {
+        use AllocateWhy::*;
+        assert!(HostRule::Allocate(AmdDriver(3)).to_string().contains("driver id 3"));
+        assert!(HostRule::Allocate(NoImport).to_string().contains("VK_EXT_external_memory_host"));
+        assert!(HostRule::Allocate(TestSwitch).to_string().contains("ARES_TEST_VULKAN_HOST_PAGES"));
+        assert!(HostRule::Import.to_string().contains("imported in place"));
     }
 
     fn facts(own: u32, range: Option<(u32, u32)>) -> WidthFacts {

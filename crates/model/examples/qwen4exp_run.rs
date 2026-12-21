@@ -197,7 +197,7 @@ fn parse() -> Result<Args, AnyError> {
         shared: None,
         owners: "rule".into(),
         worker_picks: None,
-        keys: KeyFormat::F32,
+        keys: KeyFormat::F16,
         placement: false,
         read_time: false,
         profile: Vec::new(),

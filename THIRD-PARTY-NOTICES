@@ -36,6 +36,13 @@ From its Vulkan backend (ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp at comm
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86): the register tiling of the matrix
 product without cooperative matrices, in the prompt kernels of devices without
 them (crates/vulkan/shaders/mm_tile_core.glsl).
+From its Vulkan backend (ggml/src/ggml-vulkan/ggml-vulkan.cpp at commit
+075e6c75d97b12089026c8cfa78256ae3ba183da): the classes of a device's architecture from its
+properties (get_device_architecture), the drivers and architectures whose cooperative matrices
+are not used (ggml_vk_khr_cooperative_matrix_support) and Turnip's broken integer dot product
+(ggml_vk_integer_dot_broken), in crates/vulkan/src/gate.rs; and the fields of a device's fault
+report and the driver that must not be asked for it (ggml_vk_print_device_fault_info, in
+crates/vulkan/src/fault.rs).
 From its CUDA backend (ggml/src/ggml-cuda/mma.cuh at commit
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86, the Turing branches of `mma`): the
 tensor-core products of Turing, m16n8k16 as two m16n8k8 and m16n8k32 as four

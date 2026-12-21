@@ -120,3 +120,84 @@ fn a_round_trip_through_the_facade_on_cuda() {
     let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
     round_trip::<Cuda>(&device);
 }
+
+/// A device takes host pages where they lie, or has memory the driver allocated for the host
+/// (#438): `HostDevice` says which, and each way gives memory the CPU reads and writes at the
+/// speed of RAM and the device copies from and to.
+#[test]
+fn host_memory_is_taken_in_place_or_allocated_as_the_device_says_on_vulkan() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
+        return;
+    }
+    let ordinals = ares_vulkan::test_devices().expect("the Vulkan loader");
+    if ordinals.is_empty() {
+        eprintln!("skipped: the switches leave no device (the reasons are above)");
+        return;
+    }
+    leave_at_exit();
+    let devices: Vec<ares_vulkan::Device> =
+        ordinals.iter().map(|&i| ares_vulkan::Device::open(i).unwrap()).collect();
+    for device in &devices {
+        let host = ares_gpu::HostDevice::from(device);
+        assert_eq!(host.imports_host_pages(), device.imports_host_pages());
+        let len = 1 << 20;
+        let stream = <Vulkan as Gpu>::Stream::new(device).unwrap();
+        let copy = |memory: &mut ares_gpu::HostPinned| {
+            for (i, byte) in memory.iter_mut().enumerate() {
+                *byte = (i * 7 + 3) as u8;
+            }
+            let buffer = <Vulkan as Gpu>::DeviceBuffer::new(device, len as u64).unwrap();
+            // SAFETY: the ranges are `len` bytes of the memory and of the buffer, and the stream
+            // is synchronized before either is read or dropped.
+            unsafe {
+                stream.copy_from_host(buffer.ptr(), memory.as_ptr(), len).unwrap();
+                stream.synchronize().unwrap();
+                memory.fill(0);
+                stream.copy_to_host(memory.as_mut_ptr(), buffer.ptr(), len).unwrap();
+                stream.synchronize().unwrap();
+            }
+            assert!(memory.iter().enumerate().all(|(i, b)| *b == (i * 7 + 3) as u8));
+        };
+        // Allocated by the driver, which a device that takes no host pages must give, and one
+        // that takes them may.
+        let (mut memory, at) = host.allocated(len, true).unwrap();
+        assert!(memory.iter().all(|b| *b == 0), "zeroed on request");
+        assert_ne!(at, ares_gpu::DevicePtr::NULL);
+        assert_eq!(memory.as_ptr() as usize % 4096, 0, "a page of its own");
+        copy(&mut memory);
+        let (mut memory, _) = host.allocated(len, false).unwrap();
+        copy(&mut memory);
+        if host.imports_host_pages() {
+            // The device's own pages, locked where they lie.
+            let mut pages = vec![0u8; 2 * len];
+            let start = pages.as_mut_ptr() as usize;
+            let aligned = start.next_multiple_of(4096) as *mut u8;
+            // SAFETY: `len` bytes from the first page inside the vector, which outlives the lock.
+            let lock = unsafe { host.register(aligned, len, false) }.unwrap();
+            drop(lock);
+            // SAFETY: as above, with the address the device reads them at.
+            let (lock, _) = unsafe { host.mapped(aligned, len) }.unwrap();
+            drop(lock);
+        } else {
+            // SAFETY: the range is not read: the device refuses it before.
+            let refused = unsafe { host.register(std::ptr::null(), 4096, false) };
+            assert!(refused.is_err(), "{} takes no host pages", host.name());
+        }
+    }
+    std::mem::forget(devices);
+}
+
+/// CUDA locks the host's own pages and allocates none.
+#[test]
+fn cuda_takes_host_pages_in_place_and_refuses_to_allocate() {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+        return;
+    }
+    let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
+    let host = ares_gpu::HostDevice::from(&device);
+    assert!(host.imports_host_pages());
+    let error = host.allocated(1 << 20, false).unwrap_err().to_string();
+    assert!(error.contains("CUDA locks the host's own pages"), "{error}");
+}

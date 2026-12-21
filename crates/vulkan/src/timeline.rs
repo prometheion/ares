@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use ash::vk;
 
 use crate::device::Device;
-use crate::error::{Check, Error, Result};
+use crate::error::{Check, CheckLost, Error, Result};
 use crate::stream::Stream;
 
 struct Handle {
@@ -224,7 +224,7 @@ impl HostGate {
     pub fn value(&self) -> Result<u64> {
         // SAFETY: a timeline semaphore of this device.
         unsafe { self.device.raw().get_semaphore_counter_value(self.semaphore) }
-            .check("vkGetSemaphoreCounterValue")
+            .check_lost(&self.device, "vkGetSemaphoreCounterValue")
     }
 }
 

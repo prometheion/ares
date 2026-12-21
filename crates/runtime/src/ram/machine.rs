@@ -89,10 +89,14 @@ impl MemorySource for Meminfo {
         lower(Self::field("MemAvailable:"), Cgroup::of_this_process().and_then(Cgroup::available))
     }
 
-    /// The resident memory of this process (`/proc/self/statm`).
+    /// The resident memory of this process (`/proc/self/statm`), and the memory the drivers of
+    /// its devices allocated for the host that the kernel does not count there (AMD's Vulkan
+    /// drivers', #438): the machine's available memory is lower by what the process holds of
+    /// both, and a rule that saw only the first would take the second for other programs growing.
     fn own(&self) -> Option<u64> {
         let text = std::fs::read_to_string("/proc/self/statm").ok()?;
-        text.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(4096)
+        let resident = text.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(4096)?;
+        resident.checked_add(ares_gpu::driver_host_bytes_outside_rss())
     }
 }
 

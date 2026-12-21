@@ -440,6 +440,11 @@ fn apply(preset: &mut Preset, within: Within, key: &Key) -> Result<Applied, Stri
         }
         _ => {}
     }
+    if name == options::RETIRED_KEYS {
+        // Removed, accepted and ignored: the pooled keys are always f16.
+        options::ignore_retired(format!("'keys' in the preset file, line {}", key.line));
+        return Ok(Applied::Option);
+    }
     let unknown = "'ares --help' lists the options; the keys that exist only in a preset file \
                    are aliases, load-on-startup and idle-unload";
     let opt = options::of_key(name, unknown)?;
@@ -475,6 +480,17 @@ mod tests {
         let given: Vec<_> =
             given.iter().map(|(flag, value)| (*flag, (*value).to_owned())).collect();
         Presets::parse(text, Path::new("m.ini"), &given, &|path| path != Path::new("/gone.gguf"))
+    }
+
+    #[test]
+    fn the_removed_keys_key_is_accepted_and_changes_nothing() {
+        options::take_ignored();
+        let plain = parse("[m]\nmodel = /m.gguf\n", &[]).unwrap();
+        for key in ["keys = f16", "keys = f32", "keys = anything"] {
+            let got = parse(&format!("[*]\n{key}\n[m]\nmodel = /m.gguf\n{key}\n"), &[]).unwrap();
+            assert_eq!(got.models[0].options, plain.models[0].options);
+        }
+        assert_eq!(options::take_ignored().len(), 6);
     }
 
     fn refused(text: &str) -> String {

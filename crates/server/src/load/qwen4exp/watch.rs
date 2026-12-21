@@ -59,12 +59,20 @@ pub(super) fn watch_drafts<B: MixtureGpu>(model: Weak<Qwen4Exp<B>>) {
 /// layers of wide steps waited for. Ends with the model.
 pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Qwen4Exp<B>>) {
     let watch = move || {
-        let (mut requests, mut layers) = (0, 0);
+        let (mut requests, mut layers, mut bounced) = (0, 0, false);
         loop {
             std::thread::sleep(DRAFT_WATCH);
             let Some(model) = model.upgrade() else { return };
             let mut read = false;
             if let Some(stats) = model.read_stats() {
+                if stats.bounced > 0 && !bounced {
+                    bounced = true;
+                    tracing::info!(
+                        "reads into the tier go through a buffer: the driver's memory takes no \
+                         direct reads ({} chunks so far, #438)",
+                        stats.bounced
+                    );
+                }
                 let now = stats.demand.requests + stats.prefetch.requests;
                 read = now != requests;
                 if read {

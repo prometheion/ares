@@ -7,6 +7,12 @@
 //! the memory the machine has. Page-locked memory is not reclaimed by the
 //! kernel, so nothing but this gives it back.
 //!
+//! On a device that takes no host pages (AMD's Vulkan drivers, #438) a piece cannot be locked
+//! where it lies: its locker gives it memory of its own, which the driver allocated and the host
+//! maps ([`Locked::elsewhere`]). The region is then address space only, never touched
+//! (`PROT_NONE`), the offsets keep their meaning, and [`HostRegion::at`] turns an offset into the
+//! address in its piece's own memory.
+//!
 //! A piece is locked once: a released piece keeps its lock until its
 //! [`Released`] is dropped and its unlock done (where no step runs, see
 //! [`ares_cuda::gate`]), and it is not locked again before. The driver
@@ -31,25 +37,62 @@ pub const PIECE: usize = 64 << 20;
 /// The region starts on this boundary, which is that of a huge page.
 const ALIGN: usize = 2 << 20;
 
+/// A locked piece of a region: what holds it, and where its bytes lie.
+pub struct Locked {
+    /// Holds the piece; dropping it unlocks the piece or frees its memory, where no step runs
+    /// (the region retires it with [`ares_cuda::gate::retire`]).
+    pub hold: Box<dyn Any + Send>,
+    /// Where the piece's bytes lie when not at their place in the region: memory of the
+    /// piece's own (the driver's, #438), whole pages, aligned to a page. `None`: in place.
+    pub at: Option<NonNull<u8>>,
+}
+
+impl std::fmt::Debug for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Locked({})", self.at.map_or("in place".to_owned(), |at| format!("at {at:p}")))
+    }
+}
+
+impl Locked {
+    /// A piece locked where it lies in the region.
+    pub fn here(hold: Box<dyn Any + Send>) -> Self {
+        Self { hold, at: None }
+    }
+
+    /// A piece whose bytes lie at `at`, in memory of its own.
+    pub fn elsewhere(hold: Box<dyn Any + Send>, at: NonNull<u8>) -> Self {
+        Self { hold, at: Some(at) }
+    }
+}
+
 /// Page-locks pieces of a region.
 pub trait Locker: Send {
-    /// Page-locks `len` bytes at `ptr`. What comes back unlocks them when it
-    /// is dropped. A range that a lock still covers is not locked again (a
-    /// device's lock fails then).
+    /// Page-locks `len` bytes at `ptr`, or, where [`Locker::in_place`] is false, gives the
+    /// piece memory of its own of `len` bytes ([`Locked::elsewhere`]; `ptr` is then only where
+    /// the piece lies in the region's address space). What comes back unlocks or frees them
+    /// when it is dropped. A range that a lock still covers is not locked again (a device's
+    /// lock fails then).
     ///
     /// # Safety
     ///
     /// The range must be mapped, start on a page and be whole pages, and
-    /// stay mapped until the returned value has been dropped.
-    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError>;
+    /// stay mapped until the returned value has been dropped (for a locker that is not in
+    /// place: `ptr` is not read or written).
+    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError>;
+
+    /// Whether pieces are locked where they lie in the region. Asked once, when the region is
+    /// made. False: every piece has memory of its own, and the region is address space only.
+    fn in_place(&self) -> bool {
+        true
+    }
 }
 
 /// Locks nothing: for tests and for a store whose device is not a GPU.
 struct NoLock;
 
 impl Locker for NoLock {
-    unsafe fn lock(&mut self, _: *mut u8, _: usize) -> Result<Box<dyn Any + Send>, StoreError> {
-        Ok(Box::new(()))
+    unsafe fn lock(&mut self, _: *mut u8, _: usize) -> Result<Locked, StoreError> {
+        Ok(Locked::here(Box::new(())))
     }
 }
 
@@ -57,11 +100,19 @@ impl Locker for NoLock {
 struct DeviceLock(ares_gpu::HostDevice);
 
 impl Locker for DeviceLock {
-    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
-        // Mapped for the devices, as the engine's tier is (`PinnedRam::expert_pieces`).
-        // SAFETY: the caller's contract is that of the registration.
-        let registration = unsafe { crate::ram::lock_for_device(&self.0, ptr, len, "RAM tier")? };
-        Ok(Box::new(registration))
+    unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Locked, StoreError> {
+        // Mapped for the devices, as the engine's tier is (`PinnedRam::expert_pieces`), or, on a
+        // device that takes no host pages, memory of the piece's own (#438).
+        // SAFETY: the caller's contract is that of the lock.
+        let (hold, at) = unsafe { crate::ram::lock_piece(&self.0, ptr, len, "RAM tier")? };
+        Ok(match at {
+            Some(at) => Locked::elsewhere(Box::new(hold), at),
+            None => Locked::here(Box::new(hold)),
+        })
+    }
+
+    fn in_place(&self) -> bool {
+        self.0.imports_host_pages()
     }
 }
 
@@ -79,14 +130,19 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
-    fn new(len: usize) -> Result<Self, StoreError> {
+    /// Address space of `len` bytes: memory the tier's slots lie in (`in_place`), or, where
+    /// every piece has memory of its own, address space nothing may touch (`PROT_NONE`: a
+    /// pointer into it that was not turned into its piece's address faults, where it would read
+    /// zero pages).
+    fn new(len: usize, in_place: bool) -> Result<Self, StoreError> {
         let mapped = len.next_multiple_of(ALIGN) + ALIGN;
+        let prot = if in_place { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_NONE };
         // SAFETY: an anonymous mapping of fresh address space.
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 mapped,
-                libc::PROT_READ | libc::PROT_WRITE,
+                prot,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
@@ -125,6 +181,10 @@ pub struct Released {
     releasing: Arc<AtomicBool>,
     at: usize,
     len: usize,
+    /// Whether the piece lay in the region: its pages go back to the system with
+    /// `MADV_DONTNEED`. A piece with memory of its own gives that back when its hold is
+    /// dropped.
+    in_place: bool,
 }
 
 impl Released {
@@ -151,6 +211,7 @@ impl Drop for Released {
             releasing: self.releasing.clone(),
             at: self.at,
             len: self.len,
+            in_place: self.in_place,
         };
         // Unlocked first (locked pages cannot be given back), then returned:
         // a tuple drops its fields in order.
@@ -165,14 +226,21 @@ struct GiveBack {
     releasing: Arc<AtomicBool>,
     at: usize,
     len: usize,
+    in_place: bool,
 }
 
 impl Drop for GiveBack {
     fn drop(&mut self) {
-        // SAFETY: the range is whole pages inside the mapping, which this
-        // holds, and no slot of the tier lies in the piece any more.
-        unsafe {
-            libc::madvise(self.map.ptr.as_ptr().add(self.at).cast(), self.len, libc::MADV_DONTNEED);
+        if self.in_place {
+            // SAFETY: the range is whole pages inside the mapping, which this
+            // holds, and no slot of the tier lies in the piece any more.
+            unsafe {
+                libc::madvise(
+                    self.map.ptr.as_ptr().add(self.at).cast(),
+                    self.len,
+                    libc::MADV_DONTNEED,
+                );
+            }
         }
         // The piece may be locked again; whoever sees this sees it unlocked.
         self.releasing.store(false, Ordering::Release);
@@ -193,6 +261,11 @@ pub struct HostRegion {
     spans: Vec<(usize, usize)>,
     /// The bytes the store locks when it is built.
     start: usize,
+    /// Whether pieces are locked where they lie ([`Locker::in_place`]); not: each locked piece
+    /// has memory of its own, at its entry of `bases`.
+    in_place: bool,
+    /// Per piece, where its bytes lie while it is locked, if not in place.
+    bases: Vec<Option<NonNull<u8>>>,
 }
 
 // SAFETY: the region is memory that only the store uses, and the store is used
@@ -220,7 +293,8 @@ impl HostRegion {
     /// more or fewer as its owner says later.
     pub fn elastic(len: usize, start: usize, locker: Box<dyn Locker>) -> Result<Self, StoreError> {
         let len = len.max(1).next_multiple_of(4096);
-        let map = Arc::new(Mapping::new(len)?);
+        let in_place = locker.in_place();
+        let map = Arc::new(Mapping::new(len, in_place)?);
         Ok(Self {
             locks: vec![None],
             releasing: vec![Arc::default()],
@@ -229,6 +303,8 @@ impl HostRegion {
             len,
             spans: vec![(0, len)],
             start: start.min(len),
+            in_place,
+            bases: vec![None],
         })
     }
 
@@ -237,7 +313,10 @@ impl HostRegion {
     /// The memory is the process's own, locked in place for the device
     /// (`cuMemHostRegister`), not memory the driver allocates
     /// (`cuMemHostAlloc`): direct I/O cannot read into the driver's mapping,
-    /// and the reads of the tier would fall back to the page cache.
+    /// and the reads of the tier would fall back to the page cache. A device
+    /// that takes no host pages (AMD's Vulkan drivers, #438) has memory of its
+    /// own for each piece, which the reader's reads reach through a buffer
+    /// (`ares_io`'s EFAULT bounce).
     pub fn pinned(
         device: impl Into<ares_gpu::HostDevice>,
         ledger: &mut Ledger,
@@ -267,9 +346,45 @@ impl HostRegion {
     pub(super) fn cut(&mut self, spans: &[(usize, usize)]) {
         debug_assert!(self.locks.iter().all(Option::is_none), "before anything is locked");
         debug_assert!(spans.iter().all(|(at, len)| at + len <= self.len));
+        debug_assert!(
+            spans.windows(2).all(|pair| pair[0].0 + pair[0].1 <= pair[1].0),
+            "the pieces lie in ascending order ({spans:?})"
+        );
         self.spans = spans.to_vec();
         self.locks = spans.iter().map(|_| None).collect();
         self.releasing = spans.iter().map(|_| Arc::default()).collect();
+        self.bases = spans.iter().map(|_| None).collect();
+    }
+
+    /// Whether pieces are locked where they lie in the region ([`Locker::in_place`]). If not,
+    /// every locked piece has memory of its own, the region's own pages are never touched, and
+    /// an address in the tier is found with `HostRegion::at`.
+    pub fn in_place(&self) -> bool {
+        self.in_place
+    }
+
+    /// The address of `len` bytes at `offset` of the region: in place, that offset from the
+    /// start of the region; otherwise the same bytes in their piece's own memory
+    /// (`offset - piece start` from where the piece lies). A piece that is not locked has no
+    /// memory: the address then lies in the region's address space, which faults when it is
+    /// touched. The bytes must lie in one piece.
+    pub(super) fn at(&self, offset: usize, len: usize) -> *mut u8 {
+        debug_assert!(offset < self.len, "an offset {offset} in a region of {} bytes", self.len);
+        if !self.in_place {
+            let piece = self.spans.partition_point(|(start, _)| *start <= offset).saturating_sub(1);
+            let (start, piece_len) = self.spans[piece];
+            debug_assert!(
+                offset >= start && offset + len <= start + piece_len,
+                "{len} bytes at {offset} are not in one piece ({start}, {piece_len} bytes)"
+            );
+            if let Some(base) = self.bases[piece] {
+                // SAFETY: the offset is inside the piece's own memory, which is as long as
+                // the piece and stays until the piece is released.
+                return unsafe { base.as_ptr().add(offset - start) };
+            }
+        }
+        // SAFETY: the offset is inside the region's address space.
+        unsafe { self.map.ptr.as_ptr().add(offset) }
     }
 
     pub(super) fn ptr(&self) -> NonNull<u8> {
@@ -335,17 +450,49 @@ impl HostRegion {
         // SAFETY: the piece is whole pages of the mapping, which outlives
         // the lock: the locks are dropped before the mapping, and a released
         // piece holds the mapping.
-        self.locks[index] = Some(unsafe { self.locker.lock(ptr, len)? });
+        let locked = unsafe { self.locker.lock(ptr, len)? };
+        match (self.in_place, locked.at) {
+            (true, None) => {}
+            (false, Some(at)) if (at.as_ptr() as usize).is_multiple_of(4096) => {
+                self.bases[index] = Some(at);
+            }
+            (true, Some(_)) => {
+                return Err(StoreError::Plan(format!(
+                    "piece {index} of the RAM tier was locked in memory of its own, in a region \
+                     that locks its pieces in place"
+                )));
+            }
+            (false, Some(at)) => {
+                return Err(StoreError::Plan(format!(
+                    "piece {index} of the RAM tier lies at {at:p}, which is not on a page"
+                )));
+            }
+            (false, None) => {
+                return Err(StoreError::Plan(format!(
+                    "piece {index} of the RAM tier was locked in place, in a region whose pieces \
+                     have memory of their own"
+                )));
+            }
+        }
+        self.locks[index] = Some(locked.hold);
         Ok(())
     }
 
     /// Gives piece `index` up. Nothing of the tier may lie in it.
     pub(super) fn release(&mut self, index: usize) -> Option<Released> {
         let lock = self.locks[index].take()?;
+        self.bases[index] = None;
         let (at, len) = self.span(index);
         let releasing = self.releasing[index].clone();
         releasing.store(true, Ordering::Release);
-        Some(Released { lock: Some(lock), map: self.map.clone(), releasing, at, len })
+        Some(Released {
+            lock: Some(lock),
+            map: self.map.clone(),
+            releasing,
+            at,
+            len,
+            in_place: self.in_place,
+        })
     }
 }
 
@@ -395,6 +542,95 @@ mod tests {
         let (ptr, _) = region.piece_ptr(1);
         // SAFETY: as above.
         assert_eq!(unsafe { *ptr }, 0);
+    }
+
+    /// #438: where pieces have memory of their own the offsets keep their meaning and `at` finds
+    /// each piece's bytes in its own memory, a released piece's memory goes with its release, and
+    /// the piece gets new memory when it is locked again.
+    #[test]
+    fn a_piece_locked_elsewhere_is_found_at_its_own_address_and_released_with_it() {
+        use crate::testing::DisplacedLocker;
+        const MIB: usize = 1 << 20;
+        let locker = DisplacedLocker::new();
+        let live = locker.clone();
+        let mut region = HostRegion::elastic(24 * MIB, 24 * MIB, Box::new(locker)).unwrap();
+        assert!(!region.in_place());
+        let spans: Vec<(usize, usize)> = (0..3).map(|i| (i * 8 * MIB, 8 * MIB)).collect();
+        region.cut(&spans);
+        region.lock(0).unwrap();
+        region.lock(2).unwrap();
+        assert_eq!(live.bytes(), 16 * MIB);
+        // A byte of piece 0 is at its own memory, not at the region's address.
+        let base0 = region.bases[0].expect("piece 0 has memory").as_ptr();
+        assert_eq!(region.at(5, 1), base0.wrapping_add(5));
+        assert_ne!(base0, region.ptr().as_ptr());
+        let base2 = region.bases[2].expect("piece 2 has memory").as_ptr();
+        assert_eq!(region.at(16 * MIB + 77, 100), base2.wrapping_add(77));
+        // The piece's memory is as long as the piece, and written through its address.
+        // SAFETY: the piece is 8 MiB of live memory of the locker.
+        unsafe { region.at(8 * MIB - 4, 4).write_bytes(7, 4) };
+        // SAFETY: as above; piece 0 and piece 2 are 8 MiB each.
+        unsafe {
+            assert_eq!(*base0.add(8 * MIB - 1), 7, "the last byte of piece 0");
+            assert_eq!(*base2, 0xA5, "the first byte of another piece");
+        }
+        // Piece 1 is not locked: its address lies in the region's address space.
+        assert_eq!(region.at(8 * MIB + 3, 1), region.ptr().as_ptr().wrapping_add(8 * MIB + 3));
+        // Released: nothing more is given back to the system by madvise, and the memory goes
+        // when the release is dropped.
+        let released = region.release(2).expect("locked");
+        assert_eq!(region.bases[2], None);
+        assert_eq!(live.bytes(), 16 * MIB, "not before it is dropped");
+        assert!(region.lock(2).is_err(), "a piece on its way back is not locked again");
+        drop(released);
+        assert_eq!(live.bytes(), 8 * MIB);
+        assert!(!region.is_releasing(2));
+        assert_eq!(region.at(16 * MIB + 77, 1), region.ptr().as_ptr().wrapping_add(16 * MIB + 77));
+        // Locked again, it is memory of its own once more.
+        region.lock(2).unwrap();
+        assert_eq!(live.bytes(), 16 * MIB);
+        assert!(region.bases[2].is_some());
+        // SAFETY: as above.
+        assert_eq!(unsafe { *region.at(16 * MIB + 77, 1) }, 0xA5);
+    }
+
+    /// A locker whose pieces are not where it said they would be is refused by name: a piece in
+    /// place in a region of memory of their own, a piece with memory of its own in a region that
+    /// is in place, and memory that is not on a page.
+    #[test]
+    fn a_piece_in_the_wrong_place_for_its_region_is_refused() {
+        /// Says what `claims_in_place` says and gives `answer`'s kind of piece.
+        struct Wrong {
+            claims_in_place: bool,
+            answer: fn(*mut u8) -> Locked,
+        }
+        impl Locker for Wrong {
+            unsafe fn lock(&mut self, ptr: *mut u8, _: usize) -> Result<Locked, StoreError> {
+                Ok((self.answer)(ptr))
+            }
+            fn in_place(&self) -> bool {
+                self.claims_in_place
+            }
+        }
+        let elsewhere = |ptr: *mut u8| Locked::elsewhere(Box::new(()), NonNull::new(ptr).unwrap());
+        let unaligned = |ptr: *mut u8| {
+            Locked::elsewhere(Box::new(()), NonNull::new(ptr.wrapping_add(8)).unwrap())
+        };
+        let here = |_: *mut u8| Locked::here(Box::new(()));
+        type Answer = fn(*mut u8) -> Locked;
+        let cases: [(bool, Answer, &str); 3] = [
+            (false, here, "was locked in place"),
+            (true, elsewhere, "memory of its own, in a region that locks its pieces in place"),
+            (false, unaligned, "not on a page"),
+        ];
+        for (claims_in_place, answer, said) in cases {
+            let wrong = Wrong { claims_in_place, answer };
+            let mut region =
+                HostRegion::elastic(8 << 20, 8 << 20, Box::new(wrong)).expect("address space");
+            let error = region.lock(0).unwrap_err().to_string();
+            assert!(error.contains("piece 0 of the RAM tier") && error.contains(said), "{error}");
+            assert!(!region.is_locked(0), "nothing is held after a refusal");
+        }
     }
 
     /// How long a device's lock on a GiB of the region takes in pieces of

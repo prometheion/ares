@@ -75,7 +75,14 @@ weight kernels need (the integer dot product, 8- and 16-bit storage, subgroups o
 **Prompts** run on the device's cooperative matrices where it has them
 (`VK_KHR_cooperative_matrix`). Elsewhere they run on tiles in shared memory, which needs f16
 arithmetic (`shaderFloat16`): Intel's integrated GPUs, AMD before RDNA3, older NVIDIA cards. The
-load log's line of products says which.
+matrices are used on drivers and architectures known to run them right; elsewhere the load first
+checks them against the host, and the line of products says what it found. Some drivers are never
+used for them (AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line
+of products says which.
+
+**Lost devices.** When a driver loses a device (a crash or a reset), the error names what the
+driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access
+it was, and the vendor's code.
 
 **Integrated GPUs.** A step of many rows of a large model can take longer than the driver lets
 one piece of work run (Intel's i915: 20 s). The driver then ends it, its results are lost, and
@@ -210,6 +217,22 @@ video memory only. The kernel then moves other memory out of the card to make ro
 that is not enough, it still places the buffer in system memory, and the log says so.
 
 </details>
+
+AMD's Vulkan drivers (RADV, AMDVLK and AMD's own) cannot read the engine's host memory in place:
+every submission would make amdgpu look up each page of it again, and a step with the RAM tier
+imported took 24 s on an RX 9070 XT. Ares tells these drivers apart by their id and gives the
+RAM tier of experts and the K and V beyond the card's memory memory that the driver allocates
+instead (the log has a line `device N: host memory: the driver's own memory, in pieces` for
+each card that does). `--ram` is the same
+limit, the tier still grows and shrinks with the machine, and loading is as fast. The memory is
+expected not to be part of the process's resident memory then, so `top` may show less than `--ram`
+for the process.
+Reads into the tier go through a buffer for it, which costs a copy that the log names once. A
+mixture (every model with experts, as the Qwen4 35B-A3B) keeps a RAM tier, and the cards cannot
+read each other's driver memory, so on AMD's drivers it runs on one card: with no `--split` and no
+`--devices` the load takes the main card by itself and says so in the log; `--split single` or
+`--devices` with one card ask for it, and `--devices` with several cards, or a split over them,
+are refused at the load by name.
 
 A Vulkan driver names the largest buffer it makes (`maxBufferSize`: 4 GiB on AMD's RADV and
 Intel's ANV). The engine keeps every buffer under it: the weights, the K and V, and a mixture's

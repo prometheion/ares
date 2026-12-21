@@ -160,11 +160,13 @@ drafter is the model file's block, a file the operator named, or the model's **o
 - **Family.** The official drafter belongs to every file of the model's family: `table::family`
   compares the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the
   norms, gets it, and a model with other norms never does (`--drafters mtp` refuses it by name).
-- **Default.** For a model by name the default is `mtp` where the table says so
-  (`Named::mtp_by_default`, true for every model of the table), else none. A mixture's block by
-  default is weighed at its first load with a setup ([speculation.md](speculation.md), "The
-  policy"). `tools/hub-table.py` refuses true where the family's quant at the table's revision
-  carries another block than `Named::mtp`.
+- **Default.** For a model the table knows, by name or by a file whose family it matches, the
+  default is `mtp` where the table says so (`Named::mtp_by_default`, true for every model of the
+  table), else none. A file of a model the table does not know that carries an MTP block drafts
+  with it by default too. A mixture's block by default is weighed at its first load with a
+  setup ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
+  `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
+  another block than `Named::mtp`.
 - **Setup's preset.** `ares setup` writes `drafters = none` where the field is false and no
   `drafters` key where it is true, so the preset loads as the model by name does (a named
   `drafters = mtp` would skip the weighing of a mixture's block).
@@ -180,9 +182,10 @@ with the MTP block).
   the table's revision.
 - `Named::older_mtp` holds a norm of each older block (`blk.40.nextn.enorm.weight`, read by the
   tool at each older revision).
-- By name, a file with an older block drafts with none by default (`older_by_default`: the older
-  block measured slower than none on one 12 GiB card). The plan says so with the remedies: move
-  the file away so a load by name fetches the quant at the table's revision, or name the new
+- By name or by a file of the model's family, a file with an older block drafts with none by
+  default (`older_by_default`: the older block measured slower than none on one 12 GiB card). The
+  plan says so with the remedies: by name, move the file away so a load fetches the quant at the
+  table's revision; by file, update the file or fetch it again at that revision; or name the new
   block's file with `--drafters FILE`. As where a default block does not pay, `--window` and
   `--draft-vocab` are then dropped from the load with a warning, not refused.
 - Asked for (`--drafters mtp`, or a named file with the older block), `older_block` says once in
