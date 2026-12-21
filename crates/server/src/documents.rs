@@ -1057,10 +1057,11 @@ mod tests {
     #[test]
     fn a_reader_that_fails_or_hangs_refuses_the_pdf() {
         let reason = unreadable(&"the reader failed on it");
+        // The stand-ins leave no core dump behind (`ulimit -c 0`).
         for script in [
             // A panic of the release build, a stack that overflowed.
-            "cat >/dev/null; echo 'thread main panicked' >&2; kill -ABRT $$",
-            "kill -SEGV $$",
+            "ulimit -c 0; cat >/dev/null; echo 'thread main panicked' >&2; kill -ABRT $$",
+            "ulimit -c 0; kill -SEGV $$",
             // A panic that unwound out of `main`.
             "cat >/dev/null; exit 101",
             // An answer that is not one.

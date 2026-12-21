@@ -25,9 +25,11 @@ fn chat_with_file(data: &str) -> String {
 #[tokio::test]
 async fn a_reader_that_dies_on_a_pdf_refuses_it_and_the_server_serves_on() {
     // The reader reads the PDF and aborts, as an `ares` built for release does on a panic
-    // of the parser. Named before the routes name the `ares` binary, it is the one they use.
+    // of the parser, and leaves no core dump. Named before the routes name the `ares` binary,
+    // it is the one they use.
     let reader = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("dying-pdf-reader");
-    let script = "#!/bin/sh\ncat >/dev/null\necho 'the parser panicked' >&2\nkill -ABRT $$\n";
+    let script =
+        "#!/bin/sh\nulimit -c 0\ncat >/dev/null\necho 'the parser panicked' >&2\nkill -ABRT $$\n";
     std::fs::write(&reader, script).unwrap();
     std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
     ares_server::read_pdfs_with(reader);
