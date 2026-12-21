@@ -48,6 +48,15 @@ impl Opened {
         }
     }
 
+    /// Whether the device takes host pages where they lie: a CUDA device always, a Vulkan
+    /// device by its driver ([`ares_vulkan::Device::imports_host_pages`], #438).
+    pub(crate) fn imports_host_pages(&self) -> bool {
+        match self {
+            Opened::Cuda(_) => true,
+            Opened::Vulkan(device, _) => device.imports_host_pages(),
+        }
+    }
+
     /// Its memory free and in total now.
     pub(crate) fn mem_info(&self) -> Result<MemInfo, ares_gpu::Error> {
         Ok(match self {

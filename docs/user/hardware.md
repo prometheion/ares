@@ -221,7 +221,11 @@ limit, the tier still grows and shrinks with the machine, and loading is as fast
 expected not to be part of the process's resident memory then, so `top` may show less than `--ram`
 for the process.
 Reads into the tier go through a buffer for it, which costs a copy that the log names once. A
-model that keeps its RAM tier over several cards runs on one card on AMD's drivers.
+mixture (every model with experts, as the Qwen4 35B-A3B) keeps a RAM tier, and the cards cannot
+read each other's driver memory, so on AMD's drivers it runs on one card: with no `--split` and no
+`--devices` the load takes the main card by itself and says so in the log; `--split single` or
+`--devices` with one card ask for it, and `--devices` with several cards, or a split over them,
+are refused at the load by name. A dense model runs over several AMD cards as before.
 
 A Vulkan driver names the largest buffer it makes (`maxBufferSize`: 4 GiB on AMD's RADV and
 Intel's ANV). The engine keeps every buffer under it: the weights, the K and V, and a mixture's
