@@ -134,7 +134,7 @@ pub struct PositionGrid {
 }
 
 /// What the check at load found of the attention on cooperative matrices, on a made-up problem
-/// of [`CHECK_HEADS`] heads of 72 values over [`CHECK_PATCHES`] patches.
+/// of 16 heads of 72 values over 2001 patches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttentionCheck {
     /// How far the kernel on matrices was from the one on tiles (relative root of the summed
