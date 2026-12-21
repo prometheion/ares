@@ -6,7 +6,7 @@
 // The language models' attention reads stored pages and wants heads of a multiple of 32
 // values; the tower's heads have 72 and its keys are the image's patches, all present at once,
 // up to 16384 of them. This kernel is the one that needs nothing of the device but f16 values
-// in storage and 8 KiB of shared memory; the one on cooperative matrices
+// in storage and 11 KiB of shared memory; the one on cooperative matrices
 // (`tower_attention_cm.glsl`) is the fast one where the device has them.
 //
 // It has the semantics of the CUDA kernel, the shape of FlashAttention 2: a workgroup of 64
@@ -14,14 +14,21 @@
 // of 16 staged in shared memory as f32 (converted once per workgroup, not once per query):
 // S = Q K^T with f32 sums of products of f16 operands (exact in f32, so only the order of the
 // sum differs from the tensor cores'), the softmax online in f32 in base 2 (the scores scaled by
-// scale * log2 e), the probabilities rounded to f16 (on the bits, `tower_round_f16`) and summed
-// as rounded, O += P V in f32, and O / l at the end. Queries past the last patch are computed
+// scale * log2 e), the probabilities rounded to f16 and summed as rounded (see "The rounding"
+// below), O += P V in f32, and O / l at the end. Queries past the last patch are computed
 // on zeros and not written; keys past it are left out of the chunk.
 //
 // Queries, keys and values are f16 rows of PITCH values (the head's values, then zeros up to a
 // multiple of 16), `heads[part][head][patch]` as `tower_rotate_heads.comp` writes them. `out_`
 // has rows of `n_head * D` f32 values per patch. The host launches the queries in chunks:
 // `q_first` is the first query of the launch. Grid: (queries / 64 rounded up, heads).
+//
+// The rounding: the probabilities go through shared memory as packed f16 pairs and are read back
+// from there, so that the sum and the product use the same rounded numbers. It is not
+// `float(float16_t(x))` and not `unpackHalf2x16(packHalf2x16(x))` in registers, which the NVIDIA
+// driver's compiler folds away (the first version of this kernel summed and multiplied unrounded
+// probabilities that way), and not the rounding on the bits (`f2h` of `attn_common.glsl`), which
+// costs this kernel about 6 % of its time on an RTX 4070 where the read-back costs about 1 %.
 #version 450
 #include "tower_common.glsl"
 
@@ -51,6 +58,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Hal
 
 shared vec4 key_rows[KEYS * D4];
 shared vec4 value_rows[KEYS * D4];
+shared uint round_pairs[KEYS / 2 * QUERIES];
 
 // Four f16 values at the address, as f32.
 vec4 load_quad(uint64_t at) {
@@ -108,10 +116,18 @@ void main() {
         const float next = max(m, top);
         const float alpha = exp2(m - next);
         float sum = 0.0;
-        [[unroll]] for (uint j = 0; j < KEYS; j++) {
-            const float p = j < valid ? tower_round_f16(exp2(s[j] - next)) : 0.0;
-            s[j] = p;
-            sum += p;
+        // The pairs of a key pair are a row of the 64 queries' words, one bank each.
+        [[unroll]] for (uint j = 0; j < KEYS; j += 2) {
+            const float p0 = j < valid ? exp2(s[j] - next) : 0.0;
+            const float p1 = j + 1 < valid ? exp2(s[j + 1] - next) : 0.0;
+            round_pairs[(j / 2) * QUERIES + tid] = packHalf2x16(vec2(p0, p1));
+        }
+        [[unroll]] for (uint j = 0; j < KEYS; j += 2) {
+            const vec2 p = unpackHalf2x16(round_pairs[(j / 2) * QUERIES + tid]);
+            s[j] = p.x;
+            s[j + 1] = p.y;
+            sum += p.x;
+            sum += p.y;
         }
         l = l * alpha + sum;
         m = next;

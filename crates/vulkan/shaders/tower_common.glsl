@@ -59,52 +59,6 @@ float tower_block_max(float v) {
     return top;
 }
 
-// `x` rounded to the nearest f16 (ties to even) and back, as CUDA's `__float2half_rn` and
-// `__half2float`: the probabilities of the attention are rounded so before they are summed and
-// multiplied with the values. It is done on the bits, as `f2h` of `attn_common.glsl` is,
-// because Vulkan leaves the rounding of a conversion open (`float(float16_t(x))` is the
-// identity on the NVIDIA driver's compiler, which folds the pair away, and a driver is free
-// to cut the bits instead of rounding them). Overflow gives infinity, which no probability
-// (at most 1) reaches.
-float tower_round_f16(float x) {
-    const uint u = floatBitsToUint(x);
-    const uint sign = (u >> 16) & 0x8000u;
-    const uint e = (u >> 23) & 0xffu;
-    uint m = u & 0x7fffffu;
-    uint bits;
-    if (e == 255u) {
-        bits = sign | 0x7c00u | (m != 0u ? (0x200u | (m >> 13)) : 0u);
-    } else {
-        const int ex = int(e) - 127 + 15;
-        if (ex >= 31) {
-            bits = sign | 0x7c00u;
-        } else if (ex <= 0) {
-            // Subnormal or zero: the 24-bit significand shifted into the 10 bits below 2^-14.
-            if (ex < -10) {
-                bits = sign;
-            } else {
-                m |= 0x800000u;
-                const uint shift = uint(14 - ex);
-                uint half_bits = m >> shift;
-                const uint rem = m & ((1u << shift) - 1u);
-                const uint mid = 1u << (shift - 1u);
-                if (rem > mid || (rem == mid && (half_bits & 1u) != 0u)) {
-                    half_bits++;
-                }
-                bits = sign | half_bits;
-            }
-        } else {
-            uint half_bits = (uint(ex) << 10) | (m >> 13);
-            const uint rem = m & 0x1fffu;
-            if (rem > 0x1000u || (rem == 0x1000u && (half_bits & 1u) != 0u)) {
-                half_bits++;
-            }
-            bits = sign | half_bits;
-        }
-    }
-    return unpackHalf2x16(bits).x;
-}
-
 // The tanh GELU, 0.5 x (1 + tanh(sqrt(2 / pi) x (1 + 0.044715 x^2))), in f32. Written as
 // x / (1 + exp(-2 a)) for the argument `a` of the tanh: the same function, with a precision
 // that does not depend on the driver's tanh (Vulkan leaves its accuracy open) and a result of

@@ -676,101 +676,155 @@ fn the_attention_matches_the_host() {
 
 /// The probabilities are rounded to f16 before they are summed and multiplied with the values,
 /// as CUDA's kernel does (`__float2half_rn`), and rounded to nearest, not cut: `float(float16_t(x))`
-/// is the identity on some drivers (the NVIDIA one folds the pair away) and the rounding of a
-/// conversion is open in Vulkan, so the shaders round on the bits. One query, whose first key
-/// scores 0 (the largest) and whose other keys score `-x` for the f16 values `x` in [0.5, 1): the
-/// probabilities `2^-x` lie in [0.5, 0.71), where the f16 values are 2^-11 apart, and the keys
-/// taken are those whose probability lies a fifth to two fifths of a step above an f16 value
-/// (rounding cuts) or below the next (rounding raises), far from a tie and from the f32
-/// roundings of `exp2`. The attention is the host's with the rounded probabilities, and far
-/// from the one that rounds nothing or cuts.
+/// is the identity on some drivers (the NVIDIA one folds the pair away), so the shaders store the
+/// probabilities as f16 and sum and multiply what they read back. Every query is the same, with
+/// a first key that scores 0 (the largest) and other keys that score `-x` for the f16 values `x`
+/// in a range, so that the probabilities `2^-x` lie where the f16 values are a known step apart,
+/// and the keys taken are those whose probability lies a fifth to two fifths of a step above an
+/// f16 value (rounding cuts) or below the next (rounding raises), far from a tie and from the f32
+/// roundings of `exp2`. Two ranges: probabilities of [0.5, 0.71), where the steps are 2^-11, and
+/// of 7.6e-6 to 3.1e-5, which f16 holds as subnormal values, in steps of 2^-24 (there the keys all
+/// round up, the sums of the rounded and the unrounded part by 6e-5). The attention is the host's
+/// with the rounded probabilities, and far from the one that rounds nothing or cuts.
 #[test]
 fn the_attention_rounds_the_probabilities_to_f16() {
-    const STEP: f64 = 1.0 / 2048.0;
     let d = 72usize;
-    // The keys: their scores, and the probabilities as the kernel's f16 sees them.
-    let mut scores = vec![0f32];
-    for bits in 0x3800u16..0x3c00 {
-        let x = f64::from(f16_to_f32(bits));
-        let position = (2f64.powf(-x) / STEP).fract();
-        if (0.2..0.4).contains(&position) || (0.6..0.8).contains(&position) {
-            scores.push(-(x as f32));
-        }
-    }
-    let patches = scores.len();
-    assert!(patches > 400, "{patches} keys");
-    let host_probability = |score: f32, how: fn(f64) -> f64| how(2f64.powf(f64::from(score)));
-    let rounded = |p: f64| (p / STEP).round() * STEP;
-    let cut = |p: f64| (p / STEP).floor() * STEP;
+    // The f16 value nearest `p` and the one at or below it, as the host's conversions see them.
+    let rounded = |p: f64| f64::from(f16_to_f32(f32_to_f16(p as f32)));
+    let cut = |p: f64| {
+        let bits = f32_to_f16(p as f32);
+        let nearest = f64::from(f16_to_f32(bits));
+        if nearest > p { f64::from(f16_to_f32(bits - 1)) } else { nearest }
+    };
     let exact = |p: f64| p;
-    let shape = HeadShape { n_head: 1, head_dim: d as u32, n_patches: patches as u32 };
-    let pitch = shape.pitch() as usize;
-    let mut rng = Rng(71);
-    let values: Vec<f32> =
-        (0..patches * d).map(|_| f16_to_f32(f32_to_f16(rng.unit() * 2.0))).collect();
-    let mut raw = vec![0u8; shape.bytes() as usize];
-    let mut put = |part: usize, patch: usize, k: usize, v: f32| {
-        let at = 2 * ((part * patches + patch) * pitch + k);
-        raw[at..at + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
-    };
-    for patch in 0..patches {
-        put(0, patch, 0, 1.0);
-        put(1, patch, 0, scores[patch]);
-        for k in 0..d {
-            put(2, patch, k, values[patch * d + k]);
-        }
+    struct Case {
+        name: &'static str,
+        scores: Vec<f32>,
+        raw: Vec<u8>,
+        shape: HeadShape,
+        want: Vec<f64>,
+        uncut: Vec<f64>,
+        cuts: Vec<f64>,
+        /// How far the kernel may be from the rounded rows, and how near the unrounded and the
+        /// cut rows it must not come.
+        bounds: (f64, f64, f64),
     }
-    let expected = |how: fn(f64) -> f64| -> Vec<f64> {
-        let p: Vec<f64> = scores.iter().map(|s| host_probability(*s, how)).collect();
-        let total: f64 = p.iter().sum();
-        (0..d)
-            .map(|k| (0..patches).map(|j| p[j] * f64::from(values[j * d + k])).sum::<f64>() / total)
-            .collect()
-    };
-    let (want, uncut, cuts) = (expected(rounded), expected(exact), expected(cut));
     let distance = |a: &[f64], b: &[f64]| {
         let diff: f64 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
         (diff / b.iter().map(|y| y * y).sum::<f64>()).sqrt()
     };
-    eprintln!(
-        "{patches} keys: the host's rounded probabilities are {:.2e} from the unrounded and \
-         {:.2e} from the cut ones",
-        distance(&want, &uncut),
-        distance(&want, &cuts)
-    );
+    let case = |name: &'static str, scores: Vec<f32>, bounds: (f64, f64, f64)| -> Case {
+        let patches = scores.len();
+        let shape = HeadShape { n_head: 1, head_dim: d as u32, n_patches: patches as u32 };
+        let pitch = shape.pitch() as usize;
+        let mut rng = Rng(71);
+        let values: Vec<f32> =
+            (0..patches * d).map(|_| f16_to_f32(f32_to_f16(rng.unit() * 2.0))).collect();
+        let mut raw = vec![0u8; shape.bytes() as usize];
+        let mut put = |part: usize, patch: usize, k: usize, v: f32| {
+            let at = 2 * ((part * patches + patch) * pitch + k);
+            raw[at..at + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+        };
+        for patch in 0..patches {
+            put(0, patch, 0, 1.0);
+            put(1, patch, 0, scores[patch]);
+            for k in 0..d {
+                put(2, patch, k, values[patch * d + k]);
+            }
+        }
+        let expected = |how: &dyn Fn(f64) -> f64| -> Vec<f64> {
+            let p: Vec<f64> = scores.iter().map(|s| how(2f64.powf(f64::from(*s)))).collect();
+            let total: f64 = p.iter().sum();
+            (0..d)
+                .map(|k| {
+                    (0..patches).map(|j| p[j] * f64::from(values[j * d + k])).sum::<f64>() / total
+                })
+                .collect()
+        };
+        let (want, uncut, cuts) = (expected(&rounded), expected(&exact), expected(&cut));
+        eprintln!(
+            "{name}, {patches} keys: the host's rounded probabilities are {:.2e} from the \
+             unrounded and {:.2e} from the cut ones",
+            distance(&want, &uncut),
+            distance(&want, &cuts)
+        );
+        Case { name, scores, raw, shape, want, uncut, cuts, bounds }
+    };
+    // The keys of the first range: `-x` for the f16 values x in [0.5, 1) whose probability lies in
+    // a band of a step of 2^-11.
+    let mut near_one = vec![0f32];
+    for bits in 0x3800u16..0x3c00 {
+        let x = f64::from(f16_to_f32(bits));
+        let position = (2f64.powf(-x) * 2048.0).fract();
+        if (0.2..0.4).contains(&position) || (0.6..0.8).contains(&position) {
+            near_one.push(-(x as f32));
+        }
+    }
+    assert!(near_one.len() > 400, "{} keys", near_one.len());
+    // The second: f16 values x in [15, 17), whose probability lies in the band that rounds up, a
+    // step of 2^-24 each, taken over and over so that the roundings add up.
+    let mut subnormal = vec![0f32];
+    let tiny: Vec<f32> = (0x4b80u16..0x4c40)
+        .map(|bits| -f16_to_f32(bits))
+        .filter(|x| {
+            let position = (2f64.powf(f64::from(*x)) * 16777216.0).fract();
+            (0.6..0.8).contains(&position)
+        })
+        .collect();
+    assert!(tiny.len() >= 10, "{} distinct scores", tiny.len());
+    while subnormal.len() < 4000 {
+        subnormal.push(tiny[subnormal.len() % tiny.len()]);
+    }
+    let cases = [
+        case("probabilities of 0.5 to 0.71", near_one, (3e-6, 1e-4, 1e-4)),
+        // The kernel on matrices is up to 1e-5 from the host's rounded rows here (the one on tiles
+        // 2e-6), and as far with the rounding done on the bits: it is its f32 accumulation of 125
+        // chunks onto the first key's 1, not the rounding. The rounding carries 7e-5, so the
+        // bounds still part the three.
+        case("subnormal probabilities", subnormal, (2.5e-5, 4e-5, 1e-4)),
+    ];
     // The scale makes the scores' base-2 form the scores themselves.
     let scale = std::f32::consts::LN_2;
     each_gpu(|gpu| {
-        let heads = gpu.bytes(&raw);
-        for on_tiles in [false, true] {
-            let out = gpu.poisoned((patches * d * 4) as u64);
-            unsafe {
-                if on_tiles {
-                    gpu.tower
-                        .attention_on_tiles(&gpu.stream, heads.ptr(), out.ptr(), shape, scale)
-                        .unwrap()
-                } else {
-                    gpu.tower.attention(&gpu.stream, heads.ptr(), out.ptr(), shape, scale).unwrap()
+        for c in &cases {
+            let patches = c.scores.len();
+            let heads = gpu.bytes(&c.raw);
+            for on_tiles in [false, true] {
+                let out = gpu.poisoned((patches * d * 4) as u64);
+                unsafe {
+                    if on_tiles {
+                        gpu.tower
+                            .attention_on_tiles(&gpu.stream, heads.ptr(), out.ptr(), c.shape, scale)
+                            .unwrap()
+                    } else {
+                        gpu.tower
+                            .attention(&gpu.stream, heads.ptr(), out.ptr(), c.shape, scale)
+                            .unwrap()
+                    }
+                };
+                let ours = gpu.read_f32(&out, patches * d);
+                // Every query is the same, so every row is.
+                let (mut worst_rounded, mut worst_uncut, mut worst_cut) =
+                    (0f64, f64::MAX, f64::MAX);
+                for row in ours.chunks(d) {
+                    let row: Vec<f64> = row.iter().map(|v| f64::from(*v)).collect();
+                    worst_rounded = worst_rounded.max(distance(&row, &c.want));
+                    worst_uncut = worst_uncut.min(distance(&row, &c.uncut));
+                    worst_cut = worst_cut.min(distance(&row, &c.cuts));
                 }
-            };
-            let ours = gpu.read_f32(&out, patches * d);
-            // Every query is the same, so every row is.
-            let (mut worst_rounded, mut worst_uncut, mut worst_cut) = (0f64, f64::MAX, f64::MAX);
-            for row in ours.chunks(d) {
-                let row: Vec<f64> = row.iter().map(|v| f64::from(*v)).collect();
-                worst_rounded = worst_rounded.max(distance(&row, &want));
-                worst_uncut = worst_uncut.min(distance(&row, &uncut));
-                worst_cut = worst_cut.min(distance(&row, &cuts));
+                eprintln!(
+                    "{}{}, {}: {worst_rounded:.2e} from the rounded, at least {worst_uncut:.2e} \
+                     from the unrounded and {worst_cut:.2e} from the cut",
+                    gpu.name(),
+                    if on_tiles { " on tiles" } else { "" },
+                    c.name
+                );
+                let (near, far_uncut, far_cut) = c.bounds;
+                let at = format!("{}, on tiles {on_tiles}", c.name);
+                assert!(worst_rounded < near, "{at}: {worst_rounded:.2e}");
+                assert!(worst_uncut > far_uncut, "{at}: unrounded probabilities");
+                assert!(worst_cut > far_cut, "{at}: cut probabilities");
             }
-            eprintln!(
-                "{}{}: {worst_rounded:.2e} from the rounded, at least {worst_uncut:.2e} from the \
-                 unrounded and {worst_cut:.2e} from the cut",
-                gpu.name(),
-                if on_tiles { " on tiles" } else { "" }
-            );
-            assert!(worst_rounded < 3e-6, "on tiles {on_tiles}: {worst_rounded:.2e}");
-            assert!(worst_uncut > 1e-4, "on tiles {on_tiles}: unrounded probabilities");
-            assert!(worst_cut > 1e-4, "on tiles {on_tiles}: cut probabilities");
         }
     });
 }

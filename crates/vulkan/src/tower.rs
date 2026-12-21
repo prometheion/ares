@@ -882,6 +882,19 @@ mod tests {
         variables.iter().map(|pointer| size[&pointee[pointer]]).sum()
     }
 
+    /// The attention on tiles runs on every device, so its workgroup variables are within the 16
+    /// KiB of shared memory Vulkan guarantees (the probabilities' read-back takes 2 KiB of the
+    /// 11).
+    #[test]
+    fn the_attention_on_tiles_fits_the_shared_memory_every_device_has() {
+        for (_, name, _) in ATTENTION_HEADS {
+            let words = spirv_words(image(name).unwrap()).unwrap();
+            let bytes = workgroup_bytes(&words);
+            assert!(bytes <= 16 * 1024, "{name}: {bytes} bytes");
+            assert_eq!(bytes, 11264, "{name}");
+        }
+    }
+
     /// The constant that gates the attention on cooperative matrices by the device's shared
     /// memory is what the compiled shader declares: one that is too small passes a device the
     /// pipeline then cannot be made on.

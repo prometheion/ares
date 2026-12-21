@@ -10,8 +10,8 @@
 // - forms S = Q K^T as two matrices of 16 x 16 (f32 sums of products of f16 operands, the same
 //   products the tile kernel sums, only in the order of the tensor cores),
 // - stores S in shared memory, where its 32 lanes take two to a row: the online softmax in f32 in
-//   base 2 (the scores scaled by scale * log2 e), the probabilities rounded to f16 (on the bits,
-//   `tower_round_f16`) and summed as rounded, as CUDA's kernel does,
+//   base 2 (the scores scaled by scale * log2 e), the probabilities rounded to f16 and summed as
+//   rounded, as CUDA's kernel does (see "The rounding" below),
 // - rescales the accumulators when a row's maximum rose (they are stored, scaled and loaded
 //   again; a row's maximum rises rarely after the first chunks, so most chunks skip this), and
 // - adds P V: the probabilities as matrices of A, the values as matrices of B, into five
@@ -23,8 +23,17 @@
 // Queries, keys and values are f16 rows of PITCH values (the head's values, then zeros up to a
 // multiple of 16), `heads[part][head][patch]` as `tower_rotate_heads.comp` writes them. Grid:
 // (queries / 64 rounded up, heads). Needs cooperative matrices of 16 x 16 x 16 f16 with f32
-// accumulators and subgroups of exactly 32; the host loads it only where the prefill kernels
-// run on cooperative matrices, and checks it against the tile kernel first.
+// accumulators and subgroups of exactly 32; the host loads it only where the device has such
+// matrices that the load trusts, and checks it against the tile kernel and times it against
+// it first.
+//
+// The rounding: the probabilities are stored as f16 (the operand of P V), and the sum of a row
+// is taken of the values read back from there, so that the sum and the product use the same
+// numbers whatever rounding the driver's conversion does, and they are CUDA's (rounded to
+// nearest) where it rounds so. It is not `float(float16_t(x))`, which the NVIDIA driver's
+// compiler folds away (the first version of this kernel summed unrounded probabilities that
+// way), and not the rounding on the bits (`f2h` of `attn_common.glsl`), which costs this
+// kernel about a sixth of its time on an RTX 4070 where the read-back costs about 1 %.
 #version 450
 #include "tower_common.glsl"
 
@@ -183,9 +192,10 @@ void main() {
         float sum = 0.0;
         [[unroll]] for (uint t = 0; t < 16; t++) {
             const bool valid = c * KEYS + first + t < n;
-            const float p = valid ? tower_round_f16(exp2(sv[t] - next)) : 0.0;
-            probs[sg][row * PROB_ROW + first + t] = float16_t(p);
-            sum += p;
+            probs[sg][row * PROB_ROW + first + t] = float16_t(valid ? exp2(sv[t] - next) : 0.0);
+        }
+        [[unroll]] for (uint t = 0; t < 16; t++) {
+            sum += float(probs[sg][row * PROB_ROW + first + t]);
         }
         sum += subgroupShuffleXor(sum, 1);
         l = l * alpha + sum;
