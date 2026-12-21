@@ -416,3 +416,244 @@ fn the_ring_is_written_as_half_pairs_at_wrapped_cells() {
         }
     }
 }
+
+/// The butterfly sum of 32 values in lanes, as `sum32` in `attn_common.glsl`: pairs at distance
+/// 16 first, then 8, 4, 2, 1.
+fn sum32(values: [f32; 32]) -> f32 {
+    let mut v = values;
+    for h in [16usize, 8, 4, 2, 1] {
+        let old = v;
+        for i in 0..32 {
+            v[i] = old[i] + old[i ^ h];
+        }
+    }
+    v[0]
+}
+
+/// The CUDA formula of `head_norm_rope` (`crates/cuda/kernels/dflash.cu:83-107`) in f32.
+fn cpu_head_norm_rope(
+    x: &mut [f32],
+    norm: Option<&[f32]>,
+    heads: u32,
+    dim: u32,
+    positions: &[u32],
+    base: f32,
+    eps: f32,
+) {
+    let half = (dim / 2) as usize;
+    let dim = dim as usize;
+    for (row, &position) in positions.iter().enumerate() {
+        for h in 0..heads as usize {
+            let head = &mut x[(row * heads as usize + h) * dim..][..dim];
+            if let Some(w) = norm {
+                let warps = half / 32;
+                let mut sq = 0.0f32;
+                for warp in 0..warps {
+                    let mut v = [0.0f32; 32];
+                    for lane in 0..32 {
+                        let i = warp * 32 + lane;
+                        v[lane] = head[i] * head[i] + head[i + half] * head[i + half];
+                    }
+                    sq += sum32(v);
+                }
+                let scale = 1.0 / (sq / dim as f32 + eps).sqrt();
+                for (value, weight) in head.iter_mut().zip(w) {
+                    *value *= scale * weight;
+                }
+            }
+            for i in 0..half {
+                let theta = position as f32 * base.powf(-2.0 * i as f32 / dim as f32);
+                // The turn's angle in double, rounded once to f32, is what the shader's
+                // `sincos_f32` promises; the platform's f32 `sin_cos` can be an ulp off.
+                let (sin, cos) = (f64::from(theta).sin() as f32, f64::from(theta).cos() as f32);
+                let (a, b) = (head[i], head[i + half]);
+                head[i] = a * cos - b * sin;
+                head[i + half] = a * sin + b * cos;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_head_norm_rope_turns_angles_to_million_positions() {
+    let Some(gpus) = gpus() else { return };
+    let positions = [0u32, 1, 2047, 65_535, 262_143, 1_000_003, 1_600_000];
+    let heads = 2u32;
+    let rows = positions.len() as u32;
+    let mut rng = Rng(43);
+    for dim in [128u32, 256] {
+        for base in [1e7f32, 5e5, 1e4] {
+            for with_norm in [false, true] {
+                let x0: Vec<f32> =
+                    (0..(rows * heads * dim) as usize).map(|_| rng.unit() * 2.0 - 1.0).collect();
+                let w: Vec<f32> = (0..dim as usize).map(|_| rng.unit() * 2.0 - 1.0).collect();
+                let mut want = x0.clone();
+                cpu_head_norm_rope(
+                    &mut want,
+                    with_norm.then_some(w.as_slice()),
+                    heads,
+                    dim,
+                    &positions,
+                    base,
+                    1e-6,
+                );
+                let position_bytes: Vec<u8> =
+                    positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+                for gpu in gpus {
+                    let x_b = upload_f32(&gpu.device, &x0);
+                    let w_b = upload_f32(&gpu.device, &w);
+                    let p_b = upload(&gpu.device, &position_bytes);
+                    // SAFETY: the buffers hold rows * heads * dim values, dim weights and the
+                    // rows' positions.
+                    unsafe {
+                        gpu.kernels
+                            .head_norm_rope(
+                                &gpu.stream,
+                                x_b.ptr(),
+                                with_norm.then(|| w_b.ptr()),
+                                heads,
+                                dim,
+                                p_b.ptr(),
+                                base,
+                                1e-6,
+                                rows,
+                            )
+                            .unwrap();
+                    }
+                    gpu.stream.synchronize().unwrap();
+                    let got = read_f32(&x_b, want.len());
+                    for (at, (g, w)) in got.iter().zip(&want).enumerate() {
+                        let distance = ulps(*g, *w);
+                        assert!(
+                            distance <= 2,
+                            "dim {dim}, base {base}, norm {with_norm}, at {at}: {g} against \
+                             {w}, {distance} ulp"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rotary_sine_and_cosine_agree_with_the_library_at_a_million_tokens() {
+    let Some(gpus) = gpus() else { return };
+    let dim = DFLASH_HEAD_DIM;
+    let half = (dim / 2) as usize;
+    let positions = [1_000_003u32];
+    let base = 1e7f32;
+    // Each pair is (1, 0): the turn's cosines and sines come back directly.
+    let mut x = vec![0.0f32; dim as usize];
+    for i in 0..half {
+        x[i] = 1.0;
+    }
+    let position_bytes: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+    for gpu in gpus {
+        let x_b = upload_f32(&gpu.device, &x);
+        let p_b = upload(&gpu.device, &position_bytes);
+        // SAFETY: the buffers hold one row of one head and one position.
+        unsafe {
+            gpu.kernels
+                .head_norm_rope(&gpu.stream, x_b.ptr(), None, 1, dim, p_b.ptr(), base, 0.0, 1)
+                .unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let got = read_f32(&x_b, dim as usize);
+        for i in 0..half {
+            let theta = positions[0] as f32 * base.powf(-2.0 * i as f32 / dim as f32);
+            let (sin, cos) = theta.sin_cos();
+            assert!(
+                ulps(got[i], cos) <= 1,
+                "pair {i} cos: {} against {cos}, {} ulp",
+                got[i],
+                ulps(got[i], cos)
+            );
+            assert!(
+                ulps(got[i + half], sin) <= 1,
+                "pair {i} sin: {} against {sin}, {} ulp",
+                got[i + half],
+                ulps(got[i + half], sin)
+            );
+        }
+    }
+}
+
+#[test]
+fn head_norm_rope_refuses_dimensions_it_cannot_take() {
+    let Some(gpus) = gpus() else { return };
+    let gpu = &gpus[0];
+    let x_b = upload_f32(&gpu.device, &[0.0; 128]);
+    let p_b = upload(&gpu.device, &0u32.to_le_bytes());
+    for dim in [120u32, 576] {
+        // SAFETY: the buffers are never read: the wrapper refuses the shape first.
+        let err = unsafe {
+            gpu.kernels
+                .head_norm_rope(&gpu.stream, x_b.ptr(), None, 1, dim, p_b.ptr(), 1e4, 0.0, 1)
+                .unwrap_err()
+        };
+        assert!(err.to_string().contains(&dim.to_string()), "{dim}: {err}");
+    }
+}
+
+/// The double literal `name` declared in `dflash_sincos.glsl`.
+fn shader_double(src: &str, name: &str) -> f64 {
+    let tag = format!("const double {name} = ");
+    let start = src.find(&tag).unwrap_or_else(|| panic!("{name} in the shader")) + tag.len();
+    let rest = &src[start..];
+    let end = rest.find("LF;").unwrap();
+    rest[..end].parse().unwrap()
+}
+
+#[test]
+fn the_double_angle_constants_come_from_pi() {
+    // pi to 40 significant digits.
+    let pi = "3.141592653589793238462643383279502884197";
+    let (integer, fraction) = pi.split_once('.').unwrap();
+    // The bits of pi from its most significant bit: the significand of pi/2.
+    let mut bits: Vec<u8> =
+        format!("{:b}", integer.parse::<u32>().unwrap()).bytes().map(|b| b - b'0').collect();
+    let mut digits: Vec<u8> = fraction.bytes().map(|b| b - b'0').collect();
+    while bits.len() < 102 {
+        let mut carry = 0u8;
+        for d in digits.iter_mut().rev() {
+            let v = *d * 2 + carry;
+            *d = v % 10;
+            carry = v / 10;
+        }
+        bits.push(carry);
+    }
+    // A 33-bit significand starting at `start` with exponent `exp` as an f64.
+    let take = |start: usize, exp: i32| -> f64 {
+        let mut m = 0u64;
+        for &b in &bits[start..start + 33] {
+            m = (m << 1) | u64::from(b);
+        }
+        assert_eq!(m >> 32, 1, "leading bit at {start}");
+        f64::from_bits(((1023 + exp) as u64) << 52 | ((m & 0xffff_ffff) << 20))
+    };
+    let pio2_1 = take(0, 0);
+    let pio2_2 = take(34, -34);
+    let pio2_3 = take(69, -69);
+    let src = include_str!("../shaders/dflash_sincos.glsl");
+    for (name, want) in [("PIO2_1", pio2_1), ("PIO2_2", pio2_2), ("PIO2_3", pio2_3)] {
+        let got = shader_double(src, name);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{name}: {got:e} ({:x}) against {want:e} ({:x})",
+            got.to_bits(),
+            want.to_bits()
+        );
+    }
+    let pi_f: f64 = pi.parse().unwrap();
+    let inv = shader_double(src, "INV_PIO2");
+    assert_eq!(inv.to_bits(), (2.0 / pi_f).to_bits(), "INV_PIO2: {inv:e}");
+    // The three terms truncated from pi/2 sum to it no more than its nearest double does.
+    assert!(
+        pio2_1 <= std::f64::consts::FRAC_PI_2
+            && pio2_1 + pio2_2 <= std::f64::consts::FRAC_PI_2
+            && pio2_1 + pio2_2 + pio2_3 <= std::f64::consts::FRAC_PI_2,
+        "the three terms stay within pi/2"
+    );
+}

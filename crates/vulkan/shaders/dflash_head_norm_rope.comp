@@ -1,0 +1,105 @@
+#version 450
+#include "attn_common.glsl"
+#include "dflash_sincos.glsl"
+
+// Each head of each row: with `has_norm`, x = x / rms(x) * w (eps inside the root); then the
+// pairs (i, i + dim / 2) turn by positions[row] * base^(-2i/dim). Workgroup 64 invocations (two
+// clusters), grid (heads, rows). The frequency `base^(-2/dim)` comes from the host as a double,
+// and its i-th power is computed in double (by squaring) and rounded once to f32; the angle is
+// a single f32 product, turned by `sincos_f32` (`dflash_sincos.glsl`), exact for positions up
+// to about 1.6 million tokens (|theta| < 2^20 * pi / 2).
+layout(local_size_x = 64) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t norm;
+    uint heads;
+    uint dim;
+    uint64_t positions;
+    double inv_freq;
+    float eps;
+    uint has_norm;
+} pc;
+
+shared float part[16];
+
+double pow_by_squaring(double base, uint exponent) {
+    double result = 1.0LF;
+    double b = base;
+    uint e = exponent;
+    while (e > 0u) {
+        if ((e & 1u) != 0u) result *= b;
+        b *= b;
+        e >>= 1u;
+    }
+    return result;
+}
+
+void main() {
+    const uint heads = pc.heads;
+    const uint dim = pc.dim;
+    const uint half_dim = dim / 2u;
+    const uint head = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint64_t head_addr = pc.x + 4ul * ((uint64_t(row) * uint64_t(heads) + uint64_t(head)) * uint64_t(dim));
+    float scale = 1.0;
+    if (pc.has_norm != 0u) {
+        const uint warps = half_dim / 32u;
+        for (uint t = 0; t < (warps + 1u) / 2u; ++t) {
+            const uint warp = 2u * t + lid / 32u;
+            float v = 0.0;
+            if (warp < warps) {
+                const uint pair = 32u * warp + (lid & 31u);
+                const float a = FloatRefRO(head_addr + 4ul * uint64_t(pair)).v[0];
+                const float b = FloatRefRO(head_addr + 4ul * uint64_t(pair + half_dim)).v[0];
+                precise float aa = a * a;
+                precise float bb = b * b;
+                precise float sum = aa + bb;
+                v = sum;
+            }
+            const float sq = sum32(v);
+            if ((lid & 31u) == 0u && warp < warps) part[warp] = sq;
+        }
+        barrier();
+        precise float sq = 0.0;
+        for (uint k = 0; k < warps; ++k) {
+            precise float next = sq + part[k];
+            sq = next;
+        }
+        // The mean square in f32 as the reference; its root is taken in double and rounded
+        // once, so that the scale matches the reference's `sqrt` on every value (GLSL `sqrt`
+        // and `inversesqrt` are approximations).
+        const float mean_square = div_rn(sq, float(dim)) + pc.eps;
+        const float root = float(sqrt(double(mean_square)));
+        scale = div_rn(1.0, root);
+    }
+    const float position = float(ld4(pc.positions + 4ul * uint64_t(row)));
+    for (uint pair = lid; pair < half_dim; pair += 64u) {
+        const uint64_t at = head_addr + 4ul * uint64_t(pair);
+        const uint64_t at_b = at + 4ul * uint64_t(half_dim);
+        float a = FloatRefRO(at).v[0];
+        float b = FloatRefRO(at_b).v[0];
+        if (pc.has_norm != 0u) {
+            precise float wa = scale * FloatRefRO(pc.norm + 4ul * uint64_t(pair)).v[0];
+            precise float wb = scale * FloatRefRO(pc.norm + 4ul * uint64_t(pair + half_dim)).v[0];
+            precise float an = a * wa;
+            precise float bn = b * wb;
+            a = an;
+            b = bn;
+        }
+        const float freq = float(pow_by_squaring(pc.inv_freq, pair));
+        precise float theta = position * freq;
+        float s, c;
+        sincos_f32(theta, s, c);
+        // Each product and sum rounds separately, as the reference's f32 expression.
+        precise float ac = a * c;
+        precise float bs = b * s;
+        precise float turned_a = ac - bs;
+        FloatRef(at).v[0] = turned_a;
+        precise float as = a * s;
+        precise float bc = b * c;
+        precise float turned_b = as + bc;
+        FloatRef(at_b).v[0] = turned_b;
+    }
+}

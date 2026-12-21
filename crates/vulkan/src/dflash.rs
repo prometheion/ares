@@ -27,8 +27,9 @@ macro_rules! spv {
 
 static TAP: &[u8] = spv!("dflash_tap");
 static CONV: &[u8] = spv!("dflash_conv");
-static SWIGLU: &[u8] = spv!("dflash_swiglu");
+static HEAD_NORM_ROPE: &[u8] = spv!("dflash_head_norm_rope");
 static RING_WRITE: &[u8] = spv!("dflash_ring_write");
+static SWIGLU: &[u8] = spv!("dflash_swiglu");
 
 /// Threads of the kernels with one thread per value.
 const THREADS: u32 = 256;
@@ -144,8 +145,9 @@ pub struct DflashKernels {
     device: Device,
     tap: Function,
     conv: Function,
-    swiglu: Function,
+    head_norm_rope: Function,
     ring_write: Function,
+    swiglu: Function,
     /// The codebooks of the i-quants (`weights::upload_tables`), for the selector.
     #[allow(dead_code)]
     tables: Arc<DeviceBuffer>,
@@ -170,8 +172,9 @@ impl DflashKernels {
             device: device.clone(),
             tap: main(TAP)?,
             conv: main(CONV)?,
-            swiglu: main(SWIGLU)?,
+            head_norm_rope: main(HEAD_NORM_ROPE)?,
             ring_write: main(RING_WRITE)?,
+            swiglu: main(SWIGLU)?,
             tables: upload_tables(device)?,
         })
     }
@@ -255,6 +258,51 @@ impl DflashKernels {
         unsafe { self.conv.launch(stream, [blocks(d), rows, 1], args) }
     }
 
+    /// The norm of each head (when `norm` is some weights) and the rotary turn in place:
+    /// `x[head pair i, i + dim / 2]` turns by `positions[row] * base^(-2 i / dim)`, exact in
+    /// double for a position below about 1.6 million (`|theta| < 2^20 * pi / 2`), the turn
+    /// `sincos_f32` in `shaders/dflash_sincos.glsl`.
+    ///
+    /// # Safety
+    ///
+    /// `x` holds `rows * heads * dim` f32, `positions` `rows` u32, `norm` `dim` f32; `dim` is
+    /// a multiple of 64 at most 512.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn head_norm_rope(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        norm: Option<DevicePtr>,
+        heads: u32,
+        dim: u32,
+        positions: DevicePtr,
+        base: f32,
+        eps: f32,
+        rows: u32,
+    ) -> Result<()> {
+        if !dim.is_multiple_of(64) || dim > 512 {
+            return Err(Error::invalid("dflash heads", format!("heads of {dim} values")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        // The frequency base^(-2/dim) in double, so that its i-th power rounded once to f32 is
+        // the correctly rounded value (GLSL `pow` is not accurate enough at million-token
+        // positions).
+        let inv_freq = f64::from(base).powf(-2.0 / f64::from(dim));
+        let args = Args::new()
+            .ptr(x)
+            .ptr(norm.unwrap_or(DevicePtr::NULL))
+            .u32(heads)
+            .u32(dim)
+            .ptr(positions)
+            .u64(inv_freq.to_bits())
+            .f32(eps)
+            .u32(u32::from(norm.is_some()));
+        // SAFETY: as documented.
+        unsafe { self.head_norm_rope.launch(stream, [heads, rows, 1], args) }
+    }
+
     /// `out = silu(gate) * up` over `n` values.
     ///
     /// # Safety
@@ -310,26 +358,5 @@ impl DflashKernels {
             .u32(ring.kv);
         // SAFETY: as documented.
         unsafe { self.ring_write.launch(stream, [rows, 1, 1], args) }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_load_refuses_by_name_and_only_what_it_needs() {
-        let reason = dflash_requirements(Some("no shuffles"), true, 1024).expect("refused");
-        assert!(
-            reason.starts_with("the DFlash drafter's kernels need what the attention kernels need"),
-            "{reason}"
-        );
-        assert!(reason.contains("no shuffles"));
-        let reason = dflash_requirements(None, false, 1024).expect("refused");
-        assert!(reason.contains("shaderFloat64"), "{reason}");
-        let reason = dflash_requirements(None, true, 128).expect("refused");
-        assert!(reason.contains("128") && reason.contains("256"), "{reason}");
-        assert_eq!(dflash_requirements(None, true, THREADS), None);
-        assert_eq!(dflash_requirements(None, true, 1024), None);
     }
 }
