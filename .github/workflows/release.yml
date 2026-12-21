@@ -230,8 +230,9 @@ jobs:
           path: dist
 
       # Fast-forward only: when main moved since the run started, the push is refused and
-      # nothing is published (run the workflow again). Run again for a failed publish job
-      # alone, it finds its tag pushed and goes on with the release.
+      # nothing is published (run the workflow again; hold merges to main while it runs). Run
+      # again for a failed publish job alone, it finds its tag pushed and goes on with the
+      # release.
       - name: Push the release commit and its tag
         env:
           BUILT: ${{ needs.build.outputs.commit }}

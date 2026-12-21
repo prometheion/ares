@@ -12,6 +12,9 @@ release with the binary, its checksums and its notes. The workflow
    `gh workflow run release.yml -f version=0.1.0 -f dry_run=true`. It does everything but
    publish, and the run's artifact holds the files it would publish.
 3. Run it again with `dry_run` off, on `main`. The version is `X.Y.Z`, without the `v`.
+4. Hold merges to `main` until the run has published. The release commit is made on the commit
+   the run started from and pushed to `main` as a fast-forward only after the build, hours
+   later: a merge in between refuses the push, and the whole run has to be made again.
 
 | Step | What it does | Where it stops |
 | --- | --- | --- |
@@ -20,7 +23,7 @@ release with the binary, its checksums and its notes. The workflow
 | Host tests | `cargo test --workspace --locked` on the release commit, with its tag | a failing test |
 | Build | `cargo zigbuild --release` for `x86_64-unknown-linux-gnu.2.28`, with `ARES_CUDA_ARCHS=75,80,86,89,120` | |
 | Check | the newest glibc symbol is 2.28 or older; `ares --version` says `ares v<version> (<commit>, <date>)`; `ares --list-devices` starts without a driver | either check |
-| Publish | pushes the release commit to `main` and the tag in one atomic push, then `gh release create --latest` with the notes of `tools/release.py notes` | `main` moved since the run started (the push is refused; run the workflow again) |
+| Publish | pushes the release commit to `main` and the tag in one atomic push, then `gh release create --latest` with the notes of `tools/release.py notes` | `main` moved since the run started (the push is refused; hold merges and run the workflow again) |
 
 The build job holds a read-only token. It hands the release commit and its tag to the publish
 job as a git bundle, with the files; only the publish job may write, and it runs after every
@@ -40,7 +43,8 @@ check has passed.
 
 - **Before the publish job:** nothing was pushed or published. Mend the cause on `main` (a
   changelog line, a test) and run the workflow again.
-- **The push is refused:** `main` moved while the run built. Run the workflow again.
+- **The push is refused:** `main` moved while the run built. Hold merges to `main` and run the
+  workflow again.
 - **The publish job failed after the push** (the release was not made): re-run the failed job.
   It finds the tag on `origin` at the commit it built and goes on to the release.
 - **A rule on `main`:** the push is made with the workflow's token as GitHub Actions. A
