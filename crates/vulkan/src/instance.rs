@@ -11,6 +11,7 @@ use ash::{Entry, vk};
 
 use crate::device::{ComponentType, CooperativeMatrix, DeviceInfo, DeviceType, PciAddress};
 use crate::error::{Check, Error, Result};
+use crate::gate::{self, DeviceFacts, DotFacts, MatrixGate};
 
 /// The Vulkan version this crate is written against. Buffer device addresses,
 /// timeline semaphores and subgroup operations are core in it, so a device
@@ -46,6 +47,24 @@ pub fn without_cooperative_matrices() -> Result<()> {
         ));
     }
     PLAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Whether [`check_cooperative_matrices`] was asked for.
+static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A switch for tests: devices whose cooperative matrices are trusted ([`MatrixGate::Trusted`])
+/// are checked at load as if they were not ([`MatrixGate::Checked`]), so that the check against
+/// the host runs on the cards there are. It must be called before the first device is described
+/// or opened, and is refused after.
+pub fn check_cooperative_matrices() -> Result<()> {
+    if INSTANCE.get().is_some() {
+        return Err(Error::invalid(
+            "check_cooperative_matrices",
+            "the devices were described already; call it before anything else of the crate",
+        ));
+    }
+    CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -257,6 +276,16 @@ pub(crate) struct Physical {
     pub(crate) memory_budget: bool,
     /// Why the engine cannot use this device, if it cannot.
     pub(crate) unusable: Option<String>,
+    /// What the engine does with the device's cooperative matrices, and why (`gate::matrix_gate`).
+    pub(crate) matrix_gate: MatrixGate,
+    /// The class of the device's architecture, as far as its properties tell it. Kept for a
+    /// kernel that must stay off on an architecture (attention on cooperative matrices, on
+    /// Turing).
+    #[allow(dead_code)]
+    pub(crate) architecture: gate::Architecture,
+    /// Whether the device is opened with `VK_EXT_device_fault` (its feature `deviceFault`), so
+    /// that the cause of a lost device can be asked of the driver (`Device::lost_report`).
+    pub(crate) device_fault: bool,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit
     /// buffer access and clustered subgroup operations; every desktop GPU of the
@@ -461,6 +490,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
     let has_dot_product = has_extension(ash::khr::shader_integer_dot_product::NAME);
     let has_coop = has_extension(ash::khr::cooperative_matrix::NAME);
+    let has_fault = has_extension(ash::ext::device_fault::NAME);
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
@@ -471,6 +501,11 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     // The largest buffer (`maxBufferSize`, VK_KHR_maintenance4 or 1.3) and the largest
     // allocation (`maxMemoryAllocationSize`, 1.1) the driver promises (#257).
     let has_maintenance4 = has_extension(ash::khr::maintenance4::NAME);
+    // What tells the architecture of an AMD or an NVIDIA GPU (`gate::architecture`).
+    let has_core_properties = has_extension(ash::amd::shader_core_properties::NAME);
+    let has_sm_builtins = has_extension(ash::nv::shader_sm_builtins::NAME);
+    let mut core_properties = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
+    let mut sm_builtins = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
     let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
     let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
     {
@@ -496,8 +531,14 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         if has_size_control {
             props2 = props2.push_next(&mut size_control);
         }
+        if has_core_properties {
+            props2 = props2.push_next(&mut core_properties);
+        }
+        if has_sm_builtins {
+            props2 = props2.push_next(&mut sm_builtins);
+        }
         // SAFETY: the chain holds only structures of properties this device
-        // reports (the PCI one only when its extension is listed).
+        // reports (each other one only when its extension is listed).
         unsafe { instance.get_physical_device_properties2(raw, &mut props2) };
     }
 
@@ -528,6 +569,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         unusable.get_or_insert(reason);
     };
     let mut coop_supported = false;
+    let mut device_fault = false;
     let mut full_subgroups = false;
     let mut storage_16bit = false;
     // The width the kernels see, and the one their pipelines require when it is not the
@@ -542,6 +584,27 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         .limits
         .max_compute_work_group_invocations
         .min(props.limits.max_compute_work_group_size[0]);
+    let facts = DeviceFacts {
+        vendor_id: props.vendor_id,
+        device_id: props.device_id,
+        driver: if props.api_version >= REQUIRED_API {
+            v12_properties.driver_id
+        } else {
+            vk::DriverId::from_raw(0)
+        },
+        discrete: device_type == DeviceType::Discrete,
+        subgroup_range: has_size_control
+            .then_some((size_control.min_subgroup_size, size_control.max_subgroup_size)),
+        wavefronts_per_simd: has_core_properties.then_some(core_properties.wavefronts_per_simd),
+        warps_per_sm: has_sm_builtins.then_some(sm_builtins.shader_warps_per_sm),
+        float8: has_extension(c"VK_EXT_shader_float8"),
+        dot_product: has_dot_product.then_some(DotFacts {
+            signed: dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+            mixed: dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE,
+        }),
+        cooperative_matrix: has_coop,
+        qualcomm_conversion: has_extension(c"VK_QCOM_cooperative_matrix_conversion"),
+    };
     let mut shader_float64 = false;
     let mut shader_float16 = false;
     let mut quantized_unsupported = None;
@@ -557,6 +620,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
         let mut coop_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut features =
             vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
         if has_size_control {
@@ -568,14 +632,22 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         if has_coop {
             features = features.push_next(&mut coop_features);
         }
+        if has_fault {
+            features = features.push_next(&mut fault_features);
+        }
         // SAFETY: the device reports Vulkan 1.2, which defines the structures
-        // (the dot product one only when its extension is listed).
+        // (the others only when their extensions are listed).
         unsafe { instance.get_physical_device_features2(raw, &mut features) };
         let int64 = features.features.shader_int64 == vk::TRUE;
         shader_float64 = features.features.shader_float64 == vk::TRUE;
         let int16 = features.features.shader_int16 == vk::TRUE;
         storage_16bit = v11.storage_buffer16_bit_access == vk::TRUE;
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
+        // The vendor's binary dump (`deviceFaultVendorBinary`) is not asked for: nothing decodes
+        // it. Qualcomm's own driver is left out (`gate::fault_reports_safe`).
+        device_fault = has_fault
+            && fault_features.device_fault == vk::TRUE
+            && gate::fault_reports_safe(&facts);
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         full_subgroups = size_features.compute_full_subgroups == vk::TRUE;
@@ -620,6 +692,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             no_quantized(
                 "it lacks shaderIntegerDotProduct (VK_KHR_shader_integer_dot_product)".into(),
             );
+        } else if let Some(reason) = gate::integer_dot_broken(&facts) {
+            no_quantized(reason.into());
         }
         shader_float16 = v12.shader_float16 == vk::TRUE;
         if v12.vulkan_memory_model != vk::TRUE {
@@ -690,28 +764,39 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
 
     // The shapes of matrix the tensor cores multiply for a whole subgroup, if the device
     // exposes them through VK_KHR_cooperative_matrix.
-    let cooperative_matrix = if coop_supported && !PLAIN.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
-        // SAFETY: the extension is supported and `raw` belongs to the instance.
-        unsafe { loader.get_physical_device_cooperative_matrix_properties(raw) }
-            .unwrap_or_default()
-            .iter()
-            .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
-            .map(|p| CooperativeMatrix {
-                m: p.m_size,
-                n: p.n_size,
-                k: p.k_size,
-                a: ComponentType::from_raw(p.a_type),
-                b: ComponentType::from_raw(p.b_type),
-                c: ComponentType::from_raw(p.c_type),
-                result: ComponentType::from_raw(p.result_type),
-                saturating: p.saturating_accumulation == vk::TRUE,
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let shapes: Vec<CooperativeMatrix> =
+        if coop_supported && !PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
+            let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+            // SAFETY: the extension is supported and `raw` belongs to the instance.
+            unsafe { loader.get_physical_device_cooperative_matrix_properties(raw) }
+                .unwrap_or_default()
+                .iter()
+                .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
+                .map(|p| CooperativeMatrix {
+                    m: p.m_size,
+                    n: p.n_size,
+                    k: p.k_size,
+                    a: ComponentType::from_raw(p.a_type),
+                    b: ComponentType::from_raw(p.b_type),
+                    c: ComponentType::from_raw(p.c_type),
+                    result: ComponentType::from_raw(p.result_type),
+                    saturating: p.saturating_accumulation == vk::TRUE,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    // Whether the driver and the architecture are ones whose matrices the engine uses; where
+    // not, the device has none for the engine's purposes (`gate::matrix_gate`).
+    let architecture = gate::architecture(&facts);
+    let matrix_gate = match gate::matrix_gate(&facts, architecture, shapes.len()) {
+        MatrixGate::Trusted(why) if CHECKED.load(std::sync::atomic::Ordering::Relaxed) => {
+            MatrixGate::Checked(format!("{why}; checked at load as the test switch asks"))
+        }
+        gate => gate,
     };
+    let cooperative_matrix =
+        if matches!(matrix_gate, MatrixGate::Off(_)) { Vec::new() } else { shapes };
     let sharing = describe_sharing(
         instance,
         raw,
@@ -760,7 +845,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         cooperative_matrix,
         integer_dot_product: has_dot_product
             && dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE
-            && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+            && dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+            && gate::integer_dot_broken(&facts).is_none(),
     };
     Some(Physical {
         raw,
@@ -773,6 +859,9 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         max_work_group_count: props.limits.max_compute_work_group_count,
         memory_budget,
         unusable,
+        matrix_gate,
+        architecture,
+        device_fault,
         attention_unsupported,
         sampler_unsupported,
         shader_float64,

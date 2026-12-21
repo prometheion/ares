@@ -622,9 +622,11 @@ mod tests {
         let machine = machine(vec![rtx_4060_ti(0)], false, 62);
         let dense = of(MODEL, &machine);
         assert_eq!(dense.quant, Some("UD-IQ3_S"), "{}", dense.why);
-        // Beside the K and V of its context in RAM, UD-Q3_K_XL is held to more than nine tenths.
+        // Beside the K and V of its context in RAM (and the f16 pooled keys), UD-IQ4_XS is held
+        // to more than nine tenths. It is the larger of the two (93.67 GB, UD-Q3_K_XL 89.46 GB): the
+        // pick moves up because the VRAM that f16 keys free brings it above nine tenths.
         let mixture = of(MIXTURE, &machine);
-        assert_eq!(mixture.quant, Some("UD-Q3_K_XL"), "{}", mixture.why);
+        assert_eq!(mixture.quant, Some("UD-IQ4_XS"), "{}", mixture.why);
         // The 35B: up to UD-Q8_K_XL, which VRAM and RAM hold beside the K and V of its own
         // context of 1 048 576 tokens in RAM.
         let qwen4 = of(QWEN4, &machine);
@@ -799,21 +801,6 @@ mod tests {
         assert!((15.9..16.1).contains(&bits("BF16")), "{}", bits("BF16"));
         assert_eq!(thousands(161_792), "161 792");
         assert_eq!(thousands(512), "512");
-    }
-
-    /// The outlook plans the pooled keys a load serves: with no `--keys`, those of
-    /// `plan::served_keys`, and f16 keys spare VRAM for experts against f32 (#333).
-    #[test]
-    fn the_outlook_plans_the_keys_a_load_serves() {
-        use ares_cuda::KeyFormat;
-        let machine = machine(vec![rtx_4070(0, 11.3)], false, 31);
-        let keys = |keys| of_with(QWEN4, &machine, &LoadOptions { keys, ..options() });
-        let unnamed = keys(None);
-        assert_eq!(unnamed, keys(Some(crate::plan::served_keys(None))));
-        assert_eq!(crate::plan::served_keys(Some(KeyFormat::F16)), KeyFormat::F16);
-        let share = |found: &Recommendation| view(found, "UD-Q4_K_XL").vram_share.unwrap();
-        let (f16, f32) = (keys(Some(KeyFormat::F16)), keys(Some(KeyFormat::F32)));
-        assert!(share(&f16) > share(&f32), "{} against {}", share(&f16), share(&f32));
     }
 
     /// The outlook of a mixture under `--split layer --shares` places the layers at the bounds

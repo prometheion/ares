@@ -75,7 +75,14 @@ weight kernels need (the integer dot product, 8- and 16-bit storage, subgroups o
 **Prompts** run on the device's cooperative matrices where it has them
 (`VK_KHR_cooperative_matrix`). Elsewhere they run on tiles in shared memory, which needs f16
 arithmetic (`shaderFloat16`): Intel's integrated GPUs, AMD before RDNA3, older NVIDIA cards. The
-load log's line of products says which.
+matrices are used on drivers and architectures known to run them right; elsewhere the load first
+checks them against the host, and the line of products says what it found. Some drivers are never
+used for them (AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line
+of products says which.
+
+**Lost devices.** When a driver loses a device (a crash or a reset), the error names what the
+driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access
+it was, and the vendor's code.
 
 **Integrated GPUs.** A step of many rows of a large model can take longer than the driver lets
 one piece of work run (Intel's i915: 20 s). The driver then ends it, its results are lost, and
