@@ -1678,11 +1678,13 @@ mod tests {
     /// chunks, whatever the chunks are.
     #[test]
     fn chunks_form_groups_of_one_when_handed_over_and_one_group_when_read_whole() {
+        // One group of the first `end` chunks (a one-element array of a range is a lint).
+        let first = |end: usize| vec![Range { start: 0, end }];
         assert_eq!(chunk_groups(&[8192, 8192, 8192], true), [0..1, 1..2, 2..3]);
-        assert_eq!(chunk_groups(&[8192, 8192, 8192], false), [0..3]);
+        assert_eq!(chunk_groups(&[8192, 8192, 8192], false), first(3));
         assert_eq!(chunk_groups(&[8192, 8192, 300], true), [0..1, 1..3]);
-        assert_eq!(chunk_groups(&[8192, 8192, 300], false), [0..3]);
-        assert_eq!(chunk_groups(&[8192], true), [0..1]);
+        assert_eq!(chunk_groups(&[8192, 8192, 300], false), first(3));
+        assert_eq!(chunk_groups(&[8192], true), first(1));
         assert!(chunk_groups(&[], true).is_empty() && chunk_groups(&[], false).is_empty());
     }
 
