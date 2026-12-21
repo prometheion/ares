@@ -342,11 +342,13 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
             .collect();
         picks_of(&content)
     };
-    let ask = |question: &str, seed: u64| {
+    // Greedy: a sampled token of a flat distribution moves to a token far from the
+    // pick where the rounding of two runs shifts the draw across a boundary, and
+    // that is no near tie; the seeded sampler has its own tests.
+    let ask = |question: &str| {
         let extra = json!({
             "max_tokens": 160,
-            "temperature": 0.7,
-            "seed": seed,
+            "temperature": 0,
             "stream": true,
             "logprobs": true,
             "top_logprobs": PICK_TOP,
@@ -362,15 +364,15 @@ fn two_requests_run_at_once_and_each_gets_its_own_text() {
     };
 
     // Alone, one after the other.
-    let (german, _, alone, german_logprobs) = ask(GERMAN, 1);
-    let (english, _, _, english_logprobs) = ask(ENGLISH, 2);
+    let (german, _, alone, german_logprobs) = ask(GERMAN);
+    let (english, _, _, english_logprobs) = ask(ENGLISH);
     assert!(alone["draft_n"].as_u64().is_some(), "{alone}");
 
     // Together.
     let most = std::sync::atomic::AtomicU64::new(0);
     let (german_together, english_together) = thread::scope(|scope| {
-        let first = scope.spawn(|| ask(GERMAN, 1));
-        let second = scope.spawn(|| ask(ENGLISH, 2));
+        let first = scope.spawn(|| ask(GERMAN));
+        let second = scope.spawn(|| ask(ENGLISH));
         while !(first.is_finished() && second.is_finished()) {
             most.fetch_max(server.metric("sequences"), std::sync::atomic::Ordering::Relaxed);
         }
