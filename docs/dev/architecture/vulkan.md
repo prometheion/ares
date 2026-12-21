@@ -193,10 +193,16 @@ run means the tiles (on a trusted one it keeps the matrices).
 
   `Outcome::worst` is the larger of the two errors over their limits (1.0 is the limit). A value
   that is not finite, a result of the wrong length, or a check that cannot run fails (`worst`
-  infinite). Both f16 kernels pass or fail together: they share the loads and stores.
+  infinite). Both f16 kernels pass or fail together: they share the loads and stores. The
+  result buffer is filled with NaNs before each kernel, so that an element a kernel does not
+  write fails as not finite instead of keeping the value an earlier kernel left there.
+- *A check that cannot run* (a launch or a read failed) counts as failed, and the error's text
+  is in the log line. A lost device is not that: the error ends the load, because the matrix
+  kernel may be what lost the device.
 - *The log* (`products_line`) says per path how far it was from its limit
   (`cooperative matrices checked at load against the host: f16 at 3 % of the limit, int8 at 1 %
-  of the limit`), or that it failed and what serves instead.
+  of the limit`), or that it failed and what serves instead (the f16 kernels are named only
+  where the device has them, and as running on the tiles where the probe picked those).
 - *The device layouts' kernels* need no check of their own: they load only where
   `check_register_operand` and `check_near_operands` pass, which already run real products
   against an expected result, and only where the f16 path passed.

@@ -102,7 +102,7 @@ pub enum PrefillKernels {
 }
 
 /// Which kernels serve the f16 paths of a device and how they were chosen, for the load log.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PrefillFamily {
     pub kernels: PrefillKernels,
     /// On a device that has both families: the probe product of each with f32 accumulation (a
@@ -131,7 +131,7 @@ pub struct PrefillFamily {
 /// The load's check of a device's cooperative matrices against the host
 /// ([`MatrixGate::Checked`]): a known problem on each path the device has, which a path that
 /// is wrong on is not used for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MatrixCheck {
     /// No check ran: the device has no matrices the prefill kernels use, or its driver and
     /// architecture are ones the kernels were tested on.
@@ -145,6 +145,9 @@ pub enum MatrixCheck {
         /// Whether the device can run the tiles in shared memory, which serve a path whose
         /// matrices failed.
         tiles: bool,
+        /// Why a check could not run (a launch or a read failed), where one did not: that
+        /// path counts as failed, and the log says why.
+        error: Option<String>,
     },
 }
 
@@ -345,23 +348,29 @@ impl Prefill {
         let mut error = None;
         if checked {
             let run = check::Run { device, tables };
-            let mut failed = |what: &str, e: crate::error::Error| {
+            // A check that cannot run counts as failed, and its error is kept for the log. A
+            // lost device is no such failure: the matrix kernel may be what lost it, and the
+            // load ends with that error, not later at an unrelated call.
+            let mut failed = |what: &str, e: crate::error::Error| -> Result<Outcome> {
+                if e.is_device_lost() {
+                    return Err(e);
+                }
                 error.get_or_insert(format!("{what}: {e}"));
-                Outcome::FAILED
+                Ok(Outcome::FAILED)
             };
             if f16_shape {
                 let convert = main(CONVERT_F16)?;
                 let (exact, flush) = (lazy("mm_f_q4_K".into())?, lazy("mm_h_q4_K".into())?);
                 let outcome = check::check_f16(&run, &convert, &exact, &flush)
-                    .unwrap_or_else(|e| failed("the f16 check", e));
+                    .or_else(|e| failed("the f16 check", e))?;
                 f16_product = outcome.passed;
                 convert_32 = f16_product.then_some(convert);
                 outcomes.0 = Some(outcome);
             }
             if int8_shape {
                 let function = main(MM_Q4_K)?;
-                let outcome = check::check_int8(&run, &function)
-                    .unwrap_or_else(|e| failed("the int8 check", e));
+                let outcome =
+                    check::check_int8(&run, &function).or_else(|e| failed("the int8 check", e))?;
                 int8_product = outcome.passed;
                 if int8_product {
                     int8 = vec![(GgmlType::Q4_K, function)];
@@ -372,7 +381,7 @@ impl Prefill {
             int8 = vec![(GgmlType::Q4_K, main(MM_Q4_K)?)];
         }
         let matrix_check = if checked {
-            MatrixCheck::Checked { f16: outcomes.0, int8: outcomes.1, tiles }
+            MatrixCheck::Checked { f16: outcomes.0, int8: outcomes.1, tiles, error: error.clone() }
         } else {
             MatrixCheck::NotChecked
         };
@@ -487,7 +496,7 @@ impl Prefill {
 
     /// Which kernels serve the f16 paths, and how they were chosen.
     pub(crate) fn family(&self) -> PrefillFamily {
-        self.family
+        self.family.clone()
     }
 
     /// Makes the f16 prefill kernels of `types` now, on all cores.

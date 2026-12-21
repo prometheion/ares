@@ -94,13 +94,14 @@ fn the_check_runs_on_the_cards_and_they_pass_it() {
             MatrixGate::Trusted(why) => panic!("{name}: trusted ({why}) despite the switch"),
             MatrixGate::Checked(why) => eprintln!("{name}: {why}"),
         }
-        let MatrixCheck::Checked { f16, int8, tiles } = family.matrix_check else {
+        let MatrixCheck::Checked { f16, int8, tiles, error } = family.matrix_check.clone() else {
             panic!("{name}: the gate says checked, the family says not: {family:?}");
         };
         eprintln!(
             "{name}: family {:?}, probe {:?} ms, check {:?}",
             family.kernels, family.probe_ms, family.matrix_check
         );
+        assert_eq!(error, None, "{name}: a check could not run");
         let nvidia = device.info().vendor_id == 0x10de;
         if let Some(f16) = f16 {
             eprintln!("{name}: f16 check {f16} (worst {})", f16.worst);
