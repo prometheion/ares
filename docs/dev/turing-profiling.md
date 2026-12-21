@@ -12,7 +12,8 @@ its own where the kernels use what Turing lacks of Ampere (#26; how they work:
 | Tuned | not at all |
 
 This page is for someone with a Turing card: first whether it computes right, then where its time
-goes. 75 is in `TESTED` in `crates/cuda/build.rs` since a tester ran Ares on an RTX 2080 Ti (#26); the GPU suite on such a card is still to run.
+goes. The default build has the class; 75 joins `TESTED` in `crates/cuda/build.rs` when the suite
+passes on such a card.
 
 ## Build
 
