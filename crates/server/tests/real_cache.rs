@@ -119,10 +119,11 @@ fn assert_same(what: &str, got: &Said, want: &Said, real: bool) {
     if real {
         assert_eq!(got.text, want.text, "{what}");
     }
-    // 0.058 and 0.080 nats measured after a restart and a reload (fast products,
-    // and the cached state a different step size from the cold one); a wrong
-    // context is 0.3 nats or more on this model.
-    assert_close(what, &got.picks, &want.picks, 1e-1);
+    // Measured up to 0.14 nats on the cards, run to run (a prompt of 4400 tokens
+    // is prefilled in steps whose size depends on the timing, and fast products
+    // round a step of another size differently); a wrong context fails at this
+    // limit for all of the 20 pairs of `qwen35_synthetic`'s host test.
+    assert_close(what, &got.picks, &want.picks, 2e-1);
 }
 
 /// Waits until nothing waits for the writer. Returns the pages written.
