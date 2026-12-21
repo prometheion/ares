@@ -190,6 +190,17 @@ impl<B: MixtureGpu> std::fmt::Debug for Qwen4Exp<B> {
     }
 }
 
+/// What a part measured of its layers ([`Qwen4Exp::pass_stage_costs`]), in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageReport {
+    /// A row of a layer, without the wait for experts, in the passes read so far.
+    pub own: Option<f64>,
+    /// What its first layer waited for experts in the last pass read whole.
+    pub whole_wait: Option<f64>,
+    /// What its first layer waited in a group of the last pass handed over in groups.
+    pub group_wait: Option<f64>,
+}
+
 impl<B: MixtureGpu> Qwen4Exp<B> {
     /// Reads the configuration of `gguf` and decides the placement on
     /// `devices`. `tokenizer` is the model's (`Tokenizer::from_gguf`);
@@ -648,13 +659,20 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some(self.flow.get()?.layers_lag_at.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// Per part: the nanoseconds a row of a layer took in the passes read so far without the
-    /// wait for experts, and the nanoseconds its first layer waited for experts in the last
-    /// pass read whole and in a group of the last pass in groups (what the choice of the
-    /// hand-over from one part to the next rests on); `None` before the parts are open.
-    pub fn pass_stage_costs(&self) -> Option<Vec<(Option<f64>, Option<f64>, Option<f64>)>> {
+    /// Per part, what its layers took and waited in the passes read so far (what the choice of
+    /// the hand-over from one part to the next rests on); `None` before the parts are open.
+    pub fn pass_stage_costs(&self) -> Option<Vec<StageReport>> {
         let costs = self.flow.get()?.pass_stage.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some(costs.iter().map(|c| (c.own_per_row(), c.wait(0), c.group_wait(0))).collect())
+        Some(
+            costs
+                .iter()
+                .map(|c| StageReport {
+                    own: c.own_per_row(),
+                    whole_wait: c.wait(0),
+                    group_wait: c.group_wait(0),
+                })
+                .collect(),
+        )
     }
 
     /// How the last pass of several groups on a split by layers was handed over, and what decided

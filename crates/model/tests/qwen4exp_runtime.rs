@@ -24,7 +24,7 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
-use ares_model::qwen4exp::device::HandOver;
+use ares_model::qwen4exp::device::{HandOver, StageReport};
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -1596,7 +1596,7 @@ fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say()
         // What the layers took and waited for is measured now: the next pass is decided by the
         // numbers.
         let costs = model.pass_stage_costs().expect("the parts are open");
-        assert!(costs.iter().all(|c| c.0.is_some() && c.1.is_some()), "{costs:?}");
+        assert!(costs.iter().all(|c| c.own.is_some() && c.whole_wait.is_some()), "{costs:?}");
         let _ = ask(&runtime, 2, &other, 4);
         let (groups, why) = model.pass_hand_over().expect("a pass of two groups chose");
         eprintln!("HAND-OVER {slot_bytes:?}, second pass: groups {groups}: {why}");
@@ -1619,7 +1619,9 @@ fn a_pass_on_a_split_by_layers_is_handed_over_as_the_costs_and_the_options_say()
         // What a part waited for experts is kept for the pass read whole and for the groups of a
         // pass handed over apart: the groups bring the experts again.
         assert!(
-            costs.iter().all(|c| c.0.is_some() && c.1.is_some() == !want && c.2.is_some() == want),
+            costs.iter().all(|c| {
+                c.own.is_some() && c.whole_wait.is_some() == !want && c.group_wait.is_some() == want
+            }),
             "{costs:?}"
         );
         assert_near_the_reference_after_drift(&format!("{handing:?}"), &path, &prompt, &passed);
@@ -1654,14 +1656,15 @@ fn a_pass_measures_what_the_layers_of_each_part_take() {
         );
         let before = model.pass_stage_costs().expect("the parts are open");
         assert!(
-            before.iter().all(|c| *c == (None, None, None)),
+            before.iter().all(|c| *c == StageReport::default()),
             "{placement:?}: measured before a pass"
         );
         let _ = ask(&runtime, 1, &prompt, 4);
         let after = model.pass_stage_costs().expect("the parts are open");
         runtime.shutdown();
         eprintln!("STAGE {placement:?}: {after:?}");
-        for (part, (own, wait, group)) in after.iter().enumerate() {
+        for (part, report) in after.iter().enumerate() {
+            let StageReport { own, whole_wait: wait, group_wait: group } = report;
             match placement {
                 Placement::Shared => {
                     assert_eq!((*own, *wait), (None, None), "part {part} hands nothing over");
