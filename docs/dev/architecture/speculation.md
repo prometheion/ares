@@ -519,8 +519,9 @@ row's sequence.
 at load) are uploaded with the pass's records. The layers run on the decode kernels (8 rows a
 sequence) with 8-bit activations like the model's own decode products; the head is the model's. The
 best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`
-(one block per sequence for the selector, which decodes the table rows it needs). The drafts go into
-the step record's token array and the step's list at the window's place.
+and `shaders/dflash_*.comp` (one block per sequence for the selector, which decodes the table
+rows it needs). The drafts go into the step record's token array and the step's list at the
+window's place.
 
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights as the kept
 file stores them; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per

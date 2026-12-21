@@ -51,7 +51,7 @@ pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
 pub use cuda::Cuda;
-pub use vulkan::{NoDflash, NoExpertRows, Vulkan};
+pub use vulkan::{NoExpertRows, Vulkan};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
