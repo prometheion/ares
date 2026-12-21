@@ -825,7 +825,7 @@ fn the_synthetic_tower_matches_the_reference_in_both_homes() {
         let kernels = Kernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
         for home in [Home::Vram, Home::Ram] {
-            let mut tower = DeviceTower::load(device, &kernels, &config, &weights, home).unwrap();
+            let mut tower = cuda_tower(device, &kernels, &config, &weights, home);
             let scratch = tower.scratch(16).unwrap();
             let rows = tower.encode(&stream, &scratch, &pixels, width, height).unwrap();
             assert_eq!((rows.nx, rows.ny, rows.width), (4, 4, 256));
