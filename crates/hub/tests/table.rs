@@ -13,7 +13,7 @@ fn every_file() -> Vec<(&'static Named, &'static File)> {
     let files = |model: &'static Named| {
         let quants = model.quants.iter().flat_map(|quant| quant.files);
         quants
-            .chain([&model.mtp.file])
+            .chain(model.mtp.iter().map(|mtp| &mtp.file))
             .chain(model.dflash.as_ref().map(|dflash| &dflash.file))
             .map(move |file| (model, file))
             .collect::<Vec<_>>()
@@ -37,7 +37,8 @@ fn every_entry_is_a_pinned_file() {
     }
     for model in table::models() {
         let dflash = model.dflash.as_ref().map(|dflash| &dflash.source);
-        for source in [&model.source, &model.mtp.source].into_iter().chain(dflash) {
+        let mtp = model.mtp.as_ref().map(|mtp| &mtp.source);
+        for source in [&model.source].into_iter().chain(mtp).chain(dflash) {
             assert!(hex(source.revision, 40), "{}", source.revision);
             assert_eq!(source.repository.split('/').count(), 2, "{}", source.repository);
         }
@@ -47,11 +48,20 @@ fn every_entry_is_a_pinned_file() {
         assert!(model.family.iter().all(|norm| hex(norm.sha256, 64)));
         assert_eq!(table::named(&model.name.to_uppercase()), Some(model));
     }
-    assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
+    assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer");
     assert!(table::named("qwen3.8").is_none());
-    // Every model's block drafts by default; Qwen4 35B-A3B's quants of an older revision do not
-    // (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
-    assert!(table::models().iter().all(|model| model.mtp_by_default));
+    // Models with an MTP block draft by default where the table says so; Qwen4 35B-A3B's quants
+    // of an older revision do not (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
+    for model in table::models() {
+        assert!(!model.mtp_by_default || model.mtp.is_some(), "{}", model.name);
+    }
+    let muse = table::named("muse-glimmer").unwrap();
+    assert!(muse.mtp.is_none());
+    assert_eq!(muse.architecture, "muse-glimmer");
+    assert_eq!(
+        muse.dflash.as_ref().map(|d| d.file.path),
+        Some("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+    );
 }
 
 /// Qwen4 35B-A3B's quants and MTP block are unsloth's of 2026-12-07, and the quants of the revision
@@ -61,13 +71,14 @@ fn every_entry_is_a_pinned_file() {
 #[test]
 fn the_35b_names_unsloths_new_block_and_takes_the_older_quants() {
     let model = table::named("qwen4-35b-a3b").unwrap();
+    let mtp = model.mtp.as_ref().expect("the model carries an MTP block");
     assert_eq!(model.source.revision, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c");
-    assert_eq!(model.mtp.source, model.source);
-    assert_eq!(model.mtp.file.path, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf");
-    assert_eq!(model.mtp.file.bytes, 2_006_805_984);
+    assert_eq!(mtp.source, model.source);
+    assert_eq!(mtp.file.path, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf");
+    assert_eq!(mtp.file.bytes, 2_006_805_984);
     let new = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6";
-    assert_eq!(model.mtp.file.sha256, new);
-    assert!(model.mtp.file.older.is_empty(), "the older block alone is not taken");
+    assert_eq!(mtp.file.sha256, new);
+    assert!(mtp.file.older.is_empty(), "the older block alone is not taken");
     let [older] = model.older_mtp else { panic!("{:?}", model.older_mtp) };
     assert!(older.tensor.starts_with("blk.40.") && hex(older.sha256, 64), "{older:?}");
     assert!(model.mtp_by_default);
@@ -84,10 +95,16 @@ fn the_35b_names_unsloths_new_block_and_takes_the_older_quants() {
     assert!(q4.files.iter().any(|file| file.older == [before]), "{q4:?}");
     // The other models take no older files, and their blocks are of their quants' revision.
     for other in table::models().iter().filter(|other| other.name != model.name) {
-        assert_eq!(other.mtp.source, other.source, "{}", other.name);
+        if let Some(mtp) = &other.mtp {
+            assert_eq!(mtp.source, other.source, "{}", other.name);
+        }
         assert!(other.older_mtp.is_empty(), "{}", other.name);
         let files = other.quants.iter().flat_map(|quant| quant.files);
-        assert!(files.chain([&other.mtp.file]).all(|file| file.older.is_empty()), "{}", other.name);
+        assert!(
+            files.chain(other.mtp.iter().map(|mtp| &mtp.file)).all(|file| file.older.is_empty()),
+            "{}",
+            other.name
+        );
     }
 }
 
@@ -107,7 +124,7 @@ fn an_older_block_is_told_by_its_norm() {
         licence: Licence { name: "none", link: "nowhere" },
         source,
         quants: &[],
-        mtp: single(),
+        mtp: Some(single()),
         mtp_by_default: true,
         older_mtp: vec![Norm { tensor: "blk.40.nextn.enorm.weight", sha256: older.leak() }].leak(),
         dflash: None,
@@ -147,11 +164,16 @@ fn every_quant_is_whole() {
             }
         }
         assert!(model.quant("UD-Q9").is_none());
-        assert!(model.quant_names().contains("UD-IQ1_S, UD-IQ1_M"), "{}", model.quant_names());
+        if model.name == "muse-glimmer" {
+            assert!(model.quant_names().starts_with("UD-IQ2_XXS, UD-IQ2_XS"));
+        } else {
+            assert!(model.quant_names().contains("UD-IQ1_S, UD-IQ1_M"), "{}", model.quant_names());
+        }
     }
     assert_eq!(table::models()[0].quants.len(), 26);
     assert_eq!(table::models()[1].quants.len(), 13);
     assert_eq!(table::models()[2].quants.len(), 23);
+    assert_eq!(table::models()[3].quants.len(), 15);
 }
 
 #[test]
@@ -188,7 +210,7 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                     assert_eq!((config.n_layer, config.experts().count), (48, 512), "{at}");
                     assert_eq!(gguf.tensors().len(), 1224, "{at}");
                 }
-                _ => {
+                "qwen4-35b-a3b" => {
                     // Every quant carries the MTP block as layer 40, and the products that read
                     // one input merged: 912 tensors where the split layout would have 1063.
                     let config = ares_model::qwen4exp::Config::from_gguf(&gguf).expect(&at);
@@ -198,6 +220,17 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                     assert_eq!(shape, (40, 1, 256), "{at}");
                     assert_eq!((config.n_embd, config.n_ctx), (2048, 1 << 20), "{at}");
                     assert_eq!(gguf.tensors().len(), 912, "{at}");
+                }
+                _ => {
+                    let config = ares_model::muse_glimmer::Config::from_gguf(&gguf).expect(&at);
+                    ares_model::muse_glimmer::Weights::load(&gguf, &config).expect(&at);
+                    assert_eq!(
+                        (config.n_layer, config.n_embd, config.n_ff),
+                        (52, 6656, 19968),
+                        "{at}"
+                    );
+                    assert_eq!((config.n_vocab, config.n_ctx), (202048, 1 << 20), "{at}");
+                    assert_eq!(gguf.tensors().len(), 731, "{at}");
                 }
             }
         }
@@ -221,7 +254,7 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         licence: Licence { name: "none", link: "nowhere" },
         source,
         quants: &[],
-        mtp: single(),
+        mtp: Some(single()),
         mtp_by_default: true,
         older_mtp: &[],
         dflash: Some(single()),
@@ -260,6 +293,7 @@ fn the_real_files_are_of_their_models() {
         ("ARES_TEST_QWEN38_27B_IQ2", Some("qwen3.8-27b")),
         ("ARES_TEST_FLASH_NEXT", Some("qwen3.8-flash-next")),
         ("ARES_TEST_QWEN4_35B", Some("qwen4-35b-a3b")),
+        ("ARES_TEST_MUSE", Some("muse-glimmer")),
     ] {
         let Some(path) = std::env::var_os(variable) else {
             eprintln!("skipped: set {variable} to run this test on that file");

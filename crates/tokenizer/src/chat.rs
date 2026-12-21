@@ -115,22 +115,28 @@ impl Default for ChatOptions {
 ///
 /// - statements: `if`, `elif`, `else`, `for` (with `loop`, `else`, an `if` filter and
 ///   unpacking), `set` (also of an attribute of a `namespace`, and unpacking), `macro`;
-/// - expressions: literals, lists, indexing, `list[::-1]`, attributes, `+ - *`, `~`,
-///   comparisons, `in`, `and`, `or`, `not`, `is`, `x if c else y`;
-/// - filters `default`, `items`, `length`, `safe`, `string`, `tojson` (without
-///   arguments) and `trim`; tests `defined`, `false`, `iterable`, `mapping`, `none`,
-///   `sequence`, `string`, `true`, `undefined`;
-/// - functions `namespace` and `raise_exception`, and the macros the template defines
-///   (called with positional arguments);
+/// - expressions: literals, lists, indexing, `list[1:]` and `list[:-1]`, `list[::-1]`,
+///   attributes, `+ - *`, `~`, comparisons, `in`, `and`, `or`, `not`, `is`, `x if c else y`;
+/// - filters `default`, `items`, `join`, `length`, `lower`, `replace`, `safe`, `sort`,
+///   `string`, `tojson` (without arguments), `trim` and `unique(case_sensitive=...)`;
+///   tests `defined`, `false`, `iterable`, `mapping`, `none`, `sameas`, `sequence`, `string`,
+///   `true`, `undefined`;
+/// - functions `namespace`, `raise_exception` and (in a branch a template guards with
+///   `strftime_now is defined`) `strftime_now`, and the macros the template defines (called
+///   with positional arguments);
 /// - methods of strings (`startswith`, `endswith`, `split`, `rsplit`, `strip`, `lstrip`,
 ///   `rstrip`) and of mappings (`items`, `keys`, `values`, `get`).
 ///
 /// Anything else makes [`ChatTemplate::new`] fail with [`ChatError::Unsupported`], naming
 /// it and its line, if it is in the template where it can run; the other filters and
-/// tests, other functions and methods, `//`, `/`, `%`, `**`, slices other than `[::-1]`,
-/// dictionary literals, `with`, `call` and `filter` blocks, `{% set x %}` blocks and the
-/// clock (`strftime_now`, `date_string`). It is a short list on purpose: each entry was
-/// compared with llama.cpp on values of every type before it was allowed.
+/// tests, other functions and methods, `//`, `/`, `%`, `**`, slices other than one-sided
+/// bounds and `[::-1]`, dictionary literals, `with`, `call` and `filter` blocks,
+/// `{% set x %}` blocks and the clock (`strftime_now`, `date_string`) are refused.
+/// `strftime_now` is allowed only inside an `if strftime_now is defined` branch (or the
+/// true arm of its conditional expression), where it never runs because Ares leaves the
+/// clock undefined; Muse Glimmer's template therefore renders without its `Current date`
+/// line, which llama.cpp and Hugging Face include. The list is short on purpose: each entry
+/// was compared with llama.cpp on values of every type before it was allowed.
 pub struct ChatTemplate {
     env: Environment<'static>,
     source: String,
@@ -366,4 +372,30 @@ fn message_value(message: &Message, developer_is_system: bool) -> Value {
         fields.push(("tool_calls", Value::from(calls)));
     }
     object(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_template_dialect_renders_the_muse_filters_and_slices() {
+        let source = concat!(
+            "{%- set ns = namespace(parts=['a', 'b']) -%}",
+            "{%- set p = {'x': 1} -%}",
+            "{%- set d = 2 -%}",
+            r"{{ ns.parts | join('\n\n') }}|",
+            "{{ 'x' | replace('x', 'y') }}|",
+            "{{ ['b', 'a', 'b'] | unique(case_sensitive=true) | sort(case_sensitive=true) | join(',') }}|",
+            "{{ p | tojson | replace('}', '') }}|",
+            "{{ ns.parts[1:] | join(',') }}|",
+            "{{ 'abc' | lower }}|",
+            "{%- if d is sameas 2 -%}same{%- endif -%}",
+            "|{{ messages[1]['content'] }}"
+        );
+        let template = ChatTemplate::new(source, "<bos>", "<eos>").unwrap();
+        let messages = [Message::new("user", "one"), Message::new("assistant", "two")];
+        let text = template.render(&messages, &[], &ChatOptions::default()).unwrap();
+        assert_eq!(text, "a\n\nb|y|a,b|{\"x\": 1|b|abc|same|two");
+    }
 }

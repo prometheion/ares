@@ -238,6 +238,10 @@ pub(crate) enum Pre {
     /// is a token of the vocabulary is that token, whatever the merges would
     /// build (llama.cpp's `ignore_merges`, as its tiktoken encoder does).
     Qwen4,
+    /// Muse Glimmer's `inkling2`: GPT-4o's words with letters split on their Unicode case,
+    /// `\p{N}{1,3}`, and a word that is a token of the vocabulary is that token
+    /// (llama.cpp's `ignore_merges`).
+    Inkling2,
 }
 
 impl Vocab {
@@ -252,6 +256,7 @@ impl Vocab {
         let pre = match pre_name {
             "qwen35" => Pre::Qwen35,
             "qwen4" => Pre::Qwen4,
+            "inkling2" => Pre::Inkling2,
             other => return Err(Error::UnsupportedPre { pre: other.to_owned() }),
         };
         // These change the text before the vocabulary sees it, and only for other
@@ -365,7 +370,9 @@ impl Vocab {
         let merges = load_merges(gguf, &by_bytes)?;
         let whole_words: WordMap = match pre {
             Pre::Qwen35 => WordMap::default(),
-            Pre::Qwen4 => by_bytes.iter().map(|(bytes, id)| (Box::from(*bytes), *id)).collect(),
+            Pre::Qwen4 | Pre::Inkling2 => {
+                by_bytes.iter().map(|(bytes, id)| (Box::from(*bytes), *id)).collect()
+            }
         };
 
         let mut special = SpecialTokens {

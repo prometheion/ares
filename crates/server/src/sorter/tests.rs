@@ -18,6 +18,7 @@ fn thinking() -> ThinkingFormat {
         on_by_default: true,
         effort: true,
         refused_efforts: Vec::new(),
+        channels: None,
     }
 }
 
@@ -262,4 +263,81 @@ fn each_reply_of_a_request_ends_its_reasoning_at_the_marker() {
     let other = calling().with_call_ids("call_x_".into());
     let got = sorted_in(other, &format!("I look.\n{NOW}"), &[]);
     assert_eq!(got, reply("I look.", "", &[("now", "{}")]));
+}
+
+#[test]
+fn a_reply_in_channels_sorts_its_reasoning_commentary_and_atem_call() {
+    let thinking = ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ares_api::ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    };
+    let format = ToolFormat {
+        call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+        name_close: "\">\n".into(),
+        param_open: "<atem:parameter name=\"".into(),
+        key_close: "\">".into(),
+        param_close: "</atem:parameter>\n".into(),
+        call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    };
+    let weather: ares_api::Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+    }))
+    .unwrap();
+    let tools: HashMap<String, ares_api::Json> = [("get_weather".to_owned(), weather)].into();
+    let sorter = || {
+        Sorter::new(
+            Splitter::extracting(&thinking, &thinking.prompt_on),
+            Some(CallSplitter::new(format.clone(), tools.clone(), true, "call_".into())),
+        )
+    };
+    let text = " to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>Checking.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Köln</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    let expected = reply("Think.", "Checking.", &[("get_weather", r#"{"city":"Köln"}"#)]);
+    assert_eq!(sorted_in(sorter(), text, &[]), expected);
+    // One byte at a time, so that every marker is cut across pieces.
+    let cuts: Vec<usize> = (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), text, &cuts), expected);
+    // A marker the model wrote at the end of its commentary before the call
+    // in the tool's channel is layout, not content.
+    let stray = " to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>Checking.<atem:function_calls><|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Köln</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    assert_eq!(sorted_in(sorter(), stray, &[]), expected);
+    let cuts: Vec<usize> = (1..stray.len()).filter(|at| stray.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), stray, &cuts), expected);
+    // White space between the marker and the end of the message goes with it, and the marker
+    // in the middle of a message is text.
+    let spaced = stray
+        .replace("Checking.<atem", "Checking.\n <atem")
+        .replace("calls><|eom|>", "calls>\n<|eom|>");
+    assert_eq!(sorted_in(sorter(), &spaced, &[]), expected);
+    let cuts: Vec<usize> = (1..spaced.len()).filter(|at| spaced.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), &spaced, &cuts), expected);
+    // An answer that explains the format keeps its marker and the white space before it, and
+    // so does one that ends with it before a message of another channel (not a call).
+    let explained = " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Wrap calls in\n\n<atem:function_calls> tags.<|eom|>";
+    let expected = reply("Think.", "Wrap calls in\n\n<atem:function_calls> tags.", &[]);
+    assert_eq!(sorted_in(sorter(), explained, &[]), expected);
+    let cuts: Vec<usize> =
+        (1..explained.len()).filter(|at| explained.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), explained, &cuts), expected);
+    // The reasoning channel keeps its marker: it names no call there.
+    let planned = " to=self<|message|>I will write <atem:function_calls><|eom|><|start|>assistant to=user<|message|>Hi.<|eom|>";
+    let expected = reply("I will write <atem:function_calls>", "Hi.", &[]);
+    assert_eq!(sorted_in(sorter(), planned, &[]), expected);
+    let cuts: Vec<usize> = (1..planned.len()).filter(|at| planned.is_char_boundary(*at)).collect();
+    assert_eq!(sorted_in(sorter(), planned, &cuts), expected);
 }

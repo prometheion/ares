@@ -93,6 +93,7 @@ async fn served_calling(tools: Option<ToolFormat>, close: Option<&str>, end: u8)
             on_by_default: true,
             effort: false,
             refused_efforts: Vec::new(),
+            channels: None,
         }),
         tools: Some(tools),
         system_first: true,

@@ -69,6 +69,48 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         slots: u32,
         cells: u32,
     ) -> Result<Self, ModelError> {
+        Self::open_placed_with(device, c, w, placement, opts, slots, cells, 0, 0)
+    }
+
+    /// [`Harness::open`] with room for checkpoints (`open_placed_with`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_checkpoints<D: GpuDevice<Gpu = B>>(
+        device: &D,
+        c: &Shape,
+        w: &Tensors<'_>,
+        opts: &Options,
+        slots: u32,
+        cells: u32,
+        checkpoints: u32,
+        ram_bytes: u64,
+    ) -> Result<Self, ModelError> {
+        Self::open_placed_with(
+            device,
+            c,
+            w,
+            &Placement::single(c),
+            opts,
+            slots,
+            cells,
+            checkpoints,
+            ram_bytes,
+        )
+    }
+
+    /// [`Harness::open_placed`] with `checkpoints` places of page-locked RAM (`ram_bytes`
+    /// the RAM limit) for `save_state` and `restore_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_placed_with<D: GpuDevice<Gpu = B>>(
+        device: &D,
+        c: &Shape,
+        w: &Tensors<'_>,
+        placement: &Placement,
+        opts: &Options,
+        slots: u32,
+        cells: u32,
+        checkpoints: u32,
+        ram_bytes: u64,
+    ) -> Result<Self, ModelError> {
         if placement.n_devices() != 1 {
             return Err(ModelError::Invalid("a harness drives one device".into()));
         }
@@ -91,8 +133,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         ledger.reserve("state pages", pool_bytes)?;
         ledger.reserve("page tables", u64::from(pages) * 4)?;
         ledger.reserve("step record", record_bytes)?;
-        // A harness has no conductor and keeps no checkpoints.
-        let ram = PinnedRam::new(0);
+        // A harness has no conductor; checkpoints are only there when a test asks for them.
+        let ram = PinnedRam::new(ram_bytes);
         let part = Part::open(
             c,
             w,
@@ -106,7 +148,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
                 max_slots: slots,
                 pages,
                 table_stride,
-                checkpoints: 0,
+                checkpoints,
                 ram: &ram,
                 table: None,
             },
@@ -189,6 +231,31 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         rows: &[(u32, Vec<f32>)],
         out_rows: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
+        self.step_inner(segments, tokens, rotary, rows, out_rows, &[])
+    }
+
+    /// [`Harness::step`] with rows whose positions in the step are those of a replay
+    /// (`replay` ranges, counted from the step's first row): they read the cached cells and
+    /// write nothing to the shared pages, while the sliding rings still write them.
+    pub fn step_replay(
+        &mut self,
+        segments: &[Segment],
+        tokens: &[u32],
+        out_rows: &[u32],
+        replay: &[std::ops::Range<u32>],
+    ) -> Result<Vec<f32>, ModelError> {
+        self.step_inner(segments, tokens, None, &[], out_rows, replay)
+    }
+
+    fn step_inner(
+        &mut self,
+        segments: &[Segment],
+        tokens: &[u32],
+        rotary: Option<&[[i32; 4]]>,
+        rows: &[(u32, Vec<f32>)],
+        out_rows: &[u32],
+        replay: &[std::ops::Range<u32>],
+    ) -> Result<Vec<f32>, ModelError> {
         let record = StepRecord::new(segments, tokens, rotary, out_rows)?;
         let staged = if rows.is_empty() {
             None
@@ -224,7 +291,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
             tables: self.tables.ptr(),
             pages: self.pages.ptr(),
             exchange: None,
-            replay: &[],
+            replay,
         };
         let logits = self.part.enqueue(&env)?;
         // The wait goes through the step's marks, as the runtime's worker does.
@@ -377,6 +444,27 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
     /// done in millionths plus one, 0 for nothing said), and the marks it went through.
     pub fn progress(&self) -> (u32, usize) {
         (self.share.load(std::sync::atomic::Ordering::Relaxed), self.part.progress_marks())
+    }
+
+    /// Saves the state of `slot` (including its sliding-window rings) into checkpoint
+    /// `place`.
+    pub fn save_state(&mut self, slot: u32, place: u32) -> Result<(), ModelError> {
+        self.part.save_state(&self.stream, slot, place)?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    /// Restores checkpoint `place` into `slot`.
+    pub fn restore_state(&mut self, slot: u32, place: u32) -> Result<(), ModelError> {
+        self.part.restore_state(&self.stream, slot, place)?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    /// The bytes of `slot`'s state on the device: recurrent state and sliding-window rings.
+    pub fn read_state(&self, slot: u32) -> Result<Vec<u8>, ModelError> {
+        self.stream.synchronize()?;
+        self.part.read_slot_state(slot)
     }
 
     /// Commits the draft windows of the last step: `accepted[i]` rows of its

@@ -579,8 +579,9 @@ impl Asked {
             options,
             &MtpFiles {
                 is_block: MtpWeights::is_block_file,
-                described: "a file of architecture 'qwen4exp-mtp', or of 'qwen4exp' that holds \
-                            the block alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
+                described: "an MTP block is a file of architecture 'qwen4exp-mtp', or of \
+                            'qwen4exp' that holds the block alone (nextn_predict_layers 1, its \
+                            tensors blk.<n>.*)",
             },
         )?;
         let dflash = files.dflash;

@@ -8,7 +8,12 @@
 //!
 //! What is written smaller:
 //!
-//! - of a dense model's block and of a DFlash drafter every matrix (Q4_K, or Q2_K);
+//! - of a dense model's block every matrix (Q4_K, or Q2_K);
+//! - of a DFlash drafter its transformer matrices so; its selector's tables and gate and its
+//!   convolutions' projections steer discrete draft picks and convolution weights, so they are
+//!   written in Q8_0 at most (their source type if already narrower): cutting them to Q2_K got
+//!   0.17 right drafts of three against 1.82 of the source, and Q8_0 got 1.69 at both Q4 and Q2
+//!   in about 9 % to 42 % fewer bytes than the source;
 //! - of a mixture's block its experts (Q4_K, where the rows are no whole blocks of it Q4_0; or Q2_0,
 //!   which has kernels of its own as gate, up and down); its dense matrices are little beside them;
 //! - no norm, no vector, and no matrix that takes as few bits already.
@@ -24,9 +29,6 @@ use sha2::{Digest, Sha256};
 use crate::qwen4exp::weights::MtpForm;
 use crate::{dflash, qwen4exp, qwen35};
 
-/// Counts up when the encoders or the choice of types change: a file of another number is made again.
-pub const ENCODER: u64 = 1;
-
 /// The most output one piece of a tensor has for a thread.
 const PIECE: usize = 8 << 20;
 
@@ -41,6 +43,17 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Counts up when the encoders or the choice of types of this kind change: a file of another
+    /// number is made again. Each kind has its own, so a change of one leaves the copies of the
+    /// other as they are (the DFlash rule for the selector and the convolutions, 2, did not touch
+    /// an MTP block, 1).
+    pub fn encoder(self) -> u64 {
+        match self {
+            Kind::Mtp => 1,
+            Kind::Dflash => 2,
+        }
+    }
+
     /// Its name, as `--drafters` takes it and as the names of files have it.
     pub fn name(self) -> &'static str {
         match self {
@@ -240,9 +253,17 @@ impl<'g> Full<'g> {
     /// The type `tensor` is written in.
     fn ty(&self, tensor: &TensorInfo, level: Level) -> GgmlType {
         let name = &*tensor.name;
+        if self.kind == Kind::Dflash
+            && let Some(ty) = dflash_special_ty(tensor)
+        {
+            return ty;
+        }
         let weights = match self.experts {
             true => name.contains("_exps.") || name.contains(".experts."),
-            false => tensor.dims.as_slice().len() == 2 && name.ends_with(".weight"),
+            false => {
+                ares_gguf::trimmed_dims(tensor.dims.as_slice()).len() == 2
+                    && name.ends_with(".weight")
+            }
         };
         let wanted: &[GgmlType] = match level {
             Level::Q4 => &[GgmlType::Q4_K, GgmlType::Q4_0],
@@ -290,7 +311,7 @@ impl<'g> Full<'g> {
             .str(&key("model"), &about.model)
             .str(&key("source"), &about.source)
             .str(&key("level"), level.name())
-            .u64(&key("encoder"), ENCODER);
+            .u64(&key("encoder"), self.kind.encoder());
         let mut writer = Writer::create(path, &meta, &planned)?;
         for (tensor, planned) in self.tensors.iter().zip(&planned) {
             self.write_tensor(tensor, planned.ty, &mut writer, work)?;
@@ -396,6 +417,29 @@ fn row_bytes(ty: GgmlType, columns: u64) -> usize {
     ty.bytes_for(columns).expect("the file's directory was read") as usize
 }
 
+/// A DFlash tensor that steers a draft instead of transforming the residual: a table or gate of
+/// the selector, or a dynamic convolution's projection.
+fn is_dflash_special(name: &str) -> bool {
+    name.starts_with("selector") || name.contains("_conv_proj.")
+}
+
+/// The type a DFlash special matrix is written in, `None` for the other tensors.
+///
+/// Q4 and Q2 write them in Q8_0 at most (their source type if already narrower, or if a row is no
+/// whole blocks of Q8_0): cutting them to 4 or 2 bits broke the selector's picks (0.86 and 0.17
+/// drafts of three right against 1.82 of the source; Q8_0 gave 1.81 and 1.69).
+fn dflash_special_ty(tensor: &TensorInfo) -> Option<GgmlType> {
+    if !is_dflash_special(&tensor.name) {
+        return None;
+    }
+    let columns = tensor.dims.get(0);
+    let bits = |ty: GgmlType| ty.bytes_for(1024).unwrap_or(u64::MAX);
+    if bits(GgmlType::Q8_0) < bits(tensor.ty) && columns.is_multiple_of(32) {
+        return Some(GgmlType::Q8_0);
+    }
+    Some(tensor.ty)
+}
+
 /// How far the rows `to` are from the rows `from`, over rows spread evenly over the matrix.
 fn relative_error(
     from_ty: GgmlType,
@@ -428,14 +472,14 @@ fn key(what: &str) -> String {
     format!("{ABOUT}{what}")
 }
 
-/// Whether `gguf` is the drafter written at `level` of what `about` names, by the encoders of this
-/// build.
-pub fn is_written(gguf: &Gguf, level: Level, about: &About) -> bool {
+/// Whether `gguf` is the drafter of `kind` written at `level` of what `about` names, by the
+/// encoders of this build.
+pub fn is_written(gguf: &Gguf, kind: Kind, level: Level, about: &About) -> bool {
     let is = |what: &str, value: &str| gguf.str(&key(what)) == Some(value);
     is("model", &about.model)
         && is("source", &about.source)
         && is("level", level.name())
-        && gguf.u64(&key("encoder")) == Some(ENCODER)
+        && gguf.u64(&key("encoder")) == Some(kind.encoder())
 }
 
 /// What a file is, in so many hexadecimal digits of a digest of its size, its header and samples of
@@ -449,4 +493,46 @@ pub(crate) fn digest(gguf: &Gguf, digits: usize) -> String {
     let mut text: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     text.truncate(digits);
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_gguf::Dims;
+
+    use super::*;
+
+    fn tensor(name: &str, columns: u64, ty: GgmlType) -> TensorInfo {
+        TensorInfo {
+            name: name.into(),
+            dims: Dims::new(&[columns, 2]).unwrap(),
+            ty,
+            part: 0,
+            offset: 0,
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn a_dflash_specials_type_is_capped_at_q8() {
+        use GgmlType::{BF16, Q4_K, Q8_0};
+        for name in [
+            "selector_hidden.weight",
+            "selector_successor.weight",
+            "blk.0.attn_conv_proj.weight",
+            "blk.4.ffn_conv_proj.weight",
+        ] {
+            let bf16 = tensor(name, 256, BF16);
+            assert_eq!(dflash_special_ty(&bf16), Some(Q8_0), "{name}");
+            let q8 = tensor(name, 256, Q8_0);
+            assert_eq!(dflash_special_ty(&q8), Some(Q8_0), "{name}");
+            let q4 = tensor(name, 256, Q4_K);
+            assert_eq!(dflash_special_ty(&q4), Some(Q4_K), "{name}");
+        }
+        // Not a whole number of Q8_0 blocks: stays as it is.
+        let odd = tensor("selector_hidden.weight", 250, BF16);
+        assert_eq!(dflash_special_ty(&odd), Some(BF16));
+        // Other matrices are quantized the usual way.
+        assert_eq!(dflash_special_ty(&tensor("fc.weight", 256, BF16)), None);
+        assert_eq!(dflash_special_ty(&tensor("blk.0.ffn_up.weight", 256, BF16)), None);
+    }
 }

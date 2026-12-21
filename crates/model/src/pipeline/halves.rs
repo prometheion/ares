@@ -268,7 +268,7 @@ pub(crate) fn attend<P: Ops>(
 ) -> Result<(), ModelError> {
     let hd = part.head_dim(at);
     let (hq, hkv) = (a.n_head * hd, a.n_kv * hd);
-    let qg = part.buffer(Buffer::QueryGate, 2 * hq)?;
+    let qg = part.buffer(Buffer::QueryGate, if a.gate.is_some() { hq } else { 2 * hq })?;
     let (k_raw, v) = (part.buffer(Buffer::KeyRaw, hkv)?, part.buffer(Buffer::Value, hkv)?);
     let (q, gate) = (part.buffer(Buffer::Query, hq)?, part.buffer(Buffer::Gate, hq)?);
     let (k, o) = (part.buffer(Buffer::Key, hkv)?, part.buffer(Buffer::Out, hq)?);
@@ -281,7 +281,13 @@ pub(crate) fn attend<P: Ops>(
     // Rows that only write keys prepare the keys alone: their buffers of queries may hold
     // fewer rows (the mixture's `Options::whole_rows`).
     let n_head = if keys_only { 0 } else { a.n_head };
-    let shape = AttentionShape { n_head, n_kv_head: a.n_kv, head_dim: hd };
+    let shape = AttentionShape {
+        n_head,
+        n_kv_head: a.n_kv,
+        head_dim: hd,
+        separate_gate: a.gate.is_some(),
+        normal_rope: a.normal_rope,
+    };
     // SAFETY: scratch and weights as in `recurrent`; the tables hold the entries the plan names
     // (the plan was built from their host copy) and the pools the pages those entries name.
     unsafe {
@@ -290,6 +296,10 @@ pub(crate) fn attend<P: Ops>(
         // and nothing below looks at what comes of them.
         if !keys_only {
             part.product(env, &a.q, Input::Half, qg)?;
+            if let Some(g) = &a.gate {
+                part.independent(env);
+                part.product(env, g, Input::Half, gate)?;
+            }
             part.independent(env);
         }
         part.product_two(env, &a.k, k_raw, &a.v, v, Input::Half)?;
@@ -302,8 +312,18 @@ pub(crate) fn attend<P: Ops>(
             }
         }
         part.mark(env, Mark::Products)?;
-        part.attention_prep(env, shape, qg, k_raw, a, q, Some(gate), k)?;
-        // The rows of a replay read cells that are cached already and append none.
+        part.attention_prep(
+            env,
+            shape,
+            qg,
+            k_raw,
+            a,
+            q,
+            if a.gate.is_some() { None } else { Some(gate) },
+            k,
+        )?;
+        // The rows of a replay read cells that are cached already and append none to the
+        // shared pages; ring layers still write them, rebuilding their rings.
         part.append(env, at, a.n_kv, k, v)?;
         if let Some((ix, iq, raw)) = index {
             part.index(env, at, ix, iq, raw)?;

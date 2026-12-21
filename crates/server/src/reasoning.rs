@@ -59,6 +59,8 @@ use crate::error::ApiError;
 use crate::openai::request::{Fields, Parsed, wrong_type};
 use crate::sorter::{is_space, partial_suffix};
 
+mod channels;
+
 /// The members of a request body that are about thinking.
 pub(crate) const FIELDS: &[&str] = &[
     "reasoning_format",
@@ -212,6 +214,9 @@ pub(crate) struct Applied {
     pub splitter: Splitter,
     /// Where the answer of the reply starts: where a rule for it binds.
     pub start: Start,
+    /// Whether the chat template frames the reply in named channels (`ChannelFormat`), whatever
+    /// the format the reasoning is returned in (`reasoning_format: none` sorts nothing).
+    pub channels: bool,
 }
 
 /// Applies what `parsed` asks about thinking to its request and returns the
@@ -227,11 +232,20 @@ pub(crate) fn apply(
 ) -> Result<Applied, ApiError> {
     let GenerateRequest { model, prompt, structure, .. } = &mut parsed.request;
     let Prompt::Chat { variables, messages, continue_final, .. } = prompt else {
-        return Ok(Applied { splitter: Splitter::plain(), start: Start::Reply });
+        return Ok(Applied { splitter: Splitter::plain(), start: Start::Reply, channels: false });
     };
     let asked = std::mem::take(&mut parsed.reasoning);
     let format = engine.chat_format(model);
     let thinking = format.as_ref().and_then(|format| format.thinking.as_ref());
+    let channels = thinking.is_some_and(|thinking| thinking.channels.is_some());
+    if channels && structure.is_some() {
+        return Err(ApiError::invalid_param(
+            "json_schema",
+            "structured output (grammar, json_schema or response_format) is not supported with \
+             the channeled chat template of this model: its channel header and separator control \
+             tokens cannot be bound by a grammar",
+        ));
+    }
     let mut plan = plan(&asked, thinking, default)?;
     // A reply that continues the last message goes on where it stands: in its
     // reasoning, when the message is reasoning and no content, else in its
@@ -247,14 +261,21 @@ pub(crate) fn apply(
                 if format.extracts() { Splitter::continuing(thinking) } else { Splitter::plain() };
             (splitter, Start::AfterReasoning { open: None, close })
         } else {
-            (Splitter::plain(), Start::Reply)
+            (
+                if format.extracts() {
+                    Splitter::continuing_content(thinking)
+                } else {
+                    Splitter::plain()
+                },
+                Start::Reply,
+            )
         };
     }
     *variables = plan.variables;
     if let Some(structure) = structure {
         structure.start = plan.start.clone();
     }
-    Ok(Applied { splitter: plan.splitter, start: plan.start })
+    Ok(Applied { splitter: plan.splitter, start: plan.start, channels })
 }
 
 /// The level of effort that is the template's default when the template
@@ -537,6 +558,8 @@ pub(crate) struct Splitter {
     /// Whether the reasoning so far has been more than white space.
     started: bool,
     finished: bool,
+    /// A reply framed in named channels (`ChannelFormat`), which sorts itself.
+    channels: Option<channels::ChannelSplitter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,6 +604,9 @@ impl Splitter {
     /// Sorts a reply to a prompt that ends with `prompt` (from the opening tag
     /// on) into reasoning and content.
     pub(crate) fn extracting(format: &ThinkingFormat, prompt: &str) -> Self {
+        if let Some(channels) = &format.channels {
+            return Self::with_channels(channels::ChannelSplitter::extracting(channels));
+        }
         let start = format.start.trim_start_matches(is_space);
         let end = format.end.as_str();
         let layout = Layout {
@@ -599,14 +625,42 @@ impl Splitter {
     /// comes is reasoning, white space at its start included, until the
     /// closing tag.
     pub(crate) fn continuing(format: &ThinkingFormat) -> Self {
+        if let Some(channels) = &format.channels {
+            return Self::with_channels(channels::ChannelSplitter::continuing_reasoning(channels));
+        }
         let mut splitter = Self::extracting(format, "");
         splitter.state = State::Reasoning;
         splitter.started = true;
         splitter
     }
 
+    /// Sorts a reply that continues the answer of a channel template: the
+    /// channel's end markers are layout, the body is content.
+    pub(crate) fn continuing_content(format: &ThinkingFormat) -> Self {
+        match &format.channels {
+            Some(channels) => {
+                Self::with_channels(channels::ChannelSplitter::continuing_content(channels))
+            }
+            None => Self::plain(),
+        }
+    }
+
+    fn with_channels(channels: channels::ChannelSplitter) -> Self {
+        let mut splitter = Self::new(State::Plain, Layout::default());
+        splitter.channels = Some(channels);
+        splitter
+    }
+
     fn new(state: State, layout: Layout) -> Self {
-        Self { state, buffer: String::new(), layout, marker: None, started: false, finished: false }
+        Self {
+            state,
+            buffer: String::new(),
+            layout,
+            marker: None,
+            started: false,
+            finished: false,
+            channels: None,
+        }
     }
 
     /// The same splitter for a reply whose reasoning ends at `marker` too,
@@ -614,18 +668,29 @@ impl Splitter {
     /// the reasoning, less the white space between the two, and the content
     /// starts with the marker. An empty marker ends nothing.
     pub fn ends_at(mut self, marker: &str) -> Self {
-        self.marker = (!marker.is_empty()).then(|| marker.to_owned());
+        match self.channels.take() {
+            // A channel names the recipient of each message, so the marker does not end the
+            // reasoning; only one that ends a message of content is dropped.
+            Some(channels) => self.channels = Some(channels.dropping(marker)),
+            None => self.marker = (!marker.is_empty()).then(|| marker.to_owned()),
+        }
         self
     }
 
     /// Takes the next piece of the reply.
     pub fn push(&mut self, text: &str) -> Split {
+        if let Some(channels) = &mut self.channels {
+            return channels.push(text);
+        }
         self.buffer.push_str(text);
         self.sort()
     }
 
     /// Takes the end of the reply: what was held back is sorted as it is.
     pub fn finish(&mut self) -> Split {
+        if let Some(channels) = &mut self.channels {
+            return channels.finish();
+        }
         self.finished = true;
         self.sort()
     }

@@ -1328,6 +1328,55 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
     }
 }
 
+/// The error of sliding-window rows `pos0..pos0 + rows` of one sequence (`got`,
+/// `[row][q_heads][D]`) against `KvHead::attend` over each row's newest `window` cells, as
+/// `window_error` does for causal rows.
+#[allow(clippy::too_many_arguments)]
+fn sliding_error(
+    geo: &CacheGeometry,
+    seq: &DevSeq,
+    q: &[f32],
+    gate: &[f32],
+    got: &[f32],
+    pos0: usize,
+    rows: usize,
+    window: usize,
+    stride: usize,
+) -> Error {
+    let (g, d) = (geo.q_per_kv as usize, geo.head_dim as usize);
+    let q_total = geo.kv_total as usize * g;
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut worst = Error::default();
+    for row in (0..rows).filter(|r| r % stride.max(1) == 0 || *r + 1 == rows) {
+        let pos = pos0 + row;
+        let first = (pos + 1).saturating_sub(window);
+        let visible: Vec<std::ops::Range<usize>> = std::iter::once(first..pos + 1).collect();
+        for (kvh, head) in seq.heads.iter().enumerate().take(geo.kv_heads as usize) {
+            for gi in 0..g {
+                let at = (row * q_total + (geo.first_kv_head as usize + kvh) * g + gi) * d;
+                let reference = head.attend(&q[at..at + d], scale, &visible).unwrap();
+                let want: Vec<f64> = reference
+                    .output
+                    .iter()
+                    .zip(&gate[at..at + d])
+                    .map(|(x, gt)| f64::from(*x) / (1.0 + (-f64::from(*gt)).exp()))
+                    .collect();
+                let big = want.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
+                let rms = (want.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt().max(1e-30);
+                let (mut max, mut sq) = (0.0f64, 0.0f64);
+                for (w, k) in want.iter().zip(&got[at..at + d]) {
+                    let diff = (w - f64::from(*k)).abs();
+                    max = max.max(diff);
+                    sq += diff * diff;
+                }
+                worst = worst
+                    .worse(Error { max_rel: max / big, rms_rel: (sq / d as f64).sqrt() / rms });
+            }
+        }
+    }
+    worst
+}
+
 /// The bound of the test that compares prompt steps of every pair of formats with the reference
 /// (`a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair`, every 16th row and
 /// the last, relative to the largest output element of a row and head): there the tensor-core
@@ -1734,6 +1783,52 @@ fn attention_on_the_captured_rows_of_a_real_model_equals_the_reference() {
                 );
                 assert!(err.max_rel < 5e-3, "{kf}/{vf} layer {layer}: {:.2e}", err.max_rel);
             }
+        }
+    }
+}
+/// Sliding-window prompt rows at Muse Glimmer's geometry (head size 128, 16 query heads a KV
+/// head): a prompt tile reads the union of its rows' windows through the prompt kernel's
+/// sliding mask and equals the reference over each row's own newest 2048 cells, for both the
+/// integer prompt kernel (q8 K) and the f16 one (f16 K).
+#[test]
+fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x0051_0d1e);
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let (hist, rows, window) = (3000usize, 80usize, 2048usize);
+        for (k, v) in [(KvFormat::Q8, KvFormat::Q8), (KvFormat::F16, KvFormat::F16)] {
+            let mut geo = test_geometry(k, v, 128);
+            geo.kv_heads = 2;
+            geo.kv_total = 2;
+            geo.first_kv_head = 0;
+            geo.q_per_kv = 16;
+            let case = Case { k, v, d: 128, hist, rows };
+            let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
+            let per_row = (geo.kv_total * geo.q_per_kv) as usize * 128;
+            let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
+            let gate: Vec<f32> = (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
+            let got = attend_planned(
+                &kernels,
+                &stream,
+                &geo,
+                &pools,
+                &seq.table,
+                config(&kernels, device.info().multiprocessors),
+                rows,
+                &q,
+                &gate,
+                |p| p.sliding(0, &seq.table, 0, rows as u32, hist as u32, window as u32),
+            );
+            let err = sliding_error(&geo, &seq, &q, &gate, &got, hist, rows, window, 3);
+            println!(
+                "{} {k}/{v} sliding prompt rows: max {:.2e} rms {:.2e}",
+                device.info().name,
+                err.max_rel,
+                err.rms_rel
+            );
+            assert!(err.max_rel < PROMPT_STEP_BOUND, "{k}/{v}: max error {:.2e}", err.max_rel);
         }
     }
 }

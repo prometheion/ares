@@ -28,8 +28,10 @@ use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 use crate::json::{float_json, float_repr, write_string};
 
 /// The filters a template may use.
-const FILTERS: &[&str] =
-    &["default", "items", "length", "safe", "sort", "string", "tojson", "trim"];
+const FILTERS: &[&str] = &[
+    "default", "items", "join", "length", "lower", "replace", "safe", "sort", "string", "tojson",
+    "trim", "unique",
+];
 /// The tests a template may use.
 const TESTS: &[&str] = &[
     "boolean",
@@ -38,6 +40,7 @@ const TESTS: &[&str] = &[
     "iterable",
     "mapping",
     "none",
+    "sameas",
     "sequence",
     "string",
     "true",
@@ -54,11 +57,12 @@ const METHODS: &[&str] = &[
     "rstrip",
     "split",
     "startswith",
+    "strftime",
     "strip",
     "values",
 ];
 /// The functions a template may call besides its own macros.
-const FUNCTIONS: &[&str] = &["namespace", "raise_exception"];
+const FUNCTIONS: &[&str] = &["namespace", "raise_exception", "strftime_now"];
 /// Names that llama.cpp resolves to a method of the value, so that
 /// `schema.items` is the method and not the key `items`. A template that reads
 /// one of them as a plain attribute would mean something else here.
@@ -92,6 +96,7 @@ const METHOD_NAMES_AS_ATTRIBUTES: &[&str] = &[
     "reverse",
     "rsplit",
     "rstrip",
+    "sameas",
     "safe",
     "select",
     "selectattr",
@@ -109,7 +114,7 @@ const METHOD_NAMES_AS_ATTRIBUTES: &[&str] = &[
     "abs",
 ];
 /// Variables that llama.cpp sets from the clock, which a template of ours does not get.
-const CLOCK_VARIABLES: &[&str] = &["datetime", "date_string", "strftime_now"];
+const CLOCK_VARIABLES: &[&str] = &["datetime", "date_string"];
 
 /// Something in a template that this dialect does not support.
 #[derive(Debug)]
@@ -144,6 +149,7 @@ pub(crate) fn prepare(source: &str) -> Result<String, Vec<Unsupported>> {
         problems: Vec::new(),
         macros: HashSet::new(),
         namespaces: HashSet::new(),
+        strftime_guarded: false,
         edits: Vec::new(),
     };
     check.collect_names(&ast);
@@ -155,7 +161,7 @@ pub(crate) fn prepare(source: &str) -> Result<String, Vec<Unsupported>> {
     let mut edits = check.edits;
     edits.sort_by_key(|edit| std::cmp::Reverse((edit.start, edit.end)));
     for edit in edits {
-        rewritten.replace_range(edit.start..edit.end, edit.text);
+        rewritten.replace_range(edit.start..edit.end, &edit.text);
     }
     Ok(rewritten)
 }
@@ -202,7 +208,7 @@ fn without_generation_blocks(source: &str) -> String {
 struct Edit {
     start: usize,
     end: usize,
-    text: &'static str,
+    text: String,
 }
 
 struct Check<'a> {
@@ -211,7 +217,44 @@ struct Check<'a> {
     macros: HashSet<String>,
     /// Variables that hold a `namespace`, whose attributes are the ones assigned.
     namespaces: HashSet<String>,
+    /// Inside the branch of `if strftime_now is defined`.
+    strftime_guarded: bool,
     edits: Vec<Edit>,
+}
+
+/// Where the text of a chain of lookups (`a.b[0].c(d)[1:]`) begins. MiniJinja gives the first
+/// step of a chain the span of the whole expression it starts from (a parenthesized one with
+/// its `(`), and each later step a span that begins at the one step before it, so only the
+/// innermost step of the chain knows where the chain starts.
+fn chain_start(expr: &Expr) -> usize {
+    let mut start = expr.span().start_offset as usize;
+    let mut at = expr;
+    loop {
+        at = match at {
+            Expr::GetAttr(step) => &step.expr,
+            Expr::GetItem(step) => &step.expr,
+            Expr::Slice(step) => &step.expr,
+            Expr::Call(step) => &step.expr,
+            _ => return start,
+        };
+        match at {
+            Expr::GetAttr(step) => start = step.span().start_offset as usize,
+            Expr::GetItem(step) => start = step.span().start_offset as usize,
+            Expr::Slice(step) => start = step.span().start_offset as usize,
+            Expr::Call(step) => start = step.span().start_offset as usize,
+            _ => {}
+        }
+    }
+}
+
+/// Whether `expr` is the test `strftime_now is defined`.
+fn is_strftime_defined(expr: &Expr) -> bool {
+    match expr {
+        Expr::Test(test) if test.name == "defined" => {
+            matches!(&test.expr, Expr::Var(var) if var.id == "strftime_now")
+        }
+        _ => false,
+    }
 }
 
 impl Check<'_> {
@@ -268,9 +311,14 @@ impl Check<'_> {
                 self.body(&f.else_body);
             }
             Stmt::IfCond(i) => {
+                let guard = is_strftime_defined(&i.expr);
+                let saved = self.strftime_guarded;
                 self.expr(&i.expr);
+                self.strftime_guarded = saved || guard;
                 self.body(&i.true_body);
+                self.strftime_guarded = saved;
                 self.body(&i.false_body);
+                self.strftime_guarded = saved;
             }
             Stmt::Set(s) => {
                 match &s.target {
@@ -335,24 +383,40 @@ impl Check<'_> {
                 let reversed = s.start.is_none()
                     && s.stop.is_none()
                     && s.step.as_ref().and_then(Expr::as_const) == Some(Value::from(-1));
-                let (outer, inner) = (span, s.expr.span());
-                let (inner_end, outer_end) = (inner.end_offset as usize, outer.end_offset as usize);
-                let tail = self
-                    .source
-                    .get(inner_end..outer_end)
-                    .map(|t| t.split_whitespace().collect::<String>());
-                if reversed
-                    && inner.start_offset == outer.start_offset
-                    && tail.as_deref() == Some("[::-1]")
-                {
-                    self.edits.push(Edit {
-                        start: outer.start_offset as usize,
-                        end: outer.start_offset as usize,
-                        text: "(",
-                    });
-                    self.edits.push(Edit { start: inner_end, end: outer_end, text: "|reverse)" });
+                // Two edits that nest: a `(` where the expression the slice cuts begins, and
+                // the slice's brackets turned into a filter and the closing `)`. Nested slices
+                // (`xs[1:][::-1]`) put their `(` at the same place and their filters one after
+                // the other.
+                let call = if reversed {
+                    Some("|reverse".to_owned())
+                } else if s.step.is_none() && s.start.is_some() != s.stop.is_some() {
+                    // A prefix or suffix (`list[1:]`, `text[:-1]`): a filter that collects the
+                    // result into a list (or slices a string), since MiniJinja's slice is an
+                    // iterable object that `is sequence`, `|length` and `tojson` do not take.
+                    let bound = |e: Option<&Expr>| -> Option<i64> { e?.as_const()?.as_i64() };
+                    let call = if let Some(start) = s.start.as_ref() {
+                        bound(Some(start)).map(|n| format!("|slice_from({n})"))
+                    } else {
+                        bound(s.stop.as_ref()).map(|n| format!("|slice_to({n})"))
+                    };
+                    if call.is_none() {
+                        self.flag(
+                            "a slice other than list[1:], list[:-1] or list[::-1] with whole bounds",
+                            span,
+                        );
+                    }
+                    call
                 } else {
-                    self.flag("a slice other than list[::-1]", span);
+                    self.flag("a slice other than list[1:], list[:-1] or list[::-1]", span);
+                    None
+                };
+                if let Some(call) = call {
+                    let start = chain_start(expr);
+                    let end = span.end_offset as usize;
+                    let open =
+                        self.source.get(..end).and_then(|text| text.rfind('[')).unwrap_or(end);
+                    self.edits.push(Edit { start, end: start, text: "(".to_owned() });
+                    self.edits.push(Edit { start: open, end, text: format!("{call})") });
                 }
             }
             Expr::UnaryOp(u) => self.expr(&u.expr),
@@ -376,12 +440,17 @@ impl Check<'_> {
                 }
             }
             Expr::IfExpr(i) => {
+                let guard = is_strftime_defined(&i.test_expr);
+                let saved = self.strftime_guarded;
                 self.expr(&i.test_expr);
+                self.strftime_guarded = saved || guard;
                 self.expr(&i.true_expr);
+                self.strftime_guarded = saved;
                 match &i.false_expr {
                     Some(e) => self.expr(e),
                     None => self.flag("a conditional expression without else", span),
                 }
+                self.strftime_guarded = saved;
             }
             Expr::Filter(f) => {
                 if !FILTERS.contains(&f.name) {
@@ -437,6 +506,13 @@ impl Check<'_> {
                         if CLOCK_VARIABLES.contains(&f.id) {
                             self.flag(format!("'{}', which depends on the clock", f.id), span);
                         }
+                        if f.id == "strftime_now" && !self.strftime_guarded {
+                            self.flag(
+                                "the function 'strftime_now' without an `if strftime_now is \
+                                 defined` guard",
+                                span,
+                            );
+                        }
                     }
                     Expr::GetAttr(method) => {
                         if !METHODS.contains(&method.name) {
@@ -473,11 +549,17 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("items", items);
     env.add_filter("length", length);
     env.add_filter("reverse", reverse);
+    env.add_filter("slice_from", slice_from);
+    env.add_filter("slice_to", slice_to);
     env.add_filter("safe", safe);
     env.add_filter("sort", sort);
     env.add_filter("string", string);
     env.add_filter("tojson", tojson);
     env.add_filter("trim", |value: Value| trim(&value));
+    env.add_filter("replace", replace);
+    env.add_filter("unique", unique);
+    env.add_filter("join", join);
+    env.add_filter("lower", lower);
 
     env.add_test("defined", |v: Value| !v.is_undefined());
     env.add_test("undefined", |v: Value| v.is_undefined());
@@ -490,6 +572,8 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_test("boolean", |v: Value| v.kind() == ValueKind::Bool);
     env.add_test("true", |v: Value| v.kind() == ValueKind::Bool && v.is_true());
     env.add_test("false", |v: Value| v.kind() == ValueKind::Bool && !v.is_true());
+    // Primitives are copied by value in MiniJinja; sameas compares them by kind and value.
+    env.add_test("sameas", |a: Value, b: Value| a.kind() == b.kind() && a == b);
     env
 }
 
@@ -601,6 +685,130 @@ fn trim(value: &Value) -> Result<Value, Error> {
     strip_bytes(&text, true, true, None).map(Value::from)
 }
 
+/// `|replace(old, new, count)`: Python's `str.replace`.
+fn replace(value: Value, args: Rest<Value>) -> Result<Value, Error> {
+    if args.len() < 2 || args.len() > 3 {
+        return Err(unsupported("replace takes an old and a new string".into()));
+    }
+    let text = match value.kind() {
+        ValueKind::String
+        | ValueKind::Undefined
+        | ValueKind::Bool
+        | ValueKind::None
+        | ValueKind::Number => {
+            if value.kind() == ValueKind::Number {
+                number_text(&value)?
+            } else {
+                python_string(&value)?
+            }
+        }
+        kind => return Err(unsupported(format!("the filter replace on a {kind}"))),
+    };
+    let old =
+        args[0].as_str().ok_or_else(|| unsupported("replace takes string arguments".into()))?;
+    let new =
+        args[1].as_str().ok_or_else(|| unsupported("replace takes string arguments".into()))?;
+    let count = match args.get(2) {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| unsupported("replace takes a count of zero or more".into()))?
+                as usize,
+        ),
+    };
+    if old.is_empty() {
+        return Err(unsupported("replace with an empty old string".into()));
+    }
+    let out = match count {
+        None => text.replace(old, new),
+        Some(n) => text.replacen(old, new, n),
+    };
+    Ok(Value::from(out))
+}
+
+/// `|unique(case_sensitive=false)`: the items of a list without repeats, keeping the first of
+/// each, comparing strings by case when `case_sensitive` is false. Values of different types
+/// stay apart, as Python keeps `1`, `'1'` and `true`.
+fn unique(value: Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Key {
+        None,
+        Bool(bool),
+        Number(String),
+        String(String),
+    }
+    let case_sensitive =
+        kwargs.get::<Option<Value>>("case_sensitive")?.is_some_and(|v| v.is_true());
+    kwargs.assert_all_used()?;
+    let items: Vec<Value> = match value.kind() {
+        ValueKind::Seq | ValueKind::Iterable => value.try_iter()?.collect(),
+        ValueKind::Undefined => Vec::new(),
+        kind => return Err(unsupported(format!("the filter unique on a {kind}"))),
+    };
+    let key = |item: &Value| -> Result<Key, Error> {
+        match item.kind() {
+            ValueKind::String => {
+                let s = item.as_str().unwrap_or_default();
+                Ok(Key::String(if case_sensitive { s.to_owned() } else { s.to_lowercase() }))
+            }
+            ValueKind::Number => Ok(Key::Number(item.to_string())),
+            ValueKind::Bool => Ok(Key::Bool(item.is_true())),
+            ValueKind::None => Ok(Key::None),
+            kind => Err(unsupported(format!("the filter unique on items of {kind}"))),
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if seen.insert(key(&item)?) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+/// Text of a filter value as a Python string; lists and mappings are refused.
+fn value_text(value: &Value) -> Result<String, Error> {
+    match value.kind() {
+        ValueKind::String => Ok(value.as_str().unwrap_or_default().to_owned()),
+        ValueKind::Undefined => Ok(String::new()),
+        ValueKind::None => Ok("None".into()),
+        ValueKind::Bool => Ok(if value.is_true() { "True" } else { "False" }.into()),
+        ValueKind::Number => number_text(value),
+        kind => Err(unsupported(format!("turning a {kind} into a string"))),
+    }
+}
+
+/// `|join(separator='')`.
+fn join(value: Value, separator: Rest<Value>) -> Result<String, Error> {
+    let separator = match separator.len() {
+        0 => "",
+        1 => separator[0]
+            .as_str()
+            .ok_or_else(|| unsupported("join takes a string separator".into()))?,
+        _ => return Err(unsupported("join takes one separator".into())),
+    };
+    let items: Vec<Value> = match value.kind() {
+        ValueKind::Seq | ValueKind::Iterable => value.try_iter()?.collect(),
+        ValueKind::Undefined => Vec::new(),
+        kind => return Err(unsupported(format!("the filter join on a {kind}"))),
+    };
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(&value_text(item)?);
+    }
+    Ok(out)
+}
+
+/// `|lower`.
+fn lower(value: Value) -> Result<String, Error> {
+    Ok(value_text(&value)?.to_lowercase())
+}
+
 /// `str(value)` for the values llama.cpp writes the way Python does.
 fn python_string(value: &Value) -> Result<String, Error> {
     match value.kind() {
@@ -676,6 +884,52 @@ fn reverse(value: Value) -> Result<Vec<Value>, Error> {
         }
         ValueKind::Undefined => Ok(Vec::new()),
         kind => Err(unsupported(format!("[::-1] on a {kind}"))),
+    }
+}
+
+/// The bound of a slice as an index into a sequence of `len` items, clamped as Python does.
+fn slice_bound(bound: i64, len: usize) -> usize {
+    if bound >= 0 {
+        usize::try_from(bound).unwrap_or(usize::MAX).min(len)
+    } else {
+        len.saturating_sub(usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX))
+    }
+}
+
+/// `value[start:]`, as [`prepare`] rewrites it: a list for a sequence and the characters from
+/// `start` on for a string.
+fn slice_from(value: Value, start: i64) -> Result<Value, Error> {
+    match value.kind() {
+        ValueKind::String => {
+            let chars: Vec<char> = value.as_str().unwrap_or_default().chars().collect();
+            let at = slice_bound(start, chars.len());
+            Ok(Value::from(chars[at..].iter().copied().collect::<String>()))
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<Value> = value.try_iter()?.collect();
+            let at = slice_bound(start, items.len());
+            Ok(Value::from(items[at..].to_vec()))
+        }
+        ValueKind::Undefined => Ok(Value::from(Vec::<Value>::new())),
+        kind => Err(unsupported(format!("[:] on a {kind}"))),
+    }
+}
+
+/// `value[:stop]`, as [`prepare`] rewrites it.
+fn slice_to(value: Value, stop: i64) -> Result<Value, Error> {
+    match value.kind() {
+        ValueKind::String => {
+            let chars: Vec<char> = value.as_str().unwrap_or_default().chars().collect();
+            let at = slice_bound(stop, chars.len());
+            Ok(Value::from(chars[..at].iter().copied().collect::<String>()))
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<Value> = value.try_iter()?.collect();
+            let at = slice_bound(stop, items.len());
+            Ok(Value::from(items[..at].to_vec()))
+        }
+        ValueKind::Undefined => Ok(Value::from(Vec::<Value>::new())),
+        kind => Err(unsupported(format!("[:] on a {kind}"))),
     }
 }
 
@@ -815,6 +1069,7 @@ fn call_method(_state: &State, value: &Value, name: &str, args: &[Value]) -> Res
         }
     };
     match (value.kind(), name) {
+        (ValueKind::String, "strftime") => Err(unsupported("the method .strftime()".into())),
         (ValueKind::String, "startswith" | "endswith") => {
             let (Some(text), Some(affix), 1) = (value.as_str(), text_arg(0)?, args.len()) else {
                 return Err(unsupported(format!(".{name}() takes one string")));

@@ -5,8 +5,8 @@
 //! (the step's scratch, the recurrent state's arena, the K/V group and the step's plans) so
 //! that the graph names only what it computes.
 
-use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape};
-use ares_gpu::{LayerKernels as _, PlanBuffers as _};
+use ares_gpu::{AttentionShape, DeviceBuffer as _, DevicePtr, Gpu, RecurrentShape};
+use ares_gpu::{Kernels as _, LayerKernels as _, PlanBuffers as _};
 use ares_runtime::ModelError;
 
 use super::super::load::{AttentionW, Mat, RecurrentW};
@@ -152,6 +152,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         gate: Option<DevicePtr>,
         k: DevicePtr,
     ) -> Result<(), ModelError> {
+        let rope_dim = if a.rope { self.rope.dim } else { 0 };
         let rope = self.rows(self.s.rope, self.rope.dim);
         // SAFETY: the caller's contract; the rotary rows are the step's (`enqueue_rope`).
         unsafe {
@@ -160,7 +161,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 env.step,
                 env.dims,
                 shape,
-                self.rope.dim,
+                rope_dim,
                 self.eps,
                 qg,
                 k_raw,
@@ -175,17 +176,26 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         Ok(())
     }
 
-    /// The attention plan of the step for this device's `n_kv` KV heads of a layer.
-    pub(crate) fn attention_plan(&self, n_kv: u32) -> Result<&B::PlanBuffers, ModelError> {
+    /// The attention plan of the step for this device's `n_kv` KV heads and sliding
+    /// `window` of a layer.
+    pub(crate) fn attention_plan(
+        &self,
+        ring: bool,
+        n_kv: u32,
+        window: Option<u32>,
+    ) -> Result<&B::PlanBuffers, ModelError> {
         self.plans
             .iter()
-            .find(|(group, heads, _)| *group == self.group && *heads == n_kv)
-            .map(|(_, _, plan)| plan)
+            .find(|(group, r, heads, w, _)| {
+                *group == self.group && *r == ring && *heads == n_kv && *w == window
+            })
+            .map(|(_, _, _, _, plan)| plan)
             .ok_or_else(|| invalid("the step has no attention plan"))
     }
 
     /// The keys `k` and values `v` of the rows of the step appended to the pool of `state` (a
-    /// replay's rows append none). `n_kv` is this device's KV heads of the layer.
+    /// replay's rows append none to the shared pages; ring layers still write them to rebuild
+    /// their rings). `n_kv` is this device's KV heads of the layer.
     ///
     /// # Safety
     ///
@@ -200,23 +210,32 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         v: DevicePtr,
     ) -> Result<(), ModelError> {
         let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
-        let plan = self.attention_plan(n_kv)?;
-        // SAFETY: the caller's.
+        let plan = self.attention_plan(state.kv.ring, n_kv, state.kv.window)?;
+        let (group, pool, replay) = if state.kv.ring {
+            let group = self.ring_kv.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?;
+            let pool =
+                self.ring_pool.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?.ptr();
+            (group, pool, &[][..])
+        } else {
+            (&self.kv, env.pages, env.replay)
+        };
+        // SAFETY: the caller's; the ring group's table is its own and mapped
+        // to the per-sequence ring pages.
         unsafe {
             if env.trees.iter().any(|t| *t) {
-                self.kv.save_tree_kv(env.stream, state, k, v, env.dims.n_rows)?;
+                group.save_tree_kv(env.stream, &state.kv, k, v, env.dims.n_rows)?;
             }
-            self.kv.append(
+            group.append(
                 &kernels,
                 env.stream,
-                state,
+                &state.kv,
                 plan.rows(),
                 k,
                 v,
                 self.step_tables(env),
-                env.pages,
+                pool,
                 self.at(self.s.status),
-                env.replay,
+                replay,
                 self.row_base,
                 env.dims.n_rows,
             )
@@ -243,16 +262,25 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         stage: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
         let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
-        let plan = self.attention_plan(n_kv)?;
-        // SAFETY: the caller's.
+        let plan = self.attention_plan(state.kv.ring, n_kv, state.kv.window)?;
+        let (group, pool) = if state.kv.ring {
+            let group = self.ring_kv.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?;
+            let pool =
+                self.ring_pool.as_ref().ok_or_else(|| invalid("no sliding-window ring"))?.ptr();
+            (group, pool)
+        } else {
+            (&self.kv, env.pages)
+        };
+        // SAFETY: the caller's; for a ring layer the pool is the ring buffer
+        // and the group's own table maps tiles to the sequence's ring.
         unsafe {
-            self.kv.attend(
+            group.attend(
                 &kernels,
                 env.stream,
-                state,
+                &state.kv,
                 plan,
                 self.step_tables(env),
-                env.pages,
+                pool,
                 q,
                 gate,
                 out,
@@ -265,6 +293,76 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     pub(crate) fn attention_scale(&self) -> f32 {
         1.0 / (self.attn_head_dim as f32).sqrt()
+    }
+
+    /// The address of a f32 vector of the weights at `offset`.
+    pub(crate) fn weight_at(&self, offset: u64) -> DevicePtr {
+        self.w.at(offset)
+    }
+
+    /// The RMS epsilon of the model's pre-norms.
+    pub(crate) fn rms_eps(&self) -> f32 {
+        self.eps
+    }
+
+    /// RMS-normalises `rows` rows of `n` f32 values from `x` to `y` with an optional weight.
+    ///
+    /// # Safety
+    ///
+    /// `x`, `y` and `weight` (when not null) must address their values on the stream's
+    /// device.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn normalise_rows(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's contract.
+        Ok(unsafe { self.kernels.rms_norm_f32(stream, x, weight, y, n, rows, eps) }?)
+    }
+
+    /// Applies the post-norm with `weight` in place to the partial rows of the step.
+    pub(crate) fn post_norm_partial(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        weight: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let n = env.dims.n_rows;
+        let p = self.rows(self.s.p, self.d);
+        // SAFETY: `p` holds the step's rows of `d` values; the weight is in the arena.
+        unsafe {
+            self.normalise_rows(env.stream, p, weight, p, self.d, n, self.post_norm_eps)?;
+        }
+        self.mark(env.stream, Phase::Layers)
+    }
+
+    /// Scales and soft-caps the logits of `rows` rows of `stride` values in place with
+    /// the model's scale and cap.
+    pub(crate) fn transform_logits(
+        &self,
+        stream: &B::Stream,
+        logits: DevicePtr,
+        rows: u32,
+        stride: u32,
+    ) -> Result<(), ModelError> {
+        if self.logit_scale == 1.0 && self.logit_softcap.is_none() {
+            return Ok(());
+        }
+        // SAFETY: the caller's contract; `logits` holds `rows * stride` f32 values.
+        Ok(unsafe {
+            self.kernels.scale_softcap_f32(
+                stream,
+                logits,
+                rows.saturating_mul(stride),
+                self.logit_scale,
+                self.logit_softcap.unwrap_or(0.0),
+            )
+        }?)
     }
 
     /// Prepares `n` rows of `n_in` values at `x` for the products with `mats`, by a launch of

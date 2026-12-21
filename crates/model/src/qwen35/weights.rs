@@ -282,7 +282,15 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             Mixer::Attention(a) => MixerTensors::Attention(a.into()),
         };
         let (mixer_norm, ffn_norm, ffn) = block_roles(l.block);
-        LayerTensors { mixer_norm, ffn_norm, mixer, ffn, streams: None }
+        LayerTensors {
+            mixer_norm,
+            ffn_norm,
+            post_mixer_norm: None,
+            post_ffn_norm: None,
+            mixer,
+            ffn,
+            streams: None,
+        }
     }
 }
 
@@ -302,7 +310,7 @@ impl<'g> From<RecurrentWeights<'g>> for RecurrentTensors<'g> {
 impl<'g> From<AttentionWeights<'g>> for AttentionTensors<'g> {
     fn from(a: AttentionWeights<'g>) -> Self {
         let AttentionWeights { q, k, v, out, q_norm, k_norm } = a;
-        AttentionTensors { q, k, v, out, q_norm, k_norm, indexer: None }
+        AttentionTensors { q, gate: None, k, v, out, q_norm, k_norm, indexer: None }
     }
 }
 

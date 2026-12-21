@@ -40,6 +40,8 @@ pub const ITEM_CAUSAL: u32 = 2;
 pub const ITEM_FINAL: u32 = 4;
 /// The item runs on the tensor-core kernels whatever its vectors and formats.
 pub const ITEM_TENSOR: u32 = 8;
+/// The item's rows see only their newest `window` cells up to their position (a sliding window).
+pub const ITEM_SLIDING: u32 = 16;
 const CONVERTED_BIT: u32 = 0x8000_0000;
 
 /// One block of work, as the kernels read it (48 bytes).
@@ -65,7 +67,8 @@ pub struct AttnItem {
     /// instead of the table; 0 for none.
     pub swap_tile: u32,
     pub swap_entry: u32,
-    pub pad: u32,
+    /// For an item with `ITEM_SLIDING`: the newest cells each row reads.
+    pub window: u32,
 }
 
 impl AttnItem {
@@ -91,7 +94,7 @@ impl AttnItem {
                     i.slot,
                     i.swap_tile,
                     i.swap_entry,
-                    0,
+                    i.window,
                 ]
             })
             .flat_map(u32::to_le_bytes)
@@ -345,7 +348,7 @@ impl PlanConfig {
     /// The most items one item of the planner becomes when `fit_items` cuts it to
     /// [`PlanConfig::held_vecs`], for `q_per_kv` vectors a row: 1 where every shape holds its
     /// own vectors.
-    fn cut_items_bound(&self, q_per_kv: u32) -> u64 {
+    pub fn cut_items_bound(&self, q_per_kv: u32) -> u64 {
         let g = q_per_kv.max(1);
         let mut most = 1;
         for held in self.held_vecs {
@@ -482,6 +485,18 @@ struct Dense {
     swap: Option<(u32, u32)>,
 }
 
+/// Consecutive rows of a sliding-window layer, starting at cell `pos0`, read by the prompt
+/// kernel over aligned prompt tiles with a per-row sliding mask (`window` in the item).
+#[derive(Debug)]
+struct Sliding {
+    table: u32,
+    kinds: Vec<bool>,
+    first_row: u32,
+    n_rows: u32,
+    pos0: u32,
+    window: u32,
+}
+
 /// One row that sees a list of ranges of cells.
 #[derive(Debug)]
 struct Sparse {
@@ -490,9 +505,12 @@ struct Sparse {
     row: u32,
     pos: u32,
     ranges: Vec<Range<u32>>,
-    /// Planned as a row alone (a draft tree's row): its window bits and an
-    /// optional swapped tile.
+    /// Planned as the row alone would be ([`Planner::sparse_alone`], [`Planner::tree_row`]).
     alone: bool,
+    /// A row of a draft tree ([`Planner::tree_row`]): cells that run on from the first are cut as
+    /// a dense row alone is.
+    tree: bool,
+    /// The tile whose entry the row takes from here, not from the table.
     swap: Option<(u32, u32)>,
 }
 
@@ -543,6 +561,7 @@ pub struct Planner {
     geo: CacheGeometry,
     cfg: PlanConfig,
     dense: Vec<Dense>,
+    sliding: Vec<Sliding>,
     sparse: Vec<Sparse>,
     n_rows: u32,
 }
@@ -550,7 +569,7 @@ pub struct Planner {
 impl Planner {
     /// A planner for a step of `n_rows` rows.
     pub fn new(geo: CacheGeometry, cfg: PlanConfig, n_rows: u32) -> Self {
-        Self { geo, cfg, dense: Vec::new(), sparse: Vec::new(), n_rows }
+        Self { geo, cfg, dense: Vec::new(), sliding: Vec::new(), sparse: Vec::new(), n_rows }
     }
 
     fn kinds(entries: &[u32]) -> Vec<bool> {
@@ -622,6 +641,75 @@ impl Planner {
         });
     }
 
+    /// Consecutive rows `first_row..first_row + n_rows` of a sequence starting at cell `pos0`,
+    /// each seeing only its newest `window` cells up to its own position. Rows whose vectors fit
+    /// an item of the prompt kernel (`AttnShape::Prompt128`) are grouped into prompt tiles of
+    /// rows; the remaining few rows are planned one by one as sparse rows. `entries` is the host
+    /// copy of the sequence's table covering the cells up to the last row.
+    pub fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        let need = (pos0 + n_rows).div_ceil(ENTRY_CELLS) as usize;
+        assert!(
+            entries.len() >= need,
+            "the table has {} entries, {need} are needed",
+            entries.len()
+        );
+        assert!(window > 0, "a sliding window needs at least one cell");
+        let g = self.geo.q_per_kv.max(1);
+        let prompt_held = self.cfg.held(self.geo.head_dim)
+            [AttnShape::ALL.iter().position(|s| *s == AttnShape::Prompt128).unwrap()];
+        let per = (AttnShape::Prompt128.max_vecs() / g).max(1);
+        let min_rows = AttnShape::Decode48.max_vecs() / g + 1;
+        if prompt_held >= g && per >= min_rows && n_rows >= min_rows {
+            let full = n_rows / per;
+            let leftover = n_rows % per;
+            let grouped = if leftover >= min_rows { n_rows } else { full * per };
+            if leftover >= min_rows || full > 0 {
+                let kinds = Self::kinds(&entries[..need]);
+                self.sliding.push(Sliding {
+                    table,
+                    kinds,
+                    first_row,
+                    n_rows: grouped,
+                    pos0,
+                    window,
+                });
+            }
+            if grouped < n_rows {
+                for i in grouped..n_rows {
+                    let pos = pos0 + i;
+                    let first = window_start(pos, window);
+                    self.sparse(
+                        table,
+                        entries,
+                        first_row + i,
+                        pos,
+                        std::slice::from_ref(&(first..pos + 1)),
+                    );
+                }
+            }
+            return;
+        }
+        for i in 0..n_rows {
+            let pos = pos0 + i;
+            let first = window_start(pos, window);
+            self.sparse(
+                table,
+                entries,
+                first_row + i,
+                pos,
+                std::slice::from_ref(&(first..pos + 1)),
+            );
+        }
+    }
+
     /// Row `row` of the step is the cell `pos` of a sequence and sees the cells in
     /// `ranges` (sorted, disjoint) and nothing else.
     pub fn sparse(
@@ -639,7 +727,39 @@ impl Planner {
             pos,
             ranges: ranges.to_vec(),
             alone: false,
+            tree: false,
             swap: None,
+        });
+    }
+
+    /// As [`Planner::sparse`], for a row whose results must not depend on what else the step
+    /// holds (a decode row, a row of a draft window; the rows of a link of an MTP block are not, a
+    /// draft that differs by a bit costs no more than its acceptance): it gets the pieces and
+    /// the kernel it has as the only row of a step, so the same bits. `swap` names one tile and
+    /// the entry the row reads it from instead of the table's, as in [`Planner::window`].
+    pub fn sparse_alone(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        let mut kinds = Self::kinds(entries);
+        if let Some((tile, entry)) = swap {
+            assert!((tile as usize) < kinds.len(), "tile {tile} is past the row's cells");
+            kinds[tile as usize] = entry & CONVERTED_BIT != 0;
+        }
+        self.sparse.push(Sparse {
+            table,
+            kinds,
+            row,
+            pos,
+            ranges: ranges.to_vec(),
+            alone: true,
+            tree: false,
+            swap,
         });
     }
 
@@ -666,6 +786,7 @@ impl Planner {
             pos,
             ranges: ranges.to_vec(),
             alone: true,
+            tree: true,
             swap,
         });
     }
@@ -850,15 +971,29 @@ impl Planner {
                 r += n;
             }
         }
+        for s in &self.sliding {
+            let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
+            let mut r = 0;
+            while r < s.n_rows {
+                let n = per.min(s.n_rows - r);
+                let pos0 = s.pos0 + r;
+                let start = (window_start(pos0, s.window) / 32) * 32;
+                work += u64::from(pos0 + n - start);
+                r += n;
+            }
+        }
         work += self
             .sparse
             .iter()
+            .filter(|s| !s.alone)
             .map(|s| s.ranges.iter().map(|r| u64::from(r.end - r.start)).sum::<u64>())
             .sum::<u64>();
         let budget = u64::from((self.cfg.target_blocks / h.max(1)).max(1));
         let max_pieces = self.cfg.max_pieces;
         let pieces_for =
             |cells: u64| -> u32 { ((budget * cells / work.max(1)) as u32).clamp(1, max_pieces) };
+        // The pieces of a row that is alone in its step: all of the budget.
+        let alone_pieces = (budget as u32).clamp(1, max_pieces);
 
         // The shared prefixes: the rows of all members, in tiles of rows.
         let mut shared_pieces: Vec<usize> = vec![0; self.dense.len()];
@@ -884,11 +1019,9 @@ impl Planner {
                     b.plan.row_ids.extend_from_slice(chunk);
                     at
                 };
-                b.items(first.table, row0, chunk.len() as u32, &pieces, 0, true, false, None);
+                b.items(first.table, row0, chunk.len() as u32, &pieces, 0, true, false, None, None);
             }
         }
-        // The pieces of a row that is alone in its step: all of the budget.
-        let alone_pieces = (budget as u32).clamp(1, max_pieces);
         for d in self.dense.iter().filter(|d| d.alone) {
             // Rows share a tile while they have the same pieces, which are a
             // function of the entries a row reads, and while their vectors fit
@@ -900,7 +1033,7 @@ impl Planner {
                 let entry_end = (pos / ENTRY_CELLS + 1) * ENTRY_CELLS;
                 let n = per.min(d.n_rows - r).min(entry_end - pos);
                 let pieces = Self::pieces_of_entries(&d.kinds, 0..pos + n, alone_pieces);
-                b.tile(d.table, d.first_row + r, n, pos, pieces, true, 0, Some(d.swap));
+                b.tile(d.table, d.first_row + r, n, pos, pieces, true, 0, Some(d.swap), None);
                 r += n;
             }
         }
@@ -920,6 +1053,20 @@ impl Planner {
                     prompt_cells += cells;
                     longest = longest.max(cells);
                 }
+                r += n;
+            }
+        }
+        for s in &self.sliding {
+            let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
+            let mut r = 0;
+            while r < s.n_rows {
+                let n = per.min(s.n_rows - r);
+                let pos0 = s.pos0 + r;
+                let start = (window_start(pos0, s.window) / 32) * 32;
+                let cells = u64::from(pos0 + n - start);
+                prompt_tiles += 1;
+                prompt_cells += cells;
+                longest = longest.max(cells);
                 r += n;
             }
         }
@@ -968,36 +1115,40 @@ impl Planner {
                     true,
                     shared_pieces[i] as u32,
                     None,
+                    None,
                 );
+                r += n;
+            }
+        }
+        // Sliding-window prompt rows: tiles of rows read their windows together through the
+        // prompt kernel's sliding mask, one aligned range from the earliest window's start to the
+        // last row's cell. The pieces are whole entries of one kind, sharing the prompt budget
+        // with the dense prompt tiles (at least one piece, up to one per entry).
+        for s in &self.sliding {
+            let per = (AttnShape::Prompt128.max_vecs() / g.max(1)).max(1);
+            let mut r = 0;
+            while r < s.n_rows {
+                let n = per.min(s.n_rows - r);
+                let pos0 = s.pos0 + r;
+                let start = (window_start(pos0, s.window) / 32) * 32;
+                let end = pos0 + n;
+                let pieces = Self::pieces_of_entries(&s.kinds, start..end, prompt_pieces);
+                b.tile(s.table, s.first_row + r, n, pos0, pieces, true, 0, None, Some(s.window));
                 r += n;
             }
         }
         for s in &self.sparse {
             let cells: u64 = s.ranges.iter().map(|r| u64::from(r.end - r.start)).sum();
-            let pieces = if s.alone {
-                // A tree row is cut as a row alone: its canonical cells
-                // contiguous from 0 (the root row and a straight-line tree)
-                // use the dense window's cut; a branch keeps its alone budget.
-                if s.ranges.len() == 1 && s.ranges[0].start == 0 {
-                    Self::pieces_of_entries(&s.kinds, 0..s.ranges[0].end, alone_pieces)
-                } else {
-                    Self::pieces_of_ranges(
-                        &s.kinds,
-                        &s.ranges,
-                        alone_pieces,
-                        self.cfg.min_piece_cells,
-                    )
-                }
+            let wanted = if s.alone { alone_pieces } else { pieces_for(cells) };
+            // A tree row whose cells run on from the first is cut as a dense row alone is (its
+            // canonical cells contiguous from 0: the root row and a straight-line tree); a
+            // branch, and every row of a sparse layer, keeps the cut of a sparse row alone.
+            let pieces = if s.tree && s.ranges.len() == 1 && s.ranges[0].start == 0 {
+                Self::pieces_of_entries(&s.kinds, 0..s.ranges[0].end, alone_pieces)
             } else {
-                Self::pieces_of_ranges(
-                    &s.kinds,
-                    &s.ranges,
-                    pieces_for(cells),
-                    self.cfg.min_piece_cells,
-                )
+                Self::pieces_of_ranges(&s.kinds, &s.ranges, wanted, self.cfg.min_piece_cells)
             };
-            let alone = s.alone.then_some(s.swap);
-            b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, alone);
+            b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, s.alone.then_some(s.swap), None);
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
         let groups = fit_items(groups, g, self.cfg.held(geo.head_dim));
@@ -1017,19 +1168,33 @@ impl Planner {
             // The prompt kernel's items piece by piece, then KV head: the blocks that run at
             // once read the same cells, which the L2 cache then holds for all of them.
             if shape == AttnShape::Prompt128 {
-                items.sort_by_key(|i| (split && !i.direct(), i.slot, i.kv_head, i.row0));
+                items.sort_by_key(|i| {
+                    (i.flags & ITEM_SLIDING != 0, split && !i.direct(), i.slot, i.kv_head, i.row0)
+                });
             } else {
                 items.sort_by_key(|i| (split && !i.direct(), std::cmp::Reverse(i.total)));
             }
-            let first =
-                if split { items.iter().filter(|i| i.direct()).count() } else { items.len() };
+            // One launch per contiguous run of items with the same sliding flag and, where the
+            // converted and exact kinds run on different kernels, the same kind.
             let start = plan.items.len();
-            plan.items.extend(items);
-            let end = plan.items.len();
-            for part in [start..start + first, start + first..end] {
-                if !part.is_empty() {
-                    plan.groups.push((shape, part));
+            let mut parts = Vec::new();
+            let mut at = 0;
+            while at < items.len() {
+                let sliding = items[at].flags & ITEM_SLIDING != 0;
+                let direct = items[at].direct();
+                let mut end = at + 1;
+                while end < items.len()
+                    && (items[end].flags & ITEM_SLIDING != 0) == sliding
+                    && (!split || items[end].direct() == direct)
+                {
+                    end += 1;
                 }
+                parts.push(start + at..start + end);
+                at = end;
+            }
+            plan.items.extend(items);
+            for part in parts {
+                plan.groups.push((shape, part));
             }
         }
         plan.state_slots = next_slot;
@@ -1062,6 +1227,7 @@ impl Builder {
         causal: bool,
         before: u32,
         alone: Option<Option<(u32, u32)>>,
+        sliding: Option<u32>,
     ) {
         let n_pieces = before + pieces.len() as u32;
         let single = n_pieces == 1;
@@ -1077,7 +1243,7 @@ impl Builder {
         if !single {
             self.next_slot += n_rows * n_pieces;
         }
-        self.items(table, first_row, n_rows, &pieces, before, causal, single, alone);
+        self.items(table, first_row, n_rows, &pieces, before, causal, single, alone, sliding);
     }
 
     /// Emits one item per piece and KV head for the `n_rows` rows listed in `row_ids`
@@ -1095,6 +1261,7 @@ impl Builder {
         causal: bool,
         single: bool,
         alone: Option<Option<(u32, u32)>>,
+        sliding: Option<u32>,
     ) {
         let (swap_tile, swap_entry) =
             alone.flatten().map_or((0, 0), |(tile, entry)| (tile + 1, entry));
@@ -1118,6 +1285,10 @@ impl Builder {
                 );
                 3
             };
+            if let Some(window) = sliding {
+                assert_eq!(shape, 4, "a sliding item runs on the prompt kernel (shape Prompt128)");
+                assert!(window > 0, "a sliding item needs a window");
+            }
             let ranges_off = self.plan.ranges.len() as u32;
             let mut before = 0;
             for r in &piece.ranges {
@@ -1136,11 +1307,12 @@ impl Builder {
                     flags: (if piece.converted { ITEM_CONVERTED } else { 0 })
                         | (if causal { ITEM_CAUSAL } else { 0 })
                         | (if single { ITEM_FINAL } else { 0 })
-                        | (if alone.is_some() { ITEM_TENSOR } else { 0 }),
+                        | (if alone.is_some() { ITEM_TENSOR } else { 0 })
+                        | (if sliding.is_some() { ITEM_SLIDING } else { 0 }),
                     slot: slot0 + slot as u32,
                     swap_tile,
                     swap_entry,
-                    pad: 0,
+                    window: sliding.unwrap_or(0),
                 });
             }
         }
@@ -1275,6 +1447,12 @@ fn fit_items(groups: [Vec<AttnItem>; 5], g: u32, held: [u32; 5]) -> [Vec<AttnIte
     out
 }
 
+/// The first cell a row at `pos` sees with a sliding `window`: the newest `window` cells up to
+/// the row's own.
+fn window_start(pos: u32, window: u32) -> u32 {
+    (pos + 1).saturating_sub(window)
+}
+
 /// Rows per tile of a window: all of them while the vectors fit a decode shape (up to 48),
 /// otherwise tiles of up to 128 vectors (the prompt kernel), as equal as they can be.
 fn rows_per_tile(n_rows: u32, g: u32) -> u32 {
@@ -1347,13 +1525,17 @@ mod tests {
                                 entry & CONVERTED_BIT != 0,
                                 item.flags & ITEM_CONVERTED != 0
                             );
-                            if cell <= pos {
+                            let sliding = item.flags & ITEM_SLIDING != 0;
+                            let low = if sliding { window_start(pos, item.window) } else { 0 };
+                            if cell <= pos && cell >= low {
                                 seen[cell as usize] += 1;
-                            } else {
+                            } else if cell > pos {
                                 assert!(
                                     item.flags & ITEM_CAUSAL != 0,
                                     "cell {cell} beyond row {row}"
                                 );
+                            } else {
+                                assert!(sliding, "cell {cell} before the window of row {row}");
                             }
                         }
                     }
@@ -1505,6 +1687,74 @@ mod tests {
         // None of the window's items may run on the direct kernel, one row or many.
         let windows = together.items.iter().filter(|i| i.table != 80);
         assert!(windows.clone().count() > 0 && windows.clone().all(|i| !i.direct()));
+    }
+
+    #[test]
+    fn a_sliding_row_alone_is_cut_as_the_row_alone_whatever_else_the_step_holds() {
+        let geo = geometry();
+        let cfg = PlanConfig::for_multiprocessors(28);
+        let width = 2048u32;
+        let (pos0, n) = (10_000u32, 8u32);
+        let entries: Vec<u32> = (0..80u32).map(|e| (300 + e) | CONVERTED_BIT).collect();
+        let other: Vec<u32> = (0..40u32).map(|e| (2000 + e) | CONVERTED_BIT).collect();
+        let mut planner = Planner::new(geo, cfg, n + 30);
+        planner.dense(80, &other, 0, 30, 4000);
+        for r in 0..n {
+            let pos = pos0 + r;
+            let range = window_start(pos, width)..pos + 1;
+            planner.sparse_alone(0, &entries, 30 + r, pos, std::slice::from_ref(&range), None);
+        }
+        let together = planner.finish();
+        let mut tables = entries.clone();
+        tables.extend(&other);
+        let mut want: Vec<Want> = (0..30).map(|i| window(80, 4000 + i)).collect();
+        want.extend((0..n).map(|r| {
+            let pos = pos0 + r;
+            (0u32, pos, std::iter::once(window_start(pos, width)..pos + 1).collect())
+        }));
+        check(&together, &geo, &tables, &want);
+        for r in 0..n {
+            let pos = pos0 + r;
+            let first = window_start(pos, width);
+            let range = first..pos + 1;
+            let mut planner = Planner::new(geo, cfg, 1);
+            planner.sparse_alone(0, &entries, 0, pos, std::slice::from_ref(&range), None);
+            let alone = planner.finish();
+            check(&alone, &geo, &entries, &[(0, pos, std::iter::once(range).collect())]);
+            assert_eq!(seen(&together, 30 + r, pos), seen(&alone, 0, pos), "row {r}");
+            assert_eq!(together.rows[(30 + r) as usize].n_slots, alone.rows[0].n_slots);
+        }
+        // An alone row gets the budget's pieces, and runs on the tensor-core kernels.
+        let rows: Vec<&AttnItem> = together
+            .items
+            .iter()
+            .filter(|i| i.table == 0 && i.kv_head == 0 && i.row0 == 30)
+            .collect();
+        assert!(rows.len() > 1, "the row is cut into the budget's pieces");
+        assert!(rows.iter().all(|i| !i.direct()));
+    }
+
+    #[test]
+    fn a_sparse_row_alone_names_the_tile_it_reads_from_another_entry() {
+        let geo = CacheGeometry { k: CacheFormat::Q4, v: CacheFormat::Q4, ..geometry() };
+        let cfg = PlanConfig::for_multiprocessors(28);
+        let entries: Vec<u32> = (0..5u32).map(|e| 100 + e).collect();
+        let mut planner = Planner::new(geo, cfg, 1);
+        let swap = Some((1, 9 | CONVERTED_BIT));
+        planner.sparse_alone(0, &entries, 0, 600, std::slice::from_ref(&(0..601)), swap);
+        let plan = planner.finish();
+        let items: Vec<&AttnItem> = plan.items.iter().filter(|i| i.kv_head == 0).collect();
+        let cells: u32 = items.iter().map(|i| i.total).sum();
+        assert_eq!(cells, 601);
+        assert!(items.iter().all(|i| (i.swap_tile, i.swap_entry) == (2, 9 | CONVERTED_BIT)));
+        for item in items {
+            let ranges = &plan.ranges[item.ranges_off as usize..][..3 * item.n_ranges as usize];
+            let converted = item.flags & ITEM_CONVERTED != 0;
+            for r in ranges.chunks(3) {
+                let (start, end) = (r[0], r[1]);
+                assert_eq!(start >= 128 && end <= 256, converted, "{start}..{end}");
+            }
+        }
     }
 
     /// The tiles of a prompt step may take pieces for seven waves of the prompt kernel's
@@ -1839,6 +2089,56 @@ mod tests {
                 PlanConfig { held_vecs: turing_vecs(), ..PlanConfig::for_multiprocessors(28) };
             assert!(*turing_items <= items * cfg.cut_items_bound(q_per_kv), "G {q_per_kv}");
             assert!(turing_items > items, "G {q_per_kv}: nothing was cut");
+        }
+    }
+    /// Sliding-window rows of a prompt are read in prompt tiles of rows over an aligned
+    /// range, each tile flagged with the window, and only the rows of each row's window reach it.
+    #[test]
+    fn sliding_rows_are_prompt_tiles_with_a_window_flag() {
+        let geo = CacheGeometry {
+            k: CacheFormat::Q8,
+            v: CacheFormat::Q8,
+            head_dim: 128,
+            kv_heads: 2,
+            kv_total: 2,
+            first_kv_head: 0,
+            q_per_kv: 16,
+        };
+        let (pos0, rows, window) = (6000usize, 12usize, 2048usize);
+        let entries: Vec<u32> =
+            vec![CONVERTED_BIT | 1; (pos0 + rows).div_ceil(ENTRY_CELLS as usize)];
+        let mut planner = Planner::new(geo, PlanConfig::for_multiprocessors(46), rows as u32);
+        planner.sliding(0, &entries, 0, rows as u32, pos0 as u32, window as u32);
+        let plan = planner.finish();
+        let want: Vec<Want> = (pos0..pos0 + rows)
+            .map(|pos| {
+                (
+                    0u32,
+                    pos as u32,
+                    std::iter::once(window_start(pos as u32, window as u32)..pos as u32 + 1)
+                        .collect(),
+                )
+            })
+            .collect();
+        check(&plan, &geo, &entries, &want);
+        let sliding: Vec<_> = plan.items.iter().filter(|i| i.flags & ITEM_SLIDING != 0).collect();
+        assert!(!sliding.is_empty());
+        assert!(sliding.iter().all(|i| i.window == window as u32), "window in the item");
+        assert!(sliding.iter().all(|i| i.n_rows * geo.q_per_kv <= AttnShape::Prompt128.max_vecs()));
+        // The tiles are 8 and 4 rows of 16 heads: both on the prompt kernel, one or more pieces
+        // each and KV head.
+        let tiles: std::collections::BTreeSet<_> =
+            sliding.iter().map(|i| (i.row0, i.kv_head)).collect();
+        assert_eq!(tiles.len(), 4, "two tiles of rows, two KV heads");
+        assert!(sliding.iter().any(|i| {
+            sliding.iter().filter(|j| j.row0 == i.row0 && j.kv_head == i.kv_head).count() > 1
+        }));
+        let prompt = plan.groups.iter().find(|(shape, _)| *shape == AttnShape::Prompt128);
+        assert!(prompt.is_some(), "the prompt kernel takes the sliding tiles");
+        // A range of the prompt kernel starts at a multiple of 32 cells.
+        for item in &sliding {
+            let start = plan.ranges[item.ranges_off as usize];
+            assert_eq!(start % 32, 0, "range start {start} is aligned");
         }
     }
 }

@@ -491,7 +491,7 @@ pub(crate) fn geometry(c: &Config, kv: (CacheFormat, CacheFormat)) -> CacheGeome
 
 /// The layer of the K/V group that the attention layer at `at` is.
 pub(super) fn kv_layer(f: &Frame, at: &AttentionAt) -> kv::Layer {
-    kv::Layer { geo: f.geo, pool: at.kv_pool, exact: at.exact }
+    kv::Layer { geo: f.geo, pool: at.kv_pool, exact: at.exact, window: None, ring: false }
 }
 
 pub(super) fn indexer_shape(c: &Config) -> IndexerShape {

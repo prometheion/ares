@@ -274,7 +274,7 @@ mod tests {
             licence: Licence { name: "none", link: "nowhere" },
             source: SOURCE,
             quants: quants.leak(),
-            mtp: drafter(),
+            mtp: Some(drafter()),
             mtp_by_default: true,
             older_mtp: &[],
             dflash: Some(drafter()),

@@ -157,23 +157,26 @@ ARES_KERNEL ares_gather_rows(const AresStep* step, const float* x, const float* 
 // the same for every attention layer, so a step builds it once.
 // One block per row, one thread per pair.
 ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, float freq_base, uint32_t s0,
-                            uint32_t s1, uint32_t s2, uint32_t s3) {
+                            uint32_t s1, uint32_t s2, uint32_t s3, uint32_t normal) {
     const uint32_t row = blockIdx.x;
     const uint32_t p = threadIdx.x;
     const uint32_t half = rot >> 1;
     if (row >= step->n_rows || p >= half) {
         return;
     }
-    const uint32_t total = s0 + s1 + s2 + s3;
-    const uint32_t sector = p % total;
-    const uint32_t kind = sector % 3;
-    int stream = 3;
-    if (kind == 0 && sector < 3 * s0) {
-        stream = 0;
-    } else if (kind == 1 && sector < 3 * s1) {
-        stream = 1;
-    } else if (kind == 2 && sector < 3 * s2) {
-        stream = 2;
+    int stream = 0;
+    if (!normal) {
+        const uint32_t total = s0 + s1 + s2 + s3;
+        const uint32_t sector = p % total;
+        const uint32_t kind = sector % 3;
+        stream = 3;
+        if (kind == 0 && sector < 3 * s0) {
+            stream = 0;
+        } else if (kind == 1 && sector < 3 * s1) {
+            stream = 1;
+        } else if (kind == 2 && sector < 3 * s2) {
+            stream = 2;
+        }
     }
     const double position = static_cast<double>(ares_step_pos(step)[static_cast<size_t>(row) * 4 + stream]);
     const double freq = pow(static_cast<double>(freq_base), -2.0 * static_cast<double>(p) / static_cast<double>(rot));
@@ -191,13 +194,14 @@ ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, f
 //   v is not touched here.
 // The gate is copied to `gate_out` unless that is null (attention may then read
 // it from `qg` with a stride). hd is a multiple of 32 and at most 256; the first
-// `rot` values of a head are rotated, in pairs (p, p + rot / 2).
+// `rot` values of a head are rotated, in pairs (p, p + rot / 2), or adjacent
+// pairs (2p, 2p + 1) when `normal_rope` is set.
 #define ARES_PREP_MAX_HD 256
 
 ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k_in, const float* q_norm,
                            const float* k_norm, const float2* table, float* q_out, float* gate_out,
                            float* k_out, uint32_t n_head, uint32_t n_kv_head, uint32_t hd, uint32_t rot,
-                           float eps) {
+                           uint32_t separate_gate, uint32_t normal_rope, float eps) {
     __shared__ float stage[8][ARES_PREP_MAX_HD];
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t item = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + warp;
@@ -208,7 +212,8 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
         return;
     }
     const bool is_q = slot < n_head;
-    const float* src = is_q ? qg + row * n_head * 2 * hd + static_cast<size_t>(slot) * 2 * hd
+    const uint32_t q_factor = separate_gate ? 1u : 2u;
+    const float* src = is_q ? qg + row * n_head * q_factor * hd + static_cast<size_t>(slot) * q_factor * hd
                             : k_in + row * n_kv_head * hd + static_cast<size_t>(slot - n_head) * hd;
     const float* weight = is_q ? q_norm : k_norm;
     float* dst = is_q ? q_out + row * n_head * hd + static_cast<size_t>(slot) * hd
@@ -231,14 +236,21 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
     for (uint32_t i = lane; i < hd; i += 32) {
         float o = stage[warp][i];
         if (i < rot) {
-            const uint32_t p = i < half ? i : i - half;
-            const float2 cs = table[row * half + p];
-            const float a = stage[warp][p], b = stage[warp][p + half];
-            o = i < half ? a * cs.x - b * cs.y : a * cs.y + b * cs.x;
+            if (normal_rope) {
+                const uint32_t p = i >> 1;
+                const float2 cs = table[row * half + p];
+                const float a = stage[warp][2 * p], b = stage[warp][2 * p + 1];
+                o = (i & 1) ? a * cs.y + b * cs.x : a * cs.x - b * cs.y;
+            } else {
+                const uint32_t p = i < half ? i : i - half;
+                const float2 cs = table[row * half + p];
+                const float a = stage[warp][p], b = stage[warp][p + half];
+                o = i < half ? a * cs.x - b * cs.y : a * cs.y + b * cs.x;
+            }
         }
         dst[i] = o;
     }
-    if (is_q && gate_out != nullptr) {
+    if (is_q && gate_out != nullptr && !separate_gate) {
         float* g = gate_out + row * n_head * hd + static_cast<size_t>(slot) * hd;
         for (uint32_t i = lane; i < hd; i += 32) {
             g[i] = src[hd + i];

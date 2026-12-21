@@ -15,8 +15,10 @@
 //! sequence has are not read before it writes them. A sequence's indexer carry
 //! is in its slot of the arena, so in its checkpoints.
 //!
-//! **A replay** appends nothing: its rows read the cells that are cached
-//! already and only advance the recurrent state.
+//! **A replay** appends nothing to the shared pages: its rows read the cells
+//! that are cached already and only advance the recurrent state. The
+//! sliding-window rings are written by replay rows like any other rows, so a
+//! resumed prefix rebuilds them.
 
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, StateFormat};
 use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};
@@ -58,15 +60,18 @@ pub fn state_slot_bytes(c: &Shape, placement: &Placement, index: usize, state: S
     slot.bytes()
 }
 
-/// The bytes of one checkpoint on device `index`: its state, and where the MTP
-/// block is, the block's carry: the last row of the residual (all its streams)
-/// and the block's indexer carry where its attention has an indexer.
-pub fn checkpoint_bytes(c: &Shape, placement: &Placement, index: usize, state: StateFormat) -> u64 {
+/// The bytes of one checkpoint on device `index`: its state, its sliding-window
+/// rings, and where the MTP block is, the block's carry: the last row of the
+/// residual (all its streams) and the block's indexer carry where its attention
+/// has an indexer.
+pub fn checkpoint_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> u64 {
     let carry = placement.mtp().filter(|draft| draft.device == index).map_or(0, |_| {
         c.wide() as u64 * 4
             + c.attention_indexer().map_or(0, |ix| ix.carry_bytes(c.attention.rope.dim))
     });
-    state_slot_bytes(c, placement, index, state) + carry
+    state_slot_bytes(c, placement, index, opts.state)
+        + super::ring_bytes(c, placement, index, opts)
+        + carry
 }
 
 /// What device `index` of `placement` keeps of a sequence and of a page, for
@@ -80,8 +85,10 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer) && !slice.heads.is_empty())
-                .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
+            (c.is_attention(layer)
+                && !slice.heads.is_empty()
+                && !c.ringed(layer, opts.kv, opts.max_rows))
+            .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
         })
         .collect();
     let mut groups = vec![GroupDecl { formats: opts.kv, layers: attention }];
@@ -112,7 +119,7 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
             .filter(|draft| draft.device == index)
             .and_then(|_| c.attention_indexer())
             .map_or(0, |ix| ix.page_bytes());
-    Declared { checkpoint: checkpoint_bytes(c, placement, index, opts.state), groups, arrays }
+    Declared { checkpoint: checkpoint_bytes(c, placement, index, opts), groups, arrays }
 }
 
 impl<B: Gpu, A: DenseArchitecture> Part<B, A> {

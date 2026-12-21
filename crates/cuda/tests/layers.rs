@@ -681,9 +681,8 @@ fn rope_pair(pos: [i32; 4], p: usize, rope: &RopeParams) -> (f64, f64) {
 #[test]
 fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
     let Some(gpus) = gpus() else { return };
-    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] };
-    let shape = AttentionShape { n_head: 6, n_kv_head: 2, head_dim: 256 };
-    let (nh, nkv, hd) = (shape.n_head as usize, shape.n_kv_head as usize, shape.head_dim as usize);
+    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0], normal: false };
+    let (nh, nkv, hd) = (6usize, 2usize, 256usize);
     for device in gpus {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x5EED_0006);
@@ -736,70 +735,221 @@ fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
         let k_norm: Vec<f32> = (0..hd).map(|_| 0.5 + rng.unit().abs()).collect();
         let (qgb, kb, qnb, knb) =
             (gpu.floats(&qg), gpu.floats(&k), gpu.floats(&q_norm), gpu.floats(&k_norm));
-        for with_gate in [true, false] {
-            let q_out = gpu.empty((n * nh * hd * 4) as u64);
-            let gate_out = gpu.empty((n * nh * hd * 4) as u64);
-            let k_out = gpu.empty((n * nkv * hd * 4) as u64);
-            unsafe {
-                gpu.layers
-                    .attn_prep(
-                        &gpu.stream,
-                        step.ptr(),
-                        record.dims(),
-                        shape,
-                        rope.dim,
-                        1e-6,
-                        qgb.ptr(),
-                        kb.ptr(),
-                        qnb.ptr(),
-                        knb.ptr(),
-                        table.ptr(),
-                        q_out.ptr(),
-                        with_gate.then(|| gate_out.ptr()),
-                        k_out.ptr(),
-                    )
-                    .unwrap();
-            }
-            let mut want_q = vec![0.0f64; n * nh * hd];
-            let mut want_g = vec![0.0f64; n * nh * hd];
-            let mut want_k = vec![0.0f64; n * nkv * hd];
-            let rotate = |row: usize, head: &mut [f64]| {
-                let src = head.to_vec();
-                for p in 0..half {
-                    let (c, s) = rope_pair(positions[row], p, &rope);
-                    head[p] = src[p] * c - src[p + half] * s;
-                    head[p + half] = src[p] * s + src[p + half] * c;
-                }
+        for normal_rope in [false, true] {
+            let shape = AttentionShape {
+                n_head: nh as u32,
+                n_kv_head: nkv as u32,
+                head_dim: hd as u32,
+                separate_gate: false,
+                normal_rope,
             };
-            for r in 0..n {
-                for h in 0..nh {
-                    let src = &qg[(r * nh + h) * 2 * hd..][..2 * hd];
-                    let mut head =
-                        norm_reference(&src[..hd], Some(&q_norm), hd, 1e-6, NormKind::Rms);
-                    rotate(r, &mut head);
-                    want_q[(r * nh + h) * hd..][..hd].copy_from_slice(&head);
-                    for j in 0..hd {
-                        want_g[(r * nh + h) * hd + j] = f64::from(src[hd + j]);
+            for with_gate in [true, false] {
+                let q_out = gpu.empty((n * nh * hd * 4) as u64);
+                let gate_out = gpu.empty((n * nh * hd * 4) as u64);
+                let k_out = gpu.empty((n * nkv * hd * 4) as u64);
+                unsafe {
+                    gpu.layers
+                        .attn_prep(
+                            &gpu.stream,
+                            step.ptr(),
+                            record.dims(),
+                            shape,
+                            rope.dim,
+                            1e-6,
+                            qgb.ptr(),
+                            kb.ptr(),
+                            qnb.ptr(),
+                            knb.ptr(),
+                            table.ptr(),
+                            q_out.ptr(),
+                            with_gate.then(|| gate_out.ptr()),
+                            k_out.ptr(),
+                        )
+                        .unwrap();
+                }
+                let mut want_q = vec![0.0f64; n * nh * hd];
+                let mut want_g = vec![0.0f64; n * nh * hd];
+                let mut want_k = vec![0.0f64; n * nkv * hd];
+                let rotate = |row: usize, head: &mut [f64]| {
+                    let src = head.to_vec();
+                    for p in 0..half {
+                        let (c, s) = rope_pair(positions[row], p, &rope);
+                        let (a, b) = if normal_rope { (2 * p, 2 * p + 1) } else { (p, p + half) };
+                        head[a] = src[a] * c - src[b] * s;
+                        head[b] = src[a] * s + src[b] * c;
+                    }
+                };
+                for r in 0..n {
+                    for h in 0..nh {
+                        let src = &qg[(r * nh + h) * 2 * hd..][..2 * hd];
+                        let mut head =
+                            norm_reference(&src[..hd], Some(&q_norm), hd, 1e-6, NormKind::Rms);
+                        rotate(r, &mut head);
+                        want_q[(r * nh + h) * hd..][..hd].copy_from_slice(&head);
+                        for j in 0..hd {
+                            want_g[(r * nh + h) * hd + j] = f64::from(src[hd + j]);
+                        }
+                    }
+                    for h in 0..nkv {
+                        let src = &k[(r * nkv + h) * hd..][..hd];
+                        let mut head = norm_reference(src, Some(&k_norm), hd, 1e-6, NormKind::Rms);
+                        rotate(r, &mut head);
+                        want_k[(r * nkv + h) * hd..][..hd].copy_from_slice(&head);
                     }
                 }
-                for h in 0..nkv {
-                    let src = &k[(r * nkv + h) * hd..][..hd];
-                    let mut head = norm_reference(src, Some(&k_norm), hd, 1e-6, NormKind::Rms);
-                    rotate(r, &mut head);
-                    want_k[(r * nkv + h) * hd..][..hd].copy_from_slice(&head);
+                let (eq, ek) = (
+                    rel_max(&gpu.read(&q_out, n * nh * hd), &want_q),
+                    rel_max(&gpu.read(&k_out, n * nkv * hd), &want_k),
+                );
+                assert!(eq < 5e-7 && ek < 5e-7, "q {eq}, k {ek}");
+                if with_gate {
+                    assert_eq!(rel_max(&gpu.read(&gate_out, n * nh * hd), &want_g), 0.0);
+                } else {
+                    assert!(
+                        gpu.read(&gate_out, 4).iter().all(|v| v.is_nan()),
+                        "the gate must be left alone"
+                    );
                 }
             }
-            let (eq, ek) = (
-                rel_max(&gpu.read(&q_out, n * nh * hd), &want_q),
-                rel_max(&gpu.read(&k_out, n * nkv * hd), &want_k),
-            );
-            assert!(eq < 5e-7 && ek < 5e-7, "q {eq}, k {ek}");
-            if with_gate {
-                assert_eq!(rel_max(&gpu.read(&gate_out, n * nh * hd), &want_g), 0.0);
-            } else {
+        }
+    }
+}
+
+/// A separate output gate (`muse-glimmer`): the query projection holds the queries alone,
+/// `attn_prep` leaves a gate output alone and refuses one given, and the queries match the
+/// norm and normal RoPE of the formula.
+#[test]
+fn attention_prep_with_a_separate_gate_reads_queries_alone_and_refuses_a_gate_output() {
+    let Some(gpus) = gpus() else { return };
+    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0], normal: false };
+    let (nh, nkv, hd, n) = (4usize, 2usize, 128usize, 3usize);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x5EED_005E);
+        let positions: Vec<[i32; 4]> = (0..n).map(|i| [i as i32, i as i32, i as i32, 0]).collect();
+        let segments = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: true }];
+        let record = StepRecord::new(&segments, &[0u32; 3], Some(&positions), &[]).unwrap();
+        let step = gpu.step(&record);
+        let half = rope.dim as usize / 2;
+        let table = gpu.empty((n * half * 8) as u64);
+        unsafe {
+            gpu.layers
+                .rope_table(&gpu.stream, step.ptr(), record.dims(), table.ptr(), rope)
+                .unwrap();
+        }
+        let q = rng.floats(n * nh * hd, 3.0);
+        let k = rng.floats(n * nkv * hd, 3.0);
+        let q_norm: Vec<f32> = (0..hd).map(|_| 0.5 + rng.unit().abs()).collect();
+        let k_norm: Vec<f32> = (0..hd).map(|_| 0.5 + rng.unit().abs()).collect();
+        let (qb, kb, qnb, knb) =
+            (gpu.floats(&q), gpu.floats(&k), gpu.floats(&q_norm), gpu.floats(&k_norm));
+        let shape = AttentionShape {
+            n_head: nh as u32,
+            n_kv_head: nkv as u32,
+            head_dim: hd as u32,
+            separate_gate: true,
+            normal_rope: true,
+        };
+        let q_out = gpu.empty((n * nh * hd * 4) as u64);
+        let k_out = gpu.empty((n * nkv * hd * 4) as u64);
+        unsafe {
+            gpu.layers
+                .attn_prep(
+                    &gpu.stream,
+                    step.ptr(),
+                    record.dims(),
+                    shape,
+                    rope.dim,
+                    1e-6,
+                    qb.ptr(),
+                    kb.ptr(),
+                    qnb.ptr(),
+                    knb.ptr(),
+                    table.ptr(),
+                    q_out.ptr(),
+                    None,
+                    k_out.ptr(),
+                )
+                .unwrap();
+        }
+        let rotate = |row: usize, head: &mut [f64]| {
+            let src = head.to_vec();
+            for p in 0..half {
+                let (c, s) = rope_pair(positions[row], p, &rope);
+                let (a, b) = (2 * p, 2 * p + 1);
+                head[a] = src[a] * c - src[b] * s;
+                head[b] = src[a] * s + src[b] * c;
+            }
+        };
+        let mut want_q = vec![0.0f64; n * nh * hd];
+        let mut want_k = vec![0.0f64; n * nkv * hd];
+        for r in 0..n {
+            for h in 0..nh {
+                let src = &q[(r * nh + h) * hd..][..hd];
+                let mut head = norm_reference(src, Some(&q_norm), hd, 1e-6, NormKind::Rms);
+                rotate(r, &mut head);
+                want_q[(r * nh + h) * hd..][..hd].copy_from_slice(&head);
+            }
+            for h in 0..nkv {
+                let src = &k[(r * nkv + h) * hd..][..hd];
+                let mut head = norm_reference(src, Some(&k_norm), hd, 1e-6, NormKind::Rms);
+                rotate(r, &mut head);
+                want_k[(r * nkv + h) * hd..][..hd].copy_from_slice(&head);
+            }
+        }
+        let (eq, ek) = (
+            rel_max(&gpu.read(&q_out, n * nh * hd), &want_q),
+            rel_max(&gpu.read(&k_out, n * nkv * hd), &want_k),
+        );
+        assert!(eq < 5e-7 && ek < 5e-7, "separate gate: q {eq}, k {ek}");
+        let gate = gpu.empty((n * nh * hd * 4) as u64);
+        assert!(
+            unsafe {
+                gpu.layers.attn_prep(
+                    &gpu.stream,
+                    step.ptr(),
+                    record.dims(),
+                    shape,
+                    rope.dim,
+                    1e-6,
+                    qb.ptr(),
+                    kb.ptr(),
+                    qnb.ptr(),
+                    knb.ptr(),
+                    table.ptr(),
+                    q_out.ptr(),
+                    Some(gate.ptr()),
+                    k_out.ptr(),
+                )
+            }
+            .is_err(),
+            "a gate output is refused with a separate gate"
+        );
+    }
+}
+
+/// `scale_softcap_f32`: `scale * x`, then `cap * tanh(v / cap)` when `cap > 0`.
+#[test]
+fn scale_softcap_scales_then_caps_as_the_formula() {
+    let Some(gpus) = gpus() else { return };
+    let n = 1031usize;
+    let input: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.137).sin() * 500.0).collect();
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for (scale, cap) in [(0.196_116_13f32, 0.0f32), (0.196_116_13, 20.0), (1.0, 0.5)] {
+            let x = gpu.floats(&input);
+            unsafe {
+                gpu.kernels.scale_softcap_f32(&gpu.stream, x.ptr(), n as u32, scale, cap).unwrap();
+            }
+            let got = gpu.read(&x, n);
+            let scale = f64::from(scale);
+            let cap = f64::from(cap);
+            for (i, (g, v)) in got.iter().zip(&input).enumerate() {
+                let scaled = f64::from(*v) * scale;
+                let want = if cap > 0.0 { cap * (scaled / cap).tanh() } else { scaled };
                 assert!(
-                    gpu.read(&gate_out, 4).iter().all(|v| v.is_nan()),
-                    "the gate must be left alone"
+                    (f64::from(*g) - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{scale} {cap}: value {i}: {g} vs {want}"
                 );
             }
         }

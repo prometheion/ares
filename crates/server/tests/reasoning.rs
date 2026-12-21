@@ -334,6 +334,125 @@ async fn an_effort_the_template_refuses_is_its_default_for_high_and_refused_else
     assert!(variables.contains(&("reasoning_effort".to_owned(), Json::String("high".into()))));
 }
 
+/// Muse Glimmer's channel framing, as its template declares it.
+fn channel_thinking() -> ThinkingFormat {
+    ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ares_api::ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    }
+}
+
+/// A channeled template cannot bind structured output with a grammar: the channel
+/// headers and separators are control tokens, and the self channel is optional.
+#[tokio::test]
+async fn structured_output_is_refused_with_a_channeled_template() {
+    let (_, app) = serve(Vec::new(), Some(channel_thinking()), ModelOptions::default()).await;
+    let error = refused(&app, json!({"json_schema": {"type": "object"}})).await;
+    assert_eq!(error["param"], "json_schema");
+    assert!(
+        error["message"].as_str().unwrap().contains("channeled chat template of this model"),
+        "{error}"
+    );
+}
+
+/// The tools of a request, as a client sends them.
+fn weather_tools() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }
+    }])
+}
+
+/// The fields of `extra` set over `base`.
+fn with(mut base: Value, extra: &Value) -> Value {
+    base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    base
+}
+
+/// A scripted engine whose model has a channeled template and a tool format.
+async fn serve_channels(steps: Vec<Step>) -> (Arc<MockEngine>, axum::Router) {
+    let engine = MockEngine::script(steps);
+    engine.set_chat_format(ChatFormat {
+        thinking: Some(channel_thinking()),
+        tools: Some(qwen_tools()),
+        system_first: true,
+    });
+    let app = router_of(engine.clone(), ModelOptions::default(), Config::default()).await;
+    (engine, app)
+}
+
+/// Forced tool calls are refused with a channeled template too, whatever the format the
+/// reasoning is returned in (`reasoning_format: none` has a splitter with no channels): the
+/// grammar would bind inside the reasoning channel instead of after a content channel's header.
+#[tokio::test]
+async fn forced_tool_calls_are_refused_with_a_channeled_template() {
+    let (engine, app) = serve_channels(Vec::new()).await;
+    for format in
+        [json!({}), json!({"reasoning_format": "none"}), json!({"reasoning_format": "auto"})]
+    {
+        for choice in
+            [json!("required"), json!({"type": "function", "function": {"name": "get_weather"}})]
+        {
+            let request = with(json!({"tools": weather_tools(), "tool_choice": choice}), &format);
+            let error = refused(&app, request).await;
+            assert_eq!(error["param"], "tool_choice", "{format}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("channeled chat template of this model"),
+                "{error}"
+            );
+        }
+    }
+    assert!(engine.submitted().is_empty());
+}
+
+/// `tool_choice: auto` with a channeled template binds no rule and arms no interrupt, whatever
+/// the format the reasoning is returned in: a rule that bound after the first `<|eom|>` would
+/// bind inside whatever channel comes next, and could not write the separator between calls.
+#[tokio::test]
+async fn auto_tool_calls_bind_no_rule_with_a_channeled_template() {
+    for format in [json!({}), json!({"reasoning_format": "none"})] {
+        let steps = vec![text("hello"), done(FinishReason::Stop, 3, 1)];
+        let (engine, app) = serve_channels(steps).await;
+        let request = with(json!({"tools": weather_tools(), "tool_choice": "auto"}), &format);
+        let (status, body) = json(post(&app, CHAT, &chat(request)).await).await;
+        assert_eq!(status, StatusCode::OK, "{format}: {body}");
+        let submitted = engine.submitted().remove(0);
+        assert!(submitted.structure.is_none(), "{format}: {:?}", submitted.structure);
+    }
+    // A template without channels still binds the rule of a call, as before.
+    let engine = MockEngine::script(vec![text("hello"), done(FinishReason::Stop, 3, 1)]);
+    engine.set_chat_format(ChatFormat {
+        thinking: Some(qwen_thinking()),
+        tools: Some(qwen_tools()),
+        system_first: true,
+    });
+    let app = router_of(engine.clone(), ModelOptions::default(), Config::default()).await;
+    let request = chat(json!({"tools": weather_tools(), "tool_choice": "auto"}));
+    let (status, body) = json(post(&app, CHAT, &request).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(engine.submitted().remove(0).structure.is_some());
+}
+
 /// A system or developer message inside a conversation is a message of the
 /// user on the chat and Responses routes, as on the Messages route; the ones
 /// before every other message are one system message.

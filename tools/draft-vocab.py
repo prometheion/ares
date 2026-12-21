@@ -113,16 +113,25 @@ PARTS = {
     "shell": "command pages, compose and Kubernetes files, shell scripts, logs",
 }
 
-# The ready files: file name, title, coverage, {part: weight}. They are English
-# only (the owner, 2026-11-27); docs/user/draft-vocab.md shows how to add a
-# language.
-MIXES = [
-    ("qwen35-en.txt", "English", 0.995, {"wiki-en": 0.6, "docs-en": 0.4}),
-    ("qwen35-code.txt", "Code, with its English documents", 0.995,
-     {"code": 0.75, "docs-en": 0.25}),
-    ("qwen35-general.txt", "English, code and shell", 0.995,
-     {"wiki-en": 0.3, "docs-en": 0.2, "code": 0.3, "shell": 0.2}),
-]
+# The ready files by the directory of their tokenizer: file name, title,
+# coverage, {part: weight}. They are English only (the owner, 2026-11-27);
+# docs/user/draft-vocab.md shows how to add a language.
+MIXES = {
+    "qwen35": [
+        ("qwen35-en.txt", "English", 0.995, {"wiki-en": 0.6, "docs-en": 0.4}),
+        ("qwen35-code.txt", "Code, with its English documents", 0.995,
+         {"code": 0.75, "docs-en": 0.25}),
+        ("qwen35-general.txt", "English, code and shell", 0.995,
+         {"wiki-en": 0.3, "docs-en": 0.2, "code": 0.3, "shell": 0.2}),
+    ],
+    "inkling2": [
+        ("inkling2-en.txt", "English", 0.995, {"wiki-en": 0.6, "docs-en": 0.4}),
+        ("inkling2-code.txt", "Code, with its English documents", 0.995,
+         {"code": 0.75, "docs-en": 0.25}),
+        ("inkling2-general.txt", "English, code and shell", 0.995,
+         {"wiki-en": 0.3, "docs-en": 0.2, "code": 0.3, "shell": 0.2}),
+    ],
+}
 
 
 def get_json(url: str, tries: int = 12):
@@ -300,7 +309,14 @@ def make(root: Path, model: str, out_dir: Path, date: str | None):
     out_dir.mkdir(parents=True, exist_ok=True)
     example = ["cargo", "run", "--release", "-q", "-p", "ares-tokenizer", "--example", "draft_vocab",
                "--"]
-    for file, title, coverage, weights in MIXES:
+    # The model's tokenizer directory names the ready files: "gpt2/inkling2" is inkling2.
+    info = subprocess.run(example + ["info", model], cwd=REPO, check=True,
+                          capture_output=True, text=True).stdout
+    description = info.splitlines()[0].split(": ", 1)[1]
+    kind = description.split(",", 1)[0].rsplit("/", 1)[-1]
+    if kind not in MIXES:
+        sys.exit(f"no ready draft vocabularies for tokenizer '{kind}'")
+    for file, title, coverage, weights in MIXES[kind]:
         args = ["make", model, "--coverage", str(coverage), "--title", title,
                 "--out", str(out_dir / file)]
         if date:

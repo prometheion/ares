@@ -60,7 +60,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: Box::leak(Box::new([Quant { name: "Q", files, table: false }])),
-        mtp: single("MTP/mtp.gguf", &block),
+        mtp: Some(single("MTP/mtp.gguf", &block)),
         mtp_by_default,
         older_mtp: &[],
         dflash: Some(single("dflash.gguf", b"no drafter at all")),
@@ -70,7 +70,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
         types: "",
     }));
     server.add(&SOURCE, &files[0], &trunk);
-    server.add(&SOURCE, &named.mtp.file, &block);
+    server.add(&SOURCE, &named.mtp.as_ref().unwrap().file, &block);
     let dflash = named.dflash.as_ref().expect("the tiny model has one");
     server.add(&SOURCE, &dflash.file, b"no drafter at all");
     let root = scratch(&format!("drafters-{name}"));
@@ -81,7 +81,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
     ares_hub::fetch(&hub, &dir, &SOURCE, files, &STOP, &mut |_| {}).unwrap();
     let options = names::resolve(&options).unwrap();
     server.requests();
-    World { server, hub, root, options, block: &named.mtp }
+    World { server, hub, root, options, block: named.mtp.as_ref().unwrap() }
 }
 
 impl World {
@@ -283,7 +283,7 @@ fn a_known_family_file_drafts_with_the_tables_official_mtp_block_by_default() {
     assert!(others.is_empty(), "{others:?}");
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].kind, Kind::Mtp);
-    assert_eq!(found[0].origin, Origin::Official(&named.mtp));
+    assert_eq!(found[0].origin, Origin::Official(named.mtp.as_ref().unwrap()));
     assert!(missing(&options).unwrap().contains("MTP/mtp-Qwen3.8-27B-Q4_0.gguf"));
 }
 
@@ -499,6 +499,48 @@ fn mistakes_of_the_options_are_refused_before_a_request() {
     let error = refused(&|o| o.drafters = absent());
     assert!(error.contains("--drafters /nowhere.gguf"), "{error}");
     assert_eq!(w.server.requests(), Vec::<String>::new());
+}
+
+/// A model by name with no MTP block (Muse Glimmer) refuses `--drafters mtp`, and points at its
+/// DFlash drafter where it has one; an older-block line for a model with no newer block names only
+/// the block.
+#[test]
+fn a_named_model_without_an_mtp_block_refuses_mtp_and_points_at_its_dflash() {
+    let root = scratch("drafters-no-mtp");
+    let model = synthetic();
+    let named = |dflash: bool| -> &'static Named {
+        Box::leak(Box::new(Named {
+            name: "no-mtp",
+            title: "No MTP",
+            architecture: "qwen4exp",
+            licence: Licence { name: "none", link: "nowhere" },
+            source: SOURCE,
+            quants: &[],
+            mtp: None,
+            mtp_by_default: false,
+            older_mtp: &[],
+            dflash: dflash
+                .then(|| Single { source: SOURCE, file: file_of("dflash.gguf", b"not a drafter") }),
+            tables: &[],
+            family: &[],
+            shape: "",
+            types: "",
+        }))
+    };
+    for (dflash, words) in [
+        (true, "has no MTP block; --drafters dflash drafts with its DFlash drafter"),
+        (false, "has no MTP block; a file of one is named by its path"),
+    ] {
+        let mut options = by_path(&root, &trunk(&model), Some(vec![Drafter::Mtp]));
+        options.named = Some(named(dflash));
+        let error = plan(&options, Mode::Decide, &STOP).unwrap_err().to_string();
+        assert!(error.contains(&format!("--drafters mtp: No MTP {words}")), "{error}");
+    }
+    let without = named(false);
+    assert_eq!(
+        older_said(without, "the model file's MTP block", true, true),
+        "drafter mtp: the model file's MTP block is an older MTP block of No MTP."
+    );
 }
 
 /// The options of a model file that is no model by name, with the drafters `list`.
@@ -831,6 +873,7 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
     let files = Files {
         dir: root.clone(),
         stem: "0123-mtp-abcd".to_owned(),
+        kind: Kind::Mtp,
         about: About { model: "0123".to_owned(), source: "abcd".to_owned() },
         setup: "a setup".to_owned(),
     };
@@ -843,7 +886,7 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
         choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial, &mut Vec::new()).unwrap();
     assert_eq!(drafter, Drafter::File(PathBuf::from("q2")));
     let text = fs::read_to_string(files.choice()).unwrap();
-    assert!(text.starts_with("q2\nencoder 1\n"), "{text}");
+    assert!(text.starts_with(&format!("q2\nencoder {}\n", Kind::Mtp.encoder())), "{text}");
     assert!(text.contains("the drafter as it is: 0.80 drafts of three are right"), "{text}");
     assert!(text.contains("Q2: 0.79 drafts of three are right (± 0.01), of 6000 chains"), "{text}");
     assert!(files.level(Level::Q2).exists() && !files.level(Level::Q4).exists());
@@ -883,7 +926,8 @@ fn what_could_not_be_decided_is_kept_with_its_reason_for_its_setup_alone() {
     let text = fs::read_to_string(files.held_file()).unwrap();
     assert!(text.starts_with("q4\nsetup ares "), "{text}");
     assert!(text.contains("context Some(262144)"), "{text}");
-    assert!(text.contains("\nencoder 1\nnothing was decided: "), "{text}");
+    let encoder = format!("\nencoder {}\nnothing was decided: ", files.kind.encoder());
+    assert!(text.contains(&encoder), "{text}");
     assert!(text.contains("the drafter as it is does not load: file is too large"), "{text}");
     assert!(!files.choice().exists() && files.level(Level::Q2).exists(), "nothing is decided");
     let again = plan_of(&options, Mode::Decide);
@@ -1129,7 +1173,7 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: &[],
-        mtp: Single { source: SOURCE, file },
+        mtp: Some(Single { source: SOURCE, file }),
         mtp_by_default: true,
         older_mtp: older_mtp.leak(),
         dflash: None,
@@ -1181,8 +1225,10 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     // Named as a file, it is said too; the table's own block is newer.
     let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
     assert!(older_block(&options, &gguf, &named).is_some());
-    let official =
-        Wanted { kind: Kind::Mtp, origin: Origin::Official(&options.named.unwrap().mtp) };
+    let official = Wanted {
+        kind: Kind::Mtp,
+        origin: Origin::Official(options.named.unwrap().mtp.as_ref().unwrap()),
+    };
     assert_eq!(older_block(&options, &gguf, &official), None);
     // The model drafts with the block in its file, as without the line.
     let plan = plan_of(&options, Mode::Decide);

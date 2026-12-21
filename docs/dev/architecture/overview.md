@@ -17,6 +17,7 @@ compatibility.
 | `qwen35` | Qwen3.8-27B (the tests use synthetic `qwen35` files) | dense: every weight on the GPUs |
 | `qwen4exp` with experts | Qwen3.8-Flash-Next, Qwen4-35B-A3B | mixture: experts in VRAM slots, a RAM tier and the file on the SSD |
 | `qwen4exp` without experts | a dense Qwen4 (Qwen4-27B is announced, not released; the tests use made-up files) | dense |
+| `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter; no image tower yet |
 
 On the development machine (two 12 GB cards, 31 GB of RAM, a 63.5 GiB file) Flash-Next runs
 only with streaming, so the mixture without streaming has no measurements there.
@@ -122,7 +123,7 @@ Qwen3.8-27B) or read in the engines under [What is taken from where](#what-is-ta
 | `ares-server` | The binary: the OpenAI, Anthropic and System One APIs, the router of several models, one load per pipeline, `ares setup` and the self-check | [Server](server.md), [API](api.md) |
 
 The architectures are specified under [studies/](../studies/):
-[qwen35](../studies/qwen35-architecture.md), [qwen4exp](../studies/qwen4exp-architecture.md),
+[qwen35](../studies/qwen35-architecture.md), [qwen4exp](../studies/qwen4exp-architecture.md), [muse-glimmer](../studies/muse-glimmer-architecture.md),
 and the image projector in [Images](images.md).
 
 ### The shared model layer

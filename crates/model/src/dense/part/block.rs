@@ -101,7 +101,9 @@ impl BlockSetup {
             )));
         }
         for at in survey.attention_at.iter_mut().flatten() {
-            at.kv.pool += self.pool_base;
+            if !at.kv.ring {
+                at.kv.pool += self.pool_base;
+            }
             if let Some(index) = &mut at.index {
                 index.key_pool += self.pool_base;
             }

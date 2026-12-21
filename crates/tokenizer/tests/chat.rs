@@ -278,11 +278,10 @@ fn turns_raise_exception_into_an_error_with_its_message() {
 fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
     let cases = [
         ("{{ x | upper }}", "the filter 'upper'"),
-        ("{{ x | join(',') }}", "the filter 'join'"),
+        ("{{ x | title }}", "the filter 'title'"),
         ("{{ x is divisibleby 2 }}", "the test 'divisibleby'"),
         ("a\n{{ x.upper() }}", "the method '.upper()'"),
         ("{{ range(3) }}", "the function 'range'"),
-        ("{{ strftime_now('%Y') }}", "'strftime_now'"),
         ("{{ date_string }}", "'date_string'"),
         ("{{ a // b }}", "an arithmetic operator"),
         ("{{ a / b }}", "an arithmetic operator"),
@@ -302,6 +301,7 @@ fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
         ),
         ("{{ 'a' if x }}", "a conditional expression without else"),
         ("{{ f(*args) }}", "the function 'f'"),
+        ("{{ strftime_now('%Y') }}", "without an `if strftime_now is defined` guard"),
     ];
     for (template, what) in cases {
         match ChatTemplate::new(template, "", "") {
@@ -369,6 +369,90 @@ fn reads_a_list_backwards_without_failing_on_an_empty_one() {
         ..ChatOptions::default()
     };
     assert!(matches!(render(on_string, &[user("x")], &options), Err(ChatError::Render(_))));
+}
+
+#[test]
+fn slices_one_sided_bounds_as_lists_and_strings() {
+    let r = |t: &str| render(t, &[user("x")], &no_prompt()).unwrap();
+    assert_eq!(
+        r("{% set xs = [1, 2, 3, 4] %}{{ xs[1:] | length }}{{ xs[1:] is sequence }}{{ \
+             xs[:-1] | tojson }}{{ xs[1:][0] }}|{{ 'abcd'[:-1] }}|{{ 'abcd'[2:] }}"),
+        "3True[1, 2, 3]2|abc|cd"
+    );
+    assert_eq!(
+        r("{% set xs = [1, 2, 3] %}{{ xs[-2:] | tojson }}{{ xs[1:] | tojson }}"),
+        "[2, 3][2, 3]"
+    );
+}
+
+/// The slice cuts what a chain of lookups, calls and slices gives, whatever the chain's spans
+/// are: MiniJinja's span of every step after the first begins at the step before it.
+#[test]
+fn slices_what_a_chain_of_lookups_gives() {
+    let r = |t: &str| render(t, &[user("axbxc")], &no_prompt());
+    let set = "{% set m = {'a': [1, 2, 3], 'b': {'c': [4, 5, 6]}, 'l': [{'c': 'wxyz'}]} %}\
+               {% set ns = namespace(a=[1, 2, 3]) %}{% set xs = [1, 2, 3, 4] %}";
+    let case = |expression: &str| {
+        r(&format!("{set}{{{{ {expression} | tojson }}}}"))
+            .unwrap_or_else(|e| panic!("{expression}: {e}"))
+    };
+    assert_eq!(case("ns.a[1:]"), "[2, 3]");
+    assert_eq!(case("m.a[1:]"), "[2, 3]");
+    assert_eq!(case("m.b.c[1:]"), "[5, 6]");
+    assert_eq!(case("m.b.c[::-1]"), "[6, 5, 4]");
+    assert_eq!(case("m.b.c[:-1]"), "[4, 5]");
+    assert_eq!(case("m['b'].c[1:]"), "[5, 6]");
+    assert_eq!(case("m.l[0].c[1:]"), "\"xyz\"");
+    assert_eq!(case("m.l[0].c[:-1]"), "\"wxy\"");
+    assert_eq!(case("messages[0].content[1:]"), "\"xbxc\"");
+    assert_eq!(case("messages[0].content.split('x')[1:]"), "[\"b\", \"c\"]");
+    assert_eq!(case("'a\\nb'.split('\\n')[1:]"), "[\"b\"]");
+    assert_eq!(case("xs[1:][::-1]"), "[4, 3, 2]");
+    assert_eq!(case("xs[1:][1:]"), "[3, 4]");
+    assert_eq!(case("xs[:-1][1:][:-1]"), "[2]");
+    assert_eq!(case("m.b.c[1:][1:]"), "[6]");
+    assert_eq!(case("(xs + [5])[1:]"), "[2, 3, 4, 5]");
+    assert_eq!(case("(m.b.c)[::-1][1:]"), "[5, 4]");
+    assert_eq!(case("(xs | sort)[1:]"), "[2, 3, 4]");
+    assert_eq!(case("(xs[1:] | length + m.a[1:] | length)"), "5");
+    assert_eq!(case("[xs[1:], m.b.c[:-1]]"), "[[2, 3, 4], [4, 5]]");
+    assert_eq!(
+        r(&format!("{set}{{{{ xs[1:] is sequence }}}}{{{{ m.b.c[1:] | length }}}}")).unwrap(),
+        "True2"
+    );
+}
+
+#[test]
+fn unique_keeps_values_of_different_types_apart_and_join_defaults_empty() {
+    let r = |t: &str| render(t, &[user("x")], &no_prompt()).unwrap();
+    assert_eq!(
+        r("{{ ['1', 1, 'true', true, '1', 1] | unique | tojson }}"),
+        r#"["1", 1, "true", true]"#
+    );
+    assert_eq!(r("{{ ['a', 'b', 'c'] | join }}|{{ ['a', 'b'] | join('-') }}"), "abc|a-b");
+}
+
+#[test]
+fn strftime_now_must_be_guarded_by_its_defined_test() {
+    let output = render(
+        "{% if strftime_now is defined %}{{ strftime_now('%Y') }}{% else %}no clock{% endif %}\
+         |{{ strftime_now('%Y') if strftime_now is defined else 'none' }}",
+        &[user("x")],
+        &no_prompt(),
+    )
+    .unwrap();
+    assert_eq!(output, "no clock|none");
+    for template in [
+        "{{ strftime_now('%Y') }}",
+        "{% if true %}{{ strftime_now('%Y') }}{% endif %}",
+        "{{ 'x' if strftime_now is defined else strftime_now('%Y') }}",
+    ] {
+        let error = ChatTemplate::new(template, "", "").unwrap_err();
+        assert!(
+            matches!(&error, ChatError::Unsupported { what, .. } if what.contains("strftime_now")),
+            "{template:?}: {error}"
+        );
+    }
 }
 
 #[test]

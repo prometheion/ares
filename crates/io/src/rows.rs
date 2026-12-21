@@ -48,7 +48,10 @@ impl RowTable {
     ///
     /// The tensor is not two-dimensional, or its size does not fit.
     pub fn new(info: &TensorInfo, block: u64) -> Result<Self, LayoutError> {
-        let dims = info.dims.as_slice();
+        // A table is two-dimensional; a file padded with trailing 1s records
+        // it as 2-D or as more dimensions that trim back to two. A table of one
+        // row, `[n, 1]` or `[n, 1, 1, 1]`, keeps its two dimensions.
+        let dims = ares_gguf::trimmed_dims_keeping(info.dims.as_slice(), 2);
         if dims.len() != 2 {
             return Err(LayoutError::NotATable { name: info.name.clone(), dims: dims.len() });
         }
@@ -853,6 +856,47 @@ mod tests {
             size: 540,
         };
         assert!(matches!(RowTable::new(&info, 512), Err(LayoutError::NotATable { dims: 3, .. })));
+    }
+
+    #[test]
+    fn a_table_of_one_row_is_a_table_padded_or_not() {
+        for dims in [&[45u64, 1][..], &[45, 1, 1, 1]] {
+            let info = TensorInfo {
+                name: "table".into(),
+                dims: Dims::new(dims).unwrap(),
+                ty: GgmlType::F16,
+                part: 0,
+                offset: 1024,
+                size: 90,
+            };
+            let t = RowTable::new(&info, 512).unwrap();
+            assert_eq!((t.row_bytes(), t.n_rows()), (90, 1), "{dims:?}");
+        }
+        let vector = TensorInfo {
+            name: "vector".into(),
+            dims: Dims::new(&[45, 1, 1, 1]).unwrap(),
+            ty: GgmlType::F16,
+            part: 0,
+            offset: 0,
+            size: 90,
+        };
+        assert!(RowTable::new(&vector, 512).is_ok(), "a padded one-row table");
+        let flat = TensorInfo { dims: Dims::new(&[45]).unwrap(), ..vector };
+        assert!(matches!(RowTable::new(&flat, 512), Err(LayoutError::NotATable { dims: 1, .. })));
+    }
+
+    #[test]
+    fn a_table_padded_with_trailing_ones_is_still_a_table() {
+        let info = TensorInfo {
+            name: "table".into(),
+            dims: Dims::new(&[45, 2, 1, 1]).unwrap(),
+            ty: GgmlType::F16,
+            part: 0,
+            offset: 1024,
+            size: 180,
+        };
+        let t = RowTable::new(&info, 512).unwrap();
+        assert_eq!((t.row_bytes(), t.n_rows()), (90, 2));
     }
 
     fn row(n: u8) -> [u8; 10] {

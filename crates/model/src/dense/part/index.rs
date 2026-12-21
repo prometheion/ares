@@ -243,7 +243,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         raw: DevicePtr,
     ) -> Result<(), ModelError> {
         let (index, ix) = self.index_of(at)?;
-        let plan_rows = self.attention_plan(at.geo.kv_heads)?.rows();
+        let plan_rows = self.attention_plan(at.kv.ring, at.geo.kv_heads, at.kv.window)?.rows();
         let rope = self.rows(self.s.rope, self.rope.dim);
         let carry = self.carry_of(&index);
         let keys = Keys { table: ix.key_table(), pool: env.pages.offset(index.key_pool) };
@@ -299,7 +299,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             return Ok(());
         };
         let selection = Selection {
-            plan_rows: self.attention_plan(at.geo.kv_heads)?.rows(),
+            plan_rows: self.attention_plan(at.kv.ring, at.geo.kv_heads, at.kv.window)?.rows(),
             u: iq,
             keys: Keys { table: ix.key_table(), pool: env.pages.offset(index.key_pool) },
             scores: self.at(self.s.scores),
@@ -339,7 +339,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let plan = self
                 .plans
                 .iter()
-                .find(|(group, heads, _)| *group == 0 && *heads == at.geo.kv_heads)
+                .find(|(group, ring, heads, window, _)| {
+                    *group == 0 && !*ring && *heads == at.geo.kv_heads && *window == at.kv.window
+                })
                 .ok_or_else(|| invalid("the last step had no plan"))?;
             let raw = ix.kept(index.kept_raw)?;
             let carry = self.carry_of(&index);
@@ -365,7 +367,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                         step,
                         launch,
                         self.eps,
-                        plan.2.rows(),
+                        plan.4.rows(),
                         scratch,
                         raw,
                         (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
@@ -381,7 +383,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     step,
                     dims,
                     CommitSet::Deferred,
-                    plan.2.rows(),
+                    plan.4.rows(),
                     raw,
                     self.at(self.s.rope),
                     carry,

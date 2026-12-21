@@ -29,9 +29,9 @@ pub struct Named {
     pub source: Source,
     /// Its quants, from the smallest download to the largest.
     pub quants: &'static [Quant],
-    /// The official MTP block, for the files that carry none. Its revision may be newer than the
-    /// quants' (`source`).
-    pub mtp: Single,
+    /// The official MTP block, for the files that carry none, where the model has one. Its
+    /// revision may be newer than the quants' (`source`).
+    pub mtp: Option<Single>,
     /// Whether a load of this model, by name or by a file whose family matches it, drafts with
     /// the MTP block when `--drafters` is not given (and `ares setup` writes no `drafters` key;
     /// else `drafters = none`). Where a mixture's block drafts by default, its first load with a

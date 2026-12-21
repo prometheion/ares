@@ -233,6 +233,165 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
     }
 }
 
+/// The post-norm modes of the merge of a tensor split: the sum is RMS-normed
+/// by the post-norm weight with the post-norm epsilon and added to the
+/// residual stream before the next half's norm. The residual stream, the rows
+/// of the next norm, and the f16 and quantized forms are those of the formula,
+/// and the forms of the combined modes are those of the single modes.
+#[test]
+fn the_post_norms_after_a_merge_match_the_formula() {
+    let Some(device) = gpu() else { return };
+    let kernels = Kernels::load(device).unwrap();
+    let layers = LayerKernels::load(device).unwrap();
+    let stream = Stream::new(device, 0).unwrap();
+    let f16_bytes = |n_in: u32, n: u32| Kernels::activation_bytes(ActivationForm::F16, n_in, n);
+    let copy_at = |values: u64| act::Layout::of(values).values_at;
+    let f32s = |bytes: &[u8]| -> Vec<f32> {
+        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    };
+    let rel_max = |got: &[f32], want: &[f32]| -> f32 {
+        let scale = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+        got.iter().zip(want).fold(0.0f32, |m, (g, w)| m.max((g - w).abs())) / scale
+    };
+    let convert = |rows: ares_cuda::DevicePtr, n_in: u32, n: u32| -> Vec<u8> {
+        let out = DeviceBuffer::new(device, f16_bytes(n_in, n)).unwrap();
+        // SAFETY: `rows` holds `n` rows of `n_in` f32 values, `out` their f16 form.
+        unsafe {
+            kernels
+                .prepare_activations(&stream, ActivationForm::F16, rows, out.ptr(), n_in, n)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        f16_rows(&download(&out, f16_bytes(n_in, n)), n_in, n)
+    };
+    for (case, &(n, d)) in [(1u32, 5120u32), (4, 1024), (3, 96)].iter().enumerate() {
+        let values = u64::from(n) * u64::from(d);
+        let p = noise(101 + case as u64, values as usize, 2.0);
+        let x0 = noise(103 + case as u64, values as usize, 5.0);
+        let weight = noise(107 + case as u64, d as usize, 2.0);
+        let post_weight = noise(109 + case as u64, d as usize, 2.0);
+        let (post_eps, eps) = (1e-5f32, 1e-6f32);
+        // This device's partial alone: each row is post-normed before it is
+        // added to the residual.
+        let rms_scale = |row: &[f32], eps: f32| -> f32 {
+            1.0 / (row.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt()
+        };
+        let mut post = vec![0.0f32; values as usize];
+        for (out, row) in post.chunks_exact_mut(d as usize).zip(p.chunks_exact(d as usize)) {
+            let scale = rms_scale(row, post_eps);
+            for ((o, v), w) in out.iter_mut().zip(row).zip(&post_weight) {
+                *o = v * scale * w;
+            }
+        }
+        let post_x: Vec<f32> = x0.iter().zip(&post).map(|(x, v)| x + v).collect();
+        let mut normed = vec![0.0f32; values as usize];
+        for (out, row) in normed.chunks_exact_mut(d as usize).zip(post_x.chunks_exact(d as usize)) {
+            let scale = rms_scale(row, eps);
+            for ((o, v), w) in out.iter_mut().zip(row).zip(&weight) {
+                *o = v * scale * w;
+            }
+        }
+        let pb = upload(device, &p);
+        let wb = upload(device, &weight);
+        let pwb = upload(device, &post_weight);
+        let parcel = DeviceBuffer::new(device, partial_wire_bytes(Wire::F32, n, d)).unwrap();
+        // SAFETY: `pb` holds `n` rows of `d` values, `parcel` their wire form.
+        unsafe {
+            layers.partial_to_wire(&stream, Wire::F32, pb.ptr(), parcel.ptr(), n, d).unwrap();
+        }
+        let merge = |norm: MergeNorm| -> DeviceBuffer {
+            let x = upload(device, &x0);
+            // SAFETY: `x` and the outputs hold `n` rows of `d` values, the
+            // parcel its wire form, and the norm's buffers what it writes.
+            unsafe {
+                layers
+                    .merge_wire(
+                        &stream,
+                        Wire::F32,
+                        x.ptr(),
+                        parcel.ptr(),
+                        parcel.ptr(),
+                        16,
+                        0,
+                        0,
+                        n,
+                        d,
+                        norm,
+                        eps,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            x
+        };
+        let check_x = |x: &DeviceBuffer, what: &str| {
+            let got = f32s(&download(x, values * 4));
+            let err = rel_max(&got, &post_x);
+            assert!(err < 3e-6, "{what}: the post-normed residual: {err}");
+        };
+        let xn = DeviceBuffer::new(device, values * 4).unwrap();
+        let x = merge(MergeNorm::PostRows {
+            post_weight: pwb.ptr(),
+            post_eps,
+            weight: wb.ptr(),
+            out: xn.ptr(),
+        });
+        check_x(&x, "post rows");
+        let xn_bytes = download(&xn, values * 4);
+        let xn_values = f32s(&xn_bytes);
+        let err = rel_max(&xn_values, &normed);
+        assert!(err < 3e-5, "post rows: the next norm: {err}");
+        let want_half = convert(xn.ptr(), d, n);
+        let quantized = DeviceBuffer::new(device, act::Layout::of(values).bytes).unwrap();
+        let x = merge(MergeNorm::PostNone { post_weight: pwb.ptr(), post_eps });
+        check_x(&x, "post none");
+        let x = merge(MergeNorm::PostQuantized {
+            post_weight: pwb.ptr(),
+            post_eps,
+            weight: wb.ptr(),
+            act: quantized.ptr(),
+        });
+        check_x(&x, "post quantized");
+        let qvalues = f32s(
+            &download(&quantized, act::Layout::of(values).bytes)[copy_at(values) as usize..]
+                [..values as usize * 4],
+        );
+        let err = rel_max(&qvalues, &xn_values);
+        assert!(err < 3e-6, "post quantized: the values of the next norm: {err}");
+        let half = DeviceBuffer::new(device, f16_bytes(d, n)).unwrap();
+        let x = merge(MergeNorm::PostF16 {
+            post_weight: pwb.ptr(),
+            post_eps,
+            weight: wb.ptr(),
+            act: half.ptr(),
+        });
+        check_x(&x, "post f16");
+        assert!(
+            f16_rows(&download(&half, f16_bytes(d, n)), d, n) == want_half,
+            "post f16: the f16 activations"
+        );
+        let both_q = DeviceBuffer::new(device, act::Layout::of(values).bytes).unwrap();
+        let both_h = DeviceBuffer::new(device, f16_bytes(d, n)).unwrap();
+        let x = merge(MergeNorm::PostBoth {
+            post_weight: pwb.ptr(),
+            post_eps,
+            weight: wb.ptr(),
+            quantized: both_q.ptr(),
+            f16: both_h.ptr(),
+        });
+        check_x(&x, "post both");
+        assert!(
+            f16_rows(&download(&both_h, f16_bytes(d, n)), d, n) == want_half,
+            "post both: the f16 activations"
+        );
+        assert!(
+            download(&both_q, act::Layout::of(values).bytes)
+                == download(&quantized, act::Layout::of(values).bytes),
+            "post both: the quantized activations"
+        );
+    }
+}
+
 /// The logits of a head that lies on the device in parts: the rows of each
 /// part put in their place.
 #[test]

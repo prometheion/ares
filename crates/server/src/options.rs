@@ -419,9 +419,10 @@ pub const OPTIONS: &[Opt] = &[
         "--model",
         "<PATH or NAME>",
         "The model to load and serve: a GGUF file (any part of a split model), or a model by \
-         name, qwen3.8-27b, qwen3.8-flash-next or qwen4-35b-a3b, which is fetched from Hugging \
-         Face (unsloth's files at the revision this version of Ares names, sha256 checked) if it \
-         is not in the models directory yet. Nothing else is fetched, and nothing is sent",
+         name, qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b or muse-glimmer, which is fetched \
+         from Hugging Face (unsloth's files at the revision this version of Ares names, sha256 \
+         checked) if it is not in the models directory yet. Nothing else is fetched, and nothing \
+         is sent",
     ),
     Opt::model(
         "--quant",
@@ -1253,8 +1254,8 @@ pub fn other_name(name: &str) -> Option<&'static str> {
         "sm" | "split-mode" => "the split is 'split' (single, tensor or layer)",
         "ts" | "tensor-split" => "the shares of a split are 'shares'",
         "hf" | "hfr" | "hf-repo" | "hff" | "hf-file" | "mu" | "model-url" => {
-            "a model by name is 'model' (qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b), and its \
-             quant 'quant'; \
+            "a model by name is 'model' (qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, \
+             muse-glimmer), and its quant 'quant'; \
              another file is downloaded by hand and named by its path"
         }
         "ctk" | "ctv" | "cache-type-k" | "cache-type-v" => {

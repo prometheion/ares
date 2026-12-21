@@ -29,6 +29,8 @@ pub use layout::{ActivationForm, Layout, LayoutKernel, LayoutRows, LayoutTable};
 static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
 static ADD_TO_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_to_f32.spv"));
 static RMS_NORM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_f32.spv"));
+static SCALE_SOFTCAP_F32: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/scale_softcap_f32.spv"));
 static SUM32_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sum32_f32.spv"));
 static MATVEC_Q4_K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_K.spv"));
 static LORA_RANK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora_rank.spv"));
@@ -59,6 +61,7 @@ struct Set {
     add_f32: Function,
     add_to_f32: Function,
     rms_norm_f32: Function,
+    scale_softcap_f32: Function,
     sum32_f32: Function,
     /// Index `i` has workgroups of `32 * (i + 1)` invocations.
     matvec_q4_k: Vec<Function>,
@@ -177,6 +180,7 @@ impl Kernels {
             add_f32: main(ADD_F32)?,
             add_to_f32: main(ADD_TO_F32)?,
             rms_norm_f32: main(RMS_NORM_F32)?,
+            scale_softcap_f32: main(SCALE_SOFTCAP_F32)?,
             sum32_f32: main(SUM32_F32)?,
             matvec_q4_k,
             quantized,
@@ -840,6 +844,28 @@ impl Kernels {
         let args = Args::new().ptr(x).ptr(weight).ptr(y).u32(n).u32(rows).f32(eps);
         // SAFETY: the argument list matches rms_norm_f32.comp.
         unsafe { self.0.rms_norm_f32.launch(stream, self.grid(rows), args) }
+    }
+
+    /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)`
+    /// when `cap > 0`, in place.
+    ///
+    /// # Safety
+    ///
+    /// `x` must address `n` f32 values on the stream's device, alive until the launch has run.
+    pub unsafe fn scale_softcap_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(x).u32(n).f32(scale).f32(cap);
+        // SAFETY: the argument list matches scale_softcap_f32.comp.
+        unsafe { self.0.scale_softcap_f32.launch(stream, self.grid(n.div_ceil(256)), args) }
     }
 
     /// `y[b] = W x[b]` for a Q4_K matrix `w` of `n_out` rows and `n_in`

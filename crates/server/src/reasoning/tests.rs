@@ -10,6 +10,7 @@ fn qwen() -> ThinkingFormat {
         on_by_default: true,
         effort: true,
         refused_efforts: Vec::new(),
+        channels: None,
     }
 }
 
@@ -785,4 +786,119 @@ fn the_format_of_the_request_wins_over_the_one_the_server_started_with() {
 fn a_model_without_thinking_returns_its_text_whole() {
     let plan = planned(&[("reasoning_format", text("auto"))], None).unwrap();
     assert_eq!(sorted(plan, "a\n</think>\n\nb"), pair("", "a\n</think>\n\nb"));
+}
+
+#[test]
+fn a_reply_in_named_channels_is_split_whatever_the_pieces_cut() {
+    use ares_api::ChannelFormat;
+    let format = ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        channels: Some(ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+        ..qwen()
+    };
+    let cases = [
+        (
+            " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>",
+            ("Think.", "Answer."),
+        ),
+        (" to=user<|message|>Hello<|eot|>", ("", "Hello")),
+        (
+            " to=self<|message|>A <| is text.<|eom|><|start|>assistant to=commentary<|message|>Note.<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>",
+            ("A <| is text.", "Note.\n\nDone."),
+        ),
+        (" to=user<|message|>Answer.<|eot|>", ("", "Answer.")),
+        (
+            " to=self<|message|>Think.<|eom|><|start|>assistant<|message|>Answer.<|eot|>",
+            ("Think.", "Answer."),
+        ),
+        (" to=self<|message|>Think.", ("Think.", "")),
+    ];
+    for (text, want) in cases {
+        for step in [1usize, 2, 3, 5, 100] {
+            let mut splitter = Splitter::extracting(&format, &format.prompt_on);
+            let mut got = Split::default();
+            for chunk in text.as_bytes().chunks(step) {
+                let piece = std::str::from_utf8(chunk).unwrap();
+                let split = splitter.push(piece);
+                got.reasoning.push_str(&split.reasoning);
+                got.content.push_str(&split.content);
+            }
+            let last = splitter.finish();
+            got.reasoning.push_str(&last.reasoning);
+            got.content.push_str(&last.content);
+            assert_eq!((got.reasoning.as_str(), got.content.as_str()), want, "step {step}: {text}");
+        }
+    }
+    // A channel header cut short by the token limit is dropped, not content.
+    for cut in [
+        "<|start|>assist",
+        "<|start|>assistant to=us",
+        "<|start|>assistant<|mess",
+        " to=self<|message|>Think.<|eom|><|start|>assistant to=us",
+    ] {
+        let mut splitter = Splitter::extracting(&format, &format.prompt_on);
+        let mut got = Split::default();
+        let split = splitter.push(cut);
+        got.reasoning.push_str(&split.reasoning);
+        got.content.push_str(&split.content);
+        let last = splitter.finish();
+        got.reasoning.push_str(&last.reasoning);
+        got.content.push_str(&last.content);
+        let think = if cut.starts_with(" to=") { "Think." } else { "" };
+        assert_eq!((got.reasoning.as_str(), got.content.as_str()), (think, ""), "{cut}");
+    }
+}
+
+/// Muse Glimmer's channel framing, as its template declares it.
+fn channels() -> ThinkingFormat {
+    use ares_api::ChannelFormat;
+    ThinkingFormat {
+        start: " to=self<|message|>".into(),
+        end: "<|eom|>".into(),
+        prompt_on: "<|start|>assistant".into(),
+        prompt_off: "<|start|>assistant".into(),
+        on_by_default: true,
+        effort: false,
+        refused_efforts: Vec::new(),
+        channels: Some(ChannelFormat {
+            prompt: "<|start|>assistant".into(),
+            recipient: " to=".into(),
+            message: "<|message|>".into(),
+            channel_end: "<|eom|>".into(),
+            turn_end: "<|eot|>".into(),
+            reasoning: "self".into(),
+        }),
+    }
+}
+
+#[test]
+fn a_channel_reply_follows_reasoning_format_none_and_both_kinds_of_continuation() {
+    let format = channels();
+    // `reasoning_format: none`: the reply is raw text, with the end of the
+    // prompt in front of it, channel markers included.
+    let asked = asked_from(&[("reasoning_format", text("none"))]).unwrap();
+    let plan = plan(&asked, Some(&format), ReasoningFormat::Auto).unwrap();
+    let reply =
+        " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+    assert_eq!(sorted(plan, reply), pair("", &format!("<|start|>assistant{reply}")));
+    // Continuing reasoning: the continuation is reasoning until the channel
+    // ends, then the answer channel is content.
+    let rest = "more thought<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+    assert_eq!(whole(Splitter::continuing(&format), rest), pair("more thought", "Answer."));
+    // Continuing content: the body goes on as content and the turn's end is
+    // layout.
+    assert_eq!(
+        whole(Splitter::continuing_content(&format), " more answer.<|eot|>"),
+        pair("", " more answer.")
+    );
 }

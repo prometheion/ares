@@ -1,0 +1,10 @@
+getЗначение(x) -> setЗначение(y)
+aÉ bÜ cÄ dÖ
+PhoneÄrger straßeÜber ÖlÄrger MaßÜbung
+ÉcoleÀla caféÉtoile naïveÀ
+ΣίσυφοςΟδυσσέας ΚαλημέραΚόσμε
+HelloМир ПриветWorld ДобрыйДень
+aǅb ǈuǋ
+日本語Abc こA 한국어Ab aこ
+éE éÉ éE
+getValueXML parseHTTPResponse

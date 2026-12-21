@@ -33,7 +33,13 @@ const D: u32 = 5120;
 const FF: u32 = 17408;
 const SHAPE: RecurrentShape =
     RecurrentShape { n_k_heads: 16, n_v_heads: 48, head_dim: 128, conv_kernel: 4 };
-const ATTN: AttentionShape = AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 };
+const ATTN: AttentionShape = AttentionShape {
+    n_head: 24,
+    n_kv_head: 4,
+    head_dim: 256,
+    separate_gate: false,
+    normal_rope: false,
+};
 const LAYERS: usize = 48;
 
 struct Rig {
@@ -195,7 +201,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
     let kin = rig.half_floats(rows * u64::from(ATTN.n_kv_head) * 256);
     let qn = rig.half_floats(256);
     let kn = rig.half_floats(256);
-    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] };
+    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0], normal: false };
     let table_rope = rig.buf(rows * 32 * 8, 0);
     let q_att = rig.buf(rows * u64::from(ATTN.n_head) * 256 * 4, 0);
     let g_att = rig.buf(rows * u64::from(ATTN.n_head) * 256 * 4, 0);

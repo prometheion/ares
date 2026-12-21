@@ -37,6 +37,7 @@ fn models() -> Vec<Model> {
     let named = [
         ("ARES_TEST_QWEN38_27B", "qwen35", "qwen35_ids.txt"),
         ("ARES_TEST_QWEN4_35B", "qwen4", "qwen4_ids.txt"),
+        ("ARES_TEST_MUSE", "inkling2", "inkling2_ids.txt"),
     ];
     let mut found = Vec::new();
     for (variable, pre, ids) in named {
@@ -141,6 +142,14 @@ fn knows_the_vocabulary_of_the_qwen_models() {
 fn knows_the_vocabulary(model: &Model) {
     let (gguf, tokenizer) = (&model.gguf, &model.tokenizer);
     assert_eq!(gguf.str("tokenizer.ggml.pre"), Some(model.pre));
+    if model.pre == "inkling2" {
+        assert_eq!(tokenizer.n_tokens(), 202_048);
+        assert!(tokenizer.adds_bos() && !tokenizer.adds_eos());
+        let special = tokenizer.special_tokens();
+        assert_eq!((special.bos, special.eos), (Some(200_000), Some(200_001)));
+        assert_eq!(tokenizer.kind(0), Some(TokenKind::Normal));
+        return;
+    }
     assert_eq!(tokenizer.n_tokens(), 248_320);
     assert!(!tokenizer.adds_bos() && !tokenizer.adds_eos());
     let id = |text| tokenizer.special_token_id(text).unwrap();
@@ -288,6 +297,23 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         .fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01B3))
 }
 
+/// llama.cpp defines `strftime_now` and Ares leaves it undefined (`ChatTemplate`): a template
+/// that writes a clock line only inside `if strftime_now is defined` therefore has that
+/// paragraph in llama.cpp's prompt and not in Ares's. Drop the clock paragraphs from
+/// llama.cpp's prompt before comparing a template that uses `strftime_now`.
+fn without_clock(want: &str, template: &str) -> String {
+    if !template.contains("strftime_now") {
+        return want.to_owned();
+    }
+    let mut out = want.to_owned();
+    while let Some(at) = out.find("Current date: ") {
+        let line_end = out[at..].find('\n').map_or(out.len(), |n| at + n + 1);
+        let end = if out[line_end..].starts_with('\n') { line_end + 1 } else { line_end };
+        out.replace_range(at..end, "");
+    }
+    out
+}
+
 #[test]
 fn renders_the_prompts_of_llama_cpp() {
     for Model { gguf, tokenizer, .. } in models() {
@@ -318,7 +344,7 @@ fn renders_the_prompts(gguf: &Gguf, tokenizer: &Tokenizer) {
         });
         match (get(&case, "prompt"), &ours) {
             (Some(Json::String(want)), Some(Ok(got))) => {
-                let want = exact_big_integers(want, body);
+                let want = without_clock(&exact_big_integers(want, body), template);
                 assert_eq!(got, &want, "request {n}: {}", dump(body));
                 rendered += 1;
             }
@@ -408,7 +434,7 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
         command
             .arg("-m")
             .arg(model_path)
-            .args(["--ids", "--no-escape", "--log-disable", "-f"])
+            .args(["--ids", "--no-escape", "--log-disable", "--no-bos", "-f"])
             .arg(&file);
         if !special {
             command.arg("--no-parse-special");

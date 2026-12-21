@@ -323,6 +323,18 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(unsafe { ares_vulkan::Kernels::add_f32(self, stream, vk(y), vk(x), n) }?)
     }
 
+    unsafe fn scale_softcap_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Kernels::scale_softcap_f32(self, stream, vk(x), n, scale, cap) }?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn lora_rank(
         &self,
@@ -896,11 +908,22 @@ fn vk_norm_kind(k: NormKind) -> ares_vulkan::NormKind {
 }
 
 fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
-    ares_vulkan::RopeParams { dim: r.dim, freq_base: r.freq_base, sections: r.sections }
+    ares_vulkan::RopeParams {
+        dim: r.dim,
+        freq_base: r.freq_base,
+        sections: r.sections,
+        normal: r.normal,
+    }
 }
 
 fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
-    ares_vulkan::AttentionShape { n_head: s.n_head, n_kv_head: s.n_kv_head, head_dim: s.head_dim }
+    ares_vulkan::AttentionShape {
+        n_head: s.n_head,
+        n_kv_head: s.n_kv_head,
+        head_dim: s.head_dim,
+        separate_gate: s.separate_gate,
+        normal_rope: s.normal_rope,
+    }
 }
 
 fn vk_recurrent_shape(s: RecurrentShape) -> ares_vulkan::RecurrentShape {
@@ -951,7 +974,29 @@ fn vk_merge_norm(n: MergeNorm) -> Result<ares_vulkan::MergeNorm> {
         MergeNorm::Quantized { weight, act } => {
             ares_vulkan::MergeNorm::Quantized { weight: vk(weight), act: vk(act) }
         }
-        MergeNorm::F16 { .. } | MergeNorm::Both { .. } => {
+        MergeNorm::PostNone { post_weight, post_eps } => {
+            ares_vulkan::MergeNorm::PostNone { post_weight: vk(post_weight), post_eps }
+        }
+        MergeNorm::PostRows { post_weight, post_eps, weight, out } => {
+            ares_vulkan::MergeNorm::PostRows {
+                post_weight: vk(post_weight),
+                post_eps,
+                weight: vk(weight),
+                out: vk(out),
+            }
+        }
+        MergeNorm::PostQuantized { post_weight, post_eps, weight, act } => {
+            ares_vulkan::MergeNorm::PostQuantized {
+                post_weight: vk(post_weight),
+                post_eps,
+                weight: vk(weight),
+                act: vk(act),
+            }
+        }
+        MergeNorm::F16 { .. }
+        | MergeNorm::Both { .. }
+        | MergeNorm::PostF16 { .. }
+        | MergeNorm::PostBoth { .. } => {
             return Err(ares_vulkan::Error::Invalid {
                 what: "merge",
                 detail: "the merges that write f16 activations are not built on Vulkan".into(),
@@ -1701,6 +1746,10 @@ impl crate::PlanConfig for ares_vulkan::PlanConfig {
             self, kv_heads, q_per_kv, rows, alone, sequences, mean,
         )
     }
+
+    fn cut_items_bound(&self, _q_per_kv: u32) -> u64 {
+        1
+    }
 }
 
 impl crate::Planner<Vulkan> for ares_vulkan::Planner {
@@ -1735,6 +1784,18 @@ impl crate::Planner<Vulkan> for ares_vulkan::Planner {
         ares_vulkan::Planner::sparse(self, table, entries, row, pos, ranges)
     }
 
+    fn sparse_alone(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_vulkan::Planner::sparse_alone(self, table, entries, row, pos, ranges, swap)
+    }
+
     fn tree_row(
         &mut self,
         table: u32,
@@ -1745,6 +1806,18 @@ impl crate::Planner<Vulkan> for ares_vulkan::Planner {
         swap: Option<(u32, u32)>,
     ) {
         ares_vulkan::Planner::tree_row(self, table, entries, row, pos, ranges, swap)
+    }
+
+    fn sliding(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        window: u32,
+    ) {
+        ares_vulkan::Planner::sliding(self, table, entries, first_row, n_rows, pos0, window)
     }
 
     fn finish(self) -> ares_vulkan::Plan {
@@ -2105,12 +2178,34 @@ mod tests {
             }
         );
         assert_eq!(
-            vk_rope(RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }),
-            ares_vulkan::RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }
+            vk_rope(RopeParams {
+                dim: 64,
+                freq_base: 1e7,
+                sections: [11, 11, 10, 0],
+                normal: false,
+            }),
+            ares_vulkan::RopeParams {
+                dim: 64,
+                freq_base: 1e7,
+                sections: [11, 11, 10, 0],
+                normal: false,
+            }
         );
         assert_eq!(
-            vk_attention_shape(AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 }),
-            ares_vulkan::AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 }
+            vk_attention_shape(AttentionShape {
+                n_head: 24,
+                n_kv_head: 4,
+                head_dim: 256,
+                separate_gate: false,
+                normal_rope: false
+            }),
+            ares_vulkan::AttentionShape {
+                n_head: 24,
+                n_kv_head: 4,
+                head_dim: 256,
+                separate_gate: false,
+                normal_rope: false
+            }
         );
         assert_eq!(
             vk_recurrent_shape(RecurrentShape {

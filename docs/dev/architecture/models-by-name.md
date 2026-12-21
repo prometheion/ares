@@ -32,6 +32,8 @@ moved; `--check` compares.
 
 - Unsloth's 27B `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-IQ2_XS` and `UD-IQ2_S` carry no MTP
   block (851 tensors instead of 866), and their `block_count` says 64 instead of 65.
+- Muse Glimmer 1.5 30B has 15 quants (its NVFP4 file has extra `.scale` tensors that the loader
+  does not take), no MTP block and a DFlash drafter of its own (`Named::dflash`).
 - Some of Flash-Next's quants share a file: the n-gram table is the last part of nine quants in
   two versions (28.8 GB each), and of the three largest in a third (54.4 GB).
 - Every quant of Qwen4-35B-A3B is two parts, the second the n-gram table alone: the same file for
@@ -161,10 +163,11 @@ drafter is the model file's block, a file the operator named, or the model's **o
   compares the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the
   norms, gets it, and a model with other norms never does (`--drafters mtp` refuses it by name).
 - **Default.** For a model the table knows, by name or by a file whose family it matches, the
-  default is `mtp` where the table says so (`Named::mtp_by_default`, true for every model of the
-  table), else none. A file of a model the table does not know that carries an MTP block drafts
-  with it by default too. A mixture's block by default is weighed at its first load with a
-  setup ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
+  default is `mtp` where the table says so (`Named::mtp_by_default`, true for the Qwen models and
+  false for Muse Glimmer, which has no MTP block and whose official drafter is `Named::dflash`),
+  else none. A file of a model the table does not know that carries an MTP block drafts with it by
+  default too. A mixture's block by default is weighed at its first load with a setup
+  ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
   `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
   another block than `Named::mtp`.
 - **Setup's preset.** `ares setup` writes `drafters = none` where the field is false and no
@@ -199,12 +202,17 @@ like any other.
 
 | Weights | Q4 | Q2 |
 | --- | --- | --- |
-| the 27B's MTP layer, a DFlash drafter: every matrix | Q4_K | Q2_K |
+| the 27B's MTP layer: every matrix | Q4_K | Q2_K |
+| a DFlash drafter: transformer matrices | Q4_K | Q2_K |
+| a DFlash drafter: selector tables and gate, and dynamic convolution projections | Q8_0 at most | Q8_0 at most |
 | Flash-Next's MTP block: the experts' gate and up | Q4_K | Q2_0 |
 | the experts' down, whose rows of 640 are no whole blocks of 256 | Q4_0 | Q2_0 |
 
 - Norms, vectors and Flash-Next's dense matrices (97 of 2647 MiB) stay, as does a matrix already
-  at as few bits.
+  at as few bits. The selector's tables and gate and the convolution projections of a DFlash
+  drafter steer discrete draft picks; cutting them to Q4_K and Q2_K gave 0.86 and 0.17 right drafts
+  of three against 1.82 for the source, and Q8_0 gave 1.81 at Q4 and 1.69 at Q2 (a DFlash drafter's
+  encoder number is 2; an MTP block's stays 1, so its files are not made again for this).
 - The encoders are in `ares-quant` (`encode.rs`): `Q4_K` and `Q2_K` are ggml's byte for byte;
   `Q2_0` is Strata's search of 17 scales for the least squared error (ggml's own takes the largest
   magnitude as the scale and never uses the level +2). The work is cut by rows among the
@@ -231,7 +239,8 @@ like any other.
   sizes, small ones whole, samples of the others). So the files, choice and verdicts of one block
   are never taken for another's.
 - Each file says in its metadata (`ares.drafter.*`) what it is of and by which encoders
-  (`ENCODER`); one that says something else is made again, and so is a choice of other encoders.
+  (`Kind::encoder`: 1 for an MTP block, 2 for a DFlash drafter); one that says something else is
+  made again, and so is a choice of other encoders.
   A kept file that is gone is made again by itself (a download is fetched again): the choice
   holds and nothing is measured.
 - Files are kept per model file, so another quant of the same model fetches the drafter again.

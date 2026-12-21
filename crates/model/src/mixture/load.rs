@@ -310,11 +310,14 @@ impl<'g> Layout<'g> {
                     n_head: ac.n_head as u32,
                     n_kv: ac.n_head_kv as u32,
                     q,
+                    gate: None,
                     k,
                     v,
                     out,
                     q_norm,
                     k_norm,
+                    rope: true,
+                    normal_rope: false,
                     indexer: Some(indexer),
                 })
             }

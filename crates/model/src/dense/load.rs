@@ -67,6 +67,10 @@ pub(crate) struct BlockW {
     pub layer: usize,
     pub attn_norm: u64,
     pub post_norm: u64,
+    /// The norm after the mixer, before the residual add (`None`: none).
+    pub attn_post_norm: Option<u64>,
+    /// The norm after the feed-forward part, before the residual add (`None`: none).
+    pub ffn_post_norm: Option<u64>,
     pub mixer: MixerW,
     /// `None` when the device holds no row of the feed-forward part.
     pub ffn: Option<FfnW>,
@@ -820,11 +824,14 @@ fn mtp<'g, B: Gpu>(
         n_head: ac.n_head as u32,
         n_kv: ac.n_head_kv as u32,
         q: layout.rows(&a.q, whole(&a.q), qkv[0]),
+        gate: None,
         k: layout.rows(&a.k, whole(&a.k), qkv[1]),
         v: layout.rows(&a.v, whole(&a.v), qkv[2]),
         out: layout.columns(&a.out, all(&a.out), out[0]),
         q_norm: layout.floats(&a.q_norm),
         k_norm: layout.floats(&a.k_norm),
+        rope: true,
+        normal_rope: false,
         indexer: None,
     };
     let (gate, up) = (&n.ffn.gate, &n.ffn.up);
@@ -855,6 +862,8 @@ fn mtp<'g, B: Gpu>(
             layer: c.n_layer(),
             attn_norm: layout.floats(&n.mixer_norm),
             post_norm: layout.floats(&n.ffn_norm),
+            attn_post_norm: None,
+            ffn_post_norm: None,
             mixer: MixerW::Attention(attention),
             ffn: Some(ffn),
         },
@@ -876,6 +885,8 @@ fn block<'g, B: Gpu>(
     let (mixer_half, ffn_half) = (Some(2 * layer as u32), Some(2 * layer as u32 + 1));
     let attn_norm = layout.floats(&l.mixer_norm);
     let post_norm = layout.floats(&l.ffn_norm);
+    let attn_post_norm = l.post_mixer_norm.as_deref().map(|w| layout.floats(w));
+    let ffn_post_norm = l.post_ffn_norm.as_deref().map(|w| layout.floats(w));
     let heads = slice.heads.start as usize..slice.heads.end as usize;
     let mixer = match &l.mixer {
         _ if heads.is_empty() => MixerW::Empty,
@@ -934,22 +945,28 @@ fn block<'g, B: Gpu>(
             let ac = &c.attention;
             let (h, per_kv) = (ac.head_dim, ac.n_head / ac.n_head_kv);
             let q_heads = heads.start * per_kv..heads.end * per_kv;
-            let q_rows = one(q_heads.start * 2 * h..q_heads.end * 2 * h);
+            let separate = a.gate.is_some();
+            let q_rows = if separate {
+                one(q_heads.start * h..q_heads.end * h)
+            } else {
+                one(q_heads.start * 2 * h..q_heads.end * 2 * h)
+            };
+            let gate_rows = one(q_heads.start * h..q_heads.end * h);
             let kv_rows = one(heads.start * h..heads.end * h);
             let out_columns = one(q_heads.start * h..q_heads.end * h);
-            // Queries, keys and values read the norm of the residual stream;
-            // the output projection reads what attention computed, prepared
-            // by a launch of its own.
-            let read = layout.choose(
-                &[
-                    rows_shape(&a.q, &q_rows),
-                    rows_shape(&a.k, &kv_rows),
-                    rows_shape(&a.v, &kv_rows),
-                ],
-                usage,
-                normed,
-                mixer_half,
-            )?;
+            // Queries, keys, values and a separate gate read the norm of the residual
+            // stream; the output projection reads what attention computed, prepared by a
+            // launch of its own.
+            let mut shapes = vec![
+                rows_shape(&a.q, &q_rows),
+                rows_shape(&a.k, &kv_rows),
+                rows_shape(&a.v, &kv_rows),
+            ];
+            if let Some(gate) = &a.gate {
+                shapes.push(rows_shape(gate, &gate_rows));
+            }
+            let read = layout.choose(&shapes, usage, normed, mixer_half)?;
+            let gate = a.gate.as_ref().map(|g| layout.rows(g, gate_rows.clone(), read[3]));
             let out_shape = columns_shape(&a.out, &out_columns)?;
             let out = layout.choose(&[out_shape], usage, Prep::Launch, mixer_half)?;
             // The indexer's two projections read the norm of the residual stream too. Every
@@ -977,11 +994,14 @@ fn block<'g, B: Gpu>(
                 n_head: q_heads.len() as u32,
                 n_kv: heads.len() as u32,
                 q: layout.rows(&a.q, q_rows, read[0]),
+                gate,
                 k: layout.rows(&a.k, kv_rows.clone(), read[1]),
                 v: layout.rows(&a.v, kv_rows, read[2]),
                 out: layout.columns(&a.out, out_columns, out[0]),
                 q_norm: layout.floats(&a.q_norm),
                 k_norm: layout.floats(&a.k_norm),
+                rope: c.rotates(layer),
+                normal_rope: ac.rope.normal,
                 indexer,
             })
         }
@@ -1003,7 +1023,7 @@ fn block<'g, B: Gpu>(
             down: layout.columns(down, rows, fused[0]),
         })
     };
-    Ok(BlockW { layer, attn_norm, post_norm, mixer, ffn })
+    Ok(BlockW { layer, attn_norm, post_norm, attn_post_norm, ffn_post_norm, mixer, ffn })
 }
 
 #[cfg(test)]

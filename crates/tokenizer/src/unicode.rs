@@ -10,34 +10,29 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use crate::unicode_table::RANGES;
+use crate::unicode_table::{CASE_RANGES, RANGES};
 
 /// The class of a code point, one of [`crate::unicode_table`]'s constants.
 pub(crate) type Class = u8;
 
-/// Code point classes in two stages: the block of 256 code points a code point
-/// is in, and the classes inside that block. Most blocks are shared, so the
-/// whole table is a few kilobytes and stays in the cache.
-pub(crate) struct Classes {
+/// A table of one byte for every code point, in two stages: the block of 256 code points a
+/// code point is in, and the bytes inside that block. Most blocks are shared, so the whole table
+/// is a few kilobytes and stays in the cache.
+struct Table {
     block_of: Box<[u16]>,
     blocks: Box<[[u8; 256]]>,
-    /// The classes of ASCII, which is most of the text, one load away.
+    /// The values of ASCII, which is most of the text, one load away.
     ascii: [u8; 128],
 }
 
-static CLASSES: LazyLock<Classes> = LazyLock::new(Classes::build);
-
-/// The table of code point classes. Built on first use.
-pub(crate) fn classes() -> &'static Classes {
-    &CLASSES
-}
-
-impl Classes {
-    fn build() -> Self {
+impl Table {
+    /// The table that `ranges` describe: `(start, value)` says that the code points from `start`
+    /// to the next start (exclusive) have `value`, and the last entry starts at 0x110000.
+    fn build(ranges: &[(u32, u8)]) -> Self {
         let mut flat = vec![0u8; 0x110000];
-        for pair in RANGES.windows(2) {
-            let ((start, class), (end, _)) = (pair[0], pair[1]);
-            flat[start as usize..end as usize].fill(class);
+        for pair in ranges.windows(2) {
+            let ((start, value), (end, _)) = (pair[0], pair[1]);
+            flat[start as usize..end as usize].fill(value);
         }
         let mut blocks: Vec<[u8; 256]> = Vec::new();
         let mut block_of = Vec::with_capacity(0x1100);
@@ -56,17 +51,49 @@ impl Classes {
         Self { block_of: block_of.into(), blocks: blocks.into(), ascii }
     }
 
-    /// The class of `cpt`. Code points above U+10FFFF cannot come out of the
-    /// decoder; they are classed as `OTHER` like llama.cpp's undefined ones.
+    /// The value of `cpt`; `other` for the code points above U+10FFFF, which cannot come out of
+    /// the decoder.
     #[inline(always)]
-    pub(crate) fn class(&self, cpt: u32) -> Class {
+    fn get(&self, cpt: u32, other: u8) -> u8 {
         if cpt < 128 {
             return self.ascii[cpt as usize];
         }
         match self.block_of.get((cpt >> 8) as usize) {
             Some(block) => self.blocks[usize::from(*block)][(cpt & 0xff) as usize],
-            None => crate::unicode_table::OTHER,
+            None => other,
         }
+    }
+}
+
+/// Code point classes, and the case of letters.
+pub(crate) struct Classes {
+    classes: Table,
+    cases: Table,
+}
+
+static CLASSES: LazyLock<Classes> = LazyLock::new(Classes::build);
+
+/// The table of code point classes. Built on first use.
+pub(crate) fn classes() -> &'static Classes {
+    &CLASSES
+}
+
+impl Classes {
+    fn build() -> Self {
+        Self { classes: Table::build(&RANGES), cases: Table::build(&CASE_RANGES) }
+    }
+
+    /// The class of `cpt`. Code points above U+10FFFF cannot come out of the
+    /// decoder; they are classed as `OTHER` like llama.cpp's undefined ones.
+    #[inline(always)]
+    pub(crate) fn class(&self, cpt: u32) -> Class {
+        self.classes.get(cpt, crate::unicode_table::OTHER)
+    }
+
+    /// The case of `cpt` (`LOWER`, `UPPER` or `TITLE`, of a letter that has one; else `NO_CASE`).
+    #[inline(always)]
+    pub(crate) fn case(&self, cpt: u32) -> Class {
+        self.cases.get(cpt, crate::unicode_table::NO_CASE)
     }
 }
 
@@ -166,7 +193,7 @@ pub(crate) fn cpt_at(text: &[u8], i: usize) -> (u32, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unicode_table::{LETTER, MARK, NUMBER, OTHER, SPACE};
+    use crate::unicode_table::{LETTER, LOWER, MARK, NO_CASE, NUMBER, OTHER, SPACE, TITLE, UPPER};
 
     #[test]
     fn classifies_the_characters_pre_tokenization_cares_about() {
@@ -190,6 +217,35 @@ mod tests {
             assert_ne!(c.class(not_space), SPACE, "{not_space:#x}");
         }
         assert_eq!(c.class(0x110000), OTHER);
+    }
+
+    #[test]
+    fn gives_letters_their_unicode_case() {
+        let c = classes();
+        for (cpt, case) in [
+            ('a', LOWER),
+            ('z', LOWER),
+            ('A', UPPER),
+            ('Z', UPPER),
+            ('ß', LOWER),
+            ('é', LOWER),
+            ('É', UPPER),
+            ('Ä', UPPER),
+            ('З', UPPER),
+            ('н', LOWER),
+            ('Σ', UPPER),
+            ('ς', LOWER),
+            ('\u{01C5}', TITLE),
+            ('\u{1F88}', TITLE),
+            // A letter that has no case, and what is not a letter.
+            ('漢', NO_CASE),
+            ('ª', NO_CASE),
+            ('ʰ', NO_CASE),
+            ('7', NO_CASE),
+            ('!', NO_CASE),
+        ] {
+            assert_eq!(c.case(cpt as u32), case, "{cpt:?}");
+        }
     }
 
     #[test]

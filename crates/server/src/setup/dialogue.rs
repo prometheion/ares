@@ -89,7 +89,11 @@ pub fn run(
     });
     match steps.load(&model) {
         Ok(_) if !named.mtp_by_default => {
-            terminal.write("  no drafter (--drafters mtp drafts with the model's MTP block)\n");
+            terminal.write(if named.mtp.is_some() {
+                "  no drafter (--drafters mtp drafts with the model's MTP block)\n"
+            } else {
+                "  no drafter (this model has no MTP block)\n"
+            });
         }
         Ok(chosen) if chosen.is_empty() => {
             terminal.write("  the drafter: the one kept before\n");
@@ -296,18 +300,26 @@ fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
         }
     }
     let carried = named.tensors(quant, false).iter().any(|tensor| tensor.name.contains(".nextn."));
-    text += &match carried {
-        true => {
+    text += &match (carried, &named.mtp, &named.dflash) {
+        (true, _, _) => {
             "  the drafter: the MTP block of that file, written in Q4 and in Q2 (one is kept)\n"
                 .to_owned()
         }
-        false => format!(
+        (false, Some(mtp), _) => format!(
             "  the drafter: {} of {} ({}), where it is not there, written in Q4 and in Q2; the \
              download is deleted and one of the two is kept\n",
-            named.mtp.file.path,
-            named.mtp.source.repository,
-            Bytes(named.mtp.file.bytes)
+            mtp.file.path,
+            mtp.source.repository,
+            Bytes(mtp.file.bytes)
         ),
+        (false, None, Some(dflash)) => format!(
+            "  no drafter by default; --drafters dflash fetches {} of {} ({}), where it is not \
+             there, written in Q4 and in Q2\n",
+            dflash.file.path,
+            dflash.source.repository,
+            Bytes(dflash.file.bytes)
+        ),
+        (false, None, None) => "  no drafter: this model has no MTP block\n".to_owned(),
     };
     let free = survey.free.map(|free| format!(" ({} free)", Bytes(free)));
     text += &format!(
@@ -387,5 +399,47 @@ fn place(terminal: &mut dyn Terminal, here: &Path, text: &str) -> Result<PathBuf
             }
             Err(error) => terminal.write(&format!("Cannot write {}: {error}.\n", path.display())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recommend::Recommendation;
+
+    #[test]
+    fn the_plan_of_a_model_with_a_dflash_drafter_and_no_mtp_block_names_it() {
+        let named = ares_hub::table::named("muse-glimmer").unwrap();
+        assert!(named.mtp.is_none());
+        let quant = named.quant("UD-Q4_K_XL").unwrap();
+        let dflash = named.dflash.as_ref().unwrap();
+        let survey = Survey {
+            machine: Vec::new(),
+            refused: None,
+            dir: PathBuf::from("/models"),
+            free: None,
+            models: Vec::new(),
+        };
+        let offer = Offer {
+            named,
+            recommendation: Recommendation {
+                model: named.name,
+                title: named.title,
+                quant: Some(quant.name),
+                why: "the test".into(),
+                quants: Vec::new(),
+            },
+            here: vec![quant.name],
+            begun: Vec::new(),
+        };
+        let text = plan(&survey, &offer, quant);
+        let line = format!(
+            "  no drafter by default; --drafters dflash fetches {} of {} ({}), where it is not \
+             there, written in Q4 and in Q2\n",
+            dflash.file.path,
+            dflash.source.repository,
+            Bytes(dflash.file.bytes)
+        );
+        assert!(text.contains(&line), "{text}");
     }
 }

@@ -367,6 +367,10 @@ not). It is a check of the path, not a comparison of builds.
 What "off by" is: the root of the mean square of the difference over that of the values, the worst matrix, over
 64 rows of each. The times to write are of a machine with other builds and runs on it.
 
+The two DFlash rows were measured before the selector tables and convolution projections were kept at
+Q8_0 at most (below): their sizes, "off by" and right drafts are of copies that wrote them in Q4_K and
+Q2_K, and are out of date for the copies written now (larger by the Q8_0 matrices, closer to the source).
+
 - **Every block of every kind that was compared is ggml's, byte for byte**: the Q4_K matrices of the 27B's block and
   Flash-Next's gate and up, its down in Q4_0, and (for the blocks of the Q2 files) Strata's `q2_0` and ggml's `Q2_K`
   (`crosscheck.py` of the branch's scratch directory; the golden fixtures in `crates/quant/tests/golden` are
@@ -465,3 +469,34 @@ runs:
 Nothing here is a speed change. Main already drafted for several sequences in one pass, so nothing
 was switched on or off.
 
+
+## A DFlash drafter's selector and convolutions above four and two bits (2026-12-19)
+
+The first-load probe (`architecture/models-by-name.md`, "Chosen by measurement") on the RTX 4070
+and RTX 3060, tensor split, `--context 4096 --parallel 1 --kv q8`, on
+`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` with the pinned
+`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.74 GiB). The values are the right drafts of three,
+with the chains in brackets:
+
+| Written form | Size | Right drafts of three |
+| --- | ---: | ---: |
+| as it is: transformer matrices Q4_K, selector and conv projections BF16 | 1.74 GiB | 1.82 (± 0.05), 542 |
+| Q4, as written before: every matrix Q4_K | 1.46 GiB | 0.86 (± 0.03), 550-800 |
+| Q2, as written before: every matrix Q2_K | 873 MiB | 0.17 (± 0.01), 1304 |
+| Q4, selector and conv projections Q8_0 | 1.56 GiB | 1.81 (± 0.05), 544 |
+| Q2, selector and conv projections Q8_0 | 1.00 GiB | 1.69 (± 0.05), 571 |
+| Q2, selector and conv projections kept BF16 | 1.19 GiB | 1.78 (± 0.05), 551; 1.68 in a second run |
+
+- The 13 BF16 matrices of the shipped file are the 3 selector matrices (`selector_hidden`,
+  `selector_predecessor`, `selector_successor`) and the 10 dynamic convolution projections
+  (`attn_conv_proj`, `ffn_conv_proj` per layer). Writing them in Q4_K or Q2_K destroyed the draft
+  picks: the transformer matrices in Q2_K alone lose little.
+- Q8_0 at Q4 (relative error 0.7 % over the whole file) is within the probe's spread of the source.
+  At Q2, Q8_0 measured 1.69; keeping the source precision measured 1.78 and 1.68 in two runs, the
+  same within the spread, for 0.19 GiB more.
+- Measured speed of one greedy request of 256 tokens at `--context 131072 --parallel 4
+  --shares 0.5,0.5`, under other load (not quiet, one run each): source 74.7 tok/s; Q4 with Q8_0
+  specials 69.8; Q2 with Q8_0 70.6; Q2 with BF16 specials 72.4. These are not a quiet A/B.
+- The choice (`drafters.rs`): Q4 and Q2 write the special matrices in at most Q8_0 (source type if
+  it is narrower); the encoder number of a DFlash drafter (`Kind::encoder`) is 2, so its files and
+  choices written before are made again; an MTP block's stays 1, as its copies did not change.

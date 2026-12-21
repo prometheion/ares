@@ -10,8 +10,8 @@
 //! ```
 
 use ares_cuda::{
-    Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, Mesh, Route, Stream, Wait, Wire,
-    device_count, partial_wire_bytes, peer_access,
+    ActivationForm, Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, Mesh, Route, Stream,
+    Wait, Wire, device_count, partial_wire_bytes, peer_access,
 };
 use ares_quant::act;
 use common::{f32_bytes, read_f32, upload_f32};
@@ -69,6 +69,7 @@ struct Side {
     xn: DeviceBuffer,
     act: DeviceBuffer,
     act_ref: DeviceBuffer,
+    half: DeviceBuffer,
     weight: DeviceBuffer,
 }
 
@@ -86,6 +87,11 @@ impl Side {
             xn: DeviceBuffer::new(device, values).unwrap(),
             act: DeviceBuffer::new(device, act_bytes).unwrap(),
             act_ref: DeviceBuffer::new(device, act_bytes).unwrap(),
+            half: DeviceBuffer::new(
+                device,
+                Kernels::activation_bytes(ActivationForm::F16, D, max_rows),
+            )
+            .unwrap(),
             weight: upload_f32(device, weight),
         }
     }
@@ -303,6 +309,178 @@ fn merges_give_every_device_the_same_sum_and_its_norm() {
                 }
             }
         }
+    }
+}
+
+/// The post-norm modes of the pushed merge (`merge_push2` with two devices and `merge_push`
+/// with three): the sum is RMS-normed by the post weight and added to the residual before
+/// the next half's norm, and the quantized and f16 forms are the same as from the single
+/// modes.
+#[test]
+fn pushed_merges_apply_the_post_norms_before_the_residual() {
+    let Some(gpus) = gpus() else { return };
+    const ROWS: u32 = 3;
+    let mut rng = Rng(17);
+    let weight: Vec<f32> = (0..D).map(|_| 1.0 + 0.5 * rng.next()).collect();
+    let (post_eps, eps) = (1e-5f32, 1e-6f32);
+    let count = (ROWS * D) as usize;
+    let x0 = rng.rows(ROWS, 4.0);
+    let all_partials = [rng.rows(ROWS, 1.0), rng.rows(ROWS, 2.0), rng.rows(ROWS, 0.5)];
+    let rel = |got: &[f32], want: &[f32]| -> f64 {
+        let scale = want.iter().fold(1e-30f64, |m, v| m.max(f64::from(*v).abs()));
+        got.iter().zip(want).fold(0.0f64, |m, (g, w)| m.max((f64::from(*g) - f64::from(*w)).abs()))
+            / scale
+    };
+    let run = |devices: &[Device], what: &str| {
+        let partials = &all_partials[..devices.len()];
+        let mut partial_sum = vec![0.0f32; count];
+        for partial in partials {
+            for (s, v) in partial_sum.iter_mut().zip(partial) {
+                *s += *v;
+            }
+        }
+        let mut post_norm = vec![0.0f32; count];
+        for r in 0..ROWS as usize {
+            let row = &partial_sum[r * D as usize..(r + 1) * D as usize];
+            let ssq: f64 = row.iter().map(|v| f64::from(*v).powi(2)).sum();
+            let scale = (ssq / f64::from(D) + f64::from(post_eps)).sqrt().recip();
+            for i in 0..D as usize {
+                post_norm[r * D as usize + i] =
+                    (f64::from(row[i]) * scale * f64::from(weight[i])) as f32;
+            }
+        }
+        let post_x: Vec<f32> = x0.iter().zip(&post_norm).map(|(x, p)| x + p).collect();
+        let mut next_norm = vec![0.0f32; count];
+        for r in 0..ROWS as usize {
+            let row = &post_x[r * D as usize..(r + 1) * D as usize];
+            let ssq: f64 = row.iter().map(|v| f64::from(*v).powi(2)).sum();
+            let scale = (ssq / f64::from(D) + f64::from(eps)).sqrt().recip();
+            for i in 0..D as usize {
+                next_norm[r * D as usize + i] =
+                    (f64::from(row[i]) * scale * f64::from(weight[i])) as f32;
+            }
+        }
+        let mesh = Mesh::with_route(devices, 16 * D, Route::Peer)
+            .unwrap()
+            .with_slots(2, partial_wire_bytes(Wire::F32, ROWS, D))
+            .unwrap();
+        assert!(mesh.push_bytes() > 0, "{what}: the push path");
+        let sides: Vec<Side> =
+            devices.iter().map(|device| Side::new(device, ROWS, &weight)).collect();
+        let load = || {
+            for (side, partial) in sides.iter().zip(partials) {
+                side.x.write(0, &f32_bytes(&x0)).unwrap();
+                side.p.write(0, &f32_bytes(partial)).unwrap();
+            }
+        };
+        let sync = || sides.iter().for_each(|s| s.stream.synchronize().unwrap());
+        #[allow(clippy::type_complexity)]
+        let modes: Vec<(&str, Box<dyn Fn(&Side) -> MergeNorm>)> = vec![
+            (
+                "post none",
+                Box::new(|s| MergeNorm::PostNone { post_weight: s.weight.ptr(), post_eps }),
+            ),
+            (
+                "post rows",
+                Box::new(|s| MergeNorm::PostRows {
+                    post_weight: s.weight.ptr(),
+                    post_eps,
+                    weight: s.weight.ptr(),
+                    out: s.xn.ptr(),
+                }),
+            ),
+            (
+                "post quantized",
+                Box::new(|s| MergeNorm::PostQuantized {
+                    post_weight: s.weight.ptr(),
+                    post_eps,
+                    weight: s.weight.ptr(),
+                    act: s.act.ptr(),
+                }),
+            ),
+            (
+                "post f16",
+                Box::new(|s| MergeNorm::PostF16 {
+                    post_weight: s.weight.ptr(),
+                    post_eps,
+                    weight: s.weight.ptr(),
+                    act: s.half.ptr(),
+                }),
+            ),
+            (
+                "post both",
+                Box::new(|s| MergeNorm::PostBoth {
+                    post_weight: s.weight.ptr(),
+                    post_eps,
+                    weight: s.weight.ptr(),
+                    quantized: s.act.ptr(),
+                    f16: s.half.ptr(),
+                }),
+            ),
+        ];
+        let mut quantized = None;
+        let mut f16 = None;
+        let layout = act::Layout::of(u64::from(ROWS * D));
+        for (name, mode) in modes {
+            load();
+            merge(&mesh, &sides, Wire::F32, ROWS, 0, true, |s| mode(s));
+            sync();
+            let got = read_f32(&sides[0].x, count);
+            let err = rel(&got, &post_x);
+            assert!(err < 1e-5, "{what} {name}: post-normed residual off by {err}");
+            for side in &sides[1..] {
+                let other = read_f32(&side.x, count);
+                assert!(
+                    other.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{what} {name}: the devices disagree on the residual"
+                );
+            }
+            match name {
+                "post rows" => {
+                    let err = rel(&read_f32(&sides[0].xn, count), &next_norm);
+                    assert!(err < 3e-5, "{what} {name}: next norm off by {err}");
+                }
+                "post quantized" | "post both" => {
+                    let mut raw = vec![0u8; layout.bytes as usize];
+                    sides[0].act.read(0, &mut raw).unwrap();
+                    let start = layout.values_at as usize;
+                    let values: Vec<f32> = raw[start..start + count * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect();
+                    let err = rel(&values, &next_norm);
+                    assert!(err < 3e-5, "{what} {name}: quantized norm off by {err}");
+                    if name == "post quantized" {
+                        quantized = Some(raw);
+                    } else {
+                        assert_eq!(Some(raw), quantized, "{what}: {name} quantized differs");
+                    }
+                }
+                _ => {}
+            }
+            if name == "post f16" {
+                let mut raw = vec![0u8; sides[0].half.len() as usize];
+                sides[0].half.read(0, &mut raw).unwrap();
+                f16 = Some(raw);
+            } else if name == "post both" {
+                let mut raw = vec![0u8; sides[0].half.len() as usize];
+                sides[0].half.read(0, &mut raw).unwrap();
+                assert_eq!(Some(raw), f16, "{what}: post both f16 differs from post f16");
+            }
+        }
+    };
+    if peer_access(0, 1).unwrap().0 && peer_access(1, 0).unwrap().0 {
+        run(&gpus, "two devices");
+        run(&three(&gpus), "three devices");
+    } else {
+        // Different cards without peer access still have the push path between two
+        // logical devices on one card (a card reaches its own memory).
+        let card = vec![gpus[0].clone(), gpus[0].clone()];
+        run(&card, "two devices on one card");
+        let card3 = vec![gpus[0].clone(), gpus[0].clone(), gpus[0].clone()];
+        run(&card3, "three devices on one card");
     }
 }
 

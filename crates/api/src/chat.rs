@@ -124,6 +124,29 @@ pub struct ThinkingFormat {
     /// `high`, `xhigh`) that the template refuses, when it reads it.
     #[serde(default)]
     pub refused_efforts: Vec<String>,
+    /// When the template writes a reply as named channels between control
+    /// tokens (Muse Glimmer's ATEM): the pieces of a channel header and its
+    /// ends, and which recipient carries reasoning.
+    #[serde(default)]
+    pub channels: Option<ChannelFormat>,
+}
+
+/// The channel framing of a chat template whose replies are messages with a
+/// recipient (`<|start|>assistant to=self<|message|>...<|eom|>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelFormat {
+    /// The start of an assistant channel before its recipient (`<|start|>assistant`).
+    pub prompt: String,
+    /// What stands between `prompt` and the recipient (`" to="`).
+    pub recipient: String,
+    /// What closes the recipient and opens the body (`"<|message|>"`).
+    pub message: String,
+    /// What ends a channel that another channel of the turn follows (`"<|eom|>"`).
+    pub channel_end: String,
+    /// What ends the turn (`"<|eot|>"`).
+    pub turn_end: String,
+    /// The recipient whose body is reasoning (`"self"`).
+    pub reasoning: String,
 }
 
 impl ThinkingFormat {

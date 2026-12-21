@@ -563,8 +563,11 @@ pub struct RopeParams {
     /// The number of rotated values of a head (64).
     pub dim: u32,
     pub freq_base: f32,
-    /// The interleaved sections of the pairs over (time, height, width, extra).
+    /// The interleaved sections of the pairs over (time, height, width, extra). Ignored when
+    /// `normal` is set.
     pub sections: [u32; 4],
+    /// Plain adjacent-pair RoPE: every pair takes the token position, without sections.
+    pub normal: bool,
 }
 
 /// The shapes of attention's inputs.
@@ -573,6 +576,13 @@ pub struct AttentionShape {
     pub n_head: u32,
     pub n_kv_head: u32,
     pub head_dim: u32,
+    /// The query projection holds the queries alone, and the gate comes from a separate
+    /// projection already in `gate_out` (`muse-glimmer`), instead of the query then its
+    /// gate per head.
+    pub separate_gate: bool,
+    /// Rotate adjacent pairs `(2p, 2p + 1)` (llama.cpp's normal RoPE) rather than
+    /// `(p, p + head_dim / 2)`.
+    pub normal_rope: bool,
 }
 
 /// The delta-rule kernels (`ARES_DELTA_KERNELS(d128, ...)` in `kernels/layers.cu`): two lanes
@@ -946,7 +956,11 @@ impl LayerKernels {
     ) -> Result<()> {
         let half = rope.dim / 2;
         let total: u32 = rope.sections.iter().sum();
-        if rope.dim == 0 || !rope.dim.is_multiple_of(2) || half > 1024 || total == 0 {
+        if rope.dim == 0
+            || !rope.dim.is_multiple_of(2)
+            || half > 1024
+            || (!rope.normal && total == 0)
+        {
             return Err(invalid("rope", format!("{rope:?}")));
         }
         if dims.n_rows == 0 {
@@ -961,7 +975,8 @@ impl LayerKernels {
             .u32(s0)
             .u32(s1)
             .u32(s2)
-            .u32(s3);
+            .u32(s3)
+            .u32(u32::from(rope.normal));
         // SAFETY: the argument list matches ares_rope_table.
         unsafe {
             self.rope_table.launch(
@@ -1017,6 +1032,12 @@ impl LayerKernels {
         for p in [qg, k, q_out, k_out] {
             check_align("attention prep", p, 16)?;
         }
+        if shape.separate_gate && gate_out.is_some() {
+            return Err(invalid(
+                "attention prep",
+                "gate_out is unused with a separate gate projection".into(),
+            ));
+        }
         if dims.n_rows == 0 {
             return Ok(());
         }
@@ -1035,6 +1056,8 @@ impl LayerKernels {
             .u32(shape.n_kv_head)
             .u32(hd)
             .u32(rope_dim)
+            .u32(u32::from(shape.separate_gate))
+            .u32(u32::from(shape.normal_rope))
             .f32(eps);
         let blocks = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("attention prep", "too many heads".into()))?;
@@ -1774,24 +1797,68 @@ pub enum MergeNorm {
     /// Both: quantized at `quantized` and as f16 at `f16`, for a half block
     /// whose matrices read one or the other.
     Both { weight: DevicePtr, quantized: DevicePtr, f16: DevicePtr },
+    /// Sum the partials, RMS-normalise the sum with `post_weight` and
+    /// `post_eps`, add that to the residual, and nothing more.
+    PostNone { post_weight: DevicePtr, post_eps: f32 },
+    /// Sum the partials, RMS-normalise the sum with `post_weight` and
+    /// `post_eps`, add that to the residual, then the RMS norm as [`MergeNorm::Rows`].
+    PostRows { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, out: DevicePtr },
+    /// As [`MergeNorm::PostRows`], then [`MergeNorm::Quantized`].
+    PostQuantized { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, act: DevicePtr },
+    /// As [`MergeNorm::PostRows`], then [`MergeNorm::F16`].
+    PostF16 { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, act: DevicePtr },
+    /// As [`MergeNorm::PostRows`], then [`MergeNorm::Both`].
+    PostBoth {
+        post_weight: DevicePtr,
+        post_eps: f32,
+        weight: DevicePtr,
+        quantized: DevicePtr,
+        f16: DevicePtr,
+    },
 }
 
 impl MergeNorm {
     /// The kernels' arguments: weight, rows (or f16 activations), quantized
-    /// activations, and the mode with the bit for the wide wire form.
-    fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, u32) {
+    /// activations, the post-norm weight and epsilon, and the mode with the bit
+    /// for the wide wire form.
+    fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, DevicePtr, f32, u32) {
         let wide = match wire {
             Wire::F16 => 0,
             Wire::F32 => 256,
         };
         match self {
-            Self::None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, wide),
-            Self::Rows { weight, out } => (weight, out, DevicePtr::NULL, 1 | wide),
-            Self::Quantized { weight, act } => (weight, DevicePtr::NULL, act, 2 | wide),
+            Self::None => {
+                (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0.0, wide)
+            }
+            Self::Rows { weight, out } => {
+                (weight, out, DevicePtr::NULL, DevicePtr::NULL, 0.0, 1 | wide)
+            }
+            Self::Quantized { weight, act } => {
+                (weight, DevicePtr::NULL, act, DevicePtr::NULL, 0.0, 2 | wide)
+            }
             // The f16 activations travel in the argument of the rows, which
             // these modes do not write.
-            Self::F16 { weight, act } => (weight, act, DevicePtr::NULL, 3 | wide),
-            Self::Both { weight, quantized, f16 } => (weight, f16, quantized, 4 | wide),
+            Self::F16 { weight, act } => {
+                (weight, act, DevicePtr::NULL, DevicePtr::NULL, 0.0, 3 | wide)
+            }
+            Self::Both { weight, quantized, f16 } => {
+                (weight, f16, quantized, DevicePtr::NULL, 0.0, 4 | wide)
+            }
+            Self::PostNone { post_weight, post_eps } => {
+                (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, post_weight, post_eps, 8 | wide)
+            }
+            Self::PostRows { post_weight, post_eps, weight, out } => {
+                (weight, out, DevicePtr::NULL, post_weight, post_eps, 9 | wide)
+            }
+            Self::PostQuantized { post_weight, post_eps, weight, act } => {
+                (weight, DevicePtr::NULL, act, post_weight, post_eps, 10 | wide)
+            }
+            Self::PostF16 { post_weight, post_eps, weight, act } => {
+                (weight, act, DevicePtr::NULL, post_weight, post_eps, 11 | wide)
+            }
+            Self::PostBoth { post_weight, post_eps, weight, quantized, f16 } => {
+                (weight, f16, quantized, post_weight, post_eps, 12 | wide)
+            }
         }
     }
 }
@@ -1902,8 +1969,8 @@ impl LayerKernels {
                 ),
             ));
         }
-        let (weight, xn, act, mode) = norm.args(form);
-        for ptr in [x, own, peers, weight, xn, act] {
+        let (weight, xn, act, post_weight, post_eps, mode) = norm.args(form);
+        for ptr in [x, own, peers, weight, xn, act, post_weight] {
             check_align("merge", ptr, 16)?;
         }
         if n_rows == 0 {
@@ -1922,7 +1989,9 @@ impl LayerKernels {
             .ptr(xn)
             .ptr(act)
             .f32(eps)
-            .u32(mode);
+            .u32(mode)
+            .ptr(post_weight)
+            .f32(post_eps);
         // SAFETY: the argument list matches ares_merge_wire.
         unsafe { self.merge_wire.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }
@@ -1966,8 +2035,8 @@ impl LayerKernels {
                 ),
             ));
         }
-        let (weight, xn, act, mode) = norm.args(form);
-        for ptr in [p, x, weight, xn, act] {
+        let (weight, xn, act, post_weight, post_eps, mode) = norm.args(form);
+        for ptr in [p, x, weight, xn, act, post_weight] {
             check_align("merge push", ptr, 16)?;
         }
         if n_rows == 0 {
@@ -1990,7 +2059,9 @@ impl LayerKernels {
             .ptr(xn)
             .ptr(act)
             .f32(eps)
-            .u32(mode);
+            .u32(mode)
+            .ptr(post_weight)
+            .f32(post_eps);
         // Two devices take the kernel whose loops over the devices are unrolled.
         let function = if slot.n_peers == 1 { &self.merge_push2 } else { &self.merge_push };
         // SAFETY: the argument list matches ares_merge_push and

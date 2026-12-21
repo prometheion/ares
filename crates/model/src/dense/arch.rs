@@ -25,7 +25,7 @@
 //! [`LayerHalf`] and new operations there, not code in a model (pipelines.md, "Qwen4 dense").
 
 use ares_gguf::Gguf;
-use ares_gpu::Gpu;
+use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::{ModelError, Split};
 
 use super::load::{AttentionW, BlockW, FfnW, RecurrentW};
@@ -54,6 +54,11 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     /// (otherwise a split by layers): an architecture whose tensor split's speed against the
     /// split by layers is not measured yet keeps it off the default.
     const TENSOR_SPLIT_BY_DEFAULT: bool = Self::TENSOR_SPLIT;
+    /// Whether the drafters of a model of it offer draft trees, verified in the shared blocks
+    /// (`Options::trees`). An architecture with sliding-window layers verifies chains only: the
+    /// rows of a tree read their window over the cells of other rows, and a ring of a sliding
+    /// layer has no commit for the cells of an accepted path. A model of it keeps no tree memory.
+    const DRAFT_TREES: bool = true;
     /// Its configuration as the file states it.
     type Config: Clone + std::fmt::Debug + Send + Sync + 'static;
     /// Why a file is refused.
@@ -77,6 +82,28 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
 
     /// The MTP block of `file`, a file of the block alone, for a model of `config`.
     fn mtp_file<'g>(file: &'g Gguf, config: &Self::Config) -> Result<DraftBlock<'g>, Self::Error>;
+
+    /// Applies what an architecture does to the embedding rows before the first block, after
+    /// the gather has put them at `x` (`n_embd` f32 values a row).
+    fn embedding_input<B: Gpu>(
+        _part: &mut Part<B, Self>,
+        _env: &StepEnv<'_, B>,
+        _x: DevicePtr,
+    ) -> Result<(), ModelError> {
+        Ok(())
+    }
+
+    /// Transforms the logits of the wanted rows (`rows` rows of `stride` values at `logits`)
+    /// after the output head, before sampling.
+    fn transform_logits<B: Gpu>(
+        _part: &mut Part<B, Self>,
+        _env: &StepEnv<'_, B>,
+        _logits: DevicePtr,
+        _rows: u32,
+        _stride: u32,
+    ) -> Result<(), ModelError> {
+        Ok(())
+    }
 
     /// Reads the input of `half` from the residual stream and prepares it for the half's
     /// products: by default its RMS norm, which under a tensor split the merge in front of

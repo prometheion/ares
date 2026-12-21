@@ -295,6 +295,15 @@ pub(crate) fn apply(
              JSON object {\"name\": NAME, \"arguments\": {...}} between tags)",
         ));
     };
+    if thinking.channels && matches!(asked.choice, Choice::Required | Choice::Named(_)) {
+        return Err(ApiError::invalid_param(
+            "tool_choice",
+            "forced tool calls (tool_choice \"required\" or a named function) are not supported \
+             with the channeled chat template of this model: its channel header and separator \
+             control tokens cannot be bound by a grammar, so the reply is read without a rule; \
+             use tool_choice \"auto\"",
+        ));
+    }
     if request.structure.is_some() {
         return Err(ApiError::invalid_param(
             "tools",
@@ -302,6 +311,16 @@ pub(crate) fn apply(
              follows one rule. Send tool_choice \"none\" to have the tools in the prompt and \
              the reply follow the other rule",
         ));
+    }
+
+    // A channeled template (Muse Glimmer's) writes each call in a channel of its own, behind a
+    // header of control tokens, and a grammar never matches a control token: a rule that bound
+    // the text after the first `<|eom|>` would bind inside whatever channel comes next (a
+    // commentary that ends with a stray marker, say) and could not write the separator between
+    // parallel calls. So no rule binds the reply, and the splitter reads the calls the model
+    // writes. The channel's `self` reasoning is told apart by the channel, not by the marker.
+    if thinking.channels {
+        return Ok(Some(splitter(format, &asked.tools, asked.parallel, request.id)));
     }
 
     let offered: Vec<&Tool> = match &asked.choice {

@@ -21,7 +21,7 @@ use ares_runtime::Split;
 
 use super::part::{
     Options, attention_state_bytes, block_input_bytes, block_rows, exact_bytes, page_bytes,
-    page_parts,
+    page_parts, ring_bytes,
 };
 use super::placement::{
     DevicePlan, Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes,
@@ -220,6 +220,8 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         let (c, w) = (&self.shape, &self.tensors);
         let r = &c.recurrent;
         let a = &c.attention;
+        // The trees the model's drafters offer (`DenseArchitecture::DRAFT_TREES`).
+        let trees = options.trees && A::DRAFT_TREES;
         let (d, f) = (c.n_embd as u64, c.widest_ff() as u64);
         let (kd, vd, cd) = (r.key_dim() as u64, r.value_dim() as u64, r.conv_dim() as u64);
         let (hq, hkv) = ((a.n_head * a.head_dim) as u64, (a.n_head_kv * a.head_dim) as u64);
@@ -247,7 +249,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
             .enumerate()
             .map(|(index, plan)| {
                 let mut weights = 0u64;
-                let mut per_sequence = 0u64;
+                let mut per_sequence = ring_bytes(c, placement, index, options);
                 let mut max_delta = 0u64;
                 let mut tree_kv = 0u64;
                 for (layer, slice) in plan.blocks.iter().enumerate() {
@@ -267,7 +269,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                             per_sequence += ix.carry_bytes(a.rope.dim);
                         }
                         // The f32 K/V rows of draft trees kept for the commit.
-                        if options.trees {
+                        if trees {
                             tree_kv += 2
                                 * heads as u64
                                 * a.head_dim as u64
@@ -343,7 +345,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                         max_rows: options.max_rows,
                         window_rows: options.window_rows,
                         head_rows: draft.head_rows,
-                        trees: options.trees,
+                        trees,
                     };
                     let one = crate::dflash::bytes_of(&file.config, &fw, &setup(1));
                     let two = crate::dflash::bytes_of(&file.config, &fw, &setup(2));
@@ -355,7 +357,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                 let sms =
                     multiprocessors.get(index).or(multiprocessors.last()).copied().unwrap_or(1);
                 step_extra += attention_state_bytes(c, placement, index, options, parallel, sms);
-                let tree_slots = if !options.trees || options.window_rows <= 1 {
+                let tree_slots = if !trees || options.window_rows <= 1 {
                     0
                 } else {
                     ((u64::from(options.window_rows) - 1) / 2)
@@ -812,7 +814,7 @@ mod tests {
                 n_head: 24,
                 n_head_kv: 4,
                 head_dim: 256,
-                rope: Rope { dim: 64, sections: [11, 11, 10, 0], freq_base: 1e7 },
+                rope: Rope { dim: 64, normal: false, sections: [11, 11, 10, 0], freq_base: 1e7 },
             },
             recurrent: Recurrent {
                 conv_kernel: 4,
@@ -851,7 +853,7 @@ mod tests {
                             page_bytes(&c, &placement, device, &opts),
                             exact_bytes(&c, &placement, device, &opts, 2),
                             state_slot_bytes(&c, &placement, device, state),
-                            checkpoint_bytes(&c, &placement, device, state),
+                            checkpoint_bytes(&c, &placement, device, &opts),
                             attention_state_bytes(&c, &placement, device, &opts, 2, 46),
                         ]);
                     }
@@ -915,7 +917,7 @@ mod tests {
         let gib = slot as f64 / f64::from(1u32 << 30);
         assert!((0.14..0.16).contains(&gib), "a sequence's state: {gib:.3} GiB");
         // The MTP block's carry: the residual's four streams and its indexer's.
-        let checkpoint = checkpoint_bytes(&h, &single(&h), 0, StateFormat::F32);
+        let checkpoint = checkpoint_bytes(&h, &single(&h), 0, &opts);
         assert_eq!(checkpoint - slot, 4 * 5120 * 4 + (3 * 256 + 64) * 4);
         // A step's row: three more streams of 5120, the normed streams, the gate and the rank
         // of the mixer's read and its four write weights; the indexer's queries and key.

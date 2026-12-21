@@ -340,7 +340,7 @@ pub(super) static MODELS: &[Named] = &[
             },
         ],
         tables: &[],
-        mtp: Single {
+        mtp: Some(Single {
             source: Source {
                 repository: "unsloth/Qwen3.8-27B-GGUF",
                 revision: "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
@@ -351,7 +351,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
                 older: &[],
             },
-        },
+        }),
         mtp_by_default: true,
         dflash: Some(Single {
             source: Source {
@@ -824,7 +824,7 @@ pub(super) static MODELS: &[Named] = &[
             },
         ],
         tables: &[],
-        mtp: Single {
+        mtp: Some(Single {
             source: Source {
                 repository: "unsloth/Qwen3.8-Flash-Next-GGUF",
                 revision: "f5d175de2cf7f720d45d6064019a81fcf056e986",
@@ -835,7 +835,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
                 older: &[],
             },
-        },
+        }),
         mtp_by_default: true,
         dflash: Some(Single {
             source: Source {
@@ -1385,7 +1385,7 @@ pub(super) static MODELS: &[Named] = &[
                 },
             },
         ],
-        mtp: Single {
+        mtp: Some(Single {
             source: Source {
                 repository: "unsloth/Qwen4-35B-A3B-GGUF",
                 revision: "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
@@ -1396,7 +1396,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
                 older: &[],
             },
-        },
+        }),
         mtp_by_default: true,
         dflash: None,
         family: &[
@@ -1421,5 +1421,232 @@ pub(super) static MODELS: &[Named] = &[
         ],
         shape: include_str!("../../data/qwen4-35b-a3b.shape"),
         types: include_str!("../../data/qwen4-35b-a3b.types"),
+    },
+    Named {
+        name: "muse-glimmer",
+        title: "Muse Glimmer 1.5 30B",
+        architecture: "muse-glimmer",
+        licence: Licence {
+            name: "Apache-2.0",
+            link: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/LICENSE",
+        },
+        source: Source {
+            repository: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+            revision: "1491ead86f7115fd71108463163dbe4382e749d1",
+        },
+        quants: &[
+            Quant {
+                name: "UD-IQ2_XXS",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+                        bytes: 10740580128,
+                        sha256: "e47bd96abd79f277b86a73869b8cdcd29236b8a3a292940aff608cf5ea921339",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-IQ2_XS",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf",
+                        bytes: 11508309792,
+                        sha256: "156983ef904295d7f4d729ea319eb59c305b182d9c58dd7659a256675c2b8909",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-IQ2_M",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-IQ2_M.gguf",
+                        bytes: 12251578656,
+                        sha256: "83973dd66f8775abfddc37c5cf19c84be5e5834fd07ae50c1cfbe0dcfacd5043",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q2_K_XL",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf",
+                        bytes: 12439331104,
+                        sha256: "757a054e63a25605232c29a333909737d67536b99e1ba04416fdcd706ce95b26",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-IQ3_XXS",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf",
+                        bytes: 13124419872,
+                        sha256: "918bf98a2073289dae48e07bfcd3de764140a68ae1fda41e472cc99328ad4de1",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-IQ3_M",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf",
+                        bytes: 13354025248,
+                        sha256: "35f3b01dde6e168d973ce8af4b6a7495acd92c4d05eb116af53f991168e71595",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q3_K_XL",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf",
+                        bytes: 14115152160,
+                        sha256: "8a52c27e22b8b87391d601a379ba122d27dc7e23b97ac7a477e85ea34cf8e5e0",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-IQ4_XS",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
+                        bytes: 15678766368,
+                        sha256: "99ffe674d68fe1fa100f27b635cf7f75387f08a1660accad96a27609b89f412b",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q4_K_XL",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+                        bytes: 15686273120,
+                        sha256: "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q5_K_M",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q5_K_M.gguf",
+                        bytes: 19194299168,
+                        sha256: "522167651d54599f1531eff28071d08617be6128256eb2079afae07f0662f349",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q5_K_L",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q5_K_L.gguf",
+                        bytes: 19768552224,
+                        sha256: "4f458a45a6bf5e9d58652ec482935ea43933432d017cec881510059433507ca4",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q5_K_XL",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+                        bytes: 21777060128,
+                        sha256: "875403b2b9fa8764ad62953b323f196814361ef3067f50e645f329f31869cb54",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "UD-Q6_K_XL",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf",
+                        bytes: 26245435936,
+                        sha256: "0ebdc4f468f57a18a26afb9bb1d62cef9afb8d98d88c2dc669a6632412606bfc",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "Q8_0",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                        bytes: 29612982336,
+                        sha256: "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
+                name: "BF16",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-BF16.gguf",
+                        bytes: 55725521120,
+                        sha256: "f370c4c7b51cf69b9e53070555a724067efb1e11ac64b324cc17e802dd953e87",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+        ],
+        tables: &[],
+        mtp: None,
+        mtp_by_default: false,
+        dflash: Some(Single {
+            source: Source {
+                repository: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                revision: "1491ead86f7115fd71108463163dbe4382e749d1",
+            },
+            file: File {
+                path: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+                bytes: 1883987232,
+                sha256: "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+                older: &[],
+            },
+        }),
+        family: &[
+            Norm {
+                tensor: "output_norm.weight",
+                sha256: "9e8f656de07d5629bbc7ec4f19ee7f8910af79c5d4903ad6b68f655aecbcda98",
+            },
+            Norm {
+                tensor: "blk.0.attn_norm.weight",
+                sha256: "020cb7e74aa409794e380f061410234a39fe2ec5a680535b1505e88c1f819f41",
+            },
+            Norm {
+                tensor: "blk.0.ffn_norm.weight",
+                sha256: "39680a7e7bc9efcd5c97a8a03acac38ab4a49bddd416984cde768cb3863b98c3",
+            },
+        ],
+        older_mtp: &[],
+        shape: include_str!("../../data/muse-glimmer.shape"),
+        types: include_str!("../../data/muse-glimmer.types"),
     },
 ];

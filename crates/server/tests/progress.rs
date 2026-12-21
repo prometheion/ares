@@ -459,6 +459,7 @@ async fn served_thinking() -> Router {
             on_by_default: true,
             effort: false,
             refused_efforts: Vec::new(),
+            channels: None,
         }),
         tools: None,
         system_first: true,

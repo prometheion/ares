@@ -72,6 +72,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
+| [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 
 ## Studies
 
@@ -79,6 +80,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | --- | --- | --- |
 | [`qwen35-architecture.md`](studies/qwen35-architecture.md) | kept with the code | The specification of `qwen35` (Qwen3.5 and Qwen3.8 dense) that the CPU reference implements, with its proof against llama.cpp |
 | [`qwen4exp-architecture.md`](studies/qwen4exp-architecture.md) | 2026-11-10 | The specification of `qwen4exp` (Qwen3.8 Flash-Next) |
+| [`muse-glimmer-architecture.md`](studies/muse-glimmer-architecture.md) | with the code | The specification of `muse-glimmer` (Muse Glimmer 1.5 30B's text transformer) that the CPU reference implements |
 | [`qwen4-dense.md`](studies/qwen4-dense.md) | 2026-12-07 | The dense Qwen4 before its release: what transformers and llama.cpp say, the shape Ares plans with, the file Ares reads |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
@@ -110,8 +112,8 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 ```
 
 - **Synthetic models.** `ares-model`'s `synthetic` module (`crates/model/src/synthetic.rs`,
-  re-exporting the generators) writes deterministic made-up GGUF files for every supported
-  architecture, so the core suite and the server's behavior suites need no real model:
+  re-exporting the generators) writes deterministic made-up GGUF files for the architectures
+  below, so the core suite and the server's behavior suites need no real model:
   - `qwen35` (`crates/testing/src/synthetic/qwen35`, `Shape::default`, `Shape::byte_vocab`,
     `Shape::served`, `Shape::served_printable`, `Synthetic::draft_bytes`): dense recurrent and
     attention models, in memory, with optional MTP block, tied or untied head, and a byte-level
@@ -132,6 +134,10 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
     shapes, small and of realistic widths written streamed (`q4synth`).
   - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
+  - `muse-glimmer` has no generator in the module: `crates/model/tests/muse_glimmer.rs` writes its
+    own small made-up files (sliding and full layers) for the reference and the pipeline on one
+    device and on a tensor split, and `ARES_TEST_MUSE` names the real file for the tokenizer and
+    draft-vocabulary checks.
   `cargo run -p ares-model --example synthetic -- OUT_DIR [kind]` writes the `qwen35` and `qwen3vl`
   files (`f32|q8_0`, `qwen35-bytes`, `qwen35-served`, `qwen35-mtp`, `qwen3vl`); `q4synth` writes
   the `qwen4exp` ones. `ares --self-check` generates the synthetic `qwen35` model for its
@@ -174,6 +180,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4_35B_MMPROJ` | Qwen4-35B-A3B's image projector (`mmproj-F16.gguf`), for `real_qwen4` (on CUDA and, with `ARES_TEST_VULKAN=1`, on Vulkan) and the tower's tests |
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
+| `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
 | `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense` |
 | `ARES_TEST_QWEN4_T2_BYTES` | T2 with a byte-level vocabulary (`q4synth OUT dense-35b q4_k 1 bytes`), which `real_qwen4_dense` serves |
 | `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN3VL_FLASH` | the image projectors of the 27B and of Flash-Next (the 27B's also for `real_images`, which reads an image with `ARES_TEST_QWEN38_27B_IQ2` on CUDA and on Vulkan) |

@@ -362,6 +362,7 @@ pub struct Kernels {
     sum_peer_f32: Function,
     sum_peer2_f32: Function,
     rms_norm_f32: Function,
+    scale_softcap_f32: Function,
     quantize_act: Function,
     /// The decode kernel of each type of [`TYPES`].
     decode: Vec<Decode>,
@@ -505,6 +506,7 @@ impl Kernels {
             sum_peer_f32: module.function("ares_sum_peer_f32")?,
             sum_peer2_f32: module.function("ares_sum_peer2_f32")?,
             rms_norm_f32: module.function("ares_rms_norm_f32")?,
+            scale_softcap_f32: module.function("ares_scale_softcap_f32")?,
             quantize_act: module.function("ares_quantize_act")?,
             decode,
             exact,
@@ -838,6 +840,30 @@ impl Kernels {
         let args = Args::new().ptr(x).ptr(weight).ptr(y).u32(n).f32(eps);
         // SAFETY: the argument list matches ares_rms_norm_f32.
         unsafe { self.rms_norm_f32.launch(stream, [rows, 1, 1], [REDUCE_THREADS, 1, 1], 0, args) }
+    }
+
+    /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)`
+    /// when `cap > 0`, in place.
+    ///
+    /// # Safety
+    ///
+    /// `x` must address `n` f32 values on the stream's device, alive until the launch has run.
+    pub unsafe fn scale_softcap_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(x).u32(n).f32(scale).f32(cap);
+        // SAFETY: the argument list matches ares_scale_softcap_f32.
+        unsafe {
+            self.scale_softcap_f32.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args)
+        }
     }
 
     /// The bytes that [`Kernels::quantize_activations`] writes for `n_batch`

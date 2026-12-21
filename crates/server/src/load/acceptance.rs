@@ -625,6 +625,7 @@ mod tests {
             on_by_default: true,
             effort: true,
             refused_efforts: Vec::new(),
+            channels: None,
         };
         let format =
             ChatFormat { thinking: Some(thinking.clone()), tools: None, system_first: true };

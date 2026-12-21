@@ -819,7 +819,8 @@ fn the_fused_read_takes_inject_in_another_type_than_down() {
 // ---------------------------------------------------------------------------
 // The indexer.
 
-const ROPE: RopeParams = RopeParams { dim: 64, freq_base: 10_000_000.0, sections: [11, 11, 10, 0] };
+const ROPE: RopeParams =
+    RopeParams { dim: 64, freq_base: 10_000_000.0, sections: [11, 11, 10, 0], normal: false };
 
 /// The 35B's indexer: 4 query heads of 128.
 const NARROW: (u32, u32) = (4, 128);

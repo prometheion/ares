@@ -35,9 +35,11 @@
 //!
 //! - `tokenizer.ggml.model = gpt2`, byte-level BPE, with the pre-tokenizer
 //!   `tokenizer.ggml.pre = qwen35` (Qwen3.5, Qwen3.8 and the models built on
-//!   them) or `qwen4` (Qwen4: the same words, and a word that is a token is
-//!   that token, llama.cpp's `ignore_merges`). A model file that names another vocabulary type or pre-tokenizer
-//!   gets an [`Error`] that names it; nothing falls back to another one.
+//!   them), `qwen4` (Qwen4: the same words, and a word that is a token is
+//!   that token, llama.cpp's `ignore_merges`) or `inkling2` (Muse Glimmer:
+//!   GPT-4o's words with letters split on their Unicode case, numbers in runs of
+//!   three and `ignore_merges`). A model file that names another vocabulary type or
+//!   pre-tokenizer gets an [`Error`] that names it; nothing falls back to another one.
 //! - Chat templates in the dialect of Jinja that the templates of those models
 //!   are written in. A template that uses a filter, test, function, method or
 //!   statement outside it is refused by [`ChatTemplate::new`] with the name and
@@ -51,7 +53,14 @@
 //!   llama.cpp's `continue_final_message`, the prefilling of an assistant
 //!   message and images are built above this crate (`ares-model`'s chat code
 //!   marks where a prompt ends and where an image's rows go); the variables
-//!   `datetime` and `date_string` are not supported.
+//!   `datetime` and `date_string` are not supported, and `strftime_now` stays
+//!   undefined, so a template's guarded clock branch is skipped (Muse
+//!   Glimmer's `Current date` line is therefore left out).
+//! - Muse Glimmer's GGUF asks for a beginning-of-text token and the tokenizer
+//!   adds one (dropping the template's duplicate `bos_token`), while
+//!   llama.cpp's `inkling2` pre-tokenizer sets `special_bos_id` to null (a
+//!   llama.cpp that reads the file's `bos_token_id` back adds the same BOS); a
+//!   raw `/completion` prompt that starts with the BOS text gets it twice.
 //! - In templates, a few things follow MiniJinja where llama.cpp does something
 //!   else: `~` and `+` write floats, lists and mappings their own way; an index
 //!   into a string (`s[0]`, `s[-1]`) is by character where llama.cpp indexes
@@ -72,6 +81,7 @@
 
 mod bpe;
 mod cache;
+mod channels;
 mod chat;
 mod error;
 mod fingerprint;

@@ -38,6 +38,20 @@ const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 /// request does not say is what [`ChatOptions`] say by default; the engine
 /// sets it from the options it renders with.
 pub(crate) fn detect(template: &ChatTemplate) -> Option<ThinkingFormat> {
+    if let Some(channels) = crate::channels::detect(template) {
+        let start = format!("{}{}{}", channels.recipient, channels.reasoning, channels.message);
+        let prompt = channels.prompt.clone();
+        return Some(ThinkingFormat {
+            start,
+            end: channels.channel_end.clone(),
+            prompt_on: prompt.clone(),
+            prompt_off: prompt,
+            on_by_default: ChatOptions::default().enable_thinking,
+            effort: reads_effort(template),
+            refused_efforts: refused_efforts(template),
+            channels: Some(channels),
+        });
+    }
     let (start, end) = tags(template)?;
     let tag = without_space(&start).to_owned();
     // The end of the prompt, from the opening tag on.
@@ -53,6 +67,7 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ThinkingFormat> {
         on_by_default: ChatOptions::default().enable_thinking,
         effort: reads_effort(template),
         refused_efforts: refused_efforts(template),
+        channels: None,
     })
 }
 

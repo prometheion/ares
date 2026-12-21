@@ -74,10 +74,19 @@ pub(super) const QWEN35: Kind = Kind {
     name: "a qwen35 model",
     mtp: Ok(MtpFiles {
         is_block: ares_model::qwen35::is_mtp_file,
-        described: "a file of architecture 'qwen35-mtp', or of 'qwen35' that holds the block alone",
+        described: "an MTP block is a file of architecture 'qwen35-mtp', or of 'qwen35' that holds \
+                    the block alone",
     }),
     no_dflash: None,
     images: true,
+};
+
+/// Muse Glimmer 1.5 30B (`muse-glimmer`), a dense model of attention layers.
+pub(super) const MUSEGLIMMER: Kind = Kind {
+    name: "a muse-glimmer model",
+    mtp: Ok(MtpFiles { is_block: |_| false, described: "a muse-glimmer model has no MTP block" }),
+    no_dflash: None,
+    images: false,
 };
 
 /// A `qwen4exp` file without experts (Q7 of `docs/dev/architecture/pipelines.md`).
@@ -85,8 +94,8 @@ pub(super) const QWEN4_DENSE: Kind = Kind {
     name: "a dense qwen4exp model",
     mtp: Ok(MtpFiles {
         is_block: ares_model::qwen4exp::weights::MtpWeights::is_block_file,
-        described: "a file of architecture 'qwen4exp-mtp', or of 'qwen4exp' that holds the block \
-                    alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
+        described: "an MTP block is a file of architecture 'qwen4exp-mtp', or of 'qwen4exp' that \
+                    holds the block alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
     }),
     no_dflash: Some(
         "a DFlash drafter does not read a residual of several streams on the dense \
@@ -410,7 +419,8 @@ impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
         budget: &Budget,
     ) -> Result<Loaded, LoadError> {
         let (context, pages) = (self.context, self.pages);
-        log_taken(model, &self.held, &self.footprint, self.parallel, pages)?;
+        let kv = self.options.kv.unwrap_or(Options::default().kv);
+        log_taken(model, &self.held, &self.footprint, self.parallel, pages, kv)?;
         match self.near.pages {
             Some(first) => tracing::info!(
                 "context: {context} tokens of sequence state: the recurrent state and the \
@@ -1089,7 +1099,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         let near = plan::buffer_near(&largest, &parts, wanted, chosen, 0);
         let fit = self.pages_that_fit_near(devices, footprint, near);
         let checkpoint: u64 = (0..placement.n_devices())
-            .map(|d| checkpoint_bytes(config, placement, d, self.part.state))
+            .map(|d| checkpoint_bytes(config, placement, d, self.part))
             .sum();
         let far_page: u64 = parts.iter().map(|(kv, _)| kv).sum();
         // The runtime gives K and V what the limit leaves beside what the engine needs to run
@@ -1496,9 +1506,25 @@ fn log_taken<A: DenseArchitecture>(
     footprint: &[Footprint],
     parallel: u32,
     pages: u32,
+    kv: (CacheFormat, CacheFormat),
 ) -> Result<(), LoadError> {
     for ((h, report), f) in held.iter().zip(model.reports()).zip(footprint) {
         let state = report.state_bytes_per_slot * u64::from(parallel);
+        let rings = report.ring_bytes_per_slot * u64::from(parallel);
+        let state_line = if rings > 0 {
+            format!(
+                "state {} ({} per sequence, of which sliding-window rings {}),",
+                Bytes(state),
+                Bytes(report.state_bytes_per_slot),
+                Bytes(rings),
+            )
+        } else {
+            format!(
+                "recurrent state {} ({} per sequence),",
+                Bytes(state),
+                Bytes(report.state_bytes_per_slot),
+            )
+        };
         let kv_bytes = report.page_bytes * u64::from(pages);
         let draft = report.mtp.as_ref().map_or(0, |d| d.carry + d.scratch + d.records);
         let exact = report.exact_bytes + report.mtp.as_ref().map_or(0, |d| d.exact);
@@ -1520,9 +1546,9 @@ fn log_taken<A: DenseArchitecture>(
             kv_bytes = kv_bytes,
             taken_bytes = taken,
             free_bytes = free,
-            "device {} ({}): weights {} in {:.1} s{}{}, recurrent state {} ({} per sequence), K \
-             and V {} ({} per 1000 tokens), exact K/V entries {}, step scratch {}, inputs kept \
-             for draft windows {}, MTP block buffers {}, everything else {}; taken {}, free {}",
+            "device {} ({}): weights {} in {:.1} s{}{}, {} K and V {} ({} per 1000 tokens), \
+             exact K/V entries {}, step scratch {}, inputs kept for draft windows {}, MTP block \
+             buffers {}, everything else {}; taken {}, free {}",
             h.device.ordinal(),
             report.device,
             Bytes(report.weight_bytes),
@@ -1533,8 +1559,7 @@ fn log_taken<A: DenseArchitecture>(
                 .map(|d| format!(" (of which the MTP block {})", Bytes(d.weights)))
                 .unwrap_or_default(),
             embedding_note(&report.embedding),
-            Bytes(state),
-            Bytes(report.state_bytes_per_slot),
+            state_line,
             Bytes(kv_bytes),
             Bytes(report.page_bytes * 1000 / u64::from(CELLS_PER_PAGE)),
             Bytes(exact),
@@ -1575,6 +1600,22 @@ fn log_taken<A: DenseArchitecture>(
         if let Opened::Vulkan(device, _) = &h.device {
             super::placement::check_placement(device);
         }
+        if report.sliding_layers > 0 {
+            tracing::info!(
+                "device {}: {}",
+                h.device.ordinal(),
+                rings_line(&Rings {
+                    sliding_layers: report.sliding_layers,
+                    ringed_layers: report.ringed_layers,
+                    ring_pages: report.ring_pages,
+                    ring_bytes_per_sequence: report.ring_bytes_per_slot,
+                    parallel,
+                    kv,
+                    kv_bytes,
+                    pages,
+                })
+            );
+        }
         let layouts = &report.layouts;
         tracing::info!(
             "device {}: {}",
@@ -1595,6 +1636,55 @@ fn log_taken<A: DenseArchitecture>(
         }
     }
     Ok(())
+}
+
+/// What the load log says of the sliding-window rings of a device.
+struct Rings {
+    sliding_layers: usize,
+    ringed_layers: usize,
+    ring_pages: u32,
+    ring_bytes_per_sequence: u64,
+    parallel: u32,
+    kv: (CacheFormat, CacheFormat),
+    /// The K and V pages of every attention layer of the device, sliding or not.
+    kv_bytes: u64,
+    pages: u32,
+}
+
+/// The line of the load log about the sliding-window rings: what they take, or why they are off
+/// and what the sliding layers keep instead.
+fn rings_line(r: &Rings) -> String {
+    if r.ringed_layers > 0 {
+        return format!(
+            "{} of {} sliding-window layers keep their K and V in {}-page per-sequence rings \
+             ({} per sequence, {} for {} sequences)",
+            r.ringed_layers,
+            r.sliding_layers,
+            r.ring_pages,
+            Bytes(r.ring_bytes_per_sequence),
+            Bytes(r.ring_bytes_per_sequence * u64::from(r.parallel)),
+            r.parallel,
+        );
+    }
+    let instead = format!(
+        "the {} sliding layers keep full-context pages instead (the K and V of all layers take \
+         {} in all, up to {} pages)",
+        r.sliding_layers,
+        Bytes(r.kv_bytes),
+        r.pages,
+    );
+    if r.kv.0.has_mean() || r.kv.1.has_mean() {
+        format!(
+            "sliding-window rings are off with K and V as {:?}/{:?}: a format with a tile mean \
+             keeps exact entries, which a ring does not hold; {instead}, and while the newest \
+             tiles are exact a prompt row past its window becomes a sparse item of its own",
+            r.kv.0, r.kv.1,
+        )
+    } else {
+        format!(
+            "sliding-window rings are off: the context is no larger than a ring would be; {instead}"
+        )
+    }
 }
 
 /// Where the token embedding of a device lies, for the report at start.
@@ -1623,6 +1713,45 @@ fn embedding_note(e: &EmbeddingReport) -> String {
 mod tests {
     use super::super::devices::Elsewhere;
     use super::*;
+
+    fn rings(ringed: usize, kv: (CacheFormat, CacheFormat)) -> Rings {
+        Rings {
+            sliding_layers: 39,
+            ringed_layers: ringed,
+            ring_pages: 20,
+            ring_bytes_per_sequence: 50 << 20,
+            parallel: 2,
+            kv,
+            kv_bytes: 3 << 30,
+            pages: 1000,
+        }
+    }
+
+    #[test]
+    fn the_ring_line_says_per_sequence_and_for_all_of_them() {
+        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
+        let line = rings_line(&rings(39, q8));
+        assert!(line.contains("39 of 39 sliding-window layers"), "{line}");
+        assert!(line.contains("20-page per-sequence rings"), "{line}");
+        assert!(line.contains("(50.0 MiB per sequence, 100.0 MiB for 2 sequences)"), "{line}");
+    }
+
+    #[test]
+    fn the_ring_line_names_why_the_rings_are_off() {
+        // A format with a tile mean keeps exact entries.
+        let q4 = (CacheFormat::Q4, CacheFormat::Q4);
+        let line = rings_line(&rings(0, q4));
+        assert!(line.contains("rings are off with K and V as Q4/Q4"), "{line}");
+        assert!(line.contains("tile mean"), "{line}");
+        assert!(line.contains("the K and V of all layers take"), "{line}");
+        assert!(line.contains("sparse item of its own"), "{line}");
+        // A format without one, where the context is no larger than a ring: not the format.
+        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
+        let line = rings_line(&rings(0, q8));
+        assert!(line.contains("the context is no larger than a ring would be"), "{line}");
+        assert!(!line.contains("tile mean") && !line.contains("sparse item"), "{line}");
+        assert!(line.contains("the 39 sliding layers keep full-context pages"), "{line}");
+    }
 
     fn device(others: Option<Elsewhere>) -> DeviceFacts {
         DeviceFacts {
@@ -1781,7 +1910,7 @@ mod tests {
         // the runtime gives K and V what the limit leaves beside it): 12 pages of a sequence
         // (one may be partly used), 1536 tokens, fewer than the least a model is served with
         // (its whole context of 4096) unless named.
-        let checkpoint = checkpoint_bytes(&config, &placement, 0, part.state);
+        let checkpoint = checkpoint_bytes(&config, &placement, 0, &part);
         let table = plan.estimate.pinned_table(&placement, &part);
         assert!(table > f.per_page_kv, "the table lies in page-locked RAM: {table}");
         let run = plan::RUN_RAM + checkpoint * u64::from(ares_runtime::FLOOR_PLACES) + table;

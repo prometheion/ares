@@ -164,6 +164,21 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
     ) -> Result<()>;
 
+    /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)` when
+    /// `cap > 0`, in place.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::scale_softcap_f32`.
+    unsafe fn scale_softcap_f32(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        n: u32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<()>;
+
     /// The bytes of the int8 form of `n_batch` rows of `n_in` activations
     /// (`ares_quant::act::Layout`, the f32 copy included, on both backends).
     fn quantized_activation_bytes(n_in: u32, n_batch: u32) -> u64;

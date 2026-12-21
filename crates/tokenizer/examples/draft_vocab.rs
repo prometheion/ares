@@ -1001,26 +1001,44 @@ mod tests {
     fn the_ready_files_fit_their_tokenizer() {
         let files = ready_files();
         assert!(!files.is_empty(), "no ready files");
-        let model = std::env::var_os("ARES_TEST_QWEN38_27B")
-            .map(|path| Model::open(&path.to_string_lossy()).unwrap());
+        let model = |prefix: &str| -> Option<Model> {
+            let variable = match prefix {
+                "qwen35" => "ARES_TEST_QWEN38_27B",
+                "inkling2" => "ARES_TEST_MUSE",
+                other => panic!("ready files of an unknown tokenizer: {other}"),
+            };
+            std::env::var_os(variable).map(|path| Model::open(&path.to_string_lossy()).unwrap())
+        };
         for file in files {
             let name = file.display().to_string();
+            let prefix = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split('-').next())
+                .expect("a ready file name");
             let list = read_list(&name).unwrap();
             assert!(list.ids.windows(2).all(|w| w[0] < w[1]), "{name}: not ascending");
-            assert!(list.ids.last().is_some_and(|&id| id < 248_320), "{name}");
             let text = std::fs::read_to_string(&file).unwrap();
             assert!(text.starts_with(FIRST_LINE), "{name}");
             for key in ["# tokenizer:", "# made:", "# part:", "# coverage:", "# ids:"] {
                 assert!(text.contains(key), "{name}: no '{key}' line");
             }
-            let Some(model) = &model else { continue };
+            let tokens: u32 = list
+                .tokenizer
+                .as_deref()
+                .and_then(|line| line.split(", ").nth(1))
+                .and_then(|count| count.strip_suffix(" tokens"))
+                .and_then(|count| count.parse().ok())
+                .unwrap_or_else(|| panic!("{name}: no number of tokens in the header"));
+            assert!(list.ids.last().is_some_and(|&id| id < tokens), "{name}");
+            let Some(model) = model(prefix) else {
+                eprintln!("the tokenizer of {name} not compared: its model variable is not set");
+                continue;
+            };
             assert_eq!(list.tokenizer.as_ref(), Some(&model.description), "{name}");
             for kept in kept_tokens(&model.tokenizer) {
                 assert!(list.ids.binary_search(&kept.id).is_ok(), "{name}: lacks {kept:?}");
             }
-        }
-        if model.is_none() {
-            eprintln!("the tokenizer not compared: set ARES_TEST_QWEN38_27B=<model.gguf>");
         }
     }
 }

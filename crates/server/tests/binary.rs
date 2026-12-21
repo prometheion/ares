@@ -115,7 +115,7 @@ fn help_json_gives_every_option_as_data() {
         .iter()
         .map(|name| name.as_str().unwrap())
         .collect();
-    assert_eq!(architectures, ["qwen35", "qwen4exp"]);
+    assert_eq!(architectures, ["qwen35", "qwen4exp", "muse-glimmer"]);
     assert_eq!(
         architectures,
         ares_server::load::architectures().collect::<Vec<_>>(),

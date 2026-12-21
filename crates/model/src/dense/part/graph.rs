@@ -27,7 +27,7 @@ pub(super) enum Half {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Readers<'b> {
     pub(super) weight: DevicePtr,
-    mats: [&'b Mat; 5],
+    mats: [&'b Mat; 6],
     count: usize,
 }
 
@@ -58,25 +58,33 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         match half {
             Half::Mixer => match &block.mixer {
                 MixerW::Recurrent(r) => {
-                    let mats = [&r.qkv, &r.z, &r.beta, &r.alpha, &r.alpha];
+                    let mats = [&r.qkv, &r.z, &r.beta, &r.alpha, &r.alpha, &r.alpha];
                     Some(self.readers_of(block.attn_norm, mats, 4))
                 }
-                // The indexer's two projections read the normed input too.
-                MixerW::Attention(a) => Some(match &a.indexer {
-                    Some(ix) => {
-                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k], 5)
+                // The indexer's two projections and a separate gate read the normed input too.
+                MixerW::Attention(a) => Some(match (&a.indexer, &a.gate) {
+                    (Some(ix), Some(gate)) => {
+                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k, gate], 6)
                     }
-                    None => self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &a.v, &a.v], 3),
+                    (Some(ix), None) => {
+                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k, &ix.k], 5)
+                    }
+                    (None, Some(gate)) => {
+                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, gate, &a.q, &a.q], 4)
+                    }
+                    (None, None) => {
+                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &a.v, &a.v, &a.v], 3)
+                    }
                 }),
                 MixerW::Empty => None,
             },
             Half::Ffn => block.ffn.as_ref().map(|f| {
-                self.readers_of(block.post_norm, [&f.gate, &f.up, &f.up, &f.up, &f.up], 2)
+                self.readers_of(block.post_norm, [&f.gate, &f.up, &f.up, &f.up, &f.up, &f.up], 2)
             }),
         }
     }
 
-    fn readers_of<'b>(&self, norm: u64, mats: [&'b Mat; 5], count: usize) -> Readers<'b> {
+    fn readers_of<'b>(&self, norm: u64, mats: [&'b Mat; 6], count: usize) -> Readers<'b> {
         Readers { weight: self.w.at(norm), mats, count }
     }
 

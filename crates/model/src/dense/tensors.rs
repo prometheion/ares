@@ -48,6 +48,10 @@ pub struct LayerTensors<'g> {
     pub mixer_norm: Vec<f32>,
     /// The weight of the norm in front of the feed-forward part; empty behind a stream mixer.
     pub ffn_norm: Vec<f32>,
+    /// The weight of the norm after the mixer (`None`: none).
+    pub post_mixer_norm: Option<Vec<f32>>,
+    /// The weight of the norm after the feed-forward part (`None`: none).
+    pub post_ffn_norm: Option<Vec<f32>>,
     /// The mixer: a recurrent block or attention.
     pub mixer: MixerTensors<'g>,
     /// The feed-forward part.
@@ -121,6 +125,9 @@ pub struct AttentionTensors<'g> {
     /// The query and the output gate, `n_embd` to `n_head * head_dim * 2`: per head its query,
     /// then its gate.
     pub q: Matrix<'g>,
+    /// A separate output gate, `n_embd` to `n_head * head_dim`, for an architecture that
+    /// projects the gate from the same normed input on its own (`None`: the gate is in `q`).
+    pub gate: Option<Matrix<'g>>,
     /// The keys, `n_embd` to `n_head_kv * head_dim`.
     pub k: Matrix<'g>,
     /// The values, `n_embd` to `n_head_kv * head_dim`.

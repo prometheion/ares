@@ -218,6 +218,7 @@ fn qwen_format() -> ThinkingFormat {
         on_by_default: true,
         effort: true,
         refused_efforts: Vec::new(),
+        channels: None,
     }
 }
 

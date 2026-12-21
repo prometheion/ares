@@ -425,6 +425,28 @@ from the record's segments.
   inside it, so a draft window has at most `min(newest, 128)` rows (32 with `q7`, 64 with `q6`,
   128 with `q5` and `q4`); the device part refuses a longer one.
 
+### Sliding-window rings
+
+A sliding-window layer whose K/V formats have no tile mean (and whose attention has no indexer)
+keeps its newest `window` cells in a per-sequence ring outside the engine's pages. The ring has
+`ceil(window / 128) + ceil(max_rows / 128)` pages: the window's tiles and the tiles a full step
+can span. A step writes the cells of all its rows before any row reads, and its first row reads
+back to `window - 1` cells before itself, so the step's live span is `window + max_rows - 1`
+cells; the cell of position `p` is `p % (128 * pages)`, and that many cells hold the span. A
+step that starts one cell past a tile boundary touches one tile more than it has pages, and
+its first and last tiles share a page but not a cell (a ring layer's formats have no tile
+mean, so a page holds nothing but its cells). Each slot's static page table maps logical tile `t` to
+`slot * ring_pages + t % ring_pages`; the ring group keeps no conductor entries and its table
+is fixed for the life of the part. Ring bytes count as per-sequence state, are written to a
+checkpoint and restored with it (`Part::ring_bytes_per_slot`, `checkpoint_bytes`), and replay
+rows write the ring (their append passes no replay exclusion) so a resumed prefix rebuilds it.
+Draft rows that are rejected need no rollback: the next window overwrites their cells. With
+formats that keep exact entries (`q7` to `q4`) the sliding layers stay in the shared pages and
+the load log says that the rings are off and what they cost; the same happens when the context
+is no larger than the ring. Global layers always use the shared pages and the prompt cache
+stores only those pages ([prompt-cache.md](prompt-cache.md)); a prompt step's sliding rows are
+planned in [kernels.md](kernels.md).
+
 ### Why these formats
 
 Chosen on synthetic rows, then measured on the K and V of Qwen3.5-0.8B and Qwen3.8-27B (one

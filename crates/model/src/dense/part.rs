@@ -344,7 +344,8 @@ pub struct StepEnv<'a, B: Gpu = Cuda> {
     pub pages: DevicePtr,
     pub exchange: Option<&'a Exchange<'a, B>>,
     /// The rows of the step that are a replay (rows of the whole step): they
-    /// read the cells their sequence has cached already and append none.
+    /// read the cells their sequence has cached already and append none to the
+    /// shared pages; ring layers still write them to rebuild the rings.
     pub replay: &'a [Range<u32>],
 }
 
@@ -398,6 +399,10 @@ struct Group {
     record: u64,
 }
 
+/// Where an attention plan of the step is: its group, whether it is the ring group's
+/// plan, its number of KV heads and its sliding window, with the plan on the device.
+type StepPlan<B> = (usize, bool, u32, Option<u32>, <B as Gpu>::PlanBuffers);
+
 /// How a draft window of the last step ended, for the MTP block to follow it.
 #[derive(Clone, Debug)]
 struct WindowEnd {
@@ -436,6 +441,9 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     // Model sizes.
     d: u32,
     eps: f32,
+    post_norm_eps: f32,
+    logit_scale: f32,
+    logit_softcap: Option<f32>,
     /// How the gated norm of a recurrent block gates its output ([`super::Recurrent::gate`]).
     gate: OutputGate,
     rope: RopeParams,
@@ -469,12 +477,19 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// The page tables as the conductor wrote them: the entries of the pool's
     /// pages.
     page_tab: Vec<u32>,
-    /// The K/V group of the model's attention blocks: their exact pool and
+    /// The K/V group of the full-context attention blocks: their exact pool and
     /// table, and the rules of their rows.
     kv: kv::Group<B>,
+    /// The K/V group of the sliding layers kept in per-sequence rings, where there are any.
+    ring_kv: Option<kv::Group<B>>,
+    /// The per-sequence rings of those sliding layers, layer-major, outside the engine's pages.
+    ring_pool: Option<B::DeviceBuffer>,
+    /// The ring pages of one sequence.
+    ring_pages: u32,
     plan_config: B::PlanConfig,
-    /// The attention plans of the step, by group and number of KV heads.
-    plans: Vec<(usize, u32, B::PlanBuffers)>,
+    /// The attention plans of the step, by group, whether of the ring group, number of KV
+    /// heads and sliding window.
+    plans: Vec<StepPlan<B>>,
     /// Where the plans of a step are written on the host and where one copy
     /// on the step's stream puts them on the device.
     plan_host: B::PinnedBuffer,
@@ -565,7 +580,10 @@ pub fn page_parts(c: &Shape, placement: &Placement, index: usize, opts: &Options
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer) && !slice.heads.is_empty()).then(|| {
+            (c.is_attention(layer)
+                && !slice.heads.is_empty()
+                && !c.ringed(layer, opts.kv, opts.max_rows))
+            .then(|| {
                 (
                     geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes(),
                     keys(c.indexer(layer)),
@@ -580,6 +598,26 @@ pub fn page_parts(c: &Shape, placement: &Placement, index: usize, opts: &Options
             )
         }));
     blocks.fold((0, 0), |(kv, k), (a, b)| (kv + a, k + b))
+}
+
+/// The bytes one sequence's ring of the sliding layers takes on device `index`.
+pub(crate) fn ring_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> u64 {
+    let pages = c.ring_pages(opts.kv, opts.max_rows);
+    if pages == 0 {
+        return 0;
+    }
+    placement.devices[index]
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(layer, slice)| {
+            let slice = slice.as_ref()?;
+            (c.ring_layer(layer, opts.kv) && !slice.heads.is_empty()).then(|| {
+                u64::from(pages)
+                    * geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes()
+            })
+        })
+        .sum()
 }
 
 /// The bytes of VRAM a page takes on average on a device under `placement` in a
@@ -618,8 +656,10 @@ pub fn exact_bytes(
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer) && !slice.heads.is_empty())
-                .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
+            (c.is_attention(layer)
+                && !slice.heads.is_empty()
+                && !c.ringed(layer, opts.kv, opts.max_rows))
+            .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
         })
         .collect();
     let draft: Vec<CacheGeometry> = placement
@@ -853,7 +893,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             device,
             ledger,
             &format!("{name} attention blocks"),
-            survey.attention_at.iter().flatten().map(|at| at.kv).collect(),
+            survey.attention_at.iter().flatten().filter(|at| !at.kv.ring).map(|at| at.kv).collect(),
             opts.kv,
             exact_slots,
             pages,
@@ -866,6 +906,38 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             block.is_some_and(|b| b.main_exact || exact_slots > 0) || opts.near_of(pages).is_some(),
             if opts.trees { opts.window_rows } else { 0 },
         )?;
+        // The sliding layers kept in per-sequence rings: their own K/V group and
+        // table, outside the engine's full-context pages.
+        let ring_layers: Vec<kv::Layer> =
+            survey.attention_at.iter().flatten().filter(|at| at.kv.ring).map(|at| at.kv).collect();
+        let ring_pages = survey.ring_pages;
+        let ring_kv = if ring_layers.is_empty() {
+            None
+        } else {
+            let mut group = kv::Group::new(
+                device,
+                ledger,
+                &format!("{name} sliding-window layers"),
+                ring_layers,
+                opts.kv,
+                0,
+                0,
+                max_slots,
+                table_stride,
+                true,
+                // The rows of a draft tree have no commit into a ring: a model with rings
+                // verifies chains (`DenseArchitecture::DRAFT_TREES`).
+                0,
+            )?;
+            group.init_ring_table(max_slots, ring_pages)?;
+            Some(group)
+        };
+        let ring_pool = if survey.ring_pool > 0 {
+            ledger.reserve(format!("{name} sliding-window rings"), survey.ring_pool)?;
+            Some(B::DeviceBuffer::new(device, survey.ring_pool)?)
+        } else {
+            None
+        };
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
         let mtp_sizes =
@@ -1014,6 +1086,16 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // A draft block of the model's kind carries its indexer's keys in its own slots.
             checkpoint.extents.extend(m.block().map(|b| b.state.extent()));
         }
+        if let Some(pool) = &ring_pool {
+            for at in survey.attention_at.iter().flatten().filter(|at| at.kv.ring) {
+                let bytes = u64::from(ring_pages) * at.kv.geo.converted_entry_bytes();
+                checkpoint.extents.push(Extent {
+                    base: pool.ptr().offset(at.kv.pool),
+                    stride: bytes,
+                    bytes,
+                });
+            }
+        }
         let places =
             Places::new(device, ram, checkpoint.bytes(), checkpoints, opts.profile.is_some())?;
         let rope = &c.attention.rope;
@@ -1036,11 +1118,15 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             rotary: Vec::new(),
             d: d as u32,
             eps: c.rms_eps,
+            post_norm_eps: c.post_norm_eps,
+            logit_scale: c.logit_scale.unwrap_or(1.0),
+            logit_softcap: c.logit_softcap,
             gate: c.recurrent.gate,
             rope: RopeParams {
                 dim: rope.dim as u32,
                 freq_base: rope.freq_base,
                 sections: rope.sections.map(|s| s as u32),
+                normal: rope.normal,
             },
             attn_head_dim: c.attention.head_dim as u32,
             scratch,
@@ -1059,6 +1145,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             max_slots,
             page_tab: vec![0; max_slots as usize * table_stride as usize],
             kv,
+            ring_kv,
+            ring_pool,
+            ring_pages,
             plan_config,
             plans: Vec::new(),
             plan_host: B::PinnedBuffer::new(device, plan_bytes as usize)?,
@@ -1119,9 +1208,37 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.streams.as_ref().map_or_else(Vec::new, |s| s.kernels.read_choices())
     }
 
-    /// Bytes of recurrent state per sequence on this device.
+    /// The pages of one sequence's sliding-window ring.
+    pub fn ring_pages(&self) -> u32 {
+        self.ring_pages
+    }
+
+    /// Bytes of the sliding-window rings per sequence on this device.
+    pub fn ring_bytes_per_slot(&self) -> u64 {
+        self.ring_pool.as_ref().map_or(0, |_| {
+            self.attention_at
+                .iter()
+                .flatten()
+                .filter(|at| at.kv.ring)
+                .map(|at| u64::from(self.ring_pages) * at.kv.geo.converted_entry_bytes())
+                .sum()
+        })
+    }
+
+    /// Bytes of state per sequence on this device: the recurrent state, and the
+    /// sliding-window rings where the model keeps any.
     pub fn state_bytes_per_slot(&self) -> u64 {
-        self.state.slot_bytes()
+        self.state.slot_bytes() + self.ring_bytes_per_slot()
+    }
+
+    /// Attention layers of this device with a sliding window.
+    pub fn sliding_layers(&self) -> usize {
+        self.attention_at.iter().flatten().filter(|at| at.kv.window.is_some()).count()
+    }
+
+    /// Attention layers of this device whose sliding window keeps K and V in a ring.
+    pub fn ringed_layers(&self) -> usize {
+        self.attention_at.iter().flatten().filter(|at| at.kv.ring).count()
     }
 
     /// Bytes of scratch for a step of the most rows.
@@ -1297,6 +1414,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// plans go one behind the other into the room, a ring.
     pub(super) fn plan_step(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.plans.clear();
+        if !A::DRAFT_TREES && env.trees.iter().any(|&tree| tree) {
+            return Err(invalid(format!(
+                "a draft tree in a {} model, which verifies chains only",
+                A::NAME
+            )));
+        }
         if let Some(index) = &mut self.indexer {
             index.listed.clear();
             index.put_keys(env.stream, env.segments, &self.page_tab)?;
@@ -1319,7 +1442,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.plan_lists(env.stream, g, group, last, &mut planned)?;
                 continue;
             }
-            // The K/V group plans the rows: a prompt's together, a generated
+            // The K/V groups plan the rows: a prompt's together, a generated
             // row as the only row of a step.
             let plans = self.kv.plans(
                 self.plan_config,
@@ -1331,7 +1454,22 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.table_stride,
                 self.s.attn_state_bytes,
             )?;
-            for (heads, plan) in plans {
+            let ring_plans = match &self.ring_kv {
+                Some(ring) => ring.plans(
+                    self.plan_config,
+                    group.dims.n_rows,
+                    &group.segments,
+                    env.trees,
+                    env.tree_parents,
+                    &self.page_tab,
+                    self.table_stride,
+                    self.s.attn_state_bytes,
+                )?,
+                None => Vec::new(),
+            };
+            let plans = plans.into_iter().map(|(h, w, p)| (false, h, w, p));
+            let ring_plans = ring_plans.into_iter().map(|(h, w, p)| (true, h, w, p));
+            for (ring, heads, window, plan) in plans.chain(ring_plans) {
                 // The plan goes to the device with the one copy below, which
                 // the stream orders in front of the step's kernels; nothing
                 // is allocated and the host does not wait.
@@ -1350,7 +1488,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 // device's room before any launch of the step reads them, and
                 // the room lives as long as the part.
                 let buffers = unsafe { plan.on_device(self.plan_device.ptr().offset(at)) };
-                self.plans.push((g, heads, buffers));
+                self.plans.push((g, ring, heads, window, buffers));
             }
         }
         if planned > first {
@@ -1435,7 +1573,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // SAFETY: the copy at the end of `begin` puts the plan's bytes at `at` of the device's
         // room before any launch of the step reads them, and the room lives as long as the part.
         let buffers = unsafe { plan.on_device(base) };
-        self.plans.push((g, geo.kv_heads, buffers));
+        self.plans.push((g, false, geo.kv_heads, None, buffers));
         let listed = index::Listed {
             group: g,
             items: base.offset(items),
@@ -1517,6 +1655,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // At least page 0 is near: the tables name it everywhere until a driver writes them.
         let Some(near) = self.opts.near_of(self.n_pages) else { return Ok(pools) };
         let entries: Vec<u64> = (self.attention_at.iter().flatten())
+            .filter(|at| !at.kv.ring)
             .map(|at| at.kv.geo.converted_entry_bytes())
             .collect();
         if !entries.is_empty() {
@@ -1911,6 +2050,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.d
     }
 
+    /// Whether the parts of this model share each layer across devices.
+    pub(crate) fn is_tensor_split(&self) -> bool {
+        self.split == Split::Tensor
+    }
+
     /// The rotary positions of the next step's rows, a set of four per row, or
     /// none when every row is at its cell (`(p, p, p, 0)` for cell `p`).
     pub fn set_rotary(&mut self, rotary: Vec<[i32; 4]>) {
@@ -1975,6 +2119,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.lora_embed(stream, env.step, x, dims.n_rows)?;
                 rows::splice(stream, x, self.d, &std::mem::take(&mut self.spliced))?;
             }
+            A::embedding_input(self, env, x)?;
             if self.streams.is_some() {
                 self.embed_into_streams(env)?;
             }
@@ -2053,6 +2198,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         }
         self.mark(stream, Phase::Weights)?;
+        A::transform_logits(self, env, logits, dims.n_out, head.n_out)?;
         Ok(Some(Logits { ptr: logits, stride: head.n_out, first_token: head.first_token }))
     }
 
@@ -2134,6 +2280,28 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The arena of recurrent state.
     pub fn state(&self) -> &B::DeviceBuffer {
         self.state.buffer()
+    }
+
+    /// The bytes of `slot`'s state on the device: its arena slot followed by its
+    /// sliding-window rings, layer by layer.
+    pub fn read_slot_state(&self, slot: u32) -> Result<Vec<u8>, ModelError> {
+        self.state.check(slot)?;
+        let slot_bytes = self.state.slot_bytes();
+        let mut out = Vec::with_capacity(self.state_bytes_per_slot() as usize);
+        if slot_bytes > 0 {
+            let mut arena = vec![0u8; slot_bytes as usize];
+            self.state.buffer().read(u64::from(slot) * slot_bytes, &mut arena)?;
+            out.extend_from_slice(&arena);
+        }
+        if let Some(pool) = &self.ring_pool {
+            for at in self.attention_at.iter().flatten().filter(|at| at.kv.ring) {
+                let bytes = u64::from(self.ring_pages) * at.kv.geo.converted_entry_bytes();
+                let mut layer = vec![0u8; bytes as usize];
+                pool.read(at.kv.pool + u64::from(slot) * bytes, &mut layer)?;
+                out.extend_from_slice(&layer);
+            }
+        }
+        Ok(out)
     }
 
     /// Where attention block `i` keeps tile `tile` of the sequence in `slot`,

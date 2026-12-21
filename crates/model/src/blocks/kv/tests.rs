@@ -173,7 +173,7 @@ impl<'a> Rig<'a> {
         let policy = KvPolicy::new(k, v);
         let stride = 24;
         let mut ledger = Ledger::new("test", 1 << 34);
-        let layers = vec![Layer { geo, pool: 0, exact: 0 }];
+        let layers = vec![Layer { geo, pool: 0, exact: 0, window: None, ring: false }];
         let formats = (geo.k, geo.v);
         let group = Group::new(
             device,
@@ -706,6 +706,51 @@ fn the_table_of_a_new_group_is_zero_on_the_device_whatever_the_memory_held() {
             "{}: the table starts as its mirror does",
             device.info().name
         );
+    }
+}
+
+/// A group with a table of its own and no exact slots (the dense main group once K and V
+/// lie partly in host memory, at the default Q8 or at F16) has no other writer for that
+/// table than `prepare`: without a step's entries the append kernel writes into page 0 of
+/// nothing.
+#[test]
+fn a_group_with_a_table_of_its_own_and_no_exact_slots_writes_its_table() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        for (k, v) in [(KvFormat::Q8, KvFormat::Q8), (KvFormat::F16, KvFormat::F16)] {
+            let label = format!("{k}/{v} on {}", device.info().name);
+            let mut rig = Rig::new(device, k, v, 128, 0, 16, 2);
+            assert_eq!(rig.pages.slots().0, 0, "{label}: no exact slots");
+            let mut seq = rig.seq(1);
+            let grown = seq.cells.append(&mut rig.pool, 300).unwrap();
+            assert_eq!(grown.first_cell, 0);
+            rig.tabulate(&seq, 0);
+            let reach = Reach { slot: 1, pos0: 0, rows: 300, writes: true, settles: true };
+            rig.pages
+                .prepare(
+                    Some(&rig.kernels),
+                    &rig.stream,
+                    &[reach],
+                    &rig.page_tab,
+                    DevicePtr::NULL,
+                    rig.converted.ptr(),
+                    rig.status.ptr(),
+                    false,
+                )
+                .unwrap();
+            rig.stream.synchronize().unwrap();
+            let table = download(rig.pages.own_table().expect("a table of its own"));
+            let at = (seq.slot * rig.stride) as usize;
+            for tile in 0..300usize.div_ceil(TILE) {
+                let word = u32::from_le_bytes(
+                    table[(at + tile) * 4..(at + tile) * 4 + 4].try_into().unwrap(),
+                );
+                assert_eq!(word, rig.page_tab[at + tile], "{label}: tile {tile} of the table");
+                assert_ne!(word & PAGE_ENTRY, 0, "{label}: tile {tile} names a converted page");
+                assert_eq!(word, rig.entry(&seq, tile), "{label}: the mirror follows the table");
+            }
+            rig.end(seq);
+        }
     }
 }
 

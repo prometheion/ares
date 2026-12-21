@@ -1,0 +1,128 @@
+# Muse Glimmer 1.5 30B: sliding-window prompt tiles, memory and the prompt kernel
+
+Measurements of the `muse-glimmer` branch on 2026-12-19, on the development cards (RTX 4070
+and RTX 3060, CUDA 13.5, `sm_86`/`sm_89`), against `8b770254`, the commit before the
+sliding-window prompt tiles (`b1d142c5`). The Qwen3.5 prompt A/B and the long Muse prompts
+were run in alternating order, A B A B, on the same machine; the one-minute loads at the
+starts are noted for each set because other agents were compiling on the machine.
+
+## Prompt kernel template: `ptxas -v` spill counts
+
+`attention.cu` built with `nvcc -fatbin -O3 -std=c++17 --no-exceptions -Xptxas -v -gencode
+arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89`; both `sm_86` and `sm_89`
+gave the same numbers. Main is `8b770254`, the commit before the sliding-window prompt tiles;
+the middle column is `ce1b22cc`, which had the sliding mask in every prompt kernel; the first
+is the branch at head `b85c4346`, with the mask as a template parameter.
+
+| Kernel | After: registers, spill stores / loads | `ce1b22cc`: registers, spill stores / loads | Main: registers, spill stores / loads |
+| --- | --- | --- | --- |
+| `ares_attn_d128_p128` (Muse, plain) | 213, 0 / 0 | 216, 0 / 0 | 213, 0 / 0 |
+| `ares_attn_d128_p128i` (Muse, integer scores) | 229, 0 / 0 | 231, 0 / 0 | 229, 0 / 0 |
+| `ares_attn_d128_p128s` (Muse, sliding) | 216, 0 / 0 | n/a | n/a |
+| `ares_attn_d128_p128is` (Muse, sliding integer) | 231, 0 / 0 | n/a | n/a |
+| `ares_attn_d256_p128` (qwen35, plain) | 255, 4 / 8 | 255, 16 / 20 | 255, 4 / 8 |
+| `ares_attn_d256_p128i` (qwen35, integer scores) | 255, 8 / 16 | 255, 16 / 32 | 255, 8 / 16 |
+| `ares_attn_d256_p128s` (sliding) | 255, 16 / 20 | n/a | n/a |
+| `ares_attn_d256_p128is` (sliding integer) | 255, 16 / 32 | n/a | n/a |
+
+The non-sliding prompt kernels, the ones every other model runs, have the registers and spills
+they have on main: the template removes what `ce1b22cc` added (three registers at head size 128,
+12 spill stores and 12 loads at head size 256) and no more. The sliding variants are new.
+At Muse Glimmer's head size 128 no prompt kernel spills.
+
+## Qwen3.5 prompt A/B (nothing slower)
+
+Qwen3.5 0.8B `Q4_K_M` on device 0, `--context 32768`, raw `/v1/completions` of 10017 to
+10018 fresh tokens (different first words, `cached 0`), `max_tokens: 1`, three requests a
+run; `ares-base-8b` (`8b770254`) against `ares-current`, alternating rounds, loads 14.8 to
+18.4 at the starts:
+
+| Build | Round 1, tok/s | Round 2, tok/s | Round 3, tok/s | Median of nine |
+| --- | --- | --- | --- | ---: |
+| `8b770254` | 28591.7, 28205.1, 28276.6 | 27215.8, 26824.5, 26893.6 | 28691.4, 28161.2, 28295.9 | 28276.6 |
+| branch | 28623.2, 28196.3, 28184.1 | 27190.9, 26772.1, 26919.5 | 28614.2, 28150.9, 28321.4 | 28196.3 |
+
+The medians differ by 0.3 %, inside the spread between rounds (26772 to 28691 tok/s).
+
+## Sliding-window prompt tiles: Muse Glimmer
+
+`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` on the two cards, `--split tensor --context 65536`,
+`--parallel 1`, raw `/v1/completions`, greedy 16 tokens. Fresh prompts with different first
+words (`cached 0`), 4019 and 32780 tokens, alternating runs, loads 4.4 to 37.0 at the starts (other
+builds on the machine: the medians compare runs that alternated under the same load, they are no quiet
+absolute speeds):
+
+| Prompt tokens | Build | Round 1, tok/s | Round 2, tok/s | Round 3, tok/s | Median |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4019 | `8b770254` | 1028.6 | 1024.6 | 1028.0 | 1028 |
+| 4019 | branch | 1218.1 | 1214.4 | 1208.0 | 1214 (+18.1 %) |
+| 32780 | `8b770254` | 921.8 | 925.1 | 921.3 | 922 |
+| 32780 | branch | 1130.9 | 1127.1 | 1129.3 | 1129 (+22.5 %) |
+
+A short prompt step after a cached 2046-token prefix: the same request is extended by 52 or
+57 tokens past the 2048-cell window (the step starts at cell 2046), loads 8.4 to 11.7 at
+the starts, two alternating rounds:
+
+| Step rows | `8b770254`, ms (steps) | branch, ms (steps) |
+| ---: | --- | --- |
+| 52 | 185.9, 305.5 | 165.1, 172.7 |
+| 57 | 177.7, 309.7 | 166.1, 165.3 |
+
+The sparse per-row plan launches about 104 attention items a layer; the sliding tiles
+launch 28 to 42 with the shared prompt budget.
+
+The attention layer alone, with `crates/cuda/examples/sliding_bench.rs` (Muse geometry:
+head size 128, 2 KV heads, 16 query heads a KV head, window 2048, Q8 K and V, events over 200
+launches after a 350 ms warm-up), rows starting at cell 2048: `Planner::sliding` against
+`Planner::sparse` per row, and `Planner::sparse_alone` per row, which is how decode rows and
+the rows of a draft window are planned (the pieces and the kernel of the row alone, so that
+the bits do not depend on what else the step holds). The layer pools are as many as make the
+launches of a run pass twice the card's L2 (58 pools of 1.26 MiB on the RTX 4070's 36 MiB, 8
+on the RTX 3060, whose L2 the driver reports as 2 MiB), so that the reads come from memory on both cards. Release build,
+2026-12-20 at load 20.9, quiet lock shared, one card at a time:
+
+| Rows | Card | Sliding: items, us a layer | Sparse: items, us a layer | Sparse alone: items, us a layer | 39 sliding layers: sliding / sparse / alone, ms |
+| ---: | --- | --- | --- | --- | --- |
+| 16 | RTX 4070 | 44, 43.6 | 128, 127.0 | 256, 143.1 | 1.70 / 4.95 / 5.58 |
+| 32 | RTX 4070 | 40, 57.2 | 128, 238.5 | 512, 276.0 | 2.23 / 9.30 / 10.76 |
+| 52 | RTX 4070 | 42, 72.0 | 104, 432.3 | 832, 439.0 | 2.81 / 16.86 / 17.12 |
+| 64 | RTX 4070 | 32, 91.5 | 128, 433.2 | 1024, 534.5 | 3.57 / 16.90 / 20.85 |
+| 16 | RTX 3060 | 28, 86.5 | 64, 317.1 | 256, 333.3 | 3.37 / 12.37 / 13.00 |
+| 32 | RTX 3060 | 24, 115.4 | 64, 608.1 | 512, 632.8 | 4.50 / 23.72 / 24.68 |
+| 52 | RTX 3060 | 28, 144.4 | 104, 815.9 | 832, 1017.2 | 5.63 / 31.82 / 39.67 |
+| 64 | RTX 3060 | 48, 219.6 | 128, 1014.1 | 1024, 1247.9 | 8.57 / 39.55 / 48.67 |
+
+The sliding tile's budget share splits it into 2 to 6 pieces (items per tile and KV head)
+on the two cards, so a short step fills the SMs instead of launching one block per row.
+
+The rows that must be alone cannot take the sliding tiles. A 16-row draft window costs 0.6 ms
+more over the 39 sliding layers than the plain per-row plan on either card (5.58 against 4.95
+ms on the 4070, 13.00 against 12.37 ms on the 3060: 13 % and 5 % of the layers' attention),
+a decode row (`--rows 1`) none (16 items either way, 36.2 us on the 4070 and 49.6 us on the
+3060). What this is worth in a whole DFlash step, and whether the alone budget needs to be
+cheaper on a small card, is for the end-to-end A/B of the next stage (alternating runs of
+`b1d142c5` and the head, Muse UD-IQ2_XXS on the 3060 alone). The first version of the example
+used 8 pools on both cards; they hold 10.6 MiB, which misses the 3060's L2 and not the 4070's
+36 MiB, and the 4070 numbers above are within 3 % of the ones that version gave (32 rows: sliding
+57.0 against 57.2 us, sparse 234.7 against 238.5; 52 rows: 71.8 against 72.0 and 425.3 against
+432.3), so nothing in the speed-up rests on the cache.
+
+## VRAM, load and unload
+
+Muse Glimmer `UD-Q4_K_XL` on the two cards, tensor split, `--parallel 1`, one sequence:
+
+| `--context` | Card | Weights | Sliding rings (per sequence) | K/V pages | Step scratch | Taken | Load, weights / since start | Unload |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 65536 | RTX 4070 | 8.06 GiB | 30.7 MiB | 272.5 MiB | 168.0 MiB | 8.57 GiB | 15.5 / 17.1 s | 296 ms |
+| 65536 | RTX 3060 | 5.84 GiB | 23.7 MiB | 170.3 MiB | 124.1 MiB | 6.20 GiB | 12.2 s upload | |
+| 524288 | RTX 4070 | 8.05 GiB | 30.7 MiB | 2.13 GiB | 168.0 MiB | 10.41 GiB | 17.9 / 21.8 s | 422 ms |
+| 524288 | RTX 3060 | 5.85 GiB | 23.7 MiB | 1.33 GiB | 124.1 MiB | 7.38 GiB | 14.1 s upload | |
+
+The rings are fixed per sequence (21 pages, 54.4 MiB together at `max_rows` 512 when these
+rows were measured; the guard tile they had is gone, so they are 20 pages and 51.8 MiB now, and
+the rows' rings 29.2 and 22.6 MiB); only the
+13 global layers' pages grow with context (4.2 MiB per 1000 tokens on the 4070, 2.6 on the
+3060). At 524288 cells the cards have 1.10 and 4.20 GiB free; at 1M context the 4070's
+K/V pages would double to 4.26 GiB and no longer fit the 12 GiB card beside its weights.
+The weights upload runs on both cards in parallel; a first load from the page cache took
+15.5 to 17.9 s, a stop and release 296 to 422 ms.

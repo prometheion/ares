@@ -83,8 +83,15 @@ pub struct PartReport {
     pub weight_bytes: u64,
     /// How long the upload of the weights took.
     pub upload: Duration,
-    /// Recurrent state per sequence.
+    /// State per sequence: the recurrent state and any sliding-window rings.
     pub state_bytes_per_slot: u64,
+    /// The part of [`PartReport::state_bytes_per_slot`] in sliding-window rings.
+    pub ring_bytes_per_slot: u64,
+    /// Attention layers with a sliding window on this device, those of them in a ring, and
+    /// the pages of one sequence's ring.
+    pub sliding_layers: usize,
+    pub ringed_layers: usize,
+    pub ring_pages: u32,
     /// One checkpoint of this device's share: the recurrent state of a
     /// sequence and, where the MTP block is, its carry row.
     pub checkpoint_bytes: u64,
@@ -197,6 +204,9 @@ impl<A: DenseArchitecture> Dense<A> {
         mut options: Options,
         context: u32,
     ) -> Result<Self, OpenError> {
+        // The trees the model's drafters offer (`DenseArchitecture::DRAFT_TREES`): a model that
+        // verifies chains only keeps no tree memory.
+        options.trees = options.trees && A::DRAFT_TREES;
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
         let (config, shape, placement, pinned) = {
@@ -643,6 +653,10 @@ impl<A: DenseArchitecture> Dense<A> {
             weight_bytes: part.weight_bytes(),
             upload: part.upload_time(),
             state_bytes_per_slot: part.state_bytes_per_slot(),
+            ring_bytes_per_slot: part.ring_bytes_per_slot(),
+            sliding_layers: part.sliding_layers(),
+            ringed_layers: part.ringed_layers(),
+            ring_pages: part.ring_pages(),
             checkpoint_bytes: part.checkpoint_bytes(),
             scratch_bytes: part.scratch_bytes(),
             kept_bytes: part.kept_bytes(),

@@ -1,6 +1,6 @@
 # Models
 
-Ares runs two model architectures from GGUF files. A model's id is one of:
+Ares runs three model architectures from GGUF files. A model's id is one of:
 - its file name without `.gguf`;
 - the name of a [model by name](#models-by-name);
 - the section name in a preset file.
@@ -11,13 +11,23 @@ Ares runs two model architectures from GGUF files. A model's id is one of:
 | --- | --- | --- |
 | `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
+| `muse-glimmer` | Muse Glimmer 1.5 30B (text; its image tower is not built yet) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring and global layers in the shared pages; a tensor split is supported |
 
-Any other architecture is refused at load ("this build runs qwen35, qwen4exp"), and so is a
+Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer"), and so is a
 file that names none. A split model loads from any of its parts.
+
+Muse Glimmer's chat template is rendered without its `Current date` line: Ares keeps
+`strftime_now` undefined, so the template's `if strftime_now is defined` branch is skipped
+(llama.cpp and Hugging Face include that line). Its GGUF asks for a beginning-of-text token
+(200000) and the tokenizer adds exactly one, dropping the duplicate when the template writes
+`bos_token` itself. llama.cpp's `inkling2` pre-tokenizer sets `special_bos_id` to null, though
+a llama.cpp that reads the file's `tokenizer.ggml.bos_token_id` back adds the same BOS; against
+a build that leaves it null, a prompt's first token differs by that BOS. A raw `/completion`
+prompt that starts with the BOS text still gets the added BOS and the text's BOS, two in all.
 
 ## Models by name
 
-Three models can be named instead of a file. Ares fetches them; [options.md](options.md#a-model-by-name)
+Four models can be named instead of a file. Ares fetches them; [options.md](options.md#a-model-by-name)
 says from where and how. `--quant` picks any quant unsloth publishes.
 
 | Name | Files of | Quants | Licence of the model |
@@ -25,6 +35,7 @@ says from where and how. `--quant` picks any quant unsloth publishes.
 | `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
 | `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
 | `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 |
+| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 15, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 |
 
 `UD-IQ1_S` of Flash-Next does not load: the gates and ups of its experts are of two types. It is
 refused by name before anything is fetched.
@@ -38,14 +49,14 @@ other programs keep, or with `--vram`.
 
 | Model | Rule |
 | --- | --- |
-| 27B | The largest quant at the first of these rungs that any quant meets: (1) at least 4 bits a weight and room for 131072 tokens of context (half the model's own); (2) at least 4 bits and 65536; (3) any bits and 65536. With `--context`, the quant has to hold that context, at 4 bits if any does. |
+| Dense models (27B, Muse Glimmer 1.5 30B) | The largest quant at the first of these rungs that any quant meets: (1) at least 4 bits a weight and room for 131072 tokens of context; (2) at least 4 bits and 65536; (3) any bits and 65536. With `--context`, the quant has to hold that context, at 4 bits if any does. |
 | Flash-Next, Qwen4 35B-A3B | The largest quant of whose experts VRAM and RAM hold at least 90 %, beside the K and V of the context the load would plan. The hot experts are in that 90 %; the rest are seldom picked. On a spinning drive, all of them. |
 | Every model | Up to the 8-bit quants (`UD-Q8_K_XL` included), never above them (`BF16`, `F16`). No cap by bits below 8. |
 
 <details><summary>The details of the rules</summary>
 
-- **27B.** A quant that holds less context than the last rung asks is not named: it would run
-  with a context on paper only.
+- **Dense models.** A quant that holds less context than the last rung asks is not named: it
+  would run with a context on paper only.
 - **Mixtures.** The planned context follows the RAM, and the tier of experts keeps its floor. RAM
   counts as three quarters of the machine's (or of its control group's limit), or `--ram` if
   that is less. A quant is not named when its planned context is too short or the RAM cannot
@@ -67,6 +78,7 @@ other programs keep, or with `--vram`.
 | 27B | in the file, but not in its five smallest quants (IQ1 and IQ2); for those it is fetched beside them |
 | Flash-Next | in no quant; it is fetched beside them |
 | Qwen4 35B-A3B | in every quant |
+| Muse Glimmer 1.5 30B | no MTP block; its official drafter is DFlash (`--drafters dflash`) |
 
 [What is fetched](#what-is-fetched) names the files.
 
@@ -166,8 +178,15 @@ name is always the one that drafts. A request can turn drafting off for itself w
 `"draft": false`.
 
 `--draft-vocab` limits the tokens a model drafter proposes ([draft-vocab.md](draft-vocab.md) has
-the ready lists and how to make one). `--window` sets the rows of a sequence's window. Both need a
+the ready lists and how to make one). The ready lists exist for the Qwen tokenizer (`qwen35-*`)
+and Muse Glimmer's (`inkling2-*`); on a tensor split a list is also what lets a drafter see tokens
+whose head rows are on the other card. `--window` sets the rows of a sequence's window. Both need a
 model drafter.
+
+A drafter written in Q4 or Q2 has its transformer matrices in Q4_K or Q2_K. A DFlash drafter's
+selector tables and gate and its convolution projections stay higher — at most Q8_0 at both levels
+— because there they decide which drafts are picked; the first load measures the forms and keeps
+the one that pays.
 
 <details><summary>Flash-Next's own MTP files</summary>
 
@@ -193,6 +212,7 @@ model drafter.
 | A mixture that drafts with its block by default, by name or by file | the first load with a setup measures whether the block pays (below) |
 | A dense model file the table does not know that carries a block | drafts by default |
 | A mixture file the table does not know that carries a block | drafts by default; the block is weighed like a named model's |
+| Muse Glimmer 1.5 30B, by name or by file | no MTP block; `--drafters dflash` drafts with its DFlash file |
 | `--drafters mtp` named | drafts; whether it pays is not measured |
 | A file without a block, whose model Ares does not know | `--drafters mtp` is refused |
 | A dense model under a layer split | drafts with the block its file carries, on the split's last card, and with no other; none is fetched |
@@ -228,6 +248,7 @@ as a model by name does ([options.md](options.md#a-model-by-name)).
 | Qwen3.8 27B with a block | `mtp` | the model file | none | 227, 133 MiB of 335 |
 | Qwen3.8 Flash-Next | `mtp` | `unsloth/Qwen3.8-Flash-Next-GGUF`: `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` | 2.60 GiB | 1447, 772 MiB |
 | Qwen4 35B-A3B (every quant carries its block) | `mtp` | the model file; for a file without one, `unsloth/Qwen4-35B-A3B-GGUF` at revision 252c8a4e: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | none (1.87 GiB) | written at the first load |
+| Muse Glimmer 1.5 30B | `dflash` | `unsloth/Muse-Glimmer-1.5-30B-GGUF`: `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1.75 GiB | written at the first load |
 | Qwen3.8 27B | `dflash` | `incoai/Qwen3.8-27B-DFlash2-GGUF`: `Qwen3.8-27B-DFlash2-Q8_0.gguf` | 1.92 GiB | 1033, 602 MiB |
 | Qwen3.8 Flash-Next | `dflash` | `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`: `Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf` | 0.61 GiB | about 320, 187 MiB |
 
@@ -337,8 +358,8 @@ RadixArk states no licence for its drafter, so `--drafters dflash` fetches none 
 ## Images
 
 `--mmproj <FILE>` names the model's projector: the `mmproj` GGUF (architecture `clip`) beside the
-model file. Every model above reads images, a dense Qwen4 too. The projector of another model is
-refused. Without it, a request with an image is refused. Images come as data URLs in all three API styles ([api.md](api.md#images),
+model file. The Qwen models above read images, a dense Qwen4 too; Muse Glimmer's image tower is
+not built yet and its `--mmproj` is refused. The projector of another model is refused. Without it, a request with an image is refused. Images come as data URLs in all three API styles ([api.md](api.md#images),
 [options.md](options.md#images)).
 
 ## What was run

@@ -94,6 +94,26 @@ MODELS = [
         # [2048, 1] where the others and the loader have [2048].
         "shape_quant": "UD-Q8_K_XL",
     },
+    {
+        "name": "muse-glimmer",
+        "title": "Muse Glimmer 1.5 30B",
+        "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        "revision": "1491ead86f7115fd71108463163dbe4382e749d1",
+        "prefix": "Muse-Glimmer-1.5-30B-",
+        "licence": ("Apache-2.0", "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/LICENSE"),
+        # Muse Glimmer has no MTP block.
+        "mtp": None,
+        "mtp_by_default": False,
+        "dflash": (
+            "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+            "1491ead86f7115fd71108463163dbe4382e749d1",
+            "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        ),
+        "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight"],
+        "family_quant": "UD-Q4_K_XL",
+        # Unsloth's NVFP4 file carries separate scale tensors that Ares does not load.
+        "skip_quants": ["NVFP4"],
+    },
 ]
 
 # ggml's types by number, as ares-core names them, and their blocks (values, bytes).
@@ -284,7 +304,7 @@ def model(entry, keep, written):
     for path in sorted(listed):
         base = os.path.basename(path)
         match = re.fullmatch(re.escape(entry["prefix"]) + r"(.+?)(-\d{5}-of-\d{5})?\.gguf", base)
-        if match and not path.startswith("MTP/"):
+        if match and not path.startswith("MTP/") and match.group(1) not in entry.get("skip_quants", []):
             quants.setdefault(match.group(1), []).append(path)
     order = sorted(quants, key=lambda q: sum(listed[p][0] for p in quants[q]))
 
@@ -329,8 +349,11 @@ def model(entry, keep, written):
     if len(family) != len(entry["family"]):
         raise SystemExit(f"{entry['name']}: not every tensor of the family was found")
 
+    has_mtp = entry.get("mtp") is not None
+    if not has_mtp and entry["mtp_by_default"]:
+        raise SystemExit(f"{entry['name']}: mtp_by_default without an MTP block")
     mtp_revision = entry.get("mtp_revision", revision)
-    mtp_listed = listed if mtp_revision == revision else files(repository, mtp_revision)
+    mtp_listed = (listed if mtp_revision == revision else files(repository, mtp_revision)) if has_mtp else {}
     # The files of the older revisions that are taken too: the same path and size, another sha256.
     older_files = {}
     for old in entry.get("older_revisions", []):
@@ -344,6 +367,8 @@ def model(entry, keep, written):
     # the revision must carry the block the table names.
     older = []
     if entry.get("older_mtp"):
+        if not has_mtp:
+            raise SystemExit(f"{entry['name']}: older_mtp without an MTP block")
         name = entry["older_mtp"]
         first = quants[entry["family_quant"]][0]
         at = lambda rev, path: f"{BASE}/{repository}/resolve/{rev}/{path}"
@@ -403,11 +428,14 @@ def model(entry, keep, written):
         out.append("        ],")
     else:
         out.append("        tables: &[],")
-    out.append("        mtp: Single {")
-    out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
-               f"                revision: \"{mtp_revision}\",\n            }},")
-    out.append("            file: " + rust_file(12, entry["mtp"], *mtp_listed[entry["mtp"]]).lstrip()
-               + ",\n        },")
+    if has_mtp:
+        out.append("        mtp: Some(Single {")
+        out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
+                   f"                revision: \"{mtp_revision}\",\n            }},")
+        out.append("            file: " + rust_file(12, entry["mtp"], *mtp_listed[entry["mtp"]]).lstrip()
+                   + ",\n        }),")
+    else:
+        out.append("        mtp: None,")
     out.append(f"        mtp_by_default: {str(entry['mtp_by_default']).lower()},")
     if entry["dflash"] is None:
         out.append("        dflash: None,")

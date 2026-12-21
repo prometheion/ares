@@ -39,8 +39,10 @@ A list is read at load:
 
 ## The ready lists
 
-Qwen3.8 27B and Qwen3.8 Flash-Next share the Qwen3.5/Qwen3.8 tokenizer (their files have the
-fingerprint `c2a79d23...`), so one set of lists serves them all.
+Qwen3.8 27B and Qwen3.8 Flash-Next share one tokenizer (`qwen35`, fingerprint `c2a79d23...`), so
+the `qwen35-*` lists serve them both. Muse Glimmer 1.5 30B has another (`inkling2`, fingerprint
+`e5181979...`), so its lists are `inkling2-*`. The two sets are made from the same English corpus, at
+the same weights and coverage.
 
 The lists in [`draft-vocab/`](draft-vocab/) are English: English prose, code, and the text of
 tools (shell commands, configuration files, logs). Each is made at coverage 0.995 of its corpus.
@@ -48,9 +50,12 @@ Its header names the corpus' parts, sizes, weights, licences and pinned sources.
 
 | File | For | ids | Corpus (weight) |
 | --- | --- | --- | --- |
-| [`qwen35-general.txt`](draft-vocab/qwen35-general.txt) | English prose, code and shell together | 57,903 | English Wikipedia (0.3), English technical documents (0.2), Python, Rust, Go, TypeScript and C (0.3), command pages, compose and Kubernetes files, shell scripts and logs (0.2) |
-| [`qwen35-en.txt`](draft-vocab/qwen35-en.txt) | English prose | 50,617 | English Wikipedia (0.6), English technical documents (0.4) |
-| [`qwen35-code.txt`](draft-vocab/qwen35-code.txt) | code | 30,826 | the code above (0.75), English technical documents (0.25) |
+| [`qwen35-general.txt`](draft-vocab/qwen35-general.txt) | English prose, code and shell together (Qwen3.5 / Qwen3.8) | 57,903 | English Wikipedia (0.3), English technical documents (0.2), Python, Rust, Go, TypeScript and C (0.3), command pages, compose and Kubernetes files, shell scripts and logs (0.2) |
+| [`qwen35-en.txt`](draft-vocab/qwen35-en.txt) | English prose (Qwen3.5 / Qwen3.8) | 50,617 | English Wikipedia (0.6), English technical documents (0.4) |
+| [`qwen35-code.txt`](draft-vocab/qwen35-code.txt) | code (Qwen3.5 / Qwen3.8) | 30,826 | the code above (0.75), English technical documents (0.25) |
+| [`inkling2-general.txt`](draft-vocab/inkling2-general.txt) | English prose, code and shell together (Muse Glimmer 1.5 30B) | 61,643 | English Wikipedia (0.3), English technical documents (0.2), Python, Rust, Go, TypeScript and C (0.3), command pages, compose and Kubernetes files, shell scripts and logs (0.2) |
+| [`inkling2-en.txt`](draft-vocab/inkling2-en.txt) | English prose (Muse Glimmer 1.5 30B) | 55,416 | English Wikipedia (0.6), English technical documents (0.4) |
+| [`inkling2-code.txt`](draft-vocab/inkling2-code.txt) | code (Muse Glimmer 1.5 30B) | 32,377 | the code above (0.75), English technical documents (0.25) |
 
 Take the general list unless the server writes one kind of text only.
 

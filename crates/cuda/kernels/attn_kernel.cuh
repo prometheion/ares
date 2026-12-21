@@ -27,6 +27,8 @@
 #define ITEM_CONVERTED 1u
 #define ITEM_CAUSAL 2u
 #define ITEM_FINAL 4u
+#define ITEM_TENSOR 8u
+#define ITEM_SLIDING 16u
 #define CELL_NONE 0xffffffffu
 
 struct AttnItem {
@@ -41,7 +43,7 @@ struct AttnItem {
     uint32_t slot;        // piece number among the row's pieces
     uint32_t swap_tile;   // one more than the tile whose entry is swap_entry, not the table's; 0: none
     uint32_t swap_entry;
-    uint32_t pad;
+    uint32_t window;      // ITEM_SLIDING only: the newest cells each row reads
 };
 
 // The entry of the tile of `cell` for the item: the table's, or the one the item brings for

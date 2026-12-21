@@ -124,7 +124,7 @@ fn fetch_the_drafter(
         licence: Licence { name: "none", link: "nowhere" },
         source: SOURCE,
         quants: Box::leak(Box::new([Quant { name: "Q", files, table: false }])),
-        mtp: single("MTP/mtp.gguf", &block),
+        mtp: Some(single("MTP/mtp.gguf", &block)),
         mtp_by_default: true,
         older_mtp: &[],
         dflash: None,
@@ -134,7 +134,7 @@ fn fetch_the_drafter(
         types: "",
     }));
     server.add(&SOURCE, &files[0], &trunk);
-    server.add(&SOURCE, &named.mtp.file, &block);
+    server.add(&SOURCE, &named.mtp.as_ref().unwrap().file, &block);
     let root = scratch(scratch_name);
     let dir = Dir::new(&root);
     let stop = AtomicBool::new(false);

@@ -8,6 +8,7 @@
 //   1  the RMS norm of the new rows by `weight`, as f32 rows at `xn`
 //   2  the RMS norm, quantized into `act` for the weight kernels (the layout of
 //      quantize_act.comp over n_rows * d values, with the f32 values behind)
+//   8  before the residual add, the sum is RMS-normed by `post_weight` with `post_eps`
 //   +256  the partials are in the wide wire form
 //
 //   own          this device's partial
@@ -32,9 +33,14 @@ layout(push_constant, std430) uniform Push {
     uint d;
     float eps;
     uint mode;
+    uint64_t post_weight;
+    float post_eps;
 } pc;
 
 const uint MAX_DEVICES = 8;
+// 256 invocations of 4 values times this many chunks: `MAX_MERGE_WIDTH` in layers.rs, which a
+// test ties to this number. The loops over `sums` are unrolled so that it stays in registers.
+const uint MAX_CHUNKS_PER_THREAD = 8;
 shared float partial[8];
 
 void main() {
@@ -44,7 +50,8 @@ void main() {
     const uint chunks = pc.d >> 2;
     const uint64_t chunk0 = row * chunks;
     const bool wide = (pc.mode & 256u) != 0u;
-    const uint mode = pc.mode & 3u;
+    const bool post = (pc.mode & 8u) != 0u;
+    const uint mode = pc.mode & 7u;
     const uint64_t factors = wire_factors(pc.n_rows, pc.d, wide);
 
     uint64_t src[MAX_DEVICES];
@@ -57,15 +64,56 @@ void main() {
     }
 
     float ssq = 0.0;
-    if (live) {
-        for (uint c = tid; c < chunks; c += 256) {
-            vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
-            for (uint r = 1; r < n; r++) {
-                s += wire_load(src[r], chunk0 + c, up[r], wide);
+    vec4 sums[MAX_CHUNKS_PER_THREAD];
+    if (!post) {
+        if (live) {
+            for (uint c = tid; c < chunks; c += 256) {
+                vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
+                for (uint r = 1; r < n; r++) {
+                    s += wire_load(src[r], chunk0 + c, up[r], wide);
+                }
+                const vec4 y = ldv4(pc.x + 16 * (chunk0 + c)) + s;
+                LVec4(pc.x + 16 * (chunk0 + c)).v[0] = y;
+                ssq += dot(y, y);
             }
-            const vec4 y = ldv4(pc.x + 16 * (chunk0 + c)) + s;
-            LVec4(pc.x + 16 * (chunk0 + c)).v[0] = y;
-            ssq += dot(y, y);
+        }
+    } else {
+        float post_ssq = 0.0;
+        if (live) {
+            [[unroll]] for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
+                const uint c = tid + 256u * i;
+                if (c < chunks) {
+                    vec4 s = wire_load(src[0], chunk0 + c, up[0], wide);
+                    for (uint r = 1; r < n; r++) {
+                        s += wire_load(src[r], chunk0 + c, up[r], wide);
+                    }
+                    sums[i] = s;
+                    post_ssq += dot(s, s);
+                }
+            }
+        }
+        post_ssq = subgroupClusteredAdd(post_ssq, 32);
+        if ((tid & 31u) == 0u) {
+            partial[tid >> 5] = post_ssq;
+        }
+        barrier();
+        if (!live) {
+            return;
+        }
+        float total_s = 0.0;
+        [[unroll]] for (uint k = 0; k < 8; k++) {
+            total_s += partial[k];
+        }
+        const float post_scale = inversesqrt(total_s / float(pc.d) + pc.post_eps);
+        barrier();
+        [[unroll]] for (uint i = 0; i < MAX_CHUNKS_PER_THREAD; i++) {
+            const uint c = tid + 256u * i;
+            if (c < chunks) {
+                const vec4 nv = sums[i] * post_scale * ldv4(pc.post_weight + 16 * uint64_t(c));
+                const vec4 y = ldv4(pc.x + 16 * (chunk0 + c)) + nv;
+                LVec4(pc.x + 16 * (chunk0 + c)).v[0] = y;
+                ssq += dot(y, y);
+            }
         }
     }
     if (mode == 0u) {

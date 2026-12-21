@@ -39,7 +39,7 @@ use ares_core::units::Bytes;
 use ares_gguf::{Gguf, Writer};
 use ares_hub::dir::write_whole;
 use ares_hub::{Dir, FetchError, Hub, Kept, Named, Single};
-use ares_model::drafters::{About, ENCODER, Full, Kind, Level, Work, is_written};
+use ares_model::drafters::{About, Full, Kind, Level, Work, is_written};
 use ares_model::files::fingerprint;
 
 use super::acceptance::Measured;
@@ -229,7 +229,9 @@ fn older_by_default(options: &LoadOptions, gguf: &Gguf) -> Option<&'static Named
 /// `by_default`: the block would have drafted by default and the model drafts with none
 /// ([`older_by_default`]).
 fn older_said(named: &Named, title: &str, by_name: bool, by_default: bool) -> String {
-    let new = &named.mtp;
+    let Some(new) = &named.mtp else {
+        return format!("drafter mtp: {title} is an older MTP block of {}.", named.title);
+    };
     let repository = new.source.repository;
     let revision = new.source.revision.get(..8).unwrap_or(new.source.revision);
     let drafts = if by_default {
@@ -287,7 +289,19 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
             }));
         };
         Ok(Origin::Official(match kind {
-            Kind::Mtp => &named.mtp,
+            Kind::Mtp => named.mtp.as_ref().ok_or_else(|| {
+                refuse(match &named.dflash {
+                    Some(_) => format!(
+                        "--drafters mtp: {} has no MTP block; --drafters dflash drafts with its \
+                         DFlash drafter",
+                        named.title
+                    ),
+                    None => format!(
+                        "--drafters mtp: {} has no MTP block; a file of one is named by its path",
+                        named.title
+                    ),
+                })
+            })?,
             Kind::Dflash => named.dflash.as_ref().ok_or_else(|| {
                 refuse(format!(
                     "--drafters dflash: there is no DFlash drafter of {} yet; a file of one is \
@@ -397,6 +411,7 @@ fn with(options: &LoadOptions, list: Vec<Drafter>) -> LoadOptions {
 struct Files {
     dir: PathBuf,
     stem: String,
+    kind: Kind,
     about: About,
     /// The setup of the load ([`setup`]), by which what loaded without a decision is kept.
     setup: String,
@@ -454,6 +469,7 @@ impl Files {
         Ok(Self {
             dir: dir.root().join(DRAFTERS),
             stem: format!("{model}-{}-{source}", wanted.kind.name()),
+            kind: wanted.kind,
             about: About { model, source },
             setup: setup(options),
         })
@@ -494,7 +510,7 @@ impl Files {
         let mut lines = text.lines();
         let choice = Choice::of(lines.next()?.trim())?;
         let ours = lines.next()? == format!("setup {}", self.setup)
-            && lines.next()? == format!("encoder {ENCODER}");
+            && lines.next()? == format!("encoder {}", self.kind.encoder());
         let there = match choice {
             Choice::Level(level) => self.has(level),
             Choice::AsItIs | Choice::Without => true,
@@ -506,7 +522,12 @@ impl Files {
     /// removed: another setup may decide, and a download is not fetched again.
     /// Kept now, it counts as tried in this process: the next server start tries it again.
     fn keep_held(&self, choice: Choice, why: &str) -> std::io::Result<()> {
-        let text = format!("{}\nsetup {}\nencoder {ENCODER}\n{why}\n", choice.name(), self.setup);
+        let text = format!(
+            "{}\nsetup {}\nencoder {}\n{why}\n",
+            choice.name(),
+            self.setup,
+            self.kind.encoder()
+        );
         write_whole(&self.held_file(), text.as_bytes())?;
         self.mark_retried();
         Ok(())
@@ -556,13 +577,14 @@ impl Files {
 
     /// Whether the file of `level` is there, as this build writes it.
     fn has(&self, level: Level) -> bool {
-        Gguf::open(self.level(level)).is_ok_and(|file| is_written(&file, level, &self.about))
+        Gguf::open(self.level(level))
+            .is_ok_and(|file| is_written(&file, self.kind, level, &self.about))
     }
 
     /// What was chosen by the encoders of this build. Its file may be gone: made again it is the same.
     fn chosen(&self) -> Option<Choice> {
         let text = fs::read_to_string(self.choice()).ok()?;
-        let encoder = format!("encoder {ENCODER}");
+        let encoder = format!("encoder {}", self.kind.encoder());
         let choice = Choice::of(text.lines().next()?.trim())?;
         text.lines().any(|line| line == encoder).then_some(choice)
     }
@@ -588,7 +610,7 @@ impl Files {
 
     /// Keeps `choice` with what it was made by, and removes what it was chosen from.
     fn keep(&self, choice: Choice, why: &str) -> std::io::Result<()> {
-        let text = format!("{}\nencoder {ENCODER}\n{why}\n", choice.name());
+        let text = format!("{}\nencoder {}\n{why}\n", choice.name(), self.kind.encoder());
         write_whole(&self.choice(), text.as_bytes())?;
         for level in Level::ALL {
             if choice != Choice::Level(level) {

@@ -584,8 +584,11 @@ pub struct RopeParams {
     pub dim: u32,
     /// The base of the frequencies: pair `p` turns by `freq_base^(-2p / dim)` per position.
     pub freq_base: f32,
-    /// The interleaved sections of the pairs over (time, height, width, extra).
+    /// The interleaved sections of the pairs over (time, height, width, extra). Ignored when
+    /// `normal` is set.
     pub sections: [u32; 4],
+    /// Plain adjacent-pair RoPE: every pair takes the token position, without sections.
+    pub normal: bool,
 }
 
 /// The shapes of attention's inputs.
@@ -597,6 +600,10 @@ pub struct AttentionShape {
     pub n_kv_head: u32,
     /// The width of a head.
     pub head_dim: u32,
+    /// The query projection holds the queries alone and the gate is separate.
+    pub separate_gate: bool,
+    /// Rotate adjacent pairs rather than `(p, p + head_dim / 2)`.
+    pub normal_rope: bool,
 }
 
 /// Which segments a convolution commit handles.
@@ -990,7 +997,11 @@ impl LayerKernels {
     ) -> Result<()> {
         let half = rope.dim / 2;
         let total: u32 = rope.sections.iter().sum();
-        if rope.dim == 0 || !rope.dim.is_multiple_of(2) || half > 1024 || total == 0 {
+        if rope.dim == 0
+            || !rope.dim.is_multiple_of(2)
+            || half > 1024
+            || (!rope.normal && total == 0)
+        {
             return Err(invalid("rope", format!("{rope:?}")));
         }
         // The frequency of pair p is r^p; the kernel takes r as a fraction of 2^64.
@@ -1007,8 +1018,16 @@ impl LayerKernels {
         }
         let r64 = (r * 18_446_744_073_709_551_616.0) as u64;
         let [s0, s1, s2, s3] = rope.sections;
-        let args =
-            Args::new().ptr(step).ptr(table).u64(r64).u32(rope.dim).u32(s0).u32(s1).u32(s2).u32(s3);
+        let args = Args::new()
+            .ptr(step)
+            .ptr(table)
+            .u64(r64)
+            .u32(rope.dim)
+            .u32(s0)
+            .u32(s1)
+            .u32(s2)
+            .u32(s3)
+            .u32(u32::from(rope.normal));
         let pairs = u64::from(dims.n_rows) * u64::from(half);
         let groups = u32::try_from(pairs.div_ceil(256))
             .map_err(|_| invalid("rope", format!("{} rows of {half} pairs", dims.n_rows)))?;
@@ -1059,6 +1078,12 @@ impl LayerKernels {
         for p in [qg, k, q_out, k_out] {
             check_align("attention prep", p, 16)?;
         }
+        if shape.separate_gate && gate_out.is_some() {
+            return Err(invalid(
+                "attention prep",
+                "gate_out is unused with a separate gate projection".into(),
+            ));
+        }
         if dims.n_rows == 0 {
             return Ok(());
         }
@@ -1077,6 +1102,8 @@ impl LayerKernels {
             .u32(shape.n_kv_head)
             .u32(hd)
             .u32(rope_dim)
+            .u32(u32::from(shape.separate_gate))
+            .u32(u32::from(shape.normal_rope))
             .f32(eps);
         let groups = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("attention prep", "too many heads".into()))?;
@@ -1631,20 +1658,42 @@ pub enum MergeNorm {
     /// kernels: the layout of `Kernels::quantize_activations` over all rows, then the
     /// f32 values (the bytes of [`ares_quant::act::Layout`]).
     Quantized { weight: DevicePtr, act: DevicePtr },
+    /// Sum the partials, RMS-normalise the sum with `post_weight` and
+    /// `post_eps`, add that to the residual, and nothing more.
+    PostNone { post_weight: DevicePtr, post_eps: f32 },
+    /// As [`MergeNorm::PostNone`], then [`MergeNorm::Rows`].
+    PostRows { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, out: DevicePtr },
+    /// As [`MergeNorm::PostNone`], then [`MergeNorm::Quantized`].
+    PostQuantized { post_weight: DevicePtr, post_eps: f32, weight: DevicePtr, act: DevicePtr },
 }
 
 impl MergeNorm {
-    /// The kernel's arguments: weight, rows, activations, and the mode with
-    /// the bit for the wide wire form.
-    fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, u32) {
+    /// The kernel's arguments: weight, rows, activations, the post-norm weight
+    /// and epsilon, and the mode with the bit for the wide wire form.
+    fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, DevicePtr, f32, u32) {
         let wide = match wire {
             Wire::F16 => 0,
             Wire::F32 => 256,
         };
         match self {
-            Self::None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, wide),
-            Self::Rows { weight, out } => (weight, out, DevicePtr::NULL, 1 | wide),
-            Self::Quantized { weight, act } => (weight, DevicePtr::NULL, act, 2 | wide),
+            Self::None => {
+                (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0.0, wide)
+            }
+            Self::Rows { weight, out } => {
+                (weight, out, DevicePtr::NULL, DevicePtr::NULL, 0.0, 1 | wide)
+            }
+            Self::Quantized { weight, act } => {
+                (weight, DevicePtr::NULL, act, DevicePtr::NULL, 0.0, 2 | wide)
+            }
+            Self::PostNone { post_weight, post_eps } => {
+                (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, post_weight, post_eps, 8 | wide)
+            }
+            Self::PostRows { post_weight, post_eps, weight, out } => {
+                (weight, out, DevicePtr::NULL, post_weight, post_eps, 9 | wide)
+            }
+            Self::PostQuantized { post_weight, post_eps, weight, act } => {
+                (weight, DevicePtr::NULL, act, post_weight, post_eps, 10 | wide)
+            }
         }
     }
 }
@@ -1671,11 +1720,18 @@ pub fn partial_wire_bytes(wire: Wire, n_rows: u32, d: u32) -> u64 {
     rows + u64::from(n_rows) * 4
 }
 
+/// The widest row the merge kernels hold in registers: 256 invocations of 4 values times the
+/// 8 chunks each keeps in `layer_merge_wire.comp`.
+pub const MAX_MERGE_WIDTH: u32 = 8192;
+
 /// Rows of the merge kernels are whole groups of 32 values (the groups of the quantized
-/// activations).
+/// activations), at most [`MAX_MERGE_WIDTH`] values.
 fn check_merge_width(what: &'static str, d: u32) -> Result<()> {
-    if d == 0 || !d.is_multiple_of(32) {
-        return Err(invalid(what, format!("rows of {d} values (a multiple of 32)")));
+    if d == 0 || !d.is_multiple_of(32) || d > MAX_MERGE_WIDTH {
+        return Err(invalid(
+            what,
+            format!("rows of {d} values (a multiple of 32, at most {MAX_MERGE_WIDTH})"),
+        ));
     }
     Ok(())
 }
@@ -1749,8 +1805,8 @@ impl LayerKernels {
                 ),
             ));
         }
-        let (weight, xn, act, mode) = norm.args(form);
-        for ptr in [x, own, peers, weight, xn, act] {
+        let (weight, xn, act, post_weight, post_eps, mode) = norm.args(form);
+        for ptr in [x, own, peers, weight, xn, act, post_weight] {
             check_align("merge", ptr, 16)?;
         }
         if n_rows == 0 {
@@ -1769,8 +1825,38 @@ impl LayerKernels {
             .u32(n_rows)
             .u32(d)
             .f32(eps)
-            .u32(mode);
+            .u32(mode)
+            .ptr(post_weight)
+            .f32(post_eps);
         // SAFETY: the argument list matches layer_merge_wire.comp.
         unsafe { self.merge_wire.get()?.launch(stream, self.grid(n_rows), args) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_MERGE_WIDTH;
+
+    /// The widest row of the merge kernels is what the shader holds in registers: 256
+    /// invocations of 4 values times `MAX_CHUNKS_PER_THREAD` chunks. The number is written in two
+    /// places, so a change to one is caught here.
+    #[test]
+    fn the_widest_merge_row_is_what_the_shader_holds() {
+        let source = include_str!("../shaders/layer_merge_wire.comp");
+        let chunks: u32 = source
+            .lines()
+            .find_map(|line| line.strip_prefix("const uint MAX_CHUNKS_PER_THREAD = "))
+            .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+            .expect("the shader names MAX_CHUNKS_PER_THREAD");
+        let invocations: u32 = source
+            .lines()
+            .find_map(|line| line.strip_prefix("layout(local_size_x = "))
+            .and_then(|rest| rest.split(')').next()?.parse().ok())
+            .expect("the shader names its workgroup size");
+        assert_eq!(MAX_MERGE_WIDTH, invocations * 4 * chunks);
+        // The loops over the registers are unrolled, or the array is indexed at run time.
+        for line in source.lines().filter(|l| l.contains("i < MAX_CHUNKS_PER_THREAD")) {
+            assert!(line.contains("[[unroll]]"), "{line}");
+        }
     }
 }

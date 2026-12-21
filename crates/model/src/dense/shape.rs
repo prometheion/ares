@@ -11,19 +11,21 @@
 //! and for the server. `qwen35::Config::shape` fills this one for Qwen3.5 and
 //! Qwen3.8 dense.
 
-use ares_gpu::OutputGate;
+use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
 
 /// Rotary position embedding of the attention layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
-    /// The number of leading values of a head that are rotated, in pairs
-    /// `(i, i + dim / 2)` (qwen35: `rope.dimension_count`). The rest of the
-    /// head is not touched.
+    /// The number of leading values of a head that are rotated (qwen35:
+    /// `rope.dimension_count`). The rest of the head is not touched.
     pub dim: usize,
+    /// Whether the rotated pairs are adjacent (`(2p, 2p + 1)`, llama.cpp's normal
+    /// RoPE) rather than `(p, p + dim / 2)` (the NeoX layout of Qwen).
+    pub normal: bool,
     /// How many of the `dim / 2` rotated pairs belong to each kind of position
     /// (qwen35: `rope.dimension_sections`: time, height, width, extra). Text
     /// uses the token position for the first three kinds and zero for the
-    /// extra one.
+    /// extra one. Ignored when `normal` is set.
     pub sections: [usize; 4],
     /// The base of the geometric series of rotation frequencies (qwen35:
     /// `rope.freq_base`).
@@ -172,6 +174,22 @@ pub struct Shape {
     pub attention: Attention,
     /// The recurrent layers.
     pub recurrent: Recurrent,
+    /// Per layer: the width of its sliding window in cells, where it attends only
+    /// to the newest `window` cells up to its own position (`None`: every cell).
+    /// Empty for a model whose layers all attend to every cell.
+    pub windows: Vec<Option<usize>>,
+    /// Per layer: whether its attention rotates queries and keys (`true` for every
+    /// layer while the list is empty).
+    pub rotary: Vec<bool>,
+    /// The epsilon of the post-attention and post-FFN RMS norms of a layer that
+    /// applies one before adding its half to the residual; 0 when a model has none.
+    pub post_norm_eps: f32,
+    /// Whether the embeddings pass through a weightless RMS norm before the first layer.
+    pub embedding_norm: bool,
+    /// The scale applied to every logit after the head, where the model has one.
+    pub logit_scale: Option<f32>,
+    /// The tanh soft cap of the logits after the scale, where the model has one.
+    pub logit_softcap: Option<f32>,
 }
 
 impl Shape {
@@ -232,10 +250,149 @@ impl Shape {
         4 * ((wide - d) + 2 * wide + self.mixer_rank as u64 + self.n_stream as u64)
     }
 
+    /// The sliding window of layer `layer` in cells, or `None` when it attends to
+    /// every cell up to its own position.
+    pub fn window(&self, layer: usize) -> Option<usize> {
+        self.windows.get(layer).copied().flatten()
+    }
+
+    /// Whether layer `layer` rotates its queries and keys.
+    pub fn rotates(&self, layer: usize) -> bool {
+        self.rotary.get(layer).copied().unwrap_or(true)
+    }
+
+    /// Whether layer `layer` can keep its K and V in a per-sequence ring of
+    /// `window` cells rather than in the full-context pages: a sliding layer
+    /// whose formats have no exact entries and whose attention has no indexer.
+    pub(crate) fn ring_layer(&self, layer: usize, formats: (CacheFormat, CacheFormat)) -> bool {
+        self.window(layer).is_some()
+            && !formats.0.has_mean()
+            && !formats.1.has_mean()
+            && self.indexer(layer).is_none()
+    }
+
+    /// The pages of one sequence's ring for the sliding layers: the window's tiles plus the
+    /// tiles a step of `max_rows` rows can span. A step writes the cells of all its rows before
+    /// any row reads, and its first row reads back to `window - 1` cells before itself, so the
+    /// step's live span is `window + max_rows - 1` cells. The cell of position `p` is
+    /// `p % (128 * pages)`, so a step overwrites a cell a row of it still reads only when the
+    /// span is longer than the ring; `ceil(window / 128) + ceil(max_rows / 128)` pages hold
+    /// `window + max_rows` cells. A tile is only the unit of the page table here: a ring layer's
+    /// formats have no tile mean, so a page holds nothing but its cells and a step that begins
+    /// and ends partway into tiles needs no page beyond that. 0 when the model has no ring layer
+    /// or a full context is no larger.
+    pub(crate) fn ring_pages(&self, formats: (CacheFormat, CacheFormat), max_rows: u32) -> u32 {
+        let has_ring = (0..self.n_layer()).any(|layer| self.ring_layer(layer, formats));
+        if !has_ring {
+            return 0;
+        }
+        let Some(window) = self.windows.iter().flatten().copied().max() else { return 0 };
+        let cells = ENTRY_CELLS as usize;
+        let window_pages = window.div_ceil(cells) as u32;
+        let step_pages = max_rows.max(1).div_ceil(ENTRY_CELLS);
+        let pages = window_pages + step_pages;
+        let context_pages = (self.n_ctx as u64).div_ceil(u64::from(ENTRY_CELLS)) as u32;
+        if pages < context_pages { pages } else { 0 }
+    }
+
+    /// Whether layer `layer` uses a per-sequence ring under `formats` and
+    /// `max_rows`.
+    pub(crate) fn ringed(
+        &self,
+        layer: usize,
+        formats: (CacheFormat, CacheFormat),
+        max_rows: u32,
+    ) -> bool {
+        self.ring_layer(layer, formats) && self.ring_pages(formats, max_rows) > 0
+    }
+
     /// The width of the query, key and value rows of an attention layer:
     /// `(n_head * head_dim, n_head_kv * head_dim)`.
     pub fn attention_dims(&self) -> (usize, usize) {
         let a = &self.attention;
         (a.n_head * a.head_dim, a.n_head_kv * a.head_dim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dense::shape::{Attention, LayerKind, Recurrent, Rope};
+
+    fn sliding_shape(n_ctx: usize) -> Shape {
+        Shape {
+            layers: vec![LayerKind::Attention { indexer: None }; 4],
+            n_embd: 128,
+            n_stream: 1,
+            mixer_rank: 0,
+            ff: vec![128; 4],
+            n_vocab: 32,
+            n_ctx,
+            rms_eps: 1e-5,
+            n_nextn: 0,
+            attention: Attention {
+                n_head: 2,
+                n_head_kv: 1,
+                head_dim: 128,
+                rope: Rope {
+                    dim: 128,
+                    normal: true,
+                    sections: [22, 21, 21, 0],
+                    freq_base: 500000.0,
+                },
+            },
+            recurrent: Recurrent {
+                conv_kernel: 0,
+                n_k_heads: 0,
+                n_v_heads: 0,
+                head_k_dim: 0,
+                head_v_dim: 0,
+                gate: OutputGate::Silu,
+            },
+            windows: vec![Some(2048), Some(2048), Some(2048), None],
+            rotary: vec![true, true, true, false],
+            post_norm_eps: 1e-8,
+            embedding_norm: true,
+            logit_scale: Some(0.196),
+            logit_softcap: Some(20.0),
+        }
+    }
+
+    #[test]
+    fn sliding_layers_have_a_ring_of_the_window_and_a_steps_tiles() {
+        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
+        let q4 = (CacheFormat::Q4, CacheFormat::Q4);
+        let shape = sliding_shape(1 << 20);
+        assert_eq!(shape.ring_pages(q8, 512), 20, "16 window tiles and 4 step tiles");
+        assert!(shape.ringed(0, q8, 512));
+        assert!(shape.ringed(2, q8, 512));
+        assert!(!shape.ringed(3, q8, 512), "a global layer stays in the pages");
+        // A tile mean keeps exact entries, which a ring does not hold yet.
+        assert_eq!(shape.ring_pages(q4, 512), 0);
+        assert!(!shape.ringed(0, q4, 512));
+        // A context no larger than the ring keeps the pages.
+        assert_eq!(sliding_shape(2048).ring_pages(q8, 512), 0);
+    }
+
+    /// The ring holds the live span of a full step in cells, whatever the window and the step:
+    /// a step that starts one cell past a tile boundary and ends on the next one needs the most
+    /// tiles, and its first and last tiles share a page without sharing a cell.
+    #[test]
+    fn a_ring_holds_the_cells_a_step_reads_and_writes() {
+        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
+        for window in [1usize, 127, 128, 129, 255, 256, 512, 2047, 2048, 4096] {
+            for max_rows in [1u32, 16, 127, 128, 129, 512, 1024] {
+                let mut shape = sliding_shape(1 << 20);
+                shape.windows = vec![Some(window); 4];
+                let pages = u64::from(shape.ring_pages(q8, max_rows));
+                let span = window as u64 + u64::from(max_rows) - 1;
+                assert!(128 * pages >= span, "window {window}, {max_rows} rows: {pages} pages");
+                assert_eq!(
+                    pages,
+                    (window as u64).div_ceil(128) + u64::from(max_rows).div_ceil(128),
+                    "window {window}, {max_rows} rows"
+                );
+            }
+        }
     }
 }

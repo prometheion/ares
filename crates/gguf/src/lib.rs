@@ -45,6 +45,48 @@ pub struct Dims {
     dims: [u64; MAX_DIMS],
 }
 
+/// The dimensions of a tensor without the trailing 1s some GGUF writers pad a tensor's shape to
+/// four dimensions with, keeping at least one dimension (as llama.cpp compares tensor dims).
+pub fn trimmed_dims(dims: &[u64]) -> &[u64] {
+    trimmed_dims_keeping(dims, 1)
+}
+
+/// [`trimmed_dims`] that keeps at least `keep` dimensions: a table of rows is two dimensions
+/// (`[width, rows]`) also when it has one row, so `[n, 1]` and `[n, 1, 1, 1]` are the same table
+/// and `[n]` is none. The trailing 1s past `keep` are trimmed all the same.
+pub fn trimmed_dims_keeping(mut dims: &[u64], keep: usize) -> &[u64] {
+    while dims.len() > keep.max(1) && dims[dims.len() - 1] == 1 {
+        dims = &dims[..dims.len() - 1];
+    }
+    dims
+}
+
+#[cfg(test)]
+mod trimmed_dims_tests {
+    use super::*;
+
+    #[test]
+    fn trailing_ones_go_but_one_dimension_stays() {
+        assert_eq!(trimmed_dims(&[6656, 202048, 1, 1]), [6656, 202048]);
+        assert_eq!(trimmed_dims(&[6656, 1, 1, 1]), [6656]);
+        assert_eq!(trimmed_dims(&[1, 1]), [1]);
+        assert_eq!(trimmed_dims(&[1, 6656]), [1, 6656], "a leading 1 is a dimension");
+        assert_ne!(trimmed_dims(&[1, 6656]), trimmed_dims(&[6656]), "[1, n] is not [n]");
+    }
+
+    #[test]
+    fn a_table_keeps_its_two_dimensions() {
+        // The same one-row table, written plain or padded.
+        assert_eq!(trimmed_dims_keeping(&[45, 1], 2), [45, 1]);
+        assert_eq!(trimmed_dims_keeping(&[45, 1, 1, 1], 2), [45, 1]);
+        assert_eq!(trimmed_dims_keeping(&[45, 2, 1, 1], 2), [45, 2]);
+        // A vector is no table, padded or not; a table of three dimensions is none either.
+        assert_eq!(trimmed_dims_keeping(&[45, 1, 1, 1], 2).len(), 2);
+        assert_eq!(trimmed_dims_keeping(&[45], 2), [45]);
+        assert_eq!(trimmed_dims_keeping(&[45, 2, 3, 1], 2), [45, 2, 3]);
+    }
+}
+
 impl Dims {
     pub fn new(dims: &[u64]) -> Option<Self> {
         if dims.len() > MAX_DIMS {

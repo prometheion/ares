@@ -685,7 +685,9 @@ bits, and each is fixed by the row alone:
    multiprocessor over the device's KV heads, at most 64 pieces) cut over the entries the row
    reads. Rows of a window that read the same entries share pieces and items, so cells are read
    once for all; a window that begins a new entry is two tiles of rows. Other sequences change
-   nothing, and these rows read no prefix together with other sequences.
+   nothing, and these rows read no prefix together with other sequences. A sliding-window layer
+   plans its generated rows as sparse ranges of their newest cells (`Planner::sparse_alone`),
+   with the pieces of the row alone whatever else the step holds.
 2. **The kernel** is the tensor-core kernel in a decode shape (8, 16, 48), for one row as for
    eight: a vector's arithmetic is the same whatever shares the item; cells past a row's own are
    masked to exact zeros. The direct kernel (faster for one row over quantized K and V) is not
@@ -693,7 +695,8 @@ bits, and each is fixed by the row alone:
    serves rows over a list of ranges (`qwen4exp`) and the MTP chain's links, whose results are
    proposals.
 3. **Entries** are the caller's: with `q7` to `q4`, rows past the position where a tile leaves the
-   newest cells read it converted.
+   newest cells read it converted, through the item's swapped entry for sparse rows as for
+   dense windows.
 
 **Wide windows.** A window of more than 48 vectors (9 rows of the 27B's 6 query heads per KV head,
 5 of Flash-Next's 12) is two items over the same pieces and decodes every cell twice; a server's
@@ -758,6 +761,20 @@ f32 registers, the next chunk's stored rows loaded into registers while the tens
   items of up to 64 vectors; the integer kernel does not fit, the f16 kernel takes converted
   entries too; the planner cuts larger items by rows (`PlanConfig::held_vecs`). Other Turing
   shapes: [devices.md](devices.md).
+- **Sliding windows.** A sliding-window layer's prompt rows past the window are prompt-kernel
+  tiles over an aligned range covering the union of their windows (`ITEM_SLIDING`, the window in
+  the item's `window` field); the sliding mask is a template parameter of the prompt kernel, so
+  the non-sliding kernels compile without it. On CUDA the tiles take a share of the prompt
+  budget like dense prompt tiles; Vulkan's prompt item holds one row of 16 query heads at most
+  and keeps per-row sparse plans. The generated rows of a sliding layer use `Planner::sparse_alone`
+  over their newest cells (above). The rings that hold those cells are described in
+  [sequence-state.md](sequence-state.md#sliding-window-rings); the sliding tiles, spills and
+  prompt A/B are in [experiments/muse-glimmer.md](../experiments/muse-glimmer.md).
+- **Tensor-split merges.** The merge kernels (`ares_merge_wire`, `ares_merge_push` and
+  `ares_merge_push2`) take the post-norm modes (`MergeNorm::PostNone`, `PostRows`, `PostQuantized`,
+  `PostF16`, `PostBoth`): the summed partials are RMS-normed by `post_weight` with `post_eps` and
+  added to the residual before the next half's norm, which is then written as the mode says.
+  Muse Glimmer applies its post-attention and post-FFN norms this way under a tensor split.
 
 ### Converting a tile
 

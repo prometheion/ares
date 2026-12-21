@@ -33,8 +33,20 @@ fn write(gguf: &Gguf, level: Level, path: &Path) -> Gguf {
     assert_eq!(written.bytes, full.bytes_at(level));
     assert!(written.error < 1.0, "{written:?}");
     let file = Gguf::open(path).unwrap();
-    assert!(is_written(&file, level, &about()));
+    assert!(is_written(&file, full.kind(), level, &about()));
+    // The number of the encoders is of a kind: what another kind's number names is not this
+    // file, and the other way round.
+    let other = if full.kind() == Kind::Mtp { Kind::Dflash } else { Kind::Mtp };
+    assert!(!is_written(&file, other, level, &about()));
     file
+}
+
+/// The MTP copies of builds before the DFlash rule for selectors and convolutions are still the
+/// MTP copies of this build: only the DFlash number went up.
+#[test]
+fn the_encoder_number_of_mtp_copies_is_not_the_one_of_dflash() {
+    assert_eq!(Kind::Mtp.encoder(), 1);
+    assert_eq!(Kind::Dflash.encoder(), 2);
 }
 
 fn ty(gguf: &Gguf, name: &str) -> GgmlType {
@@ -182,7 +194,7 @@ fn a_mixtures_block_is_written_with_its_experts_alone_smaller() {
 }
 
 #[test]
-fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
+fn a_dflash_drafter_is_written_with_its_tables_and_convolutions_kept_high() {
     let dir = TempDir::new("drafters-dflash");
     let source =
         Gguf::open(dir.file("dflash.gguf", &common::dflash::small(false).build())).unwrap();
@@ -190,6 +202,7 @@ fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
     let full = Full::of(&source).unwrap();
     assert_eq!(full.kind(), Kind::Dflash);
     assert!(Full::mtp(&source).is_none());
+    let special = |name: &str| name.starts_with("selector") || name.contains("_conv_proj.");
     for (level, k) in [(Level::Q4, GgmlType::Q4_K), (Level::Q2, GgmlType::Q2_K)] {
         let path = dir.path().join(format!("{}.gguf", level.name()));
         let written = write(&source, level, &path);
@@ -197,7 +210,33 @@ fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
         let file = dflash::File::open(&path).unwrap();
         assert_eq!(file.config, shape);
         let weights = file.weights().unwrap();
-        assert!(weights.matrices().iter().all(|m| m.ty() == k));
+        assert!(weights.matrices().len() > 3);
+        for name in [
+            "fc.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ] {
+            assert_eq!(ty(&written, name), k, "{name}");
+        }
+        // The synthetic source holds every matrix in Q8_0: the selector and convolutions keep it.
+        for name in [
+            "selector_hidden.weight",
+            "selector_predecessor.weight",
+            "selector_successor.weight",
+            "blk.0.attn_conv_proj.weight",
+            "blk.0.ffn_conv_proj.weight",
+        ] {
+            assert!(special(name));
+            assert_eq!(ty(&written, name), GgmlType::Q8_0, "{name}");
+        }
+        assert!(written.tensors().iter().all(|t| (special(&t.name) && t.ty == GgmlType::Q8_0)
+            || t.ty == k
+            || t.ty == GgmlType::F32));
         assert_eq!(file.bytes(), full.bytes_at(level));
         assert_eq!(written.str("general.license"), Some("apache-2.0"));
         assert!(written.get("tokenizer.chat_template").is_none());
@@ -206,7 +245,7 @@ fn a_dflash_drafter_is_written_with_every_matrix_smaller() {
         // Written again from what was written: what it says of itself is there once.
         if level == Level::Q4 {
             let again = write(&written, Level::Q2, &dir.path().join("again.gguf"));
-            assert!(!is_written(&again, Level::Q4, &about()));
+            assert!(!is_written(&again, Kind::Dflash, Level::Q4, &about()));
         }
     }
 }
@@ -257,13 +296,13 @@ fn a_written_drafter_is_of_one_model_one_source_and_one_level() {
     let other = |change: fn(&mut About)| {
         let mut about = about();
         change(&mut about);
-        is_written(&written, Level::Q2, &about)
+        is_written(&written, Kind::Mtp, Level::Q2, &about)
     };
     assert!(other(|_| {}));
     assert!(!other(|about| about.model.push('0')));
     assert!(!other(|about| about.source.clear()));
-    assert!(!is_written(&written, Level::Q4, &about()));
-    assert!(!is_written(&model, Level::Q2, &about()));
+    assert!(!is_written(&written, Kind::Mtp, Level::Q4, &about()));
+    assert!(!is_written(&model, Kind::Mtp, Level::Q2, &about()));
 
     // The fingerprint is the file's, wherever it lies, and another's is another.
     let copy = Gguf::open(dir.file("copy.gguf", &dense(true).builder().build())).unwrap();

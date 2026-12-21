@@ -100,6 +100,10 @@ struct ModelArchitecture {
 const MODEL_ARCHITECTURES: &[ModelArchitecture] = &[
     ModelArchitecture { name: ares_model::qwen35::config::ARCHITECTURE, load: load_qwen35 },
     ModelArchitecture { name: ares_model::qwen4exp::config::ARCHITECTURE, load: load_qwen4exp },
+    ModelArchitecture {
+        name: ares_model::muse_glimmer::config::ARCHITECTURE,
+        load: load_muse_glimmer,
+    },
 ];
 
 /// The `general.architecture` values of the models this build loads as a main model, in a
@@ -583,6 +587,14 @@ pub(crate) mod outlook {
         options: &LoadOptions,
         devices: &[DeviceFacts],
     ) -> Result<Dense, LoadError> {
+        if gguf.architecture() == Some(ares_model::muse_glimmer::config::ARCHITECTURE) {
+            return dense::outlook::<ares_model::muse_glimmer::Architecture>(
+                gguf,
+                options,
+                devices,
+                &dense::MUSEGLIMMER,
+            );
+        }
         match super::dense_qwen4(gguf)? {
             true => dense::outlook::<ares_model::qwen4exp::Architecture>(
                 gguf,
@@ -630,6 +642,14 @@ pub(crate) mod outlook {
                     options,
                     promised,
                     &dense::QWEN35,
+                )
+            }
+            Some(ares_model::muse_glimmer::config::ARCHITECTURE) => {
+                dense::check::<ares_model::muse_glimmer::Architecture>(
+                    gguf,
+                    options,
+                    promised,
+                    &dense::MUSEGLIMMER,
                 )
             }
             Some(ares_model::qwen4exp::config::ARCHITECTURE) if super::dense_qwen4(gguf)? => {
@@ -764,6 +784,23 @@ fn load_qwen35(
     begun: Instant,
 ) -> Result<Loaded, LoadError> {
     dense::load::<ares_model::qwen35::Architecture>(gguf, options, site, begun, &dense::QWEN35)
+}
+
+/// Loads a `muse-glimmer` model on the dense pipeline.
+fn load_muse_glimmer(
+    gguf: Gguf,
+    options: &LoadOptions,
+    site: &Site,
+    _stop: &Arc<AtomicBool>,
+    begun: Instant,
+) -> Result<Loaded, LoadError> {
+    dense::load::<ares_model::muse_glimmer::Architecture>(
+        gguf,
+        options,
+        site,
+        begun,
+        &dense::MUSEGLIMMER,
+    )
 }
 
 /// Loads a `qwen4exp` model: a file whose layers have no experts goes to the dense pipeline, by
@@ -989,7 +1026,7 @@ mod tests {
     #[test]
     fn the_model_architectures_are_the_loaders_dispatch_table() {
         let names: Vec<&str> = architectures().collect();
-        assert_eq!(names, ["qwen35", "qwen4exp"]);
+        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer"]);
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();

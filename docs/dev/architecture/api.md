@@ -479,6 +479,16 @@ engine's Lark syntax, after llama-server's grammar for this format
 | a named function | as `required`, and every call is of that function; the prompt still lists all tools |
 | `none` | text: tools are in the prompt, no rule binds, and a call the model writes stays in `content` (as llama-server) |
 
+A channeled chat template (Muse Glimmer's: each reply part is a channel behind a header of control
+tokens, `<|start|>assistant to=self<|message|>...<|eom|>`) binds no rule in any row: a grammar
+cannot match a control token, and a rule that began after the first `<|eom|>` would bind inside
+whatever channel comes next. `auto` and `none` are served (with `auto` the splitters read the
+calls the model writes, unconstrained: a call that does not parse stays in `content`),
+`required`, a named function and structured output beside tools are refused with a 400 saying so,
+and so is `response_format`, `json_schema` or `grammar` alone. This holds with
+`reasoning_format: none` too, for the channels belong to the template, not to the reasoning
+format.
+
 `parallel_tool_calls: false` allows one call. A thinking model's reasoning is free in every case;
 the rule (or the wait for the trigger) starts after its closing tag, or at a call it opens before.
 With `required` or a named function the end tokens are banned while the reply thinks, so it cannot

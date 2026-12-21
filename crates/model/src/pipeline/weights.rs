@@ -102,12 +102,22 @@ pub(crate) struct AttentionW {
     /// Query heads and KV heads of the slice.
     pub n_head: u32,
     pub n_kv: u32,
+    /// The queries: per head the query then the gate, or the query alone where `gate` is
+    /// some.
     pub q: Mat,
+    /// A separate output-gate projection (`muse-glimmer`), `n_head * head_dim` rows.
+    pub gate: Option<Mat>,
     pub k: Mat,
     pub v: Mat,
     pub out: Mat,
     pub q_norm: u64,
     pub k_norm: u64,
+    /// Whether the layer rotates its queries and keys (some layers of `muse-glimmer` do
+    /// not).
+    pub rope: bool,
+    /// Whether the rotation pairs adjacent values (`(2p, 2p + 1)`) instead of
+    /// `(p, p + dim / 2)`.
+    pub normal_rope: bool,
     /// The indexer of sparse attention, where the layer has one and the device reads it.
     pub indexer: Option<IndexerW>,
 }

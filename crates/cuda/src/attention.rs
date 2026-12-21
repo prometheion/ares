@@ -325,6 +325,10 @@ pub struct AttentionKernels {
     attend: Vec<(u32, AttnShape, Function)>,
     /// The prompt kernels that compute the scores in integers, by head size, where they fit.
     prompt_int: Vec<(u32, Function)>,
+    /// The prompt kernels with the sliding-window mask, by head size (f16 scores).
+    prompt_slide: Vec<(u32, Function)>,
+    /// The integer-score prompt kernels with the sliding-window mask, where they fit.
+    prompt_slide_int: Vec<(u32, Function)>,
     /// Whether the kernels take their Turing paths here ([`DeviceInfo::turing_paths`]), whose
     /// layouts differ ([`AttnShape::layout`]).
     turing: bool,
@@ -349,9 +353,9 @@ pub struct PlanBuffers {
     /// The buffer [`Plan::upload`] allocated; `None` when the caller owns the memory.
     _owned: Option<DeviceBuffer>,
     /// Per launch: the shape, the first item, the number of items, the most rows of an
-    /// item, and whether the items may run on the direct kernel (converted entries, and
-    /// none bound to the tensor cores).
-    groups: Vec<(AttnShape, usize, usize, u32, bool)>,
+    /// item, whether the items may run on the direct kernel (converted entries, and none
+    /// bound to the tensor cores), and whether they carry the sliding-window flag.
+    groups: Vec<(AttnShape, usize, usize, u32, bool, bool)>,
     n_rows: u32,
     state_slots: u64,
     needs_merge: bool,
@@ -416,7 +420,7 @@ impl Plan {
                 item.slot,
                 item.swap_tile,
                 item.swap_entry,
-                item.pad,
+                item.window,
             ];
             for w in words {
                 dst[at..at + 4].copy_from_slice(&w.to_le_bytes());
@@ -462,7 +466,8 @@ impl Plan {
                     let items = &self.items[r.clone()];
                     let rows = items.iter().map(|i| i.n_rows).max().unwrap_or(0);
                     let direct = items.iter().all(AttnItem::direct);
-                    (*s, r.start, r.end - r.start, rows, direct)
+                    let sliding = items.iter().all(|i| i.flags & plan::ITEM_SLIDING != 0);
+                    (*s, r.start, r.end - r.start, rows, direct, sliding)
                 })
                 .collect(),
             n_rows: self.rows.len() as u32,
@@ -531,6 +536,8 @@ impl AttentionKernels {
         let mut attend = Vec::new();
         let mut merge = Vec::new();
         let mut prompt_int = Vec::new();
+        let mut prompt_slide = Vec::new();
+        let mut prompt_slide_int = Vec::new();
         let mut held_vecs = [[0; 5]; 2];
         for (i, d) in [256u32, 128].into_iter().enumerate() {
             for (s, shape) in AttnShape::ALL.into_iter().enumerate() {
@@ -550,7 +557,13 @@ impl AttentionKernels {
                 let f = module.function(&format!("ares_attn_d{d}_p128i"))?;
                 f.allow_dynamic_shared(AttnShape::prompt_smem_bytes(d, turing, true))?;
                 prompt_int.push((d, f));
+                let f = module.function(&format!("ares_attn_d{d}_p128is"))?;
+                f.allow_dynamic_shared(AttnShape::prompt_smem_bytes(d, turing, true))?;
+                prompt_slide_int.push((d, f));
             }
+            let f = module.function(&format!("ares_attn_d{d}_p128s"))?;
+            f.allow_dynamic_shared(AttnShape::prompt_smem_bytes(d, turing, false))?;
+            prompt_slide.push((d, f));
         }
         // The blocks of the prompt kernel that run at once (`PlanConfig::prompt_blocks`), from
         // this device's registers and shared memory: the fewest any of its variants holds on a
@@ -560,7 +573,13 @@ impl AttentionKernels {
         let prompts = prompts.map(|(d, _, f)| (*d, f, AttnShape::Prompt128.smem_bytes(*d, turing)));
         let integer =
             prompt_int.iter().map(|(d, f)| (*d, f, AttnShape::prompt_smem_bytes(*d, turing, true)));
-        for (d, f, bytes) in prompts.chain(integer) {
+        let slides = prompt_slide
+            .iter()
+            .map(|(d, f)| (*d, f, AttnShape::prompt_smem_bytes(*d, turing, false)));
+        let slides_int = prompt_slide_int
+            .iter()
+            .map(|(d, f)| (*d, f, AttnShape::prompt_smem_bytes(*d, turing, true)));
+        for (d, f, bytes) in prompts.chain(integer).chain(slides).chain(slides_int) {
             let held =
                 f.blocks_per_multiprocessor(AttnShape::Prompt128.threads(d, turing), bytes)?;
             if held == 0 {
@@ -594,6 +613,8 @@ impl AttentionKernels {
             encode_tile_f32: module.function("ares_attn_encode_tile_f32")?,
             attend,
             prompt_int,
+            prompt_slide,
+            prompt_slide_int,
             turing,
             held_vecs,
             direct,
@@ -632,7 +653,7 @@ impl AttentionKernels {
         let st_acc = buffers.scratch;
         let st_lse = buffers.scratch.offset(acc_bytes);
         let gate = buffers.gate.unwrap_or(DevicePtr::NULL);
-        for (shape, first, count, max_rows, direct) in &plan.groups {
+        for (shape, first, count, max_rows, direct, sliding) in &plan.groups {
             let vecs = max_rows * geo.q_per_kv;
             let quantized = *direct && geo.k != CacheFormat::F16 && geo.v != CacheFormat::F16;
             if quantized && vecs <= DIRECT_MAX_VECS {
@@ -676,15 +697,33 @@ impl AttentionKernels {
                 continue;
             }
             // Converted entries with K quantized: the prompt kernel's scores in integers, where
-            // that kernel fits the device (else the f16 prompt kernel takes them).
+            // that kernel fits the device (else the f16 prompt kernel takes them). Sliding
+            // items have their own prompt kernels, built with the sliding mask.
             let integer = *shape == AttnShape::Prompt128 && *direct && geo.k != CacheFormat::F16;
-            let integer = self.prompt_int.iter().find(|(dd, _)| integer && *dd == d);
-            let (function, smem) = match integer {
-                Some((_, f)) => (Some(f), AttnShape::prompt_smem_bytes(d, self.turing, true)),
-                None => (
-                    self.attend.iter().find(|(dd, s, _)| *dd == d && s == shape).map(|(_, _, f)| f),
-                    shape.smem_bytes(d, self.turing),
-                ),
+            let (function, smem) = if *shape == AttnShape::Prompt128 && *sliding {
+                let int = integer
+                    .then(|| self.prompt_slide_int.iter().find(|(dd, _)| *dd == d))
+                    .flatten();
+                match int {
+                    Some((_, f)) => (Some(f), AttnShape::prompt_smem_bytes(d, self.turing, true)),
+                    None => (
+                        self.prompt_slide.iter().find(|(dd, _)| *dd == d).map(|(_, f)| f),
+                        AttnShape::prompt_smem_bytes(d, self.turing, false),
+                    ),
+                }
+            } else {
+                let integer =
+                    integer.then(|| self.prompt_int.iter().find(|(dd, _)| *dd == d)).flatten();
+                match integer {
+                    Some((_, f)) => (Some(f), AttnShape::prompt_smem_bytes(d, self.turing, true)),
+                    None => (
+                        self.attend
+                            .iter()
+                            .find(|(dd, s, _)| *dd == d && s == shape)
+                            .map(|(_, _, f)| f),
+                        shape.smem_bytes(d, self.turing),
+                    ),
+                }
             };
             let function = function.ok_or_else(|| Error::Invalid {
                 what: "attention",

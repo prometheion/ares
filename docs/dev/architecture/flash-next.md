@@ -643,7 +643,7 @@ What its files differ in:
   thinking without white space around the tags (`<think>...</think>answer`, `<think></think>` for
   none) and a tool's result as a turn of its own; the model writes `</think>` the same way.
 - BF16's file stores the shared experts' gates as `[2048, 1]` where the quants have `[2048]`
-  (`Table::vector_or_column`).
+  (`Table::vector`, which compares shapes ignoring trailing 1s: `ares_gguf::trimmed_dims`).
 
 How close the device is to the reference, per layer and over all layers, is in
 [`qwen4-35b.md`](../experiments/qwen4-35b.md): each layer as close as Flash-Next's, the difference
