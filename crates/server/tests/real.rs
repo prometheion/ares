@@ -195,8 +195,22 @@ fn a_chat_gives_the_same_text_streamed_and_plain_for_the_same_seed() {
         let (chunks, done) = reply.events();
         assert!(done, "the stream ends with [DONE]");
         // The stream's prompt came from the cache but for its last token, which
-        // a step of one row computed.
-        same_up_to_a_near_tie("streamed and plain, same seed", &streamed_text(&chunks), &text, 24);
+        // a step of one row computed. The first plain reply computed all of its
+        // prompt in a bigger step, and a sampled pick of the synthetic model's
+        // flat distribution moves with rounding at such a step's size (the texts
+        // part after 6 characters in 4 runs of 11). So the stream is compared with
+        // a plain reply that also reads its prompt from the cache: the same
+        // steps, the same text.
+        let again = server.post("/v1/chat/completions", &server.chat(question, sampled.clone()));
+        assert_eq!(again.status, 200, "{}", again.body);
+        let again = again.json()["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+        assert_eq!(streamed_text(&chunks), again, "streamed and plain, same seed");
+        same_up_to_a_near_tie(
+            "plain, with the prompt computed and from the cache",
+            &again,
+            &text,
+            0,
+        );
         assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
         let finish = &chunks[chunks.len() - 2];
         assert_eq!(finish["choices"][0]["finish_reason"], "length");
