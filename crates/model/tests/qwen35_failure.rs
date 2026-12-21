@@ -18,8 +18,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ares_api::{
-    Engine, EngineError, Event, EventSink, GenerateRequest, LogprobRequest, Message, Prompt,
-    RequestId, Role, Sampling,
+    Engine, EngineError, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role,
+    Sampling,
 };
 use ares_cuda::{Device, DeviceBuffer, Precision, Wait, device_count};
 use ares_gguf::Gguf;
@@ -27,6 +27,8 @@ use ares_model::qwen35::device::{Options, Qwen35, Spread};
 use ares_runtime::testing::{Failure, Fault, Faulty};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, RuntimeError};
 use ares_tokenizer::Tokenizer;
+
+use common::helpers::{TokenPick, pick_of, pick_request};
 
 mod common;
 
@@ -46,11 +48,13 @@ fn model_path() -> Option<common::ModelFile> {
 }
 
 fn model(path: &Path, fault: Fault) -> Faulty<Qwen35> {
-    // Exact products: two sequences beside each other and alone then give
-    // the same tokens and log-probabilities; the failure path does not
-    // depend on which products run.
+    // The server's products: with them the tensor split exchanges its halves
+    // through the f16 wire, the path whose merge waits on flags and hangs when
+    // a part fails. Two sequences beside each other and alone then give the
+    // same tokens and log-probabilities up to the rounding of the products,
+    // which `assert_logprobs_close` allows.
     let options = Options {
-        precision: Precision::Exact,
+        precision: Precision::Fast,
         max_rows: 64,
         logit_rows: 4,
         window_rows: 0,
@@ -227,7 +231,7 @@ fn a_device_that_fails_while_serving_ends_the_request_with_an_error_and_the_runt
 #[derive(Debug)]
 struct Answer {
     text: String,
-    logprobs: Vec<(u32, f32)>,
+    logprobs: Vec<TokenPick>,
 }
 
 /// The answer of request `id` to the chat message `text`, of `max_tokens` greedy tokens, on a
@@ -253,7 +257,7 @@ fn ask(
         },
         sampling: Sampling {
             temperature: Some(0.0),
-            logprobs: Some(LogprobRequest { top: 0, after_chain: false }),
+            logprobs: Some(pick_request()),
             ..Sampling::default()
         },
         max_tokens: Some(max_tokens),
@@ -277,7 +281,7 @@ fn ask(
             match rx.recv_timeout(PATIENCE) {
                 Ok(Event::Text(piece)) => text.push_str(&piece),
                 Ok(Event::Logprobs(probs)) => {
-                    logprobs.extend(probs.iter().map(|p| (p.token, p.logprob)));
+                    logprobs.extend(probs.iter().map(pick_of));
                 }
                 Ok(Event::Done { .. }) => break Ok(Answer { text, logprobs }),
                 Ok(Event::Error(error)) => break Err(error),

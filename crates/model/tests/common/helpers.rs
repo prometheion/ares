@@ -147,33 +147,32 @@ impl Rng {
     }
 }
 
-/// Checks that two runs of a request gave the same tokens and the same
-/// log-probabilities, up to `limit` nats (rounding differs with the sizes of
-/// the steps that compute a row). A missing or wrong state moves a token or
-/// its probability far beyond that.
-#[track_caller]
-pub fn assert_logprobs_close(what: &str, got: &[(u32, f32)], want: &[(u32, f32)], limit: f32) {
-    assert_eq!(want.len(), got.len(), "{what}: {} tokens against {}", got.len(), want.len());
-    assert!(!want.is_empty(), "{what}: no token probability was reported");
-    for (i, (&(got_token, got_lp), &(want_token, want_lp))) in got.iter().zip(want).enumerate() {
-        let diff = (got_lp - want_lp).abs();
-        if got_token != want_token {
-            // Two runs may pick different tokens at a near tie; their
-            // log-probabilities are then the same within the limit. After
-            // that the contexts differ and the rest is expected to differ.
-            assert!(
-                diff <= limit,
-                "{what}: token {i}: {got_token} (logprob {got_lp}) against {want_token} \
-                 ({want_lp}), {diff} nats apart, not a near tie"
-            );
-            return;
-        }
-        assert!(
-            diff <= limit,
-            "{what}: token {i} ({want_token}): logprob {got_lp} against {want_lp}, {diff} nats \
-             apart"
-        );
+/// How many of the most probable tokens a request that is compared with
+/// [`assert_logprobs_close`] asks for with each token.
+pub const PICK_TOP: u32 = 8;
+
+/// The request for the probabilities [`assert_logprobs_close`] reads.
+pub const fn pick_request() -> ares_api::LogprobRequest {
+    ares_api::LogprobRequest { top: PICK_TOP, after_chain: false }
+}
+
+/// The pick `probs` reports.
+pub fn pick_of(probs: &ares_api::TokenProbs) -> TokenPick {
+    TokenPick {
+        token: probs.token,
+        logprob: probs.logprob,
+        top: probs.alternatives.iter().map(|a| (a.token, a.logprob)).collect(),
     }
+}
+
+pub use ares_testing::picks::TokenPick;
+
+/// [`ares_testing::picks::assert_close`]: two runs of a request give the same
+/// tokens and log-probabilities within `limit` nats, or a near tie where both
+/// runs agree on both tokens.
+#[track_caller]
+pub fn assert_logprobs_close(what: &str, got: &[TokenPick], want: &[TokenPick], limit: f32) {
+    ares_testing::picks::assert_close(what, got, want, limit);
 }
 
 /// The log-probabilities of a row of logits, as the self-check judges them.

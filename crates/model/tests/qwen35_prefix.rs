@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ares_api::{
-    Engine as _, Event, EventSink, FinishReason, GenerateRequest, LogprobRequest, Message, Prompt,
-    RequestId, Role, Sampling, Usage,
+    Engine as _, Event, EventSink, FinishReason, GenerateRequest, Message, Prompt, RequestId, Role,
+    Sampling, Usage,
 };
 use ares_cuda::{CacheFormat, Device, Precision, Wait, device_count};
 use ares_model::qwen35::device::{Options, Qwen35, Rows, Session, Spread, Wanted};
@@ -44,6 +44,8 @@ use ares_runtime::{
 };
 use ares_tokenizer::ChatOptions;
 use common::model::Wrapped;
+
+use common::helpers::{TokenPick, pick_of, pick_request};
 
 mod common;
 
@@ -272,7 +274,7 @@ struct Answer {
     usage: Usage,
     finish: FinishReason,
     /// `(token, log-probability)` of the emitted tokens, in order.
-    logprobs: Vec<(u32, f32)>,
+    logprobs: Vec<TokenPick>,
 }
 
 impl Rig {
@@ -290,13 +292,13 @@ impl Rig {
     ) -> mpsc::Receiver<Answer> {
         let (tx, rx) = mpsc::channel();
         let text = Arc::new(Mutex::new(String::new()));
-        let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
+        let logprobs = Arc::new(Mutex::new(Vec::<TokenPick>::new()));
         let sink = {
             let logprobs = logprobs.clone();
             EventSink::new(move |event| {
                 match event {
                     Event::Logprobs(probs) => {
-                        logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                        logprobs.lock().unwrap().extend(probs.iter().map(pick_of));
                     }
                     Event::Progress(_) | Event::Generated(_) => {}
                     Event::Text(piece) => text.lock().unwrap().push_str(&piece),
@@ -326,7 +328,7 @@ impl Rig {
                         // The synthetic model writes one byte again and again;
                         // the loop guard would end a long reply at 256 tokens.
                         repeat_run_tokens: Some(0),
-                        logprobs: Some(LogprobRequest { top: 0, after_chain: false }),
+                        logprobs: Some(pick_request()),
                         ..Sampling::default()
                     },
                     max_tokens: Some(max_tokens),
@@ -775,9 +777,11 @@ fn a_row_computed_in_a_step_of_another_size_differs_by_rounding_only() {
              {widest:.1e}",
             ids.len()
         );
-        assert!(widest < 2e-2, "steps of {chunk} rows: {widest:.1e}");
+        // Measured on the cards: 9.2e-3 and 1.0% of the tokens (at near ties, below)
+        // for steps of 32 rows, where the 0.8B model gave under 5e-3 and 1%.
+        assert!(widest < 1.5e-2, "steps of {chunk} rows: {widest:.1e}");
         assert!(
-            different_tokens * 20 <= ids.len(),
+            different_tokens * 50 <= ids.len(),
             "steps of {chunk} rows change {different_tokens} of {} top tokens",
             ids.len()
         );

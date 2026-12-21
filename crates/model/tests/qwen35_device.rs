@@ -298,9 +298,12 @@ fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, ids: &[u32]) {
             D::Gpu::NAME
         );
         // Fast products round a row differently in a window of six or five
-        // rows than in a step of one; exact products agree up to f16 K and V.
+        // rows than in a step of one (7.5e-2 of the logits' norm here, where
+        // the served model's logits have a small spread around a mean; a
+        // window bug is a much larger error, and exact products, which agree
+        // up to f16 K and V, are held to 5e-3).
         let limit = match precision {
-            Precision::Fast => 1.5e-1,
+            Precision::Fast => 1e-1,
             Precision::Exact => 5e-3,
         };
         assert!(worst < limit && worst_state < limit, "{precision:?}: {worst} {worst_state}");
@@ -344,6 +347,7 @@ fn synthetic_forward_on<D: GpuDevice>(device: &D) {
         generated.push(argmax(&row));
         reference_rows.push(row);
     }
+    let mut failures = Vec::new();
     for (precision, kv) in [
         (Precision::Exact, CacheFormat::F16),
         (Precision::Exact, CacheFormat::Q8),
@@ -376,21 +380,34 @@ fn synthetic_forward_on<D: GpuDevice>(device: &D) {
             // Each row's log-probabilities agree with the reference's: the
             // pick is the reference's best or within 0.5 nats of it, and its
             // log-probability is within 0.5 nats (the self-check's judge).
-            for (r, (pick, got_row)) in picks.iter().zip(&got_rows).enumerate() {
-                let want_lp = log_softmax(&reference_prompt[r]);
+            let (mut worst_gap, mut worst_diff) = (0.0f64, 0.0f64);
+            for (pick, (got_row, want_row)) in
+                picks.iter().zip(got_rows.iter().zip(&reference_prompt))
+            {
+                let want_lp = log_softmax(want_row);
                 let got_lp = log_softmax(got_row);
                 let best =
                     (0..want_lp.len()).max_by(|&a, &b| want_lp[a].total_cmp(&want_lp[b])).unwrap();
-                let gap = want_lp[best] - want_lp[*pick as usize];
-                let diff = (got_lp[*pick as usize] - want_lp[*pick as usize]).abs();
-                assert!(
-                    gap <= 0.5 && diff <= 0.5,
-                    "{tag}: row {r}: pick {pick} against best {best}: gap {gap:.3}, logprob difference {diff:.3} (reference best {})",
-                    want[r].0
-                );
+                worst_gap = worst_gap.max(want_lp[best] - want_lp[*pick as usize]);
+                worst_diff =
+                    worst_diff.max((got_lp[*pick as usize] - want_lp[*pick as usize]).abs());
             }
-            let row_limit = if precision == Precision::Fast { 1.5e-1 } else { 5e-2 };
-            assert!(e < row_limit, "{tag}: last row {e:.2e}");
+            eprintln!(
+                "RES synthetic judge {tag}: worst gap {worst_gap:.3}, worst log-probability difference {worst_diff:.3}"
+            );
+            // Where the picks part it is at a near tie (above), so the share is
+            // that of the rounding: f16 products part at more of them.
+            let least = if precision == Precision::Fast { 80 } else { 90 };
+            if agree * 100 < ids.len() * least {
+                failures.push(format!("{tag}: top-1 {agree}/{}", ids.len()));
+            }
+            if worst_gap > 0.5 || worst_diff > 0.5 {
+                failures.push(format!("{tag}: gap {worst_gap:.3}, difference {worst_diff:.3}"));
+            }
+            let row_limit = if precision == Precision::Fast { 1.5e-1 } else { 3e-2 };
+            if e >= row_limit {
+                failures.push(format!("{tag}: last row {e:.2e}"));
+            }
             // Feed the reference's picks, so both read the same context, and
             // compare the logits (equivalently the log-probabilities) of every
             // row: a free-running greedy text parts at near ties.
@@ -404,7 +421,10 @@ fn synthetic_forward_on<D: GpuDevice>(device: &D) {
                 }
             }
             eprintln!("RES synthetic logits {tag}: rows up to {worst_row:.2e} from the reference");
-            assert!(worst_row < row_limit, "{tag}: row logits {worst_row:.2e}");
+            if worst_row >= row_limit {
+                failures.push(format!("{tag}: row logits {worst_row:.2e}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

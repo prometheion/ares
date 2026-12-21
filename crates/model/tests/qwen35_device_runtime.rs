@@ -22,7 +22,7 @@ use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, TokenFilter};
 use ares_sampler::TokenMask;
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
-use common::helpers::{argmax_lead, log_softmax};
+use common::helpers::{TokenPick, argmax_lead, log_softmax, pick_of, pick_request};
 
 mod common;
 
@@ -375,20 +375,20 @@ fn graphs_give_the_bits_of_their_launches_on_every_placement_on<D: TestDevice>()
 /// A chat answer's text and its `(token, log-probability)` list.
 struct Chat {
     text: String,
-    logprobs: Vec<(u32, f32)>,
+    logprobs: Vec<TokenPick>,
 }
 
 fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> Chat {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));
-    let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
+    let logprobs = Arc::new(Mutex::new(Vec::<TokenPick>::new()));
     let sink = {
         let text = text.clone();
         let logprobs = logprobs.clone();
         EventSink::new(move |event| {
             match event {
                 Event::Logprobs(probs) => {
-                    logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                    logprobs.lock().unwrap().extend(probs.iter().map(pick_of));
                 }
                 Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => text.lock().unwrap().push_str(&piece),
@@ -412,10 +412,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> Chat {
                     variables: Vec::new(),
                     continue_final: false,
                 },
-                sampling: Sampling {
-                    logprobs: Some(LogprobRequest { top: 0, after_chain: false }),
-                    ..Sampling::default()
-                },
+                sampling: Sampling { logprobs: Some(pick_request()), ..Sampling::default() },
                 max_tokens: Some(max_tokens),
                 stop: Vec::new(),
                 draft: true,
@@ -694,7 +691,15 @@ fn every_kind_of_sampler_setting_answers_on<D: TestDevice>() {
     let question =
         "Write the line 'the quick brown fox jumps over the lazy dog' four times, numbered.";
     let sampled = |f: &dyn Fn(&mut Sampling)| {
-        let mut s = Sampling { temperature: Some(0.8), seed: Some(99), ..Sampling::default() };
+        // The synthetic model has no wish to stop: an end token comes up by
+        // chance, at about one in a few hundred tokens, and these settings
+        // are checked on answers that run on.
+        let mut s = Sampling {
+            temperature: Some(0.8),
+            seed: Some(99),
+            ignore_eos: true,
+            ..Sampling::default()
+        };
         f(&mut s);
         s
     };
@@ -769,6 +774,7 @@ fn every_kind_of_sampler_setting_answers_on<D: TestDevice>() {
                 temperature: Some(0.0),
                 repeat_penalty: Some(1.3),
                 repeat_last_n: Some(32),
+                ignore_eos: true,
                 ..Sampling::default()
             },
         ),

@@ -7,8 +7,7 @@
 //! Needs `ARES_TEST_CUDA=1` (or `ARES_TEST_VULKAN=1`), and says so when it
 //! skips. `ARES_TEST_DEVICE` picks the GPU (default 0).
 
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_tokenizer::Tokenizer;
@@ -30,7 +29,7 @@ mod common;
 fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     let Some(device) = gpu() else { return };
     let path = qwen35_path();
-    let gguf = Gguf::open(path).unwrap();
+    let gguf = Gguf::open(&path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -137,17 +136,8 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
     assert!(moved > 3.0 * worst, "the positions should matter: {moved} against {worst}");
 }
 
-/// The synthetic byte-level model.
-fn qwen35_path() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("ares-qwen35-images-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("synthetic-qwen35.gguf");
-        let shape =
-            Shape { matrix_type: GgmlType::F32, printable_output: false, ..Shape::served() };
-        Synthetic::new(shape).write(&path).unwrap();
-        path
-    })
-    .clone()
+/// The synthetic byte-level model in a file removed when the guard is dropped.
+fn qwen35_path() -> common::ModelFile {
+    let shape = Shape { matrix_type: GgmlType::F32, printable_output: false, ..Shape::served() };
+    common::ModelFile::new("qwen35-images", "synthetic-qwen35.gguf", &Synthetic::new(shape).bytes())
 }

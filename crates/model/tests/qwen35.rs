@@ -323,12 +323,12 @@ fn a_missing_tensor_is_named() {
 #[test]
 fn a_tensor_the_architecture_has_no_use_for_is_named() {
     let mut synth = Synth::new(Spec::default());
-    synth.tensors.push(common::Tensor {
-        name: "blk.0.attn_q.weight".into(),
-        dims: vec![64, 64],
-        values: vec![0.0; 64 * 64],
-        ty: GgmlType::F32,
-    });
+    synth.tensors.push(common::Tensor::new(
+        "blk.0.attn_q.weight".into(),
+        vec![64, 64],
+        GgmlType::F32,
+        vec![0.0; 64 * 64],
+    ));
     let e = load_error(&synth.builder());
     assert!(
         matches!(&e, Error::File(FileError::UnexpectedTensor { name, .. }) if name == "blk.0.attn_q.weight"),
@@ -422,21 +422,17 @@ fn a_model_with_the_other_head_layout_matches_too() {
 /// implementation of the architecture.
 #[test]
 fn the_served_dimensions_match_the_independent_implementation() {
-    let mut synth = Synth::new(Spec { printable_output: false, ..Spec::served() });
+    let synth = Synth::new(Spec { printable_output: false, ..Spec::served() });
     let dir = TempDir::new("served-reference");
     let path = dir.file("served.gguf", &synth.bytes());
     let gguf = Gguf::open(&path).unwrap();
-    // The independent implementation reads the values the file carries, after
-    // its `Q4_K` blocks are decoded, not the generator's pre-quantization
-    // values.
-    for tensor in &mut synth.tensors {
-        if tensor.ty == GgmlType::F32 {
-            continue;
-        }
+    // The independent implementation reads the generator's values; the file
+    // decodes to the same values, `Q4_K` blocks included.
+    for tensor in &synth.tensors {
         let info = gguf.tensor(&tensor.name).unwrap();
         let mut decoded = vec![0.0f32; tensor.values.len()];
         ares_quant::dequantize(info.ty, gguf.data(info), &mut decoded).unwrap();
-        tensor.values = decoded;
+        assert_eq!(decoded, tensor.values, "{} decodes to what the generator holds", tensor.name);
     }
     let prompt = common::synthetic_prompt(8, synth.shape.n_vocab, 3);
     let expected = naive(&synth, &prompt);

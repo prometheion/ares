@@ -6,13 +6,18 @@
 //! The model is split by tensor over both devices with exact products (the
 //! fast kernels are held to the same in `qwen35_windows.rs`,
 //! `qwen35_device_runtime.rs` and the server's `tests/real.rs`): a row
-//! computes the same in a window of several rows as alone, and the texts can
-//! be compared:
+//! computes the same in a window of several rows as alone. On the real model
+//! the texts and tokens are compared and are the same; the synthetic model's
+//! distributions are flat enough for a near tie to break the other way, so its
+//! answers are compared by their picks (a different token must be a near tie
+//! of both runs' distributions):
 //!
 //! - the text with the model's own drafts is the text without them, for
 //!   the most probable token and for sampled tokens (same seed);
-//! - drafts are made on the device and (on the real model) a good share of
-//!   them is accepted;
+//! - drafts are made on the device and a good share of them is accepted on the
+//!   real model; on the synthetic model, whose random draft head is hardly ever
+//!   right, the head may pick only the token the run without drafts wrote
+//!   second, so that that draft is accepted;
 //! - the same with the DFlash drafter (`ARES_TEST_DFLASH_27B` names its file),
 //!   alone and next to the MTP block.
 
@@ -20,16 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use ares_api::{
-    Engine, Event, EventSink, GenerateRequest, LogprobRequest, Message, Prompt, RequestId, Role,
-    Sampling,
+    Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling,
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
-use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{Counters, GpuConfig, Runtime, RuntimeConfig};
-use ares_tokenizer::{ChatOptions, EncodeOptions};
-use common::helpers::env_path;
+use common::helpers::{TokenPick, assert_logprobs_close, env_path, pick_of, pick_request};
 
 mod common;
 
@@ -40,7 +42,7 @@ mod kv_env;
 #[derive(Clone)]
 struct Reply {
     text: String,
-    logprobs: Vec<(u32, f32)>,
+    logprobs: Vec<TokenPick>,
 }
 
 fn ask(
@@ -52,9 +54,9 @@ fn ask(
 ) -> Reply {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));
-    let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
+    let logprobs = Arc::new(Mutex::new(Vec::<TokenPick>::new()));
     if sampling.logprobs.is_none() {
-        sampling.logprobs = Some(LogprobRequest { top: 0, after_chain: false });
+        sampling.logprobs = Some(pick_request());
     }
     let sink = {
         let text = text.clone();
@@ -62,7 +64,7 @@ fn ask(
         EventSink::new(move |event| {
             match event {
                 Event::Logprobs(probs) => {
-                    logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                    logprobs.lock().unwrap().extend(probs.iter().map(pick_of));
                 }
                 Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => text.lock().unwrap().push_str(&piece),
@@ -116,39 +118,37 @@ fn answers(
     answers_with(model, vocabulary, drafts, questions, &Drafting::default())
 }
 
-/// A draft vocabulary of the one token the model picks second after
-/// `question` (the token after its first reply token). With the draft head
-/// allowed to pick only that token the chain's first draft is accepted; the
-/// test needs an accepted draft to prove the draft path runs end to end.
-fn second_token_vocabulary(model: &Path, question: &str) -> Arc<[u32]> {
-    let (gguf, tokenizer) = common::opened(model);
-    let text = tokenizer
-        .render_chat(
-            &[ares_tokenizer::Message::new("user", question)],
-            &[],
-            &ChatOptions::default(),
-        )
-        .unwrap();
-    let prompt = tokenizer.encode(text, EncodeOptions { add_special: true, parse_special: true });
-    let config = Config::from_gguf(&gguf).unwrap();
-    let weights = Weights::load(&gguf, &config).unwrap();
-    let reference = Reference::new(&config, &weights);
-    let mut state = SequenceState::new(&config);
-    let window = reference.forward(&mut state, &prompt, LogitRows::Last).unwrap();
-    let first = window
-        .logits
-        .chunks_exact(config.n_vocab)
-        .next()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .unwrap()
-        .0 as u32;
-    let window = reference.forward(&mut state, &[first], LogitRows::Last).unwrap();
-    let second =
-        window.logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
-    Arc::from(vec![second])
+/// A draft vocabulary of the one token the run without drafts wrote second in
+/// its most probable answer to the first question. With the draft head allowed
+/// to pick only that token, the first draft of that answer's second step is
+/// accepted, whatever the weights of the head: the test needs an accepted
+/// draft to show that the draft path runs end to end, and the run without
+/// drafts says which token the engine writes there (not a reference that
+/// renders the prompt and breaks ties as the engine may not). A random head is
+/// otherwise right so rarely that the scheduler stops drafting after a few
+/// tries.
+fn second_token(plain: &[Reply]) -> Arc<[u32]> {
+    let answer = &plain[0].logprobs;
+    assert!(answer.len() >= 2, "the most probable answer has two tokens");
+    Arc::from(vec![answer[1].token])
+}
+
+/// Checks that the answers `drafted` of a run with drafts are those of the run
+/// without them. On a real model the text and the tokens are the same and the
+/// log-probabilities agree within `limit`; on the synthetic model, whose
+/// distributions are flat, a near tie may be broken the other way, so the
+/// tokens are compared the way [`assert_logprobs_close`] does.
+#[track_caller]
+fn same_answers(what: &str, plain: &[Reply], drafted: &[Reply], exact: bool, limit: f32) {
+    assert_eq!(plain.len(), drafted.len(), "{what}: answers");
+    for (i, (a, b)) in plain.iter().zip(drafted).enumerate() {
+        if exact {
+            assert_eq!(a.text, b.text, "{what}: answer {i}: the drafts changed the text");
+            let tokens = |r: &Reply| r.logprobs.iter().map(|p| p.token).collect::<Vec<_>>();
+            assert_eq!(tokens(a), tokens(b), "{what}: answer {i}: the drafts changed the tokens");
+        }
+        assert_logprobs_close(&format!("{what}: answer {i}"), &b.logprobs, &a.logprobs, limit);
+    }
 }
 
 /// The drafters of a run and where the model is.
@@ -253,10 +253,10 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
     ];
     let mut vocabulary: Option<Arc<[u32]>> = std::env::var_os("ARES_TEST_DRAFT_VOCAB")
         .map(|path| ares_model::files::read_draft_vocabulary(path.as_ref()).unwrap().into());
+    let (plain, _) = answers(model, None, 0, &questions);
     if synthetic && vocabulary.is_none() {
-        vocabulary = Some(second_token_vocabulary(model, questions[0]));
+        vocabulary = Some(second_token(&plain));
     }
-    let (plain, _) = answers(model, vocabulary.as_ref(), 0, &questions);
     let (drafted, counters) = answers(model, vocabulary.as_ref(), 3, &questions);
     let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
     eprintln!(
@@ -270,21 +270,7 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
         counters.tokens,
         counters.steps,
     );
-    assert_eq!(plain.len(), drafted.len());
-    for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
-        eprintln!(
-            "RES answer {i} ({}): {} characters, {} log-probabilities equal the run without drafts",
-            if i % 2 == 0 { "most probable" } else { "sampled" },
-            a.text.chars().count(),
-            a.logprobs.len()
-        );
-        crate::common::helpers::assert_logprobs_close(
-            &format!("answer {i} with the model's own drafts"),
-            &b.logprobs,
-            &a.logprobs,
-            5e-2,
-        );
-    }
+    same_answers("the model's own drafts", &plain, &drafted, !synthetic, 5e-2);
     assert!(counters.model_draft_links > 0, "the model drafted no link: {counters:?}");
     if !synthetic {
         assert!(tested[0] >= 50, "the model drafted: {tested:?}");
@@ -293,8 +279,10 @@ fn the_text_with_the_models_own_drafts_is_the_text_without() {
             "a third of the first drafts is accepted: {accepted:?}"
         );
     } else {
+        // The first draft of the first answer's second step is the token the
+        // run without drafts wrote there.
         assert!(tested[0] > 0, "the model drafted: {tested:?}");
-        assert!(accepted[0] > 0, "a draft was accepted: {accepted:?}");
+        assert!(accepted[0] > 0, "a draft was accepted: {accepted:?} of {tested:?}");
     }
 }
 
@@ -335,20 +323,7 @@ fn the_text_with_dflash_drafts_is_the_text_without() {
             counters.tokens,
             counters.steps,
         );
-        assert_eq!(plain.len(), drafted.len());
-        for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
-            eprintln!(
-                "RES answer {i}: {} characters, {} log-probabilities equal the run without drafts",
-                a.text.chars().count(),
-                a.logprobs.len()
-            );
-            crate::common::helpers::assert_logprobs_close(
-                &format!("answer {i} with the DFlash drafts"),
-                &b.logprobs,
-                &a.logprobs,
-                5e-2,
-            );
-        }
+        same_answers("the DFlash drafts", &plain, &drafted, true, 5e-2);
         if !mtp {
             assert!(tested[0] >= 20, "the DFlash drafter drafted: {tested:?}");
             assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
@@ -392,9 +367,9 @@ fn the_text_with_mtp_drafts_is_the_text_without_under_a_layer_split_and_from_a_f
         "Write a Python function that returns the n-th Fibonacci number.",
     ];
     let layer = Spread::Layer(vec![0.5, 0.5]);
-    let synthetic_vocabulary = synthetic.then(|| second_token_vocabulary(model, questions[0]));
     let plain_drafting = Drafting { mtp: false, spread: layer.clone(), ..Drafting::default() };
     let (plain, _) = answers_with(model, None, 0, &questions, &plain_drafting);
+    let synthetic_vocabulary = synthetic.then(|| second_token(&plain));
     let mut runs = vec![("the model file's block", None)];
     runs.extend(mtp_file.map(|file| ("the block of a file of its own", Some(file))));
     let mut accepted_of = Vec::new();
@@ -414,22 +389,14 @@ fn the_text_with_mtp_drafts_is_the_text_without_under_a_layer_split_and_from_a_f
             counters.tokens,
             counters.steps,
         );
-        assert_eq!(plain.len(), drafted.len(), "{what}: answers");
-        for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
-            crate::common::helpers::assert_logprobs_close(
-                &format!("{what}: answer {i} under a layer split"),
-                &b.logprobs,
-                &a.logprobs,
-                5e-2,
-            );
-        }
+        same_answers(&format!("{what} under a layer split"), &plain, &drafted, !synthetic, 5e-2);
         assert!(counters.model_draft_links > 0, "the model drafted no link: {counters:?}");
         if !synthetic {
             assert!(tested[0] >= 50, "the model drafted: {tested:?}");
             assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
         } else {
             assert!(tested[0] > 0, "the model drafted: {tested:?}");
-            assert!(accepted[0] > 0, "a draft was accepted ({what}): {accepted:?}");
+            assert!(accepted[0] > 0, "a draft was accepted ({what}): {accepted:?} of {tested:?}");
         }
         accepted_of.push((tested, accepted));
     }

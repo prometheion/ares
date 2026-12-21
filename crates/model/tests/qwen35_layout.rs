@@ -516,8 +516,8 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
             // carries in either case. The block's delta is compared, not
             // x_in plus it.
             let limit = match (layouts, precision) {
-                (Layouts::Device, _) | (_, Precision::Exact) => 1e-2,
-                _ => 1e-1,
+                (Layouts::Device, _) | (_, Precision::Exact) => 5e-3,
+                _ => 5e-2,
             };
             assert!(worst_r < limit, "{name} n={n}: recurrent block {worst_r}");
             assert!(worst_a < 5e-2, "{name} n={n}: attention block {worst_a}");

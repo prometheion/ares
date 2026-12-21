@@ -16,8 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use ares_api::{
-    Engine, Event, EventSink, GenerateRequest, LogprobRequest, Message, Prompt, RequestId, Role,
-    Sampling, Usage,
+    Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling, Usage,
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
@@ -25,6 +24,8 @@ use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
 use common::helpers::env_path;
+
+use common::helpers::{TokenPick, pick_of, pick_request};
 
 mod common;
 
@@ -37,7 +38,7 @@ struct Answer {
     /// Seconds from the first text to the end.
     rest: f64,
     /// `(token, log-probability)` of the emitted tokens, in order.
-    logprobs: Vec<(u32, f32)>,
+    logprobs: Vec<TokenPick>,
 }
 
 fn ask(
@@ -49,9 +50,9 @@ fn ask(
 ) -> Answer {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Mutex::new((String::new(), None::<Instant>)));
-    let logprobs = Arc::new(Mutex::new(Vec::<(u32, f32)>::new()));
+    let logprobs = Arc::new(Mutex::new(Vec::<TokenPick>::new()));
     if sampling.logprobs.is_none() {
-        sampling.logprobs = Some(LogprobRequest { top: 0, after_chain: false });
+        sampling.logprobs = Some(pick_request());
     }
     let sink = {
         let state = state.clone();
@@ -59,7 +60,7 @@ fn ask(
         EventSink::new(move |event| {
             match event {
                 Event::Logprobs(probs) => {
-                    logprobs.lock().unwrap().extend(probs.iter().map(|p| (p.token, p.logprob)));
+                    logprobs.lock().unwrap().extend(probs.iter().map(pick_of));
                 }
                 Event::Progress(_) | Event::Generated(_) => {}
                 Event::Text(piece) => {
