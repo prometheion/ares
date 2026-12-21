@@ -1,0 +1,81 @@
+#version 450
+#include "tower_common.glsl"
+
+// Layer norm of rows written as f16 activations (CUDA's `ares_tower_norm_f16`): `n_rows` rows
+// of the output, each made of `group` consecutive input rows of `n` values side by side (the
+// merger reads four patches as one row). Each input row is normalised on its own,
+// `(x - mean) / sqrt(variance + eps) * weight + bias`, with its mean and variance in f32; the
+// output row is then divided by the power of two of its largest value and written as f16 rows
+// of `n * group` values, with the factors behind them (`layer_f16.glsl`). One workgroup per
+// output row. The row is read from memory in every pass (the device's caches hold it): a row of
+// 4608 values in shared memory would be more than the 16 KiB every device has. `n` must be a
+// multiple of 4 and `group` at most 8; the values are computed twice, the second time to be
+// written, by the same `precise` arithmetic.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t weight;
+    uint64_t bias;
+    uint64_t out_;
+    uint n;
+    uint group;
+    uint n_rows;
+    float eps;
+} pc;
+
+shared float mean_of[8];
+shared float scale_of[8];
+
+float normalised(uint64_t src, uint i) {
+    const uint s = i / pc.n;
+    const uint k = i - s * pc.n;
+    precise float v = (ldf(src + 4 * uint64_t(i)) - mean_of[s]) * scale_of[s] * ldf(pc.weight + 4 * uint64_t(k));
+    precise float r = v + ldf(pc.bias + 4 * uint64_t(k));
+    return r;
+}
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint row = uint(g);
+    const uint n = pc.n;
+    const uint width = n * pc.group;
+    const uint64_t src = pc.x + 4 * uint64_t(row) * width;
+    for (uint s = 0; s < pc.group; s++) {
+        const uint64_t sub = src + 4 * uint64_t(s) * n;
+        float sum = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < n; i += 256) {
+            sum += ldf(sub + 4 * uint64_t(i));
+        }
+        const float mean = tower_block_sum(sum) / float(n);
+        float squares = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < n; i += 256) {
+            const float d = ldf(sub + 4 * uint64_t(i)) - mean;
+            squares += d * d;
+        }
+        const float variance = tower_block_sum(squares) / float(n);
+        if (gl_LocalInvocationID.x == 0u) {
+            mean_of[s] = mean;
+            scale_of[s] = 1.0 / sqrt(variance + pc.eps);
+        }
+    }
+    barrier();
+    float peak = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < width; i += 256) {
+        peak = max(peak, abs(normalised(src, i)));
+    }
+    peak = tower_block_max(peak);
+    float down, up;
+    f16_act_scale(peak, down, up);
+    for (uint c = gl_LocalInvocationID.x; c < width / 4; c += 256) {
+        const vec4 v = vec4(normalised(src, 4 * c), normalised(src, 4 * c + 1),
+                            normalised(src, 4 * c + 2), normalised(src, 4 * c + 3));
+        f16_act_store(pc.out_, uint64_t(row) * width + 4 * c, v, down);
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        FloatRef(f16_act_factor(pc.out_, width, pc.n_rows, row)).v[0] = up;
+    }
+}

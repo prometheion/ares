@@ -1,0 +1,82 @@
+#version 450
+#include "tower_common.glsl"
+
+// The patches' bias and learned positions (CUDA's `ares_tower_positions`): x = (x + patch_bias)
+// + position, where x holds the patch product of `pw * ph` patches of `n` values and the
+// position of a patch is the `side` x `side` table resized bilinearly to the `pw` x `ph` grid
+// (or the table's own cell when the grid is the table's size). Every operation is the
+// reference's, in its order, in f32 without contraction and with the correctly rounded
+// division of ggml's resize (`div_rn`), so the positions are its bits. One workgroup per patch.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t patch_bias;
+    uint64_t table;
+    uint n;
+    uint side;
+    uint pw;
+    uint ph;
+    float sfx;
+    float sfy;
+} pc;
+
+// The two cells of the position table around output cell `i` of a side of `out` cells, and the
+// weight of the second: ggml's bilinear resize with aligned corners, in f32 as it computes it
+// (`sf` is the host's (out - 1) / (side - 1)).
+void around(uint i, float sf, out uint lo, out uint hi, out float w) {
+    precise float pos = div_rn(float(i), sf);
+    const int f = int(floor(pos));
+    const int last = int(pc.side) - 1;
+    const int a = clamp(f, 0, last);
+    const int b = clamp(f + 1, 0, last);
+    lo = uint(a);
+    hi = uint(b);
+    precise float d = pos - float(a);
+    w = clamp(d, 0.0, 1.0);
+}
+
+float cell(uint y, uint xx, uint i) {
+    return ldf(pc.table + 4 * ((uint64_t(y) * pc.side + xx) * pc.n + i));
+}
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.pw) * pc.ph) {
+        return;
+    }
+    const uint p = uint(g);
+    const uvec2 at = patch_at(p, pc.pw / 2);
+    const uint py = at.x, px = at.y;
+    const uint64_t row = pc.x + 4 * uint64_t(p) * pc.n;
+    if (pc.pw == pc.side && pc.ph == pc.side) {
+        for (uint i = gl_LocalInvocationID.x; i < pc.n; i += 256) {
+            precise float t = ldf(row + 4 * uint64_t(i)) + ldf(pc.patch_bias + 4 * uint64_t(i));
+            precise float r = t + cell(py, px, i);
+            FloatRef(row + 4 * uint64_t(i)).v[0] = r;
+        }
+        return;
+    }
+    uint y0, y1, x0, x1;
+    float dy, dx;
+    around(py, pc.sfy, y0, y1, dy);
+    around(px, pc.sfx, x0, x1, dx);
+    precise float ex = 1.0 - dx;
+    precise float ey = 1.0 - dy;
+    for (uint i = gl_LocalInvocationID.x; i < pc.n; i += 256) {
+        precise float t00 = cell(y0, x0, i) * ex;
+        precise float p00 = t00 * ey;
+        precise float t01 = cell(y0, x1, i) * dx;
+        precise float p01 = t01 * ey;
+        precise float t10 = cell(y1, x0, i) * ex;
+        precise float p10 = t10 * dy;
+        precise float t11 = cell(y1, x1, i) * dx;
+        precise float p11 = t11 * dy;
+        precise float pos = p00 + p01;
+        pos = pos + p10;
+        pos = pos + p11;
+        precise float t = ldf(row + 4 * uint64_t(i)) + ldf(pc.patch_bias + 4 * uint64_t(i));
+        precise float r = t + pos;
+        FloatRef(row + 4 * uint64_t(i)).v[0] = r;
+    }
+}

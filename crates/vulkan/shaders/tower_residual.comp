@@ -1,0 +1,29 @@
+#version 450
+#include "tower_common.glsl"
+
+// The residual (CUDA's `ares_tower_residual`): x += y + bias, rows of `n` values (`n` a multiple
+// of 4), the bias added to the product before the product is added to the residual, each
+// addition rounded alone (`precise`). One invocation per four values; `n_values` is the number of
+// values of `x`.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t y;
+    uint64_t bias;
+    uint n;
+    uint n_values;
+} pc;
+
+void main() {
+    const uint64_t c = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (c >= uint64_t(pc.n_values / 4)) {
+        return;
+    }
+    const vec4 b = ldv4(pc.bias + 16 * (c % uint64_t(pc.n / 4)));
+    const vec4 v = ldv4(pc.y + 16 * c);
+    const vec4 r = ldv4(pc.x + 16 * c);
+    precise vec4 sum = v + b;
+    precise vec4 out_ = r + sum;
+    LVec4(pc.x + 16 * c).v[0] = out_;
+}

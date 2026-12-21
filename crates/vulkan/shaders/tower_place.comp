@@ -1,0 +1,33 @@
+#version 450
+#include "tower_common.glsl"
+
+// Columns of a result that was computed as part of a wider one, put in their place with their
+// bias (CUDA's `ares_tower_place`): dst[r][at + i] = src[r][i] + bias[i] for rows of `width`
+// values in `src` and of `dst_width` in `dst`. `bias` is the part's own or null. One invocation
+// per value.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t src;
+    uint64_t dst;
+    uint64_t bias;
+    uint n_rows;
+    uint width;
+    uint dst_width;
+    uint at;
+} pc;
+
+void main() {
+    const uint64_t i = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (i >= uint64_t(pc.n_rows) * pc.width) {
+        return;
+    }
+    const uint64_t r = i / pc.width;
+    const uint k = uint(i - r * pc.width);
+    const float v = ldf(pc.src + 4 * i);
+    precise float placed = v;
+    if (pc.bias != 0ul) {
+        placed = v + ldf(pc.bias + 4 * uint64_t(k));
+    }
+    FloatRef(pc.dst + 4 * (r * pc.dst_width + pc.at + k)).v[0] = placed;
+}

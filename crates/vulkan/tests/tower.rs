@@ -1,0 +1,701 @@
+//! Tests of the image tower's kernels (`TowerKernels`, `shaders/tower_*`) against host
+//! computations: the angles of the rotation are the f32 values nearest the exact sine and cosine;
+//! the f16 activations its norm and GELU write are the form of `prepare_prefill_activations`,
+//! byte for byte; the residual, the placing of parts and the positions are exact; the rotation
+//! and the attention are within the rounding of their f16 operands.
+//!
+//! This file is the twin of `crates/cuda/tests/tower.rs`: the same references and the same
+//! tolerances, so that the two backends are held to one standard. Like the other GPU tests they
+//! run only with `ARES_TEST_VULKAN=1`:
+//!
+//! ```sh
+//! ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test tower -- --test-threads=1 --nocapture
+//! ```
+//!
+//! `ARES_TEST_VULKAN_PLAIN=1` runs the kernels on a device whose cooperative matrices are left
+//! out, as the other tests do (`ares_vulkan::test_devices`).
+
+// The tests launch kernels on buffers they allocated a few lines earlier, with sizes taken from
+// the same shapes; a comment on each of the launches would repeat that.
+#![allow(clippy::undocumented_unsafe_blocks)]
+
+use std::sync::OnceLock;
+
+use ares_quant::{f16_to_f32, f32_to_f16};
+use ares_testing::Rng;
+use ares_vulkan::{
+    AttentionKind, Device, DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid,
+    PrefillKernels, PrefillPath, Stream, TowerKernels, test_devices,
+};
+
+/// The devices every test shares, opened once and never closed: the process leaves through
+/// [`leave`].
+static DEVICES: OnceLock<Option<&'static [Device]>> = OnceLock::new();
+
+/// Ends the process at once when it exits, with the status it exits with: no exit handler of the
+/// driver runs and no device is destroyed (see `tests/layers.rs`: the NVIDIA driver crashes when
+/// a device is destroyed while its compiler threads still work).
+extern "C" fn leave(status: i32, _: *mut std::ffi::c_void) {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { _exit(status) }
+}
+
+fn leave_at_exit() {
+    unsafe extern "C" {
+        fn on_exit(
+            callback: extern "C" fn(i32, *mut std::ffi::c_void),
+            arg: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    // SAFETY: registering a function that ends the process; it uses no argument.
+    unsafe { on_exit(leave, std::ptr::null_mut()) };
+}
+
+fn gpus() -> Option<&'static [Device]> {
+    *DEVICES.get_or_init(|| {
+        if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+            eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
+            return None;
+        }
+        let ordinals = test_devices().expect("the Vulkan loader");
+        if ordinals.is_empty() {
+            eprintln!("skipped: the switches leave no device (the reasons are above)");
+            return None;
+        }
+        let opened: Vec<Device> =
+            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
+        leave_at_exit();
+        Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
+    })
+}
+
+/// A device with its kernels and a stream; `None`, with the reason, on a device that cannot run
+/// the tower (no f16 arithmetic in shaders, no f16 tile kernels).
+struct Gpu {
+    device: Device,
+    kernels: Kernels,
+    tower: TowerKernels,
+    stream: Stream,
+}
+
+fn each_gpu(mut test: impl FnMut(&Gpu)) {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = Kernels::load(device).unwrap();
+        let tower = match TowerKernels::load(&kernels) {
+            Ok(tower) => tower,
+            Err(e) => {
+                eprintln!("skipped on {}: {e}", device.info().name);
+                continue;
+            }
+        };
+        let stream = Stream::new(device).unwrap();
+        test(&Gpu { device: device.clone(), kernels, tower, stream });
+    }
+}
+
+impl Gpu {
+    fn bytes(&self, data: &[u8]) -> DeviceBuffer {
+        let buffer = DeviceBuffer::new(&self.device, (data.len() as u64).max(16)).unwrap();
+        if !data.is_empty() {
+            buffer.write(0, data).unwrap();
+        }
+        buffer
+    }
+
+    fn floats(&self, data: &[f32]) -> DeviceBuffer {
+        self.bytes(&data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
+    }
+
+    /// A buffer of `bytes` bytes filled with a pattern, so that a kernel that does not write what
+    /// it should is seen.
+    fn poisoned(&self, bytes: u64) -> DeviceBuffer {
+        let buffer = DeviceBuffer::new(&self.device, bytes.max(16)).unwrap();
+        buffer.write(0, &vec![0xFFu8; bytes as usize]).unwrap();
+        buffer
+    }
+
+    fn download(&self, buffer: &DeviceBuffer, len: usize) -> Vec<u8> {
+        self.stream.synchronize().unwrap();
+        let mut bytes = vec![0u8; len];
+        buffer.read(0, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn read_f32(&self, buffer: &DeviceBuffer, n: usize) -> Vec<f32> {
+        self.download(buffer, n * 4)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    }
+
+    fn name(&self) -> String {
+        self.device.info().name.clone()
+    }
+}
+
+/// The distance in f32 steps between two values (the numbers' order, across zero too).
+fn steps(a: f32, b: f32) -> u32 {
+    let key = |x: f32| {
+        let bits = x.to_bits() as i32;
+        if bits < 0 { i64::from(i32::MIN) - i64::from(bits) } else { i64::from(bits) }
+    };
+    key(a).abs_diff(key(b)) as u32
+}
+
+/// The angle's cosine and sine from the kernel are the f32 nearest the exact ones (the host's
+/// f64, rounded once): at most one step away for every angle, and the same value for nearly all.
+/// The angles are those of the rotation (hundreds of radians, built by repeated multiplication
+/// with a step below one), small ones, exact multiples of pi/2 and the ends of the range.
+#[test]
+fn the_rotation_angles_are_correctly_rounded() {
+    each_gpu(|gpu| {
+        let mut rng = Rng(1);
+        let mut angles: Vec<f32> =
+            (0..100_000).map(|_| (f64::from(rng.unit() + 1.0) * 1024.0) as f32).collect();
+        angles.extend((0..20_000).map(|_| (f64::from(rng.unit() + 1.0) * 1e-3) as f32));
+        // Positions of a 128 x 128 grid of patches times the steps of 72-value heads.
+        let step = 10000f32.powf(-4.0 / 72.0);
+        for position in 0..128 {
+            let mut theta = position as f32;
+            for _ in 0..18 {
+                angles.push(theta);
+                theta *= step;
+            }
+        }
+        angles.extend([0.0, 1.0, 2.0, 0.5, 1e-9, 100.0, 255.999, 1e6, 16_777_215.0]);
+        angles.extend((1..40).map(|k| (k as f64 * std::f64::consts::FRAC_PI_2) as f32));
+        let n = angles.len();
+        let input = gpu.floats(&angles);
+        let out = gpu.poisoned(8 * n as u64);
+        unsafe { gpu.tower.cos_sin(&gpu.stream, input.ptr(), out.ptr(), n as u32).unwrap() };
+        let got = gpu.read_f32(&out, 2 * n);
+        let (mut exact, mut worst) = (0usize, 0u32);
+        for (i, angle) in angles.iter().enumerate() {
+            let a = f64::from(*angle);
+            for (value, expect) in [(got[2 * i], a.cos() as f32), (got[2 * i + 1], a.sin() as f32)]
+            {
+                let off = steps(value, expect);
+                exact += usize::from(off == 0);
+                worst = worst.max(off);
+                assert!(off <= 1, "angle {angle}: {value} against {expect} ({off} steps)");
+            }
+        }
+        eprintln!(
+            "{}: {n} angles, {:.3} % the exact value, at most {worst} step",
+            gpu.name(),
+            100.0 * exact as f64 / (2 * n) as f64
+        );
+        assert!(exact as f64 >= 0.995 * (2 * n) as f64, "{exact} of {} exact", 2 * n);
+    });
+}
+
+// ===== the row kernels
+
+/// The f32 values of `n_rows` rows of `n_in` f16 activations (the form of
+/// `prepare_prefill_activations` on the f16 path): each value times its row's factor, which is
+/// exact.
+fn decode_act(bytes: &[u8], n_in: usize, n_rows: usize) -> Vec<f32> {
+    let factors = (2 * n_rows * n_in).next_multiple_of(16);
+    let mut out = Vec::with_capacity(n_in * n_rows);
+    for r in 0..n_rows {
+        let at = factors + 4 * r;
+        let factor = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        for i in 0..n_in {
+            let at = 2 * (r * n_in + i);
+            out.push(f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])) * factor);
+        }
+    }
+    out
+}
+
+/// Encodes f32 rows with `prepare_prefill_activations` and returns the bytes.
+fn convert(gpu: &Gpu, values: &[f32], n_in: usize, n_rows: usize) -> Vec<u8> {
+    let x = gpu.floats(values);
+    let bytes = Kernels::prefill_activation_bytes(PrefillPath::F16, n_in as u32, n_rows as u32);
+    let out = gpu.poisoned(bytes);
+    unsafe {
+        gpu.kernels
+            .prepare_prefill_activations(
+                &gpu.stream,
+                PrefillPath::F16,
+                x.ptr(),
+                out.ptr(),
+                n_in as u32,
+                n_rows as u32,
+            )
+            .unwrap();
+    }
+    gpu.download(&out, bytes as usize)
+}
+
+/// The layer norm and the GELU write the form of `prepare_prefill_activations`: what they write,
+/// decoded and encoded again by it, is the same bytes; the values are the host's within the f16
+/// rounding of the row; padding is zero.
+#[test]
+fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
+    each_gpu(|gpu| {
+        let mut rng = Rng(7);
+        let (n, n_rows) = (1152usize, 9usize);
+        for group in [1usize, 4] {
+            let rows_in = n_rows * group;
+            // Values around an offset, some rows with a large one: the residual's look.
+            let mut x = rng.floats(rows_in * n, 3.0);
+            for (r, row) in x.chunks_mut(n).enumerate() {
+                let offset = if r.is_multiple_of(3) { 400.0 } else { 0.5 };
+                row.iter_mut().for_each(|v| *v += offset);
+                row[r % n] = 6000.0;
+            }
+            let weight = rng.floats(n, 2.0);
+            let bias = rng.floats(n, 0.5);
+            let width = n * group;
+            let bytes =
+                Kernels::prefill_activation_bytes(PrefillPath::F16, width as u32, n_rows as u32);
+            let out = gpu.poisoned(bytes);
+            let (xb, wb, bb) = (gpu.floats(&x), gpu.floats(&weight), gpu.floats(&bias));
+            unsafe {
+                gpu.tower
+                    .norm_f16(
+                        &gpu.stream,
+                        xb.ptr(),
+                        wb.ptr(),
+                        bb.ptr(),
+                        out.ptr(),
+                        n as u32,
+                        group as u32,
+                        n_rows as u32,
+                        1e-6,
+                    )
+                    .unwrap();
+            }
+            let ours = gpu.download(&out, bytes as usize);
+            let decoded = decode_act(&ours, width, n_rows);
+            assert_eq!(convert(gpu, &decoded, width, n_rows), ours, "group {group}");
+            // Against the host's norm in f64.
+            for (r, (row, out)) in x.chunks(n).zip(decoded.chunks(n)).enumerate() {
+                let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
+                let var =
+                    row.iter().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / n as f64;
+                let scale = 1.0 / (var + 1e-6).sqrt();
+                let expect: Vec<f64> = (0..n)
+                    .map(|i| {
+                        (f64::from(row[i]) - mean) * scale * f64::from(weight[i])
+                            + f64::from(bias[i])
+                    })
+                    .collect();
+                let top = expect.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                for (a, b) in out.iter().zip(&expect) {
+                    assert!((f64::from(*a) - b).abs() <= top * 1e-3, "row {r}: {a} against {b}");
+                }
+            }
+        }
+
+        // GELU: rows of 4304 values padded to 4352, a multiple of the kernels' step of 64.
+        let (n, pad) = (4304usize, 4352usize);
+        let y = rng.floats(n_rows * n, 30.0);
+        let bias = rng.floats(n, 5.0);
+        let bytes = Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
+        let out = gpu.poisoned(bytes);
+        let (yb, bb) = (gpu.floats(&y), gpu.floats(&bias));
+        unsafe {
+            gpu.tower
+                .gelu_f16(
+                    &gpu.stream,
+                    yb.ptr(),
+                    bb.ptr(),
+                    out.ptr(),
+                    n as u32,
+                    pad as u32,
+                    n_rows as u32,
+                )
+                .unwrap();
+        }
+        let ours = gpu.download(&out, bytes as usize);
+        let decoded = decode_act(&ours, pad, n_rows);
+        assert_eq!(convert(gpu, &decoded, pad, n_rows), ours, "GELU");
+        for (row, out) in y.chunks(n).zip(decoded.chunks(pad)) {
+            assert!(out[n..].iter().all(|v| *v == 0.0), "padding");
+            let gelu = |x: f64| {
+                0.5 * x
+                    * (1.0
+                        + ((2.0 / std::f64::consts::PI).sqrt() * x * (1.0 + 0.044715 * x * x))
+                            .tanh())
+            };
+            let expect: Vec<f64> =
+                row.iter().zip(&bias).map(|(v, b)| gelu(f64::from(*v + *b))).collect();
+            let top = expect.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            for (a, b) in out.iter().zip(&expect) {
+                assert!((f64::from(*a) - b).abs() <= top * 1e-3, "GELU {a} against {b}");
+            }
+        }
+    });
+}
+
+/// The residual, the placing of a part's columns and the positions are the host's operations in
+/// `f32`, bit for bit.
+#[test]
+fn residual_place_and_positions_are_exact() {
+    each_gpu(|gpu| {
+        let mut rng = Rng(11);
+        let (n, rows) = (1152usize, 37usize);
+        let x = rng.floats(rows * n, 5000.0);
+        let y = rng.floats(rows * n, 3.0);
+        let bias = rng.floats(n, 1.0);
+        let (xb, yb, bb) = (gpu.floats(&x), gpu.floats(&y), gpu.floats(&bias));
+        unsafe {
+            gpu.tower
+                .residual(&gpu.stream, xb.ptr(), yb.ptr(), bb.ptr(), n as u32, rows as u32)
+                .unwrap()
+        };
+        let ours = gpu.read_f32(&xb, rows * n);
+        for (i, v) in ours.iter().enumerate() {
+            assert_eq!(v.to_bits(), (x[i] + (y[i] + bias[i % n])).to_bits(), "residual {i}");
+        }
+
+        let (width, dst_width, at) = (300usize, 1000usize, 640usize);
+        let src = rng.floats(rows * width, 2.0);
+        let part_bias = rng.floats(width, 1.0);
+        let dst = gpu.bytes(&vec![0u8; rows * dst_width * 4]);
+        let (sb, pb) = (gpu.floats(&src), gpu.floats(&part_bias));
+        unsafe {
+            gpu.tower
+                .place(
+                    &gpu.stream,
+                    sb.ptr(),
+                    dst.ptr(),
+                    pb.ptr(),
+                    rows as u32,
+                    width as u32,
+                    dst_width as u32,
+                    at as u32,
+                )
+                .unwrap();
+            gpu.tower
+                .place(
+                    &gpu.stream,
+                    sb.ptr(),
+                    dst.ptr(),
+                    DevicePtr::NULL,
+                    rows as u32,
+                    width as u32,
+                    dst_width as u32,
+                    0,
+                )
+                .unwrap();
+        }
+        let placed = gpu.read_f32(&dst, rows * dst_width);
+        for r in 0..rows {
+            for i in 0..width {
+                let s = src[r * width + i];
+                assert_eq!(placed[r * dst_width + at + i].to_bits(), (s + part_bias[i]).to_bits());
+                assert_eq!(placed[r * dst_width + i].to_bits(), s.to_bits());
+            }
+            assert!(placed[r * dst_width + width..r * dst_width + at].iter().all(|v| *v == 0.0));
+        }
+
+        // Positions: a table of 6 x 6 cells of 8 values, grids larger, smaller and equal.
+        let (side, n) = (6usize, 8usize);
+        let table = rng.floats(side * side * n, 4.0);
+        let patch_bias = rng.floats(n, 1.0);
+        let (tb, pb) = (gpu.floats(&table), gpu.floats(&patch_bias));
+        for (pw, ph) in [(6usize, 6usize), (10, 4), (2, 14), (4, 2)] {
+            let factor = |m: usize| (m - 1) as f32 / (side - 1) as f32;
+            let patches = pw * ph;
+            let x = rng.floats(patches * n, 2.0);
+            let xb = gpu.floats(&x);
+            let grid = PositionGrid {
+                n: n as u32,
+                side: side as u32,
+                pw: pw as u32,
+                ph: ph as u32,
+                sfx: factor(pw),
+                sfy: factor(ph),
+            };
+            unsafe {
+                gpu.tower.positions(&gpu.stream, xb.ptr(), pb.ptr(), tb.ptr(), grid).unwrap()
+            };
+            let ours = gpu.read_f32(&xb, patches * n);
+            let nx = pw / 2;
+            for p in 0..patches {
+                let (py, px) = (2 * (p / 4 / nx) + p % 4 / 2, 2 * (p / 4 % nx) + p % 2);
+                let cell = |y: usize, x: usize, i: usize| table[(y * side + x) * n + i];
+                let around = |i: usize, sf: f32| {
+                    let pos = i as f32 / sf;
+                    let lo = (pos.floor() as i64).clamp(0, side as i64 - 1);
+                    let hi = (pos.floor() as i64 + 1).clamp(0, side as i64 - 1);
+                    (lo as usize, hi as usize, (pos - lo as f32).clamp(0.0, 1.0))
+                };
+                for i in 0..n {
+                    let position = if pw == side && ph == side {
+                        cell(py, px, i)
+                    } else {
+                        let ((y0, y1, dy), (x0, x1, dx)) =
+                            (around(py, grid.sfy), around(px, grid.sfx));
+                        cell(y0, x0, i) * (1.0 - dx) * (1.0 - dy)
+                            + cell(y0, x1, i) * dx * (1.0 - dy)
+                            + cell(y1, x0, i) * (1.0 - dx) * dy
+                            + cell(y1, x1, i) * dx * dy
+                    };
+                    let expect = (x[p * n + i] + patch_bias[i]) + position;
+                    assert_eq!(
+                        ours[p * n + i].to_bits(),
+                        expect.to_bits(),
+                        "{pw} x {ph}: patch {p} value {i}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+// ===== the rotation and the attention
+
+/// The rows of query, key and value of every head and patch as the kernels leave them, from the
+/// device: `[part][head][patch][k]` f32 values of the f16 rows, `pitch` per row.
+fn heads_of(gpu: &Gpu, buffer: &DeviceBuffer, shape: HeadShape) -> Vec<f32> {
+    let raw = gpu.download(buffer, shape.bytes() as usize);
+    raw.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes(*b))).collect()
+}
+
+/// Query, key and value from a product's rows: bias, rotation by the patch's row and column, f16
+/// rows per head with zeros up to the pitch.
+#[test]
+fn the_rotation_matches_the_host() {
+    each_gpu(|gpu| {
+        let mut rng = Rng(23);
+        let (n_head, d) = (3usize, 72usize);
+        let width = n_head * d;
+        let step = 10000f32.powf(-2.0 / (d / 2) as f32);
+        for (nx, ny) in [(1usize, 1usize), (5, 5), (12, 9), (33, 32)] {
+            let patches = 4 * nx * ny;
+            let shape =
+                HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
+            let qkv = rng.floats(patches * 3 * width, 4.0);
+            let bias = rng.floats(3 * width, 1.0);
+            let heads = gpu.poisoned(shape.bytes());
+            let (qb, bb) = (gpu.floats(&qkv), gpu.floats(&bias));
+            // In two calls, as the groups of a block do.
+            let half = (patches / 2) as u32;
+            unsafe {
+                gpu.tower
+                    .rotate_heads(
+                        &gpu.stream,
+                        qb.ptr(),
+                        bb.ptr(),
+                        heads.ptr(),
+                        shape,
+                        0,
+                        half,
+                        nx as u32,
+                        step,
+                    )
+                    .unwrap();
+                let rest = qb.ptr().offset(u64::from(half) * 3 * width as u64 * 4);
+                gpu.tower
+                    .rotate_heads(
+                        &gpu.stream,
+                        rest,
+                        bb.ptr(),
+                        heads.ptr(),
+                        shape,
+                        half,
+                        patches as u32 - half,
+                        nx as u32,
+                        step,
+                    )
+                    .unwrap();
+            }
+            let pitch = shape.pitch() as usize;
+            let rows = heads_of(gpu, &heads, shape);
+            let at = |part: usize, head: usize, p: usize, k: usize| {
+                rows[((part * n_head + head) * patches + p) * pitch + k]
+            };
+            let pairs = d / 2;
+            for part in 0..3 {
+                for head in 0..n_head {
+                    let index = |k: usize| part * width + head * d + k;
+                    for p in 0..patches {
+                        let (py, px) = (2 * (p / 4 / nx) + p % 4 / 2, 2 * (p / 4 % nx) + p % 2);
+                        let angle = |j: usize| {
+                            let half = pairs / 2;
+                            let mut theta = if j < half { py as f32 } else { px as f32 };
+                            for _ in 0..(if j < half { j } else { j - half }) {
+                                theta *= step;
+                            }
+                            theta
+                        };
+                        let v = |k: usize| qkv[p * 3 * width + index(k)] + bias[index(k)];
+                        for k in 0..pitch {
+                            let ours = at(part, head, p, k);
+                            if k >= d {
+                                assert_eq!(ours, 0.0, "padding");
+                                continue;
+                            }
+                            // The kernel's own arithmetic on the host: the products with one
+                            // rounding of the second, then a fused one with the first, from the
+                            // correctly rounded cosine and sine.
+                            let expect = if part == 2 {
+                                v(k)
+                            } else {
+                                let theta = f64::from(angle(k % pairs));
+                                let (c, s) = (theta.cos() as f32, theta.sin() as f32);
+                                if k < pairs {
+                                    v(k).mul_add(c, -(v(k + pairs) * s))
+                                } else {
+                                    v(k).mul_add(c, v(k - pairs) * s)
+                                }
+                            };
+                            let expect = f16_to_f32(f32_to_f16(expect));
+                            assert_eq!(
+                                ours, expect,
+                                "{nx} x {ny}: part {part} head {head} patch {p} value {k}"
+                            );
+                            // And the exact rotation of the f32 operands in f64 within a step of
+                            // f16 and the f32 roundings of the two products, which a result
+                            // near zero (a difference of two numbers of a few units) makes
+                            // larger than a step.
+                            if part < 2 {
+                                let theta = f64::from(angle(k % pairs));
+                                let (c, s) = (theta.cos(), theta.sin());
+                                let (a, b) = if k < pairs {
+                                    (f64::from(v(k)) * c, -f64::from(v(k + pairs)) * s)
+                                } else {
+                                    (f64::from(v(k)) * c, f64::from(v(k - pairs)) * s)
+                                };
+                                let exact = (a + b) as f32;
+                                let step_of_f16 =
+                                    f16_to_f32(f32_to_f16(exact.abs()) + 1) - exact.abs();
+                                let rounding = 1.5e-7 * (a.abs() + b.abs()) as f32;
+                                assert!(
+                                    (ours - exact).abs() <= step_of_f16 + rounding,
+                                    "{nx} x {ny}: part {part} head {head} patch {p} value {k}: \
+                                     {ours} against {exact}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Attention of every patch over every patch against the host's in f64, for patch counts that
+/// leave partial chunks of queries and keys (and one over a launch's chunk of queries). Large
+/// images are checked on a sample of queries: the host's work is the keys of each.
+#[test]
+fn the_attention_matches_the_host() {
+    each_gpu(|gpu| {
+        let mut rng = Rng(29);
+        let d = 72usize;
+        for (n_head, patches) in
+            [(3usize, 1usize), (3, 63), (3, 64), (3, 65), (2, 2047), (2, 16384)]
+        {
+            let shape =
+                HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
+            let pitch = shape.pitch() as usize;
+            let width = n_head * d;
+            // Rows as the rotation leaves them: f16 values, the pitch's padding zero.
+            let mut raw = vec![0u8; shape.bytes() as usize];
+            let mut host = vec![0f32; 3 * n_head * patches * pitch];
+            for (i, value) in host.iter_mut().enumerate() {
+                if i % pitch < d {
+                    let v = f16_to_f32(f32_to_f16(rng.unit() * 4.0));
+                    *value = v;
+                    raw[2 * i..2 * i + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+            }
+            let heads = gpu.bytes(&raw);
+            let scale = 1.0 / (d as f32).sqrt();
+            // The kernel the device runs, and the one on tiles (which the first is when the
+            // device has no cooperative matrices): both are held to the host.
+            for on_tiles in [false, true] {
+                let out = gpu.poisoned((patches * width * 4) as u64);
+                unsafe {
+                    if on_tiles {
+                        gpu.tower
+                            .attention_on_tiles(&gpu.stream, heads.ptr(), out.ptr(), shape, scale)
+                            .unwrap()
+                    } else {
+                        gpu.tower
+                            .attention(&gpu.stream, heads.ptr(), out.ptr(), shape, scale)
+                            .unwrap()
+                    }
+                };
+                let ours = gpu.read_f32(&out, patches * width);
+                let row = |part: usize, head: usize, p: usize| {
+                    let at = (((part * n_head + head) * patches) + p) * pitch;
+                    &host[at..at + d]
+                };
+                let sample: Vec<usize> = if patches <= 256 {
+                    (0..patches).collect()
+                } else {
+                    (0..48).map(|i| i * (patches - 1) / 47).chain([patches - 1, 127, 128]).collect()
+                };
+                let (mut diff, mut norm) = (0f64, 0f64);
+                for head in 0..n_head {
+                    for &i in &sample {
+                        let q = row(0, head, i);
+                        let scores: Vec<f64> = (0..patches)
+                            .map(|j| {
+                                let k = row(1, head, j);
+                                (0..d).map(|t| f64::from(q[t]) * f64::from(k[t])).sum::<f64>()
+                                    * f64::from(scale)
+                            })
+                            .collect();
+                        let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                        let total: f64 = weights.iter().sum();
+                        for t in 0..d {
+                            let expect = (0..patches)
+                                .map(|j| weights[j] * f64::from(row(2, head, j)[t]))
+                                .sum::<f64>()
+                                / total;
+                            let got = f64::from(ours[i * width + head * d + t]);
+                            diff += (got - expect).powi(2);
+                            norm += expect * expect;
+                        }
+                    }
+                }
+                let rel = (diff / norm).sqrt();
+                eprintln!(
+                    "{}: {patches} patches, attention rel {rel:.2e} from the host",
+                    gpu.name()
+                );
+                assert!(ours.iter().all(|v| v.is_finite()), "{patches} patches");
+                assert!(rel < 2e-3, "{patches} patches: attention rel {rel:.2e}");
+            }
+        }
+    });
+}
+
+/// The attention runs on cooperative matrices wherever the device runs its prefill kernels on
+/// them (the check at load, which holds it to the kernel on tiles, passes there), and on tiles
+/// elsewhere, with its reason.
+#[test]
+fn the_attention_kind_follows_the_prefill_kernels() {
+    each_gpu(|gpu| {
+        let kind = gpu.tower.attention_kind();
+        eprintln!("{}: {kind}", gpu.name());
+        let cooperative =
+            gpu.kernels.prefill_family().is_some_and(|f| f.kernels == PrefillKernels::Cooperative);
+        match kind {
+            AttentionKind::Matrices { distance } => {
+                assert!(cooperative, "matrices without cooperative prefill kernels");
+                assert!(*distance < 5e-3, "{distance}");
+            }
+            AttentionKind::Tiles { why } => {
+                assert!(!why.is_empty());
+                assert!(
+                    !cooperative || why.contains("shared memory") || why.contains("subgroups"),
+                    "the cooperative device fell back to tiles: {why}"
+                );
+            }
+        }
+    });
+}

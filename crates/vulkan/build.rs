@@ -127,6 +127,15 @@ const ATTENTION_ITEMS: [(&str, &[&str]); 4] = [
     ("attn_item_d256_v16", &["-DATTN_D=256", "-DATTN_NV=16"]),
 ];
 
+/// The attention of the image tower (`shaders/tower_attention_tile.glsl`): a template compiled
+/// per head size (`TOWER_D`), the name, the template and its definitions. `src/tower.rs` names
+/// them the same way. The head size is a build variant of the kernel: 72 is the Qwen3.8
+/// projectors'.
+const TOWER_ATTENTION: [(&str, &str, &[&str]); 2] = [
+    ("tower_attention_tile_d72", "tower_attention_tile.glsl", &["-DTOWER_D=72"]),
+    ("tower_attention_cm_d72", "tower_attention_cm.glsl", &["-DTOWER_D=72"]),
+];
+
 /// The weight types of the experts' decode kernels (`shaders/expert_ffn.glsl`, a template over
 /// the type): the name in the kernels' names and the file that defines the type. Every weight
 /// type a GGUF file can carry, as on CUDA (`kernels/experts.cu`).
@@ -326,6 +335,17 @@ fn main() {
     for (name, defines) in ATTENTION_ITEMS {
         jobs.push(Job {
             source: Path::new("shaders").join("attn_item.glsl"),
+            target: out.join(format!("{name}.spv")),
+            rows: 0,
+            batch: 0,
+            unroll: 0,
+            defines: defines.iter().map(|d| (*d).to_owned()).collect(),
+        });
+        listing.push((name.to_owned(), 0, vec![name.to_owned()]));
+    }
+    for (name, template, defines) in TOWER_ATTENTION {
+        jobs.push(Job {
+            source: Path::new("shaders").join(template),
             target: out.join(format!("{name}.spv")),
             rows: 0,
             batch: 0,
