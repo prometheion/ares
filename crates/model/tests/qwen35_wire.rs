@@ -383,7 +383,9 @@ fn more_requests_than_fit_wait_in_line_and_all_answer() {
         "Schreibe drei kurze S\u{e4}tze \u{fc}ber den Herbst.",
         "Spell the word 'engine' letter by letter, then spell it backwards.",
     ];
-    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    // The synthetic model writes an end token by chance; where two runs part
+    // at a near tie one of them may write it, so every answer runs on.
+    let greedy = Sampling { temperature: Some(0.0), ignore_eos: true, ..Sampling::default() };
     let alone: Vec<Answer> = questions
         .iter()
         .enumerate()
