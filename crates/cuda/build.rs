@@ -25,7 +25,7 @@
 //!   developer names a class here to build it on purpose: every named class is
 //!   built, the build says which of them are untested, and a class the toolkit
 //!   does not list, or one below Turing (`TURING`), is an error. Turing (`75`)
-//!   builds its own paths of the kernels (`kernels/turing.cuh`) and is untested.
+//!   builds its own paths of the kernels (`kernels/turing.cuh`).
 //! - `ARES_CUDA_TURING_PATHS`: `1` builds every class with the Turing paths of
 //!   the kernels, the source and macros the sm_75 build takes, and the crate
 //!   makes the choices it makes for a Turing card (`ares_cuda::TURING_PATHS`):
@@ -42,13 +42,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The compute capabilities the engine was run and tuned on, and the default
-/// build: 86 is Ampere (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50,
-/// tested on an RTX 5060 Ti). Machine code runs only on
+/// The compute capabilities the engine was run on, and the default build: 75 is
+/// Turing (RTX 20 and GTX 16, run by a tester on an RTX 2080 Ti, #26), 86 is
+/// Ampere (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50, tested on an
+/// RTX 5060 Ti). Machine code runs only on
 /// the class it was built for here: the crate refuses a device whose compute
 /// capability is not one of the built classes exactly, so 8.7 (Jetson Orin),
 /// which could run 8.6 code, is refused too.
-const TESTED: &[u32] = &[86, 89, 120];
+const TESTED: &[u32] = &[75, 86, 89, 120];
 
 /// The lowest compute capability the kernels compile for: Turing, whose paths stand in
 /// for what the kernels use of Ampere (`cp.async`, the `mma` shapes m16n8k16 and
