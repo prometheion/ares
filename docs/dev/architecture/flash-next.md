@@ -382,9 +382,12 @@ or the copies flip where they win by little; the log says by how much. On two ca
 layer the mixer is measured too, as the device whose reads are fastest
 ([`devices.md`](devices.md), "The second card as an expert tier"); another mixer is another
 plan, and the replies of the two differ in their last bits. So may the price of a step measured
-at load, which decides how a prompt is cut into steps: within one start a greedy reply repeats
-bit for bit (the routed experts add in fixed point), from start to start its tokens held over
-eight starts and its log-probs were the same bits in five
+at load, which decides how a prompt is cut into steps. Within one start a greedy reply repeats
+bit for bit where the GPUs compute every expert of a step (the routed experts add in fixed
+point); where the CPU computes misses, which it takes follows when experts arrive, and its own
+arithmetic moved the 35B's log-probs by up to 0.14 nats from the first generated token on (Q6_K,
+`--ram 8G`), enough to flip a near tie. From start to start, with every expert on the GPUs, its
+tokens held over eight starts and its log-probs were the same bits in five
 ([`qwen4-35b.md`](../experiments/qwen4-35b.md), "The routed experts' sums in fixed point").
 
 Not built (#211): near pages per layer (the attention kernels would take a near count per layer

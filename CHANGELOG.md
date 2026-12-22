@@ -38,7 +38,7 @@ the release's notes.
 ### Bug fixes
 
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#0)
-- A mixture's greedy reply repeats from request to request: the routed experts add up in fixed point (#0)
+- Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#0)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#0)
 
 ### Other
