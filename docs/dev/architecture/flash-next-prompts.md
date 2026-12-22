@@ -385,6 +385,26 @@ every other request waiting for seconds.
 - *Guesses.* A pass guesses a layer's experts once its first micro-batches are on their way (as many
   as the ring sends ahead; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
   does not run the wide step's next-layer router.
+- *The stream* (#304, `runtime/stream.rs`, `expert_store/stream.rs`). A pass of a thousand rows
+  and more picks nearly every expert of a layer, so it need not wait for the router to know which
+  ones VRAM lacks. Where the link brings them in no more time than a layer of the pass's rows
+  computes, as this machine measured both (the store's uploads since the load against the stage
+  costs of the passes before, logged per pass and device: "a pass of 4096 rows on device 0 streams
+  its experts ahead of their routers: ..."), the pass streams: its loan holds two halves of a
+  whole layer's experts beside its rows (`PassLayout::stream`, sized in the store's plan beside
+  transit, `StoreConfig::stream_slots`; the loan takes slots of every layer, so VRAM lacks more of
+  a layer while a pass runs than at the load, and the choice counts that share), and at the start
+  of each layer the experts of the next layer that
+  VRAM lacks and RAM holds go up into one half, the hottest first, while the layer computes from
+  the other. The device orders it, not the host: the uploads into a half wait for an event behind
+  the last rounds that read it, and a layer's first round waits for the event behind its uploads
+  and finds the streamed experts in its table. A streamed layer has no CPU share and guesses
+  nothing it streamed; what the stream did not bring (only in the file, beyond the half) comes
+  through transit after the record as before. Until both are measured (the first pass after a
+  load) and where the link is the slower, a pass routes its experts. Lent with the pass, the
+  halves cost decode nothing (a permanent transit of a whole layer cost 80 slots of VRAM).
+  `ModelOptions::streams` forces either way for tests and measurements
+  (`a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes`).
 - *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its
   embeddings go up by a copy kernel (`ares_copy_bytes`) that reads the ring's buffer, mapped for the
   device. A copy on the link's copy engine queued behind every upload enqueued before it on another

@@ -564,7 +564,7 @@ impl<B: MixtureGpu> Part<B> {
     /// Copies the mixed input of a wide step's rows as the CPU reads it (the int8 codes and
     /// their scales) to page-locked memory, on the side stream behind what wrote it: the
     /// host reads it once the layer's misses are known ([`Part::cpu_act`]). Nothing for a
-    /// step of more rows than the CPU takes part in.
+    /// step of more rows than the CPU takes part in, or a pass that streams.
     ///
     /// # Safety
     ///
@@ -575,10 +575,13 @@ impl<B: MixtureGpu> Part<B> {
         let n = self.n as usize;
         // A micro-batch of a pass copies its rows where they are among the running group's,
         // whose experts the CPU takes part in when the whole pass has few enough rows.
+        // A pass that streams the experts VRAM lacks has them all on the device by the time
+        // its rounds run: the CPU takes no part.
         let (first, all, pass_rows) = self.pass_rows().unwrap_or((0, rows, rows));
+        let streams = self.pass_streams();
         let wide = self.wide_state.as_mut().ok_or_else(|| invalid("no wide state"))?;
         wide.act_pending = false;
-        if pass_rows > wide.cpu_rows {
+        if pass_rows > wide.cpu_rows || streams {
             return Ok(());
         }
         wide.act_ready.record(stream)?;

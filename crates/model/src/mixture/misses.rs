@@ -67,6 +67,9 @@ pub struct WideStats {
     /// Of the missing experts, those the CPU computed, and their (expert, row) pairs.
     pub cpu_experts: u64,
     pub cpu_pairs: u64,
+    /// Of the picked experts without a slot, those a pass's stream had brought ahead of the
+    /// router (`runtime/stream.rs`): no miss.
+    pub streamed: u64,
     /// Time from the end of the last round to the CPU's sums being added, where the CPU
     /// ended later.
     pub cpu_wait: Duration,
@@ -86,6 +89,7 @@ impl WideStats {
         self.layer_time += other.layer_time;
         self.cpu_experts += other.cpu_experts;
         self.cpu_pairs += other.cpu_pairs;
+        self.streamed += other.streamed;
         self.cpu_wait += other.cpu_wait;
     }
 }
@@ -250,6 +254,9 @@ pub(super) struct Misses<B: MixtureGpu = Cuda> {
     since: Instant,
     /// The first round's table: the address of every expert that had a slot.
     resident: Vec<u64>,
+    /// In a pass that streams: the address of every expert the stream brought (0 for the
+    /// others), which the first round reads too; empty otherwise.
+    streamed: Vec<u64>,
     /// The experts that did not, most picked first, and the batch being brought.
     missing: Vec<u32>,
     batch: std::ops::Range<usize>,
@@ -304,13 +311,15 @@ impl<B: MixtureGpu> Misses<B> {
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
         let rows = env.record.dims().n_rows;
-        Self::begin_with(part, env, feed, index, layer, 0, rows, source, None, owned)
+        Self::begin_with(part, env, feed, index, layer, 0, rows, source, None, owned, None)
     }
 
     /// [`Misses::begin`] for a layer of a pass: the picks of the group's rows (`first` in the
     /// pass, `rows` of them) reach the host in `span` (`env` is the step of all the pass's
     /// rows), from this part's router or, with `relay`, from the part that routes, whose picks
-    /// the first round waits for.
+    /// the first round waits for. `streamed` names, by expert, where a pass's stream brought
+    /// the layer's experts (0 where it did not): the first round reads them there, and they
+    /// are no misses.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_pass(
         part: &mut Part<B>,
@@ -323,9 +332,11 @@ impl<B: MixtureGpu> Misses<B> {
         span: Arc<SpanPicks<B>>,
         relay: bool,
         owned: &dyn Fn(u32) -> bool,
+        streamed: Option<&[u64]>,
     ) -> Result<Self, Error> {
         let board = relay.then(|| part.board());
-        Self::begin_with(part, env, feed, index, layer, first, rows, board, Some(span), owned)
+        let span = Some(span);
+        Self::begin_with(part, env, feed, index, layer, first, rows, board, span, owned, streamed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -340,6 +351,7 @@ impl<B: MixtureGpu> Misses<B> {
         source: Option<Arc<Board<B>>>,
         span: Option<Arc<SpanPicks<B>>>,
         owned: &dyn Fn(u32) -> bool,
+        streamed: Option<&[u64]>,
     ) -> Result<Self, Error> {
         let at = feed.layout().store_layer(index, part.layer_range().start + layer);
         let n_experts = feed.layout().shapes[at].n_experts;
@@ -353,10 +365,7 @@ impl<B: MixtureGpu> Misses<B> {
             })
             .collect();
         let relay = source.is_some();
-        if !relay {
-            part.experts_round(env, layer, &resident, None)?;
-        }
-        Ok(Self {
+        let misses = Self {
             source: source.unwrap_or_else(|| part.board()),
             relay,
             span,
@@ -368,6 +377,9 @@ impl<B: MixtureGpu> Misses<B> {
             stage: Stage::Record,
             since: Instant::now(),
             resident,
+            // What a pass's stream brought is read where it lies, in the first round with what
+            // VRAM holds.
+            streamed: streamed.map_or_else(Vec::new, <[u64]>::to_vec),
             missing: Vec::new(),
             batch: 0..0,
             arrived: Vec::new(),
@@ -379,12 +391,29 @@ impl<B: MixtureGpu> Misses<B> {
             cpu: None,
             cpu_sums: None,
             rounds_ended: None,
-        })
+        };
+        if !relay {
+            part.experts_round(env, layer, &misses.first_round(), None)?;
+        }
+        Ok(misses)
     }
 
     /// What the layer found and waited for so far.
     pub(super) fn stats(&self) -> WideStats {
         self.stats
+    }
+
+    /// The first round's table: what VRAM holds, and what a pass's stream brought (what both
+    /// hold, from VRAM).
+    fn first_round(&self) -> Vec<u64> {
+        if self.streamed.is_empty() {
+            return self.resident.clone();
+        }
+        self.resident
+            .iter()
+            .zip(&self.streamed)
+            .map(|(vram, stream)| if *vram != 0 { *vram } else { *stream })
+            .collect()
     }
 
     /// Takes the next step of the layer that does not wait: reads the record when it has
@@ -422,7 +451,8 @@ impl<B: MixtureGpu> Misses<B> {
                         None => source.record(self.layer),
                     };
                     if std::mem::take(&mut self.relay) {
-                        part.experts_round(env, self.layer, &self.resident, Some(record))?;
+                        let table = self.first_round();
+                        part.experts_round(env, self.layer, &table, Some(record))?;
                     }
                     let counts = part.picked_counts(self.layer, self.rows, record);
                     // The heat counts an expert once a step of the part's own
@@ -445,8 +475,13 @@ impl<B: MixtureGpu> Misses<B> {
                     // leave it out and end the sequences that picked it (`Misses::beyond`).
                     self.stats.layers = 1;
                     self.stats.picked = all.clone().filter(picked).count() as u64;
+                    let streamed =
+                        |e: &u32| self.streamed.get(*e as usize).is_some_and(|a| *a != 0);
+                    let lacked = |e: &u32| self.resident[*e as usize] == 0;
+                    self.stats.streamed =
+                        all.clone().filter(picked).filter(lacked).filter(streamed).count() as u64;
                     self.missing =
-                        all.filter(picked).filter(|e| self.resident[*e as usize] == 0).collect();
+                        all.filter(picked).filter(lacked).filter(|e| !streamed(e)).collect();
                     self.missing.sort_by_key(|e| std::cmp::Reverse(counts[*e as usize]));
                     self.stats.missing = self.missing.len() as u64;
                     self.stage = Stage::Split;

@@ -52,6 +52,7 @@ use ares_weights::{Start, Swap, SwapRule, Want};
 
 use super::ahead::Tally;
 use super::hybrid::pow2_class;
+use super::stream::Streams;
 use super::{
     ExpertStore, LayerSpec, Phase, SlotDevice, Source, StoreConfig, StoreError, ram_source, read_of,
 };
@@ -68,6 +69,9 @@ pub(super) struct TransitPlan {
     pub stage_base: usize,
     pub stage_bytes: usize,
     pub stage_slots: u32,
+    /// Per device: the slots of a half of the stream of a pass and the bytes from one to the
+    /// next (`stream.rs`).
+    pub stream: Vec<(u32, u64)>,
 }
 
 impl TransitPlan {
@@ -169,7 +173,7 @@ impl GuessOdds {
 /// Transit as the store keeps it.
 #[derive(Debug, Default)]
 pub(super) struct Transit {
-    plan: TransitPlan,
+    pub(super) plan: TransitPlan,
     /// Per device: the transit slots that hold nothing.
     free: Vec<Vec<u32>>,
     stage_free: Vec<u32>,
@@ -196,6 +200,8 @@ pub(super) struct Transit {
     /// Per device: the copies from a transit slot into a slot of the tier that
     /// are on their way, in the order of the stream.
     adoptions: Vec<VecDeque<(u64, Adoption)>>,
+    /// The uploads of the stream of passes (`stream.rs`).
+    pub(super) streams: Streams,
 }
 
 /// An expert that leaves transit for a slot of the VRAM tier.
@@ -229,6 +235,7 @@ impl Transit {
             reads: HashMap::new(),
             uploads: plan.pools.iter().map(|_| VecDeque::new()).collect(),
             adoptions: plan.pools.iter().map(|_| VecDeque::new()).collect(),
+            streams: Streams::new(plan.pools.len()),
             plan,
         }
     }
@@ -237,14 +244,20 @@ impl Transit {
     pub(super) fn busy_text(&self) -> String {
         let uploads: usize = self.uploads.iter().map(VecDeque::len).sum();
         let adoptions: usize = self.adoptions.iter().map(VecDeque::len).sum();
-        format!("{} read(s), {uploads} upload(s), {adoptions} adoption(s)", self.reads.len())
+        let streamed = self.streams.busy();
+        format!(
+            "{} read(s), {uploads} upload(s), {adoptions} adoption(s), {streamed} streamed \
+             layer(s)",
+            self.reads.len()
+        )
     }
 
-    /// Whether a read or a copy of transit is on its way.
+    /// Whether a read or a copy of transit, or an upload of a pass's stream, is on its way.
     pub(super) fn is_busy(&self) -> bool {
         !self.reads.is_empty()
             || self.uploads.iter().any(|queue| !queue.is_empty())
             || self.adoptions.iter().any(|queue| !queue.is_empty())
+            || self.streams.is_busy()
     }
 
     fn free_stage(&mut self, stage: u32, guessed: bool) {
@@ -1080,6 +1093,12 @@ impl StoreConfig {
     ///   most an eighth of the bytes of the RAM tier, and never so much that the tier keeps less
     ///   than the two rounds of slots [`StorePlan::new`](super::StorePlan::new) plans it with
     ///   (a drafter's layer [`StoreConfig::drafter_rounds`] times in each).
+    /// - A half of a device's stream (`stream.rs`) holds every expert of a layer that the
+    ///   device computes, so that a pass brings what VRAM lacks of a layer ahead of its router
+    ///   in one go: a pass's loan takes slots of every layer, and the widest takes all above
+    ///   the floor, so VRAM lacks more of a layer while a pass runs than at the load (with VRAM
+    ///   for every expert at the load, a split by layers lacked 55 experts in a pass and its
+    ///   stream had no slots). It lies in the VRAM a pass borrows, not in the budget.
     pub fn plan_transit(&mut self, plan: &TransitSizing<'_>) {
         debug_assert_eq!(plan.ram_slots.len(), plan.layers.len());
         let all = plan.expert_bytes.max(1) as f64;
@@ -1122,6 +1141,10 @@ impl StoreConfig {
                 let slots = plan.slots.unwrap_or(wanted.max(floor)).min(most);
                 if slots < 2 { 0 } else { slots }
             })
+            .collect();
+        let layer = (n_experts / plan.per_layer.max(1) as f64).ceil() as u32;
+        self.stream_slots = (0..self.vram_bytes.len())
+            .map(|device| if stride_of(device) > 0 { layer } else { 0 })
             .collect();
         // A slot of staging is the RAM slot of the largest layer that can miss; the tier keeps
         // two rounds of its own slots beside it, as the store plans them (with the slots of the
@@ -1191,8 +1214,9 @@ mod tests {
             ..sizing(None, &[10 << 30])
         });
         // The VRAM tier holds 8 of 21.25 GiB: 62 % of a layer's experts are outside, and two
-        // rounds take half of them: 80 slots.
+        // rounds take half of them: 80 slots. A half of the stream takes a whole layer.
         assert_eq!(config.transit_slots, [80]);
+        assert_eq!(config.stream_slots, [256]);
         // 24 of 21.25 GiB are in a tier: staging is twice what the drives take at once.
         let at_once = (ares_io::Config::default().queue_depth as u32).div_ceil(3);
         assert_eq!(config.staging_slots, 2 * at_once);
@@ -1246,6 +1270,9 @@ mod tests {
         let in_no_tier: f64 = 1.25 / 11.25;
         assert_eq!(held.staging_slots, (2.0 * 256.0 * in_no_tier).ceil() as u32);
         assert!(held.staging_slots > 2 * at_once);
+        // Each device computes half of a layer's experts: a half of each one's stream takes
+        // those 128, whatever VRAM holds at the load.
+        assert_eq!(held.stream_slots, [128, 128]);
 
         // A tier of two rounds and the staging of one drive, read from two: staging takes what
         // is left beside the two rounds, not the two drives' 4 x at_once.

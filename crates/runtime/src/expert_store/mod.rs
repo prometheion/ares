@@ -87,6 +87,7 @@ mod pool;
 mod profile;
 mod region;
 mod scratch;
+mod stream;
 mod tier;
 mod transit;
 mod vram;
@@ -112,6 +113,7 @@ pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, Worth, divid
 pub use profile::{ExpertProfile, Ignored, PROFILE_FORMAT, ProfileKey};
 pub use region::{HostRegion, Locked, Locker, PIECE, Released};
 pub use scratch::ScratchLoan;
+pub use stream::StreamHalf;
 use tier::Tier;
 pub use tier::{Cut, Pool, cut_pools};
 pub use transit::{Named, TransitSizing};
@@ -217,6 +219,11 @@ pub struct StoreConfig {
     /// Staging slots in host memory for experts on their way from the file
     /// into transit, taken from the bytes of the RAM tier.
     pub staging_slots: u32,
+    /// Per device, the slots of one half of the stream of a prompt read layer by layer
+    /// (`stream.rs`): the experts of a layer it uploads ahead of the layer's router. The
+    /// stream lies in the VRAM a pass borrows from the slots, not in the budget; a device that
+    /// is not named streams nothing.
+    pub stream_slots: Vec<u32>,
     /// The bytes of a piece of the RAM tier, about: what the tier locks or
     /// gives back to the system at a time. A piece is whole slots of one
     /// pool.
@@ -273,6 +280,7 @@ impl StoreConfig {
             rebalance_every: 256,
             transit_slots: Vec::new(),
             staging_slots: 0,
+            stream_slots: Vec::new(),
             ram_piece: PIECE as u64,
             read_left: true,
             cpu_serves: false,
@@ -594,6 +602,15 @@ pub struct StoreStats {
     pub transit_guess_uploads: u64,
     pub transit_guess_uploads_used: u64,
     pub transit_guess_uploads_unused: u64,
+    /// The stream of prompts read layer by layer (`stream.rs`): layers streamed, the experts
+    /// uploaded and their bytes, the milliseconds from a layer's uploads being enqueued to the
+    /// store seeing them done (summed over the layers), and the experts that VRAM lacked and RAM
+    /// held beyond a half's slots.
+    pub stream_layers: u64,
+    pub stream_uploads: u64,
+    pub stream_bytes: u64,
+    pub stream_ms: f64,
+    pub stream_left: u64,
     /// Experts that came from the file through staging and were kept in the
     /// RAM tier afterwards, by their heat.
     pub transit_admitted: u64,
@@ -1020,6 +1037,19 @@ impl StorePlan {
                 transit.pools[device] = Some((0, stride, slots));
             }
         }
+        // A half of the stream takes slots of the stride of transit; it lies in what a pass
+        // borrows, not in the budget.
+        transit.stream = (0..config.vram_bytes.len())
+            .map(|device| {
+                let stride = layers
+                    .iter()
+                    .filter(|s| s.device == device && !s.drafter)
+                    .map(|s| s.slot_bytes)
+                    .max()
+                    .unwrap_or(0);
+                (config.stream_slots.get(device).copied().unwrap_or(0), stride)
+            })
+            .collect();
         transit.stage_slots = config.staging_slots;
         transit.stage_bytes = ram_layers
             .iter()
@@ -1209,6 +1239,11 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// store has seen the device confirm.
     pub fn in_vram(&self, layer: usize, expert: u32) -> bool {
         self.vram.sets[layer].contains(expert)
+    }
+
+    /// Whether `expert` of `layer` is on its way into a VRAM slot.
+    pub fn vram_loading(&self, layer: usize, expert: u32) -> bool {
+        self.vram.sets[layer].is_loading(expert)
     }
 
     /// Whether `expert` of `layer` is in a VRAM slot on loan: uploaded for a
@@ -1698,6 +1733,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
 
         self.poll_cpu()?;
+        self.poll_stream()?;
         self.poll_transit()?;
 
         // Layers that have everything they missed.

@@ -692,6 +692,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             worker_lag: self.opts.worker_lag,
             by_layers: self.placement.tensor.is_none(),
             hand_over: self.opts.hand_over,
+            streams: self.opts.streams,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
         };
         flow.pass_micro = build.pass_micro.max(o.own_rows());
@@ -762,9 +763,24 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             .map(|far| far.lock().unwrap_or_else(|e| e.into_inner()).slots())
             .max()
             .unwrap_or(0);
+        // A pass's loan holds the two halves of the stream of the experts the device lacks
+        // (`runtime/stream.rs`), as the store's plan sizes them, where a pass of more than the
+        // own rows fits beside them; where none would, passes do not stream.
+        let stream_half =
+            |d: usize| store.stream_plan(d).map_or(0, |(slots, stride)| u64::from(slots) * stride);
         build.pass_sizes = (0..n)
-            .map(|d| PassSizes::of(c, self.placement.part(c, d).role).with_far(far_entry(d)))
+            .map(|d| {
+                let sizes = PassSizes::of(c, self.placement.part(c, d).role);
+                sizes.with_far(far_entry(d)).with_stream(stream_half(d))
+            })
             .collect();
+        if build.pass_sizes.iter().any(|s| s.stream_half() > 0)
+            && !pass::pass_fits(&build.pass_sizes, &build.lendable, own, own, own + 1, far_slots)
+        {
+            for sizes in &mut build.pass_sizes {
+                *sizes = sizes.without_stream();
+            }
+        }
         // The scratch of a step wider than the own rows, as each device's slots lend it: what
         // the loan of a pass keeps at the end of each piece when its micro-batches are wider
         // than the own rows (#409), and what is left of each piece for the rows of the pass.

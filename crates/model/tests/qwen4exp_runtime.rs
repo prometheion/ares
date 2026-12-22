@@ -25,7 +25,7 @@ use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
-use ares_model::qwen4exp::device::{HandOver, StageReport};
+use ares_model::qwen4exp::device::{HandOver, StageReport, Streams};
 use ares_model::qwen4exp::device::{
     MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
@@ -154,6 +154,23 @@ thread_local! {
     /// How the passes of the models this test thread opens are handed over from device to device
     /// ([`handing_as`]).
     static HANDING: std::cell::Cell<HandOver> = const { std::cell::Cell::new(HandOver::Groups) };
+}
+
+thread_local! {
+    /// Whether the passes of the models this test thread opens stream the experts their devices
+    /// lack ([`streaming_as`]).
+    static STREAMING: std::cell::Cell<Streams> = const { std::cell::Cell::new(Streams::Measured) };
+}
+
+/// Sets whether the passes of the models this thread opens stream until the guard drops.
+fn streaming_as(streams: Streams) -> impl Drop {
+    struct Restore(Streams);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STREAMING.set(self.0);
+        }
+    }
+    Restore(STREAMING.replace(streams))
 }
 
 /// Sets how the passes of the models this thread opens are handed over until the guard drops: the
@@ -3185,6 +3202,62 @@ fn a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses() {
     }
 }
 
+/// A prompt read layer by layer streams the experts each layer's device lacks into its loan
+/// ahead of the layer's router (#304, `runtime/stream.rs`): the first round of a layer reads them
+/// where they lie, behind their uploads, and the CPU takes no part. In every placement (a split
+/// by layers handed over in groups, so that the halves serve layers of two groups in turn) the
+/// layers find their misses streamed, and the prompt's own token is the reference's, as it is for
+/// passes that route their experts.
+#[test]
+fn a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes() {
+    if !enabled() {
+        return;
+    }
+    let warm_up = prompt(400, 9);
+    let prompt = prompt(400, 5);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let _groups = handing_as(HandOver::Groups);
+    for placement in placements() {
+        for streams in [Streams::Never, Streams::Always] {
+            let _mode = streaming_as(streams);
+            let (runtime, model) =
+                start_serving(&path, placement, 16, 512, 32, Serve::Measured, Some(16 << 20));
+            // A first prompt brings what VRAM lacks into RAM, where the stream finds it.
+            let _ = ask(&runtime, 1, &warm_up, 4);
+            let before = model.wide_stats().expect("the parts are open");
+            model.take_store_stats();
+            let said = ask(&runtime, 2, &prompt, 16);
+            let wide = model.wide_stats().expect("the parts are open");
+            let store = model.take_store_stats().expect("the parts are open");
+            runtime.shutdown();
+            let (streamed, missing) =
+                (wide.streamed - before.streamed, wide.missing - before.missing);
+            eprintln!(
+                "STREAM {placement:?} {streams:?}: {streamed} experts streamed ({} layers, {}                  uploads, {:.1} MiB), {missing} missed, {} on the CPU; {said:?}",
+                store.stream_layers,
+                store.stream_uploads,
+                store.stream_bytes as f64 / (1 << 20) as f64,
+                wide.cpu_experts - before.cpu_experts,
+            );
+            match streams {
+                Streams::Always => {
+                    assert!(streamed > 0, "{placement:?}: nothing was streamed");
+                    assert!(store.stream_layers > 0 && store.stream_uploads >= streamed);
+                    assert!(missing < streamed, "{placement:?}: {missing} missed");
+                    assert_eq!(wide.cpu_experts, before.cpu_experts, "the CPU took a part");
+                }
+                _ => assert_eq!((streamed, store.stream_layers), (0, 0)),
+            }
+            assert_near_the_reference(
+                &format!("{placement:?} {streams:?}"),
+                &path,
+                &prompt,
+                &said[..1],
+            );
+        }
+    }
+}
+
 /// [`start_at`] whose prompts read alone run layer by layer in steps of up to `pass_rows`
 /// rows (0: in steps of the own scratch), in micro-batches of `own` rows.
 fn start_passing(
@@ -3446,6 +3519,7 @@ fn start_serving_handing(
     opts.serve = serve;
     opts.worker_lag = lag;
     opts.hand_over = handing;
+    opts.streams = STREAMING.get();
     if slot_bytes.is_some() {
         opts.slot_bytes = slot_bytes;
         opts.reserve = None;
