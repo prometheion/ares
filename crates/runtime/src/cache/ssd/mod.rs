@@ -842,15 +842,27 @@ impl Ssd {
     /// the loop may not wait for one: the drive is behind.
     pub(super) fn short(&mut self) {
         if self.pace.short(Instant::now()) {
-            self.tell(
-                true,
-                "the prompt cache's drive does not keep up with what leaves RAM: the engine does \
-                 not wait for it and drops what is worth least (checkpoints that later ones of \
-                 the same conversation follow, then the ends of texts) until it does; /metrics \
-                 counts it (ares_cache_ssd_behind_*)"
-                    .to_owned(),
-            );
+            self.tell_behind();
         }
+    }
+
+    /// Whether checkpoints that RAM writes ahead lack buffers now: when they do
+    /// for too long the drive is behind as well ([`Pace::ahead`]).
+    pub(super) fn ahead(&mut self, lacks: bool) {
+        if self.pace.ahead(lacks, Instant::now()) {
+            self.tell_behind();
+        }
+    }
+
+    fn tell_behind(&self) {
+        self.tell(
+            true,
+            "the prompt cache's drive does not keep up with what leaves RAM: the engine does not \
+             wait for it and drops what is worth least (checkpoints that later ones of the same \
+             conversation follow, then the ends of texts) until it does; /metrics counts it \
+             (ares_cache_ssd_behind_*)"
+                .to_owned(),
+        );
     }
 
     /// Takes `job` out of the books of what is with the writer.

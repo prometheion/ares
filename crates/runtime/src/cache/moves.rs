@@ -323,6 +323,7 @@ impl Cache {
     pub(super) fn clean_ahead(&mut self) {
         let Some(ssd) = &mut self.ssd else { return };
         let (behind, spare) = (ssd.behind(), ssd.spare_state_buffers());
+        let mut lacks = false;
         let Some(ram) = &self.in_ram else { return };
         let reserve = RESERVE * ram.page_bytes() + self.bytes;
         let room = self.allowance().saturating_sub(reserve);
@@ -335,16 +336,22 @@ impl Cache {
         for (item, hash) in ram.dirty_in_order() {
             let Some(ram) = &self.in_ram else { return };
             if ram.dirty_bytes(self.bytes) + places <= room {
-                return;
+                break;
             }
             if item == Item::Checkpoint {
                 let held = ram.get(hash).and_then(|entry| entry.checkpoint);
-                let waits = self.states_out.len() >= spare;
-                if waits || (behind && held.is_some_and(|held| held.followed)) {
+                if behind && held.is_some_and(|held| held.followed) {
+                    continue;
+                }
+                if self.states_out.len() >= spare {
+                    lacks = true;
                     continue;
                 }
             }
             self.clean(item, hash);
+        }
+        if let Some(ssd) = &mut self.ssd {
+            ssd.ahead(lacks);
         }
     }
 

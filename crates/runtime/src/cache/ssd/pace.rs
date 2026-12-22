@@ -14,6 +14,11 @@ const SHARE: u32 = 100;
 const CALM: Duration = Duration::from_secs(30);
 const CALM_MOST: Duration = Duration::from_secs(480);
 
+/// How long what RAM writes ahead may lack buffers without a break before the
+/// drive is behind too: a burst that a drive takes within it is no reason to
+/// spare it anything.
+const LACKS: Duration = Duration::from_secs(2);
+
 /// See the module's documentation. The time comes from the caller.
 #[derive(Debug)]
 pub(super) struct Pace {
@@ -28,11 +33,13 @@ pub(super) struct Pace {
     /// last did.
     calm: Duration,
     kept_up: Option<Instant>,
+    /// Since when what is written ahead lacks buffers.
+    lacks: Option<Instant>,
 }
 
 impl Pace {
     pub fn new(most: Duration, now: Instant) -> Self {
-        Self { most, left: most, filled: now, behind: None, calm: CALM, kept_up: None }
+        Self { most, left: most, filled: now, behind: None, calm: CALM, kept_up: None, lacks: None }
     }
 
     /// How long the loop may wait now.
@@ -60,6 +67,23 @@ impl Pace {
         let again = self.kept_up.is_some_and(|at| now.saturating_duration_since(at) < CALM_MOST);
         self.calm = if again { (2 * self.calm).min(CALM_MOST) } else { CALM };
         !again
+    }
+
+    /// What RAM writes ahead lacks buffers now (`lacks`), or has them. Nothing
+    /// waits for it, but a drive that never catches up is behind: it would write
+    /// at its full rate for ever, most of it for nothing. `true` when that is
+    /// news for the log.
+    pub fn ahead(&mut self, lacks: bool, now: Instant) -> bool {
+        if !lacks {
+            self.lacks = None;
+            return false;
+        }
+        let since = *self.lacks.get_or_insert(now);
+        if now.saturating_duration_since(since) < LACKS {
+            return false;
+        }
+        self.lacks = None;
+        self.short(now)
     }
 
     /// Whether the drive is behind or was within [`CALM_MOST`].
@@ -126,5 +150,23 @@ mod tests {
         assert!(!pace.slow(later));
         assert!(pace.short(later));
         assert!(!pace.behind(later + CALM));
+    }
+
+    #[test]
+    fn a_drive_that_takes_a_burst_in_time_is_not_behind_and_one_that_never_catches_up_is() {
+        let start = Instant::now();
+        let mut pace = Pace::new(ms(500), start);
+        // Bursts that are through within two seconds each.
+        for burst in 0..10 {
+            let at = start + ms(burst * 3000);
+            assert!(!pace.ahead(true, at));
+            assert!(!pace.ahead(true, at + ms(1900)));
+            assert!(!pace.ahead(false, at + ms(2100)));
+        }
+        assert!(!pace.behind(start + ms(30_000)));
+        // Buffers lack all the time.
+        assert!(!pace.ahead(true, start + ms(40_000)));
+        assert!(pace.ahead(true, start + ms(42_000)));
+        assert!(pace.behind(start + ms(42_000)));
     }
 }

@@ -175,8 +175,8 @@ checkpoint is being written at that moment. All of them share one budget over ti
 one part in a hundred of the time that passes. What stays where it is waits for nothing: RAM
 writes checkpoints ahead only as many as buffers are spare, and looks again at the next pump.
 
-When something lacks room and the budget is spent, the drive is **behind**, until nothing has
-lacked room for 30 s (twice as long each time it falls behind anew, up to 8 minutes). While it
+When something lacks room and the budget is spent, or what RAM writes ahead lacks buffers for
+two seconds without a break, the drive is **behind**, until nothing has lacked room for 30 s (twice as long each time it falls behind anew, up to 8 minutes). While it
 is behind:
 
 | What | Goes to the drive |
