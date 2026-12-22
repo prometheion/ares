@@ -26,8 +26,8 @@ use ares_core::GgmlType;
 use ares_quant::act;
 use ares_vulkan::{
     ActivationForm, AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels,
-    LayerKernels, MergeNorm, NormKind, OutputGate, PrefillPath, RopeParams, Segment, StepRecord,
-    Stream, Wire, partial_wire_bytes, test_devices,
+    LayerKernels, MergeNorm, NormKind, OutputGate, PrefillPath, RopeParams, RopeYarn, Segment,
+    StepRecord, Stream, Wire, partial_wire_bytes, test_devices,
 };
 
 /// The devices every test shares, opened once and never closed: the process leaves through
@@ -780,10 +780,106 @@ fn rope_pair(pos: [i32; 4], p: usize, rope: &RopeParams) -> (f64, f64) {
     (angle.cos(), angle.sin())
 }
 
+/// `(cos, sin)` of pair `p` with `yarn`'s scaling: ggml's `rope_yarn` with the ramp's bounds
+/// as the table kernel takes them (`ares_model::yarn` holds the same arithmetic to ggml's).
+fn yarn_pair(pos: [i32; 4], p: usize, rope: &RopeParams, yarn: &RopeYarn) -> (f64, f64) {
+    let total: usize = rope.sections.iter().map(|s| *s as usize).sum();
+    let sector = p % total;
+    let s3 = rope.sections.map(|s| s as usize);
+    let stream = if sector.is_multiple_of(3) && sector < 3 * s3[0] {
+        0
+    } else if sector % 3 == 1 && sector < 3 * s3[1] {
+        1
+    } else if sector % 3 == 2 && sector < 3 * s3[2] {
+        2
+    } else {
+        3
+    };
+    let freq = f64::from(rope.freq_base).powf(-2.0 * p as f64 / f64::from(rope.dim));
+    let angle = f64::from(pos[stream]) * freq;
+    let (low, high) = (f64::from(yarn.low), f64::from(yarn.high));
+    let y = (p as f64 - low) / (high - low).max(0.001);
+    let mix = (1.0 - y.clamp(0.0, 1.0)) * f64::from(yarn.keep);
+    let angle = angle / f64::from(yarn.factor) * (1.0 - mix) + angle * mix;
+    let m = f64::from(yarn.magnitude);
+    (angle.cos() * m, angle.sin() * m)
+}
+
+/// YaRN's table (#344) for Qwen4-35B-A3B's rotary geometry, trained to 262 144 tokens as
+/// Flash-Next and Qwen3.8 27B are, at positions past that, to a million, for
+/// factors 2 and 4, with the trained angle kept whole and in part, and with an empty ramp:
+/// the formula's cosines and sines, scaled by the magnitude.
+#[test]
+fn the_rope_table_scales_by_yarn() {
+    let Some(gpus) = gpus() else { return };
+    let rope = RopeParams {
+        dim: 64,
+        freq_base: 1e7,
+        sections: [11, 11, 10, 0],
+        normal: false,
+        yarn: None,
+    };
+    let yarns = [
+        RopeYarn { factor: 4.0, low: 14, high: 22, keep: 1.0, magnitude: 1.138_629_4 },
+        RopeYarn { factor: 2.0, low: 15, high: 23, keep: 0.5, magnitude: 1.069_314_7 },
+        RopeYarn { factor: 4.0, low: 18, high: 18, keep: 1.0, magnitude: 1.0 },
+    ];
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let segments = [
+            Segment { row0: 0, n_rows: 2, slot: 0, pos0: 0, direct: true },
+            Segment { row0: 2, n_rows: 2, slot: 1, pos0: 524_286, direct: false },
+            Segment { row0: 4, n_rows: 1, slot: 2, pos0: 1_000_000, direct: false },
+            Segment { row0: 5, n_rows: 1, slot: 3, pos0: 300_000, direct: false },
+        ];
+        let positions = vec![
+            [0, 0, 0, 0],
+            [1, 1, 1, 0],
+            [524_286, 524_286, 524_286, 0],
+            [524_287, 524_287, 524_287, 0],
+            [1_000_000, 1_000_000, 1_000_000, 0],
+            [300_000, 7, 35, 3],
+        ];
+        let n = positions.len();
+        let record = StepRecord::new(&segments, &vec![0u32; n], Some(&positions), &[]).unwrap();
+        let step = gpu.step(&record);
+        let half = rope.dim as usize / 2;
+        for yarn in yarns {
+            let scaled = RopeParams { yarn: Some(yarn), ..rope };
+            let table = gpu.empty((n * half * 8) as u64);
+            unsafe {
+                gpu.layers
+                    .rope_table(&gpu.stream, step.ptr(), record.dims(), table.ptr(), scaled)
+                    .unwrap();
+            }
+            let got = gpu.read(&table, n * half * 2);
+            for r in 0..n {
+                for p in 0..half {
+                    let (c, s) = yarn_pair(positions[r], p, &rope, &yarn);
+                    let (gc, gs) = (
+                        f64::from(got[(r * half + p) * 2]),
+                        f64::from(got[(r * half + p) * 2 + 1]),
+                    );
+                    assert!(
+                        (gc - c).abs() < 2e-7 && (gs - s).abs() < 2e-7,
+                        "{yarn:?} row {r} pair {p}: ({gc}, {gs}) vs ({c}, {s})"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
     let Some(gpus) = gpus() else { return };
-    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0], normal: false };
+    let rope = RopeParams {
+        dim: 64,
+        freq_base: 1e7,
+        sections: [11, 11, 10, 0],
+        normal: false,
+        yarn: None,
+    };
     let (nh, nkv, hd) = (6usize, 2usize, 256usize);
     for device in gpus {
         let gpu = Gpu::new(device);
@@ -961,7 +1057,13 @@ fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
 #[test]
 fn attention_prep_with_a_separate_gate_reads_queries_alone_and_refuses_a_gate_output() {
     let Some(gpus) = gpus() else { return };
-    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0], normal: false };
+    let rope = RopeParams {
+        dim: 64,
+        freq_base: 1e7,
+        sections: [11, 11, 10, 0],
+        normal: false,
+        yarn: None,
+    };
     let (nh, nkv, hd, n) = (4usize, 2usize, 128usize, 3usize);
     for device in gpus {
         let gpu = Gpu::new(device);

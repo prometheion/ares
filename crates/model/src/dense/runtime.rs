@@ -194,7 +194,8 @@ impl<A: DenseArchitecture> Dense<A> {
     /// Reads the configuration of `gguf`, whose text `tokenizer` reads and
     /// writes (`Tokenizer::from_gguf` of the same file), and decides the
     /// placement. `context` is the longest sequence the model is served with
-    /// (at most the model's own context). Nothing is uploaded until the
+    /// (at most the model's own context, or what YaRN reaches past it,
+    /// `crate::yarn::served_context`). Nothing is uploaded until the
     /// runtime opens the parts.
     pub fn new(
         gguf: Gguf,
@@ -220,13 +221,19 @@ impl<A: DenseArchitecture> Dense<A> {
                 .fits(shape.n_embd, shape.n_layer(), shape.n_vocab)
                 .map_err(|e| PlacementError(e.to_string()))?;
         }
-        let longest = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
+        let trained = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
             OpenError::Placement(PlacementError(format!(
                 "the model's context length {} cannot be served",
                 shape.n_ctx
             )))
         })?;
+        // Past the trained context the positions are scaled by YaRN (#344).
+        let mut shape = shape;
+        let scalable = shape.rotates_whole_context();
+        let rope = &mut shape.attention.rope;
+        let longest = crate::yarn::served_context(trained, rope.yarn, scalable, context);
         let context = context.clamp(1, longest);
+        rope.yarn = crate::yarn::served(rope.yarn, scalable, context, trained);
         let balance = (placement.split == Split::Tensor && placement.n_devices() > 1)
             .then(|| Balance::new(placement.n_devices()));
         let text = ModelText::new(name.into(), context, tokenizer, shape.n_embd as u32);
@@ -386,6 +393,10 @@ impl<A: DenseArchitecture> Dense<A> {
             self.placement.split
         );
         out.extend_from_slice(settings.as_bytes());
+        // K is stored rotated: another scaling is another store.
+        if let Some(yarn) = &self.shape.attention.rope.yarn {
+            out.extend_from_slice(format!(" yarn {yarn:?}").as_bytes());
+        }
         for device in &self.placement.devices {
             out.push(0xff);
             for block in &device.blocks {

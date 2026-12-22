@@ -158,8 +158,8 @@ pub use kernels::{
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
-    NormKind, OutputGate, RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord,
-    Wire, partial_wire_bytes,
+    NormKind, OutputGate, RecurrentShape, RopeParams, RopeYarn, Segment, StateFormat, StepDims,
+    StepRecord, Wire, partial_wire_bytes,
 };
 pub use memory::{
     DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
