@@ -493,11 +493,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("model.bin");
         std::fs::write(&file, vec![7u8; 8 << 20]).unwrap();
-        let rate = random_rate(&file, 2 << 20, 3);
-        let one = random_rate(&file, 2 << 20, 1);
+        // One read of 1 MiB from each of the four threads a round.
+        let rate = random_rate(&file, 4 << 20, 3);
+        let one = random_rate(&file, 4 << 20, 1);
         std::fs::remove_dir_all(&dir).unwrap();
         let (rate, one) = (rate.unwrap(), one.unwrap());
-        assert_eq!((rate.rounds, rate.fastest.bytes), (3, 2 << 20));
+        assert_eq!((rate.rounds, rate.fastest.bytes), (3, 4 << 20));
         assert!(rate.fastest.bytes_per_second >= rate.slowest && rate.slowest > 0.0, "{rate:?}");
         assert_eq!((one.rounds, one.slowest), (1, one.fastest.bytes_per_second));
     }
