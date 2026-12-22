@@ -2415,6 +2415,46 @@ one round of 64 reads at a load average of 24 (the trial of the roles then took 
 step against 9.4 ms with the RTX 4070 mixing). The mixer is now the fastest of nine rounds
 (`placement::READ_ROUNDS`).
 
+**With misses on the CPU.** Swift's Q6_K on both cards, `--ram 8G --drafters none --context
+16384`, so the CPU computes the misses beside the GPU; the same cold code prompt (`cache_prompt`
+false), two loads of three requests in one server from an empty cache directory, main `56c7f073`
+and the branch merged with it (`d5447290`) in turn, 14:08 to 14:12, load 6.4 to 15.9:
+
+| | token sequences | log-prob vectors (load 1, load 2) | first token's log-prob | log-probs move from |
+| --- | --- | --- | --- | --- |
+| main | 2 | 3, 3 | -0.66 to -1.26 | token 0, by up to 0.66 nats |
+| branch | 1 | 3, 2 | -0.754 in all six | token 1, by up to 0.14 nats |
+
+The prompt's pass gives the same bits; what still moves after it is likely the CPU's share of a
+decode step, which follows the timing (not isolated). The suite's
+`qwen4_35b_reads_its_table_from_another_file` (the whole quant against its first part with the
+table named, two loads, chat requests that may read a prompt from the prompt cache) still fails
+on the branch as on main: in two runs (13:18 and 13:40, load 6.7 to 26) its loads parted at
+tokens 8, 0, 3, 22 and 8, 0, 8, 0 of the four replies, the German first token 0.02 to 0.59 nats
+behind the other's.
+
+**What the sums cost.** A B A B under the exclusive lock, main `56c7f073` (A) against the
+branch merged with it (`d5447290`, B), IQ3_XXS on both cards, `--ram 10G --drafters none
+--context 65536 --parallel 1`, every expert in a slot, a fresh cache directory each run; per run
+a cold prompt of 3070 tokens twice (`cache_prompt` false), 128 greedy tokens twice in German,
+English and code, then `tools/agent-replay.py` with 16 turns (no side requests). 14:43 to 14:49,
+load 2.0 to 4.1:
+
+| run | cold prompt, tokens/s (1st, 2nd) | decode de / en / code, tokens/s (2nd request) | replay prompt time, 16 turns |
+| --- | --- | --- | --- |
+| 1 A | 884, 1728 | 103.2 / 106.8 / 107.2 | 19.07 s |
+| 2 B | 400, 1499 | 82.3 / 82.0 / 106.0 | 19.34 s |
+| 3 A | 884, 1757 | 102.9 / 103.3 / 107.1 | 19.23 s |
+| 4 B | 914, 1686 | 101.2 / 108.4 / 106.9 | 20.11 s |
+
+Run 2 was slow from its first request on, and its decode too, which the sums do not touch; run 4
+matches run 3 in decode. The prompt steps are where the sums work: the replay's prompt time is
+3 % longer on the branch (19.73 s against 19.15 s, each the mean of two runs), the second cold
+prompt 4 % slower in the undisturbed pair (1686 against 1757 tokens/s). Two rounds with one
+disturbed run do not settle a cost of that size; it is the number to weigh against the
+repeatable reply. The sums take 8 bytes a value in VRAM, 16 KiB a row of the 35B, for each row
+of a chunk of a pass and of a wide step.
+
 **From start to start**, the same model and flags, each start with an empty cache directory (the
 warm-up learns its usage profile from its own text), four starts of the branch before the mixer's
 rounds and four after, in turn, 05:35 to 05:41, load 2.8 to 10.5: every start chose the RTX 4070
