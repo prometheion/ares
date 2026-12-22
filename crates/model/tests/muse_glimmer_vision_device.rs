@@ -11,6 +11,9 @@
 //! distance between the reference with the device's roundings (`Arithmetic::HalfOperands`) and
 //! without says how far f16 operands carry this image; the device may be [`ROUNDING_NOISE`]
 //! times that far from the exact rows, plus [`FLOOR`].
+//!
+//! With `--nocapture` it prints the time of each image's passes: the first on a tower, which
+//! also prepares what the kernels need on their first use, and a second in each home.
 
 use std::time::Instant;
 
@@ -132,12 +135,28 @@ fn check<B: Gpu>(
     let scratch = vram.scratch(largest).unwrap();
     let mut out = Vec::new();
     for case in cases {
-        let started = Instant::now();
-        let resident =
-            vram.encode(&stream, &scratch, &case.pixels, case.width, case.height).unwrap();
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        let streamed =
-            ram.encode(&stream, &scratch, &case.pixels, case.width, case.height).unwrap();
+        // The first pass of a tower also prepares what its kernels need on first use; the
+        // second of the same image is what a served image takes, in either home.
+        let timed = |tower: &mut DeviceTower<B>| {
+            let started = Instant::now();
+            let rows =
+                tower.encode(&stream, &scratch, &case.pixels, case.width, case.height).unwrap();
+            (rows, started.elapsed().as_secs_f64() * 1000.0)
+        };
+        let (resident, first_ms) = timed(&mut vram);
+        let (again, vram_ms) = timed(&mut vram);
+        let (streamed, ram_ms) = timed(&mut ram);
+        eprintln!(
+            "{what} {}: {} rows, the first pass {first_ms:.0} ms, again {vram_ms:.0} ms with the \
+             weights in VRAM, {ram_ms:.0} ms with them in RAM",
+            case.name,
+            case.rows(config)
+        );
+        assert!(
+            again.data.iter().zip(&resident.data).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{what} {}: a second pass differs",
+            case.name
+        );
         assert_eq!((resident.nx * resident.ny, resident.width), (case.rows(config), config.n_out));
         assert!(resident.data.iter().all(|v| v.is_finite()), "{what} {}: not finite", case.name);
         let differing =
@@ -146,10 +165,9 @@ fn check<B: Gpu>(
         let (rel, max) = distance(&resident.data, &case.exact);
         let allowed = ROUNDING_NOISE * case.between + FLOOR;
         eprintln!(
-            "{what} {}: {} rows in {ms:.0} ms, rel {rel:.2e} max {max:.2e} from the exact \
-             reference (allowed {allowed:.2e})",
-            case.name,
-            case.rows(config)
+            "{what} {}: rel {rel:.2e} max {max:.2e} from the exact reference (allowed \
+             {allowed:.2e})",
+            case.name
         );
         assert!(rel < allowed, "{what} {}: rel {rel:.2e} of {allowed:.2e}", case.name);
         for (blocks, reference) in case.residuals.iter().enumerate() {
