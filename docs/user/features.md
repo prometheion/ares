@@ -96,6 +96,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
 | The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope, and the build's model architectures ([options.md](options.md)) |
-| Version | `ares --version` names the version, the commit and the build day; so do the log's first line and `/props` |
-| Turing on CUDA | the default build runs RTX 20 and GTX 16 cards on CUDA; not yet checked against the reference on such a card, not tuned ([hardware.md](hardware.md#gpus)) |
+| Version | `ares --version` names the release's tag and commit, or the commit of any other build, and the build day; so do the log's first line and `/props` |
+| Release binary | one binary for Linux x86_64 (glibc 2.28 or newer) with CUDA code for 7.5, 8.0, 8.6, 8.9 and 12.0; CUDA where the NVIDIA driver implements 13.0 or newer, Vulkan otherwise, with a warning for a driver that is too old ([quickstart.md](quickstart.md#the-release-binary)) |
+| Turing on CUDA | the default build and the release binary run RTX 20 and GTX 16 cards on CUDA; not yet checked against the reference on such a card, not tuned ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the engine against its CPU reference, fixed benchmarks; a report sent nowhere ([self-check.md](self-check.md)) |

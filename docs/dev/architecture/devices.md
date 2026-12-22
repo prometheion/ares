@@ -22,6 +22,7 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
 | Ada | 8.9 | RTX 40 | built and opened |
 | Blackwell | 12.0 | RTX 50 (tested on an RTX 5060 Ti, #25) | built and opened |
 | Turing | 7.5 | RTX 20, GTX 16 | built and opened; the GPU suite has not run on such a card (#26) |
+| Ampere (data centre) | 8.0 | A100, A30 | built only when `ARES_CUDA_ARCHS` names 80, as the release binary's does (`75,80,86,89,120`, [releases.md](../releases.md)); untested |
 | anything else | | | Vulkan |
 
 - **A build** has machine code for its classes only and no PTX, so no other GPU compiles the
@@ -36,6 +37,13 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
   classes, and says other GPUs run through Vulkan.
 - **The server's device choice** (`--devices`, or every device the driver reports) skips such a
   device with a log line while another remains, and refuses when none does.
+- **The driver's version** is read first when the library is loaded, before the other symbols
+  are bound: a driver older than `ares_cuda::DRIVER_NEEDED` (the major version of the toolkit
+  that built the kernels, 13 at least; machine code of 13.x runs on every 13.x driver) is
+  `Error::DriverTooOld`, which names both versions, and the server's default choice takes
+  Vulkan with a warning that names the classes a newer driver runs through CUDA. The old driver
+  is not asked for its devices, so the warning promises nothing for them; a build without
+  kernels takes Vulkan without one.
 - Every built class is Turing or newer, so every device that opens has the tensor-core kernels
   (prefill, attention, many-row experts, the image tower). There is no path without them.
 
