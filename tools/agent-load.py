@@ -519,6 +519,8 @@ def arguments(argv):
         parser.error("--agents, --turns and --reply-tokens must be at least 1, --tool-chars at least 100")
     if min(args.tool_seconds, args.stagger) < 0:
         parser.error("--tool-seconds and --stagger cannot be negative")
+    if args.json and not args.json.parent.is_dir():
+        parser.error(f"--json: there is no directory {args.json.parent}")
     return args
 
 
