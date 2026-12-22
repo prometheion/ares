@@ -10,7 +10,7 @@ the release's notes.
 
 ### Features
 
-- Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#314)
+- Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
 - Qwen4-35B-A3B, dense Qwen4 and Muse Glimmer 1.5 30B text (#188, #263, #271, #431)
 - Every other GPU through Vulkan: dense models, mixtures, K and V in RAM, images (#121, #293, #317, #459)
 - CUDA on Blackwell (12.0), and on Turing (7.5) untested (#156, #295)
