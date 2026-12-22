@@ -310,8 +310,12 @@ upload time), `load_phase` and `load_phase_done` (`phase`: `plan`, `devices`, `b
 load), `request_started` (`waited_ms`, prompt, cached and compute tokens), `request_finished`
 (`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts and the times),
 `request_drafts`, `request_counted` and `exit` (the last line of a server that stopped for a
-failure: `code`, `reason`). A request's own expert figures are not in the fields: the engine
-counts the experts per model, not per request.
+failure: `code`, `reason`). For a model that streams its experts, `request_finished` has the
+experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
+`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor
+gives each of its requests what the model's counts grew by (`Conductor::count_experts`, read
+through `Model::expert_counts`, which takes nothing from the model's books). A step's experts
+serve all of its rows, so requests that ran together each count all of them.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an

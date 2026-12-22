@@ -1,4 +1,5 @@
-//! Regression tests for the conductor's slot cleanup and queued restores.
+//! Tests of the conductor run on the host: its slot cleanup and queued restores, and what a
+//! request counts of the experts of its steps.
 
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -263,4 +264,86 @@ fn a_slot_retired_without_keeping_does_not_restore_into_its_next_request() {
     let restores: Vec<_> =
         seen.iter().flatten().filter(|(kind, ..)| *kind == StateCopyKind::Restore).collect();
     assert!(restores.is_empty(), "a stale restore reached the reused slot: {restores:?}");
+}
+
+/// A conductor over a model that plays one that streams its experts (`counting`) or not, with
+/// neither the prompt cache nor drafts, and with the steps of a warm-up before the requests.
+fn counting_conductor(counting: bool) -> (Conductor, Arc<SyntheticModel>) {
+    let mut spec = SyntheticConfig::small(Split::Single, 1);
+    spec.context_length = 1024;
+    let model = SyntheticModel::new(spec).unwrap();
+    let model = Arc::new(if counting { model.counting_experts() } else { model });
+    let config = RuntimeConfig {
+        pages: 64,
+        cells_per_page: 4,
+        max_slots: 4,
+        window_rows: 1,
+        warm_up: true,
+        ..RuntimeConfig::default()
+    };
+    let host = HostExecutor::new(model.clone(), model.config().max_rows, config.max_slots)
+        .with_pool(config.pages, config.cells_per_page);
+    let (_tx, rx) = mpsc::channel();
+    let mut conductor = Conductor::new(model.clone(), config, Box::new(host), rx, None);
+    // The runtime warms its conductor up before the first request.
+    conductor.warm_up().unwrap();
+    (conductor, model)
+}
+
+fn usage_of(events: &mpsc::Receiver<Event>) -> Usage {
+    events
+        .try_iter()
+        .find_map(|event| match event {
+            Event::Done { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .expect("the request ended")
+}
+
+/// A request's report has the experts of the steps it ran in, so that a slow request can be
+/// explained when several run at once (#310). The synthetic model counts a pick and a hit for
+/// every row of a step, a miss from RAM and 10 µs of waiting for every step.
+#[test]
+fn a_request_counts_the_experts_of_the_steps_it_ran_in() {
+    // Alone, every step is its own: a pick for each row of its prompt and of every token after
+    // the first, which comes out of the prompt's last step. The warm-up's steps before it are
+    // no request's.
+    let (mut c, model) = counting_conductor(true);
+    assert!(model.expert_counts().unwrap().picks > 0, "the warm-up ran steps");
+    let alone = submit(&mut c, RequestId(1), "the experts of one", Some(8), false);
+    drive(&mut c);
+    let usage = usage_of(&alone);
+    let experts = usage.experts.expect("a model that streams its experts counts them");
+    let rows = u64::from(usage.prompt_tokens + usage.completion_tokens - 1);
+    assert_eq!((experts.picks, experts.hits), (rows, rows), "{experts:?}");
+    assert!(experts.from_ram >= u64::from(usage.completion_tokens), "{experts:?}");
+    assert_eq!(experts.wait_us, 10 * experts.from_ram);
+    assert_eq!((experts.from_disk, experts.on_their_way), (0, 0));
+
+    // What runs between steps may drop what the model counted (a real model's fill of its
+    // tiers does): the next request counts its own steps all the same.
+    model.drop_expert_counts();
+    let after = submit(&mut c, RequestId(5), "the experts of one", Some(8), false);
+    drive(&mut c);
+    let usage = usage_of(&after);
+    let rows = u64::from(usage.prompt_tokens + usage.completion_tokens - 1);
+    assert_eq!(usage.experts.unwrap().picks, rows);
+
+    // Two at once share their steps: each counts all the rows of the steps it ran in, its own
+    // and the other's.
+    let (mut c, _) = counting_conductor(true);
+    let first = submit(&mut c, RequestId(2), "the experts of one", Some(8), false);
+    let second = submit(&mut c, RequestId(3), "and of another one", Some(8), false);
+    drive(&mut c);
+    for usage in [usage_of(&first), usage_of(&second)] {
+        let experts = usage.experts.unwrap();
+        let own = u64::from(usage.prompt_tokens + usage.completion_tokens - 1);
+        assert!(experts.picks > own, "{} picks, {own} rows of its own", experts.picks);
+    }
+
+    // A model that does not stream its experts says nothing of them.
+    let (mut c, _) = counting_conductor(false);
+    let plain = submit(&mut c, RequestId(4), "no experts", Some(4), false);
+    drive(&mut c);
+    assert_eq!(usage_of(&plain).experts, None);
 }

@@ -187,6 +187,7 @@ impl Conductor {
             computed: 0,
             progress: Default::default(),
             drafts: Default::default(),
+            experts: None,
             tokens,
             names,
             spans,

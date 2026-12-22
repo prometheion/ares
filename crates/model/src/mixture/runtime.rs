@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ares_api::ExpertStats;
+use ares_api::{ExpertCounts, ExpertStats};
 use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
@@ -39,7 +39,7 @@ use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
 
 use super::feed::{Fill, Layout, MtpExperts};
-use super::flow::Flow;
+use super::flow::{Flow, wide_wait_us};
 use super::misses::WideStats;
 use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch};
 use super::ngram;
@@ -745,19 +745,19 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let flow = self.flow.get()?;
         let n_experts = self.config.experts().count as u32;
         flow.fold_wide();
-        let (stats, ram_bytes, held) = {
-            let mut feed = flow.lock_feed();
-            let (vram, ram) = self.layout.model_layers().fold((0, 0), |(vram, ram), at| {
-                let (in_vram, in_ram) = feed.store.held(at);
-                (vram + in_vram as u64, ram + in_ram as u64)
-            });
-            let layers: Vec<usize> = self.layout.model_layers().collect();
-            let outside = experts_outside(&layers, self.layout.per_layer, n_experts, |at, e| {
-                feed.store.holds(at, e)
-            });
-            let held = (vram, ram, outside);
-            (feed.store.take_stats(), feed.store.ram_bytes().0, held)
-        };
+        let mut feed = flow.lock_feed();
+        let (vram, ram) = self.layout.model_layers().fold((0, 0), |(vram, ram), at| {
+            let (in_vram, in_ram) = feed.store.held(at);
+            (vram + in_vram as u64, ram + in_ram as u64)
+        });
+        let layers: Vec<usize> = self.layout.model_layers().collect();
+        let outside = experts_outside(&layers, self.layout.per_layer, n_experts, |at, e| {
+            feed.store.holds(at, e)
+        });
+        let held = (vram, ram, outside);
+        let (stats, ram_bytes) = (feed.store.take_stats(), feed.store.ram_bytes().0);
+        // The totals take what the store counted while the feed is still held, so that
+        // `expert_counts` never finds a count in neither.
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.ram_tier_bytes = ram_bytes;
         (totals.vram_experts, totals.ram_experts, totals.outside_experts) = held;
@@ -793,6 +793,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         totals.transit_adopted += stats.transit_adopted;
         totals.transit_guess_uploads += stats.transit_guess_uploads;
         totals.transit_guess_uploads_used += stats.transit_guess_uploads_used;
+        drop(totals);
+        drop(feed);
         Some(stats)
     }
 
@@ -1001,6 +1003,25 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.take_store_stats()?;
         let totals = self.flow.get()?.totals.lock().unwrap_or_else(|e| e.into_inner());
         Some(*totals)
+    }
+
+    fn expert_counts(&self) -> Option<ExpertCounts> {
+        // What the store and the wide steps counted and the totals have not taken yet, beside
+        // the totals: both under the feed lock, under which the totals take them, so that each
+        // count is in one of them. Nothing is taken: `take_store_stats` keeps its meaning.
+        let flow = self.flow.get()?;
+        let feed = flow.lock_feed();
+        let (store, wide) = (feed.store.stats(), feed.wide());
+        let totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
+        let found = wide.picked - wide.missing;
+        Some(ExpertCounts {
+            picks: totals.picks + store.picks + found,
+            hits: totals.hits + store.hits + found,
+            from_ram: totals.from_ram + store.miss_from_ram,
+            from_disk: totals.from_disk + store.miss_from_disk,
+            on_their_way: totals.on_their_way + store.miss_on_its_way,
+            wait_us: totals.wait_us + (store.wait_ms * 1e3) as u64 + wide_wait_us(wide),
+        })
     }
 
     fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {

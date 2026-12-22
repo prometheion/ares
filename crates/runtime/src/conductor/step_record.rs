@@ -157,6 +157,8 @@ impl Conductor {
             load.plus(load_of(self.span, part.from, part.rows))
         });
         self.draft_ahead();
+        // The expert counts before the step, or before its drafters' step.
+        let experts_before = self.experts_before.take().or_else(|| self.model.expert_counts());
         // The devices.
         let step_ms = match self.run_on_devices(used) {
             Ok(ms) => ms,
@@ -192,6 +194,7 @@ impl Conductor {
             };
             self.stats.record_device(device, times, notice);
         }
+        self.count_experts(experts_before);
         if self.output.paused {
             // The model stopped between two pieces of the step: its rows run again
             // later, alone, and go on there. What the record carried for the step
