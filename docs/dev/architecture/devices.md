@@ -385,7 +385,10 @@ every stream mixer, the routers, the attention layers with all their K and V, an
 worker holds a share of the recurrent heads (`core_share`), maybe the shared expert, and the
 experts it owns, and computes them. With `core_share` 1 and the shared expert on the mixer, the
 worker holds experts only: the second card is one more tier between the main card's slots and
-RAM, and computes what it holds.
+RAM, and computes what it holds. The mixer is the device whose read of a stream mixer is
+fastest (`placement::read_time`: the fastest of nine rounds of 64 reads, since other work on the
+host or the card only slows a round; with one round the RTX 3060 mixed beside the RTX 4070 at
+one load of four under load, #363).
 
 Lending the bytes instead (copying an expert from the second card to the first when picked) is
 not built: here the second card's link is slower than an upload from page-locked RAM to the

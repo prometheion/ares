@@ -378,7 +378,10 @@ usage profile (it learns from every request, and a load reads it before it plans
 after it, and the copies won from the second on), the share of
 its want the RAM tier holds (the RAM free at load), the VRAM free at load, and the measured prices,
 of which the drive's rate varied most. The decisions are where gain and cost cross, so a near page
-or the copies flip where they win by little; the log says by how much.
+or the copies flip where they win by little; the log says by how much. On two cards on every
+layer the mixer is measured too, as the device whose reads are fastest
+([`devices.md`](devices.md), "The second card as an expert tier"); another mixer is another
+plan, and the replies of the two differ in their last bits.
 
 Not built (#211): near pages per layer (the attention kernels would take a near count per layer
 instead of the table's far bit), and the locality of the indexer's picks (page 0 and the system
