@@ -39,8 +39,11 @@ the release's notes.
 
 ### Bug fixes
 
+- `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
+- With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
+
 ### Other
 
-- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479)
+- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - CI builds every kernel and shader on a machine that is not the author's (#3)

@@ -86,22 +86,33 @@ pub(crate) const VRAM_HEADROOM: u64 = 256 * MIB;
 type ModelLoad =
     fn(Gguf, &LoadOptions, &Site, &Arc<AtomicBool>, Instant) -> Result<Loaded, LoadError>;
 
-/// One architecture of a model this build loads as a main model: its `general.architecture`
-/// and the load that runs it. [`MODEL_ARCHITECTURES`] is the one table `load_until` dispatches
-/// through and `ares --help-json` lists, so an architecture cannot be loaded without being
-/// named there.
+/// One architecture of a model this build loads as a main model: its `general.architecture`,
+/// the pipeline its files run on and the load that runs it. [`MODEL_ARCHITECTURES`] is the one
+/// table `load_until` dispatches through and `ares --help-json` lists, so an architecture cannot
+/// be loaded without being named there.
 struct ModelArchitecture {
     name: &'static str,
+    /// Whether a file of it runs on the dense pipeline; the others run on the mixtures'.
+    dense: fn(&Gguf) -> Result<bool, LoadError>,
     load: ModelLoad,
 }
 
 /// The architectures that have an implementation on the devices, in the stable order
 /// `ares --help-json` lists them. Drafter files (`dflash`, the MTP blocks) are not main models.
 const MODEL_ARCHITECTURES: &[ModelArchitecture] = &[
-    ModelArchitecture { name: ares_model::qwen35::config::ARCHITECTURE, load: load_qwen35 },
-    ModelArchitecture { name: ares_model::qwen4exp::config::ARCHITECTURE, load: load_qwen4exp },
+    ModelArchitecture {
+        name: ares_model::qwen35::config::ARCHITECTURE,
+        dense: |_| Ok(true),
+        load: load_qwen35,
+    },
+    ModelArchitecture {
+        name: ares_model::qwen4exp::config::ARCHITECTURE,
+        dense: dense_qwen4,
+        load: load_qwen4exp,
+    },
     ModelArchitecture {
         name: ares_model::muse_glimmer::config::ARCHITECTURE,
+        dense: |_| Ok(true),
         load: load_muse_glimmer,
     },
 ];
@@ -115,6 +126,17 @@ pub fn architectures() -> impl Iterator<Item = &'static str> {
 /// Whether `architecture` is one of the models this build loads as a main model.
 pub fn is_implemented(architecture: &str) -> bool {
     architectures().any(|name| name == architecture)
+}
+
+/// Whether the model of `gguf` (which may be a header alone) runs on the dense pipeline, all of it
+/// on the devices, and not on the mixtures': [`MODEL_ARCHITECTURES`] says so of each architecture.
+pub(crate) fn is_dense(gguf: &Gguf) -> Result<bool, LoadError> {
+    let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?;
+    let model = MODEL_ARCHITECTURES
+        .iter()
+        .find(|model| model.name == architecture)
+        .ok_or_else(|| LoadError::Architecture(architecture.to_owned()))?;
+    (model.dense)(gguf)
 }
 
 /// Why a model could not be loaded.
@@ -907,7 +929,7 @@ fn check_ngram_table(
 
 /// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
 /// (Q8 of `docs/dev/architecture/pipelines.md`), decided by the file, never by its name.
-pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
+fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
     if gguf.architecture() != Some(ares_model::qwen4exp::config::ARCHITECTURE) {
         return Ok(false);
     }
