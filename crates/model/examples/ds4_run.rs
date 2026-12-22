@@ -78,8 +78,8 @@ fn main() {
     let window = reference.forward(&mut state, &prompt_ids, LogitRows::Last).expect("prompt");
     if let Some(dir) = &residuals_dir {
         std::fs::create_dir_all(dir).expect("residuals dir");
-        for layer in 0..config.n_layer {
-            let r = window.residuals[layer].as_slice();
+        for (layer, values) in window.residuals.iter().enumerate().take(config.n_layer) {
+            let r = values.as_slice();
             let mut bytes = Vec::with_capacity(r.len() * 4);
             for v in r {
                 bytes.extend_from_slice(&v.to_le_bytes());
