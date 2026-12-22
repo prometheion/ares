@@ -153,10 +153,10 @@ device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate m
 
 ### A drafter on a card of its own
 
-`--draft-device CUDA1` puts a mixture's DFlash drafter (`--drafters dflash`) on a card the model
-does not use (`--devices 0`): the model on the cards `--devices` names, the drafter with its
-context and buffers on the other one. The model's card keeps that room for its expert slots. The
-drafter makes there the drafts it makes beside the model.
+`--draft-device CUDA1` (`Vulkan1` on Vulkan) puts a mixture's DFlash drafter (`--drafters
+dflash`) on a card the model does not use (`--devices 0`): the model on the cards `--devices`
+names, the drafter with its context and buffers on the other one. The model's card keeps that
+room for its expert slots. The drafter makes there the drafts it makes beside the model.
 
 The drafter makes the drafts of a step that only drafts while the model's card waits, so a slower
 card makes them more slowly; the drafts of other steps cost the model's card nothing but the copy
@@ -166,13 +166,14 @@ of the step's rows. The log names the card and what the drafter took there:
 drafter: device CUDA1 holds the DFlash drafter, 1.77 GiB of the 11.57 GiB it had room for (...)
 ```
 
-Where `--devices` leaves a CUDA card unused and `--draft-device` is not given, the first load
-measures which is faster, the drafter beside the model or on that card (three loads: beside,
-there, beside again), keeps the verdict for these options in the models directory and loads the
-faster; the later loads read it. `--draft-device head` keeps the drafter beside the model without a
-measurement. Where the drafter's card has lost the room since (another program took it), the load
-puts the drafter beside the model, and the model is served. With the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to
-36 % faster and Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
+Where `--devices` leaves a card of the load's backend unused (on Vulkan a discrete one) and
+`--draft-device` is not given, the first load measures which is faster, the drafter beside the model
+or on that card (three loads: beside, there, beside again), keeps the verdict for these options in
+the models directory and loads the faster; the later loads read it. `--draft-device head` keeps the
+drafter beside the model without a measurement. Where the drafter's card has lost the room since
+(another program took it), the load puts the drafter beside the model, and the model is served. With
+the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to 36 % faster and
+Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
 
 The card must be of the model's backend, and the drafter the DFlash drafter: the MTP block, which
 Flash-Next and the 35B draft with by default, does not go there, so name the DFlash drafter

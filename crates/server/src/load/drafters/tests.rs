@@ -1472,11 +1472,13 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
         let mut measure =
             |loaded: Loaded| Ok::<_, LoadError>((loaded, speeds.next().map(|s| speed(*s))));
         let first = host(&options).unwrap();
-        let loaded = away::weigh_by(first, &options, 1, &files, &setup, &mut measure, &mut one);
+        let device = (Backend::Cuda, 1);
+        let loaded =
+            away::weigh_by(first, &options, device, &files, &setup, &mut measure, &mut one);
         (loaded.map(|loaded| drop(loaded.unload())), asked)
     };
     let never = |_: usize, _: &LoadOptions| None;
-    let verdict = || away::kept(&files, &setup);
+    let verdict = || away::kept(&files, &setup, Backend::Cuda);
 
     // Faster there than both measurements beside: kept, and the model loaded there.
     let (loaded, asked) = run(&[27.0, 36.0, 27.0], &never);
@@ -1518,13 +1520,13 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
 /// A verdict kept for a setup decides the load's drafter device: the device it names, where it
 /// is the free one, goes into the plan's options; `beside` leaves them as they are; a verdict
 /// for another device, or none, is measured at a load that decides, and not at one that takes
-/// what is kept.
+/// what is kept. The verdicts of the two backends are kept apart.
 #[test]
 fn a_kept_verdict_is_the_drafters_device_and_another_free_device_is_measured() {
     let (_root, options, wanted, files) = with_a_dflash_file("drafters-away-kept");
     let gguf = Gguf::open(&options.model).unwrap();
     let setup = setup(&options);
-    let decided = |ordinal: u32, mode: Mode| {
+    let decided_on = |backend: Backend, ordinal: u32, mode: Mode| {
         let mut plan = Plan {
             options: options.clone(),
             settled: Vec::new(),
@@ -1535,17 +1537,30 @@ fn a_kept_verdict_is_the_drafters_device_and_another_free_device_is_measured() {
             left_out: Vec::new(),
             as_is: false,
         };
-        device_of_dflash(&options, &gguf, &wanted, ordinal, mode, &mut plan);
-        (plan.options.draft_device, plan.weigh_device.map(|(_, setup, device)| (setup, device)))
+        device_of_dflash(&options, &gguf, &wanted, (backend, ordinal), mode, &mut plan);
+        let weighed = plan.weigh_device.map(|(_, setup, (on, device))| {
+            assert_eq!(on, backend, "the device is measured on the load's backend");
+            (setup, device)
+        });
+        (plan.options.draft_device, weighed)
     };
+    let decided = |ordinal: u32, mode: Mode| decided_on(Backend::Cuda, ordinal, mode);
     assert_eq!(decided(1, Mode::Decide), (None, Some((setup.clone(), 1))), "nothing kept");
     assert_eq!(decided(1, Mode::UseKept), (None, None));
-    away::keep(&files, &setup, Some(1), "faster there");
+    away::keep(&files, &setup, Backend::Cuda, Some(1), "faster there");
     assert_eq!(decided(1, Mode::Decide), (Some(DraftDevice::Own(1, None)), None));
     assert_eq!(decided(1, Mode::UseKept), (Some(DraftDevice::Own(1, None)), None));
     assert_eq!(decided(2, Mode::Decide), (None, Some((setup.clone(), 2))), "another device");
-    away::keep(&files, &setup, None, "not faster there");
+    // A verdict on CUDA says nothing of the Vulkan device of the same number, which is measured
+    // and kept for itself.
+    let vulkan = (None, Some((setup.clone(), 1)));
+    assert_eq!(decided_on(Backend::Vulkan, 1, Mode::Decide), vulkan, "nothing kept on Vulkan");
+    away::keep(&files, &setup, Backend::Vulkan, Some(1), "faster there");
+    let there = (Some(DraftDevice::Own(1, None)), None);
+    assert_eq!(decided_on(Backend::Vulkan, 1, Mode::UseKept), there);
+    away::keep(&files, &setup, Backend::Cuda, None, "not faster there");
     assert_eq!(decided(1, Mode::Decide), (None, None));
+    assert_eq!(decided_on(Backend::Vulkan, 1, Mode::Decide), there, "kept apart");
     // Another setup is measured for itself.
     let other = LoadOptions { parallel: Some(2), ..options.clone() };
     assert_ne!(setup, super::setup(&other));
