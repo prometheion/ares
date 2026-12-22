@@ -231,7 +231,11 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   Vulkan) took 142 ms on the 4070 and 312 ms on the 3060 with CUDA, 153 and 338 ms with Vulkan
   (1.08 times CUDA's on both), with the weights in VRAM; with them in RAM, uploaded for every
   image, 145 and 511 ms with CUDA, 218 and 840 ms with Vulkan (2026-12-22, one run each, load 2
-  to 13).
+  to 13). The BF16 projector on the same image: 2.43e-2 from the exact reference with CUDA and
+  2.89e-2 with Vulkan, where the f16 operands carry it 2.44e-2 (allowed 7.41e-2), and Vulkan's
+  rows 1.10e-2 from CUDA's; a second pass 139 and 309 ms with CUDA, 153 and 312 ms with Vulkan
+  in VRAM, and in RAM (3.59 GiB uploaded for every image) 168 and 1174 ms with CUDA, 295 and
+  1472 ms with Vulkan (load 5 to 8).
 - `real_images` (ares-server): the UD-IQ2_XXS model with the Q4_K_M projector, its weights in
   RAM (267 MiB of VRAM, 1.55 GiB page-locked), on the 4070 with CUDA and with Vulkan, names the
   red circle and the blue square of the picture in English and in German. Vulkan's answers part
@@ -246,7 +250,10 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   written to page-locked RAM); on Vulkan 8.4 s without and 7.8 s with (one run each). The unload
   took 0.2 to 0.4 s with and without. In the RAM home the tower holds 267 MiB of VRAM at 1024 rows
   (its two slots and the scratch) and 525 MiB at 4096. In the VRAM home the Q4_K_M tower takes
-  1.75 GiB.
+  1.75 GiB. The BF16 projector in RAM: a load of 9.5 s with CUDA and 8.1 s with Vulkan (one run
+  each), 353 MiB of VRAM and 3.59 GiB of page-locked RAM; in VRAM about 3.8 GiB. `real_images`
+  with the BF16 projector names the circle and the square in both languages on CUDA and on
+  Vulkan.
 - A thin strip at a small limit (`--image-max-tokens 256`, the server on the 4070 with CUDA): a
   16384 x 56 and a 56 x 16384 image become 256 rows each (the prompt 405 tokens, against 158 with
   a 64 x 64 image of 9 rows) and are answered; before the fix the first became 274 rows, its pass
