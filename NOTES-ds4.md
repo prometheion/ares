@@ -1,0 +1,131 @@
+# NOTES-ds4
+
+Worktree: `/home/iris/Documentos/ares-ds4` (branch `ds4/port` from `main` 10ca125)
+Target dir: `/home/iris/Documentos/ares-ds4-target`
+
+## Fase 0
+
+### 0.1 Disco
+
+- Estado 2026-12-22 20:15 CET: `df -h /` = 246 GB libres, en descenso por la descarga.
+- **Gate 0.1 NO cumplido**: el plan pide ≥ 320 GB libres antes de empezar; la descarga
+  real es `UD-IQ1_S` (5 shards, 232 979 612 925 B = 216.98 GiB / 232.98 GB) y la máquina
+  tenía 290 GB libres al empezar. Después de la descarga quedarán ~50 GB.
+- `UD-IQ1_S` no es el `UD-IQ2_XXS` que nombraba el plan; se trabaja con el archivo que
+  se está descargando. Suma de shards: 232.98 GB.
+
+### 0.2 Maya
+
+- Clonado oficial en `/home/iris/src/project-maya`:
+  `git log -1` = `58ad940 v1.2.16: bump VERSION, CHANGELOG, and document MAYA_Q4_GPU_PEER (#1712, #1710)`,
+  commit completo `58ad9406b09306780e809c23f8ec70463f398b73`.
+- `LICENSES.md` confirma MIT para `src/ds4/`, `src/core/`, `src/kernels/`, `tools/` y el
+  resto salvo `src/qwen4moe/`, `tests/qwen4moe/`, `tools/qwen4/`, `docs/qwen4moe/`,
+  `tools/qwen4moe_*.py`, `tools/test_qwen4moe_*.py` y `cmake/qwen4moe.cmake`, que son
+  Project Maya Attribution License 1.0 (solo ideas, nunca código).
+
+### 0.3 Descarga
+
+- PID 2943796: `hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF --include UD-IQ1_S/*
+  --local-dir /home/iris/models/deepseek-v4.1-flash-1214 --max-workers 4`.
+- Shards: `00001` 5 782 365 B (solo metadatos, 0 tensores) + `00002` 49 120 285 760 B +
+  `00003` 48 899 707 968 B + `00004` 24 358 546 240 B + `00005` 110 595 290 592 B
+  (suma 232 979 612 925 B).
+- `DSpark-MRE/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf` ya estaba (4 139 505 728 B).
+
+### 0.4 Cabecera GGUF
+
+`DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf`: GGUF v3, 0 tensores, 96 claves.
+Arquitectura `deepseek41`; 40 capas; `embedding_length=5120`; 64 cabezas de 512 (1 KV
+compartida); `rope.dimension_count=64`; `q_lora_rank=1280`; `o_groups=8`; `o_lora_rank=1024`;
+`sliding_window=128`; 384 expertos, 6 usados, `ff=2304`, 1 compartido, escala 1.5,
+`expert_gating_func=4`; `swiglu_clamp_exp` y `swiglu_clamp_shexp` = 40 × 10.0;
+`indexer` 32 cabezas × 128, `top_k=512`, fuentes `[2,8,14,20,24,28,32,36]`,
+`candidate_source_layer=20`, `top_k_blocks=2048`, `block_size=8`; K/V fuentes `[2,8,14,20]`;
+`compress_ratios` = 43 valores (40 capas + 3 ceros de DSpark): `[0,0, 2×18 (2..19), 1×20 (20..39), 0,0,0]`;
+`hyper_connection`: 4 streams, 20 iteraciones Sinkhorn, eps 1e-6; `encoding_length_out=20480`
+(= 4 × 5120); `hash_layer_count=0`.
+Engram (`ple.*` + `engram.*`): capas `[1,14]`, ngram 4, 8 cabezas por n-gram, fila 256,
+`layer_multipliers` 8 valores, `head_offsets`/`head_vocab_sizes` 48 valores
+(2 capas × 24 columnas), filas por capa `[384006168, 384016682]`, tabla total 768022850
+filas; `engram.vocab_size=16000000`, `pad_token_id=2`, `compressed_vocab_size=99092`,
+`token_map` 129280 valores (≥0, <99092).
+DSpark: `block_size=5`, `noise_token_id=128799`, `target_layers=[37,38,39]`,
+`markov_rank=256`, 128 expertos, 3 usados.
+Tokenizer: `gpt2`, `pre=joyai-llm`, 129280 tokens, 127741 merges, chat template DSML incluida
+en `tokenizer.chat_template`.
+
+Tensores (1043 en los 4 shards con datos; metadatos leídos de las cabeceras parciales de
+los `.incomplete`, sin esperar a que baje el cuerpo):
+- `blk.N.*` convención llama.cpp; por capa: `attn_norm`, `attn_sinks` [64],
+  `attn_q_a` Q6_K [5120→1280], `attn_q_a_norm` [1280], `attn_q_b` Q6_K [1280→32768],
+  `attn_kv` Q6_K [5120→512], `attn_kv_a_norm` [512], `attn_output_a` Q6_K [4096→8192]
+  (8 grupos de [4096→1024]), `attn_output_b` Q6_K [8192→5120];
+  compresor solo en fuentes: `attn_compressor_kv` BF16 [5120→512] y `attn_compressor_norm`
+  [512] en 2,8,14,20; `attn_compressor_gate` BF16 [5120→512] en 2,8,14;
+  indexer en [2,8,14,20,24,28,32,36]: `indexer.attn_q_b` BF16 [1280→4096],
+  `indexer.proj` BF16 [5120→32]; y en [2,8,14,20] también `indexer.attn_k` BF16 [512→128]
+  e `indexer.k_norm` [128];
+  `hc_attn_fn` F32 [20480→24], `hc_attn_base` [24], `hc_attn_scale` [3]; igual `hc_ffn_*`;
+  `ffn_norm` [5120]; `ffn_gate_inp` F32 [5120→384]; `exp_probs_b.bias` F32 [384];
+  `exp_probs_b_vl.bias` F32 [384]; `ffn_gate_shexp`/`ffn_up_shexp` Q6_K [5120→2304];
+  `ffn_down_shexp` Q6_K [2304→5120]; `ffn_gate_exps`/`ffn_up_exps` IQ1_S [5120,2304,384];
+  `ffn_down_exps` IQ1_S [2304,5120,384]; en capas Engram 1,14: `engram_gate` F32 [5120→4],
+  `engram_kv` Q6_K [6144→25600].
+- Global: `token_embd` Q6_K [5120→129280], `output_norm` F32 [5120], `output` Q6_K [5120→129280],
+  `per_layer_token_embd` IQ4_NL [256, 768022850] (una tabla; capas concatenadas).
+
+### 0.5 Oráculo
+
+Entorno listo: `/home/iris/src/ds4-oracle-venv` (Python 3.14.10, torch 2.16.0+cpu,
+numpy 2.5.5, tokenizers 1.0.0, gguf 0.19.0 desde `/home/iris/llama.cpp/gguf-py`).
+Imports de `ref` y `ref_gguf` OK. Pendiente el gate (una capa sobre 8 tokens) hasta que
+termine la descarga. Avisos de `ref_gguf.py` para `UD-IQ1_S`: `RefGguf.forward` solo
+decodifica `embed.weight` BF16/Q8_0 y aquí es Q6_K; `RefGguf.engram` solo Q6_K/MXFP8 y
+la tabla es IQ4_NL; el CLI pide `--dev cpu` y un wrapper para una sola capa.
+Detalle en `/tmp/ds4-oracle-env.md`.
+
+### Fase 1.3 Tokenizer
+
+Implementado `joyai-llm` en `crates/tokenizer/src/pretok.rs` y probado contra
+`llama-tokenize` b12752 y beellama-v0.5.0 con 28 frases (inglés, alemán, código, CJK,
+control, DSML): 1354/1354 ids iguales; 216/216 comparaciones directas. Golden y test en
+`crates/tokenizer/tests/joyai.rs` y `tests/golden/joyai_ids.txt`. Detalle en
+`/tmp/ds4-tokenizer-report.md`. Verificación de mapeo de 1043/1043 tensores y 60/60
+claves en `/tmp/ds4-mapping-report.md`.
+
+
+## Fases 1.1-1.4 (estado 2026-12-22 21:30)
+
+- `crates/model/src/deepseek41/{config,weights,reference}` escritos y con tests
+  sintéticos (`crates/model/tests/deepseek41.rs`, 5 tests OK): config estricta
+  (60 claves), tabla de pesos exacta (1043 tensores), referencia CPU con
+  atención comprimida/indexer, hyper-connections, MoE, Engram, bf16/fp8/fp4
+  roundings y estado incremental. `Reference::block` coincide con el forward
+  completo en las cuatro capas sintéticas (clases plain, Engram, ratio2, ratio1).
+- Revisión independiente de la referencia contra Maya (`/tmp/ds4-ref-review.md`):
+  corregidos `block` (rechaza capas no fuente o posteriores al candidate source),
+  signo de `dot==0` en Engram, clamps `swiglu_clamp_exp/shexp` (config exige
+  iguales), redondeos fp8/fp4 por grupo/cabeza y validación de múltiplos de 32.
+  Pendiente opcional: paridad bit a bit de RoPE f32/f64 (anotado como precisión).
+- Fase 1.3 verificada contra `llama-tokenize` (28 frases, 1354/1354 ids) y
+  plantilla DSML real (`tests/deepseek_chat.rs`, 8 tests OK; añadidos `integer`,
+  `dict`, `length` de Iterable al dialecto Jinja). Hueco observado:
+  `Tokenizer::tool_format()` devuelve None para DSML (parseo/streaming de tool
+  calls en servidor, fuera de esta fase).
+- Fase 1.5/1.6: ejemplos `ds4_layer_check` y `ds4_slice` creados; `ds4_slice`
+  probado con GGUF sintético (109 tensores, bytes idénticos); slice real esperado
+  12.88 GB, sin Engram (la tabla de 110.6 GB no cabe). Config acepta ausencia de
+  Engram cuando faltan `ple.layers` y `engram.token_map`.
+- Oráculo CPU: venv `/home/iris/src/ds4-oracle-venv`, wrapper
+  `/home/iris/src/ds4-oracle/layer_oracle.py` para capas 0,1,2,20 con `embed`
+  Q6_K e IQ4_NL de Engram; falta ejecutarlo cuando acabe la descarga.
+- Fase 2: informe `/tmp/ds4-memory-budget.md` y borrador `NOTES-ds4-memory.md`;
+  Gate 2 CUMPLE: densos 6.659 GiB + K/V q8 64K 0.166 GiB + claves 0.039 GiB +
+  ventana 0.021 + scratch 1 GiB = 7.885 GiB de 21 GiB, deja 13.115 GiB para
+  expertos (≥6 GiB). A 128K deja 12.910 GiB. Expertos totales 115.228 GB;
+  Engram IQ4_NL 110.595 GB en SSD (144 B/fila).
+- Descarga: el proceso original falló en shard 5 (error Xet/CAS); el usuario la
+  reanudó (PID 3101260) y sigue bajando `00005` (~110.6 GB). No tocar.
+- `NOTES-ds4-memory.md` y `/tmp/ds4-docs-summary.md` contienen el presupuesto y
+  el resumen de docs para fases 3-4.
