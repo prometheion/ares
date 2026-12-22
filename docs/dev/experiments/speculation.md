@@ -589,3 +589,23 @@ per second (drafts accepted of proposed):
   GiB of weights), from the start of the process to its first answer to `/v1/models`; the first
   load with the drafter, which writes it in Q2 and measures both in loads of their own, took 117
   s. A server stops in 0.2 to 0.3 s (the engine in 180 to 233 ms).
+
+**A mixture's first load with the drafter on Vulkan.** Flash-Next IQ2_XS
+(`Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS`) on Vulkan0 (the RTX 4070), `--context 8192 --parallel
+1`, release builds, `gpu.sh shared`, load 11 to 21. Without drafters main and the branch are up in
+30.0 and 28.8 s (`--ram 10G`) and stop in 0.6 and 0.7 s. With its DFlash2
+(`Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf`) in an empty models directory and Vulkan1 (the RTX 3060)
+free, the first load writes the drafter in Q2, measures it as it is against Q2, and then weighs it
+beside the head, on the 3060 and beside again (piece 9):
+
+| `--ram` | Q2 write | as it is against Q2 | first of the three loads | the load on the 3060 |
+| --- | ---: | ---: | ---: | ---: |
+| 10G | 37 s | 75 s | 551 s (the experts from the drive: 312 GiB of reads) | cut by the job's limit |
+| 16G | 65 s | 249 s | 370 s | up in 13 s, cut by the job's limit |
+
+Neither first load ended inside the job's 15 minutes; by its parts the one with `--ram 16G` takes
+about 25 minutes. Each of the three loads is measured by `acceptance::speed` (four prompts of some
+thousand tokens and the answers, at most 90 s of them), as on CUDA, where the 35B's three loads took
+307 s in all ([two-cards.md](two-cards.md)); on Vulkan every miss is uploaded or computed on the
+CPU, so a mixture whose experts come from the drive pays far more for it. The verdict is kept, and
+`--draft-device` skips the measurement.

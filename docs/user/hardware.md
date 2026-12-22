@@ -180,6 +180,10 @@ the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to 3
 Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts. On Vulkan, with the same two
 cards, Flash-Next's drafter on the 3060 had the drafts accepted that it had beside the model (44 of
 57 in both places), and its step that only drafts took 127 ms there against 55 ms beside the model.
+Vulkan reads no expert where it lies in RAM, so where a mixture's experts come from the drive the
+first load's measurement takes long: for Flash-Next IQ2_XS on the 4070 with `--ram 16G`, after
+5 minutes for the drafter's own measurement (as it is or in two bits), the first of the three
+loads alone took 6 minutes. `--draft-device head` or `--draft-device <DEVICE>` skips it.
 
 The card must be of the model's backend, and the drafter the DFlash drafter: the MTP block, which
 Flash-Next and the 35B draft with by default, does not go there, so name the DFlash drafter
