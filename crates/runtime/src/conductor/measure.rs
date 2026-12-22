@@ -136,6 +136,7 @@ impl Conductor {
             self.prices.measured(rows, ms);
             self.prompt_prices.measured(rows, ms);
         }
+        self.prompt_prices.begin_context();
         // Each drafter of the model: steps that only draft, for windows of 2
         // rows to the longest one sequence has, whose first row is the newest
         // token and the others the drafts the drafter makes.

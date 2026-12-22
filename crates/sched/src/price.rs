@@ -325,6 +325,19 @@ impl PriceTable {
         }
     }
 
+    /// Takes the measurements at load as the first steps of the term fitted
+    /// over the steps that ran: for a table of few steps (those for prompts),
+    /// where the first three or four of them would otherwise set all three
+    /// numbers of the fit, and what one of them waited for would be read as the
+    /// cost of its cells. Changes nothing where the term is told against the
+    /// load.
+    pub fn begin_context(&mut self) {
+        let measured: Vec<(u32, f64)> = self.rows.points().collect();
+        for (rows, ms) in measured {
+            self.context.observe(Load::chunk(0, rows), ms);
+        }
+    }
+
     /// Makes the price of every row count old ([`Curve::age`]): the tiers of
     /// experts were filled after the prices were measured at load, on cold
     /// tiers where every size is too dear, so that each size is tried again
@@ -554,6 +567,27 @@ mod tests {
             table.observe(load, weights_ms(8) + 20.0);
         }
         assert_eq!(table.per_cell_ms(), 0.0);
+    }
+
+    #[test]
+    fn the_first_steps_of_a_fit_that_begins_at_the_load_do_not_make_cells_dear() {
+        // A mixture's first prompts, whose steps waited for experts, the one
+        // that happens to stand deepest the longest.
+        let table = |begins: bool| {
+            let mut table = PriceTable::with_estimate(Estimate::Mean);
+            for (rows, ms) in [(1, 10.0), (8, 20.0), (64, 70.0), (256, 138.0), (512, 198.0)] {
+                table.measured(rows, ms);
+            }
+            if begins {
+                table.begin_context();
+            }
+            for (context, rows, ms) in [(500, 200, 180.0), (800, 60, 120.0), (3000, 100, 160.0)] {
+                table.observe(Load::chunk(context, rows), ms);
+            }
+            table.ms(Load::chunk(6000, 512)).unwrap()
+        };
+        assert!(table(false) > 450.0, "{}", table(false));
+        assert!(table(true) < 250.0, "{}", table(true));
     }
 
     #[test]
