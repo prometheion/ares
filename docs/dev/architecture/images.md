@@ -348,7 +348,9 @@ On one device, chosen by the server from what the devices report:
 Which device computes a block faster is not measured at load. The tower's VRAM
 (`Projector::vram_bytes`: the two slots or all the weights, plus the largest image's scratch,
 337 MiB at 4096 rows) is taken off that device before anything is planned there, so the context
-or the expert slots give it up, and the part reserves it in its ledger at load. The scratch's
+or the expert slots give it up, and the part reserves it in its ledger at load. A dense model that
+goes on one device alone takes the tower there: with the weights in VRAM a device holds the model
+alone only with the tower beside it, else the model is split (#481). The scratch's
 last region also takes the image's rows at the end of the pass, which are read back to the host
 from there.
 

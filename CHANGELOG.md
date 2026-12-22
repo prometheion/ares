@@ -39,6 +39,7 @@ the release's notes.
 ### Bug fixes
 
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#0)
+- With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#0)
 
 ### Other
 
