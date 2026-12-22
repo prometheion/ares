@@ -44,6 +44,33 @@ pub(in crate::cache) struct WrittenDay {
     file: Option<PathBuf>,
     /// When the file was last looked at, in seconds since the epoch.
     looked: Option<u64>,
+    /// Somebody looks at it now ([`WrittenDay::due`]).
+    away: bool,
+}
+
+/// A look at the file: another thread's work, since a drive that is busy can take seconds for it
+/// ([`WrittenDay::due`]).
+pub(super) struct DayWork {
+    path: PathBuf,
+    unsaved: BTreeMap<u64, u64>,
+    now: u64,
+}
+
+/// What a look at the file came to, for [`WrittenDay::looked`].
+pub(super) struct DayDone {
+    unsaved: BTreeMap<u64, u64>,
+    now: u64,
+    hours: io::Result<Option<BTreeMap<u64, u64>>>,
+}
+
+impl DayWork {
+    /// Reads what the other levels wrote and adds this level's bytes; a file that another level
+    /// has locked is waited for with `wait` and left alone otherwise.
+    pub(super) fn run(self, wait: bool) -> DayDone {
+        let Self { path, unsaved, now } = self;
+        let hours = merge(&path, &unsaved, now / HOUR, wait);
+        DayDone { unsaved, now, hours }
+    }
 }
 
 impl WrittenDay {
@@ -55,6 +82,7 @@ impl WrittenDay {
             untold: BTreeMap::new(),
             file,
             looked: None,
+            away: false,
         };
         day.sync(now, true);
         day
@@ -100,25 +128,50 @@ impl WrittenDay {
         self.unsaved = self.unsaved.split_off(&first);
     }
 
-    /// Reads what the other levels on the directory wrote and adds this level's to the file:
-    /// once a minute, and with `now_too` at once and waiting for the lock (as the level opens
-    /// and closes). A file another level has locked is tried at the next call; one that
-    /// cannot be read or written leaves the count as it is, this level's own since.
+    /// Reads what the other levels on the directory wrote and adds this level's to the file, as
+    /// the level opens and closes (`now_too`: at once, waiting for the lock) or when that is due.
     pub(super) fn sync(&mut self, now: u64, now_too: bool) {
-        let hour = now / HOUR;
-        self.forget(hour);
-        let Some(path) = &self.file else { return };
-        if !now_too && self.looked.is_some_and(|looked| now < looked + EVERY) {
-            return;
+        if now_too {
+            self.looked = None;
         }
-        match merge(path, &self.unsaved, hour, now_too) {
-            Ok(Some(hours)) => {
-                self.hours = hours;
-                self.unsaved.clear();
-                self.looked = Some(now);
+        if let Some(work) = self.due(now) {
+            self.looked(work.run(now_too));
+        }
+    }
+
+    /// The look at the file that is due, once a minute: whoever runs it tells the day what it
+    /// came to ([`WrittenDay::looked`]), and none is due before that. A file another level has
+    /// locked is tried at the next call; one that cannot be read or written leaves the count as
+    /// it is, this level's own since.
+    pub(super) fn due(&mut self, now: u64) -> Option<DayWork> {
+        self.forget(now / HOUR);
+        let path = self.file.clone()?;
+        if self.away || self.looked.is_some_and(|looked| now < looked + EVERY) {
+            return None;
+        }
+        self.away = true;
+        Some(DayWork { path, unsaved: std::mem::take(&mut self.unsaved), now })
+    }
+
+    /// Takes in what a look at the file came to. What the level wrote meanwhile counts on.
+    pub(super) fn looked(&mut self, done: DayDone) {
+        self.away = false;
+        let add = |hours: &mut BTreeMap<u64, u64>, more: &BTreeMap<u64, u64>| {
+            for (hour, bytes) in more {
+                *hours.entry(*hour).or_default() += bytes;
             }
-            Ok(None) => {}
-            Err(_) => self.looked = Some(now),
+        };
+        let DayDone { unsaved, now, hours } = done;
+        let locked = matches!(hours, Ok(None));
+        match hours {
+            Ok(Some(mut hours)) => {
+                add(&mut hours, &self.unsaved);
+                self.hours = hours;
+            }
+            Ok(None) | Err(_) => add(&mut self.unsaved, &unsaved),
+        }
+        if !locked {
+            self.looked = Some(now);
         }
     }
 }
@@ -202,6 +255,26 @@ mod tests {
         day.add(1, at(100, 0));
         assert_eq!(day.sums(at(100, 0)), (1, 1));
         assert!(day.hours.len() <= 24);
+    }
+
+    #[test]
+    fn what_is_written_while_another_thread_looks_at_the_file_counts() {
+        let dir = std::env::temp_dir().join(format!("ares-written-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut day = WrittenDay::new(Some(dir.join(FILE)), at(0, 0));
+        day.add(100, at(0, 1));
+        let work = day.due(at(0, 1)).expect("a minute has passed");
+        assert!(day.due(at(0, 9)).is_none(), "one look at a time");
+        day.add(30, at(0, 9));
+        assert_eq!(day.sums(at(0, 9)), (130, 130));
+        day.looked(work.run(false));
+        assert_eq!(day.sums(at(0, 9)), (130, 130));
+        assert_eq!(day.unsaved.values().sum::<u64>(), 30);
+        day.sync(at(0, 10), true);
+        let mut again = WrittenDay::new(Some(dir.join(FILE)), at(0, 11));
+        assert_eq!(again.sums(at(0, 11)), (130, 130));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

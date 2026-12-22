@@ -36,26 +36,37 @@ impl Cache {
         }
     }
 
-    /// A buffer for a checkpoint on its way out of its place, which is added
-    /// to `batch`: when the batch so far holds every one, it is carried out
-    /// first, and when the writer holds every one, the loop waits for it
-    /// briefly. This is the one place where the step loop waits for the
-    /// drive, besides a page that would be lost otherwise. The writer holds
-    /// checkpoints back while a prompt waits ([`Cache::hold_writes`]): when
-    /// it has every buffer, it writes them now, as before, so that a busy
-    /// engine whose prompts never stop writes what main wrote. It does not
-    /// wait while the cache gives way to running requests
-    /// ([`Cache::give_way`]), which wait for the memory: the checkpoint is
-    /// not written.
+    /// A buffer for the checkpoint `out` on its way out of its place, which is
+    /// added to `batch`: when the batch so far holds every one, it is carried
+    /// out first.
+    ///
+    /// When the writer holds every one, the drive decides. While it keeps up
+    /// the loop waits for it, within the budget over all its waits
+    /// ([`pace`]); until #482 it waited up to twice a quarter of a second for
+    /// each checkpoint, so that four agents on a drive that wrote 60 to 100
+    /// MB/s left both cards idle half of the time. Once the budget is spent
+    /// the drive is behind: a checkpoint that a deeper one of its
+    /// conversation follows is not written, and any other takes the buffer of
+    /// such a one that the writer has not begun. One that stays in its place
+    /// waits for nothing: a later pump tries it again.
+    ///
+    /// The writer holds checkpoints back while a prompt waits
+    /// ([`Cache::hold_writes`]): when it has every buffer, it writes them now,
+    /// as before, so that a busy engine whose prompts never stop writes what
+    /// main wrote. Nothing waits while the cache gives way to running requests
+    /// ([`Cache::give_way`]), which wait for the memory.
     pub(in crate::cache) fn state_room(
         &mut self,
         pool: &mut PagePool,
         exec: &mut dyn Executor,
         batch: &mut Vec<Transfer>,
         notes: &mut Vec<Note>,
+        out: &StateOut,
     ) -> Option<Vec<TransitPart>> {
-        let begun = Instant::now();
-        let patience = self.writer_patience();
+        let ssd = self.ssd.as_mut()?;
+        if out.followed && !self.draining && ssd.behind() {
+            return None;
+        }
         loop {
             if let Some(parts) = self.ssd.as_mut()?.state_buffer() {
                 return Some(parts);
@@ -64,14 +75,41 @@ impl Cache {
                 self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
                 continue;
             }
+            if out.keep && !self.draining {
+                return None;
+            }
             // The writer gives buffers back only when it writes: the
             // checkpoints it holds back go now.
-            if let Some(ssd) = &self.ssd
-                && ssd.holding()
-            {
+            let ssd = self.ssd.as_mut()?;
+            if ssd.holding() {
                 ssd.hold(false);
             }
-            if self.yielding || begun.elapsed() >= patience || !self.wait_for_writer() {
+            if self.draining {
+                if self.wait_for_writer() {
+                    continue;
+                }
+                return None;
+            }
+            if self.yielding {
+                return match out.followed {
+                    true => None,
+                    false => ssd.displace_state(false),
+                };
+            }
+            if !ssd.behind() {
+                if self.wait_for_writer() {
+                    continue;
+                }
+                self.ssd.as_mut()?.short();
+            }
+            if out.followed {
+                return None;
+            }
+            if let Some(parts) = self.ssd.as_mut()?.displace_state(false) {
+                return Some(parts);
+            }
+            if !self.wait_for_writer() {
+                self.ssd.as_mut()?.short();
                 return None;
             }
         }
@@ -81,9 +119,14 @@ impl Cache {
     /// written, and it is no longer marked as stored so that a later turn
     /// tries it again.
     pub(in crate::cache) fn state_not_written(&mut self, out: StateOut) {
+        let draining = self.draining;
         if let Some(ssd) = &mut self.ssd {
             ssd.unqueue(Kind::State, out.hash);
-            ssd.counters.states_skipped += 1;
+            // One that stays in its place loses nothing: it is tried again.
+            if !out.keep || draining {
+                ssd.counters.states_skipped += 1;
+                ssd.counters.states_behind += 1;
+            }
         }
         if !out.park
             && let Some(ram) = &mut self.in_ram
@@ -98,92 +141,149 @@ impl Cache {
         }
     }
 
-    /// How long to wait for the writer: [`SsdConfig::patience`] while the engine runs, as long as
-    /// the drive takes when it ends.
-    fn writer_patience(&self) -> std::time::Duration {
-        if self.draining { DRAIN_LIMIT } else { self.patience() }
-    }
-
-    /// [`SsdConfig::patience`].
-    fn patience(&self) -> std::time::Duration {
-        self.ssd.as_ref().map_or(PATIENCE, |ssd| ssd.patience())
-    }
-
-    /// Waits a moment for the writer to finish a record, which gives its
-    /// buffer back: [`PATIENCE`] while the engine runs, as long as the drive
-    /// takes when it ends. `false` when it holds none or does not finish one
-    /// in time.
+    /// Waits for the writer to finish a record, which gives its buffer back:
+    /// within what the budget of the step loop has left ([`pace`]) while the
+    /// engine runs, as long as the drive takes when it ends. `false` when the
+    /// writer has none or does not finish one in time. This is the one place
+    /// where the step loop waits for the drive.
     pub(in crate::cache) fn wait_for_writer(&mut self) -> bool {
-        let patience = self.writer_patience();
+        let draining = self.draining;
         let Some(ssd) = &mut self.ssd else { return false };
         if ssd.writing == 0 {
             return false;
         }
-        match ssd.from_writer.recv_timeout(patience) {
-            Ok(done) => {
+        let done = ssd.from_writer.try_recv().ok().or_else(|| {
+            let begun = Instant::now();
+            let most = if draining { DRAIN_LIMIT } else { ssd.pace.left(begun) };
+            if most.is_zero() {
+                return None;
+            }
+            let done = ssd.from_writer.recv_timeout(most).ok();
+            if !draining {
+                let spent = begun.elapsed();
+                ssd.pace.waited(spent);
+                ssd.counters.waited_ns += spent.as_nanos() as u64;
+            }
+            done
+        });
+        match done {
+            Some(done) => {
                 self.written(done);
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     }
 
-    /// Waits for the writer to give back the pages of `names` (from the
-    /// first on) that RAM handed it, for [`PATIENCE`] at most. Such a page is
-    /// found neither in RAM, whose bytes are with the writer, nor on the
-    /// drive, which has not stored it yet: a prompt that came in that moment
-    /// would compute it and every page after it.
+    /// A page that must leave the devices finds every buffer of RAM with the
+    /// writer, which does not keep up: a page worth less gives its buffer up
+    /// unwritten. That is one with the writer, not begun, that lies deeper in
+    /// its text than `depth` (a text is found on the drive from its first
+    /// page on, and the devices give it up from its end), or else the coldest
+    /// of what RAM holds. `false` when there is neither.
+    pub(in crate::cache) fn displace_page(&mut self, depth: u32) -> bool {
+        if self.take_back_page(depth) {
+            return true;
+        }
+        let coldest = self.in_ram.as_ref().and_then(RamLevel::first_dirty_page);
+        let Some(hash) = coldest else { return false };
+        self.page_behind(hash);
+        true
+    }
+
+    /// Takes the deepest page beyond `depth` back that the writer has and has
+    /// not begun; its buffer holds nothing then. Whether there was one.
+    fn take_back_page(&mut self, depth: u32) -> bool {
+        let Some(ssd) = &mut self.ssd else { return false };
+        let Some(job) = ssd.shared.queue.take_back_page(depth) else { return false };
+        let WriteJob { hash, parts, .. } = ssd.taken_back(job);
+        let Some(ram) = &mut self.in_ram else { return false };
+        match ram.get(hash).is_some_and(|entry| entry.parts.is_none()) {
+            true => {
+                ram.give(hash, parts);
+                self.page_behind(hash);
+            }
+            // A page of the devices that was written ahead: it stays where it
+            // is and is due as before.
+            false => ram.recycle(parts),
+        }
+        true
+    }
+
+    /// The page `hash` of RAM goes unwritten because the drive is behind.
+    fn page_behind(&mut self, hash: ChainHash) {
+        self.ram_give_up(Item::Page, hash);
+        self.count_page_behind(hash);
+    }
+
+    /// The page `hash` is given up unwritten because the drive is behind, and
+    /// its checkpoint, if it had one, is on its way out: nothing finds that on
+    /// the drive without the page, so it is the first to be spared.
+    pub(in crate::cache) fn count_page_behind(&mut self, hash: ChainHash) {
+        for out in self.states_out.iter_mut().filter(|out| out.hash == hash) {
+            out.followed = true;
+        }
+        if let Some(ssd) = &mut self.ssd {
+            ssd.counters.pages_behind += 1;
+        }
+    }
+
+    /// The pages of `names` (from the first on) that RAM handed the writer come
+    /// back from it: those it has not begun at once, and for the one it is
+    /// writing the loop waits within its budget. Such a page is found neither
+    /// in RAM, whose bytes are with the writer, nor on the drive, which has not
+    /// stored it yet: a prompt that came in that moment would compute it and
+    /// every page after it. One taken back is written when it leaves RAM
+    /// again.
     pub(in crate::cache) fn await_transit(&mut self, names: &[ChainHash]) {
-        let begun = Instant::now();
         loop {
             self.collect();
-            let (Some(ram), Some(ssd)) = (&self.in_ram, &self.ssd) else { return };
+            let (Some(ram), Some(ssd)) = (&mut self.in_ram, &mut self.ssd) else { return };
             let away = names
                 .iter()
-                .map_while(|hash| ram.get(*hash).map(|entry| (hash, entry)))
-                .any(|(hash, entry)| {
+                .map_while(|hash| ram.get(*hash).map(|entry| (*hash, entry)))
+                .find(|(hash, entry)| {
                     entry.parts.is_none() && ssd.queued.contains(&(Kind::Page, *hash))
                 });
-            let left = self.patience().saturating_sub(begun.elapsed());
-            if !away || left.is_zero() {
+            let Some((hash, _)) = away else { return };
+            if let Some(job) = ssd.shared.queue.take_back(Kind::Page, hash) {
+                ram.give(hash, ssd.taken_back(job).parts);
+            } else if !self.wait_for_writer() {
                 return;
-            }
-            let Some(ssd) = &mut self.ssd else { return };
-            match ssd.from_writer.recv_timeout(left) {
-                Ok(done) => self.written(done),
-                Err(_) => return,
             }
         }
     }
 
-    /// Waits for the writer to store the checkpoints of `hashes` that it
-    /// holds, for [`PATIENCE`] at most: a checkpoint that left its place for
-    /// the drive as a request ended is on its way there while the next turn
-    /// of the conversation comes in, which parts inside the reply and wants
-    /// it back ([`Cache::want_state`]). Until 2026-11-29 that turn found it
-    /// neither in the index nor on the drive and replayed every row from the
-    /// root (the chat suite of review 1 of #90: 6272 to 6406 rows, 26 to 30
-    /// s to the first token on the RTX 3060).
-    ///
-    /// The writer holds checkpoints back while a prompt waits
-    /// ([`Cache::hold_writes`]): this one waits for them, so they go now.
+    /// The first checkpoint of `hashes` (the deepest first) that the drive has,
+    /// or is on its way there, can be brought back afterwards: a checkpoint
+    /// that left its place for the drive as a request ended is with the writer
+    /// while the next turn of the conversation comes in, which parts inside
+    /// the reply and wants it back ([`Cache::want_state`]). One the writer has
+    /// not begun waits in its buffer from then on ([`Ssd::park`]), and for the
+    /// one it is writing the loop waits within its budget. Until 2026-11-29
+    /// that turn found it neither in the index nor on the drive and replayed
+    /// every row from the root (the chat suite of review 1 of #90: 6272 to
+    /// 6406 rows, 26 to 30 s to the first token on the RTX 3060).
     pub(in crate::cache) fn await_states(&mut self, hashes: &[ChainHash]) {
-        let begun = Instant::now();
-        let patience = self.patience();
         loop {
             self.collect();
             let Some(ssd) = &mut self.ssd else { return };
-            let away = hashes.iter().any(|hash| ssd.queued.contains(&(Kind::State, *hash)));
-            if away {
-                ssd.hold(false);
-            }
-            let left = patience.saturating_sub(begun.elapsed());
-            if !away || left.is_zero() || ssd.writing == 0 {
+            let first = hashes.iter().copied().find(|hash| {
+                ssd.at_hand(*hash)
+                    || ssd.queued.contains(&(Kind::State, *hash))
+                    || ssd.stored(Kind::State, *hash)
+            });
+            let Some(hash) = first else { return };
+            if !ssd.queued.contains(&(Kind::State, hash)) {
                 return;
             }
-            match ssd.from_writer.recv_timeout(left) {
-                Ok(done) => self.written(done),
-                Err(_) => return,
+            if let Some(job) = ssd.shared.queue.take_back(Kind::State, hash) {
+                let WriteJob { parent, depth, parts, .. } = ssd.taken_back(job);
+                ssd.park(hash, parent, depth, parts);
+                return;
+            }
+            if !self.wait_for_writer() {
+                return;
             }
         }
     }
@@ -330,7 +430,9 @@ impl Cache {
                         job.state_asked = true;
                         job.state_parts = Some(parts);
                     }
-                    (None, located) => match (located, ssd.state_buffer()) {
+                    // A prompt waits for it: with a drive that is behind it does
+                    // not wait for the writer to give a buffer back.
+                    (None, located) => match (located, ssd.buffer_for_a_prompt()) {
                         (Some(located), Some(parts)) => {
                             let job = &mut ssd.jobs[at];
                             job.state_asked = true;
@@ -359,7 +461,14 @@ impl Cache {
                     return;
                 }
                 let (index, hash) = (job.asked, job.pages[job.asked].0);
-                let Some(parts) = self.ram_buffer() else { return };
+                let mut parts = self.ram_buffer();
+                while parts.is_none()
+                    && self.ssd.as_mut().is_some_and(Ssd::behind)
+                    && self.take_back_page(0)
+                {
+                    parts = self.ram_buffer();
+                }
+                let Some(parts) = parts else { return };
                 let ssd = self.ssd.as_mut().expect("checked above");
                 let located = ssd.shared.store().locate(Kind::Page, hash);
                 let Some(located) = located else {
@@ -387,7 +496,14 @@ impl Cache {
         self.collect();
         if let Some(ssd) = &mut self.ssd {
             let now = super::day::now();
-            ssd.day.sync(now, false);
+            // The file is the writer's work: a busy drive can take seconds for
+            // it.
+            while let Ok(done) = ssd.from_day.try_recv() {
+                ssd.day.looked(done);
+            }
+            if let Some(work) = ssd.day.due(now) {
+                ssd.shared.queue.push_day(work);
+            }
             let spent = ssd.spent();
             if spent != ssd.over_budget {
                 ssd.over_budget = spent;
@@ -776,7 +892,7 @@ impl Cache {
             if !worth || in_ram || ssd.has_or_queued(Kind::Page, page.hash) {
                 continue;
             }
-            let room = self.page_room(pool, exec, &mut batch, &mut notes, true);
+            let room = self.page_room(pool, exec, &mut batch, &mut notes, Some(0));
             let Some(parts) = room else { break };
             self.ssd.as_mut().expect("checked above").queue(Kind::Page, page.hash);
             batch.push(Transfer {
@@ -803,7 +919,7 @@ impl Cache {
             if !stated || in_ram || ssd.has_or_queued(Kind::Page, tail.hash) {
                 continue;
             }
-            let room = self.page_room(pool, exec, &mut batch, &mut notes, true);
+            let room = self.page_room(pool, exec, &mut batch, &mut notes, Some(0));
             let Some(parts) = room else { break };
             self.ssd.as_mut().expect("checked above").queue(Kind::Page, tail.hash);
             batch.push(Transfer {

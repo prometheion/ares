@@ -103,7 +103,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::prefix::{ChainHash, CheckpointId, Owner, PrefixIndex, PrefixMatch};
+use crate::prefix::{ChainHash, CheckpointId, Owner, PrefixIndex, PrefixMatch, Tail};
 
 /// A place in a prompt where a part of a conversation ends: what a later
 /// prompt that changes the conversation after it still shares with this one.
@@ -434,6 +434,37 @@ impl PrefixIndex {
         by: Owner,
     ) -> Result<Option<CheckpointId>, CheckpointId> {
         self.replace_checkpoint(hash, Some(id), Some(by)).map_err(|_| id)
+    }
+
+    /// Whether a checkpoint lies on the one text that goes on from `tail`, which
+    /// hung under `prior`: at the end of a longer tail there, or of a page or
+    /// tail after the page that begins with it. Not where several texts go on:
+    /// each may start there again.
+    pub(crate) fn resumes_beyond(&self, prior: ChainHash, tail: &Tail) -> bool {
+        if tail.extended_by.len() > 1 {
+            return false;
+        }
+        let longer =
+            |other: &Tail| other.checkpoint.is_some() && other.tokens.starts_with(&tail.tokens);
+        if self.tails.get(&prior).is_some_and(|tails| tails.iter().any(longer)) {
+            return true;
+        }
+        if tail.extended_by.is_empty() {
+            return false;
+        }
+        let first = self.entries.get(&prior).map_or(0, |entry| entry.depth) + 1;
+        let under_tails = self
+            .tails
+            .iter()
+            .filter(|(_, tails)| tails.iter().any(|tail| tail.checkpoint.is_some()));
+        let on_pages = self.entries.iter().filter(|(_, entry)| entry.checkpoint.is_some());
+        on_pages.map(|(hash, _)| *hash).chain(under_tails.map(|(prior, _)| *prior)).any(|from| {
+            let mut at = from;
+            while let Some(entry) = self.entries.get(&at).filter(|entry| entry.depth > first) {
+                at = entry.parent;
+            }
+            tail.extended_by.contains(&at)
+        })
     }
 
     /// The entry or tail with a checkpoint that lies above `child`, a page

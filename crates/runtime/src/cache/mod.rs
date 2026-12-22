@@ -102,7 +102,7 @@ pub struct TransferCounters {
     pub ns: u64,
 }
 use ram::{Class, Entry, Held, Item, RamLevel};
-pub use ssd::{SsdConfig, SsdCounters, SsdLog};
+pub use ssd::{SsdConfig, SsdCounters, SsdGate, SsdLog};
 
 /// The pages RAM keeps room for at any time: when it is full, the coldest of
 /// what only it holds is written ahead, so that this many pages can come in
@@ -181,6 +181,11 @@ struct StateOut {
     /// Its text is not worth writing yet: it waits in a spare buffer,
     /// unwritten, for a prompt that makes it so ([`Cache::index_state_out`]).
     park: bool,
+    /// Later requests have left it behind: a conversation that goes on resumes
+    /// from a deeper one. It is no root and no text branches there. It is
+    /// written while the drive keeps up, and the first to be spared when it
+    /// does not ([`Cache::state_room`]).
+    followed: bool,
 }
 
 /// What one transfer of a batch is for.

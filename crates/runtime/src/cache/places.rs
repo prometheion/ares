@@ -349,7 +349,7 @@ impl Cache {
         if left_behind && !first.aged {
             return false;
         }
-        let out = self.index_state_out(first.checkpoint.0 as u32, first.hash);
+        let out = self.index_state_out(first.checkpoint.0 as u32, first.hash, first.aged);
         let Ok(Some(id)) = self.index.set_checkpoint(first.hash, None) else { return false };
         self.give_up(id.0 as u32, out);
         true
@@ -397,7 +397,8 @@ impl Cache {
     ) -> Option<StateOut> {
         let ssd = self.ssd.as_ref()?;
         let due = !ssd.has_or_queued(Kind::State, hash);
-        due.then_some(StateOut { place, hash, parent, depth, keep: false, park: false })
+        let (keep, park, followed) = (false, false, false);
+        due.then_some(StateOut { place, hash, parent, depth, keep, park, followed })
     }
 
     /// The checkpoint in `place`, at the end of page or tail `hash`, is
@@ -449,7 +450,14 @@ impl Cache {
     /// phases of 50 to 70 s in which it read the experts at a fifth to two
     /// fifths of its rate, and cold prompts late in a session took 30 to 42 s
     /// against main's 22.
-    pub(super) fn index_state_out(&mut self, place: u32, hash: ChainHash) -> Option<StateOut> {
+    ///
+    /// `followed`: later requests have left it behind ([`StateOut::followed`]).
+    pub(super) fn index_state_out(
+        &mut self,
+        place: u32,
+        hash: ChainHash,
+        followed: bool,
+    ) -> Option<StateOut> {
         if self.ends.remove(&hash) {
             return None;
         }
@@ -459,6 +467,7 @@ impl Cache {
         };
         let mut out = self.unless_stored(place, hash, parent, depth)?;
         out.park = !self.text_worth(hash, parent, depth);
+        out.followed = followed;
         Some(out)
     }
 
@@ -478,7 +487,7 @@ impl Cache {
             ssd.free_states.push(parts);
             return;
         }
-        ssd.write(Kind::State, hash, parent, depth, parts);
+        ssd.write(Kind::State, hash, parent, depth, parts, false);
     }
 
     pub(super) fn state_out_of(
@@ -488,7 +497,9 @@ impl Cache {
         parent: ChainHash,
         depth: u32,
     ) -> Option<StateOut> {
-        (held.worth && !held.stored).then(|| self.unless_stored(held.place, hash, parent, depth))?
+        let due = held.worth && !held.stored;
+        let out = due.then(|| self.unless_stored(held.place, hash, parent, depth))??;
+        Some(StateOut { followed: held.followed, ..out })
     }
 
     /// The checkpoint in `place` is given up: `out` says it goes to the
@@ -527,11 +538,12 @@ impl Cache {
     }
 
     /// Gives a checkpoint's place back once nothing reads it, writing the
-    /// checkpoint to the drive first when it is due there.
+    /// checkpoint to the drive first when it is due there: another one took its
+    /// place on the same page.
     pub(crate) fn release(&mut self, id: CheckpointId) {
         let place = id.0 as u32;
-        let out =
-            self.placed.get(&place).copied().and_then(|hash| self.index_state_out(place, hash));
+        let hash = self.placed.get(&place).copied();
+        let out = hash.and_then(|hash| self.index_state_out(place, hash, true));
         self.give_up(place, out);
     }
 
@@ -769,7 +781,8 @@ impl Cache {
         if !self.text_worth(only.hash, parent, depth) {
             return;
         }
-        let out = StateOut { place, hash: only.hash, parent, depth, keep: true, park: false };
+        let (hash, keep, park, followed) = (only.hash, true, false, false);
+        let out = StateOut { place, hash, parent, depth, keep, park, followed };
         self.ssd.as_mut().expect("checked above").queue(Kind::State, only.hash);
         self.states_out.push(out);
     }

@@ -53,6 +53,27 @@
 //! ([`Cache::want_state`]). The prompt then starts as from any cached prefix: it restores
 //! the checkpoint, replays the rows after it and computes the rest.
 //!
+//! # A drive that does not keep up
+//!
+//! It costs the cache entries and never the running requests (#482). The step
+//! loop waits for the writer only within a budget over all it waits for
+//! ([`pace`]), not for each record. When something that must leave RAM finds
+//! every buffer with the writer and the budget spent, the drive is behind, and
+//! until nothing has lacked room for a while:
+//!
+//! - a checkpoint that a deeper one of its conversation follows is not
+//!   written: a conversation goes on from the deepest;
+//! - the end of a conversation and a shared start of several take the buffer
+//!   of such a checkpoint that waits with the writer ([`queue`]);
+//! - a page takes the buffer of one that lies deeper in its text, or of the
+//!   coldest in RAM, since a text is found from its first page on;
+//! - a prompt that wants something back takes a buffer the writer has not
+//!   begun.
+//!
+//! The log says when that begins, and the counters what it cost
+//! ([`SsdCounters::waited_ns`], [`SsdCounters::pages_behind`],
+//! [`SsdCounters::states_behind`]).
+//!
 //! # Failure
 //!
 //! The store is a cache. A record that cannot be written is dropped, a
@@ -60,10 +81,10 @@
 //! computes from there), a full drive gives up old segments, and a directory
 //! that is gone is made again. None of it reaches a request.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -71,14 +92,18 @@ use std::time::{Duration, Instant};
 use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, PrefixMatch, Priority, Sequence};
 use ares_store::{Aligned, Begun, Fingerprint, Kind, Located, PageStore, Part, Pending};
 
-use self::day::WrittenDay;
-use super::ram::{Entry, Item};
+use self::day::{DayDone, WrittenDay};
+use self::pace::Pace;
+use self::queue::{Next, WriteJob, WriteQueue};
+use super::ram::{Entry, Item, RamLevel};
 use super::{Cache, Note, RESERVE, StateOut, deepest, keeps_form, run_of, run_pages};
 use crate::exec::{Executor, HostBytes, Transfer, TransferKind, TransitPart};
 use crate::model::Durable;
 
 mod day;
+mod pace;
 mod pump;
+mod queue;
 
 /// The longest tail under `prior` with the state at its end that `rest`
 /// starts with, of `store`, of those `wanted` takes: its name and its cells.
@@ -112,7 +137,7 @@ const STATE_BUFFERS: usize = 3;
 const CUT_RUNS: usize = 64;
 
 /// [`SsdConfig::patience`] unless the config says another.
-const PATIENCE: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(500);
 /// Threads that read from the drive.
 const READERS: usize = 4;
 /// Pages read from the drive that wait for their way to the devices, at
@@ -139,11 +164,13 @@ pub struct SsdConfig {
     /// The settled cells a sequence must hold before anything of it is
     /// written.
     pub min_cells: u32,
-    /// How long the step loop waits for the writer to give a buffer back, for a checkpoint that
-    /// must leave its place now or a page that would be lost otherwise, before it gives that up
-    /// ([`SsdConfig::new`]: a quarter of a second). A drive that keeps up never makes it wait;
-    /// the tests of the level, which count what was written, give it a time that a loaded
-    /// machine does not exhaust.
+    /// The most the step loop waits for the writer in a row, over everything it waits for: a
+    /// checkpoint that must leave its place now, a page that would be lost otherwise, a prompt
+    /// whose pages are being written ([`SsdConfig::new`]: half a second). It gets that back
+    /// with one part in a hundred of the time that passes; when it is spent, the drive is
+    /// behind, and what finds no buffer is not written. A drive that keeps up makes it wait
+    /// rarely; the tests of the level, which count what was written, give it a time that a
+    /// loaded machine does not exhaust.
     pub patience: Duration,
     /// The most bytes the level writes in a day (any 24 hours), `--cache-write-budget`:
     /// once they are written, it keeps only what RAM holds until the oldest of them is a day
@@ -152,7 +179,28 @@ pub struct SsdConfig {
     /// Takes the level's lines for the log: what it wrote in each hour, and when the write
     /// budget is spent and free again. `None`: they are not told.
     pub log: Option<SsdLog>,
+    /// Runs on the writer's thread before each record it writes: the slow drive of the tests.
+    /// `None` in an engine.
+    pub before_write: Option<SsdGate>,
 }
+
+/// What the writer runs before each record ([`SsdConfig::before_write`]).
+#[derive(Clone)]
+pub struct SsdGate(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for SsdGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SsdGate")
+    }
+}
+
+impl PartialEq for SsdGate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SsdGate {}
 
 /// Where the level on SSD tells its lines ([`SsdConfig::log`]); `true` with a line that is a
 /// warning.
@@ -203,6 +251,7 @@ impl SsdConfig {
             patience: PATIENCE,
             write_budget: None,
             log: None,
+            before_write: None,
         }
     }
 }
@@ -256,6 +305,13 @@ pub struct SsdCounters {
     /// written because it was spent.
     pub write_budget: u64,
     pub writes_over_budget: u64,
+    /// Nanoseconds the step loop waited for the writer, in all.
+    pub waited_ns: u64,
+    /// Pages and checkpoints that were due on the drive and were given up because it did not
+    /// keep up: every buffer was with the writer, or it was behind and a deeper checkpoint of
+    /// the same conversation followed. The checkpoints are among those of `states_skipped`.
+    pub pages_behind: u64,
+    pub states_behind: u64,
 }
 
 struct Shared {
@@ -265,13 +321,9 @@ struct Shared {
     config: ares_store::Config,
     /// Nanoseconds the writer spent in syncs.
     sync_ns: AtomicU64,
-    /// Checkpoints wait with the writer: a prompt waits or is computed
-    /// ([`Cache::hold_writes`]).
-    ///
-    /// [`Cache::hold_writes`]: super::Cache::hold_writes
-    hold: AtomicBool,
-    /// Checkpoints the writer held back.
-    held: AtomicU64,
+    /// What waits for the writer.
+    queue: WriteQueue,
+    before_write: Option<SsdGate>,
 }
 
 impl Shared {
@@ -382,14 +434,6 @@ impl Shared {
     }
 }
 
-struct WriteJob {
-    kind: Kind,
-    hash: ChainHash,
-    parent: ChainHash,
-    depth: u32,
-    parts: Vec<TransitPart>,
-}
-
 struct WriteDone {
     kind: Kind,
     hash: ChainHash,
@@ -409,76 +453,41 @@ struct WriteDone {
 const SYNC_IDLE: Duration = Duration::from_secs(1);
 const SYNC_EVERY: Duration = Duration::from_secs(10);
 
-/// How often the writer looks whether the checkpoints it holds back may go.
-const HOLD_LOOK: Duration = Duration::from_millis(5);
-
-fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>) {
+/// The writer's thread. When it ends, whatever ended it, the queue takes nothing more.
+fn writer(shared: Arc<Shared>, done: Sender<WriteDone>, days: Sender<DayDone>) {
+    struct Gone<'a>(&'a WriteQueue);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _gone = Gone(&shared.queue);
     // When the oldest record that no sync has covered was written.
     let mut unsynced: Option<Instant> = None;
-    // Checkpoints held back while a prompt waits or is computed, oldest
-    // first. Pages are not: RAM waits for their buffers to make room.
-    let mut held: VecDeque<WriteJob> = VecDeque::new();
     loop {
-        if !held.is_empty() && !shared.hold.load(Ordering::Acquire) {
-            let job = held.pop_front().expect("checked above");
-            if !write_one(&shared, job, &mut unsynced, &done) {
-                break;
-            }
-            continue;
-        }
         // What was written goes through to the drive when nothing else comes
         // for a moment, and every few seconds while records keep coming.
-        let job = match unsynced {
-            _ if !held.is_empty() => jobs.recv_timeout(HOLD_LOOK),
-            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(since) if since.elapsed() >= SYNC_EVERY => Err(RecvTimeoutError::Timeout),
-            Some(_) => jobs.recv_timeout(SYNC_IDLE),
+        let next = match unsynced {
+            None => shared.queue.next(None),
+            Some(since) if since.elapsed() >= SYNC_EVERY => Next::Quiet,
+            Some(_) => shared.queue.next(Some(SYNC_IDLE)),
         };
-        let job = match job {
-            Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) if !held.is_empty() => continue,
-            Err(RecvTimeoutError::Timeout) => {
+        match next {
+            Next::Write(job) => {
+                if !write_one(&shared, job, &mut unsynced, &done) {
+                    break;
+                }
+            }
+            Next::Day(work) => {
+                let _ = days.send(work.run(false));
+            }
+            Next::Quiet => {
                 let begun = Instant::now();
                 shared.sync();
                 unsynced = None;
                 shared.sync_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                continue;
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                // The level closes: what was held back is written now.
-                for job in held.drain(..) {
-                    write_one(&shared, job, &mut unsynced, &done);
-                }
-                break;
-            }
-        };
-        // A checkpoint that comes as the hold ends goes behind those held back before it, which
-        // the top of the loop writes first: the one that left last is written last, and the
-        // buffer it was written from keeps it for a prompt that wants it back (`Cache::written`).
-        // Until 2026-12-07 it was written at once, ahead of them, and such a prompt read it from
-        // the drive.
-        let hold = shared.hold.load(Ordering::Acquire);
-        if job.kind == Kind::State && !hold && !held.is_empty() {
-            held.push_back(job);
-            continue;
-        }
-        if job.kind == Kind::State && hold {
-            shared.held.fetch_add(1, Ordering::Relaxed);
-            held.push_back(job);
-            // When it holds every buffer, the oldest goes: a prompt that
-            // gives up more checkpoints than it holds waits for the drive as
-            // it waited before the hold, not for the end of the prompt.
-            if held.len() < STATE_BUFFERS {
-                continue;
-            }
-            let job = held.pop_front().expect("pushed above");
-            if !write_one(&shared, job, &mut unsynced, &done) {
-                break;
-            }
-            continue;
-        }
-        if !write_one(&shared, job, &mut unsynced, &done) {
-            break;
+            Next::Closed => break,
         }
     }
     shared.sync();
@@ -492,7 +501,10 @@ fn write_one(
     unsynced: &mut Option<Instant>,
     done: &Sender<WriteDone>,
 ) -> bool {
-    let WriteJob { kind, hash, parent, depth, parts } = job;
+    let WriteJob { kind, hash, parent, depth, parts, .. } = job;
+    if let Some(gate) = &shared.before_write {
+        (gate.0)();
+    }
     let begun = Instant::now();
     let bytes = shared.write(kind, hash, parent, depth, &parts).ok();
     *unsynced = unsynced.or(Some(begun));
@@ -591,7 +603,8 @@ pub(crate) struct Ssd {
     shared: Arc<Shared>,
     durable: Durable,
     min_cells: u64,
-    patience: Duration,
+    /// How long the loop may wait for the writer, and whether that keeps up.
+    pace: Pace,
     /// The model resumes only from a checkpoint.
     recurrent: bool,
     pub(super) free_states: Vec<Vec<TransitPart>>,
@@ -610,12 +623,12 @@ pub(crate) struct Ssd {
     parked: Option<(ChainHash, ChainHash, u32, Vec<TransitPart>)>,
     /// What is with the writer or on its way there.
     pub(super) queued: HashSet<(Kind, ChainHash)>,
-    to_writer: Option<Sender<WriteJob>>,
     from_writer: Receiver<WriteDone>,
     /// The writer's way back, for a record the budget keeps from it: it comes back as one the
     /// writer could not write.
     back: Sender<WriteDone>,
     writer: Option<JoinHandle<()>>,
+    from_day: Receiver<DayDone>,
     pub(super) writing: usize,
     /// What was written in the last day, and the most a day may take.
     pub(super) day: WrittenDay,
@@ -696,7 +709,7 @@ impl Cache {
             });
         let wanted: Vec<(ChainHash, ChainHash, u32, u64)> =
             tail.into_iter().chain(pages).take_while(|(.., at)| *at >= from + per_page).collect();
-        // One that is on its way to the drive is waited for.
+        // One that is on its way to the drive comes back from there.
         let names: Vec<ChainHash> = wanted.iter().map(|(hash, ..)| *hash).collect();
         self.await_states(&names);
         let owner = self.import_owner();
@@ -708,7 +721,7 @@ impl Cache {
             let store = ssd.shared.store();
             wanted
                 .into_iter()
-                .find(|(hash, ..)| ssd.keeps(*hash) || store.contains(Kind::State, *hash))?
+                .find(|(hash, ..)| ssd.at_hand(*hash) || store.contains(Kind::State, *hash))?
         };
         ssd.want_alone(hash, parent, depth, self.root, owner)
     }
@@ -761,15 +774,15 @@ impl Ssd {
             fingerprint,
             config: limits,
             sync_ns: AtomicU64::new(0),
-            hold: AtomicBool::new(false),
-            held: AtomicU64::new(0),
+            queue: WriteQueue::default(),
+            before_write: config.before_write.clone(),
         });
-        let (to_writer, writer_jobs) = mpsc::channel();
+        let (day_done, from_day) = mpsc::channel();
         let (writer_done, from_writer) = mpsc::channel();
         let back = writer_done.clone();
         let writer = {
             let shared = shared.clone();
-            spawn("ares-cache-write", move || writer(shared, writer_jobs, writer_done))?
+            spawn("ares-cache-write", move || writer(shared, writer_done, day_done))?
         };
         let (to_readers, reader_jobs) = mpsc::channel();
         let (reader_done, from_readers) = mpsc::channel();
@@ -783,17 +796,17 @@ impl Ssd {
             shared,
             durable: durable.clone(),
             min_cells: u64::from(config.min_cells),
-            patience: config.patience,
+            pace: Pace::new(config.patience, Instant::now()),
             recurrent,
             free_states: Vec::new(),
             made_states: 0,
             kept: None,
             parked: None,
             queued: HashSet::new(),
-            to_writer: Some(to_writer),
             from_writer,
             back,
             writer: Some(writer),
+            from_day,
             writing: 0,
             day: WrittenDay::new(Some(config.dir.join(day::FILE)), day::now()),
             budget: config.write_budget,
@@ -815,9 +828,41 @@ impl Ssd {
         self.min_cells
     }
 
-    /// How long to wait for the writer ([`SsdConfig::patience`]).
-    pub(super) fn patience(&self) -> Duration {
-        self.patience
+    /// Whether the drive does not keep up with what the cache gives it.
+    pub(super) fn behind(&mut self) -> bool {
+        self.pace.behind(Instant::now())
+    }
+
+    /// Something that must leave RAM finds every buffer with the writer, and
+    /// the loop may not wait for one: the drive is behind.
+    pub(super) fn short(&mut self) {
+        if self.pace.short(Instant::now()) {
+            self.tell(
+                true,
+                "the prompt cache's drive does not keep up with what leaves RAM: the engine does \
+                 not wait for it and drops what is worth least (checkpoints that later ones of \
+                 the same conversation follow, then the ends of texts) until it does; /metrics \
+                 counts it (ares_cache_ssd_behind_*)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Takes `job` out of the books of what is with the writer.
+    fn taken_back(&mut self, job: WriteJob) -> WriteJob {
+        self.writing -= 1;
+        self.queued.remove(&(job.kind, job.hash));
+        job
+    }
+
+    /// The buffer of a checkpoint with the writer that it has not begun and
+    /// that a deeper one of its conversation follows, or with `any` of
+    /// another: that checkpoint is not written.
+    pub(super) fn displace_state(&mut self, any: bool) -> Option<Vec<TransitPart>> {
+        let job = self.shared.queue.take_back_state(any)?;
+        self.counters.states_skipped += 1;
+        self.counters.states_behind += 1;
+        Some(self.taken_back(job).parts)
     }
 
     /// What the level has done and holds.
@@ -832,7 +877,7 @@ impl Ssd {
             store_states: store.states() as u64,
             store_bytes: store.bytes(),
             write_ns: self.counters.write_ns + self.shared.sync_ns.load(Ordering::Relaxed),
-            states_held: self.shared.held.load(Ordering::Relaxed),
+            states_held: self.shared.queue.held(),
             transit_bytes: self.made_states as u64 * self.durable.state_room(),
             pending: self.writing as u64,
             ..self.counters
@@ -848,6 +893,36 @@ impl Ssd {
     /// Whether the store has a record of `kind` under `hash`, written.
     pub(super) fn stored(&self, kind: Kind, hash: ChainHash) -> bool {
         self.shared.store().contains(kind, hash)
+    }
+
+    /// Whether one text goes on from the page `hash` to a deeper checkpoint, in
+    /// the store, on its way there or one that `resumes` knows of, over the
+    /// pages that the store has and RAM has (`in_ram`). Not where several do: a
+    /// start they share is worth as much as their ends.
+    pub(super) fn resumes_beyond(
+        &self,
+        hash: ChainHash,
+        in_ram: &HashMap<ChainHash, Vec<ChainHash>>,
+        resumes: impl Fn(ChainHash) -> bool,
+    ) -> bool {
+        let store = self.shared.store();
+        let (mut seen, mut left, mut found) = (HashSet::from([hash]), vec![hash], 0);
+        while let Some(at) = left.pop() {
+            let here = in_ram.get(&at).into_iter().flatten().copied();
+            for next in here.chain(store.children(at)) {
+                if !seen.insert(next) {
+                    continue;
+                }
+                let resumes = resumes(next)
+                    || store.contains(Kind::State, next)
+                    || self.queued.contains(&(Kind::State, next));
+                match resumes {
+                    true => found += 1,
+                    false => left.push(next),
+                }
+            }
+        }
+        found == 1
     }
 
     /// The store has the record, or it is on its way there.
@@ -891,6 +966,7 @@ impl Ssd {
         parent: ChainHash,
         depth: u32,
         parts: Vec<TransitPart>,
+        followed: bool,
     ) {
         self.queued.insert((kind, hash));
         // The day's budget is spent: the record comes back as one the writer could not write,
@@ -902,13 +978,10 @@ impl Ssd {
             }
             return;
         }
-        let job = WriteJob { kind, hash, parent, depth, parts };
-        match &self.to_writer {
-            Some(writer) => match writer.send(job) {
-                Ok(()) => self.writing += 1,
-                Err(back) => self.refused(back.0),
-            },
-            None => self.refused(job),
+        let job = WriteJob { kind, hash, parent, depth, parts, followed };
+        match self.shared.queue.push(job) {
+            Ok(()) => self.writing += 1,
+            Err(job) => self.refused(job),
         }
     }
 
@@ -984,12 +1057,12 @@ impl Ssd {
 
     /// Whether the writer holds checkpoints back ([`Ssd::hold`]).
     pub(super) fn holding(&self) -> bool {
-        self.shared.hold.load(Ordering::Acquire)
+        self.shared.queue.holding()
     }
 
     /// The writer holds checkpoints back (`true`) or writes them.
     pub(super) fn hold(&self, hold: bool) {
-        self.shared.hold.store(hold, Ordering::Release);
+        self.shared.queue.hold(hold);
     }
 
     /// The checkpoint `hash` from the buffer it was written from, when it is
@@ -1029,6 +1102,15 @@ impl Ssd {
             })
         });
         made.or_else(|| self.take_parked()).or_else(|| self.kept.take().map(|(_, parts)| parts))
+    }
+
+    /// [`Ssd::state_buffer`] for a checkpoint that a prompt waits for: when the
+    /// drive is behind, one that waits for the writer gives its buffer up.
+    fn buffer_for_a_prompt(&mut self) -> Option<Vec<TransitPart>> {
+        self.state_buffer().or_else(|| {
+            let behind = self.behind();
+            behind.then(|| self.displace_state(true)).flatten()
+        })
     }
 
     /// Looks for the pages of a prompt of `looked` tokens (its last one is
@@ -1127,6 +1209,18 @@ impl Ssd {
         Some((first, owner))
     }
 
+    /// The import that brings the checkpoint `hash` back alone, if one does.
+    fn coming_alone(&self, hash: ChainHash) -> Option<&Import> {
+        self.jobs.iter().find(|job| job.alone && job.pages[0].0 == hash)
+    }
+
+    /// Whether the checkpoint `hash` comes back alone already or lies in a
+    /// buffer ([`Ssd::keeps`]): the drive need not have it, since the writer may
+    /// have given it back ([`Cache::await_states`]).
+    fn at_hand(&self, hash: ChainHash) -> bool {
+        self.keeps(hash) || self.coming_alone(hash).is_some()
+    }
+
     /// The import of the checkpoint alone at the end of the index's page or
     /// tail `hash` (`parent` and `depth` as the store has them), for `owner`:
     /// `None` when one came back alone and the index lost it again before a
@@ -1140,12 +1234,16 @@ impl Ssd {
         root: ChainHash,
         owner: Owner,
     ) -> Option<(ChainHash, Owner)> {
-        if let Some(job) = self.jobs.iter().find(|job| job.alone && job.pages[0].0 == hash) {
+        if let Some(job) = self.coming_alone(hash) {
             return Some((hash, job.owner));
         }
         if self.cut.remove(&hash) {
             return None;
         }
+        // From the buffer it lies in, if one holds it: the next checkpoint
+        // that wants a buffer would take it before the pump asks for this one,
+        // and one that was taken back from the writer is nowhere else.
+        let kept = self.take_kept(hash);
         self.jobs.push_back(Import {
             id: self.next_job,
             owner,
@@ -1153,8 +1251,8 @@ impl Ssd {
             pages: vec![(hash, parent, depth)],
             state: Some(0),
             tail: None,
-            state_parts: None,
-            state_asked: false,
+            state_asked: kept.is_some(),
+            state_parts: kept,
             asked: 1,
             outstanding: 0,
             done: 0,
@@ -1213,13 +1311,16 @@ impl Ssd {
 
     /// Stops the threads, after the writer has written what it was given.
     pub(crate) fn close(&mut self) {
-        self.to_writer = None;
+        self.shared.queue.close();
         self.to_readers = None;
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
         for reader in self.readers.drain(..) {
             let _ = reader.join();
+        }
+        while let Ok(done) = self.from_day.try_recv() {
+            self.day.looked(done);
         }
         // What it wrote counts against the day's budget of the next load too.
         self.day.sync(day::now(), true);

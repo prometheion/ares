@@ -68,6 +68,9 @@ pub(super) struct Held {
     pub stored: bool,
     /// It lies at a root: the end of a system prompt or a tool list.
     pub root: bool,
+    /// Its conversation went on and resumes from a deeper one: a drive that
+    /// does not keep up is spared it ([`super::StateOut::followed`]).
+    pub followed: bool,
 }
 
 impl Held {
@@ -268,6 +271,15 @@ impl RamLevel {
         self.entries.get(&hash).is_some_and(|entry| entry.parts.is_some())
     }
 
+    /// The pages and tails here by what they follow.
+    pub fn children(&self) -> HashMap<ChainHash, Vec<ChainHash>> {
+        let mut children: HashMap<ChainHash, Vec<ChainHash>> = HashMap::new();
+        for (hash, entry) in &self.entries {
+            children.entry(entry.parent).or_default().push(*hash);
+        }
+        children
+    }
+
     /// The tails under `prior` whose bytes are here.
     pub fn tails_under(&self, prior: ChainHash) -> impl Iterator<Item = (ChainHash, &Entry)> {
         self.tails.get(&prior).into_iter().flatten().filter_map(|hash| {
@@ -300,6 +312,12 @@ impl RamLevel {
                     && self.entries.get(hash).is_some_and(|entry| entry.checkpoint.is_none())
             })
             .map(|(.., hash)| *hash)
+    }
+
+    /// The page that goes first of those that are written before they go.
+    pub fn first_dirty_page(&self) -> Option<ChainHash> {
+        let from = (Class::Dirty, 0, Item::Page, ChainHash::from_bytes([0; 16]));
+        self.order.range(from..).find(|(_, _, item, _)| *item == Item::Page).map(|(.., hash)| *hash)
     }
 
     /// The checkpoint that goes first.
@@ -575,8 +593,14 @@ mod tests {
         let mut level = level(true);
         page(&mut level, 1, |e| {
             e.stored = true;
-            e.checkpoint =
-                Some(Held { place: 7, worth: true, at_stop: true, stored: false, root: false });
+            e.checkpoint = Some(Held {
+                place: 7,
+                worth: true,
+                at_stop: true,
+                stored: false,
+                root: false,
+                followed: false,
+            });
         });
         assert_eq!(level.checkpoints(), 1);
         // The page goes for nothing; its checkpoint must be written.
