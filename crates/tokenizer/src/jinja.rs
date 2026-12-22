@@ -37,6 +37,7 @@ const TESTS: &[&str] = &[
     "boolean",
     "defined",
     "false",
+    "integer",
     "iterable",
     "mapping",
     "none",
@@ -62,7 +63,7 @@ const METHODS: &[&str] = &[
     "values",
 ];
 /// The functions a template may call besides its own macros.
-const FUNCTIONS: &[&str] = &["namespace", "raise_exception", "strftime_now"];
+const FUNCTIONS: &[&str] = &["dict", "namespace", "raise_exception", "strftime_now"];
 /// Names that llama.cpp resolves to a method of the value, so that
 /// `schema.items` is the method and not the key `items`. A template that reads
 /// one of them as a plain attribute would mean something else here.
@@ -542,6 +543,7 @@ pub(crate) fn environment() -> Environment<'static> {
     env.set_formatter(format_value);
     env.set_unknown_method_callback(call_method);
 
+    env.add_function("dict", make_dict);
     env.add_function("namespace", minijinja::functions::namespace);
     env.add_function("raise_exception", raise_exception);
 
@@ -570,6 +572,7 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_test("iterable", is_sequence_like);
     env.add_test("sequence", is_sequence_like);
     env.add_test("boolean", |v: Value| v.kind() == ValueKind::Bool);
+    env.add_test("integer", |v: Value| v.kind() == ValueKind::Number && v.is_integer());
     env.add_test("true", |v: Value| v.kind() == ValueKind::Bool && v.is_true());
     env.add_test("false", |v: Value| v.kind() == ValueKind::Bool && !v.is_true());
     // Primitives are copied by value in MiniJinja; sameas compares them by kind and value.
@@ -579,6 +582,70 @@ pub(crate) fn environment() -> Environment<'static> {
 
 fn is_sequence_like(v: Value) -> bool {
     matches!(v.kind(), ValueKind::Map | ValueKind::Seq | ValueKind::String | ValueKind::Undefined)
+}
+
+/// `dict(mapping_or_pairs, key=value, ...)`: a mapping copied from the first argument
+/// with the keyword arguments inserted, as llama.cpp's `dict` does.
+fn make_dict(args: Rest<Value>) -> Result<Value, Error> {
+    let mut positional: Vec<Value> = Vec::new();
+    let mut pairs: Vec<(Value, Value)> = Vec::new();
+    let mut kwargs: Vec<(String, Value)> = Vec::new();
+    for arg in args.iter() {
+        if arg.is_kwargs() {
+            let kwargs_value = Kwargs::try_from(arg.clone())
+                .map_err(|_| unsupported("dict with invalid keyword arguments".into()))?;
+            for key in kwargs_value.args() {
+                let value: Value = kwargs_value.peek(key)?;
+                kwargs.push((key.to_owned(), value));
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    if positional.len() > 1 {
+        return Err(unsupported("dict with more than one positional argument".into()));
+    }
+    if let Some(first) = positional.first() {
+        match first.kind() {
+            ValueKind::Map => {
+                for key in first.try_iter()? {
+                    let value = first.get_item(&key)?;
+                    pairs.push((key, value));
+                }
+            }
+            ValueKind::Seq => {
+                for item in first.try_iter()? {
+                    let pair: Vec<Value> = match item.kind() {
+                        ValueKind::Seq => item.try_iter()?.collect(),
+                        kind => {
+                            return Err(unsupported(format!(
+                                "dict with an iterable of tuples, not a {kind}"
+                            )));
+                        }
+                    };
+                    if pair.len() != 2 {
+                        return Err(unsupported(
+                            "dict with an iterable of tuples of two items".into(),
+                        ));
+                    }
+                    pairs.push((pair[0].clone(), pair[1].clone()));
+                }
+            }
+            ValueKind::Undefined => {}
+            kind => {
+                return Err(unsupported(format!("dict with a {kind} as its first argument")));
+            }
+        }
+    }
+    for (key, value) in kwargs {
+        let key = Value::from(key);
+        if let Some(existing) = pairs.iter_mut().find(|(k, _)| *k == key) {
+            existing.1 = value;
+        } else {
+            pairs.push((key, value));
+        }
+    }
+    Ok(Value::from_iter(pairs))
 }
 
 /// The error for something the dialect leaves out, found while the template runs.
@@ -868,7 +935,7 @@ fn length(value: Value) -> Result<usize, Error> {
         ValueKind::Undefined => Ok(0),
         // llama.cpp counts the bytes of a string.
         ValueKind::String => Ok(value.as_str().unwrap_or_default().len()),
-        ValueKind::Seq | ValueKind::Map => Ok(value.len().unwrap_or(0)),
+        ValueKind::Seq | ValueKind::Iterable | ValueKind::Map => Ok(value.len().unwrap_or(0)),
         kind => Err(unsupported(format!("the filter length on a {kind}"))),
     }
 }

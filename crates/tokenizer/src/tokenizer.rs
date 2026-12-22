@@ -254,6 +254,9 @@ impl Tokenizer {
             Pre::Inkling2 => {
                 pretok::split_inkling2(&text, classes(), |w| words.push(w.to_vec()));
             }
+            Pre::JoyaiLlm => {
+                pretok::split_joyai(&text, classes(), |w| words.push(w.to_vec()));
+            }
         }
         words
     }
@@ -278,6 +281,9 @@ impl Tokenizer {
                 Pre::Inkling2 => {
                     pretok::split_inkling2(&text, classes(), |word| word_tokens(word, out));
                 }
+                Pre::JoyaiLlm => {
+                    pretok::split_joyai(&text, classes(), |word| word_tokens(word, out));
+                }
             }
             return;
         }
@@ -297,6 +303,17 @@ impl Tokenizer {
                     cache.put(word, &out[from..]);
                 }),
                 Pre::Inkling2 => pretok::split_inkling2(&text, classes(), |word| {
+                    if word.len() > MAX_WORD {
+                        return word_tokens(word, out);
+                    }
+                    if let Some(tokens) = cache.get(word) {
+                        return out.extend_from_slice(tokens);
+                    }
+                    let from = out.len();
+                    word_tokens(word, out);
+                    cache.put(word, &out[from..]);
+                }),
+                Pre::JoyaiLlm => pretok::split_joyai(&text, classes(), |word| {
                     if word.len() > MAX_WORD {
                         return word_tokens(word, out);
                     }

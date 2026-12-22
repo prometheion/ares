@@ -119,9 +119,9 @@ impl Default for ChatOptions {
 ///   attributes, `+ - *`, `~`, comparisons, `in`, `and`, `or`, `not`, `is`, `x if c else y`;
 /// - filters `default`, `items`, `join`, `length`, `lower`, `replace`, `safe`, `sort`,
 ///   `string`, `tojson` (without arguments), `trim` and `unique(case_sensitive=...)`;
-///   tests `defined`, `false`, `iterable`, `mapping`, `none`, `sameas`, `sequence`, `string`,
-///   `true`, `undefined`;
-/// - functions `namespace`, `raise_exception` and (in a branch a template guards with
+///   tests `defined`, `false`, `integer`, `iterable`, `mapping`, `none`, `sameas`, `sequence`,
+///   `string`, `true`, `undefined`;
+/// - functions `dict`, `namespace`, `raise_exception` and (in a branch a template guards with
 ///   `strftime_now is defined`) `strftime_now`, and the macros the template defines (called
 ///   with positional arguments);
 /// - methods of strings (`startswith`, `endswith`, `split`, `rsplit`, `strip`, `lstrip`,

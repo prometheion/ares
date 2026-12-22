@@ -242,6 +242,9 @@ pub(crate) enum Pre {
     /// `\p{N}{1,3}`, and a word that is a token of the vocabulary is that token
     /// (llama.cpp's `ignore_merges`).
     Inkling2,
+    /// DeepSeek-V4.1's `joyai-llm`: digits in groups of three, CJK runs, and
+    /// the DeepSeek3 word scanner (no English contractions, no whole-word shortcut).
+    JoyaiLlm,
 }
 
 impl Vocab {
@@ -257,6 +260,7 @@ impl Vocab {
             "qwen35" => Pre::Qwen35,
             "qwen4" => Pre::Qwen4,
             "inkling2" => Pre::Inkling2,
+            "joyai-llm" => Pre::JoyaiLlm,
             other => return Err(Error::UnsupportedPre { pre: other.to_owned() }),
         };
         // These change the text before the vocabulary sees it, and only for other
@@ -373,6 +377,7 @@ impl Vocab {
             Pre::Qwen4 | Pre::Inkling2 => {
                 by_bytes.iter().map(|(bytes, id)| (Box::from(*bytes), *id)).collect()
             }
+            Pre::JoyaiLlm => WordMap::default(),
         };
 
         let mut special = SpecialTokens {
