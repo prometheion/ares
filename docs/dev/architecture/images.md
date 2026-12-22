@@ -21,7 +21,8 @@ kernels of its non-matrix parts are in [vulkan.md, "Tower kernels"](vulkan.md#to
 
 1. The size rule: both sides to the nearest multiple of 32 pixels (ties to the even multiple),
    then scaled into the limits of 8 and 4096 rows by default.
-2. A bicubic resize in the 22-bit fixed point of Pillow's resampling.
+2. A bicubic resize in the 22-bit fixed point of Pillow's resampling (`image::resize`, which
+   takes Pillow's Lanczos filter of three lobes as well, for Muse Glimmer's projector).
 3. `(value / 255 - mean) / std`.
 4. Patch rows in the merger's order (`patch_rows`), which the reference and the device both
    read.
