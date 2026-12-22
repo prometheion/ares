@@ -28,7 +28,11 @@ fn open(name: &str, bytes: &[u8]) -> Gguf {
     let dir = std::env::temp_dir().join("ares-qwen4-dense-mtp");
     std::fs::create_dir_all(&dir).unwrap();
     let path: PathBuf = dir.join(format!("{name}.gguf"));
-    std::fs::write(&path, bytes).unwrap();
+    // Under a name of this process first: two runs of the tests on one directory for temporary
+    // files opened each other's half-written files.
+    let own = dir.join(format!("{name}-{}", std::process::id()));
+    std::fs::write(&own, bytes).unwrap();
+    std::fs::rename(&own, &path).unwrap();
     Gguf::open(&path).unwrap()
 }
 
