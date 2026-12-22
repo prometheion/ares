@@ -471,6 +471,68 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
         }
         before = index(chain[j].0).unwrap();
     }
+
+    // A window that takes only some of the drafts runs only those positions through the final
+    // norm, the head, the candidates and the selector, and drafts what the pass of a whole block
+    // drafts: its hidden rows and tokens to the bit, and the first nodes of the tree (their
+    // places, tokens and depths). The shares and chances are the whole block's to a fraction of a
+    // percent: a selector gate that is a BF16 matrix (Muse Glimmer's) multiplies up to 8 rows on
+    // the decode kernels, whose activations are exact, and more on the tile kernels, whose
+    // activations are rounded to f16, so a window of fewer than 9 positions has a gate that is
+    // the closer to the reference where the whole block's 15 had the other.
+    let full_probs: Vec<f32> = (0..c.drafts() as u32).map(|j| drafter.prob(j)).collect();
+    let mut takes = vec![1, c.drafts() / 2, c.drafts() - 1];
+    takes.retain(|t| (1..c.drafts()).contains(t));
+    takes.dedup();
+    for take in takes {
+        let part = [PassSeq { wanted: take as u32, ..seqs[0] }];
+        let (_, rows) = drafter.pass_layers(&kernels, &stream, &part, &embed).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(
+            rows as usize,
+            take,
+            "{}: a pass of {take} drafts runs as many rows",
+            name(path)
+        );
+        let scratch = drafter.lattice().0;
+        let h_part = read_f32(scratch, h_off, take * d);
+        assert!(h_part == h[..take * d], "{}: {take} hidden rows differ", name(path));
+        scratch.write(logits_at, &bytes[..bytes.len() / c.drafts() * take]).unwrap();
+        drafter
+            .pass_select(&kernels, &stream, DevicePtr::NULL, DevicePtr::NULL, drafts.ptr())
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut raw = vec![0u8; 64];
+        drafts.read(0, &mut raw).unwrap();
+        let words: Vec<u32> =
+            raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_eq!(words[..take], drafted[..take], "{}: drafts of {take} positions", name(path));
+        let near = |got: f32, want: f32| (got - want).abs() <= 1e-2 * want.abs();
+        let mut apart = 0f32;
+        for j in 0..take as u32 {
+            let (got, want) = (drafter.prob(j), full_probs[j as usize]);
+            apart = apart.max((got - want).abs() / want);
+            assert!(near(got, want), "{}: share {j} of {take} is {got}, whole {want}", name(path));
+            let (node, whole) = (drafter.tree_node(j).unwrap(), tree[j as usize]);
+            assert_eq!(
+                (node.token, node.parent, node.depth),
+                (whole.token, whole.parent, whole.depth),
+                "{}: tree node {j} of {take}",
+                name(path)
+            );
+            assert!(near(node.chance, whole.chance), "{}: chance of node {j}", name(path));
+        }
+        println!(
+            "{}: {take} positions draft the first {take} of the whole block's; shares {apart:.1e} \
+             apart at most",
+            name(path)
+        );
+    }
+}
+
+/// A file's name, for the messages of a test over several.
+fn name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 #[test]
@@ -595,13 +657,16 @@ fn layer_zero(
 /// The drafts of a pass of the made-up drafter for the sequences `seqs`, each of whose prompts
 /// (`taps` rows of every tap, one row per position from 0) went into its ring: with `together`
 /// every prompt in one step and every window in one pass, else a step and a pass per sequence.
-/// Returns the drafts in the order of the windows and the final hidden rows of each window.
+/// Returns the drafts in the order of the windows, the final hidden rows of each window and the
+/// nodes of its tree. Sequence `s` takes `wanted[s]` drafts: its drafts, rows and nodes are that
+/// many, and the pass runs as many positions as the most any of its group takes.
 fn drafts_of(
     device: &Device,
     path: &std::path::Path,
     taps: &[Vec<Vec<f32>>],
     together: bool,
-) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) {
+    wanted: &[u32],
+) -> Drafts {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -631,6 +696,7 @@ fn drafts_of(
     let groups: Vec<Vec<usize>> =
         if together { vec![(0..n).collect()] } else { (0..n).map(|s| vec![s]).collect() };
     let (mut out, mut hidden) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    let mut trees = vec![Vec::new(); n];
     for group in groups {
         // The prompts of the group in one step, row after row of each.
         let rows: Vec<(u32, u32)> = group
@@ -650,7 +716,7 @@ fn drafts_of(
             held.push(buf);
         }
         drafter.inject(&kernels, &stream).unwrap();
-        let wanted = c.drafts() as u32;
+        let per = c.drafts();
         let seqs: Vec<PassSeq> = group
             .iter()
             .enumerate()
@@ -659,11 +725,13 @@ fn drafts_of(
                 position: taps[s].len() as u32,
                 newest: newest(s),
                 record_row: u32::MAX,
-                wanted,
-                place: i as u32 * wanted,
+                wanted: wanted[s],
+                place: (i * per) as u32,
             })
             .collect();
+        let positions = group.iter().map(|&s| wanted[s] as usize).max().unwrap();
         let (h, rows) = drafter.pass_layers(&kernels, &stream, &seqs, &embed).unwrap();
+        assert_eq!(rows as usize, group.len() * positions, "a pass runs the positions it takes");
         drafter.head_product(&kernels, &stream, ty, range, head.ptr(), h, rows).unwrap();
         stream.synchronize().unwrap();
         let (scratch, _, h_off, _) = drafter.lattice();
@@ -673,15 +741,15 @@ fn drafts_of(
             .unwrap();
         stream.synchronize().unwrap();
         drop(held);
-        let mut raw = vec![0u8; group.len() * c.drafts() * 4];
+        let mut raw = vec![0u8; group.len() * per * 4];
         drafts.read(0, &mut raw).unwrap();
         let words: Vec<u32> =
             raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-        let per = c.drafts();
         for (i, &s) in group.iter().enumerate() {
-            out[s] = words[i * per..(i + 1) * per].to_vec();
-            hidden[s] = hidden_rows[i * per * d..(i + 1) * per * d].to_vec();
-            let tree: Vec<_> = (i * per..(i + 1) * per)
+            let take = wanted[s] as usize;
+            out[s] = words[i * per..i * per + take].to_vec();
+            hidden[s] = hidden_rows[i * positions * d..(i * positions + take) * d].to_vec();
+            let tree: Vec<_> = (i * per..i * per + take)
                 .map(|p| drafter.tree_node(p as u32).expect("a tree node"))
                 .collect();
             for (j, node) in tree.iter().enumerate() {
@@ -691,10 +759,14 @@ fn drafts_of(
             for j in 1..tree.len() {
                 assert!(tree[j].chance <= tree[j - 1].chance * 1.0001, "sequence {s}: best first");
             }
+            trees[s] = tree;
         }
     }
-    (out, hidden)
+    (out, hidden, trees)
 }
+
+/// What [`drafts_of`] returns: per sequence its drafts, its final hidden rows and its tree.
+type Drafts = (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<Vec<ares_cuda::DflashTreeNode>>);
 
 /// The drafter drafts for several sequences at once (`--parallel`): their prompts go into
 /// their rings in one step and their windows through one pass, whose rows are every window's
@@ -722,8 +794,9 @@ fn several_sequences_in_one_pass_draft_what_each_drafts_alone() {
         let taps: Vec<Vec<Vec<f32>>> = (0..n)
             .map(|s| (0..20 + 7 * s).map(|_| rng.vec(c.tap_values(), 1.0)).collect())
             .collect();
-        let (alone, alone_h) = drafts_of(&device, &path, &taps, false);
-        let (together, together_h) = drafts_of(&device, &path, &taps, true);
+        let all = vec![c.drafts() as u32; n];
+        let (alone, alone_h, _) = drafts_of(&device, &path, &taps, false, &all);
+        let (together, together_h, _) = drafts_of(&device, &path, &taps, true, &all);
         for s in 0..n {
             let pairs = || alone_h[s].iter().zip(&together_h[s]);
             let off = pairs().map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
@@ -740,6 +813,67 @@ fn several_sequences_in_one_pass_draft_what_each_drafts_alone() {
                 assert_eq!(off, 0.0, "{n} sequences: sequence {s}'s hidden rows differ by {off}");
             } else {
                 assert!(share < 0.01, "{n} sequences: sequence {s}'s hidden rows are {share} off");
+            }
+        }
+    }
+}
+
+/// A window takes only the positions it wants: the final norm, the head, the candidates and the
+/// selector of a pass run for the most drafts any window of the pass takes, not for a whole
+/// block, and every window drafts what it drafts in a pass of whole blocks, to the bit: its
+/// first `wanted` drafts, their hidden rows and the nodes of its best-first tree (which reads a
+/// position per level of depth). The made-up drafter, two and four sequences that want one,
+/// two and a block's drafts each, in one pass against each in a pass of whole blocks.
+#[test]
+fn a_window_takes_only_the_positions_it_wants() {
+    if !common::gpu::enabled() {
+        return;
+    }
+    let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let device = Device::open(ordinal, Wait::Block).unwrap();
+    let dir = common::TempDir::new("dflash-wanted");
+    let path = dir.file("small.gguf", &common::dflash::on_device(false).build());
+    let c = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    assert!(c.drafts() >= 3, "the test wants a block of at least three drafts");
+    let mut rng = Normal(0x7a1_5eed);
+    for wanted in [vec![1u32, 3], vec![2, 1, 2, 1], vec![1, 1], vec![3, 3]] {
+        let n = wanted.len();
+        let taps: Vec<Vec<Vec<f32>>> = (0..n)
+            .map(|s| (0..20 + 7 * s).map(|_| rng.vec(c.tap_values(), 1.0)).collect())
+            .collect();
+        let all = vec![c.drafts() as u32; n];
+        let (whole, whole_h, whole_trees) = drafts_of(&device, &path, &taps, false, &all);
+        let (part, part_h, part_trees) = drafts_of(&device, &path, &taps, true, &wanted);
+        let (lone, lone_h, lone_trees) = drafts_of(&device, &path, &taps, false, &wanted);
+        for s in 0..n {
+            let take = wanted[s] as usize;
+            println!(
+                "{wanted:?}, sequence {s}: drafts {:?} of a pass of whole blocks, {:?} together, {:?} alone",
+                &whole[s][..take],
+                part[s],
+                lone[s]
+            );
+            for (what, drafts, hidden, tree) in
+                [("together", &part, &part_h, &part_trees), ("alone", &lone, &lone_h, &lone_trees)]
+            {
+                assert_eq!(drafts[s], whole[s][..take], "{wanted:?}, {what}: sequence {s} drafts");
+                // The layers run whole blocks in every pass: their rows are those of a pass of
+                // whole blocks to the bit while its products run on the decode kernels, as in
+                // `several_sequences_in_one_pass_draft_what_each_drafts_alone`.
+                let have = &hidden[s];
+                let want = &whole_h[s][..take * c.n_embd];
+                if what == "alone" || n * c.block <= ares_gpu::MAX_BATCH as usize {
+                    assert!(have == want, "{wanted:?}, {what}: sequence {s}'s hidden rows differ");
+                } else {
+                    let err: f32 = have.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
+                    let norm: f32 = want.iter().map(|a| a * a).sum();
+                    assert!((err / norm).sqrt() < 0.01, "{wanted:?}, {what}: sequence {s}'s rows");
+                }
+                assert_eq!(
+                    tree[s],
+                    whole_trees[s][..take],
+                    "{wanted:?}, {what}: sequence {s}'s tree is not the prefix of the whole one's"
+                );
             }
         }
     }

@@ -462,7 +462,9 @@ embedding table and no head (those are the model's).
   itself, SwiGLU.
 - It normalises, multiplies by the model's draft head, keeps the 16 best tokens of rows 1 to 7, and
   scores each candidate after each candidate of the position before through the selector (a gate of
-  256 values per row; rows of two tables of 256 values per token).
+  256 values per row; rows of two tables of 256 values per token). A window takes no more drafts
+  than it asks for, so these steps run only for the most drafts any window of the pass takes (see
+  "Only the positions a window takes", below).
 - The chain is the greedy walk through that lattice: at each position the best score after the pick
   before. Its probability is the pick's share of the softmax of that row, which the conductor reads
   like the MTP block's.
@@ -552,6 +554,28 @@ drafts. The result is the single-kernel selector's bit for bit
 (`the_lattice_and_walk_are_the_select` in `crates/cuda/tests/dflash.rs`: the lattice, the tokens and
 the drafts; the shares to 1e-5, the device's `__expf`). The drafts go into the step record's token
 array and the step's list at the window's place.
+
+**Only the positions a window takes.** The layers run the whole block, because the drafter's
+attention is not causal: every row of the block reads every other, so a row's hidden state depends on
+the mask rows after it. Nothing after the layers does. A window takes at most `wanted` drafts (the
+links its record has room for: at most 7 of a block of 8, at most 7 of Muse Glimmer's 15 for a window
+of 8 rows), and the walk reads the lattice from position 0 on and stops after them; the best-first tree
+of a window of `wanted` nodes has no node deeper than `wanted`, and a node of depth `d` reads the
+lattice at position `d`, so no node that can still be taken reads one past it. `pass_layers` therefore
+takes `positions` = the most `wanted` of the pass's windows (at least 1), and the final norm, the head, the
+best 16, the gate, the lattice, the walk and the tree run for those rows of each block and no more.
+A window drafts what it drafts in a pass of whole blocks: its hidden rows, its drafts, its shares and
+the nodes of its tree are the same bits (`a_window_takes_only_the_positions_it_wants` on the made-up
+drafter; the first `take`s of a real drafter's pass in
+`the_drafter_on_the_device_drafts_what_the_reference_drafts`, Flash-Next's, the 27B's and the 35B's
+to the bit). Two things move a bit with the rows of a pass, as they already do with the number of its
+sequences. A head in the device layout gives a row the same bits in any batch (the 27B's and Muse
+Glimmer's do); a head in the file's layout multiplies more than 8 rows on the tile kernels. And a
+selector gate that is a BF16 matrix (Muse Glimmer's) multiplies up to 8 rows on the decode kernels, with
+exact activations, and more on the tile kernels, with activations rounded to f16: a window of fewer
+than 9 positions gets the former where the block's 15 had the latter, and its shares (and a tree's
+chances) differ in the fourth digit (the test allows a percent). The pass costs what its windows
+take: the load's price of the drafter by drafts follows it.
 
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights in the device layout
 where their type has one (the file's bytes, rows rounded up to 16) and as the kept file stores

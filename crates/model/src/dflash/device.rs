@@ -399,6 +399,9 @@ pub struct Drafter<B: Gpu = Cuda> {
     tree_pending: bool,
     /// The sequences of the pass being enqueued.
     pass: Vec<PassSeq>,
+    /// The draft positions the pass being enqueued runs through the final norm, the head, the
+    /// candidates and the selector: the most any of its windows takes, at most a block's drafts.
+    positions: u32,
     /// The drafts' shares of the last pass, copied to the host.
     probs_host: B::PinnedBuffer,
     /// The tree nodes of the last pass, one [`ares_cuda::DflashTreeNode`] per place.
@@ -656,6 +659,7 @@ impl<B: Gpu> Drafter<B> {
             inject_rows: 0,
             taps: 0,
             tree_pending: false,
+            positions: 0,
             pass: Vec::new(),
             probs_host: B::PinnedBuffer::new(device, drafted * 4)?,
             tree_host: B::PinnedBuffer::new(device, drafted * 16)?,
@@ -1202,9 +1206,12 @@ impl<B: Gpu> Drafter<B> {
 
     /// The first part of a pass: the blocks of `seqs` through the layers and
     /// the final norm. `embed` is the model's embedding of a token, as f32.
-    /// Returns where the rows that make drafts are (`block - 1` per sequence,
-    /// rows of `n_embd`) and how many: the model multiplies them by its draft
-    /// head into [`Drafter::logits`].
+    /// Returns where the rows that make drafts are (per sequence as many as the
+    /// most drafts any window of the pass takes, rows of `n_embd`) and how many:
+    /// the model multiplies them by its draft head into [`Drafter::logits`]. The
+    /// layers run the whole block, whose attention is not causal, but no window
+    /// takes more drafts than its `wanted`, so the rows after the most any takes
+    /// go no further than the layers.
     pub fn pass_layers(
         &mut self,
         kernels: &B::Kernels,
@@ -1223,6 +1230,7 @@ impl<B: Gpu> Drafter<B> {
         }
         self.clock[0].record(stream)?;
         self.pass = seqs.to_vec();
+        self.positions = seqs.iter().map(|s| s.wanted).max().unwrap_or(0).max(1);
         let n = seqs.len() as u32;
         self.stage_pass(seqs, embed)?;
         self.upload_pass(stream, n)?;
@@ -1418,8 +1426,8 @@ impl<B: Gpu> Drafter<B> {
     }
 
     /// The final norm of a pass of `n` sequences, of the rows that make drafts:
-    /// rows 1 .. block of each block, gathered. Returns where they are and how
-    /// many.
+    /// rows 1 ..= `positions` of each block, gathered. Returns where they are and
+    /// how many.
     fn pass_norm(
         &self,
         kernels: &B::Kernels,
@@ -1429,7 +1437,7 @@ impl<B: Gpu> Drafter<B> {
         let c = &self.c;
         let (b, d) = (c.block as u32, c.n_embd as u32);
         let (s, x) = (self.s, self.at(self.s.x));
-        let drafted = c.drafts() as u32;
+        let drafted = self.positions;
         let h = self.at(s.h);
         for i in 0..n {
             // SAFETY: `x` holds the rows of every block of the pass, `h` `drafted` rows
@@ -1472,7 +1480,7 @@ impl<B: Gpu> Drafter<B> {
     ) -> Result<(), ModelError> {
         let c = self.c.clone();
         let n = self.pass.len() as u32;
-        let drafted = c.drafts() as u32;
+        let drafted = self.positions;
         let rows = n * drafted;
         let s = self.s;
         let k = c.top_k as u32;
