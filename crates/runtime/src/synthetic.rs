@@ -159,6 +159,10 @@ pub struct SyntheticConfig {
     /// The branch state slots the model says its steps hold for draft trees
     /// ([`Model::tree_branch_slots`]). `None`: what the rows of a step allow.
     pub tree_slots: Option<u32>,
+    /// The cells the model says a row reads ([`Model::attention_span`]). None of
+    /// its kernels reads any (0), but a test may give the executor a cost by
+    /// cells ([`crate::testing::HostExecutor::with_record_cost`]).
+    pub attention_span: u32,
     pub seed: u64,
 }
 
@@ -199,6 +203,7 @@ impl SyntheticConfig {
             mtp_probability: None,
             mtp_paused: Arc::default(),
             tree_slots: None,
+            attention_span: 0,
             seed: 0x5eed,
         }
     }
@@ -704,8 +709,7 @@ impl Model for SyntheticModel {
     }
 
     fn attention_span(&self) -> u32 {
-        // No kernel of this model reads a sequence's earlier cells.
-        0
+        self.config.attention_span
     }
 
     fn context(&self) -> ContextSpec {
