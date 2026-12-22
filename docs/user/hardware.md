@@ -177,7 +177,8 @@ Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
 The card must be of the model's backend, and the drafter the DFlash drafter: the MTP block, which
 Flash-Next and the 35B draft with by default, does not go there, so name the DFlash drafter
 (`--drafters dflash`). Not built yet: the MTP block there, the 27B, and a card the model uses
-too.
+too. On Vulkan a card that two drivers list (RADV and AMDVLK) is one card under two names: with
+the model on one, the other is not a card of the drafter's own.
 
 ### Device names
 

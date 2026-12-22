@@ -632,13 +632,16 @@ page-locked host memory between them otherwise.
   own books, started from its room when the drafter opens: two pieces of the lane, the copy of
   the draft head, the drafter's weights, ring and scratch. A drafter that does not fit is
   refused with what holds the device.
-- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a CUDA device of the machine
-  unused and `--draft-device` is not given, the first load with these options measures the model
-  with the drafter beside the head, on the unused device with the most room, and beside the head
-  again (`acceptance::speed`, as for the MTP block's verdict), and keeps the verdict beside the
-  drafter's files for the setup. The drafter goes there where it is surely faster than both
-  measurements beside the head; the later loads read the verdict. `--draft-device head` keeps it
-  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
+- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a device of the load's backend
+  unused (on Vulkan a discrete one) and `--draft-device` is not given, the first load with these
+  options measures the model with the drafter beside the head, on the unused device with the most
+  room, and beside the head again (`acceptance::speed`, as for the MTP block's verdict), and
+  keeps the verdict beside the drafter's files for the setup. The drafter goes there where it is
+  surely faster than both measurements beside the head; the later loads read the verdict. A
+  device of a GPU the model is on is not unused: Vulkan lists one card once for each driver that
+  runs it (RADV and AMDVLK), under two numbers with the same `deviceUUID` and PCI address, and
+  `with_draft_device` refuses it by its UUID as it refuses the model's own number.
+  `--draft-device head` keeps it beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
   drafter there that fails (the device lost room to another program since the verdict) is loaded
   with it beside the head, and only a load that fails there too goes without drafters and without
   the option; a DFlash drafter the plan leaves out (a fetch that failed, a kept `none`) takes
