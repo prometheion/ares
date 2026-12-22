@@ -288,7 +288,9 @@ fn main() {
         let name = source.file_stem().expect("a file name").to_string_lossy().into_owned();
         let weight = name.starts_with("mmvq_") || name.starts_with("mmvf_");
         let shape = if weight { shape_of(&name) } else { DEFAULT_SHAPE };
-        let batches: Vec<u32> = if shape.per_batch { (1..=8).collect() } else { vec![0] };
+        // Only the weight kernels are built for a number of rows. Any other shader is compiled
+        // once: more jobs would write the same file at the same time.
+        let batches: Vec<u32> = if weight && shape.per_batch { (1..=8).collect() } else { vec![0] };
         let mut variants = Vec::new();
         for n in batches {
             let file = if weight { format!("{name}_b{n}") } else { name.clone() };
