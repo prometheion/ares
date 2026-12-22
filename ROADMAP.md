@@ -11,7 +11,7 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 
 Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
-- After the first release (step 3): #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), and #320 DeepSeek-V4.1-Flash: a very large mixture on small hardware. Its new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
+- After the first release (step 3), in this order: #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware, then #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
 ## 1. Now: DFlash everywhere
 
@@ -78,7 +78,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
   - tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
   - one set of tests that every dense model runs.
-- **New models:** #411 Mistral 5 Nano, #320 DeepSeek-V4.1-Flash. With #411 the mixture pipeline learns layers with experts, dense or without a feed-forward, and other kinds of experts and routers.
+- **New models:** first #320 DeepSeek-V4.1-Flash, then #411 Mistral 5 Nano. They come after the mixture pipeline is made general, so that they are descriptions and parts of it and not pipelines of their own. For #411 it learns layers with experts, dense or without a feed-forward, and other kinds of experts and routers.
 
 ## Tests
 
