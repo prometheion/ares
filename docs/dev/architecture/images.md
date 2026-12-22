@@ -187,7 +187,9 @@ images (`ImageSpan`, `Spans`) and its cells' names.
 - The record says which rows take staged rows (its image runs), and every row carries its rotary
   position: `(p, p, p)` for text, `(p, p + j / nx, p + j % nx)` for row `j` of an image at `p`;
   the text after an image continues `max(nx, ny)` on (the row's cell stays in the record's row
-  extras).
+  extras). An image whose projector gives its rows one position each
+  (`ImagePositions::Sequential`, Muse Glimmer's) has `(p + j, p + j, p + j)`, and the text after
+  it continues at `p + nx ny`.
 
 **4. The part that embeds** (`blocks::rows::splice`) copies the staged rows over the rows it
 gathered, before the first layer reads them: on one device, the first device of a layer split,

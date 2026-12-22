@@ -71,6 +71,7 @@ impl Model for Pictures {
                         pixels: Vec::new(),
                         nx,
                         ny,
+                        positions: ares_runtime::ImagePositions::Grid,
                     }),
                 });
                 out.tokens.extend(std::iter::repeat_n(PAD, (nx * ny) as usize));
