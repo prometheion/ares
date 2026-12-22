@@ -186,6 +186,11 @@ is behind:
 | A page | the start of a text before its end: a page takes the buffer of a waiting page with a higher number, or of the coldest page in RAM, since a text is found from its first page on. The checkpoint of a page given up so is spared too. |
 | What a prompt wants back | it takes a buffer the writer has not begun |
 
+The places are the running conversations' first. A followed checkpoint that waits in RAM for the
+drive gives its place to a new one when nothing goes for free (`Cache::give_up_for_a_place`,
+`RamLevel::least_checkpoint`), also while its page is with the writer. When it kept the place, the
+new one was not taken, and a next turn replayed 7562 rows (62 s on the 27B).
+
 A drive that keeps up gets what it always got: followed checkpoints too, for a turn asked again.
 What was not written and is still in RAM or on the devices when the engine ends is written
 then, so a restart finds the conversations; only the followed checkpoints that gathered in RAM

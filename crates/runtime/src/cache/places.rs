@@ -15,9 +15,9 @@ impl Cache {
     /// pages that left the devices go before those of the index.
     pub(super) fn new_place(&mut self) -> (Option<u32>, u32) {
         let mut dropped = 0;
-        while self.held() + self.least_adds() > self.allowance() && self.give_up_free(&mut dropped)
-        {
-        }
+        while self.held() + self.least_adds() > self.allowance()
+            && self.give_up_for_a_place(&mut dropped)
+        {}
         let capacity = self.policy_now().capacity();
         dropped += self.make_room_for_one();
         // No room for even one checkpoint now: none is taken.
@@ -131,10 +131,26 @@ impl Cache {
                 Some((_, None, _)) => return self.unused_place(),
                 None => {}
             }
-            if !self.give_up_free(dropped) {
+            if !self.give_up_for_a_place(dropped) {
                 return None;
             }
         }
+    }
+
+    /// [`Cache::give_up_free`] for the place of a new checkpoint, or else a
+    /// checkpoint in RAM that waits for the drive though its conversation
+    /// resumes from a deeper one ([`RamLevel::least_checkpoint`]): the state a
+    /// running conversation goes on from outranks it. While the drive is behind
+    /// such ones stay in their places, and a new checkpoint that found none was
+    /// not taken: the next turn replayed 7562 rows, 62 s on the 27B (#482).
+    fn give_up_for_a_place(&mut self, dropped: &mut u32) -> bool {
+        if self.give_up_free(dropped) {
+            return true;
+        }
+        let least = self.ssd.is_some().then(|| self.in_ram.as_ref()?.least_checkpoint()).flatten();
+        let went = least.map_or(0, |hash| self.ram_give_up(Item::Checkpoint, hash));
+        *dropped += went;
+        went > 0
     }
 
     /// The least a place that is free or never used adds to what the cache
@@ -299,11 +315,13 @@ impl Cache {
     }
 
     /// Gives up the checkpoint that goes first of those that hang on pages
-    /// in RAM. `false` when there is none.
+    /// in RAM; with a level on SSD the end of a conversation that the drive
+    /// lacks goes after those it has and those that a deeper one follows.
+    /// `false` when there is none.
     pub(super) fn give_up_ram_checkpoint(&mut self) -> bool {
-        let Some(hash) = self.in_ram.as_ref().and_then(RamLevel::first_checkpoint) else {
-            return false;
-        };
+        let Some(ram) = &self.in_ram else { return false };
+        let least = self.ssd.is_some().then(|| ram.least_checkpoint()).flatten();
+        let Some(hash) = least.or_else(|| ram.first_checkpoint()) else { return false };
         self.ram_give_up(Item::Checkpoint, hash) > 0
     }
 

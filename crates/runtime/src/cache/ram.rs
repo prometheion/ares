@@ -325,6 +325,18 @@ impl RamLevel {
         self.checkpoint_order.first().map(|key| key.3)
     }
 
+    /// The checkpoint that costs least of those the drive has or was given, or
+    /// is spared when it does not keep up ([`Held::followed`]): also one whose
+    /// page is away, which the order leaves out. On a drive that stands still
+    /// every page that was given to the writer is.
+    pub fn least_checkpoint(&self) -> Option<ChainHash> {
+        let held = self.entries.iter().filter_map(|(hash, entry)| {
+            let held = entry.checkpoint.filter(|held| held.stored || held.followed)?;
+            Some((!held.stored, entry.stamp, *hash))
+        });
+        held.min().map(|(.., hash)| hash)
+    }
+
     /// What goes next of `class` and above, in the order.
     pub fn first_from(&self, class: Class) -> Option<(Class, Item, ChainHash)> {
         let from = (class, 0, Item::Page, ChainHash::from_bytes([0; 16]));

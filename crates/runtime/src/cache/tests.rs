@@ -2317,3 +2317,49 @@ fn a_page_whose_text_resumes_deeper_is_told_from_a_start_that_texts_share() {
         |hash| f.cache.in_ram.as_ref().unwrap().get(hash).unwrap().checkpoint.unwrap().followed;
     assert_eq!([one[1], one[3], one[5], two[5]].map(followed), [false, true, false, false]);
 }
+
+#[test]
+fn a_new_checkpoint_takes_the_place_of_one_that_waits_for_a_slow_drive_and_was_left_behind() {
+    // Every place is held by a checkpoint that only RAM holds, and the drive stands still.
+    // Running conversations save the states their next turns resume from. Those in RAM that a
+    // deeper one follows kept their places for the drive's sake and the new ones were not taken:
+    // on the 27B a next turn replayed 7562 rows, 62 s to its first token (#482).
+    let mut f = Following::on_a_drive_that_stands_still("places", 8 * STATE + RESERVE * PAGE);
+    let mut devices = Devices::default();
+    // Texts with a checkpoint inside and one at the end, until the places are full.
+    let places = f.cache.policy_now().capacity();
+    let mut texts = 0;
+    while f.cache.index.checkpoints() < places {
+        let text = f.text(texts);
+        for at in [1, 2] {
+            if f.cache.index.checkpoints() < places {
+                assert!(f.cache.save(0, text[at], Owner(u64::from(texts)), false).taken);
+                written(&mut f.cache);
+            }
+        }
+        texts += 1;
+    }
+    while f.cache.evict(&mut f.pool, 1).pages > 0 {
+        f.cache.settle_leaving(&mut f.pool, &mut devices);
+    }
+    f.pumped(&mut devices);
+    let ram = f.cache.in_ram.as_ref().unwrap();
+    let held = |hash| ram.get(hash).and_then(|entry| entry.checkpoint);
+    let waiting = ram.in_order().into_iter().filter_map(held).filter(|held| !held.stored);
+    let (followed, ends): (Vec<Held>, Vec<Held>) = waiting.partition(|held| held.followed);
+    assert!(followed.len() >= 2 && !ends.is_empty(), "{followed:?} {ends:?}");
+    // What the writer was given frees three places; after them one that was left behind goes for
+    // each new one, and no end of another conversation does.
+    for i in 0..3 + followed.len() as u32 {
+        let end = f.text(100 + i)[2];
+        let saved = f.cache.save(0, end, Owner(100 + u64::from(i)), false);
+        assert!(saved.taken, "the {i}th: {saved:?}");
+        f.cache.settle_leaving(&mut f.pool, &mut devices);
+        written(&mut f.cache);
+        f.pumped(&mut devices);
+    }
+    let ram = f.cache.in_ram.as_ref().unwrap();
+    let left = ram.in_order().into_iter().filter_map(|hash| ram.get(hash)?.checkpoint);
+    assert_eq!(left.filter(|held| !held.stored).count(), ends.len());
+    assert_eq!(f.cache.ssd_counters().waited_ns, 0);
+}

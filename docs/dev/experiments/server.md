@@ -209,3 +209,33 @@ second over all: branch 82.3 and 81.3, main 76.5 (second run). At the start of a
 fewer drafts a window for the same text (2.1 tokens against 4.9 to 5.7 for one task), from the
 load to the end of the server. Two of thirteen loads, on both builds, one of them with nothing beside.
 The kernels chosen, the VRAM taken and the chain's prices do not tell these loads from the others.
+
+## Four agents with the prompt cache on a slow drive (GitHub issue #482, 2026-12-22)
+
+`tools/agent-load.py` (four agents, ten turns each) on Qwen3.8-27B Q4_K_S, tensor split 0.625 /
+0.375 over the RTX 4070 and the RTX 3060, `--parallel 4 --context 131072 --ram 12G --kv q5` with
+the production draft vocabulary; the cache on a QLC NVMe drive (btrfs, 65 to 74 % full) that also
+holds the model and the log.
+
+**Where the step loop waited** (the code before, with a timer around each wait; load 13 at the
+start, builds beside):
+
+| Place | Waits | Time |
+| --- | --- | --- |
+| A checkpoint that RAM writes ahead finds every buffer with the writer | 182 | 42.6 s of 205 s |
+| A checkpoint that must leave its place, a page without room, a prompt's look | 0 | 0 |
+| The store's lock (the writer held it 20 ms or more twice, 88 ms at most) | | under 0.1 s |
+| The file of the day's bytes | | 6 ms |
+| Copies out of the places and the pool | 124 | 2.0 s |
+| Page-locking new buffers | 52 | 0.33 s |
+
+158 of the 182 waits ran out: the checkpoint counted as unwritten again, and the next step waited
+250 ms for the same one. Up to seven were due in one step (1.75 s). They were the ends of earlier
+turns' texts, which the same conversations had left behind.
+
+**The pauses.** With those waits gone, the first run of the new code still had two pauses of 40 and
+48 s with both cards idle, beside a build that filled the drive (I/O pressure 80 %), and 10.2 turns
+a minute. The log shows them: the thread that ended a request stamped one line at 17:59:23.06 and
+its next at 18:00:07.74. It sat in `write()` to the log file on the same drive and held the lock of
+standard error, and the conductor waited for that lock with a line of its own. The run of the
+issue with pauses of 41 and 24 s has gaps of the same shape. The log has a thread of its own since.

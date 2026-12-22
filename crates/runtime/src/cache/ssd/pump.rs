@@ -119,15 +119,7 @@ impl Cache {
     /// written, and it is no longer marked as stored so that a later turn
     /// tries it again.
     pub(in crate::cache) fn state_not_written(&mut self, out: StateOut) {
-        let draining = self.draining;
-        if let Some(ssd) = &mut self.ssd {
-            ssd.unqueue(Kind::State, out.hash);
-            // One that stays in its place loses nothing: it is tried again.
-            if !out.keep || draining {
-                ssd.counters.states_skipped += 1;
-                ssd.counters.states_behind += 1;
-            }
-        }
+        let mut stays = false;
         if !out.park
             && let Some(ram) = &mut self.in_ram
         {
@@ -136,8 +128,18 @@ impl Cache {
                     && held.place == out.place
                 {
                     held.stored = false;
+                    stays = true;
                 }
             });
+        }
+        let draining = self.draining;
+        if let Some(ssd) = &mut self.ssd {
+            ssd.unqueue(Kind::State, out.hash);
+            // One that stays in its place loses nothing: it is tried again.
+            if !stays || draining {
+                ssd.counters.states_skipped += 1;
+                ssd.counters.states_behind += 1;
+            }
         }
     }
 
