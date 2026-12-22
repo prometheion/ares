@@ -29,13 +29,23 @@ fn shape(inside: bool) -> impl Fn(&mut SyntheticConfig) + Copy {
 /// beside the cache's floor, and uses none of it: a place beyond the floor's can be
 /// locked, as when the tier has just given pieces back.
 fn floor(inside: bool, slots: u32) -> Rig {
+    let ram = PinnedRam::new(4 << 20);
+    ram.want_experts(1 << 40, 0);
+    floor_with(inside, slots, ram, |host| host)
+}
+
+/// [`floor`] with the books `ram`, whose executor `adjust` shapes further.
+fn floor_with(
+    inside: bool,
+    slots: u32,
+    ram: PinnedRam,
+    adjust: impl FnOnce(HostExecutor) -> HostExecutor,
+) -> Rig {
     let mut config = SyntheticConfig::small(Split::Single, 1);
     config.context_length = 4096;
     config.prefix_cache = Some(CHECKPOINT);
     shape(inside)(&mut config);
     let model = Arc::new(SyntheticModel::new(config).unwrap());
-    let ram = PinnedRam::new(4 << 20);
-    ram.want_experts(1 << 40, 0);
     let config = RuntimeConfig {
         pages: 600,
         cells_per_page: PAGE,
@@ -47,7 +57,7 @@ fn floor(inside: bool, slots: u32) -> Rig {
         checkpoint_generation_interval: 2 * PAGE,
         ..RuntimeConfig::default()
     };
-    engine_with(&model, config, move |host| host.with_ram(ram))
+    engine_with(&model, config, move |host| adjust(host.with_ram(ram)))
 }
 
 /// Where the text parts after the anchor, less than a page is replayed; before
@@ -105,6 +115,36 @@ fn every_turn_after_a_reply_sent_back_otherwise_resumes_at_the_last_prompt_s_end
                 assert!(replayed <= PAGE, "{case}: {replayed} replayed");
                 assert_eq!(got.run.text, fresh_run(long(inside), &text, reply).text, "{case}");
             }
+            e.consistent();
+        }
+    }
+}
+
+/// The tier of experts takes the memory the cache had for more places while a
+/// prompt is read (the K and V of a long one grow into the limit): whichever step
+/// it is, the same text with another question resumes near its end.
+#[test]
+fn a_tier_that_takes_the_places_while_a_prompt_is_read_leaves_its_anchor() {
+    for inside in [true, false] {
+        for at in 1..20 {
+            let ram = PinnedRam::new(4 << 20);
+            let (books, steps) = (ram.clone(), AtomicU32::new(0));
+            // Room for five places besides what the tier wants, and at step `at` none.
+            ram.want_experts((4 << 20) - 5 * CHECKPOINT, 0);
+            let e = floor_with(inside, 1, ram, move |host| {
+                host.with_observer(move |_| {
+                    if steps.fetch_add(1, Ordering::SeqCst) + 1 == at {
+                        books.want_experts(1 << 40, 0);
+                    }
+                })
+            });
+            let text = text_of(36, 1892);
+            e.ask(&format!("{text}{}", text_of(1, 12)), 10);
+            let got = e.ask(&format!("{text}{}", text_of(2, 12)), 10);
+            let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
+            assert!(cached + PAGE > 1892, "inside {inside}, step {at}: {cached} found");
+            let most = if inside { PAGE } else { SPACING + PAGE };
+            assert!(replayed <= most, "inside {inside}, step {at}: {replayed} replayed");
             e.consistent();
         }
     }
