@@ -310,6 +310,16 @@ class MemoryOfAProcess(unittest.TestCase):
         self.assertGreaterEqual(memory.ram["peak"]["shared"], 64 << 20)
         self.assertGreaterEqual(memory.ram["peak"]["held"], memory.ram["peak"]["shared"])
 
+    def test_page_locked_buffers_count_whole(self):
+        # 2 MiB and 1 MiB of buffers, a private mapping and the device itself, which do not count.
+        zero = ("10004600000-10004800000 rw-s 00000000 00:01 236113    /dev/zero (deleted)\n"
+                "10004800000-10004900000 rw-s 00000000 00:01 236114    /dev/zero (deleted)\n"
+                "7f0000000000-7f0000100000 rw-p 00000000 00:01 236115    /dev/zero (deleted)\n"
+                "7f0000200000-7f0000300000 rw-p 00000000 00:00 0\n")
+        device = "7f0000400000-7f0000500000 rw-s 00000000 00:05 1042    /dev/nvidiactl\n"
+        self.assertEqual(agent_load.driver_buffers(zero + device), 3 << 20)
+        self.assertEqual(agent_load.driver_buffers(zero), 0)
+
     def test_no_such_process(self):
         memory = agent_load.Memory(2**22 + 1)
         memory.look_ram()

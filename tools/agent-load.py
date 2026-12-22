@@ -22,9 +22,12 @@ The first line of the system prompt holds a run tag, by default a new one each t
 nothing of an earlier one in the prompt cache. `--tag` with an earlier run's tag sends its requests
 again.
 
-With `--pid` (the server's) it also samples the RAM of the server's process tree: anonymous and
-shared pages, which is where page-locked buffers are counted, and swap. Pages of mapped files are
-given beside it and not added: the kernel can drop them, unless the server has locked them.
+With `--pid` (the server's) it also samples the RAM of the server's process tree: anonymous pages,
+swap, and shared memory with page-locked buffers. CUDA's page-locked buffers count at their whole
+size: when RAM is short the kernel takes their pages out of the process's page table, so its RSS
+no longer shows them, but they stay in RAM. Pages of mapped files are given beside the sum and not
+added: the kernel can drop them, unless the server has locked them. How far the machine's available
+RAM fell during the run is a check on all of this; other programs move it too.
 
 It exits with 1 if a request failed. An agent whose request failed stops there. Stopped by Ctrl-C or
 SIGTERM, it still reports the replies it has, and exits with 1.
@@ -290,6 +293,27 @@ def run_agent(server, args, system, agent, work, begun, records):
         messages.append({"role": "assistant", "content": record["content"] or record["thinking"]})
 
 
+def driver_buffers(maps):
+    """Bytes of the page-locked buffers of CUDA in a /proc/<pid>/maps: shared mappings of /dev/zero
+    in a process that has an NVIDIA device open. 0 for any other process."""
+    if "/dev/nvidia" not in maps:
+        return 0
+    size = 0
+    for line in maps.splitlines():
+        parts = line.split()
+        if len(parts) > 5 and parts[5] == "/dev/zero" and parts[1].endswith("s"):
+            start, end = parts[0].split("-")
+            size += int(end, 16) - int(start, 16)
+    return size
+
+
+def available_ram():
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
 class Memory(threading.Thread):
     """Samples the VRAM in use on each card, and the RAM of the process tree of `pid`."""
 
@@ -299,6 +323,7 @@ class Memory(threading.Thread):
         super().__init__(daemon=True)
         self.pid, self.seconds = pid, seconds
         self.vram, self.ram, self.samples = {}, None, 0
+        self.available = []
         self.stopped = threading.Event()
 
     def tree(self):
@@ -321,12 +346,15 @@ class Memory(threading.Thread):
         for pid in self.tree():
             try:
                 status = pathlib.Path(f"/proc/{pid}/status").read_text()
+                buffers = driver_buffers(pathlib.Path(f"/proc/{pid}/maps").read_text())
             except OSError:
                 continue
             for line in status.splitlines():
                 name, _, value = line.partition(":")
                 if name in self.RAM:
-                    now[self.RAM[name]] += int(value.split()[0]) * 1024
+                    size = int(value.split()[0]) * 1024
+                    # The resident part of the buffers is in RssShmem, so the larger of the two.
+                    now[self.RAM[name]] += max(size, buffers) if name == "RssShmem" else size
         now["held"] = sum(value for name, value in now.items() if name != "files")
         if self.ram is None:
             self.ram = {"peak": now, "files_peak": 0}
@@ -350,6 +378,7 @@ class Memory(threading.Thread):
     def look(self):
         if self.pid:
             self.look_ram()
+            self.available.append(available_ram())
         self.look_vram()
         self.samples += 1
 
@@ -361,7 +390,8 @@ class Memory(threading.Thread):
     def stop(self):
         self.stopped.set()
         self.join()
-        return {"vram": self.vram, "ram": self.ram, "samples": self.samples}
+        return {"vram": self.vram, "ram": self.ram, "samples": self.samples,
+                "available_fell": self.available[0] - min(self.available) if self.available else None}
 
 
 def union(spans):
@@ -477,6 +507,7 @@ def table(summary, memory):
         rows.append(("peak RAM of the server", "{held:.2f} GiB: anonymous {anonymous:.2f}, shared and page-locked "
                      "{shared:.2f}, huge pages {huge:.2f}, swap {swap:.2f}".format(**gib)))
         rows.append(("mapped files, not added", f"{memory['ram']['files_peak'] / 2**30:.2f} GiB at most"))
+        rows.append(("the machine's available RAM fell", f"{memory['available_fell'] / 2**30:.2f} GiB during the run"))
     else:
         rows.append(("peak RAM of the server", "not measured (no --pid, or no such process)"))
     lines = [f"{name:<33}{value}" for name, value in rows]
