@@ -46,7 +46,7 @@ use super::acceptance::Measured;
 use super::{LoadError, Loaded, VRAM_HEADROOM, acceptance, refuse};
 use crate::models::{Drafting, LeftOut};
 use crate::names;
-use crate::plan::{Backend, DraftDevice, Drafter, LoadOptions, SplitKind};
+use crate::plan::{DraftDevice, Drafter, LoadOptions, SplitKind};
 
 /// The directory of the drafters in the models directory, and in it the one of their downloads.
 const DRAFTERS: &str = "drafters";
@@ -372,17 +372,13 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
 pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
     let (found, others) = wanted(options, gguf)?;
     let official = |wanted: &&Wanted| matches!(wanted.origin, Origin::Official(_));
-    if found.iter().filter(official).any(|wanted| wanted.kind == Kind::Dflash) {
-        if options.split == Some(SplitKind::Layer) {
-            return Err(refuse(
-                "--drafters dflash: the DFlash drafter is not built for a layer split; use a \
-                 single device or a tensor split",
-            ));
-        }
-        // A driver that fails is the load's to report.
-        if super::devices::backend_of(options).is_ok_and(|(found, _)| found == Backend::Vulkan) {
-            return Err(refuse("--drafters dflash: the DFlash drafter is not built on Vulkan"));
-        }
+    if found.iter().filter(official).any(|wanted| wanted.kind == Kind::Dflash)
+        && options.split == Some(SplitKind::Layer)
+    {
+        return Err(refuse(
+            "--drafters dflash: the DFlash drafter is not built for a layer split; use a single \
+             device or a tensor split",
+        ));
     }
     let there = found.iter().filter_map(Wanted::as_it_is).chain(others).collect();
     let promised = found.iter().any(|wanted| official(&wanted));

@@ -700,7 +700,6 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
 | CUDA graphs | a part launches kernel by kernel |
 | Two products in one launch (`matvec_two`) | separate launches (they overlap without a barrier) |
 | The tensor split (mesh slots and pushed sums) | the dense model takes one device; a mixture splits by layers; `--split tensor` refused by name |
-| The DFlash drafter | refused by name (`--drafters dflash`) |
 | The chunked delta rule of prompts | the row walk |
 | Many-row expert kernels, experts read in RAM | see below |
 
@@ -814,7 +813,7 @@ over the backend and run by `load/phases.rs`'s `run`):
   refused).
 - **K and V**: beyond the near pages in RAM through the far pool, the near pages by the price
   measured at load.
-- **Drafting**: the MTP block as on CUDA; no DFlash drafter (`MixtureGpu::DFLASH` false).
+- **Drafting**: the MTP block and the DFlash drafter as on CUDA.
 - **The plan by numbers** (`outlook`, `ares setup`) plans the same, split by layers, with page 0
   alone near (it measures no price).
 - **Tests**: `qwen4exp_device`'s `every_layer_matches_the_reference_on_vulkan`, `real_qwen4`'s

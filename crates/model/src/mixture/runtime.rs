@@ -503,9 +503,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
-        if !B::DFLASH {
-            return choice("the DFlash drafter's kernels are not built on this backend".into());
-        }
         if self.opts.part.window_rows < 2 {
             return choice("the DFlash drafter needs windows of at least two rows".into());
         }

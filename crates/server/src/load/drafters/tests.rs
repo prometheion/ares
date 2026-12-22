@@ -13,6 +13,7 @@ use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratc
 use super::*;
 use crate::load::DeviceLoader;
 use crate::models::Loader;
+use crate::plan::Backend;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -483,8 +484,13 @@ fn mistakes_of_the_options_are_refused_before_a_request() {
     let dflash = || Some(vec![Drafter::Dflash]);
     let error = refused(&|o| (o.drafters, o.split) = (dflash(), Some(SplitKind::Layer)));
     assert!(error.contains("not built for a layer split"), "{error}");
-    let error = refused(&|o| (o.drafters, o.backend) = (dflash(), Some(Backend::Vulkan)));
-    assert!(error.contains("not built on Vulkan"), "{error}");
+    // A DFlash drafter passes the check on Vulkan; where a driver fails is the load's to
+    // report.
+    let mut vulkan = w.options.clone();
+    vulkan.drafters = dflash();
+    vulkan.backend = Some(Backend::Vulkan);
+    let gguf = Gguf::open(&vulkan.model).unwrap();
+    check(&gguf, &vulkan).unwrap_or_else(|e| panic!("DFlash on Vulkan: {e}"));
     let error = refused(&|o| o.window = Some(99));
     assert!(error.contains("--window 99"), "{error}");
     let block = w.root.join("block.gguf");
@@ -1396,8 +1402,8 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
         assert!(error.contains(says), "{drafters:?} {device:?}: {error}");
     }
     // With no backend named, the default backend takes CUDA where the driver reports a device
-    // this build runs and accepts the official DFlash drafter; where the default is Vulkan
-    // (a host without a CUDA driver) the check refuses it. A driver that fails is the load's
+    // this build runs and accepts the official DFlash drafter, and the check passes where the
+    // default is Vulkan (a host without a CUDA driver) too. A driver that fails is the load's
     // to report.
     let default = LoadOptions {
         drafters: dflash.clone(),
@@ -1410,8 +1416,7 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
             check(&gguf, &default).unwrap_or_else(|e| panic!("default backend: {e}"));
         }
         Ok((Backend::Vulkan, _)) => {
-            let error = check(&gguf, &default).unwrap_err().to_string();
-            assert!(error.contains("not built on Vulkan"), "default backend: {error}");
+            check(&gguf, &default).unwrap_or_else(|e| panic!("default backend: {e}"));
         }
         Err(_) => {}
     }
