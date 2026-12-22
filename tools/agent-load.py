@@ -15,7 +15,10 @@ the whole run. The work is the same for every engine (Ares, llama-server, Strata
 - The lengths of the replies follow a fixed plan around `--reply-tokens`. `max_tokens` and
   `ignore_eos` hold them, at temperature 0 with thinking off. Ares and llama-server do this on the
   chat route. Strata's chat route does not read `ignore_eos`: ban its end tokens there with
-  `--body '{"logit_bias": {"<id>": -100}}'`. A reply of another length is named in the output.
+  `--body '{"logit_bias": {"<id>": -100}}'`. That can cost Strata speed: with a bias it draws every
+  row through its sampler, leaves out its tree drafts, and its drafter does not see the bias.
+  Measure Strata with and without it before you publish a comparison. A reply of another length is
+  named in the output.
 - The texts come from this checkout: compare runs only where the printed work id is the same.
 
 The first line of the system prompt holds a run tag, by default a new one each time, so a run finds
@@ -416,7 +419,8 @@ def overlap(start, end, spans):
 
 
 def reading(record):
-    """When the request's prompt was read, as its client sees it: sent, but no token yet."""
+    """When the request's prompt waited for its first token: in the server's queue or being read. The
+    client cannot tell the two apart."""
     return record["sent"], record["text"][0][0] if record["text"] else record["ended"]
 
 
@@ -499,9 +503,9 @@ def table(summary, memory):
             ("of them from the cache", "the server does not tell" if cached is None
              else f"{cached} ({100 * cached / max(1, summary['prompt_tokens']):.1f} %)"),
             ("time to first token", f"median {summary['first_token_median']:.2f} s, worst {summary['first_token_worst']:.2f} s"),
-            ("a prompt read beside a reply", f"{summary['seconds_of_both']:.1f} s of the run"),
-            ("one reply, another prompt read", speed(summary["reply_beside_reading"])),
-            ("one reply, no other prompt read", speed(summary["reply_without_reading"])),
+            ("a prompt waits beside a reply", f"{summary['seconds_of_both']:.1f} s of the run"),
+            ("one reply, another prompt waits", speed(summary["reply_beside_reading"])),
+            ("one reply, no other prompt waits", speed(summary["reply_without_reading"])),
             ("longest gap in a stream", "{seconds:.2f} s (agent {agent}, turn {turn})".format(**summary["longest_gap"])),
         ]
     for index, card in sorted(memory["vram"].items()):
