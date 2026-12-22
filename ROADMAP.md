@@ -56,7 +56,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 ## 3. After the first release
 
 - **The mixture pipeline as a whole** (#451), the first large work after the release: large gains from the system around the kernels, new approaches included, even where they rewrite much of it.
-  - First one profile of the whole engine: every step and kernel, many requests at once, and several models side by side.
+  - First one profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming.
   - Then how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out, as one design. Ideas are tested against recorded agent runs before they are built.
   - Cheap changes with a clear gain are built at once.
 - **Bugs at the edges:**
