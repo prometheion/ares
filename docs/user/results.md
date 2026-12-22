@@ -29,18 +29,18 @@ measurements, of builds since changed, are in
 | C | Qwen4-35B-A3B Q8, the RTX 4070 alone, 512K context | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
-| C | Qwen3.8-Flash-Next, the RTX 4070 alone, 512K context | Ares | | | | | | |
+| C | Qwen3.8-Flash-Next IQ2_XS, the RTX 4070 alone, 512K context | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
-| C | Qwen3.8-27B, both cards | Ares | | | | | | |
+| C | Qwen3.8-27B Q4_K_S, both cards | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
-| C | Qwen4-35B-A3B and Flash-Next at once, the RTX 4070 alone | Ares | | | | | | |
+| C | Qwen4-35B-A3B Q8 and Flash-Next IQ2_XS at once, the RTX 4070 alone | Ares | | | | | | |
 | A | Qwen4-35B-A3B Q8 | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
-| A | Qwen3.8-Flash-Next | Ares | | | | | | |
+| A | Qwen3.8-Flash-Next IQ2_XS | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
-| A | Qwen3.8-27B | Ares | | | | | | |
+| A | Qwen3.8-27B Q4_K_S | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
-| A | Qwen4-35B-A3B and Flash-Next at once | Ares | | | | | | |
+| A | Qwen4-35B-A3B Q8 and Flash-Next IQ2_XS at once | Ares | | | | | | |

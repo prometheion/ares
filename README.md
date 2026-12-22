@@ -46,10 +46,10 @@ same time. Filled in for the first release; every number is in [Results](docs/us
 | --- | --- | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | llama.cpp | | | | |
 | | Strata | | | | |
-| Qwen3.8-Flash-Next, one RTX 4070 12 GB, about 22 GB of RAM | llama.cpp | | | | |
+| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | llama.cpp | | | | |
 | | Strata | | | | |
-| Qwen3.8-27B, RTX 4070 + RTX 3060 | llama.cpp | | | | |
-| Qwen3.8-27B, one RTX 4080 16 GB | llama.cpp | | | | |
+| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | llama.cpp | | | | |
+| Qwen3.8-27B Q4_K_S, one RTX 4080 16 GB | llama.cpp | | | | |
 
 vLLM and SGLang are a different kind of engine: they are built for GPU servers and hold the model
 in VRAM by default, with offload to RAM as an option and no SSD tier for experts.
