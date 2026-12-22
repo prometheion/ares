@@ -229,9 +229,48 @@ gives is checked by host tests of the report's fields only.
 - Sums between two cards through host pages that both import run at the speed of CUDA's host
   route: 55 against 47 µs for 10240 values; CUDA's peer route takes 18.
 - The attention planner's concurrent workgroups of 1024 invocations, measured at load: 46 on the
-  RTX 4070 and 27 on the RTX 3060, the same in every load.
+  RTX 4070 and 27 on the RTX 3060, the same in every load (not so after an idle gap: see
+  [below](#the-count-of-multiprocessors-2026-12-22)).
 - Before unified memory was recognised (#207), on the Arrow Lake iGPU every allocation of 32 MiB
   or more waited 0.5 s, was made twice and was warned about.
 - The probe that tells an exported import apart (`Shared::exported`) wrote through the import
   until chunk F2 and so wrote 256 bytes into whatever the importer held there (a mixture's dense
   weights under a split by layers, which then differed from the reference).
+
+## The count of multiprocessors (2026-12-22)
+
+#490: some loads of a dense model on the RTX 4070 decoded at 9.3 tokens a second after 16K tokens,
+the others at 41 to 43. The planner's target came from a measurement at each load of the attention
+kernels: launches of a spinning kernel with 1, 2, ... 1024 workgroups, each against the fastest of
+the whole series. Under `gpu.sh shared`, load 8 to 12, NVIDIA 620.85.02:
+
+| the measurement on the RTX 4070 | answers |
+| --- | --- |
+| 12 times back to back | 46 each time |
+| 6 times beside another process's attention on the card | 46 each time |
+| 4 times, 4 s idle before each | 46, 1, 1, 46 |
+
+After the idle gap a launch took 0.30 to 0.56 ms against 0.054 at full clocks, and the clocks rose
+somewhere up the series. Where they had risen by the end of it, even one workgroup was more than
+half as slow again as the fastest launch, so the answer was the first number: a card of **one**
+multiprocessor. The first measurement of a process follows the opening of the device; a dense part
+measures again after it has read its weights, with the card idle meanwhile, so the log named 46
+and the plan was cut for 1. The planner then aimed for 3 items and gave each of the 4 KV heads one
+that reads the whole context.
+
+One layer's attention of one row (`vk_attention_bench`, 4 KV heads of 6 query heads, `q8`), by the
+items the planner aims for, in us:
+
+| items | 8 | 16 | 32 | 64 | 80 | 96 | 120 | 136 | 176 | 224 | 256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX 4070, 16K cells | 2,802 | 1,442 | 738 | 423 | 372 | 350 | 304 | 261 | 228 | 233 | 269 |
+| RTX 4070, 31K cells | 5,422 | 2,743 | 1,416 | 823 | 680 | 632 | 534 | 492 | 418 | 383 | 423 |
+| RTX 3060, 16K cells | 3,377 | 1,735 | 972 | 554 | 493 | 456 | 407 | 356 | 458 | 371 | 374 |
+
+So one step down the old ladder (41 for 46) costs little: the 27B with the count set to 41 took
+301 us a layer where 46 took 251, 0.8 ms of a decode step of 24 ms, and decoded at 40.3 tokens a
+second after 16K tokens. The steps in the table are those of the longest piece, which is of whole
+entries of 128 cells. Three items a multiprocessor (138 on the RTX 4070, 84 on the RTX 3060) is not
+the fastest target for `q8` on either card: about five (224 and 140) took 11 to 27 % less time at
+these lengths, while `f16`, which is bound by memory, gained nothing. Not changed here: more items
+take more state scratch.

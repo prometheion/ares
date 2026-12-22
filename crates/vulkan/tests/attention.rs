@@ -1245,18 +1245,20 @@ fn a_far_pool_in_pieces_holds_the_bytes_of_the_pool_in_vram_and_reads_the_same()
     }
 }
 
-/// The planner aims for as many workgroups as the device runs at once, which is measured at
-/// load: the number must not depend on the moment (a first version gave 78 and 121 on one card).
+/// The planner cuts a step for the device's multiprocessors: as many as its driver reports, the
+/// same for every set of kernels (a measurement at each load gave 1 and 46 on one card, and the
+/// text and the speed followed it, #490).
 #[test]
-fn the_workgroups_the_device_runs_at_once_are_measured_the_same_every_time() {
+fn every_set_of_kernels_cuts_a_step_for_the_same_multiprocessors() {
     let Some(devices) = gpus() else { return };
     for device in devices {
-        let counts: Vec<u32> = (0..6)
-            .map(|_| AttentionKernels::load(device).unwrap().plan_config().target_blocks)
-            .collect();
-        println!("{}: workgroups at once: {counts:?}", device.info().name);
-        let (lo, hi) = (*counts.iter().min().unwrap(), *counts.iter().max().unwrap());
-        assert!(lo > 0 && f64::from(hi) <= 1.2 * f64::from(lo), "{counts:?}");
+        let found = device.multiprocessors().unwrap();
+        println!("{}: {found:?}", device.info().name);
+        assert!(found.count > 0);
+        for _ in 0..3 {
+            let blocks = AttentionKernels::load(device).unwrap().plan_config().target_blocks;
+            assert_eq!(blocks, 3 * found.count);
+        }
     }
 }
 

@@ -41,6 +41,7 @@ the release's notes.
 
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
+- On Vulkan every load of a card cuts attention for the multiprocessors its driver reports; some loads of a dense model decoded 4.5 times slower at depth (#0)
 
 ### Other
 
