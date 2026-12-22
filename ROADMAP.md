@@ -1,42 +1,43 @@
 # Ares roadmap
 
-What comes next, in order. The details of each item are in the GitHub issues named here. This file says only what comes when. Every open issue has its place below.
+What comes next, in order. The details of each item are in the GitHub issues named here. This file says only what comes when. Every open issue has its place below. What is done is in `CHANGELOG.md`.
 
 ## Models
 
 Ares runs GGUF models of the newest architectures. Today it supports:
 - the dense hybrids Qwen3.5 and Qwen3.8 (27B);
 - the mixtures Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4exp`);
-- Muse Glimmer 1.5 30B (`muse-glimmer`, dense with sliding-window attention), text since #431, images since #480.
+- Muse Glimmer 1.5 30B (`muse-glimmer`, dense with sliding-window attention), text since #431, images since #480. Video waits for a decoder under a licence Ares can take.
 
 Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
 - After the first release (step 3): #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), and #320 DeepSeek-V4.1-Flash: a very large mixture on small hardware. Its new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
-## 1. Now: DFlash and vision everywhere
+## 1. Now: DFlash everywhere
 
 In work:
 - **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers (they work, but are not faster there yet). Trees are in both pipelines since #437.
 - **DFlash on Vulkan** (#448): the drafter's kernels as shaders, for the dense pipeline and the mixtures.
 - **Faster DFlash** (#14): the drafter's own kernels made cheaper, then few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
-- **Vision** is done: the qwen3vl tower on Vulkan since #459, Muse Glimmer's tower on both backends since #480. Video waits for a decoder under a licence Ares can take.
 
 ## 2. Before the first release
 
 The first release brings more testers. Before it come the bugs a user meets, the missing features testers ask for, and the speed work with the largest gains. Everything else waits until after it (step 3).
 
 - **Bugs:**
-  - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed;
-  - #455: the next turn of a drafted reply replays rows from the prompt cache;
-  - #378: a panic in the PDF reader aborts a release build;
+  - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
+  - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed (in work);
+  - #455: the next turn of a drafted reply replays rows from the prompt cache (in work);
+  - #378: a panic in the PDF reader aborts a release build (in work);
   - A test runs Muse Glimmer from the prompt cache past its attention window.
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
   - #210: K and V streamed from the SSD beyond RAM, with the drive's writes cut to the least;
   - #93: read-ahead within the drive's budget.
 - **Speed:**
+  - several agents at once, the first part of #451: prompts are read faster while other replies are written. Replies keep their speed beside a prompt today, where llama.cpp and Strata nearly stop them, but over a whole run Ares gets only 15 to 20 % more done;
   - #161 and #245 for agent runs: a turn asked again resumes at its prompt's end (8 times slower than Strata today), and an idle conversation does not slow every later request;
-  - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today);
+  - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today; in work);
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt);
   - #247: DFlash that pays with experts in RAM.
 - **Vulkan** (#42, with the AMD and Intel testers):
@@ -49,18 +50,19 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #345 and #438: waiting for a check on an AMD card;
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafting:** #22 DFlash on a split by layers.
-- **Measurements for the README** (#314): the same setups for every engine (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
-- **The release** (#314), made by hand through a workflow from main and marked as the latest: tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
+- **Long contexts:** #344 YaRN, for a request longer than the model was trained for (#475, in review).
+- **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
+- **The release** (#314): the workflow is built and a dry run passed (#478). It is started by hand from main once the points above are done, and brings tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
 ## 3. After the first release
 
-- **Profiling** (#451) of every pipeline step and kernel, and of serving many at once: parallel requests, and several models side by side over the unified expert cache and shared K and V. What it finds is built here, new methods included.
+- **Profiling** (#451) of every pipeline step and kernel, and of serving many at once: what is left of parallel requests, and several models side by side over the unified expert cache and shared K and V. What it finds is built here, new methods included.
 - **Bugs at the edges:**
   - drafting and determinism: #356, #82;
-  - the prompt cache: #29, #364;
+  - the prompt cache: #29, #364, and #483: a long conversation kept in RAM takes the experts' room, so a resumed prompt of 1M tokens is slower than a cold one;
   - server bounds: #398, #401, #402;
-  - inputs: #407, #249.
-- **Features:** #360, #27, #344, #209, #282, #328, #310, #312.
+  - inputs: #407, #249 and #471 (NVFP4 files with a scale for each matrix).
+- **Features:** #360, #27, #209, #282, #328, #310, #312.
 - **Speed:**
   - mixtures and two cards: #196, #338, #339, #342, #366, #414, #415, #425, #172, #211;
   - steps: #354, #341;
