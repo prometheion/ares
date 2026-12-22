@@ -287,8 +287,16 @@ the whole table (see "The token embedding of `qwen35`"; the server refuses a lim
 names the shares).
 
 **The tier of experts.** One range of addresses planned for all the tier can ever hold (what the
-limit leaves and the experts without a VRAM slot can use), page-locked in **pieces of 64 MiB**
-(`expert_store/region.rs`).
+limit leaves and a copy of every expert can use, those VRAM holds too), page-locked in **pieces of
+64 MiB** (`expert_store/region.rs`). A loan of VRAM to a pass evicts the experts of the slots it
+takes, and their copies in RAM spare the pass reading them from the drive: a tier planned only for
+the experts without a VRAM slot at the load had no room for them, and every prompt read them from
+the drive again (#248, `Layout::ram_every`). The plan of the context's K/V in RAM still counts the
+tier as the experts without a VRAM slot (`tier_want`), so a limit with room for every copy keeps
+its context; where it has less, the tier holds what the limit leaves it, the copies first to go.
+In RAM a copy of an expert VRAM holds is worth nothing while no pass borrows VRAM, and once one has
+the copies of the experts as many slots as the widest loan took from the layer are worth what any
+expert VRAM lacks is (`ExpertStore::vram_kept`), so the tier keeps them beside the prompt cache.
 
 - A piece takes memory when it is locked and gives it back when released (unlocked, then
   `MADV_DONTNEED`). A piece is whole slots of one pool and starts on a page: a device copies

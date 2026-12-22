@@ -676,6 +676,9 @@ pub struct ExpertStore<D: SlotDevice> {
     /// The heat as the RAM tier sees it: nothing for experts VRAM holds.
     ram_worth: ExpertHeat,
     worth_stale: Vec<bool>,
+    /// Per layer: the most VRAM slots a loan to a pass took from it since the load
+    /// ([`ExpertStore::vram_kept`], #248).
+    loan_took: Vec<usize>,
     /// Whether the steps teach the heat ([`ExpertStore::learn`]).
     learning: bool,
     guesses: GuessQueue,
@@ -1158,6 +1161,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut store = Self {
             ram_worth: ExpertHeat::new(layers.len(), n_experts, 1.0),
             worth_stale: vec![true; layers.len()],
+            loan_took: vec![0; layers.len()],
             learning: true,
             guesses: GuessQueue::new(),
             ram_skip,

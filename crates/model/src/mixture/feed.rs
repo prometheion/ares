@@ -289,8 +289,21 @@ impl Layout {
     /// step then gives it to the CPU's share, which reads it from this tier whether or not it
     /// has a slot in VRAM (#76, #166): every expert of such a layer has a slot here too.
     pub(super) fn ram_wanted(&self, placement: &Placement, vram: &[u64], block: u64) -> u64 {
+        self.ram_beside(self.vram_held(placement, vram), block)
+    }
+
+    /// The most bytes a tier in host memory can use when it keeps a copy of every expert, those
+    /// VRAM holds too, the files read in blocks of `block` bytes: [`Layout::ram_wanted`] with
+    /// nothing held in VRAM (#248). A loan of VRAM to a pass sends the experts of the slots it
+    /// takes out of VRAM, and with their copies here the pass finds them in RAM rather than on
+    /// the drive; where the limit leaves no room for that much the tier holds what it can.
+    pub(super) fn ram_every(&self, block: u64) -> u64 {
+        self.ram_beside(0, block)
+    }
+
+    /// [`Layout::ram_wanted`] beside `held` bytes of experts in VRAM.
+    fn ram_beside(&self, held: u64, block: u64) -> u64 {
         let all = self.expert_bytes + self.mtp.map_or(0, |(_, bytes)| bytes);
-        let held = self.vram_held(placement, vram);
         let want = (all + (all >> 4)).saturating_sub(held);
         // Those are bytes of slots in VRAM; a slot in RAM rounds each matrix up to blocks of the
         // file and adds one ([`ram_matrix_bytes`]), which for small experts is several times the
@@ -1621,6 +1634,10 @@ mod tests {
         assert!(want >= floor, "{} MiB, floor {} MiB", want / MIB, floor / MIB);
         // The margin of the experts held whole: a sixteenth of them less a sixty-fourth.
         assert!(want >= all * 3 / 64 - MIB, "{} MiB", want / MIB);
+        // A tier that keeps a copy of every expert, those VRAM holds too, wants them all with
+        // their margin (#248).
+        let every = layout.ram_every(block);
+        assert!(every >= all + (all >> 4) && every > want + all / 2, "{} MiB", every / MIB);
 
         // Room for less than each share: the slots hold what the rooms hold.
         let vram = layout.slot_vram(&placement, &[4 * GIB, 3 * GIB]);
@@ -1743,6 +1760,8 @@ mod tests {
         assert!(slot > bytes, "{slot} for {bytes}");
         let want = layout.ram_wanted(&placement, &none, block);
         assert!(want >= experts * slot, "{want} for {experts} slots of {slot}");
+        // A tier that keeps a copy of every expert wants as much whatever VRAM holds (#248).
+        assert_eq!(layout.ram_every(block), want);
 
         // A slot of staging is as large as a RAM slot, larger than the slot in VRAM that staging
         // was once counted in (with a tier of the two rounds the store needs counted in those).

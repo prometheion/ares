@@ -482,12 +482,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             device: self.head_device(),
         });
         let map = expert_map(&self.gguf, c, layout.per_layer, mtp_experts.as_ref())?;
-        // The tier is planned for all it can ever hold, what the limit
-        // leaves and the experts without a slot in VRAM can use, and
-        // starts with what it may hold now. Staging is sized for the
-        // tier as it starts.
+        // The tier is planned for all it can ever hold, what the limit leaves and a copy of
+        // every expert can use, those VRAM holds too: a loan of VRAM to a pass sends some of
+        // them out of VRAM, and they come back from RAM rather than from the drive (#248). It
+        // starts with what it may hold now. Staging is sized for the tier as it starts.
         let block = reader_block(&reader);
-        let reach = ram.obtainable_experts().min(layout.ram_wanted(&self.placement, &vram, block));
+        let reach = ram.obtainable_experts().min(layout.ram_every(block));
         ram.want_experts(reach, 0);
         let ram_start = ram.experts_allowance().min(reach);
         let mut config = open::store_config(

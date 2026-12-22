@@ -3258,6 +3258,60 @@ fn a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes() {
     }
 }
 
+/// At a RAM limit with room for every expert, what a pass's loan sends out of VRAM stays in RAM
+/// (#248): a later prompt reads from the drive only what no tier held after the first, and no
+/// tier loses an expert. The tier was planned for the experts without a slot in VRAM at the load,
+/// and every pass's loan dropped some of them.
+#[test]
+fn a_ram_tier_with_room_for_every_expert_keeps_what_a_loan_sends_out_of_vram() {
+    if !enabled() {
+        return;
+    }
+    let warm_up = prompt(400, 9);
+    let prompt = prompt(400, 5);
+    // Experts of no float type: the tier holds those of a float type whatever VRAM holds.
+    let path = gguf_path_of(1, GgmlType::Q4_K, GgmlType::Q8_0);
+    for placement in placements() {
+        // VRAM for about 60 % of the experts: 8 MiB of slots on one card, 4 MiB on each of two.
+        let slot_bytes = if placement == Placement::One { 8 << 20 } else { 4 << 20 };
+        let (runtime, model) =
+            start_serving(&path, placement, 16, 512, 32, Serve::Measured, Some(slot_bytes));
+        let _ = ask(&runtime, 1, &warm_up, 4);
+        let first = model.expert_stats().expect("the parts are open");
+        model.take_store_stats();
+        let _ = ask(&runtime, 2, &prompt, 4);
+        let read = model.take_store_stats().expect("the parts are open");
+        let after = model.expert_stats().expect("the parts are open");
+        runtime.shutdown();
+        let reads = read.demand_reads + read.guess_reads + read.transit_reads;
+        eprintln!(
+            "EVERY {placement:?}: after the first prompt {} in VRAM, {} in RAM, {} outside of {}; \
+             the second read {reads} from the file, then {} in VRAM, {} in RAM, {} outside",
+            first.vram_experts,
+            first.ram_experts,
+            first.outside_experts,
+            first.total_experts,
+            after.vram_experts,
+            after.ram_experts,
+            after.outside_experts,
+        );
+        assert!(first.vram_experts < first.total_experts, "{placement:?}: VRAM holds every expert");
+        // What the second prompt's loan sent out of VRAM stayed in RAM: the prompt read only
+        // what no tier held, and no tier lost an expert.
+        assert!(
+            reads <= first.outside_experts,
+            "{placement:?}: {reads} reads, {} experts outside",
+            first.outside_experts
+        );
+        assert!(
+            after.outside_experts <= first.outside_experts,
+            "{placement:?}: {} experts outside after the second prompt, {} before",
+            after.outside_experts,
+            first.outside_experts
+        );
+    }
+}
+
 /// [`start_at`] whose prompts read alone run layer by layer in steps of up to `pass_rows`
 /// rows (0: in steps of the own scratch), in micro-batches of `own` rows.
 fn start_passing(
