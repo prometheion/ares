@@ -38,17 +38,14 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - several agents at once, the first part of #451: prompts are read faster while other replies are written. Replies keep their speed beside a prompt today, where llama.cpp and Strata nearly stop them, but over a whole run Ares gets only 15 to 20 % more done;
   - #161 and #245 for agent runs: a turn asked again resumes at its prompt's end (8 times slower than Strata today), and an idle conversation does not slow every later request;
   - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today; in work);
-  - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt);
-  - #247: DFlash that pays with experts in RAM.
+  - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD and Intel testers):
   - #486: many-row expert kernels, so that mixtures read long prompts in wide steps (97 tokens a second on an RX 9070 XT today; in work);
-  - attention for wide windows (2 to 6.5 times CUDA's time);
   - #256: Intel's subgroup width;
   - several cards and `--vram`.
 - **Hardware:**
   - #207: integrated GPUs with unified memory;
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
-- **Drafting:** #22 DFlash on a split by layers.
 - **Long contexts:** #344 YaRN, for a request longer than the model was trained for (#475, in review).
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
 - **The release** (#314): the workflow is built and a dry run passed (#478). It is started by hand from main once the points above are done, and brings tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
@@ -69,11 +66,12 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Speed:**
   - mixtures and two cards: #196, #338, #339, #342, #366, #414, #415, #425, #172, #211;
   - steps: #354, #341;
+  - DFlash: #247 with experts in RAM, #22 on a split by layers;
   - drafting: #456, #57, #205, #359, #358;
   - LoRA: #45;
   - dense Qwen4: #355, #365;
   - CPU and GPU classes: #26 (Turing runs; its speed), #340, #435, #444;
-  - Vulkan: #367.
+  - Vulkan: #367, and attention for wide windows (#42; 2 to 6.5 times CUDA's time).
 - **New models made simple**, before the next one is added:
   - the server asks one table of architectures instead of comparing names;
   - the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
