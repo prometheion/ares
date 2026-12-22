@@ -23,8 +23,11 @@ use crate::qwen3vl::error::{Error, Result};
 /// writes it (`muse_glimmer_grid_size`). In cells of [`Config::align`] pixels, the image's
 /// sides (scaled down by the square root of the excess when they cover more than `max_rows`
 /// cells) are rounded down and up, and of the four sizes that fit, the one whose ratio of
-/// height to width is closest to the image's is taken, the larger one on a tie. When none fits,
-/// both sides are rounded to the nearest cell, at least one. An image becomes one row per cell.
+/// height to width is closest to the image's is taken, the larger one on a tie. When none fits
+/// (a side is under one cell), both sides are rounded to the nearest cell, at least one, and the
+/// longer side is cut to the limit: llama.cpp keeps the rounded size, which for a thin strip is
+/// more rows than the limit, and the tower's scratch holds `max_rows` rows. An image becomes one
+/// row per cell, never more than `max_rows`.
 pub fn target_size(
     config: &Config,
     max_rows: usize,
@@ -67,8 +70,20 @@ pub fn target_size(
     }
     let (h, w) = match best {
         Some((h, w, _)) => (h, w),
-        None => ((nph.round() as i64).max(1) as usize, (npw.round() as i64).max(1) as usize),
+        None => {
+            let h = (nph.round() as i64).max(1) as usize;
+            let w = (npw.round() as i64).max(1) as usize;
+            match h >= w {
+                true => ((max_rows / w).clamp(1, h), w),
+                false => (h, (max_rows / h).clamp(1, w)),
+            }
+        }
     };
+    if h * w > max_rows {
+        return Err(image(&format!(
+            "becomes {w} x {h} cells, more than the {max_rows} rows an image may take"
+        )));
+    }
     Ok((w * config.align(), h * config.align()))
 }
 

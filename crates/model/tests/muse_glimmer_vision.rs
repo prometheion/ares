@@ -131,13 +131,39 @@ fn the_size_rule_gives_the_sizes_of_llama_cpp() {
     assert_eq!(size(1, 1, 8), (28, 28));
     assert_eq!(size(5000, 20, 1024), (5012, 28));
     assert_eq!(size(448, 336, 1024), (448, 336));
-    // No size of whole cells fits 64 cells: rounded, at least one cell a side.
+    // Scaled to 64 cells: 38.6 x 1.66, of which 38 x 1 is the closest.
     assert_eq!(size(300, 7000, 64), (28, 1064));
     assert!(target_size(&c, 1024, 0, 10).is_err());
     for (w, h) in [(640, 480), (4000, 3000), (123, 4567), (3333, 17)] {
         let (tw, th) = size(w, h, 1024);
         assert!(tw % 28 == 0 && th % 28 == 0);
-        assert!((tw / 28) * (th / 28) <= 1024 || (tw / 28).min(th / 28) == 1, "{w} x {h}");
+        assert!((tw / 28) * (th / 28) <= 1024, "{w} x {h}");
+    }
+}
+
+/// A strip thinner than one cell once scaled fits no size of whole cells. llama.cpp rounds both
+/// sides, which at a small limit is more rows than the limit (16384 x 56 at 256 becomes 274
+/// rows there); here the long side is cut to the limit, so that the tower's scratch holds it.
+#[test]
+fn a_thin_strip_keeps_to_the_limit_of_rows() {
+    let c = real();
+    let size = |w, h, max| target_size(&c, max, w, h).unwrap();
+    assert_eq!(size(16384, 56, 256), (256 * 28, 28));
+    assert_eq!(size(56, 16384, 256), (28, 256 * 28));
+    assert_eq!(size(16384, 28, 256), (256 * 28, 28));
+    assert_eq!(size(16384, 1, 8), (8 * 28, 28));
+    assert_eq!(size(300, 20, 8), (8 * 28, 28));
+    // A strip of 112 cells at 64, and one that fits as it is.
+    assert_eq!(size(16384, 84, 64), (64 * 28, 28));
+    assert_eq!(size(16384, 1, 1024), (586 * 28, 28));
+    for max in [8, 64, 256, 585, 1024, 4096] {
+        for short in [1, 14, 27, 28, 56, 84, 336] {
+            for (w, h) in [(16384, short), (short, 16384), (9999, short)] {
+                let (tw, th) = size(w, h, max);
+                let rows = (tw / 28) * (th / 28);
+                assert!(rows >= 1 && rows <= max, "{w} x {h} at {max}: {rows} rows");
+            }
+        }
     }
 }
 

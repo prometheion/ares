@@ -155,8 +155,11 @@ by name. The graph is llama.cpp's `mtmd` for this projector (`models/muse-glimme
 `muse_glimmer_grid_size` writes it, in `f64`: in cells of 28 pixels (two patches of 14 a side),
 the sides are scaled down by the square root of the excess when they cover more than the most
 rows, rounded down and up, and of the four sizes that fit the one whose ratio of height to width
-is closest to the image's is taken, the larger on a tie (none fits: both rounded, at least one
-cell). The most is `--image-max-tokens`, 1024 by default as llama.cpp's for this projector
+is closest to the image's is taken, the larger on a tie. When none fits (a side is under one
+cell), both are rounded, at least one cell, and the longer is cut to the most rows: llama.cpp
+keeps the rounded size, which for a thin strip at a small limit is more rows than the limit
+(16384 x 56 pixels at 256 is 274 rows there, 256 here), and the tower's scratch holds the most
+rows. The most is `--image-max-tokens`, 1024 by default as llama.cpp's for this projector
 (`set_default_max_tokens`; it takes 4096); there is no least. The image is stretched to that
 size with Pillow's Lanczos filter (`qwen3vl::resize` with `Resample::Lanczos`, the same 22-bit
 fixed point as the bicubic one) and normalised with mean and std 0.5.
@@ -205,7 +208,7 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
 ### Checked
 
 - `muse_glimmer_vision` (host): the configuration and its refusals by name, the size rule
-  against llama.cpp's formula, the window order, the positions at half cells, the layout of the
+  against llama.cpp's formula and thin strips cut to the limit, the window order, the positions at half cells, the layout of the
   real file's units (none larger than a block; the scratch about 209 MiB at 1024 rows) and
   `mm.0`'s column order.
 - `muse_glimmer_vision_real` against llama.cpp's CPU (`llama-mtmd-debug` at 50283ac0, `-fa off`,
