@@ -44,8 +44,13 @@ fn every_entry_is_a_pinned_file() {
         }
         assert_eq!(model.source.repository.split('/').next(), Some("unsloth"), "the issue's rule");
         assert!(model.licence.link.starts_with("https://huggingface.co/"), "{}", model.name);
-        assert_eq!(model.family.len(), 3);
-        assert!(model.family.iter().all(|norm| hex(norm.sha256, 64)));
+        // Muse Glimmer's UD-Q4_K_XL is made of other weights than its other quants.
+        let sets = if model.name == "muse-glimmer" { 2 } else { 1 };
+        assert_eq!(model.family.len(), sets, "{}", model.name);
+        for set in model.family {
+            assert_eq!(set.len(), 3);
+            assert!(set.iter().all(|norm| hex(norm.sha256, 64)));
+        }
         assert_eq!(table::named(&model.name.to_uppercase()), Some(model));
     }
     assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b, muse-glimmer");
@@ -245,6 +250,13 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
     let sha = |data: &[u8]| -> &'static str {
         Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>().leak()
     };
+    let set = |last: &[u8], first: &[u8]| -> &'static [Norm] {
+        vec![
+            Norm { tensor: "output_norm.weight", sha256: sha(last) },
+            Norm { tensor: "blk.0.attn_norm.weight", sha256: sha(first) },
+        ]
+        .leak()
+    };
     let source = Source { repository: "someone/Model-GGUF", revision: "0" };
     let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "", older: &[] } };
     let mut model = Named {
@@ -260,8 +272,8 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         dflash: Some(single()),
         tables: &[],
         family: vec![
-            Norm { tensor: "output_norm.weight", sha256: sha(b"the last norm") },
-            Norm { tensor: "blk.0.attn_norm.weight", sha256: sha(b"the first norm") },
+            set(b"the last norm", b"the first norm"),
+            set(b"the last norm retrained", b"the first norm retrained"),
         ]
         .leak(),
         shape: "",
@@ -280,6 +292,12 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
     assert!(!is(&model, "qwen35", trained), "a finetune that trained them");
     assert!(!is(&model, "qwen35", vec![last].leak()), "one of them is not there");
     assert_eq!(table::family("qwen35", &|_| Some(b"a norm".as_slice())), None);
+    // Quants made of another version of the weights have norms of their own, all of one set.
+    let retrained: (&str, &[u8]) = ("blk.0.attn_norm.weight", b"the first norm retrained");
+    let other: Tensors =
+        vec![("output_norm.weight", b"the last norm retrained" as &[u8]), retrained].leak();
+    assert!(is(&model, "qwen35", other), "the second set");
+    assert!(!is(&model, "qwen35", vec![last, retrained].leak()), "one norm of each set");
     // A model the table has no norms of is no file's.
     model.family = &[];
     assert!(!is(&model, "qwen35", whole));

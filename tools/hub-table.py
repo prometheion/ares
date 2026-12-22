@@ -39,7 +39,8 @@ MODELS = [
             "144eb06583b4fb0b6e54bc814b16a206a240f4d2",
             "Qwen3.8-27B-DFlash2-Q8_0.gguf",
         ),
-        # The tensors of the family's fingerprint, and the quant they are read from.
+        # The tensors of the family's fingerprint, read from every quant, and the quant whose
+        # older MTP blocks are read.
         "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ssm_a"],
         "family_quant": "UD-Q4_K_S",
     },
@@ -340,14 +341,20 @@ def model(entry, keep, written):
         lines.append(f"{quant} {runs(kinds.get(name, '-') for name, _ in shape)}")
     written[f"data/{entry['name']}.types"] = "\n".join(lines) + "\n"
 
+    # The norms of every quant: one set where all are made of the same weights, more where the
+    # repository has quants of another version of them (Muse Glimmer's UD-Q4_K_XL).
     family = []
-    for name in entry["family"]:
-        for path, found in parts_of[entry["family_quant"]]:
-            sha = norm(url(path), found, name)
-            if sha is not None:
-                family.append((name, sha))
-    if len(family) != len(entry["family"]):
-        raise SystemExit(f"{entry['name']}: not every tensor of the family was found")
+    for quant in order:
+        found_norms = []
+        for name in entry["family"]:
+            for path, found in parts_of[quant]:
+                sha = norm(url(path), found, name)
+                if sha is not None:
+                    found_norms.append((name, sha))
+        if len(found_norms) != len(entry["family"]):
+            raise SystemExit(f"{entry['name']}: not every tensor of the family was found in {quant}")
+        if found_norms not in family:
+            family.append(found_norms)
 
     has_mtp = entry.get("mtp") is not None
     if not has_mtp and entry["mtp_by_default"]:
@@ -448,15 +455,22 @@ def model(entry, keep, written):
                    f"\n            }},")
         out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
                    + ",\n        }),")
-    for field, norms in (("family", family), ("older_mtp", older)):
-        if not norms:
-            out.append(f"        {field}: &[],")
-            continue
-        out.append(f"        {field}: &[")
+    def norm_lines(norms, pad):
         for name, sha in norms:
-            out.append(f"            Norm {{\n                tensor: \"{name}\",\n"
-                       f"                sha256: \"{sha}\",\n            }},")
+            out.append(f"{pad}Norm {{\n{pad}    tensor: \"{name}\",\n{pad}    sha256: \"{sha}\",\n{pad}}},")
+
+    out.append("        family: &[")
+    for norms in family:
+        out.append("            &[")
+        norm_lines(norms, " " * 16)
+        out.append("            ],")
+    out.append("        ],")
+    if older:
+        out.append("        older_mtp: &[")
+        norm_lines(older, " " * 12)
         out.append("        ],")
+    else:
+        out.append("        older_mtp: &[],")
     out.append(f"        shape: include_str!(\"../../data/{entry['name']}.shape\"),")
     out.append(f"        types: include_str!(\"../../data/{entry['name']}.types\"),")
     out.append("    },")

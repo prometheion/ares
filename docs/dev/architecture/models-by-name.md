@@ -49,8 +49,11 @@ moved; `--check` compares.
 - `/resolve/<revision>/<path>` answers with a 302 whose `x-linked-etag` is the sha256,
   `x-linked-size` the size and `x-repo-commit` the revision; the target is a signed URL on a host
   of `hf.co`, which takes ranges.
-- A model's F32 norms are bit for bit the same in every quant, whoever made it; a finetune that
-  trained them differs. Their sha256 (`Named::family`) tell which model a file is of.
+- A model's F32 norms are bit for bit the same in every quant made of the same weights, whoever
+  made it; a finetune that trained them differs. Their sha256 (`Named::family`) tell which model a
+  file is of. A repository may have quants of two versions of the weights: Muse Glimmer's
+  UD-Q4_K_XL is made of others than its other quants, so its family has two sets of norms.
+  `tools/hub-table.py` reads the norms of every quant.
 
 ## The client
 
