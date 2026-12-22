@@ -544,14 +544,61 @@ picked, not to the build):
 D1 is a gain of 0 to 5 % on the 27B and within the spread on Glimmer; D4 is 1 to 5 % on the 27B and 5
 to 11 % on Glimmer.
 
-The kernels of one pass at the full window (nsys, 81 and 16 passes, 400 tokens after the prompt of
-3 900): the old `ares_dflash_attend` took 3.15 ms of the 27B's pass and 0.52 ms of Glimmer's; the
-split kernels take 0.41 and 0.15 ms (`ares_dflash_attend_part` and `_merge`). Glimmer's old kernel
-was 5 times faster than the plan had it (3.5 ms): the plan's figure was not a full window of the
-Glimmer. The 27B with the prompt of 3 900 tokens: 75.1, 77.3, 74.9, 75.3 tokens a second before D2
-and 83.7, 79.2 after (the other requests of this kind did not finish: see below); Glimmer 225.0,
-227.5, 229.5, 228.9, 220.2, 226.8, 226.9 before and 230.2, 230.3, 227.8, 227.2, 222.9 after, which is
-1 %. With short context the split changes nothing (the table above).
+**D2 at the full window.** A prompt whose reply retells the text is no test of it: with `long`
+(3 900 tokens, "explain the text above section by section") Muse Glimmer drafts from the earlier text
+and the DFlash drafter ran 16 passes in 400 tokens (103 us a launch of the old attend kernel, 220 to
+230 tokens a second, the same on D4 and D2). The prompt `long2` (the same text, then "set the text
+above aside, write a long new story") makes the drafter draft, and its ring window of 2 048 cells is
+full. Muse Glimmer, 400 tokens after 3 825 tokens of prompt, the builds D4 (A) and D2 (B) in turn,
+six pairs in two exclusive holds (load 1 to 3):
+
+| Muse Glimmer, tokens a second | 1 | 2 | 3 | 4 | 5 | 6 | mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| D4 | 50.0 | 53.8 | 51.7 | 49.7 | 51.6 | 50.3 | 51.2 |
+| D2 | 59.7 | 52.5 | 55.7 | 55.1 | 55.0 | 54.6 | 55.4 |
+
+D2 is 8 % faster here and above its D4 in 5 of the 6 pairs. A reply is not the same in two runs (the
+hashes of a run on one build differ too), so the counts of drafted and accepted tokens differ between
+sessions (556 to 797 drafted, 159 to 215 accepted) and a pair spreads by 3 to 6 tokens a second: the
+kernel trace is the exact part. nsys, the same request: the old `ares_dflash_attend` takes 3.215 ms
+of each pass (5 launches of 643 us, 147 passes), the split takes `ares_dflash_attend_part` 0.622 plus
+`ares_dflash_attend_merge` 0.019 ms (190 passes): 2.57 ms off a pass. The build with the fixes of the
+review (the same kernels) measured 57.7 tokens a second once.
+
+The 27B has the same ring and 32 heads. Its old kernel took 3.149 ms of a pass over 81 passes (the
+prompt `long`) and 3.335 ms over 114 (`mid2`: the first 10 000 characters of the text, 2 664 tokens,
+then the request for a new story), the split 0.409 (0.397 + 0.012) and 0.429 (0.416 + 0.013): 2.74
+and 2.91 ms off a pass. The 27B cannot run a long prompt with a new reply to its end (the failure
+below, on main too): of the 22 sessions with `long2` or `mid2` on the builds D4, D2 and the fixed head
+one finished (D4, `mid2`, 66.6 tokens a second), so there is no A B of tokens a second for the 27B at
+the full window, only the traces, which cover the passes that ran before the failure. The requests
+with the retelling prompt `long` ran: 75.1, 77.3, 74.9, 75.3 tokens a second on D4 and 83.7, 79.2 on
+D2. With short context the split changes nothing (the table above).
+
+**What it costs in VRAM** (the ledger lines of the load log, one sequence slot, `--parallel 1`):
+
+| Drafter's ledger | base | D1 | D4 | D2 |
+| --- | ---: | ---: | ---: | ---: |
+| Muse Glimmer: weights | 1.74 GiB | 1.74 GiB | 1.74 GiB | 1.74 GiB |
+| Muse Glimmer: scratch | 140.6 MiB | 140.7 MiB | 140.7 MiB | 143.1 MiB |
+| 27B: weights | 1.05 GiB | 1.05 GiB | 1.05 GiB | 1.05 GiB |
+| 27B: scratch | 103.7 MiB | 103.8 MiB | 103.8 MiB | 104.9 MiB |
+
+D1 adds 0.1 MiB of scratch a slot (the chunks' candidates, 8 bytes each, 16 a chunk of 2 048
+columns of a row). D4 adds nothing: the device layout takes the file's bytes with the rows rounded up
+to 16, and every matrix of both drafters has a multiple of 16 rows. D2 adds the partial results of
+the chunks, 528 bytes a query and chunk (`max_slots x heads x block x chunks x 528`: 2.4 MiB a slot on
+Glimmer, 32 x 16 x 9, and 1.1 MiB on the 27B, 32 x 8 x 9), so 9.6 MiB for the four slots of
+production's `--parallel 4` on Glimmer. Outside the ledger, at load only: the probe matrix of a table the
+drafter measures for a type the model has none of (16 to 96 MiB, freed on return: for both drafters
+the model's load had measured every type, the log says "no kernel table of its own"), and the file
+form of a matrix that lies too near the end of the arena to use its tail while it is rearranged: none
+on Glimmer (its two selector tables, 103 MB each, come last) and one on the 27B's drafter, by the sizes
+of its tensors the last Q6_K matrix (`ffn_down`, 70 MiB), which is freed once it is placed. The load
+line of the drafter ("DFlash drafter: 40 matrices in the device layout, 6 shapes ...; 258 ms" on
+Glimmer's RTX 4070, 51 matrices, 10 shapes, 288 ms on the 27B's) says what its load measured; the
+engine's start took the same with D1 and with D4 (the log's "started in": Glimmer 6.5 and 6.4 s, the
+27B 8.1 and 8.1 s).
 
 The first-load measurement of the form of the drafter (an empty `--models-dir`; the right drafts of
 three of the drafter as it is, with the Q2 form beside it, ± 0.05): the 27B 2.08 (Q2 2.08) on main,
@@ -560,9 +607,11 @@ three of the drafter as it is, with the Q2 form beside it, ± 0.05): the 27B 2.0
 the drafter test's bounds are in [the architecture notes](../architecture/speculation.md).
 
 **A failure on main, found on the way.** On main `e2268083` the 27B with the DFlash drafter ends a
-request of a 3 900-token prompt with drafts in an engine error in about 4 runs of 10, with every
-build of this branch alike: `row N: the sampler reported status 0x3 (a logit that is not finite)`
-or `CUDA_ERROR_ILLEGAL_ADDRESS`, and the model is taken down. Without drafts the request runs; the
-short prompts (74 tokens) run with drafts. The replies of one prompt with drafts also differ from
-run to run in their token hash (the same on the base build). It is not in the drafter's pass: the
-base build fails as often as the builds of this branch.
+request of a long prompt with drafts in an engine error: `row N: the sampler reported status 0x3 (a
+logit that is not finite)` or `CUDA_ERROR_ILLEGAL_ADDRESS`, and the model is taken down. With the
+retelling prompt `long` (3 900 tokens) about 4 runs of 10 fail, on every build of this branch alike; with
+a new reply (`long2`, 3 825 tokens, and `mid2`, 2 664 tokens) 6 of 6 requests fail on main's build and
+21 of 22 on the builds of this branch (D4, D2 and the fixed head; a few seconds after the prompt).
+Without drafts the request runs; the short prompts (74 tokens) run with drafts. The replies of one
+prompt with drafts also differ from run to run in their token hash (the same on the base build). It is
+not in the drafter's pass: the base build fails as often as the builds of this branch.

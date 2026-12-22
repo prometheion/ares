@@ -552,9 +552,16 @@ window's place.
 where their type has one (the file's bytes, rows rounded up to 16) and as the kept file stores
 them otherwise; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
 sequence slot); the scratch (the pass of every slot at once, the head's logits for 7 rows per slot and the
-candidates of the top's chunks, 8 bytes each, 16 per chunk of 2048 columns of a row, the fusion of the
-widest step). The plan counts all of it; a start that cannot fit is refused by the
-ledger with what holds the device.
+candidates of the top's chunks, 8 bytes each, 16 per chunk of 2048 columns of a row, the attention's
+partial results, 528 bytes a query and chunk of 256 cells: 2.4 MiB a slot on Muse Glimmer and 1.1 MiB on the
+27B drafter, the fusion of the widest step). The plan counts all of it; a start that cannot fit is refused by the
+ledger with what holds the device. The load measures for the drafter's own matrices what the
+model's load has not (the kernels of a type that has no table yet, the few-row launches of each
+shape; 258 ms for Muse Glimmer's 6 shapes and 288 ms for the 27B drafter's 10 on the RTX 4070,
+and 16 to 96 MiB of the device's memory for the probe matrix of a table, freed at once) and says so
+in the log: "device N: DFlash drafter: 40 matrices in the device layout, 6 shapes ...". The file form of a matrix that is being rearranged takes the arena's
+tail; one that lies too near the end gets a buffer of the file form's size (70 MiB for the 27B
+drafter's last Q6_K matrix) until it is placed.
 
 **Several sequences at once.** A step's rows of every sequence go into their rings in one inject
 (each row at its slot), and a step that only drafts takes every window that asks for the drafter's
@@ -631,7 +638,8 @@ input to 2e-3, and after five layers the hidden states to 0.2 %. The K-quant mat
 drafters are in the device layout, whose weights are f16 with the scale and minimum of a group
 rounded to f16 first, so a product is 1e-3 from the reference's (the f16 activations are
 rounded the same): queries, keys and values within 1e-3, attention within 2e-3 (27B and Muse
-Glimmer) and 3.3e-3 (the 35B's, whose softmax is sharper), the hidden states after five layers
+Glimmer) and 3.3e-3 (the 35B's, whose softmax is sharper; the test's bound for a drafter in the
+device layout is 4e-3 for attention alone, the other bounds are the old ones), the hidden states after five layers
 0.4 % (27B), 0.5 % (Muse Glimmer) and 1.1 % (35B); the 8-bit activations of the decode kernels
 they replace left 1.4 %, 3.1 % and 1.7 %, because rounding to 8 bits is the coarser one. Every
 draft of a pass is the reference's, and 15 to 16 of the 16 candidates per position are shared.
