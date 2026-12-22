@@ -41,13 +41,12 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt);
   - #247: DFlash that pays with experts in RAM.
 - **Vulkan** (#42, with the AMD and Intel testers):
-  - many-row expert kernels for mixture prompts;
+  - #486: many-row expert kernels, so that mixtures read long prompts in wide steps (97 tokens a second on an RX 9070 XT today; in work);
   - attention for wide windows (2 to 6.5 times CUDA's time);
   - #256: Intel's subgroup width;
   - several cards and `--vram`.
 - **Hardware:**
   - #207: integrated GPUs with unified memory;
-  - #345 and #438: waiting for a check on an AMD card;
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafting:** #22 DFlash on a split by layers.
 - **Long contexts:** #344 YaRN, for a request longer than the model was trained for (#475, in review).
