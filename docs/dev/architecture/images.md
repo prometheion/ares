@@ -226,9 +226,12 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   with CUDA and 3.15e-2 with Vulkan, where the reference with the device's f16 operands is 2.95e-2
   from it (allowed: three times that and 1e-3), and Vulkan's rows are 9.97e-3 from CUDA's; after
   the first two blocks the residual is within 5.2e-4. Made-up projectors (112 x 112, 280 x 168,
-  476 x 84 pixels): 6.3e-4 to 7.0e-4, allowed 2.9e-3 to 3.1e-3. The 289 rows took 159 ms on the
-  4070 and 315 ms on the 3060 with CUDA, 1.13 s and 1.17 s with Vulkan (the test's runs, not a
-  measurement).
+  476 x 84 pixels): 6.3e-4 to 7.0e-4, allowed 2.9e-3 to 3.1e-3. A second pass of the 289 rows
+  (the first on a tower also prepares what its kernels need on first use, up to 1.0 s on
+  Vulkan) took 142 ms on the 4070 and 312 ms on the 3060 with CUDA, 153 and 338 ms with Vulkan
+  (1.08 times CUDA's on both), with the weights in VRAM; with them in RAM, uploaded for every
+  image, 145 and 511 ms with CUDA, 218 and 840 ms with Vulkan (2026-12-22, one run each, load 2
+  to 13).
 - `real_images` (ares-server): the UD-IQ2_XXS model with the Q4_K_M projector, its weights in
   RAM (267 MiB of VRAM, 1.55 GiB page-locked), on the 4070 with CUDA and with Vulkan, names the
   red circle and the blue square of the picture in English and in German. Vulkan's answers part
@@ -237,6 +240,17 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   load, 2.3 and 2.5 times as fast as the tiles on 2001 patches of 16 heads. The weights in VRAM
   (1.75 GiB) do not fit one card of 12 GiB beside the 30B: the load says that the devices hold
   no context then.
+- The load and its memory (the server, the UD-IQ2_XXS model on the 4070, `--context 8192`,
+  2026-12-22, load 2 to 3, A B A B): the load took 6.2 and 4.6 s without the projector, 8.0 and
+  7.3 s with the Q4_K_M one in RAM (about 2.3 s more: its weights are read twice and 1.55 GiB is
+  written to page-locked RAM); on Vulkan 8.4 s without and 7.8 s with (one run each). The unload
+  took 0.2 to 0.4 s with and without. In the RAM home the tower holds 267 MiB of VRAM at 1024 rows
+  (its two slots and the scratch) and 525 MiB at 4096. In the VRAM home the Q4_K_M tower takes
+  1.75 GiB.
+- A thin strip at a small limit (`--image-max-tokens 256`, the server on the 4070 with CUDA): a
+  16384 x 56 and a 56 x 16384 image become 256 rows each (the prompt 405 tokens, against 158 with
+  a 64 x 64 image of 9 rows) and are answered; before the fix the first became 274 rows, its pass
+  failed and the model was taken down.
 
 ## Images in a prompt
 
