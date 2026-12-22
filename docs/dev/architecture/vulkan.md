@@ -145,8 +145,12 @@ handles): the host holds, in this order, a lock for the device and a lock for th
 | NVIDIA, with two queues | one lock for the device across both, a driver bug llama.cpp works around (a rule by vendor; relax it only after a measurement) |
 
 Opening a device makes both queues (the copy queue with a family of its own, or as the second
-queue of the compute family) and takes one empty submission on the copy queue, so a driver that
-lists a queue it cannot run is found at open, by name. Where the two queues are in different
+queue of the compute family) and takes one empty submission on the copy queue, which must finish
+in 5 seconds. A driver that lists a queue it cannot run is found at open, by name: the device is
+opened again without the copy queue, as main opens it, `Device::copy_queue_failure` says why, and
+the load logs a warning (a queue that never answers leaves its first device unused and unfreed, as
+dropping it would wait for the queue). `ARES_TEST_VULKAN_COPIES=none` opens the devices without
+the copy queue at once. Where the two queues are in different
 families, every buffer of the crate (and the probe of its memory types, the staging memory of the
 synchronous copies) is made `SHARING_MODE_CONCURRENT` over both: for a buffer that costs nothing
 and needs no hand-over of ownership between the queues. Opening a device costs about 128 KiB of
@@ -160,16 +164,21 @@ the flag is a constant there.
 **Which queue the copies run on (#439).** Having a copy queue does not make it worth using: on
 some cards and drivers the copy engine runs beside the kernels and an upload hides behind them, on
 others the queues share hardware and a second queue only adds a hand-over. The load decides, once
-for each device (`Device::choose_copy_queue`, in `copies.rs`; the server calls it in the open
-closure of `hold_vulkan_devices`, next to the other measurements, with the size of one expert's
-upload as the piece). It times, as host wall time and each the fastest of three runs after one to
-warm up: a 64 MiB upload from page-locked memory on a stream of each queue (**u**), a loop of
+for each device (`Device::choose_copy_queue`, in `copies.rs`). Only a mixture needs the choice, as
+its expert store is the one pipeline that opens a stream for copies, so only the load of a mixture
+makes it: the server calls it for the devices the model uses, once they are settled and before the
+model's memory is placed, with the size of one expert in the file as the piece, and a dense model
+pays nothing for it (the measurement takes 100 ms on a fast bus and 500 ms on a slow one). It times,
+as host wall time and each the fastest of three runs after one to warm up: a 64 MiB upload from page-locked memory on a stream of each queue (**u**), a loop of
 `add_f32` over 64 MiB buffers sized to take about as long as that upload (**k**), the loop on the
 compute queue with the upload on the copy queue at once (**together**), and a handoff, an upload
 of a piece, an event, then a small kernel that waits on it, against the same on one compute
 stream. The copies go on the copy queue iff the device has one, **(k + u) - together** is at least
-**half of the shorter of k and u** (the overlap hides a real share, so noise cannot turn it on), and
-the handoff is no slower there than on the compute queue beyond the spread of its own repeats.
+**half of the shorter of k and u** (the overlap hides a real share, so noise cannot turn it on), the
+handoff is no slower there than on the compute queue beyond the noise of the figure (a tenth of the
+compute queue's handoff, or the spread of either's repeats if that is more: the two are separate
+measurements, and a margin of the repeats alone flipped the 4070's choice from load to load), and
+the copy queue's family writes timestamps (the mixture prices an upload with them).
 Nothing is keyed to a vendor or a card (`rule` is a pure function of the figures, with host tests).
 The measurement holds 64 MiB of page-locked memory and 192 MiB of video memory while it runs, and
 the log says how long it took:
@@ -182,7 +191,12 @@ The other lines say `copies stay on the compute queue:` and which condition fail
 device has no copy queue. Pipelines open their copy streams with `Stream::copies` (in `ares-gpu`,
 `Stream::for_copies`, which is `new` on CUDA): on the queue chosen, and on the compute queue where
 none was chosen. `ARES_TEST_VULKAN_COPIES=compute|transfer` sets the queue without timing (the
-log says so), for the A/B and for a tester's card. The measurements, and what a tester with an AMD
+log says so), for the A/B and for a tester's card.
+
+A synchronous `DeviceBuffer::write` or `read` runs on the compute queue, whose barriers do not
+cover the copy queue, so its chunks wait for the last submission of every stream on the copy queue
+(`Device::copy_queue_work`): it comes after what the copy queue was given, as it comes after what
+the compute queue was given. Work that is only recorded in a stream is not covered; flush it. The measurements, and what a tester with an AMD
 card runs: [vulkan-transfer-queue.md](../experiments/vulkan-transfer-queue.md).
 
 ### Subgroup width
@@ -788,10 +802,12 @@ session run on Vulkan devices with the kernels above.
   on the CPU and its sums sent). The part's stream then waits for the store's upload and reply
   streams (`Slots::hand_over`) and the experts are enqueued (`Flow::enqueue_layer`), so the one
   poll finds every pick in a slot or claimed. The CPU's share works as on CUDA.
-- **The store's uploads on the copy queue (#439).** The store's upload stream and its stream of
-  copies down are streams for copies (`Stream::for_copies`): on the device's copy queue where the
-  load found that overlap pays (`Device::choose_copy_queue`), so an upload runs beside the kernels
-  of the step, and on the compute queue otherwise. The order between the queues is the store's own
+- **The store's uploads on the copy queue (#439).** The store's upload stream is a stream for
+  copies (`Stream::for_copies`): on the device's copy queue where the load found that overlap pays
+  (`Device::choose_copy_queue`), so an upload runs beside the kernels of the step, and on the
+  compute queue otherwise. Its stream of copies down stays on the compute queue: it also moves
+  experts inside the device (adopting a transit slot, the scratch's moves), which the copy queue
+  does 3.5 to 6.6 times slower, and the load times uploads only. The order between the queues is the store's own
   already, because it was written for CUDA's concurrent streams: the experts of a layer wait for
   the layer's uploads, entries and replies by an event (`Slots::hand_over`), the first expert
   kernel of a step waits for the removals of the step before (`Slots::fence`), and a slot is
