@@ -127,7 +127,7 @@ fn silu(x: f64) -> f64 {
 
 /// The fused read's two pipelines are made at their first use, not when the kernels load: no
 /// step takes them on Vulkan, and the driver took 35.7 to 165 s to compile `q4_read_down` at a
-/// first start (#345). The kernels that load make seven pipelines, eight with the selection.
+/// first start (#345). The kernels that load make eight pipelines, nine with the selection.
 #[test]
 fn loading_the_kernels_does_not_make_the_fused_reads_pipelines() {
     let Some(gpus) = gpus() else { return };
@@ -136,7 +136,7 @@ fn loading_the_kernels_does_not_make_the_fused_reads_pipelines() {
         let _q4 = Q4Kernels::load(&gpu.device).unwrap();
         let (after, _) = gpu.device.pipelines_made();
         let made = after - before;
-        assert!((7..=8).contains(&made), "{}: {made} pipelines made", gpu.device.info().name);
+        assert!((8..=9).contains(&made), "{}: {made} pipelines made", gpu.device.info().name);
     }
 }
 
