@@ -40,6 +40,6 @@ the release's notes.
 
 ### Other
 
-- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479)
+- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - CI builds every kernel and shader on a machine that is not the author's (#3)
