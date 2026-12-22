@@ -4,6 +4,25 @@
 use super::*;
 
 impl Conductor {
+    /// Gives every sequence of the step that is back what the model's expert counts grew by
+    /// over the step, from `before` (read before it, or before its drafters' step): the step's
+    /// experts serve all of its rows, so each of its requests counts them all (#310). Read
+    /// around the step, not from the step before: what runs between steps (a warm-up, a
+    /// measurement of prices, the tiers' fill, which drops what the store counted) is no
+    /// request's. Before the commit, which ends the requests whose last step this was.
+    pub(super) fn count_experts(&mut self, before: Option<ares_api::ExpertCounts>) {
+        let (Some(before), Some(now)) = (before, self.model.expert_counts()) else { return };
+        let step = now.since(&before);
+        for (i, part) in self.parts.iter().enumerate() {
+            if self.parts[..i].iter().any(|p| p.slot == part.slot) {
+                continue;
+            }
+            if let Some(a) = self.slots[part.slot as usize].as_mut() {
+                *a.experts.get_or_insert_default() += step;
+            }
+        }
+    }
+
     /// Accepts or rejects what the devices brought back, sequence by
     /// sequence. The picks of a sequence in `faulted` are passed over: its
     /// request ends after the commit ([`Conductor::end_faulted`]).

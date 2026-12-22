@@ -1434,6 +1434,15 @@ async fn tokenize_without_a_name_loads_nothing_on_every_form() {
 
 // --- holding a model while another loads ---------------------------------------
 
+/// `future`'s output, or a failure that names `what` when it takes longer than
+/// any wait here should: a wait that does not end fails the test instead of
+/// hanging the run.
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} took longer than 20 s"))
+}
+
 /// Every question answered with its first option, as a deciding engine would.
 fn first_option(request: &ares_api::DecisionRequest) -> ares_api::DecisionOutcome {
     let answers = request
@@ -1456,20 +1465,19 @@ fn first_option(request: &ares_api::DecisionRequest) -> ares_api::DecisionOutcom
 async fn a_wait_for_a_load_that_needs_the_room_of_a_held_model_ends() {
     let ini = "[a]\nmodel = /a.gguf\ncontext = 8\n[b]\nmodel = /b.gguf\ncontext = 8\n";
     let w = world(ini, &[10]);
-    let a = w.models.acquire("a").await.unwrap();
-    let held = [&a];
-    let waited = tokio::time::timeout(Duration::from_secs(20), w.models.acquire_beside("b", &held));
-    assert!(waited.await.expect("the wait ends").unwrap().is_none());
+    let a = within("a", w.models.acquire("a")).await.unwrap();
+    let waited = within("the wait for b", w.models.acquire_beside("b", &[&a])).await;
+    assert!(waited.unwrap().is_none());
     // The wait is given up: a serves again, and b loads once a is let go.
-    assert_eq!(w.models.acquire("a").await.unwrap().id(), "a");
+    assert_eq!(within("a again", w.models.acquire("a")).await.unwrap().id(), "a");
     drop(a);
-    assert_eq!(w.models.acquire("b").await.unwrap().id(), "b");
+    assert_eq!(within("b", w.models.acquire("b")).await.unwrap().id(), "b");
     assert_eq!(w.machine.log(), ["load a", "unload a", "load b"]);
 
     // Room for both: the lease of the second, beside the first.
     let w = world(ini, &[20]);
-    let a = w.models.acquire("a").await.unwrap();
-    let b = w.models.acquire_beside("b", &[&a]).await.unwrap().expect("both fit");
+    let a = within("a", w.models.acquire("a")).await.unwrap();
+    let b = within("b", w.models.acquire_beside("b", &[&a])).await.unwrap().expect("both fit");
     assert_eq!((a.id(), b.id()), ("a", "b"));
     // A name resolves without a load.
     let w = world(THREE, &[10, 10]);
@@ -1499,9 +1507,7 @@ async fn a_decision_batch_over_models_that_do_not_fit_together_runs_them_one_at_
         *w.machine.deciding.lock().unwrap() = true;
         let app = router_over(w.models.clone(), Config::default());
         let answer = async { json(post(&app, "/v1/systemone", &body).await).await };
-        let (status, value) = tokio::time::timeout(Duration::from_secs(20), answer)
-            .await
-            .expect("the batch is answered");
+        let (status, value) = within("the batch", answer).await;
         assert_eq!(status, 200, "{value}");
         let results = value["results"].as_array().unwrap();
         assert_eq!(results.len(), 3, "{value}");
@@ -1549,13 +1555,67 @@ async fn a_decision_batch_that_names_one_model_twice_holds_it_once() {
     w.until_logged("load a").await;
     w.models.ask_unload("a").unwrap();
     weights.open();
-    let (status, value) = tokio::time::timeout(Duration::from_secs(20), batch)
-        .await
-        .expect("the batch is answered")
-        .unwrap();
+    let (status, value) = within("the batch", batch).await.unwrap();
     assert_eq!(status, 200, "{value}");
     assert_eq!(value["results"].as_array().unwrap().len(), 2, "{value}");
     // The unload asked for comes once the batch is done.
     w.until("a", "unloaded").await;
     assert_eq!(w.machine.log(), ["load a", "unload a"]);
+}
+
+/// A held model that is to give way to another client's load ends the wait
+/// too: while it has not gone, no other busy model gives way, and the load the
+/// caller waits for finds no room behind it. Once the caller lets it go, the
+/// other client's load comes first.
+#[tokio::test]
+async fn a_wait_ends_when_a_held_model_is_to_give_way_to_another_load() {
+    let ini = "[a]\nmodel = /a.gguf\ncontext = 8\n[b]\nmodel = /b.gguf\ncontext = 8\n\
+               [c]\nmodel = /c.gguf\ncontext = 8\n[x]\nmodel = /x.gguf\ncontext = 8\n";
+    let w = world(ini, &[16]);
+    // a was used before c: of the two busy models, a gives way.
+    let a = within("a", w.models.acquire("a")).await.unwrap();
+    w.clock.advance(1);
+    let c = within("c", w.models.acquire("c")).await.unwrap();
+    let other = w.request("x");
+    eventually("x to wait for room", || {
+        w.status("x").1.is_some_and(|why| why.starts_with("waiting for room"))
+    })
+    .await;
+    let waited = within("the wait for b", w.models.acquire_beside("b", &[&a])).await;
+    assert!(waited.unwrap().is_none());
+    drop(a);
+    assert_eq!(within("x", other).await.unwrap().unwrap().id(), "x");
+    drop(c);
+    assert_eq!(w.machine.log(), ["load a", "load c", "unload a", "load x"]);
+}
+
+/// A batch that runs one model at a time takes last a model that is to give
+/// way to a load another client waits for: taken first, it would be unloaded
+/// for that load and loaded again for the batch, and the batch's next model
+/// would unload it once more.
+#[tokio::test]
+async fn a_decision_batch_one_model_at_a_time_takes_a_model_that_gives_way_last() {
+    let ini = "[a]\nmodel = /a.gguf\ncontext = 8\n[b]\nmodel = /b.gguf\ncontext = 8\n";
+    let w = world(ini, &[10]);
+    *w.machine.deciding.lock().unwrap() = true;
+    let app = router_over(w.models.clone(), Config::default());
+    let question = serde_json::json!({"q": {"type": "noul"}});
+    let body = serde_json::json!({"requests": [
+        {"model": "a", "questions": question},
+        {"model": "b", "questions": question},
+    ]})
+    .to_string();
+    let weights = w.machine.latch("a");
+    let batch = tokio::spawn(async move { json(post(&app, "/v1/systemone", &body).await).await });
+    w.until_logged("load a").await;
+    // Another client asks for b while a loads: a is to give way to it.
+    let models = w.models.clone();
+    let other = tokio::spawn(async move { models.acquire("b").await.map(|b| b.id().to_owned()) });
+    eventually("b to be in line", || w.is("b", "loading")).await;
+    weights.open();
+    let (status, value) = within("the batch", batch).await.unwrap();
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["results"].as_array().unwrap().len(), 2, "{value}");
+    assert_eq!(within("the other client", other).await.unwrap().unwrap(), "b");
+    assert_eq!(w.machine.log(), ["load a", "unload a", "load b", "unload b", "load a"]);
 }
