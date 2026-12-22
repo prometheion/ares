@@ -69,7 +69,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, PrefixMatch, Priority, Sequence};
-use ares_store::{Aligned, Fingerprint, Kind, Located, PageStore, Part};
+use ares_store::{Aligned, Begun, Fingerprint, Kind, Located, PageStore, Part, Pending};
 
 use self::day::WrittenDay;
 use super::ram::{Entry, Item};
@@ -296,20 +296,50 @@ impl Shared {
         loop {
             attempt += 1;
             // The store is locked to reserve the record's place and to make
-            // it known, not while its bytes are written.
-            let mut store = self.store();
-            let begun = store.begin(kind, hash, parent, depth, &lens);
-            drop(store);
-            let written = begun.and_then(|begun| {
+            // it known, not while its bytes are written, a segment is made or
+            // a file goes: the step loop looks into the store all the time
+            // (#482).
+            let written = self.begin(kind, hash, parent, depth, &lens).and_then(|begun| {
                 let Some(mut pending) = begun else { return Ok(0) };
                 pending.write(&io)?;
                 Ok(self.store().commit(pending).unwrap_or(0))
             });
+            self.chores();
             match written {
                 Err(error) if attempt == 1 && self.recover(&error) => {}
                 other => return other,
             }
         }
+    }
+
+    /// The place of a record, `None` when the store has it: in a segment made
+    /// for it when none has room.
+    fn begin(
+        &self,
+        kind: Kind,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+        lens: &[u32],
+    ) -> ares_store::Result<Option<Pending>> {
+        loop {
+            let begun = self.store().begin(kind, hash, parent, depth, lens)?;
+            match begun {
+                Begun::Stored => return Ok(None),
+                Begun::Record(pending) => return Ok(Some(pending)),
+                Begun::Segment(new) => {
+                    let made = new.make()?;
+                    self.store().add_segment(made);
+                }
+            }
+        }
+    }
+
+    /// Carries out what the store decided about its files, with the store
+    /// unlocked.
+    fn chores(&self) {
+        let chores = self.store().chores();
+        chores.run();
     }
 
     /// Whether something was done about `error` that makes another try worth
@@ -318,7 +348,9 @@ impl Shared {
         let ares_store::Error::Io { source, .. } = error else { return false };
         match source.raw_os_error() {
             Some(libc::ENOSPC) | Some(libc::EDQUOT) => {
-                self.store().make_room(self.config.segment_bytes) > 0
+                let freed = self.store().make_room(self.config.segment_bytes);
+                self.chores();
+                freed > 0
             }
             Some(libc::ENOENT) => self.reopen(),
             _ => false,
@@ -329,7 +361,8 @@ impl Shared {
     fn reopen(&self) -> bool {
         match PageStore::open(&self.root, self.fingerprint, self.config) {
             Ok(fresh) => {
-                *self.store() = fresh;
+                let old = std::mem::replace(&mut *self.store(), fresh);
+                drop(old);
                 true
             }
             Err(_) => false,
@@ -340,9 +373,8 @@ impl Shared {
     /// directory has vanished since is opened anew: what it wrote since then
     /// is lost, and what it writes from now on is not.
     fn sync(&self) {
-        let mut store = self.store();
-        let flush = store.flush();
-        drop(store);
+        self.chores();
+        let flush = self.store().flush();
         let _ = flush.sync();
         if !self.root.join(self.fingerprint.hex()).exists() {
             self.reopen();
