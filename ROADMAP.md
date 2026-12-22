@@ -49,7 +49,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #345 and #438: waiting for a check on an AMD card;
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafting:** #22 DFlash on a split by layers.
-- **Measurements for the README** (#314): the same setups for every engine (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), one request and four, prompts, decode and memory.
+- **Measurements for the README** (#314): the same setups for every engine (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
 - **The release** (#314), made by hand through a workflow from main and marked as the latest: tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
 ## 3. After the first release
