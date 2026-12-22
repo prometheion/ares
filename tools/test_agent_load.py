@@ -84,6 +84,8 @@ class FakeServer:
                 self.wfile.write(b"data: [DONE]\n\n")
 
         self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # A client that goes away in the middle is what one of the tests does.
+        self.http.handle_error = lambda *_: None
         self.url = f"http://127.0.0.1:{self.http.server_port}"
 
     def __enter__(self):
@@ -198,7 +200,7 @@ class Failures(unittest.TestCase):
         summary = raw["summary"]
         self.assertEqual(len(summary["failed"]), 1)
         # Its agent stops, the others go on.
-        self.assertEqual(summary["turns_finished"] + 1 + summary["not_sent"], 9)
+        self.assertEqual(summary["turns_finished"] + 1 + summary["not_finished"], 9)
         self.assertGreaterEqual(summary["turns_finished"], 6)
 
     def test_a_refused_request(self):
@@ -218,7 +220,22 @@ class Failures(unittest.TestCase):
             code, out, raw = run(server)
         self.assertEqual(code, 1)
         self.assertIn("0 of 9", out)
-        self.assertEqual(raw["summary"]["not_sent"], 6)
+        self.assertEqual(raw["summary"]["not_finished"], 6)
+
+    def test_a_run_that_is_stopped_reports_what_it_has(self):
+        # The first agent's first reply is whole; the second reply never ends.
+        with FakeServer(lambda number, _: 10**6 if number == 2 else None) as server:
+            process = subprocess.Popen([sys.executable, os.path.join(HERE, "agent-load.py"), "--url", server.url,
+                                        "--agents", "1", "--turns", "3", "--reply-tokens", "5", "--tool-seconds", "0"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            while len(server.bodies) < 2 and process.poll() is None:
+                time.sleep(0.01)
+            process.terminate()
+            out, _ = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1, out)
+        self.assertIn("STOPPED before the end", out)
+        self.assertIn("1 of 3", out)
+        self.assertIn("2 were not finished", out)
 
     def test_no_server(self):
         with FakeServer() as server:

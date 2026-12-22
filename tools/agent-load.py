@@ -26,7 +26,8 @@ With `--pid` (the server's) it also samples the RAM of the server's process tree
 shared pages, which is where page-locked buffers are counted, and swap. Pages of mapped files are
 given beside it and not added: the kernel can drop them, unless the server has locked them.
 
-It exits with 1 if a request failed. An agent whose request failed stops there.
+It exits with 1 if a request failed. An agent whose request failed stops there. Stopped by Ctrl-C or
+SIGTERM, it still reports the replies it has, and exits with 1.
 
     tools/agent-load.py --url http://127.0.0.1:19850 --warm --pid 1234 --json run.json
 """
@@ -39,6 +40,7 @@ import json
 import os
 import pathlib
 import random
+import signal
 import statistics
 import subprocess
 import sys
@@ -407,7 +409,7 @@ def summarize(records, turns_planned):
         "turns_planned": turns_planned,
         "turns_finished": len(good),
         "failed": [{k: r[k] for k in ("agent", "turn", "error")} for r in records if "error" in r],
-        "not_sent": turns_planned - len(records),
+        "not_finished": turns_planned - len(records),
         "other_length": [{k: r[k] for k in ("agent", "turn", "asked", "written", "finish")}
                          for r in good if r["written"] != r["asked"]],
         "replies_with_thinking": sum(1 for r in good if r["thinking"]),
@@ -488,8 +490,8 @@ def table(summary, memory):
                   for r in other[:8]]
         if len(other) > 8:
             lines.append(f"  and {len(other) - 8} more")
-    if summary["failed"]:
-        lines.append(f"FAILED: {len(summary['failed'])} requests failed and {summary['not_sent']} were never sent. "
+    if summary["failed"] or summary["not_finished"]:
+        lines.append(f"FAILED: {len(summary['failed'])} requests failed and {summary['not_finished']} were not finished or never sent. "
                      "The numbers above are of the others and compare with nothing.")
         lines += [f"  agent {r['agent']} turn {r['turn']}: {r['error']}" for r in summary["failed"]]
     return "\n".join(lines)
@@ -563,14 +565,19 @@ def main(argv=None):
     threads = [threading.Thread(target=run_agent, daemon=True,
                                 args=(server, args, system, agent, work_of, begun, records))
                for agent, work_of in enumerate(agents)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    except KeyboardInterrupt:
+        print("STOPPED before the end: what follows is of the replies that were whole by then.")
     used = memory.stop()
     load.append(load_average())
 
-    records.sort(key=lambda r: (r["agent"], r["turn"]))
+    # A copy: after a stop the agents' threads still run until the process ends.
+    records = sorted(records, key=lambda r: (r["agent"], r["turn"]))
     summary = summarize(records, args.agents * args.turns)
     print(table(summary, used))
     print(f"{'load average, before and after':<33}{load[0][0]} and {load[1][0]}")
@@ -579,7 +586,7 @@ def main(argv=None):
         args.json.write_text(json.dumps({
             "setup": setup | {"model": server.model, "tag": tag, "work": work, "load_average": load},
             "summary": summary, "memory": used, "requests": records}, ensure_ascii=False, indent=1))
-    return 1 if summary["failed"] or summary["not_sent"] else 0
+    return 1 if summary["failed"] or summary["not_finished"] else 0
 
 
 if __name__ == "__main__":
