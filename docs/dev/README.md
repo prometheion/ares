@@ -13,6 +13,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`experiments/`](experiments/) | Measurement logs and A/B results by topic, each dated | no |
 | [`studies/`](studies/) | Studies of other engines and of the model architectures, each dated | no |
 | [`history.md`](history.md) | What was done, by date | appended |
+| [`releases.md`](releases.md) | How a release is made: the workflow, the binary, what to do when it fails | yes |
 | [`turing-profiling.md`](turing-profiling.md) | For someone with a Turing card: the build, the tests to run first, profiling, what to send back | yes |
 
 ## Architecture

@@ -32,6 +32,10 @@
 //!   a test build that runs the Turing paths on a newer card against the
 //!   reference. Unset or `0` builds each class with its own paths.
 //!
+//! A build needs a driver of the toolkit's major CUDA version or newer, and of 13 at least
+//! (`ares_cuda::DRIVER_NEEDED`): machine code of toolkit 13.x runs on every 13.x driver. A driver
+//! that is older is named when the crate loads it (`ares_cuda::Error::DriverTooOld`).
+//!
 //! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
 //! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
 //! it is built for no GPU class, so it refuses every CUDA device by name
@@ -53,6 +57,10 @@ const DEFAULT: &[u32] = &[75, 86, 89, 120];
 /// capability is not one of the built classes exactly, so 8.7 (Jetson Orin),
 /// which could run 8.6 code, is refused too.
 const TESTED: &[u32] = &[86, 89, 120];
+
+/// The major CUDA version of the driver API the crate binds (`src/sys.rs` follows `cuda.h` of
+/// CUDA 13): a driver must implement at least this, also in a build without kernels.
+const API_MAJOR: u32 = 13;
 
 /// The lowest compute capability the kernels compile for: Turing, whose paths stand in
 /// for what the kernels use of Ampere (`cp.async`, the `mma` shapes m16n8k16 and
@@ -118,6 +126,13 @@ fn main() {
              the kernels, a test build"
         );
     }
+
+    // Machine code of toolkit X.Y runs on a driver of any X.Z (CUDA's minor version
+    // compatibility; there is no PTX to compile at run time), so the driver needs the
+    // toolkit's major version and the API's.
+    let toolkit = toolkit_major(&nvcc);
+    fs::write(out_dir.join("driver_needed.rs"), format!("{}\n", toolkit.max(API_MAJOR)))
+        .expect("write driver_needed.rs");
 
     let archs = classes(&nvcc);
     // The classes the crate runs, for `ares_cuda::BUILT_CLASSES`.
@@ -233,6 +248,8 @@ fn without_kernels(out_dir: &Path) {
         println!("cargo:rerun-if-changed={path}");
     }
     fs::write(out_dir.join("classes.rs"), "&[]\n").expect("write classes.rs");
+    fs::write(out_dir.join("driver_needed.rs"), format!("{API_MAJOR}\n"))
+        .expect("write driver_needed.rs");
     for (_, fatbin) in MODULES {
         fs::write(out_dir.join(fatbin), []).expect("write an empty module");
     }
@@ -254,6 +271,21 @@ fn find_nvcc() -> Option<PathBuf> {
     candidates.push(PathBuf::from("/opt/cuda/bin/nvcc"));
     candidates.push(PathBuf::from("/usr/local/cuda/bin/nvcc"));
     candidates.into_iter().find(|path| path.is_file())
+}
+
+/// The major version of the toolkit `nvcc --version` names (`Cuda compilation tools, release
+/// 13.5, V13.5.79` -> 13).
+fn toolkit_major(nvcc: &Path) -> u32 {
+    let output = Command::new(nvcc)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_once("release ")
+        .and_then(|(_, rest)| rest.split(['.', ',']).next()?.trim().parse().ok())
+        .unwrap_or_else(|| {
+            panic!("{} --version names no release ('release X.Y'):\n{text}", nvcc.display())
+        })
 }
 
 /// The compute capabilities `nvcc --list-gpu-arch` reports (`compute_86` -> 86).
