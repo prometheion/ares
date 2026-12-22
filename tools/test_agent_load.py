@@ -253,6 +253,7 @@ class Numbers(unittest.TestCase):
         self.assertAlmostEqual(summary["first_token_median"], 1.5)
         self.assertAlmostEqual(summary["first_token_worst"], 2.0)
         self.assertAlmostEqual(summary["longest_gap"]["seconds"], 2.0)
+        self.assertAlmostEqual(summary["seconds_of_both"], 2.0)
 
     def test_spans(self):
         self.assertEqual(agent_load.union([(3, 5), (0, 1), (4, 6), (1, 2)]), [[0, 2], [3, 6]])

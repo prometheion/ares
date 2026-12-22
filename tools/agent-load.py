@@ -421,6 +421,9 @@ def summarize(records, turns_planned):
     gap = max(gaps, default=(0.0, 0, 0))
     told = [r for r in good if r["cached"] is not None]
     beside, alone = reply_speeds(records)
+    # No request reads and writes at once, so where the two unions meet they are of two requests.
+    written = union((r["text"][0][0], r["text"][-1][0]) for r in good)
+    both = sum(overlap(start, end, written) for start, end in union(map(reading, records)))
     summary.update({
         "seconds": seconds,
         "turns_a_minute": len(good) * 60 / seconds,
@@ -431,6 +434,7 @@ def summarize(records, turns_planned):
         "cached_tokens": sum(r["cached"] for r in told) if len(told) == len(good) else None,
         "first_token_median": statistics.median(first),
         "first_token_worst": max(first),
+        "seconds_of_both": both,
         "reply_beside_reading": {"seconds": beside[0], "tokens": beside[1]},
         "reply_without_reading": {"seconds": alone[0], "tokens": alone[1]},
         "longest_gap": {"seconds": gap[0], "agent": gap[1], "turn": gap[2]},
@@ -457,6 +461,7 @@ def table(summary, memory):
             ("of them from the cache", "the server does not tell" if cached is None
              else f"{cached} ({100 * cached / max(1, summary['prompt_tokens']):.1f} %)"),
             ("time to first token", f"median {summary['first_token_median']:.2f} s, worst {summary['first_token_worst']:.2f} s"),
+            ("a prompt read beside a reply", f"{summary['seconds_of_both']:.1f} s of the run"),
             ("one reply, another prompt read", speed(summary["reply_beside_reading"])),
             ("one reply, no other prompt read", speed(summary["reply_without_reading"])),
             ("longest gap in a stream", "{seconds:.2f} s (agent {agent}, turn {turn})".format(**summary["longest_gap"])),
