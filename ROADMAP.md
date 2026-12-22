@@ -60,6 +60,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - drafting and determinism: #356, #82;
   - the prompt cache: #29, #364, and #483: a long conversation kept in RAM takes the experts' room, so a resumed prompt of 1M tokens is slower than a cold one;
   - server bounds: #398, #401, #402;
+  - tests that fail for their own reasons: #487, #488;
   - inputs: #407, #249 and #471 (NVFP4 files with a scale for each matrix).
 - **Features:** #360, #27, #209, #282, #328, #310, #312.
 - **Speed:**
