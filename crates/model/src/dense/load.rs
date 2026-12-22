@@ -529,11 +529,12 @@ fn lay_out<'g, B: Gpu>(
         arena.lora_bound.into_iter().map(|(adapter, name)| (adapter as u32, name)).collect();
     let Arena { items, len, .. } = arena;
     let lora_adapters = opts.lora.as_ref().map_or(0, |l| l.len());
+    let layouts = LayoutReport { decode_rows: model.decode_rows, ..chooser.finish() };
     Ok(Laid {
         items,
         len,
         tables,
-        layouts: chooser.finish(),
+        layouts,
         streams,
         lora_groups,
         lora_embed,

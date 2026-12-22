@@ -6,10 +6,12 @@
 //! is measured, capped or not, and the faster path runs; there is no option for
 //! another (issue #54).
 
+use ares_core::units::Bytes;
 use ares_cuda::{
     ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
 };
 use ares_gpu::{LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels};
+use ares_model::dense::LayoutReport;
 use ares_model::dflash::LayoutLoad;
 
 use super::join;
@@ -197,6 +199,39 @@ fn rows_taking(other: [bool; 4]) -> String {
         .map(|(rows, _)| rows.to_string())
         .collect();
     if rows.is_empty() { "none".to_owned() } else { rows.join(", ") }
+}
+
+/// The log's line of how the weights of one device were laid out, without its number: how many
+/// matrices took the file's layout and how many the device layout, and what the choice was made
+/// by: the rows of a decode step the products were timed at (a model that verifies drafts times
+/// the rows of its window, a load without drafts one row, so the same file can place matrices
+/// otherwise) and of a prompt group, and what the weight products of a decode step add up to as
+/// chosen and with every matrix in the file's layout. Where nothing was probed (the layouts were
+/// fixed, or the products are exact) the line says so.
+pub(crate) fn layouts_line(layouts: &LayoutReport) -> String {
+    let [file, device] = layouts.matrices;
+    let [file_bytes, device_bytes] = layouts.bytes;
+    let counts = format!(
+        "{file} matrices in the file's layout ({}), {device} in the device layout ({}, {} of \
+         it padding)",
+        Bytes(file_bytes),
+        Bytes(device_bytes),
+        Bytes(layouts.padding)
+    );
+    if layouts.probes.is_empty() {
+        return format!("weight layouts: {counts}; none probed (the layouts are fixed)");
+    }
+    let window = if layouts.decode_rows > 1 { ", the rows of the drafter's window" } else { "" };
+    let rows = |n: u32| if n == 1 { "1 row".to_owned() } else { format!("{n} rows") };
+    let [file_ms, chosen_ms] = layouts.decode_ms;
+    format!(
+        "weight layouts: {counts}, chosen by timing both at {} of a decode step{window} and {} of \
+         a prompt group in {} shapes; the weight products of a decode step take {chosen_ms:.2} ms \
+         as chosen, {file_ms:.2} ms with every matrix in the file's layout",
+        rows(layouts.decode_rows),
+        rows(layouts.prompt_rows),
+        layouts.probes.len(),
+    )
 }
 
 /// The log's line of what the DFlash drafter's load measured for its matrices in the device
@@ -430,6 +465,47 @@ mod tests {
              were measured or kept from the model's; no kernel table of its own (the model's \
              measured every type it has); 63 ms"
         );
+    }
+
+    /// The load log says which layouts the weights got and at which rows the choice was timed,
+    /// so that a load with a drafter (the rows of its window) can be told from one without.
+    #[test]
+    fn the_layouts_of_the_weights_are_told_with_the_rows_they_were_timed_at() {
+        use ares_model::dense::LayoutProbe;
+        let probe = LayoutProbe {
+            ty: GgmlType::IQ4_XS,
+            n_out: 5120,
+            n_in: 5120,
+            decode_rows: 8,
+            prompt_rows: 128,
+            file_ms: [0.2, 1.0],
+            device_ms: [0.19, 0.9],
+            matrices: [3, 5],
+        };
+        let window = LayoutReport {
+            probes: vec![probe, probe],
+            decode_rows: 8,
+            prompt_rows: 128,
+            matrices: [52, 410],
+            bytes: [3 << 30, 10 << 30],
+            padding: 1 << 20,
+            decode_ms: [30.25, 29.5],
+            ..LayoutReport::default()
+        };
+        assert_eq!(
+            layouts_line(&window),
+            "weight layouts: 52 matrices in the file's layout (3.00 GiB), 410 in the device \
+             layout (10.00 GiB, 1.0 MiB of it padding), chosen by timing both at 8 rows of a \
+             decode step, the rows of the drafter's window and 128 rows of a prompt group in 2 \
+             shapes; the weight products of a decode step take 29.50 ms as chosen, 30.25 ms with \
+             every matrix in the file's layout"
+        );
+        let one = LayoutReport { decode_rows: 1, ..window.clone() };
+        let line = layouts_line(&one);
+        assert!(line.contains("at 1 row of a decode step and 128 rows"), "{line}");
+        assert!(!line.contains("window"), "{line}");
+        let fixed = LayoutReport { probes: Vec::new(), ..window };
+        assert!(layouts_line(&fixed).ends_with("none probed (the layouts are fixed)"));
     }
 
     /// The check of the cooperative matrices against the host, passed and failed.

@@ -302,7 +302,12 @@ window for a model with them (at most the 8 rows of one launch of the few-row ke
 layout's, the window's steps take the device layout. A load with a drafter therefore places some
 matrices otherwise than a load without one, and the two compute different bits within the limits
 of the reference (the text with drafts is not the text without them under the measured choice,
-`the_text_with_drafts_and_fast_products`).
+`the_text_with_drafts_and_fast_products`). The load log of every device says what the choice was
+made by and what it did: "weight layouts: 52 matrices in the file's layout (3.00 GiB), 410 in the
+device layout (10.00 GiB, 1.0 MiB of it padding), chosen by timing both at 8 rows of a decode step,
+the rows of the drafter's window and 128 rows of a prompt group in 25 shapes; the weight products
+of a decode step take 29.50 ms as chosen, 30.25 ms with every matrix in the file's layout" (the
+rows are 1 without a drafter; `layouts_line`).
 
 The choice varies a little between loads (probes within 2 % go either way). The 2- and 3-bit
 i-quants have no device layout and stay in the file's.

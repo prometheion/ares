@@ -801,6 +801,14 @@ fn the_layouts_are_probed_at_the_rows_of_the_window() {
             probed.iter().all(|n| *n == decode),
             "window {window_rows}: probed at {probed:?} rows, not {decode}"
         );
+        // What the load log tells (`layouts_line`): the rows of the model's probes, and every
+        // matrix counted in one layout or the other.
+        assert_eq!(report.decode_rows, decode, "window {window_rows}: the report's decode rows");
+        assert!(report.prompt_rows > 0, "window {window_rows}: the report's prompt rows");
+        assert!(
+            report.matrices[0] + report.matrices[1] > 0,
+            "window {window_rows}: no matrix was counted"
+        );
         // The choice that follows reads the prompt as the reference does.
         let mut agree = 0usize;
         for (chunk, tokens) in ids.chunks(8).enumerate() {
