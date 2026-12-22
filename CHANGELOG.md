@@ -34,6 +34,7 @@ the release's notes.
 - Missed experts read in RAM by the card where the load measures it faster (#243)
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
+- Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#0)
 
 ### Bug fixes
 

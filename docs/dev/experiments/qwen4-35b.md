@@ -2454,6 +2454,36 @@ prompt 4 % slower in the undisturbed pair (1686 against 1757 tokens/s). Two roun
 disturbed run do not settle a cost of that size; it is the number to weigh against the
 repeatable reply.
 
+**The cost again, at depth.** Two more A B A B under the exclusive lock, main `7ab10598` (A)
+against the branch at `aeaaeeae` (B), the same model and flags at `--context 131072`, every
+expert in a slot, a fresh cache directory each run; per run the cold prompt of 3070 tokens
+twice and 128 greedy tokens in German, English and code, and in the second hold
+`tools/agent-replay.py` with its 50 turns (a side request every 10; the last prompt 75 300 to
+75 800 tokens). 18:20 to 18:24, load 9.3 falling to 4.1 as the builds stopped, and 19:58 to
+20:12, load 5.6 to 2.0:
+
+| hold, run | cold prompt, 2nd, tokens/s | decode de / en / code, tokens/s | replay: new prompt tokens, prompt time, tokens/s |
+| --- | --- | --- | --- |
+| 1, 1 A | 1720 | 87.0 / 98.0 / 100.5 | |
+| 1, 2 B | 1613 | 77.5 / 91.9 / 95.7 | |
+| 1, 3 A | 1659 | 78.5 / 91.6 / 95.4 | |
+| 1, 4 B | 1601 | 54.3 / 72.0 / 76.5 | |
+| 2, 1 A | 1701 | 85.2 / 97.3 / 100.3 | 76 377, 73.2 s, 1044 |
+| 2, 2 B | 1663 | 85.2 / 97.0 / 101.3 | 76 258, 68.3 s, 1117 |
+| 2, 3 A | 996 (disturbed from its first request) | 50.7 / 67.5 / 72.0 | 75 811, 71.4 s, 1061 |
+| 2, 4 B | 1702 | 85.4 / 97.9 / 101.5 | 76 190, 60.9 s, 1251 |
+
+Over the undisturbed runs of the three holds (five a side) the cold prompt, read in one pass,
+ran at 1713 tokens/s on main and 1653 on the branch: **3.5 % slower**. The replay's turns at a
+depth of up to 75 000 tokens showed no cost: the branch's two runs were faster than main's, by
+less than the spread of one side between its rounds (1117 and 1251 tokens/s), since at that
+depth attention takes more of a step and the greedy replies, which differ in their last bits
+between the two, make the prompts differ too. Decode is unchanged. A model that loads took 7.2
+to 8.2 s on the branch and 7.7 to 9.9 s on main (the first load of a hold, with cold caches,
+11.6 s); its device phase took 3.75 to 3.81 s against main's 3.56 and 3.61 s. The
+branch's start log named the reads: `device 0 15.3 us, device 1 31.4 us; device 0 mixes, the
+fastest by 16.1 us`.
+
 **What the sums take of VRAM.** 8 bytes a value, 16 KiB a row of the 35B. Each part keeps the
 sums of its widest step for good: 2, 4 and 8 MiB at steps of 128, 256 and 512 rows, which is
 all they take beside generation (steps of up to eight rows use none). A pass lends 16 KiB more a row from the
