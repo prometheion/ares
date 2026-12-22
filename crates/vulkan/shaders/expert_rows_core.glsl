@@ -1,6 +1,8 @@
 // The loop over K, the products and the epilogues of the many-row expert kernels; see
 // `expert_rows_head.glsl`. The loads and the products are those of `mm_f16_core.glsl` (on
-// cooperative matrices) and `mm_tile_core.glsl` (on tiles).
+// cooperative matrices) and `mm_tile_core.glsl` (on tiles: the register tiling of llama.cpp's
+// `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp`, MIT, commit
+// d92ea9bb126ab957849dd0c0f1f881a64de7dc86).
 
 const uint HIDDEN_BLOCK = 16;  // hidden values that share an exponent
 

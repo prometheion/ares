@@ -988,6 +988,11 @@ for a replay.
   squares are shared-memory trees.
 - The scores take an invocation per block with dot products in value order (CUDA spreads a block
   over a warp).
+- A step of more than eight rows scores them eight at a time (`q4_scores_rows.comp`): the rows of
+  one sequence read each key once, as CUDA's groups of four do. A row at a time, a prompt read its
+  keys once a row, and the scores were the largest kernel of a 16k prompt. A decode step keeps the
+  kernel of one row, so a row's scores do not depend on the rows beside it. Shapes of more than 4
+  heads or 128 values a key keep it too.
 - Any width a configuration gives, as on CUDA (#254: keys up to 256 values, up to 8192 query
   values a row): the scores stage a row's queries in shared memory up to 4 heads of 128 and read
   wider ones from the buffer, same values, same order.
@@ -1017,5 +1022,5 @@ the decoded matrix (within 1e-6 for types whose value is a sum) and within 1e-5 
 
 First versions, timed once against CUDA's
 ([vulkan-mixture-kernels.md](../experiments/vulkan-mixture-kernels.md); one run under load, a
-first picture). The block scores (an invocation per block) are the furthest behind and the first to
-rework.
+first picture). The block scores of a decode row (an invocation per block) are
+still the first version.
