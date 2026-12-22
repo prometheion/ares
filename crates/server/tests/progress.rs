@@ -152,6 +152,8 @@ async fn a_streamed_response_says_how_far_its_prompt_has_got_in_its_in_progress_
         "max_output_tokens": 6,
         "stream": true,
         "return_progress": true,
+        "instructions": "Answer briefly.",
+        "metadata": {"run": "7"},
     });
     let response = post(&app, "/v1/responses", &body.to_string()).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -165,6 +167,12 @@ async fn a_streamed_response_says_how_far_its_prompt_has_got_in_its_in_progress_
             let progress = event.get("prompt_progress")?;
             assert_eq!(event["type"], "response.in_progress", "{event}");
             assert_eq!(event["response"]["status"], "in_progress", "{event}");
+            // A report names the response and says nothing back of the request, which can be
+            // large: it comes once a step of the prompt (#400).
+            assert!(event["response"]["id"].as_str().is_some_and(|id| id.starts_with("resp_")));
+            for said_back in ["instructions", "tools", "metadata", "text", "output"] {
+                assert!(event["response"].get(said_back).is_none(), "{said_back}: {event}");
+            }
             Some(progress.clone())
         })
         .collect();
@@ -172,6 +180,15 @@ async fn a_streamed_response_says_how_far_its_prompt_has_got_in_its_in_progress_
     let first_delta = events.iter().position(|e| e["type"] == "response.output_text.delta");
     let last_progress = events.iter().rposition(|e| e.get("prompt_progress").is_some());
     assert!(last_progress < first_delta, "{events:?}");
+    // The response at the start and at the end (`response.incomplete` here, at the limit of
+    // tokens) says the request back whole.
+    let created = events.iter().find(|e| e["type"] == "response.created").expect("created");
+    let ended = events.last().expect("an end");
+    assert_eq!(ended["type"], "response.incomplete", "{ended}");
+    for event in [created, ended] {
+        assert_eq!(event["response"]["instructions"], "Answer briefly.", "{event}");
+        assert_eq!(event["response"]["metadata"], json!({"run": "7"}), "{event}");
+    }
 }
 
 #[tokio::test]

@@ -156,6 +156,9 @@ impl Model for Wrapped {
     fn expert_stats(&self) -> Option<ExpertStats> {
         self.inner.expert_stats()
     }
+    fn expert_counts(&self) -> Option<ares_api::ExpertCounts> {
+        self.inner.expert_counts()
+    }
     fn saves_inside_steps(&self) -> u32 {
         self.inner.saves_inside_steps()
     }

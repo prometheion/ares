@@ -695,8 +695,12 @@ bits, and each is fixed by the row alone:
    serves rows over a list of ranges (`qwen4exp`) and the MTP chain's links, whose results are
    proposals.
 3. **Entries** are the caller's: with `q7` to `q4`, rows past the position where a tile leaves the
-   newest cells read it converted, through the item's swapped entry for sparse rows as for
-   dense windows.
+   newest cells read it converted, through the item's swapped entry for sparse rows and the
+   nodes of a draft tree as for dense windows. An item reads entries of one kind, exact or
+   converted, and an entry's number is a slot of that kind's pool: the planner cuts a row's cells
+   by the kinds of the entries it reads, the swapped one included, and stops on an item that names
+   an entry of the other kind. Until 2026-12-22 the nodes of a tree were cut by the table's kind
+   and read the exact pool at a page's number (#469).
 
 **Wide windows.** A window of more than 48 vectors (9 rows of the 27B's 6 query heads per KV head,
 5 of Flash-Next's 12) is two items over the same pieces and decodes every cell twice; a server's

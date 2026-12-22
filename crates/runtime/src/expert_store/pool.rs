@@ -15,8 +15,9 @@
 //!   the layer's picks by the store's heat (seeded from the usage profile at the start, #282,
 //!   and following the model's own picks after). It lies in VRAM as far as the layer's slots
 //!   there hold it, and the rest in RAM, each counted in that tier's slots (a RAM slot with
-//!   the blocks of the file its read covers). The floors are served first: a model that is
-//!   used in turn with another keeps its hot set and finds it again when it is asked.
+//!   the blocks of the file its read covers and its share of the page its piece is rounded
+//!   to). The floors are served first: a model that is used in turn with another keeps its hot
+//!   set and finds it again when it is asked.
 //! - **The heat of a model** is the steps it ran, aged on one clock for all: every 32 steps of
 //!   any model all heat is multiplied by 0.9, as the store ages the heat of its experts
 //!   ([`StoreConfig::HEAT_DECAY`](super::StoreConfig::HEAT_DECAY)). Nothing ages while no
@@ -612,7 +613,8 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// heat): in VRAM as far as the slots of the layers' pools there hold it as planned, with
     /// all their memory (not the slots that have memory now: a squeeze by other programs or
     /// a load beside does not lower the floor), the rest in RAM, each in that tier's slots (a
-    /// RAM slot with the file's blocks its read covers); at most what the elastic part of
+    /// RAM slot by the bytes of the region it takes: the file's blocks its read covers and its
+    /// share of the page its piece is rounded to); at most what the elastic part of
     /// each tier can hold. A drafter's layers are not in it: their pool never gives memory
     /// back.
     pub fn hot_set_bytes(&self, ordinals: &[u32]) -> Vec<(Place, u64)> {
@@ -638,7 +640,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             // its part of it.
             let beyond = pool_hot.saturating_sub(pool.slots as usize);
             let in_ram = hot[l] as f64 * beyond as f64 / pool_hot as f64;
-            ram += (in_ram * self.ram.pools[self.ram.pool_of[l]].stride as f64) as u64;
+            ram += (in_ram * self.ram_slot_room(l) as f64) as u64;
         }
         for (p, pool) in self.vram.pools.iter().enumerate() {
             let in_vram = pools[p].min(pool.slots as usize);

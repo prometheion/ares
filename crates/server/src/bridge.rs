@@ -832,10 +832,19 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
         FinishReason::Length => "length",
         FinishReason::Cancelled => "cancelled",
     };
+    // The experts of the steps the request ran in, for a model that streams them: with other
+    // requests in a step, each counts all of its experts (#310).
+    let experts = usage.experts.as_deref();
     tracing::info!(
         event = "request_finished",
         request = %id,
         ended,
+        expert_picks = experts.map(|e| e.picks),
+        expert_hits = experts.map(|e| e.hits),
+        experts_from_ram = experts.map(|e| e.from_ram),
+        experts_from_disk = experts.map(|e| e.from_disk),
+        experts_on_their_way = experts.map(|e| e.on_their_way),
+        expert_wait_ms = experts.map(|e| e.wait_us as f64 / 1e3),
         prompt_tokens = usage.prompt_tokens,
         cached_tokens = usage.cached_prompt_tokens,
         replayed_tokens = usage.replayed_prompt_tokens,
