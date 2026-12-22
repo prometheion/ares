@@ -528,6 +528,9 @@ Issue #438.*
   device's queue families plus a load-time overlap check, not by GPU name. A/B uploads
   overlapped with generate on the local cards and the AMD tester.
 - **Gain and effort.** Medium gain on RDNA where llama.cpp defaults it; medium effort.
+- **Built (#439).** The copy queue, the submit locks and the load's choice are in Ares; see
+  [vulkan-transfer-queue.md](../experiments/vulkan-transfer-queue.md) for what was measured (this
+  study is not kept current).
 
 ### 4. Subgroup width per architecture and kernel
 

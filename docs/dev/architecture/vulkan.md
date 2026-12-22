@@ -15,7 +15,8 @@ build does not run ([overview.md, "Scope"](overview.md#scope)).
 Per-GPU numbers: [`experiments/vulkan-kernels.md`](../experiments/vulkan-kernels.md),
 [`vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md),
 [`vulkan-step.md`](../experiments/vulkan-step.md),
-[`qwen4-35b-vulkan.md`](../experiments/qwen4-35b-vulkan.md).
+[`qwen4-35b-vulkan.md`](../experiments/qwen4-35b-vulkan.md),
+[`vulkan-transfer-queue.md`](../experiments/vulkan-transfer-queue.md).
 
 ## The device layer
 
@@ -181,7 +182,8 @@ The other lines say `copies stay on the compute queue:` and which condition fail
 device has no copy queue. Pipelines open their copy streams with `Stream::copies` (in `ares-gpu`,
 `Stream::for_copies`, which is `new` on CUDA): on the queue chosen, and on the compute queue where
 none was chosen. `ARES_TEST_VULKAN_COPIES=compute|transfer` sets the queue without timing (the
-log says so), for the A/B and for a tester's card.
+log says so), for the A/B and for a tester's card. The measurements, and what a tester with an AMD
+card runs: [vulkan-transfer-queue.md](../experiments/vulkan-transfer-queue.md).
 
 ### Subgroup width
 
@@ -751,7 +753,7 @@ CUDA's arguments and is held to the same references.
 
 CUDA's decode kernels wait on the device for an expert the host is still uploading or computing:
 the host writes the table entry or claim from another stream while the kernel polls. On Vulkan a
-device has one queue, so no second stream runs beside the waiting kernel, and on this machine's
+device has one compute queue, so no second stream of it runs beside the waiting kernel (the copy queue of #439 could run an upload beside one: not tried, a follow-up for the gate), and on this machine's
 NVIDIA driver a kernel polling host memory never sees the CPU's write. Nothing could end such a
 wait, so:
 
@@ -765,7 +767,7 @@ wait, so:
 | Handoff | Device | How |
 | --- | --- | --- |
 | Split | discrete | the step is split at a layer whose record may miss; the host waits for the record, enqueues the uploads, then the experts |
-| `Gate` | unified memory | the whole step enqueued ahead; the layer's experts wait behind a `HostGate` (a timeline semaphore) the host signals once it has written the misses where the device reads them. On one queue an upload cannot run behind a closed gate, so a discrete card cannot use it; nothing that waits for the queue may run while a gate holds it. **Not built in the mixture yet**: unified memory splits too |
+| `Gate` | unified memory | the whole step enqueued ahead; the layer's experts wait behind a `HostGate` (a timeline semaphore) the host signals once it has written the misses where the device reads them. On one queue an upload cannot run behind a closed gate, so a discrete card cannot use it (a copy queue would let it: not built); nothing that waits for the queue may run while a gate holds it. **Not built in the mixture yet**: unified memory splits too |
 
 The rule is measured on Intel's integrated and NVIDIA's discrete GPUs only; the server logs each
 device's handoff at load and names a class it was not measured on (`Handoff::measured_on`).
