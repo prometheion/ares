@@ -7,7 +7,7 @@ What comes next, in order. The details of each item are in the GitHub issues nam
 Ares runs GGUF models of the newest architectures. Today it supports:
 - the dense hybrids Qwen3.5 and Qwen3.8 (27B);
 - the mixtures Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4exp`);
-- Muse Glimmer 1.5 30B (`muse-glimmer`, dense with sliding-window attention), text since #431.
+- Muse Glimmer 1.5 30B (`muse-glimmer`, dense with sliding-window attention), text since #431, images since #480.
 
 Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
@@ -19,7 +19,7 @@ In work:
 - **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers (they work, but are not faster there yet). Trees are in both pipelines since #437.
 - **DFlash on Vulkan** (#448): the drafter's kernels as shaders, for the dense pipeline and the mixtures.
 - **Faster DFlash** (#14): the drafter's own kernels made cheaper, then few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
-- **Vision:** Muse Glimmer's tower on both backends (#450), and video (#428). The qwen3vl tower is on Vulkan since #459.
+- **Vision** is done: the qwen3vl tower on Vulkan since #459, Muse Glimmer's tower on both backends since #480. Video waits for a decoder under a licence Ares can take.
 
 ## 2. Before the first release
 
