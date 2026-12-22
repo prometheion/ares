@@ -1590,9 +1590,11 @@ impl Conductor {
                 let to = step.from + u64::from(step.rows);
                 // A model that saves the state inside a step wider than its own rows (a
                 // prompt read layer by layer) takes the checkpoints due inside its rows there,
-                // and the step goes on.
+                // and the step goes on. Replayed rows too: cut at every checkpoint they
+                // pass, they ran in passes of 8192 rows where the prompt read anew took
+                // 24 858 a pass, and 99 328 of them took 141 s against 123 s (#491).
                 let margin = self.model.saves_inside_steps();
-                let inside = !step.replay && margin > 0 && step.rows > self.model.own_rows();
+                let inside = margin > 0 && step.rows > self.model.own_rows();
                 let named = self.inner_due.len();
                 if let Some(cache) = self.cache.as_ref().filter(|_| a.enters_cache()) {
                     let (mut last, mut from) = (a.checkpoint_at, step.from);
