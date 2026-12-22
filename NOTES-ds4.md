@@ -129,3 +129,27 @@ claves en `/tmp/ds4-mapping-report.md`.
   reanudó (PID 3101260) y sigue bajando `00005` (~110.6 GB). No tocar.
 - `NOTES-ds4-memory.md` y `/tmp/ds4-docs-summary.md` contienen el presupuesto y
   el resumen de docs para fases 3-4.
+
+
+## Fase 0.5 y 1.5: oráculo real (2026-12-22 21:45)
+
+- Como el shard 5 (tabla Engram, 110.6 GB) seguía descargándose, se preparó
+  `/tmp/ds4-model-links/` con enlaces simbólicos a los shards 1-4 completos y un
+  shard 5 disperso (`truncate` a 110 595 290 592 B) con solo la cabecera real:
+  suficiente para `Gguf::open` y para el pack de Maya; la capa 0 no toca la tabla
+  Engram. El pack real está en `/home/iris/src/ds4-oracle/pack` (47 284 tensores,
+  `ds4.txt`, `tensors.txt`, `engram.bin`).
+- `layer_oracle.py` (CPU, venv) ejecutó capas reales sobre 8 tokens (`ids 1..8`)
+  y volcó `.npy`:
+  - capa 0 (atención ventana + MoE): `ds4_layer_check` residual `rel_l2=2.87e-6`,
+    pre `rel_l2=1.19e-6` -> PASS.
+  - capa 1 (Engram IQ4_NL): `rel_l2=3.80e-7`, pre `1.76e-7` -> PASS.
+  - capa 2 (ratio 2, compresor+indexer): `rel_l2=3.75e-7`, pre `2.02e-7` -> PASS.
+  - capa 20 (ratio 1, compresor+indexer+candidato): `rel_l2=3.88e-5`,
+    pre `4.47e-6` -> PASS (≤1e-3).
+- `ds4_slice` real con capas 0,1,20,21 desde `/tmp/ds4-model-links`: escribió
+  12 886 608 608 B en 6.5 s, 109 tensores, sin Engram; `ds4_layer_check` sobre
+  el slice (capa 0) coincide con el oráculo (`rel_l2=2.87e-6`) y carga sin
+  claves `ple.*`/`engram.*` (probado en `deepseek41.rs`).
+- Descarga reanudada por el usuario (PID 3101260) sigue con el shard 5
+  (~52 GB de 110.6 GB al escribir esto). No se tocó.
