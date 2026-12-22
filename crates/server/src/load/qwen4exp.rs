@@ -45,7 +45,8 @@ use ares_runtime::{Model, Runtime};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
+    DeviceFacts, Held, backend, choose_copy_queues, describe_links, hold_devices_on, ordinals,
+    tower_of,
 };
 use super::files::{
     MtpFiles, chat_options, drafter_files, lora_set, open_projector, read_vocabulary,
@@ -185,6 +186,9 @@ impl Pipeline for MixtureLoad<'_> {
     fn hold_devices(&mut self, plan: &MixturePlan) -> Result<Vec<Held>, LoadError> {
         let OnDevices { mut held, spread, why_split, tower_at, draft } =
             hold_and_spread(self.options, &plan.asked)?;
+        // The expert store uploads on a stream for copies: the queue it runs on is measured on
+        // the devices the model uses, with an upload of one expert's size.
+        choose_copy_queues(&held, expert_piece_bytes(&self.gguf, plan.config.experts().count))?;
         self.spread = Some((spread, why_split, tower_at));
         // The drafter's own device goes last, so that the skeleton opens it with the model's,
         // of the same backend (`hold_draft_device`); `place` takes it back off.
@@ -885,6 +889,29 @@ fn hold_draft_device(
         opened.pop().ok_or_else(|| refuse(format!("--draft-device {ordinal}: no such device")))?;
     tracing::info!("plan: the drafter runs on {}, a device of its own", device.name());
     Ok(device)
+}
+
+/// Bytes of one routed expert (its gate, up and down matrices) as the file stores them: the mean
+/// over the layers that have experts, for a model that has `experts` of them in a layer.
+fn expert_piece_bytes(gguf: &Gguf, experts: usize) -> u64 {
+    piece_of(gguf.tensors().iter().map(|tensor| (tensor.name.as_str(), tensor.size)), experts)
+}
+
+/// [`expert_piece_bytes`] of the (name, bytes) of the tensors of a file.
+fn piece_of<'a>(tensors: impl Iterator<Item = (&'a str, u64)>, experts: usize) -> u64 {
+    let (mut bytes, mut layers) = (0u64, 0u64);
+    for (name, size) in tensors {
+        let kind = name.strip_prefix("blk.").and_then(|rest| rest.split_once('.')).map(|k| k.1);
+        match kind {
+            Some("ffn_gate_exps.weight") => {
+                bytes += size;
+                layers += 1;
+            }
+            Some("ffn_up_exps.weight" | "ffn_down_exps.weight") => bytes += size,
+            _ => {}
+        }
+    }
+    bytes / (layers.max(1) * experts.max(1) as u64)
 }
 
 /// The backend's name for a line of the log.
@@ -2639,5 +2666,25 @@ mod tests {
         assert_eq!(micro_rows(8192, 512, Some(512)), 512);
         assert_eq!(micro_rows(8192, 512, Some(64)), 512);
         assert_eq!(micro_rows(512, 512, Some(64)), 512);
+    }
+
+    /// The upload the load times to choose the copy queue is one expert of the model in the file
+    /// (#439): the three matrices of a layer over its experts, as the file stores them.
+    #[test]
+    fn an_expert_piece_is_the_bytes_of_its_three_matrices() {
+        let tensors = [
+            ("token_embd.weight", 9_999_999),
+            ("blk.0.attn_q.weight", 5_555),
+            ("blk.0.ffn_gate_exps.weight", 8 * 1000),
+            ("blk.0.ffn_up_exps.weight", 8 * 1100),
+            ("blk.0.ffn_down_exps.weight", 8 * 1200),
+            ("blk.0.ffn_gate_shexp.weight", 77_777),
+            ("blk.1.ffn_gate_exps.weight", 8 * 1000),
+            ("blk.1.ffn_up_exps.weight", 8 * 1100),
+            ("blk.1.ffn_down_exps.weight", 8 * 1200),
+            ("output.weight", 123),
+        ];
+        assert_eq!(piece_of(tensors.into_iter(), 8), 3300);
+        assert_eq!(piece_of(std::iter::empty(), 8), 0, "a file with no experts has no piece");
     }
 }

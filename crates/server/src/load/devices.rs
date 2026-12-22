@@ -672,12 +672,6 @@ fn fixed_order(options: &LoadOptions) -> Option<&'static str> {
     }
 }
 
-/// The size of the upload whose handoff the load times to choose the copy queue of a Vulkan
-/// device ([`ares_vulkan::Device::choose_copy_queue`]): a little more than one expert of the 35B
-/// at Q4_K (three matrices of 2048 by 512 values at 4.5 bits, 1.7 MiB), the piece the expert
-/// store uploads for a miss.
-const COPY_PIECE: u64 = 2 << 20;
-
 /// Bytes a device copies inside its memory a second (read and written), measured at load: the
 /// fastest of three copies of 64 MiB after one to warm up. A step of a model reads its weights
 /// and its K and V at about this rate, so it is what makes one card faster than another for
@@ -979,10 +973,6 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
     let open = |ordinal: u32| -> ares_vulkan::Result<(ares_vulkan::Device, u32)> {
         let device = ares_vulkan::Device::open(ordinal)?;
         let attention = ares_vulkan::AttentionKernels::load(&device)?;
-        // Which queue the copies of the pipelines run on is timed here, once, before the memory
-        // is counted below (the measurement holds 64 MiB of host memory and 192 MiB of the
-        // device for a moment) and before the streams take profile queries.
-        device.choose_copy_queue(COPY_PIECE)?;
         // The streams of the steps take the timestamps of the step profile (`--step-profile`).
         // A device whose queue writes no timestamps serves all the same: its profile lines
         // have the host's side only.
@@ -1212,6 +1202,22 @@ pub(crate) fn bandwidth(info: &DeviceInfo) -> f64 {
     f64::from(info.memory_bus_width_bits) * f64::from(info.memory_clock_khz) * 1e3
 }
 
+/// Chooses the queue the copies of an expert store run on, on each Vulkan device held, and says
+/// in the log what was measured. Only a mixture does it, and after the devices it uses are
+/// settled: a dense model never copies on a stream for copies and pays nothing for the choice
+/// (the measurement takes 100 ms on a fast bus and 500 ms on a slow one, and holds 64 MiB of
+/// page-locked memory and 192 MiB of video memory while it runs, before the model's memory is
+/// placed). `piece` is the size of one expert in bytes, the upload whose handoff is timed.
+pub(crate) fn choose_copy_queues(held: &[Held], piece: u64) -> Result<(), LoadError> {
+    for held in held {
+        if let Opened::Vulkan(device, _) = &held.device {
+            device.choose_copy_queue(piece).map_err(ares_gpu::Error::from)?;
+            tracing::info!("device {}: {}", device.info().ordinal, device.copies_note());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn describe(held: &Held) {
     let info = held.device.info();
     if held.device.cuda().is_none() {
@@ -1239,7 +1245,10 @@ pub(crate) fn describe(held: &Held) {
         if let Opened::Vulkan(device, _) = &held.device {
             super::placement::describe_memory(device);
             tracing::info!("device {}: {}", info.ordinal, device.handoff_note());
-            tracing::info!("device {}: {}", info.ordinal, device.copies_note());
+            match device.copy_queue_failure() {
+                Some(_) => tracing::warn!("device {}: {}", info.ordinal, device.copies_note()),
+                None => tracing::info!("device {}: {}", info.ordinal, device.copies_note()),
+            }
         }
         return;
     }
