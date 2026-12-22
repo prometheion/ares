@@ -1964,6 +1964,8 @@ impl Conductor {
         // The drafts' step found every sequence of the round wrong: their requests ended
         // there (`Conductor::drop_faulted_parts`), and nothing is left to verify.
         if self.parts.is_empty() {
+            // No request of the next step ran in this one: it does not count its experts.
+            self.experts_before = None;
             return;
         }
         if pass {
