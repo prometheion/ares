@@ -6,7 +6,10 @@
 //   stream: a copy), as rows the next product reads;
 // - ares_dflash_conv: the dynamic convolution over the rows of each block;
 // - ares_dflash_head_norm_rope: the RMS norm of each head (optional) and the
-//   rotary turn of its pairs (i, i + head_dim / 2) by the row's position;
+//   rotary turn of its pairs (i, i + head_dim / 2) by the row's position, and
+//   ares_dflash_head_norm_rope_qk the same for the heads of q and of k in one launch;
+// - ares_dflash_final_norm: the pass's final RMS norm of the rows that make drafts, of all
+//   sequences in one launch;
 // - ares_dflash_ring_write: the keys and values of rows into the ring of
 //   their sequence, in f16, at the cell of their position;
 // - ares_dflash_attend_part and ares_dflash_attend_merge: each row of a block
@@ -82,16 +85,14 @@ extern "C" __global__ void ares_dflash_conv(const float* x, const float* dyn, co
     y[uint64_t(row) * d + c] = sum;
 }
 
-// Each head of each row: with `norm`, x = x / rms(x) * w (eps inside the
-// root); then the pairs (i, i + dim / 2) turn by positions[row] * base^(-2i/dim).
-// Grid (heads, rows), dim / 2 threads (dim at most 512).
-extern "C" __global__ void ares_dflash_head_norm_rope(float* x, const float* w, uint32_t heads,
-                                                      uint32_t dim, const uint32_t* positions,
-                                                      float base, float eps, uint32_t norm) {
+// One head of a row, h (dim values, dim / 2 threads, dim at most 512): with `norm`, h = h /
+// rms(h) * w (eps inside the root); then the pairs (i, i + dim / 2) turn by position * base^(-2i/dim).
+static __device__ __forceinline__ void ares_dflash_head_turn(float* h, const float* w, bool norm,
+                                                             uint32_t dim, uint32_t position,
+                                                             float base, float eps) {
     __shared__ float part[ARES_DFLASH_WARP];
     const uint32_t half = dim / 2;
     const uint32_t i = threadIdx.x;
-    float* h = x + (uint64_t(blockIdx.y) * heads + blockIdx.x) * dim;
     float a = h[i], b = h[i + half];
     if (norm) {
         float sq = ares_dflash_warp_sum(a * a + b * b);
@@ -104,11 +105,88 @@ extern "C" __global__ void ares_dflash_head_norm_rope(float* x, const float* w, 
         a *= scale * w[i];
         b *= scale * w[i + half];
     }
-    const float theta = float(positions[blockIdx.y]) * powf(base, -2.0f * float(i) / float(dim));
+    const float theta = float(position) * powf(base, -2.0f * float(i) / float(dim));
     float s, c;
     sincosf(theta, &s, &c);
     h[i] = a * c - b * s;
     h[i + half] = a * s + b * c;
+}
+
+// Each head of each row: with `norm`, x = x / rms(x) * w (eps inside the
+// root); then the pairs (i, i + dim / 2) turn by positions[row] * base^(-2i/dim).
+// Grid (heads, rows), dim / 2 threads (dim at most 512).
+extern "C" __global__ void ares_dflash_head_norm_rope(float* x, const float* w, uint32_t heads,
+                                                      uint32_t dim, const uint32_t* positions,
+                                                      float base, float eps, uint32_t norm) {
+    float* h = x + (uint64_t(blockIdx.y) * heads + blockIdx.x) * dim;
+    ares_dflash_head_turn(h, w, norm != 0, dim, positions[blockIdx.y], base, eps);
+}
+
+// The heads of q (`q_heads` of them in each row of q) and then those of k (`k_heads`) of each row,
+// each as ares_dflash_head_norm_rope turns a head; a null weight is no norm. Grid (q_heads +
+// k_heads, rows), dim / 2 threads (dim at most 512).
+extern "C" __global__ void ares_dflash_head_norm_rope_qk(float* q, const float* qw,
+                                                         uint32_t q_heads, float* k,
+                                                         const float* kw, uint32_t k_heads,
+                                                         uint32_t dim, const uint32_t* positions,
+                                                         float base, float eps) {
+    const bool is_k = blockIdx.x >= q_heads;
+    const uint32_t head = is_k ? blockIdx.x - q_heads : blockIdx.x;
+    const uint32_t heads = is_k ? k_heads : q_heads;
+    const float* w = is_k ? kw : qw;
+    float* h = (is_k ? k : q) + (uint64_t(blockIdx.y) * heads + head) * dim;
+    ares_dflash_head_turn(h, w, w != nullptr, dim, positions[blockIdx.y], base, eps);
+}
+
+// The values a thread keeps in registers in ares_dflash_final_norm: ARES_NORM_RESIDENT of basic.cuh.
+#define ARES_DFLASH_NORM_RESIDENT 24
+
+// The final norm of a pass, of the rows that make drafts: output row i (of sequence i / positions,
+// draft position i % positions) is row 1 + i % positions of the block i / positions of x (blocks of
+// `block` rows of n values), normed as ares_rms_norm_f32 (basic.cuh) norms a row, the same code, so
+// the same bits. Grid (sequences * positions), the 256 threads of that kernel's launch.
+extern "C" __global__ void ares_dflash_final_norm(const float* x, const float* weight, float* y,
+                                                  uint32_t n, uint32_t block, uint32_t positions,
+                                                  float eps) {
+    __shared__ float partial[32];
+    const uint64_t row = uint64_t(blockIdx.x / positions) * block + 1 + blockIdx.x % positions;
+    const float* xr = x + row * n;
+    float* yr = y + static_cast<size_t>(blockIdx.x) * n;
+
+    if (n <= blockDim.x * ARES_DFLASH_NORM_RESIDENT) {
+        float v[ARES_DFLASH_NORM_RESIDENT];
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < ARES_DFLASH_NORM_RESIDENT; k++) {
+            const uint32_t i = threadIdx.x + k * blockDim.x;
+            v[k] = i < n ? xr[i] : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < ARES_DFLASH_NORM_RESIDENT; k++) {
+            sum += v[k] * v[k];
+        }
+        sum = ares_block_sum(sum, partial);
+        const float scale = rsqrtf(sum / static_cast<float>(n) + eps);
+#pragma unroll
+        for (int k = 0; k < ARES_DFLASH_NORM_RESIDENT; k++) {
+            const uint32_t i = threadIdx.x + k * blockDim.x;
+            if (i < n) {
+                yr[i] = v[k] * scale * (weight != nullptr ? weight[i] : 1.0f);
+            }
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        sum += xr[i] * xr[i];
+    }
+    sum = ares_block_sum(sum, partial);
+    const float scale = rsqrtf(sum / static_cast<float>(n) + eps);
+
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        yr[i] = xr[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
+    }
 }
 
 // Row r's keys and values (kv values each) into its sequence's ring, as f16:
