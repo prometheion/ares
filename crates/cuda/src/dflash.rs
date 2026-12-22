@@ -175,7 +175,8 @@ pub struct DflashKernels {
     swiglu: Function,
     top_part: Function,
     top_merge: Function,
-    select: Function,
+    lattice: Function,
+    walk: Function,
     tree: Function,
 }
 
@@ -199,7 +200,8 @@ impl DflashKernels {
             swiglu: module.function("ares_dflash_swiglu")?,
             top_part: module.function("ares_dflash_top_part")?,
             top_merge: module.function("ares_dflash_top_merge")?,
-            select: module.function("ares_dflash_select")?,
+            lattice: module.function("ares_dflash_lattice")?,
+            walk: module.function("ares_dflash_walk")?,
             tree: module.function("ares_dflash_tree")?,
         })
     }
@@ -524,7 +526,9 @@ impl DflashKernels {
     }
 
     /// The selector and the walk for `sequences` passes of `positions` draft
-    /// positions each: see `kernels/dflash.cu`. `seqs` holds a
+    /// positions each: see `kernels/dflash.cu`. The scores of the positions are
+    /// made in parallel (a block each), then the walk of each sequence follows
+    /// them. `seqs` holds a
     /// [`DflashSelect`] per sequence; `lattice` receives `k + k * k` f32 per
     /// sequence and position; the drafts go into `record_tokens` and `drafts`,
     /// their shares into `probs`.
@@ -556,7 +560,7 @@ impl DflashKernels {
                 format!("{} candidates and a rank of {}", selector.top_k, selector.rank),
             ));
         }
-        if sequences == 0 {
+        if sequences == 0 || positions == 0 {
             return Ok(());
         }
         let args = Args::new()
@@ -572,12 +576,23 @@ impl DflashKernels {
             .u32(selector.top_k)
             .u32(positions)
             .ptr(seqs)
+            .ptr(lattice);
+        // SAFETY: as documented.
+        unsafe {
+            self.lattice.launch(stream, [positions, sequences, 1], [THREADS, 1, 1], 0, args)?;
+        }
+        let args = Args::new()
+            .ptr(cols)
+            .ptr(head_tokens)
+            .u32(selector.top_k)
+            .u32(positions)
+            .ptr(seqs)
             .ptr(lattice)
             .ptr(record_tokens)
             .ptr(drafts)
             .ptr(probs);
-        // SAFETY: as documented.
-        unsafe { self.select.launch(stream, [sequences, 1, 1], [THREADS, 1, 1], 0, args) }
+        // SAFETY: as documented; the walk reads what the lattice kernel wrote.
+        unsafe { self.walk.launch(stream, [sequences, 1, 1], [32, 1, 1], 0, args) }
     }
 
     /// Fills the best-first draft trees of `sequences` passes from the lattice

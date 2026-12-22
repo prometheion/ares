@@ -544,9 +544,14 @@ The best 16 are found in two stages: a block per chunk of 2048 columns of a row 
 takes the best 16 of the chunks' candidates (`ares_dflash_top_merge`). Under the strict order of
 value, then column, the best 16 of a row are one list however the row is cut, so the result is exact
 (`the_top_is_the_exact_top_with_ties` in `crates/cuda/tests/dflash.rs`, against a sort on the host,
-with ties, infinities and chunk edges). The selector is one block per sequence, which decodes the
-table rows it needs. The drafts go into the step record's token array and the step's list at the
-window's place.
+with ties, infinities and chunk edges). The selector's scores of each position need only the
+candidates of the position before, so `ares_dflash_lattice` is a block for each position and sequence
+(it decodes the table rows it needs, and sums the rank in order), and `ares_dflash_walk` follows with a
+warp for each sequence, which walks the lattice position by position and stops after the window's
+drafts. The result is the single-kernel selector's bit for bit
+(`the_lattice_and_walk_are_the_select` in `crates/cuda/tests/dflash.rs`: the lattice, the tokens and
+the drafts; the shares to 1e-5, the device's `__expf`). The drafts go into the step record's token
+array and the step's list at the window's place.
 
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights in the device layout
 where their type has one (the file's bytes, rows rounded up to 16) and as the kept file stores

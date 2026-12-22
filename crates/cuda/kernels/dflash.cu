@@ -18,8 +18,9 @@
 // - ares_dflash_top_part and ares_dflash_top_merge: the best k columns of each
 //   row of logits, in two stages (the best k of each chunk of 2048 columns, then
 //   the best k of the chunks' candidates);
-// - ares_dflash_select: the selector's scores between the candidates of
-//   neighbouring positions and the greedy walk through them: the drafts.
+// - ares_dflash_lattice and ares_dflash_walk: the selector's scores between the
+//   candidates of neighbouring positions (a block for each position), then the
+//   greedy walk through them: the drafts.
 //
 // Everything is f32 but the ring. Each kernel is a plain loop: the drafter's
 // rows are few (a block of 8 per sequence) and its time is in its weights.
@@ -607,91 +608,108 @@ struct AresDflashSelect {
     uint32_t place;
 };
 
-// The selector of the drafter and the walk. For sequence q (grid x) and draft
-// position j = 0 .. positions - 1 (rows q * positions + j of `cols`, `vals`
+// The selector's lattice of the drafter. For sequence q (grid y) and draft
+// position j = 0 .. positions - 1 (grid x; rows q * positions + j of `cols`, `vals`
 // and `gate`): the candidates are the head columns `cols` (tokens through
 // `head_tokens`, or the columns themselves when it is null), and the score of
 // candidate c after candidate p of the position before (after the newest
 // token at j = 0) is vals[c] + sum over the rank of succ[token c][i] *
 // pred[token p][i] * gate[i], the two tables rows of `rank` values in type
-// `ty` (row_bytes each). The scores go to `lattice` (per sequence and
-// position: k tokens as floats, then k * k scores, the rows after p = 0 of
-// position 0 equal to it); the walk takes at each position the best score
-// after its pick before (the first of equal ones) and its share of the
-// softmax of that row. The first `wanted` drafts go into the record's token
-// array at `record_row` + j, and with their shares into the host's lists at
-// `place` + j. Grid (sequences), 256 threads; k at most 16, rank at most 256.
-extern "C" __global__ void ares_dflash_select(
+// `ty` (row_bytes each), summed in order of i. The scores go to `lattice` (per
+// sequence and position: k tokens as floats, then k * k scores, the rows after
+// p = 0 of position 0 equal to it). A position needs the candidates of the
+// position before and nothing of its walk, so the positions are blocks of their
+// own. Grid (positions, sequences), 256 threads; k at most 16, rank at most 256.
+extern "C" __global__ void ares_dflash_lattice(
     const uint32_t* cols, const float* vals, const float* gate, const uint32_t* head_tokens,
     const uint8_t* succ, const uint8_t* pred, uint32_t ty, uint32_t row_bytes, uint32_t rank,
-    uint32_t k, uint32_t positions, const AresDflashSelect* seqs, float* lattice,
-    uint32_t* record_tokens, uint32_t* drafts, float* probs) {
+    uint32_t k, uint32_t positions, const AresDflashSelect* seqs, float* lattice) {
     __shared__ float s_rows[16][256];
     __shared__ float p_rows[16][256];
     __shared__ uint32_t tokens[2][16];
     __shared__ float scores[16][16];
-    __shared__ uint32_t picked;
-    const uint32_t q = blockIdx.x;
+    const uint32_t j = blockIdx.x, q = blockIdx.y;
     const AresDflashSelect seq = seqs[q];
     const uint32_t tid = threadIdx.x;
     const uint32_t stride = k + k * k;
-    if (tid == 0) picked = 0;
-    for (uint32_t j = 0; j < positions; ++j) {
+    const uint32_t at = q * positions + j;
+    // tokens[1] are this position's candidates, tokens[0] the position before's.
+    if (tid < k) {
+        const uint32_t c = cols[at * k + tid];
+        tokens[1][tid] = head_tokens ? head_tokens[c] : c;
+        if (j > 0) {
+            const uint32_t b = cols[(at - 1) * k + tid];
+            tokens[0][tid] = head_tokens ? head_tokens[b] : b;
+        }
+    }
+    __syncthreads();
+    // The successor rows of this position's candidates, the predecessor
+    // rows of the position before's (or of the newest token), each times
+    // the gate.
+    const uint32_t n_pred = j == 0 ? 1 : k;
+    for (uint32_t i = tid; i < k * rank; i += blockDim.x) {
+        const uint32_t c = i / rank, e = i % rank;
+        s_rows[c][e] = ares_embed_value(succ + uint64_t(tokens[1][c]) * row_bytes, ty, e);
+    }
+    for (uint32_t i = tid; i < n_pred * rank; i += blockDim.x) {
+        const uint32_t p = i / rank, e = i % rank;
+        const uint32_t t = j == 0 ? seq.newest : tokens[0][p];
+        p_rows[p][e] = ares_embed_value(pred + uint64_t(t) * row_bytes, ty, e) *
+                       gate[uint64_t(at) * rank + e];
+    }
+    __syncthreads();
+    for (uint32_t i = tid; i < k * k; i += blockDim.x) {
+        const uint32_t p = i / k, c = i % k;
+        float dot = 0.0f;
+        if (p < n_pred) {
+            for (uint32_t e = 0; e < rank; ++e) dot += s_rows[c][e] * p_rows[p][e];
+        }
+        scores[p][c] = vals[at * k + c] + dot;
+    }
+    __syncthreads();
+    if (j == 0) {
+        for (uint32_t i = tid; i < k * k; i += blockDim.x) scores[i / k][i % k] = scores[0][i % k];
+        __syncthreads();
+    }
+    float* out = lattice + uint64_t(at) * stride;
+    for (uint32_t i = tid; i < k; i += blockDim.x) out[i] = float(tokens[1][i]);
+    for (uint32_t i = tid; i < k * k; i += blockDim.x) out[k + i] = scores[i / k][i % k];
+}
+
+// The walk through the lattice of each sequence: at each position the best score
+// after the pick before (the first of equal ones) and its share of the softmax of
+// that row. The first `wanted` drafts go into the record's token array at
+// `record_row` + j (unless the row is ~0), and with their shares into the host's
+// lists at `place` + j; the positions after them are not walked. One lane runs
+// the walk of a sequence, in order, as the sums of its shares must be added
+// in. Grid (sequences), one warp.
+extern "C" __global__ void ares_dflash_walk(
+    const uint32_t* cols, const uint32_t* head_tokens, uint32_t k, uint32_t positions,
+    const AresDflashSelect* seqs, const float* lattice, uint32_t* record_tokens, uint32_t* drafts,
+    float* probs) {
+    if (threadIdx.x != 0) return;
+    const uint32_t q = blockIdx.x;
+    const AresDflashSelect seq = seqs[q];
+    const uint32_t stride = k + k * k;
+    uint32_t picked = 0;
+    for (uint32_t j = 0; j < min(positions, seq.wanted); ++j) {
         const uint32_t at = q * positions + j;
-        const uint32_t now = j & 1, before = now ^ 1;
-        if (tid < k) {
-            const uint32_t c = cols[at * k + tid];
-            tokens[now][tid] = head_tokens ? head_tokens[c] : c;
+        const float* row = lattice + uint64_t(at) * stride + k + uint64_t(picked) * k;
+        float r[16];
+#pragma unroll
+        for (uint32_t c = 0; c < 16; ++c) r[c] = c < k ? row[c] : 0.0f;
+        uint32_t best = 0;
+        for (uint32_t c = 1; c < k; ++c) {
+            if (r[c] > r[best]) best = c;
         }
-        __syncthreads();
-        // The successor rows of this position's candidates, the predecessor
-        // rows of the position before's (or of the newest token), each times
-        // the gate.
-        const uint32_t n_pred = j == 0 ? 1 : k;
-        for (uint32_t i = tid; i < k * rank; i += blockDim.x) {
-            const uint32_t c = i / rank, e = i % rank;
-            s_rows[c][e] = ares_embed_value(succ + uint64_t(tokens[now][c]) * row_bytes, ty, e);
-        }
-        for (uint32_t i = tid; i < n_pred * rank; i += blockDim.x) {
-            const uint32_t p = i / rank, e = i % rank;
-            const uint32_t t = j == 0 ? seq.newest : tokens[before][p];
-            p_rows[p][e] = ares_embed_value(pred + uint64_t(t) * row_bytes, ty, e) *
-                           gate[uint64_t(at) * rank + e];
-        }
-        __syncthreads();
-        for (uint32_t i = tid; i < k * k; i += blockDim.x) {
-            const uint32_t p = i / k, c = i % k;
-            float dot = 0.0f;
-            if (p < n_pred) {
-                for (uint32_t e = 0; e < rank; ++e) dot += s_rows[c][e] * p_rows[p][e];
-            }
-            scores[p][c] = vals[at * k + c] + dot;
-        }
-        __syncthreads();
-        if (j == 0) {
-            for (uint32_t i = tid; i < k * k; i += blockDim.x) scores[i / k][i % k] = scores[0][i % k];
-            __syncthreads();
-        }
-        float* out = lattice + uint64_t(at) * stride;
-        for (uint32_t i = tid; i < k; i += blockDim.x) out[i] = float(tokens[now][i]);
-        for (uint32_t i = tid; i < k * k; i += blockDim.x) out[k + i] = scores[i / k][i % k];
-        if (tid == 0) {
-            const float* row = scores[picked];
-            uint32_t best = 0;
-            for (uint32_t c = 1; c < k; ++c) {
-                if (row[c] > row[best]) best = c;
-            }
-            float sum = 0.0f;
-            for (uint32_t c = 0; c < k; ++c) sum += __expf(row[c] - row[best]);
-            if (j < seq.wanted) {
-                const uint32_t token = tokens[now][best];
-                if (seq.record_row != 0xffffffffu) record_tokens[seq.record_row + j] = token;
-                drafts[seq.place + j] = token;
-                probs[seq.place + j] = 1.0f / sum;
-            }
-            picked = best;
-        }
-        __syncthreads();
+        float sum = 0.0f;
+        for (uint32_t c = 0; c < k; ++c) sum += __expf(r[c] - r[best]);
+        const uint32_t col = cols[uint64_t(at) * k + best];
+        const uint32_t token = head_tokens ? head_tokens[col] : col;
+        if (seq.record_row != 0xffffffffu) record_tokens[seq.record_row + j] = token;
+        drafts[seq.place + j] = token;
+        probs[seq.place + j] = 1.0f / sum;
+        picked = best;
     }
 }
 

@@ -13,15 +13,17 @@
 //! block over a ring (`attend`, split over the ring's cells) is the host's in f64 to 1e-5, over
 //! a ring that has wrapped, a window clipped by the sequence's first position and by the
 //! window's, blocks of 8 and 16 rows, 1 and 4 query heads per K/V head, with and without a causal
-//! block.
+//! block; the selector's lattice and walk (`select`, the lattice a block for each position, then
+//! the walk) are today's single-kernel selector's on the host, bit for bit in the scores, the
+//! tokens and the drafts, with the shares to 1e-5 (the device's `__expf`).
 
 use ares_cuda::{
     DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_TOP_K, DFLASH_TOP_CHUNK, Device,
-    DeviceBuffer, DflashKernels, DflashSeq, Ring, Stream, dflash_attend_scratch_bytes,
-    dflash_top_scratch_bytes,
+    DeviceBuffer, DflashKernels, DflashSelect, DflashSeq, Ring, Selector, Stream,
+    dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 use ares_quant::{f16_to_f32, f32_to_f16};
-use common::{bytes_f32, download, gpus, rel_max, upload, upload_f32};
+use common::{bytes_f32, download, gpus, rel_max, u32_bytes, upload, upload_f32};
 
 mod common;
 
@@ -422,4 +424,264 @@ fn the_attention_refuses_what_it_cannot_take() {
     assert!(call(&ring(256), 0, 8, 2, 2).is_err());
     assert!(call(&ring(256), 8, 8, 3, 2).is_err());
     assert!(call(&ring(256), 8, 16, 10, 2).is_err());
+}
+
+/// What the single-kernel selector of before the lattice was split computed, on the host: the
+/// scores of each position (the successor row of a candidate against the predecessor row of the
+/// candidate before it, times the gate, summed in order of the rank with a fused multiply-add as
+/// the device compiles them), the lattice, and the walk through it.
+struct Chain {
+    lattice: Vec<f32>,
+    /// By place; `u32::MAX` where no draft goes.
+    drafts: Vec<u32>,
+    probs: Vec<f32>,
+    record: Vec<u32>,
+}
+
+struct SelectCase {
+    sequences: usize,
+    positions: usize,
+    k: usize,
+    rank: usize,
+    /// The ggml type of the tables: 0 (f32) or 1 (f16).
+    ty: u32,
+    cols: Vec<u32>,
+    vals: Vec<f32>,
+    gate: Vec<f32>,
+    /// None: the columns are tokens.
+    head_tokens: Option<Vec<u32>>,
+    successor: Vec<f32>,
+    predecessor: Vec<f32>,
+    seqs: Vec<DflashSelect>,
+    places: usize,
+}
+
+impl SelectCase {
+    fn token(&self, col: u32) -> u32 {
+        self.head_tokens.as_ref().map_or(col, |t| t[col as usize])
+    }
+
+    fn host(&self) -> Chain {
+        let (k, rank, positions) = (self.k, self.rank, self.positions);
+        let stride = k + k * k;
+        let mut lattice = vec![0.0f32; self.sequences * positions * stride];
+        let mut drafts = vec![u32::MAX; self.places];
+        let mut probs = vec![f32::NAN; self.places];
+        let mut record = vec![u32::MAX; self.places + 64];
+        for (q, seq) in self.seqs.iter().enumerate() {
+            let mut picked = 0usize;
+            for j in 0..positions {
+                let at = q * positions + j;
+                let now: Vec<u32> = (0..k).map(|c| self.token(self.cols[at * k + c])).collect();
+                let before: Vec<u32> = if j == 0 {
+                    vec![seq.newest]
+                } else {
+                    (0..k).map(|c| self.token(self.cols[(at - 1) * k + c])).collect()
+                };
+                let mut scores = vec![vec![0.0f32; k]; k];
+                for p in 0..k {
+                    for c in 0..k {
+                        let mut dot = 0.0f32;
+                        if p < before.len() {
+                            for e in 0..rank {
+                                let s = self.successor[now[c] as usize * rank + e];
+                                let r = self.predecessor[before[p] as usize * rank + e]
+                                    * self.gate[at * rank + e];
+                                dot = s.mul_add(r, dot);
+                            }
+                        }
+                        scores[p][c] = self.vals[at * k + c] + dot;
+                    }
+                }
+                if j == 0 {
+                    for p in 1..k {
+                        scores[p] = scores[0].clone();
+                    }
+                }
+                let out = &mut lattice[at * stride..(at + 1) * stride];
+                for c in 0..k {
+                    out[c] = now[c] as f32;
+                }
+                for p in 0..k {
+                    for c in 0..k {
+                        out[k + p * k + c] = scores[p][c];
+                    }
+                }
+                let row = &scores[picked];
+                let mut best = 0usize;
+                for c in 1..k {
+                    if row[c] > row[best] {
+                        best = c;
+                    }
+                }
+                let sum: f32 = row.iter().map(|v| (v - row[best]).exp()).sum();
+                if (j as u32) < seq.wanted {
+                    if seq.record_row != u32::MAX {
+                        record[seq.record_row as usize + j] = now[best];
+                    }
+                    drafts[seq.place as usize + j] = now[best];
+                    probs[seq.place as usize + j] = 1.0 / sum;
+                }
+                picked = best;
+            }
+        }
+        Chain { lattice, drafts, probs, record }
+    }
+
+    fn device(&self, device: &Device, kernels: &DflashKernels, stream: &Stream) -> Chain {
+        let table = |values: &[f32]| -> DeviceBuffer {
+            match self.ty {
+                0 => upload_f32(device, values),
+                _ => upload(
+                    device,
+                    &values.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect::<Vec<u8>>(),
+                ),
+            }
+        };
+        let (successor, predecessor) = (table(&self.successor), table(&self.predecessor));
+        let row_bytes = self.rank as u32 * if self.ty == 0 { 4 } else { 2 };
+        let selector = Selector {
+            successor: successor.ptr(),
+            predecessor: predecessor.ptr(),
+            ty: self.ty,
+            row_bytes,
+            rank: self.rank as u32,
+            top_k: self.k as u32,
+        };
+        let (cols, vals, gate) = (
+            upload(device, &u32_bytes(&self.cols)),
+            upload_f32(device, &self.vals),
+            upload_f32(device, &self.gate),
+        );
+        let head_tokens = self.head_tokens.as_ref().map(|t| upload(device, &u32_bytes(t)));
+        let seqs =
+            upload(device, &self.seqs.iter().flat_map(|s| s.to_bytes()).collect::<Vec<u8>>());
+        let stride = self.k + self.k * self.k;
+        let lattice_len = self.sequences * self.positions * stride;
+        let lattice = upload_f32(device, &vec![f32::NAN; lattice_len]);
+        let record = upload(device, &u32_bytes(&vec![u32::MAX; self.places + 64]));
+        let drafts = upload(device, &u32_bytes(&vec![u32::MAX; self.places]));
+        let probs = upload_f32(device, &vec![f32::NAN; self.places]);
+        // SAFETY: the buffers hold what `select` documents.
+        unsafe {
+            kernels
+                .select(
+                    stream,
+                    cols.ptr(),
+                    vals.ptr(),
+                    gate.ptr(),
+                    head_tokens.as_ref().map_or(ares_cuda::DevicePtr::NULL, |t| t.ptr()),
+                    &selector,
+                    self.positions as u32,
+                    seqs.ptr(),
+                    lattice.ptr(),
+                    record.ptr(),
+                    drafts.ptr(),
+                    probs.ptr(),
+                    self.sequences as u32,
+                )
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let words = |b: &DeviceBuffer, n: usize| -> Vec<u32> {
+            download(b, n * 4).as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
+        };
+        Chain {
+            lattice: bytes_f32(&download(&lattice, lattice_len * 4)),
+            drafts: words(&drafts, self.places),
+            probs: bytes_f32(&download(&probs, self.places * 4)),
+            record: words(&record, self.places + 64),
+        }
+    }
+}
+
+/// A table value as the device holds it: the f16 tables keep the values rounded to f16.
+fn stored(rng: &mut common::Rng, ty: u32) -> f32 {
+    let value = rng.normal() * 0.3;
+    if ty == 1 { f16_to_f32(f32_to_f16(value)) } else { value }
+}
+
+#[test]
+fn the_lattice_and_walk_are_the_select() {
+    let Some(devices) = gpus() else { return };
+    let mut checked = 0;
+    for (ordinal, device) in devices.iter().enumerate() {
+        let kernels = DflashKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = common::Rng(0x5e1ec7 + ordinal as u64);
+        // The drafters' shapes: the 27B (7 positions, rank 128 or less), Glimmer (15 positions),
+        // few candidates, one position, and the largest rank and candidate count.
+        for (sequences, positions, k, rank, ty, mapped) in [
+            (1usize, 7usize, 16usize, 128usize, 0u32, true),
+            (3, 7, 16, 256, 1, true),
+            (2, 15, 16, 64, 0, false),
+            (4, 15, 16, 256, 1, false),
+            (2, 1, 16, 32, 0, true),
+            (3, 5, 4, 48, 1, true),
+            (2, 9, 1, 16, 0, false),
+            (1, 15, 7, 100, 0, true),
+        ] {
+            let (vocab, columns) = (400usize, 900usize);
+            let tokens = if mapped { vocab } else { columns.min(vocab) };
+            let at = sequences * positions;
+            // Distinct scores make the walk's picks distinct; a few equal ones test the tie rule.
+            let mut vals: Vec<f32> = (0..at * k).map(|_| rng.normal() * 2.0).collect();
+            for i in (0..vals.len()).step_by(7) {
+                vals[i] = 0.5;
+            }
+            let case = SelectCase {
+                sequences,
+                positions,
+                k,
+                rank,
+                ty,
+                cols: (0..at * k)
+                    .map(|_| rng.below(if mapped { columns } else { tokens } as u64) as u32)
+                    .collect(),
+                vals,
+                gate: (0..at * rank).map(|_| rng.normal()).collect(),
+                head_tokens: mapped
+                    .then(|| (0..columns).map(|_| rng.below(vocab as u64) as u32).collect()),
+                successor: (0..vocab * rank).map(|_| stored(&mut rng, ty)).collect(),
+                predecessor: (0..vocab * rank).map(|_| stored(&mut rng, ty)).collect(),
+                seqs: (0..sequences)
+                    .map(|q| DflashSelect {
+                        newest: rng.below(vocab as u64) as u32,
+                        // A sequence with no row in the record, one whose window takes none.
+                        record_row: if q == 1 { u32::MAX } else { 3 + (q * 20) as u32 },
+                        wanted: [positions, 0, positions / 2, positions.min(3)][q % 4] as u32,
+                        place: (q * 17) as u32,
+                    })
+                    .collect(),
+                places: sequences * 17 + 17,
+            };
+            let want = case.host();
+            let got = case.device(device, &kernels, &stream);
+            let what = format!(
+                "device {ordinal}: {sequences} sequences, {positions} positions, k {k}, rank {rank}, type {ty}"
+            );
+            let (at_bad, g, w) = got
+                .lattice
+                .iter()
+                .zip(&want.lattice)
+                .enumerate()
+                .find(|(_, (g, w))| g.to_bits() != w.to_bits())
+                .map_or((0, 0.0, 0.0), |(i, (g, w))| (i + 1, *g, *w));
+            assert!(
+                at_bad == 0,
+                "{what}: lattice value {} is {g}, wanted {w}",
+                at_bad.saturating_sub(1)
+            );
+            assert_eq!(got.drafts, want.drafts, "{what}: the drafts");
+            assert_eq!(got.record, want.record, "{what}: the record's tokens");
+            for (i, (g, w)) in got.probs.iter().zip(&want.probs).enumerate() {
+                assert!(
+                    (g.is_nan() && w.is_nan()) || ((g - w).abs() <= 1e-5 * w.abs().max(1e-3)),
+                    "{what}: share {i} is {g}, wanted {w}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    println!("{checked} selector passes checked");
 }
