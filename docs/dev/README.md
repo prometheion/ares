@@ -302,6 +302,7 @@ watchdog's test).
 | `tools/dflash-gguf.py` | turns a DFlash2 drafter published for SGLang into a `dflash` file |
 | `tools/dflash-sglang-ref.py` | writes SGLang's computation of that drafter in numpy, for `crates/model/tests/dflash.rs` |
 | `crates/tokenizer/examples/draft_vocab.rs`, `tools/draft-vocab.py` | make and check the draft vocabularies of `--draft-vocab` ([guide](../user/draft-vocab.md)) |
+| `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
 | `python3 tools/check-doc-links.py` | checks links between documents, every mention of one, and every citation of a paragraph in the code (`<file>.md, "<name>"` or `"<name>" in <file>.md`); run it after moving or renaming a paragraph |
 
 The capture and reference programs keep a README with the commands used. They need model files

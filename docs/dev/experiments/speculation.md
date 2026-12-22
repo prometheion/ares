@@ -500,3 +500,74 @@ with the chains in brackets:
 - The choice (`drafters.rs`): Q4 and Q2 write the special matrices in at most Q8_0 (source type if
   it is narrower); the encoder number of a DFlash drafter (`Kind::encoder`) is 2, so its files and
   choices written before are made again; an MTP block's stays 1, as its copies did not change.
+
+## The DFlash drafter on Vulkan, measured (2026-12-22)
+
+The drafter's costs per phase on the RTX 4070, CUDA and Vulkan on the same card, from
+`crates/model/examples/dflash_bench.rs` (dev build, which is optimized): the real `Drafter` with the
+file's weights, the first rows of the model's own `output.weight` as the draft head (the whole
+head, as on one card), the ring filled to 4,096 positions (the attention reads a full window of
+2,048 cells), each phase timed with timed events, alone on the stream; the median of 40 runs. The
+27B's `Qwen3.8-27B-DFlash2-Q4_K_M` (d 5120, block 8, 7 drafts) with the head of
+`Qwen3.8-27B-UD-Q4_K_S` (Q6_K, 248,320 rows), and Glimmer's `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`
+(d 6656, block 16, 15 drafts) with the head of `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` (Q4_K, 202,048
+rows). Two rounds of CUDA, Vulkan, CUDA, Vulkan under `gpu.sh exclusive`, load 1.5 to 2.7; the
+rounds are within 1.3 % of each other, the table holds the second.
+
+| Phase | 27B CUDA | 27B Vulkan | Glimmer CUDA | Glimmer Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| inject, 1 row (a decode step) | 318 | 380 | 439 | 516 |
+| inject, 8 rows | 418 | 511 | 560 | 693 |
+| inject, 16 rows | 822 | 1,405 | 1,067 | 2,008 |
+| pass: layers (8 or 16 rows) | 6,707 | 7,623 | 10,752 | 15,970 |
+| pass: draft head (7 or 15 rows) | 2,488 | 2,416 | 2,596 | 4,381 |
+| pass: select (top 16, gate, walk) | 2,503 | 2,729 | 2,242 | 2,587 |
+| **pass, total** | **11,699** | **12,767** | **15,589** | **22,939** |
+
+- **The 27B's pass costs 9 % more on Vulkan** (12.8 against 11.7 ms). Its products take the
+  decode kernels on both (8 rows and fewer) and cost about what CUDA's cost (the head 2.4 against
+  2.5 ms); the layers cost 0.9 ms more, of which the products about 0.2 (by the products-only
+  numbers before the port, 2.7 against 2.5 ms) and the drafter's own kernels, mostly the
+  attention's five launches over the window, about 0.7; the selection (the top 16 over the head,
+  then the selector) 0.2 ms more.
+- **Glimmer's pass costs 47 % more** (22.9 against 15.6 ms): its 16 rows take the tile kernels,
+  which cost 1.5 to 1.7 times CUDA's on Vulkan (the layers 16.0 against 10.8 ms, the head of 15 rows
+  4.4 against 2.6 ms). Before the port its products alone measured the same (`--products-only` on
+  main, 2026-12-20: the layers' 11.0 against 6.9 ms, the head 4.4 against 2.5); the drafter's own
+  kernels in the layers cost about 1.1 ms more. Two batches of the decode kernels would cost less
+  there (about 3.5 ms for the head by the 8-row numbers); choosing the path of 9 to 16 rows per
+  device is a speed change for both backends (#14), not part of the port.
+- **An inject of 16 rows** (a prompt's or a wide step's) costs 1.7 to 1.9 times CUDA's, for the
+  same reason; a decode step's inject of one row costs 62 to 77 µs more.
+
+**Decode on Vulkan with and without the drafter.** The 27B `Qwen3.8-27B-UD-IQ2_XXS` (no MTP block)
+on the RTX 4070 alone, `--backend vulkan --devices Vulkan0 --context 20480 --parallel 1`, release
+builds; A is origin/main d3b2d745 with `--drafters none` (main refuses the DFlash drafter on Vulkan,
+and its default would fetch the MTP block), B the branch with `--drafters
+Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (the first load, not measured, kept the drafter as it is: 2.11
+drafts of three right), C the branch with `--drafters none`. One server per run; each run asks a
+German, an English and a code task of 256 tokens at depth 0, then a German and an English summary
+after a prompt of 15,765 tokens (the second reads its last 7,570 again), greedy. Runs A1 B1 (load
+1.6 to 2.9) and A2 B2 C2 (load 0.9 to 10.1, falling), each pair in one `gpu.sh exclusive` hold.
+Tokens per second (drafts accepted of proposed):
+
+| Run | German | English | Code | German at 16K | English at 16K |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 main | 47.5 | 48.0 | 47.8 | 9.3 | 9.3 |
+| B1 DFlash | 67.7 (144/316) | 77.5 (160/270) | 87.7 (166/258) | 48.9 (157/299) | 49.2 (162/351) |
+| A2 main | 46.0 | 47.7 | 47.9 | 9.3 | 9.3 |
+| B2 DFlash | 72.4 (149/339) | 75.7 (167/289) | 66.5 (160/306) | 44.9 (153/256) | 50.6 (167/375) |
+| C2 branch, no drafts | 47.0 | 48.2 | 48.3 | 42.3 | 42.3 |
+
+- **At depth 0 the drafter decodes 50 to 61 % faster** (German +50 %, English +60 %, code +61 %, the
+  sums of both pairs), with 44 to 64 % of its drafts accepted. The branch without drafts (C2)
+  decodes as main does there (within 1 %).
+- **At 16K main's steps of one row took 108 ms** (9.3 tok/s in both A runs), the branch's 23.6 ms
+  without drafts (C2). That is the step of [vulkan-host-after-long.md](vulkan-host-after-long.md)
+  ("Found beside it: attention at 31k cells"), where one binary gave both and the attention's
+  launches made the difference; it was not profiled here. The branch does not change the attention;
+  main read the prompt faster (31.5 and 32.0 s against 38.5 s), so it may have read it in other
+  pieces. Against C2 the drafter decodes 6 to 20 % faster at 16K (one run of C).
+- The greedy texts differ between servers even without drafts (A1 against A2: other token hashes on
+  every task), so the hashes cannot hold A to B. That the text with drafts is the text without is
+  the tests' matter (`qwen35_mtp_runtime`, `real_drafts`).
