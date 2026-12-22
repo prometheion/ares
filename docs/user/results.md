@@ -10,8 +10,9 @@ measurements, of builds since changed, are in
 | --- | --- |
 | Prompt | tokens a second reading a prompt of 32K that is not cached |
 | Decode | tokens a second after the prompt, with each engine's default drafting |
-| 1, 4 | one request, or four at once (the sum of the four) |
-| VRAM, RAM | what the engine holds once loaded, at four requests |
+| 1 | one request alone |
+| 4 agents | the turns four coding agents finish in a minute, all together, and the tokens a second they write. They start one after another and work at the same time: each reads a tool's output of about 2K tokens, writes a short answer, waits for its next tool and asks again, so prompts are read while other replies are written |
+| VRAM, RAM | what the engine holds at most while the four agents run |
 | – | not measured, or the engine does not run the setup |
 
 ## The machines
@@ -23,7 +24,7 @@ measurements, of builds since changed, are in
 
 ## The first release
 
-| Machine | Setup | Engine | Prompt, 1 | Decode, 1 | Prompt, 4 | Decode, 4 | VRAM | RAM |
+| Machine | Setup | Engine | Prompt, 1 | Decode, 1 | 4 agents, turns a minute | 4 agents, tokens a second | VRAM | RAM |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | C | Qwen4-35B-A3B Q8, the RTX 4070 alone, 512K context | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
