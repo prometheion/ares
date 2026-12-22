@@ -285,9 +285,9 @@ pub type CudaSlots = Slots<Cuda>;
 /// a slot whose old content is still on its way down waits for that copy,
 /// on the device.
 ///
-/// Those two are streams for copies ([`Stream::for_copies`]): on Vulkan, on the device's copy
-/// queue where the load found that overlap pays there (#439), so that an upload runs beside the
-/// kernels of the step. A stream of the copy queue is ordered against the model's streams by
+/// Those two are streams for copies ([`ares_gpu::Stream::for_copies`]): on Vulkan, on the device's
+/// copy queue where the load found that overlap pays there (#439), so that an upload runs beside
+/// the kernels of the step. A stream of the copy queue is ordered against the model's streams by
 /// events alone, as CUDA's are, and the store already orders them so: the kernels of a layer wait
 /// for its uploads, entries and replies ([`Slots::hand_over`]) and for the removals of the step
 /// before ([`Slots::fence`]), and a slot is reused only after the host has seen, through an event
@@ -566,7 +566,7 @@ impl<B: SlotMemory> Slots<B> {
     }
 
     /// Whether the uploads and the copies down run on the device's copy queue
-    /// ([`Stream::for_copies`]).
+    /// ([`ares_gpu::Stream::for_copies`]).
     pub fn copies_on_the_copy_queue(&self) -> bool {
         self.stream.on_copy_queue() && self.down.on_copy_queue()
     }
