@@ -25,15 +25,29 @@ The first line of the system prompt holds a run tag, by default a new one each t
 nothing of an earlier one in the prompt cache. `--tag` with an earlier run's tag sends its requests
 again.
 
-With `--pid` (the server's) it also samples the RAM of the server's process tree: anonymous pages,
-swap, and shared memory with page-locked buffers. CUDA's page-locked buffers count at their whole
-size: when RAM is short the kernel takes their pages out of the process's page table, so its RSS
-no longer shows them, but they stay in RAM. Pages of mapped files are given beside the sum and not
-added: the kernel can drop them, unless the server has locked them. How far the machine's available
-RAM fell during the run is a check on all of this; other programs move it too.
+Give the server at least as many slots as there are agents. A prompt counts as waiting from its
+request to its first token, and that includes a wait in the server's queue. A server that queues
+requests writes the other replies at full speed meanwhile, which makes "one reply, another prompt
+waits" look good; its turns a minute show the truth.
 
-It exits with 1 if a request failed. An agent whose request failed stops there. Stopped by Ctrl-C or
-SIGTERM, it still reports the replies it has, and exits with 1.
+With `--pid` (the server's) it also samples the RAM of the server's process tree:
+
+- "Peak RAM of the server" is what the kernel cannot drop: anonymous pages, swap, shared memory with
+  page-locked buffers, and the pages of mapped files that the server has locked (Strata locks its
+  per-layer table when it fits). CUDA's page-locked buffers count at their whole size: when RAM is
+  short the kernel takes their pages out of the process's page table, so its RSS no longer shows
+  them, but they stay in RAM.
+- "Peak RAM with mapped files" adds the other resident pages of mapped files, once for each process
+  that maps them. Compare this sum for a mixture of experts: llama-server, and Strata with
+  `--mmap-experts`, keep experts in mapped files, where Ares has them in buffers of its own. Files
+  that a server reads without mapping them are in neither sum.
+- How far the machine's available RAM fell is a check on the first sum; other programs move it too.
+  Without `--available-before` it leaves out all that the server took while it loaded.
+
+It exits with 1 if a request failed. A reply that ends for another reason than stop, length or
+tool_calls has failed, and so has one that ends as "length" before the length it was asked for. An
+agent whose request failed stops there. Stopped by Ctrl-C or SIGTERM, it still reports the replies
+it has, and exits with 1.
 
     tools/agent-load.py --url http://127.0.0.1:19850 --warm --pid 1234 --json run.json
 """
@@ -303,17 +317,59 @@ def run_agent(server, args, system, agent, work, begun, records):
 
 
 def driver_buffers(maps):
-    """Bytes of the page-locked buffers of CUDA in a /proc/<pid>/maps: shared mappings of /dev/zero
-    in a process that has an NVIDIA device open. 0 for any other process."""
+    """The page-locked buffers of CUDA in a /proc/<pid>/maps, as inode -> bytes: shared mappings of
+    /dev/zero in a process that has an NVIDIA device open. Empty for any other process."""
+    buffers = {}
     if "/dev/nvidia" not in maps:
-        return 0
-    size = 0
+        return buffers
     for line in maps.splitlines():
         parts = line.split()
         if len(parts) > 5 and parts[5] == "/dev/zero" and parts[1].endswith("s"):
             start, end = parts[0].split("-")
-            size += int(end, 16) - int(start, 16)
-    return size
+            buffers[parts[4]] = buffers.get(parts[4], 0) + int(end, 16) - int(start, 16)
+    return buffers
+
+
+def tmpfs_devices(mountinfo):
+    """The devices of file systems in RAM, as /proc/<pid>/maps writes them. Pages of their files are
+    shared memory to the kernel."""
+    devices = set()
+    for line in mountinfo.splitlines():
+        before, _, after = line.partition(" - ")
+        if after.split()[0] in ("tmpfs", "devtmpfs"):
+            major, minor = before.split()[2].split(":")
+            devices.add(f"{int(major):02x}:{int(minor):02x}")
+    return devices
+
+
+def mappings(smaps, in_ram):
+    """The mappings of a /proc/<pid>/smaps that have an inode: the inode, whether it is shared
+    memory (or else a file), and the sizes in bytes by their names. `in_ram`: `tmpfs_devices`."""
+    found, sizes = [], {}
+    for line in smaps.splitlines():
+        parts = line.split(maxsplit=5)
+        if not parts[0].endswith(":"):
+            sizes = {}
+            if parts[4] != "0":
+                path = parts[5] if len(parts) > 5 else ""
+                shared = parts[3] in in_ram or path.startswith(("/dev/zero", "/SYSV", "/memfd:"))
+                found.append((parts[4], shared, sizes))
+        elif parts[-1] == "kB":
+            sizes[parts[0][:-1]] = int(parts[1]) * 1024
+    return found
+
+
+def locked_files(found):
+    """Bytes of locked pages of files among `mappings`. `Locked` also has the pages a private mapping
+    has written, which are anonymous memory."""
+    return sum(max(0, sizes.get("Locked", 0) - sizes.get("Anonymous", 0)) for _, shared, sizes in found if not shared)
+
+
+def shared_memory(found, buffers):
+    """Bytes of shared memory among `mappings`, without the `buffers`: each page is split between the
+    processes that map it."""
+    return sum(max(0, sizes.get("Pss", 0) - sizes.get("Anonymous", 0))
+               for inode, shared, sizes in found if shared and inode not in buffers)
 
 
 def available_ram():
@@ -327,12 +383,15 @@ class Memory(threading.Thread):
     """Samples the VRAM in use on each card, and the RAM of the process tree of `pid`."""
 
     RAM = {"RssAnon": "anonymous", "RssShmem": "shared", "VmSwap": "swap", "HugetlbPages": "huge", "RssFile": "files"}
+    # The kernel walks all pages of a process to write its smaps, so it is read this seldom for locked files.
+    LOCKED_SECONDS = 10.0
 
-    def __init__(self, pid, seconds=1.0):
+    def __init__(self, pid, seconds=1.0, available_before=None):
         super().__init__(daemon=True)
         self.pid, self.seconds = pid, seconds
         self.vram, self.ram, self.samples = {}, None, 0
-        self.available = []
+        self.available_before, self.available = available_before, []
+        self.locked = {}
         self.stopped = threading.Event()
 
     def tree(self):
@@ -350,26 +409,56 @@ class Memory(threading.Thread):
             found.extend(child for child, parent in parents.items() if parent == pid)
         return found
 
+    def mappings(self, pid):
+        return mappings(pathlib.Path(f"/proc/{pid}/smaps").read_text(),
+                        tmpfs_devices(pathlib.Path(f"/proc/{pid}/mountinfo").read_text()))
+
+    def locked_files(self, pid, locked):
+        """The locked pages of files of a process whose status tells `locked` bytes. Read again when
+        that changes, and now and then: the pages of a file being locked come in one by one."""
+        if not locked:
+            return 0
+        before, when, size = self.locked.get(pid, (None, 0.0, 0))
+        if locked != before or time.monotonic() - when > self.LOCKED_SECONDS:
+            size = locked_files(self.mappings(pid))
+            self.locked[pid] = locked, time.monotonic(), size
+        return size
+
     def look_ram(self):
-        now = dict.fromkeys(self.RAM.values(), 0)
+        now = dict.fromkeys([*self.RAM.values(), "locked"], 0)
+        shared, buffers = {}, {}
         for pid in self.tree():
             try:
                 status = pathlib.Path(f"/proc/{pid}/status").read_text()
-                buffers = driver_buffers(pathlib.Path(f"/proc/{pid}/maps").read_text())
+                own = driver_buffers(pathlib.Path(f"/proc/{pid}/maps").read_text())
+                sizes = {name: int(value.split()[0]) * 1024 for name, _, value in
+                         (line.partition(":") for line in status.splitlines()) if name in self.RAM or name == "VmLck"}
+                now["locked"] += self.locked_files(pid, sizes.get("VmLck", 0))
             except OSError:
                 continue
-            for line in status.splitlines():
-                name, _, value = line.partition(":")
-                if name in self.RAM:
-                    size = int(value.split()[0]) * 1024
-                    # The resident part of the buffers is in RssShmem, so the larger of the two.
-                    now[self.RAM[name]] += max(size, buffers) if name == "RssShmem" else size
+            for name, kind in self.RAM.items():
+                if kind != "shared":
+                    now[kind] += sizes.get(name, 0)
+            shared[pid] = sizes.get("RssShmem", 0)
+            buffers.update(own)
+        if sum(1 for size in shared.values() if size) < 2:
+            # The resident part of the buffers is in RssShmem, so the larger of the two.
+            now["shared"] = max(sum(shared.values()), sum(buffers.values()))
+        else:
+            # Several processes may map the same memory, and RssShmem has it once for each.
+            now["shared"] = sum(buffers.values())
+            for pid in [pid for pid, size in shared.items() if size]:
+                try:
+                    now["shared"] += shared_memory(self.mappings(pid), buffers)
+                except OSError:
+                    pass
+        now["files"] = max(0, now["files"] - now["locked"])
         now["held"] = sum(value for name, value in now.items() if name != "files")
         if self.ram is None:
-            self.ram = {"peak": now, "files_peak": 0}
+            self.ram = {"peak": now, "with_files_peak": 0}
         if now["held"] > self.ram["peak"]["held"]:
             self.ram["peak"] = now
-        self.ram["files_peak"] = max(self.ram["files_peak"], now["files"])
+        self.ram["with_files_peak"] = max(self.ram["with_files_peak"], now["held"] + now["files"])
 
     def look_vram(self):
         try:
@@ -399,8 +488,10 @@ class Memory(threading.Thread):
     def stop(self):
         self.stopped.set()
         self.join()
+        before = self.available_before
+        fell = (self.available[0] if before is None else before) - min(self.available) if self.available else None
         return {"vram": self.vram, "ram": self.ram, "samples": self.samples,
-                "available_fell": self.available[0] - min(self.available) if self.available else None}
+                "available_fell": fell, "available_fell_with_load": before is not None}
 
 
 def union(spans):
@@ -515,12 +606,15 @@ def table(summary, memory):
     if memory["ram"] and memory["ram"]["peak"]["held"]:
         gib = {name: value / 2**30 for name, value in memory["ram"]["peak"].items()}
         rows.append(("peak RAM of the server", "{held:.2f} GiB: anonymous {anonymous:.2f}, shared and page-locked "
-                     "{shared:.2f}, huge pages {huge:.2f}, swap {swap:.2f}".format(**gib)))
-        rows.append(("mapped files, not added", f"{memory['ram']['files_peak'] / 2**30:.2f} GiB at most"))
-        rows.append(("the machine's available RAM fell", f"{memory['available_fell'] / 2**30:.2f} GiB during the run"))
+                     "{shared:.2f}, locked files {locked:.2f}, huge pages {huge:.2f}, swap {swap:.2f}".format(**gib)))
+        rows.append(("peak RAM with mapped files", f"{memory['ram']['with_files_peak'] / 2**30:.2f} GiB: for a mixture of "
+                     "experts compare this one, an engine may keep experts in mapped files"))
+        rows.append(("the machine's available RAM fell", f"{memory['available_fell'] / 2**30:.2f} GiB "
+                     + ("since before the server started" if memory["available_fell_with_load"] else
+                        "during the run, without what the server took before it (see --available-before)")))
     else:
         rows.append(("peak RAM of the server", "not measured (no --pid, or no such process)"))
-    lines = [f"{name:<33}{value}" for name, value in rows]
+    lines = [f"{name:<35}{value}" for name, value in rows]
     if summary["replies_with_thinking"]:
         lines.append(f"NOTE: {summary['replies_with_thinking']} replies hold thinking: this server did not switch it off.")
     other = summary["other_length"]
@@ -560,6 +654,8 @@ def arguments(argv):
                         help="a JSON object of more members of each request; null takes one of the tool's own out")
     parser.add_argument("--warm", action="store_true", help="send one short request before the run")
     parser.add_argument("--pid", type=int, help="the server's process, for its RAM")
+    parser.add_argument("--available-before", type=int, metavar="KB",
+                        help="MemAvailable of /proc/meminfo from before the server started, for the check on its RAM")
     parser.add_argument("--timeout", type=float, default=900, help="seconds for a whole request")
     parser.add_argument("--json", type=pathlib.Path, help="write everything measured to this file")
     args = parser.parse_args(argv)
@@ -567,6 +663,8 @@ def arguments(argv):
         parser.error("--agents, --turns and --reply-tokens must be at least 1, --tool-chars at least 100")
     if min(args.tool_seconds, args.stagger) < 0:
         parser.error("--tool-seconds and --stagger cannot be negative")
+    if args.available_before is not None and not args.pid:
+        parser.error("--available-before needs --pid")
     if args.json and not args.json.parent.is_dir():
         parser.error(f"--json: there is no directory {args.json.parent}")
     return args
@@ -598,7 +696,8 @@ def main(argv=None):
             return 1
 
     load = [load_average()]
-    memory = Memory(args.pid)
+    before = args.available_before
+    memory = Memory(args.pid, available_before=None if before is None else before * 1024)
     memory.look()
     memory.start()
     records = []
@@ -621,7 +720,7 @@ def main(argv=None):
     records = sorted(records, key=lambda r: (r["agent"], r["turn"]))
     summary = summarize(records, args.agents * args.turns)
     print(table(summary, used))
-    print(f"{'load average, before and after':<33}{load[0][0]} and {load[1][0]}")
+    print(f"{'load average, before and after':<35}{load[0][0]} and {load[1][0]}")
     if args.json:
         setup = {name: value for name, value in vars(args).items() if name != "json"}
         args.json.write_text(json.dumps({

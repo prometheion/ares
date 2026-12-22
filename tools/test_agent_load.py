@@ -324,6 +324,72 @@ class MemoryOfAProcess(unittest.TestCase):
         self.assertGreaterEqual(memory.ram["peak"]["shared"], 64 << 20)
         self.assertGreaterEqual(memory.ram["peak"]["held"], memory.ram["peak"]["shared"])
 
+    def look(self, code):
+        """The RAM of a Python process that runs `code`, which prints "ready" and then waits."""
+        with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            said = child.stdout.readline()
+            memory = agent_load.Memory(child.pid)
+            memory.look_ram()
+            child.stdin.close()
+        if said == b"cannot lock\n":
+            self.skipTest("this user may not lock 4 MiB of memory")
+        self.assertEqual(said, b"ready\n")
+        return memory.ram
+
+    def test_shared_memory_of_two_processes_counts_once(self):
+        ram = self.look("import mmap, os, sys\nm = mmap.mmap(-1, 64 << 20); m.write(b'x' * (64 << 20))\n"
+                        "r, w = os.pipe()\n"
+                        "if os.fork() == 0:\n    m[:]; os.write(w, b'1'); sys.stdin.read(); os._exit(0)\n"
+                        "os.read(r, 1); print('ready', flush=True); sys.stdin.read(); os.wait()")
+        self.assertGreaterEqual(ram["peak"]["shared"], 63 << 20)
+        self.assertLess(ram["peak"]["shared"], 80 << 20)
+
+    def test_a_locked_file_is_held_and_another_is_not(self):
+        # 4 MiB, half of what a user may lock by default. A directory in RAM would make it shared memory.
+        with tempfile.NamedTemporaryFile(dir=HERE) as file:
+            file.write(b"x" * (4 << 20))
+            file.flush()
+            code = ("import ctypes, mmap, sys\n"
+                    f"file = open({file.name!r}, 'r+b'); m = mmap.mmap(file.fileno(), 0); m[:]\n"
+                    "at = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(m)))\n"
+                    "failed = LOCK and ctypes.CDLL(None).mlock(at, ctypes.c_size_t(len(m)))\n"
+                    "print('cannot lock' if failed else 'ready', flush=True); sys.stdin.read()")
+            locked = self.look(code.replace("LOCK", "True"))
+            mapped = self.look(code.replace("LOCK", "False"))
+        self.assertEqual(locked["peak"]["locked"], 4 << 20)
+        self.assertEqual(mapped["peak"]["locked"], 0)
+        for ram in (locked, mapped):
+            peak = ram["peak"]
+            self.assertEqual(peak["held"], sum(peak[k] for k in ("anonymous", "shared", "locked", "huge", "swap")))
+            self.assertEqual(ram["with_files_peak"], peak["held"] + peak["files"])
+        # The file is in the second sum either way, and only once.
+        self.assertLess(abs(locked["with_files_peak"] - mapped["with_files_peak"]), 2 << 20)
+
+    def test_what_is_locked_and_no_file(self):
+        def mapping(device, inode, path, **sizes):
+            return (f"7f0000000000-7f0000400000 rw-s 00000000 {device} {inode}    {path}\n"
+                    + "".join(f"{name}:    {size} kB\n" for name, size in sizes.items()) + "VmFlags: rd wr lo\n")
+        smaps = (mapping("00:24", 7, "/models/a b.gguf", Pss=4096, Anonymous=1024, Locked=4096)
+                 + mapping("00:1b", 8, "/dev/shm/segment", Pss=512, Anonymous=0, Locked=512)
+                 + mapping("00:01", 9, "/dev/zero (deleted)", Pss=256, Anonymous=0, Locked=256)
+                 + mapping("00:00", 0, "", Pss=2048, Anonymous=2048, Locked=2048))
+        mounts = ("43 39 0:27 / /dev/shm rw,nosuid shared:3 - tmpfs tmpfs rw\n"
+                  "30 1 0:36 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw\n")
+        found = agent_load.mappings(smaps, agent_load.tmpfs_devices(mounts))
+        self.assertEqual(agent_load.locked_files(found), 3072 << 10)
+        self.assertEqual(agent_load.shared_memory(found, {}), 768 << 10)
+        self.assertEqual(agent_load.shared_memory(found, {"9": 1}), 512 << 10)
+
+    def test_the_fall_of_the_available_ram_says_since_when(self):
+        with FakeServer() as server:
+            pid = ("--pid", str(os.getpid()))
+            _, out, raw = run(server, *pid)
+            self.assertIn("without what the server took before it", out)
+            self.assertFalse(raw["memory"]["available_fell_with_load"])
+            _, out, raw = run(server, *pid, "--available-before", str(1 << 40))
+        self.assertIn("GiB since before the server started", out)
+        self.assertGreater(raw["memory"]["available_fell"], 1 << 49)
+
     def test_page_locked_buffers_count_whole(self):
         # 2 MiB and 1 MiB of buffers, a private mapping and the device itself, which do not count.
         zero = ("10004600000-10004800000 rw-s 00000000 00:01 236113    /dev/zero (deleted)\n"
@@ -331,8 +397,8 @@ class MemoryOfAProcess(unittest.TestCase):
                 "7f0000000000-7f0000100000 rw-p 00000000 00:01 236115    /dev/zero (deleted)\n"
                 "7f0000200000-7f0000300000 rw-p 00000000 00:00 0\n")
         device = "7f0000400000-7f0000500000 rw-s 00000000 00:05 1042    /dev/nvidiactl\n"
-        self.assertEqual(agent_load.driver_buffers(zero + device), 3 << 20)
-        self.assertEqual(agent_load.driver_buffers(zero), 0)
+        self.assertEqual(agent_load.driver_buffers(zero + device), {"236113": 2 << 20, "236114": 1 << 20})
+        self.assertEqual(agent_load.driver_buffers(zero), {})
 
     def test_no_such_process(self):
         memory = agent_load.Memory(2**22 + 1)
