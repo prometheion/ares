@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC = importlib.util.spec_from_file_location("agent_load", os.path.join(HERE, "agent-load.py"))
@@ -28,7 +29,7 @@ class FakeServer:
     "refuse", "cut", "error", "no usage", the number of tokens to stop after, or a pair of that
     number and the finish_reason."""
 
-    def __init__(self, behave=lambda number, body: None, cached=True):
+    def __init__(self, behave=lambda number, body: None, cached=True, key=None):
         self.bodies = []
         self.running = self.most_running = 0
         lock = threading.Lock()
@@ -38,7 +39,16 @@ class FakeServer:
             def log_message(self, *_):
                 pass
 
+            def refused(self):
+                if key is None or self.headers["Authorization"] == f"Bearer {key}":
+                    return False
+                self.send_response(401)
+                self.end_headers()
+                return True
+
             def do_GET(self):
+                if self.refused():
+                    return
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b'{"data": [{"id": "fake"}]}')
@@ -48,6 +58,8 @@ class FakeServer:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.refused():
+                    return
                 with lock:
                     fake.bodies.append(body)
                     number = len(fake.bodies)
@@ -193,6 +205,21 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsNone(raw["summary"]["cached_tokens"])
         self.assertIn("the server does not tell", out)
+
+
+class Key(unittest.TestCase):
+    def test_a_server_that_asks_for_a_key(self):
+        with FakeServer(key="secret-1") as server:
+            code, out, raw = run(server, "--api-key", "secret-1")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("secret-1", out + json.dumps(raw))
+            with unittest.mock.patch.dict("os.environ", {"AGENT_LOAD_API_KEY": "secret-1"}):
+                self.assertEqual(run(server)[0], 0)
+            with unittest.mock.patch.dict("os.environ"):
+                os.environ.pop("AGENT_LOAD_API_KEY", None)
+                code, out, _ = run(server)
+            self.assertEqual(code, 1)
+            self.assertIn("401", out)
 
 
 class Failures(unittest.TestCase):
