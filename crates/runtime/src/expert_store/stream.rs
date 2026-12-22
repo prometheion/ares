@@ -170,6 +170,36 @@ impl<D: SlotDevice> ExpertStore<D> {
         Ok(placed)
     }
 
+    /// Queues reads from the file of the experts of `layer` that `owned` names and that neither
+    /// tier holds nor has on its way, in the order they lie in the file, as many as the layer's
+    /// RAM tier has free slots (#194): a pass that streams asks this for the layer after the one
+    /// it streams next, so that what the drive brings meanwhile goes up with that layer's stream
+    /// rather than after its record. They go as guesses, behind every read a step waits for, into
+    /// free slots only (nothing is evicted for them), and the layer's record drops those that
+    /// have not started. Returns how many were queued; nothing between steps.
+    pub fn stream_ahead(&mut self, layer: usize, owned: &dyn Fn(u32) -> bool) -> usize {
+        if !self.learning || !self.in_step || self.layers[layer].drafter {
+            return 0;
+        }
+        let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
+        let outside: Vec<u32> = (0..self.heat.layer(layer).len() as u32)
+            .filter(|e| {
+                owned(*e)
+                    && !vram.contains(*e)
+                    && !vram.is_loading(*e)
+                    && !ram.contains(*e)
+                    && !ram.is_loading(*e)
+            })
+            .take(ram.n_free())
+            .collect();
+        if outside.is_empty() {
+            return 0;
+        }
+        self.stats.stream_ahead += outside.len() as u64;
+        self.guesses.guess(&mut self.ram.sets, layer, &outside, self.step);
+        outside.len()
+    }
+
     /// Takes the streamed layers whose uploads the devices have run: their RAM copies may give
     /// way again. Never waits.
     pub(super) fn poll_stream(&mut self) -> Result<(), StoreError> {

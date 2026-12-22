@@ -3780,3 +3780,78 @@ fn a_stream_uploads_what_vram_lacks_into_the_loan_the_hottest_first() {
     rig.store.return_scratch(0).unwrap();
     rig.settle();
 }
+
+/// A pass that streams reads ahead what no tier holds of a layer (#194): into the RAM tier's
+/// free slots, in the order of the file and behind every read a step waits for, so that the
+/// layer's stream finds it there; where RAM has no free slot nothing is read, and nothing is
+/// evicted for it.
+#[test]
+fn a_stream_reads_ahead_what_no_tier_holds_into_free_ram_slots_only() {
+    let mut rig = rig(8, 16, |config| config.stream_slots = vec![8]);
+    let picks: Vec<u32> = (0..8).collect();
+    rig.step(&[&picks, &picks, &picks]);
+    // VRAM keeps a slot of each layer free between steps.
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.held(layer), (7, 8), "layer {layer}");
+    }
+    rig.store.take_stats();
+    // Between steps nothing is read ahead.
+    assert_eq!(rig.store.stream_ahead(0, &|_| true), 0);
+    rig.store.begin_step().unwrap();
+    assert_eq!(rig.store.stream_ahead(0, &|_| true), 8);
+    assert_eq!(rig.store.stream_ahead(1, &|e| e % 2 == 1), 4);
+    rig.settle_guesses(|store| (8..EXPERTS).all(|e| store.in_ram(0, e)));
+    for expert in 8..EXPERTS {
+        assert!(rig.store.in_ram(0, expert), "layer 0 expert {expert}");
+        assert_eq!(rig.store.in_ram(1, expert), expert % 2 == 1, "layer 1 expert {expert}");
+    }
+    // Nothing gave way for them: the copies of VRAM's experts stay.
+    assert_eq!(rig.store.held(0), (7, 16));
+    assert_eq!(rig.store.held(1), (7, 12));
+    // The layer's stream takes them from there.
+    let loan = lend_after_step(&mut rig, 8 * SLOT_BYTES);
+    let half = StreamHalf { pool: loan.pool, at: u64::from(loan.first) * loan.stride, slots: 8 };
+    rig.store.begin_step().unwrap();
+    // The used experts VRAM gave up go first (they have heat), then those read ahead.
+    let used = (0..8).filter(|e| !rig.store.in_vram(0, *e)).count();
+    let streamed = rig.store.stream_layer(0, &half, &|_| true).unwrap();
+    let experts: Vec<u32> = streamed.iter().map(|(e, _)| *e).collect();
+    assert_eq!(experts.len(), 8);
+    let ahead: Vec<u32> = (8..EXPERTS).take(8 - used.min(8)).collect();
+    assert_eq!(experts[used.min(8)..], ahead[..], "{experts:?}");
+    rig.settle();
+    rig.store.end_step().unwrap();
+    rig.settle();
+    assert_eq!(rig.store.take_stats().stream_ahead, 12);
+    rig.store.return_scratch(0).unwrap();
+    rig.settle();
+
+    // A RAM tier without a free slot reads nothing ahead: the copies of VRAM's experts stay.
+    let mut full = rig_full();
+    full.store.begin_step().unwrap();
+    assert_eq!(full.store.stream_ahead(0, &|_| true), 0);
+    full.settle();
+    full.store.end_step().unwrap();
+    assert_eq!(full.store.take_stats().stream_ahead, 0);
+}
+
+/// A loan of `bytes` taken between steps, once the step before has ended.
+fn lend_after_step(rig: &mut Rig, bytes: u64) -> ScratchLoan {
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let loan = lend_one(&mut rig.store, bytes).unwrap().expect("a loan");
+    rig.settle();
+    assert!(rig.store.scratch_ready(0).unwrap());
+    loan
+}
+
+/// A store whose RAM tier is full: eight slots a layer in each tier, every one used.
+fn rig_full() -> Rig {
+    let mut rig = rig(8, 8, |_| {});
+    for first in [0u32, 8] {
+        let picks: Vec<u32> = (first..first + 8).collect();
+        rig.step(&[&picks, &picks, &picks]);
+    }
+    rig.store.take_stats();
+    rig
+}
