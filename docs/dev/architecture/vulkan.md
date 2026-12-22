@@ -558,8 +558,8 @@ the kernels that append new cells and convert exact tiles.
   CUDA's, worked out for items of 16 vectors. The planner aims for three workgroups per
   multiprocessor (`Device::multiprocessors`, `src/multiprocessors.rs`). NVIDIA's and AMD's drivers
   report the count (`VK_NV_shader_sm_builtins`, `VK_AMD_shader_core_properties2` or
-  `VK_AMD_shader_core_properties`), so every load of a card cuts a step alike and writes the same
-  text. Elsewhere (Intel) it is measured once for the process, as how many workgroups of 1024
+  `VK_AMD_shader_core_properties`), so every load of a card cuts a step's attention
+  alike. Elsewhere (Intel) it is measured once for the process, as how many workgroups of 1024
   invocations take the time of one; each launch is compared with launches of one workgroup right
   beside it, since the clocks of a card that was idle rise while it is measured (#490,
   [vulkan-kernels.md](../experiments/vulkan-kernels.md#the-count-of-multiprocessors-2026-12-22)).

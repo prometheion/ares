@@ -89,7 +89,7 @@ const TRIES: u32 = 40;
 /// tokens a second after 16K tokens instead of 42, #490.) Other work on the card makes a launch
 /// longer and never shorter, so a few fast ones show that so many fit, however many were slow.
 fn most_at_once(limit: u32, time: &mut dyn FnMut(u32) -> Result<f32>) -> Result<u32> {
-    let mut single =
+    let single =
         |time: &mut dyn FnMut(u32) -> Result<f32>| -> Result<f32> { Ok(time(1)?.min(time(1)?)) };
     let mut fits = |n: u32| -> Result<bool> {
         let mut before = single(time)?;

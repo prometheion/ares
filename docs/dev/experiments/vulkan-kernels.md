@@ -258,6 +258,22 @@ measures again after it has read its weights, with the card idle meanwhile, so t
 and the plan was cut for 1. The planner then aimed for 3 items and gave each of the 4 KV heads one
 that reads the whole context.
 
+The 27B (IQ2_XXS, no drafters, 15,765 tokens of prompt) says the same. With the count set to 1
+(`ARES_TEST_VULKAN_MULTIPROCESSORS=1`) it reserves the slow loads' 218.3 KiB of attention plans and
+221.9 MiB of step scratch and decodes at their 9.3 tokens a second. With the driver's count ten loads
+in a row reserved 231.4 KiB and 225.8 MiB and decoded at 40.5 to 41.6 tokens a second.
+
+The text still varies from load to load, though no longer by the plan: nine of the ten wrote one
+text and the tenth another, which is also what the slow loads wrote. The conductor sizes the pieces
+of a prompt by measured times, so they differ between loads (the log's progress lines show it), and
+rows read in other pieces may round otherwise. That this decides it here is not shown: two loads
+with the same progress lines wrote different texts.
+
+A mixture's sparse attention suffers less from a wrong
+count: one row's list of 2,051 cells took 440 us a layer when cut for one multiprocessor, and 63 us
+when cut for 41, 46 or 64. An RX 9070 XT through RADV measured 64 in three loads (a user's log,
+2026-12-22), which is its count of compute units.
+
 One layer's attention of one row (`vk_attention_bench`, 4 KV heads of 6 query heads, `q8`), by the
 items the planner aims for, in us:
 
