@@ -188,6 +188,55 @@ impl ContextFit {
     }
 }
 
+/// The cells a row has to read before what a step took beyond the load's price
+/// is as much the cells' as the load's own error: a step counts for the cost of
+/// a cell in full where its rows stand much deeper, and hardly where they stand
+/// shallower.
+const SHALLOW: f64 = 1024.0;
+
+/// What a cell that the rows read costs, from what steps took beyond the
+/// price of their rows at load: the least squares of
+/// `excess = per_cell * cells`, a line through zero, because the load measured
+/// the same rows with next to no cells.
+///
+/// That one number can be told from any step that reads cells, also where
+/// every step has the same rows at nearly the same depth (one request that
+/// decodes, one long prompt read in pieces), which is where the three terms of
+/// [`ContextFit`] cannot be told apart. A step counts by the square of its
+/// cells, so the steps deep in a context, whose price turns on the term, set
+/// it; at the start of a context, where a few milliseconds of a busy machine
+/// over a few cells would be read as a dear cell, a step says little
+/// ([`SHALLOW`]). It holds for a model whose steps do the same work as those of the load;
+/// one whose steps wait for what they fetch takes longer for other reasons.
+#[derive(Clone, Debug)]
+pub(crate) struct ExcessFit {
+    decay: f64,
+    sum_cc: f64,
+    sum_cy: f64,
+}
+
+impl ExcessFit {
+    /// A fit that weighs each step `decay` times the step after it.
+    pub(crate) fn new(decay: f64) -> Self {
+        assert!(decay > 0.0 && decay <= 1.0, "decay must be in (0, 1]");
+        Self { decay, sum_cc: 0.0, sum_cy: 0.0 }
+    }
+
+    /// Records that a step that carried `load` took `ms` milliseconds more
+    /// than its rows did at load (less, when negative).
+    pub(crate) fn observe(&mut self, load: Load, ms: f64) {
+        let c = load.cells as f64;
+        let shallow = f64::from(load.rows) * SHALLOW;
+        self.sum_cc = self.sum_cc * self.decay + c * c + shallow * shallow;
+        self.sum_cy = self.sum_cy * self.decay + c * ms;
+    }
+
+    /// Milliseconds a cell, never negative; 0 before a step read any.
+    pub(crate) fn per_cell_ms(&self) -> f64 {
+        if self.sum_cc > 0.0 { (self.sum_cy / self.sum_cc).max(0.0) } else { 0.0 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

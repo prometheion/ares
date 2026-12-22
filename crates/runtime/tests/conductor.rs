@@ -165,6 +165,9 @@ fn a_round_says_what_its_draft_rows_are_worth() {
     let model = model(repeating);
     let seen = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
     let watch = seen.clone();
+    // An engine that measured nothing at its start has no price for its first
+    // round, so that one says nothing.
+    let mut priced = false;
     let rt = runtime_with(&model, config(true, 4096), |e| {
         e.with_delay(Duration::from_micros(200)).with_observer(move |record| {
             if record.drafts_only() {
@@ -173,6 +176,9 @@ fn a_round_says_what_its_draft_rows_are_worth() {
             for i in 0..record.segments() {
                 let s = record.segment(i);
                 if s.direct {
+                    continue;
+                }
+                if !std::mem::replace(&mut priced, true) && record.row_worth(s.row0).is_none() {
                     continue;
                 }
                 let worth: Vec<f32> = (s.row0..s.row0 + s.n_rows)
@@ -1389,13 +1395,13 @@ fn windows_priced_out_on_a_cold_start_are_tried_again_and_chosen_when_they_pay()
     warm.store(true, Ordering::Relaxed);
     alone(&rt, "a long and easy text", Some(700));
     // For as long as the windows' prices are current nothing is drafted: a
-    // row that costs 9 ms is not worth a draft. After 256 steps they are old
-    // and tried at the price of the one row that runs, and from the first
+    // row that costs 9 ms is not worth a draft. After 256 rounds (the step of
+    // the prompt before them is none) they are old and tried at the price of the one row that runs, and from the first
     // trial on the windows are measured warm and chosen: the whole launch,
     // once the drafts have shown how good they are.
     let seen: Vec<Seen> = steps.lock().unwrap()[warm_up..].to_vec();
     let first = seen.iter().position(|s| s.windows > 0).expect("a window");
-    assert_eq!(first, ares_sched::PRICE_OLD as usize + 1, "the first window");
+    assert_eq!(first, ares_sched::PRICE_OLD as usize + 2, "the first window");
     let rows: Vec<u32> = seen[first..].iter().map(|s| s.rows).collect();
     let full = rows.iter().position(|rows| *rows == 8).expect("a window of a whole launch");
     assert!(full <= 12, "{rows:?}");

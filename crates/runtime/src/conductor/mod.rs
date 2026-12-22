@@ -862,8 +862,13 @@ pub(crate) struct Conductor {
     by_id: HashMap<RequestId, Place>,
     next_seq: u32,
     active: usize,
-    /// What a step costs by its rows, measured at load and kept up to date.
+    /// What a round costs by its rows and the cells they read, measured at
+    /// load and kept up to date by the rounds that run.
     prices: PriceTable,
+    /// The same of a step for prompts, kept up to date by those: hundreds of
+    /// rows share a pass over their cells, so a cell costs them a fraction of
+    /// what it costs a round.
+    prompt_prices: PriceTable,
     /// The model's drafters, in its order, and what the engine knows of them:
     /// what their drafts are worth and cost, the bars of their links and the
     /// worth of a token.
@@ -1079,6 +1084,7 @@ impl Conductor {
             rx,
             active: 0,
             prices: PriceTable::with_estimate(estimate),
+            prompt_prices: PriceTable::with_estimate(estimate),
             drafting,
             drafters,
             bars: Vec::with_capacity(max_rows as usize),
@@ -1247,6 +1253,7 @@ impl Conductor {
             Command::Trim => {}
             Command::AgePrices => {
                 self.prices.age();
+                self.prompt_prices.age();
                 self.drafting.chains.iter_mut().for_each(ares_sched::Curve::age);
             }
             Command::MeasurePrices { reply } => {
@@ -1309,6 +1316,14 @@ impl Conductor {
         self.published.clone()
     }
 
+    /// What a step costs now by its rows, with next to no context: a round up
+    /// to the rows a round can have, a step for prompts above.
+    fn step_prices(&self) -> Vec<(u32, f64)> {
+        let most = self.model.draft_rows().max(self.config.max_slots);
+        let rounds = self.prices.points().filter(|(rows, _)| *rows <= most);
+        rounds.chain(self.prompt_prices.points().filter(|(rows, _)| *rows > most)).collect()
+    }
+
     /// A copy of the statistics as they are now.
     fn stats_copy(&mut self) -> StatsCopy {
         self.stats.counters.device_wakes = self.exec.device_wakes();
@@ -1320,7 +1335,7 @@ impl Conductor {
         StatsCopy {
             stats: self.stats.clone(),
             calibration: self.calibration.clone(),
-            step_ms: self.prices.points().collect(),
+            step_ms: self.step_prices(),
             chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
             pages_free: self.pool.free_pages(),
             pages_capacity: self.pool.capacity(),
@@ -1465,7 +1480,7 @@ impl Conductor {
     /// the time bound by the price of a step (halved until it does; a price not yet measured
     /// fits).
     fn piece_rows(&self, deepest: u64) -> u32 {
-        let (span, prices) = (self.span, &self.prices);
+        let (span, prices) = (self.span, &self.prompt_prices);
         let mut piece = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
         while piece > MIN_PIECE
             && prices.ms(load_of(span, deepest, piece)).is_some_and(|ms| ms > self.config.piece_ms)
@@ -1874,7 +1889,7 @@ impl Conductor {
         let generating = self.generating_besides(paused_slot);
         let deepest = self.deepest_prompt();
         let piece = self.piece_rows(deepest);
-        let (span, prices) = (self.span, &self.prices);
+        let (span, prices) = (self.span, &self.prompt_prices);
         let standing = self.standing();
         let pending = Pending {
             generating,

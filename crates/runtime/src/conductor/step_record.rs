@@ -176,7 +176,9 @@ impl Conductor {
         // A step the model paused, or one that went on where it was paused, did
         // part of its rows' work.
         if observe && !self.output.paused {
-            self.prices.observe(load, step_ms);
+            let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+            let prices = if prompt { &mut self.prompt_prices } else { &mut self.prices };
+            prices.observe(load, step_ms);
         }
         self.tally_cache_worth();
         // The round took its chains and its rows.
