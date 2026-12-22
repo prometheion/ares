@@ -82,7 +82,8 @@ language model reads ([Images in a prompt](#images-in-a-prompt)).
 | Groups | a block's work before and after attention is row by row, so it runs 2048 patches at a time. What grows with the image is the residual, query, key, value and the attention output (16.5 KiB a patch): scratch is 336.6 MiB for 4096 rows, 133 MiB for 1024 (its attention-output region also takes the merged rows at the end, which are wider). Groups of 4096 patches were 1.6 to 3.8 % faster on both cards but cost 68 MiB more scratch from 1024 rows on; the VRAM is worth more to the language model. |
 
 **Two homes for the weights** (`qwen3vl::Home`, `--mmproj-weights`; llama.cpp's `mmproj` with and
-without `no-mmproj-offload`). The weights are one image of bytes in the device's layout, cut into
+without `no-mmproj-offload`; the code is `crate::vision::placed`, which Muse Glimmer's tower
+shares). The weights are one image of bytes in the device's layout, cut into
 units: the stem (patch matrix, bias, position table), each of the 27 blocks (29.1 MiB), and the
 merger's two matrices in parts of whole tiles of output rows no larger than a block (2 and 2 parts
 for the 27B's projector, 2 and 1 for Flash-Next's).
