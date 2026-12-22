@@ -721,6 +721,12 @@ tile kernels where the device has them for the weight's type, else the decode ke
 time (`Drafter::product_at`). The tile kernels of every type but Q4_K round the activations to f16
 where the decode kernels and CUDA's tiles of most types round them to int8, so the drafts of a wide
 pass may part from CUDA's, or from narrow passes', at a near tie (`model/tests/dflash.rs`).
+A mixture's greedy text with drafts is the text without, token for token, and the drafter on a
+device of its own drafts there what it drafts beside the head, once every expert has a slot in
+VRAM: Vulkan reads no expert where it lies in RAM, so a cold store's misses go to the CPU or to an
+upload as the costs of the moment say, and the CPU's arithmetic flips a near tie now and then (the
+made-up mixture of `model/tests/qwen4exp_runtime.rs`: the first text parted in 2 of 10 cold loads,
+in none of 10 with the tiers filled, whose log-probabilities equal the text's without drafts).
 
 ## The mixture models' kernels (#42)
 

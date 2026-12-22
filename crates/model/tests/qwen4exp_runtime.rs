@@ -6131,10 +6131,16 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
 /// when `away`, the model holds the 4070 and the drafter with its ring and a copy of the draft
 /// head the 3060. Every window carries three of its drafts, one sequence at a time and two at
 /// once, and after a prompt of 1100 tokens, read 8 rows a step (a mixture's most on Vulkan).
-/// The text is the text without drafts up to a near tie, judged as Flash-Next's are: on Vulkan
-/// the short texts may part too (2026-12-22: one run in 29, with the drafter on its own
-/// device, parted one sequence at a time at token 16; the test did not yet say by how much).
-/// One sequence at a time the drafter drafts on its own device what it drafts beside the head.
+/// The text is the text without drafts, token for token (after the long prompt, up to a near
+/// tie, as on CUDA), and one sequence at a time the drafter drafts on its own device what it
+/// drafts beside the head.
+///
+/// Every expert has a VRAM slot before the first request ([`warm`]): Vulkan reads no expert
+/// where it lies in RAM, so a miss of a cold store is uploaded or computed on the CPU, whichever
+/// the measured costs say at that moment, and the CPU's arithmetic is not the device's. With a
+/// cold store the first text parted now and then at a near tie (2026-12-22: 3 runs in 59, at
+/// token 16 of the first prompt, 0.249 nats below the token without drafts, beside the head as
+/// well as away).
 #[test]
 fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_the_head() {
     let Some(devices) = common::gpu::vulkan_list() else { return };
@@ -6147,8 +6153,13 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
     let prompts = [prompt(40, 3), prompt(29, 8)];
     let long = prompt(1100, 5);
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let judged = Sampling {
+        logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+        ..greedy.clone()
+    };
     let mut runs = Vec::new();
     for away in [false, true] {
+        let place = if away { "on its own device" } else { "beside the head" };
         let (runtime, model) = start_dflash_with(
             vec![devices[0].clone()],
             away.then(|| devices[1].clone()),
@@ -6157,6 +6168,7 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
             (MAX_ROWS, CELLS),
             4,
         );
+        warm(&model);
         runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
         let alone: Vec<Vec<u32>> =
             prompts.iter().zip(1..).map(|(p, id)| ask(&runtime, id, p, 40)).collect();
@@ -6171,19 +6183,15 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
             .collect();
         let counters = runtime.snapshot().expect("the runtime is running").counters;
         runtime.measure_drafts(None);
-        let judged = Sampling {
-            logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
-            ..greedy.clone()
-        };
         let plain: Vec<Said> = prompts
             .iter()
             .zip(21..)
             .map(|(p, id)| ask_sampled(&runtime, id, p, 40, judged.clone(), false))
             .collect();
+        assert_nothing_missed(&model, &format!("the texts with filled tiers, {place}"));
         let report = model.away_report();
         runtime.shutdown();
         let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
-        let place = if away { "on its own device" } else { "beside the head" };
         eprintln!(
             "RES DFlash on Vulkan {place}: {} passes, {:.3} ms a pass; tested by position {:?}, \
              accepted {:?}; {report:?}",
@@ -6196,21 +6204,17 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
             [("one sequence at a time", &alone), ("two sequences at once", &together)]
         {
             for (got, (want, probs)) in texts.iter().zip(&plain) {
-                let Some(at) = got.iter().zip(want).position(|(a, b)| a != b) else {
-                    assert_eq!(got.len(), want.len(), "the drafts changed the length, {what}");
-                    continue;
-                };
-                let there = probs.get(at).expect("the reply without drafts reports every token");
-                let alternative = there.alternatives.iter().find(|a| a.token == got[at]);
-                let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
-                eprintln!(
-                    "RES DFlash on Vulkan {place}, {what}: the text parts at token {at}, {behind} \
-                     below the token without drafts"
-                );
-                assert!(
-                    behind <= NEAR_TIE_NATS,
-                    "the drafts changed the text, {what}, at token {at}: {got:?} against {want:?}"
-                );
+                if let Some(at) = got.iter().zip(want).position(|(a, b)| a != b) {
+                    let there =
+                        probs.get(at).expect("the reply without drafts reports every token");
+                    let alternative = there.alternatives.iter().find(|a| a.token == got[at]);
+                    let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+                    panic!(
+                        "the drafts changed the text {place}, {what}, at token {at}, {behind} \
+                         below the token without drafts: {got:?} against {want:?}"
+                    );
+                }
+                assert_eq!(got.len(), want.len(), "the drafts changed the length, {what}");
             }
         }
         assert!(tested[0] >= 20, "the drafter drafted: {tested:?}");
@@ -6218,7 +6222,7 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
         if let Some(report) = report {
             assert!(report.taken > 0 && report.taken <= report.room, "{report:?}");
         }
-        let (runtime, _) = start_dflash_with(
+        let (runtime, model) = start_dflash_with(
             vec![devices[0].clone()],
             away.then(|| devices[1].clone()),
             &path,
@@ -6226,30 +6230,32 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
             (MAX_ROWS, 2048),
             4,
         );
+        warm(&model);
         runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
         let drafted = ask(&runtime, 31, &long, 24);
         let wide = runtime.snapshot().expect("the runtime is running").counters;
         runtime.measure_drafts(None);
-        let judged = Sampling {
-            logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
-            ..greedy.clone()
-        };
-        let (undrafted, probs) = ask_sampled(&runtime, 32, &long, 24, judged, false);
+        let (undrafted, probs) = ask_sampled(&runtime, 32, &long, 24, judged.clone(), false);
         runtime.shutdown();
         eprintln!(
-            "RES DFlash on Vulkan {} after {} tokens of prompt: {} steps, {} passes; tested by \
-             position {:?}, accepted {:?}",
-            if away { "on its own device" } else { "beside the head" },
+            "RES DFlash on Vulkan {place} after {} tokens of prompt: {} steps, {} passes; tested \
+             by position {:?}, accepted {:?}",
             long.len(),
             wide.steps,
             wide.model_draft_steps,
             &wide.drafts_tested_at[2][..4],
             &wide.drafts_accepted_at[2][..4],
         );
+        // After the long prompt the made-up model's logits are flat: a window's rows may part
+        // from the rows alone at a near tie, judged as Flash-Next's are (as on CUDA).
         if let Some(at) = drafted.iter().zip(&undrafted).position(|(a, b)| a != b) {
             let there = probs.get(at).expect("the reply without drafts reports every token");
             let alternative = there.alternatives.iter().find(|a| a.token == drafted[at]);
             let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+            eprintln!(
+                "RES DFlash on Vulkan {place}: the reply after the long prompt parts at token \
+                 {at}, {behind} below the token without drafts"
+            );
             assert!(
                 behind <= NEAR_TIE_NATS,
                 "the drafts changed the text after a long prompt at token {at}: {drafted:?} \
