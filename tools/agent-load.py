@@ -25,6 +25,9 @@ The first line of the system prompt holds a run tag, by default a new one each t
 nothing of an earlier one in the prompt cache. `--tag` with an earlier run's tag sends its requests
 again.
 
+For a server that asks for a key, set AGENT_LOAD_API_KEY, or give `--api-key` (which other users of
+the machine can see in the process list). `--json` does not write it.
+
 Give the server at least as many slots as there are agents. A prompt counts as waiting from its
 request to its first token, and that includes a wait in the server's queue. A server that queues
 requests writes the other replies at full speed meanwhile, which makes "one reply, another prompt
@@ -205,15 +208,16 @@ def work_id(args, agents):
 
 
 class Server:
-    def __init__(self, url, timeout, model=None):
+    def __init__(self, url, timeout, model=None, key=None):
         parts = urllib.parse.urlsplit(url)
         self.connect = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         self.host, self.path, self.timeout = parts.netloc, parts.path.rstrip("/"), timeout
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.model = model or self.first_model()
 
     def first_model(self):
         connection = self.connect(self.host, timeout=self.timeout)
-        connection.request("GET", f"{self.path}/v1/models")
+        connection.request("GET", f"{self.path}/v1/models", headers=self.headers)
         response = connection.getresponse()
         body = response.read()
         connection.close()
@@ -239,7 +243,7 @@ class Server:
         connection = self.connect(self.host, timeout=self.timeout)
         try:
             connection.request("POST", f"{self.path}/v1/chat/completions", body=data,
-                               headers={"Content-Type": "application/json"})
+                               headers={"Content-Type": "application/json", **self.headers})
             response = connection.getresponse()
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}: {response.read()[:300].decode(errors='replace')}")
@@ -642,6 +646,8 @@ def json_object(text):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="without /v1")
+    parser.add_argument("--api-key", metavar="KEY", default=os.environ.get("AGENT_LOAD_API_KEY"),
+                        help="sent as a bearer token; without it AGENT_LOAD_API_KEY of the environment")
     parser.add_argument("--model", help="the first of /v1/models if not given")
     parser.add_argument("--agents", type=int, default=4)
     parser.add_argument("--turns", type=int, default=10)
@@ -682,7 +688,7 @@ def main(argv=None):
     system = system_prompt(tag)
     work = work_id(args, agents)
     try:
-        server = Server(args.url, args.timeout, args.model)
+        server = Server(args.url, args.timeout, args.model, args.api_key)
     except Exception as error:  # noqa: BLE001
         print(f"no server at {args.url}: {error}", file=sys.stderr)
         return 1
@@ -722,7 +728,7 @@ def main(argv=None):
     print(table(summary, used))
     print(f"{'load average, before and after':<35}{load[0][0]} and {load[1][0]}")
     if args.json:
-        setup = {name: value for name, value in vars(args).items() if name != "json"}
+        setup = {name: value for name, value in vars(args).items() if name not in ("json", "api_key")}
         args.json.write_text(json.dumps({
             "setup": setup | {"model": server.model, "tag": tag, "work": work, "load_average": load},
             "summary": summary, "memory": used, "requests": records}, ensure_ascii=False, indent=1))
