@@ -621,11 +621,12 @@ q7 to q4 a draft tree's row cut its items by the table's kinds where the plan ha
 so the kernel read the exact pool at a page's number: NaN logits, an unmapped address, or another
 tile's cells. Not rerun on the merged tree with the retelling and new-reply prompts.
 
-## The round's commit, the selector's two kernels and the layouts for the window (2026-12-22, #14)
+## The round's commit and the selector's two kernels; the layouts for the window, dropped (2026-12-22, #14)
 
 The second batch of the lane: V7 (one commit launch for every recurrent layer, CUDA and Vulkan), D3
 (the selector's lattice in a block for each position, then the walk) and V5 (the weight layouts are
-chosen for the rows of the window). The 27B (`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, the draft
+chosen for the rows of the window; dropped after the review's A B A B, below). The 27B
+(`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, the draft
 vocabulary of the English and German list, the DFlash drafter of its own or the model's MTP block)
 and Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, its DFlash drafter) on the RTX 4070
 and RTX 3060, tensor split, `--context 16384 --parallel 1`, greedy requests of 300 tokens (German,
@@ -669,6 +670,18 @@ their gaps. The price of a step at load, mean over the three pairs (DFlash) and 
 round of 32.8 ms (0.6 %): too little for a request's speed to show, and kept for what the trace
 shows (the round's own part of it: `commit+stage`, 0.62 ms down to 0.43 ms).
 
+*The trade, for whoever decides.* V7's gain shows in the trace, the price of a step at load and the
+launch count, not in a request's speed (medians of three pairs, DFlash: -0.3, +0.5, +0.5 %; MTP, two
+pairs: -1.0, +2.1, +0.4 %: inside the spread). It costs 856 added and 149 removed lines in 25 files
+(the test is 199 of the added; 51 lines in the CUDA kernels' headers and 81 of launch code, three
+Vulkan entry points of 3 to 5 lines over shader bodies that moved into included files, the trait
+method `commit_layers` and the table on both backends, 179 lines in `blocks/recurrent.rs`), and the
+Vulkan twin has to be kept equal to the CUDA kernels by hand (the test compares both with the
+per-layer commit). Nothing else depends on it: `git revert 0805ec6b` applies to the branch's tip
+without a conflict. VRAM: the commit table, 64 bytes for each recurrent layer a device holds (48
+layers: 3.0 KiB on each card of the 27B, "qwen35 commit table" in the ledger); the scratch of the
+commit kernels is the old one.
+
 **D3: the selector.** `ares_dflash_select` was one block that walked the positions one after another
 (116.8 us on the 27B, 221.5 us on Glimmer, 297 to 393 passes a trace). `ares_dflash_lattice` is a
 block for each position and `ares_dflash_walk` a warp for each sequence: 21.0 and 6.9 us on the 27B,
@@ -679,29 +692,74 @@ medians of three pairs, German, English, code: 85.6 against 85.5, 122.7 against 
 (code is the mode lottery: 90.2 against 84.8), and 62.7 against 62.2, 57.0 against 59.2, 68.7
 against 71.1 on Glimmer. The lattice, the tokens and the drafts are the old kernel's to the bit
 (`the_lattice_and_walk_are_the_select`, run with the old kernel as well: 16 passes of each of
-8 shapes on both cards), the shares to 1e-5 (the device's `__expf`).
+8 shapes on both cards), the shares to 1e-5 (the device's `__expf`). VRAM: none. The lattice is the
+buffer the old kernel wrote (no allocation changed: the drafter's scratch reads 104.9 MiB on the 27B
+and 143.0 to 143.1 MiB on Glimmer before and after, the tenth of a MiB being the padding of the draft
+head's layout, which varies from load to load).
 
-**V5: layouts for the window.** The choice of a matrix's layout timed a decode step with one row;
-it now takes the rows of the window (at most 8) where the model drafts. The price of a step at load,
-mean of three pairs, in ms: 27B with DFlash 29.93 down to 29.23 at 8 rows (28.00 to 27.60 at 6, 27.07
-to 26.90 at 5, 26.27 to 26.10 at 4; at one row 24.17 and 24.20); 27B with the MTP block (two pairs)
-29.50 to 29.15 at 8 rows, none at 3 and 4; Glimmer's steps do not change (28.27 and 28.23 at 8 rows),
-but the price of a pass of its drafter drops from 6.65 to 5.65 ms (the pass was not traced: the draft
-head's layout is chosen for the rows of the window as well), the 27B's stays 3.30. The load takes as long
-(27B 8.1 s, Glimmer 14.8 to 15.6 s on both). Tokens a second, medians of three pairs: 27B with
-DFlash 85.6 against 86.0 (German), 123.7 against 124.0 (English); Glimmer 64.8 against 64.9, 61.8
-against 61.9, 71.3 against 73.3 (code); 27B with MTP, two pairs, 84.9 against 83.0, 98.2 against
-97.3, 75.5 against 76.1 (German is 2 % lower with V5 in these two pairs, with the same drafts accepted
-within 3 of 360; the two pairs of the last table, merged tree against main, show +0.6 %: the pairs do not
-settle whether the 2 % was V5 or the spread of two sessions: in the second of them both sides read the
-same reply (hash `6b9ed7`) and accepted 183 and 180 of 360 drafts).
-As the owner decided, the choice may place a matrix otherwise than a load
-without a drafter does; against the reference both stay within the old limits
-(`the_layouts_are_probed_at_the_rows_of_the_window`, `the_synthetic_model_in_either_layout_matches_the_reference`).
+**V5: layouts for the window (dropped).** The choice of a matrix's layout timed a decode step with
+one row; V5 took the rows of the window (at most 8) where the model drafts. The price of a step at
+load, mean of three pairs, in ms: 27B with DFlash 29.93 down to 29.23 at 8 rows (28.00 to 27.60 at 6,
+27.07 to 26.90 at 5, 26.27 to 26.10 at 4; at one row 24.17 and 24.20); 27B with the MTP block (two
+pairs) 29.50 to 29.15 at 8 rows, none at 3 and 4; Glimmer's steps do not change (28.27 and 28.23 at 8
+rows), but the price of a pass of its drafter fell from 6.65 to 5.65 ms (the draft head's layout is
+chosen for the rows of the window as well), the 27B's stayed 3.30. Those pairs were from builds
+without #472 and their tokens a second said little (27B with MTP, two pairs: German 84.9 against
+83.0, English 98.2 against 97.3, code 75.5 against 76.1; DFlash and Glimmer within 1 %, 73.3 against
+71.3 on Glimmer's code), and the 27B with its MTP block is what production runs, so the review of
+the batch asked for the A B A B that decides it, on the merged tree with #472 in both.
+
+*The A B A B that decides it.* One exclusive hold (20:59 to 21:06, 6 min 53 s, the load average 2.4
+at its start and 2.5 at its end), release servers built from `e7faf4c8`: B with V5, A with
+`decode_rows_of` returning 1, which is what reverting V5 does to the code; the load log of each
+server names the rows its layouts were timed at (the line added in the same round: "chosen by timing
+both at 1 row of a decode step" against "8 rows of a decode step, the rows of the drafter's
+window"). The 27B with its MTP block, four pairs; the 27B with the DFlash drafter and Glimmer, two
+pairs each; 300 tokens, greedy; the numbers are the tokens a second of a request, per session (the
+repeat of the German request in each session is not one: the n-gram drafter finds its own earlier
+reply and accepts 261 of 261 drafts at 263 to 266 tokens a second).
+
+| | request | A, V5 off | B, V5 on | change of the median |
+| --- | --- | --- | --- | ---: |
+| 27B, MTP block, 4 pairs | German | 83.4, 83.2, 81.8, 84.2 | 77.9, 82.7, 82.6, 77.9 | -3.7 % (mean -3.5 %) |
+| | English | 98.1, 93.1, 98.7, 97.4 | 91.9, 98.5, 98.2, 91.8 | -2.8 % (mean -1.8 %) |
+| | code | 91.9, 76.2, 75.1, 74.4 | 76.4, 75.6, 75.5, 75.7 | 0.0 % (the 91.9 is the mode lottery) |
+| 27B, DFlash, 2 pairs | German | 86.4, 83.9 | 85.5, 85.3 | +0.3 % |
+| | English | 120.0, 124.5 | 123.9, 124.1 | +1.4 % |
+| | code | 92.4, 84.1 | 92.9, 92.8 | +5.2 % (A's second session in the slow mode) |
+| Glimmer, 2 pairs | German | 63.0, 64.5 | 64.3, 64.8 | +1.2 % |
+| | English | 59.4, 62.0 | 61.9, 60.9 | +1.2 % |
+| | code | 74.5, 67.4 | 73.5, 68.3 | -0.1 % |
+
+V5 gains nothing a request's speed shows beyond 1 % (DFlash and Glimmer are inside the spread of two
+sessions of one build: Glimmer's English pairs are +4.3 % and -1.7 %), and where production runs,
+the 27B's German with its MTP block, three of four pairs are lower: -6.6, -0.7, +1.0, -7.5 %. The
+two slow sessions of B (the first and the fourth) are the same reply as the others (hash `6b9ed7`)
+with 317 drafted and 166 accepted against 361 and 180 in the other two, where A drafted 338 to 354
+and accepted 177 to 181; the price of a step at load, the price of an MTP draft (1.5 ms a link) and
+the layouts of the four B sessions are the same in all of them, so the cause is the path of the
+drafts, not a price or a layout that differs. Slow modes occur on A too (its second session's
+English, 93.1) and four pairs do not separate one from the other. So the pairs do not show that V5
+costs German, and none shows that it does not: the two pairs before (builds without #472, German
+85.4 and 84.4 against 83.2 and 82.7, -2.3 %) lean the same way, and the rule is that a speed path
+goes on the default path only if its A B gains and that nothing which slows German goes to
+production. V5 is dropped (`741a2740` is reverted in `6baef115`), and what it was worth stays in the
+table above for whoever wants to try it with more sessions: the step at 5 to 8 rows 0.1 to 0.7 ms
+cheaper, and Glimmer's pass 6.6 to 5.6 ms (a load without V5 also read 5.6 to 5.7 in one of its two
+sessions: the draft head's layout is among the choices that go either way within the probe's noise).
+One more reason against it: with V5 the layouts follow the drafter, so the text with drafts differs
+from the text without them (the model's text with drafts could be compared with the text without
+them only under the device layout). VRAM it did not change: the same weights on each device in both
+loads (27B with MTP block 8.88 GiB on the first card: 37 matrices of 959.9 MiB in the file's layout
+and 471 of 7.93 GiB in the device layout without V5, 23 of 614.9 MiB and 485 of 8.27 GiB with it,
+1.1 MiB of padding in both; Glimmer 8.05 and 8.07 GiB).
 
 **The lane against main.** One exclusive hold (16:58 to 17:03, the load 2.4 to 6.3), A B A B in two
 rounds, A is origin/main `3d6d7921` and B the merged tree `4b6bdb91`: the first batch (D1, D4, D2),
-V7, D3 and V5, with #472 in both. The servers and requests as above (Glimmer with K and V in q8, the 27B
+V7, D3 and V5, with #472 in both. (V5 was in that tree and has been dropped since; the tree without it was not measured against main.
+In the fix round V5 moved the 27B's DFlash and Glimmer requests by 1 % at most and the 27B's German
+with the MTP block by -3.5 %, so these changes hold without V5 within about 1 %, and the +0.6 % of
+the MTP German may be higher without it.) The servers and requests as above (Glimmer with K and V in q8, the 27B
 with q5). Tokens a second, the median of the two rounds (the two rounds in brackets where they differ
 by more than 3 %):
 
