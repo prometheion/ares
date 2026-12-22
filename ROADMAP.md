@@ -29,7 +29,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed;
   - #455: the next turn of a drafted reply replays rows from the prompt cache;
   - #378: a panic in the PDF reader aborts a release build;
-  - `ares setup` calls Muse Glimmer a mixture of experts, and a test runs Glimmer from the prompt cache past its attention window.
+  - A test runs Muse Glimmer from the prompt cache past its attention window.
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
   - #210: K and V streamed from the SSD beyond RAM, with the drive's writes cut to the least;
