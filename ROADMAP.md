@@ -25,6 +25,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 - **Bugs:**
   - #490: some loads of a dense model on Vulkan decode 4.5 times slower after a long prompt (in work);
+  - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
   - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed (in work);
   - #455: the next turn of a drafted reply replays rows from the prompt cache (in work);
