@@ -64,7 +64,7 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 - steps: #354, #341;
 - drafting: #247, #22, #456, #57, #205, #358, #359;
 - dense Qwen4: #355, #365;
-- CPU and GPU classes: #26, #209, #340, #435, #444;
+- CPU and GPU classes: #26, #209, #340, #435, and FP8 on Ada for NVFP4 files (#444, a prototype on an RTX 4070 decides);
 - LoRA: #45; Vulkan: #367, and attention for wide windows (#42);
 - the experiments #43, #94, #445 where the profile speaks for them.
 
@@ -96,6 +96,7 @@ These do not wait for the profile.
   - inputs: #407, #249 and #471 (NVFP4 files with a scale for each matrix);
   - tests that fail for their own reasons: #487, #488.
 - **Features:** #360, #27, #282, #328, #310, #312.
+- **FP4 on Blackwell** (#444): Basalt's prompt kernels for NVFP4 and MXFP4 files, taken over once such files load right (#249, #471).
 
 ## Tests
 
