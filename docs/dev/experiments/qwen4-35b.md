@@ -2484,6 +2484,29 @@ to 8.2 s on the branch and 7.7 to 9.9 s on main (the first load of a hold, with 
 branch's start log named the reads: `device 0 15.3 us, device 1 31.4 us; device 0 mixes, the
 fastest by 16.1 us`.
 
+**With misses on the CPU and passes on lent VRAM** (where `rows_sum_add` adds the CPU's sums):
+Swift's Q6_K on both cards, `--ram 8G --drafters none --context 131072 --parallel 1`, so the
+tiers do not hold every expert in VRAM, the CPU computes misses and a prompt read alone runs on
+VRAM the slots lend; per run the cold prompt of 3070 tokens twice, a cold prompt of 17 870
+tokens of this repository's source (one pass), 128 greedy tokens in German, English and code,
+and `tools/agent-replay.py` with 20 turns. A B A B under the exclusive lock, main `7ab10598`
+against the branch at `aeaaeeae`, 22:37 to 22:49, load 4.1 to 6.5:
+
+| run | cold prompt, tokens/s (1st, 2nd) | 17 870 tokens, tokens/s | decode de / en / code | replay: new prompt tokens, prompt time, tokens/s |
+| --- | --- | --- | --- | --- |
+| 1 A | 312, 724 | 1273 | 30.8 / 41.5 / 52.1 | 29 718, 64.8 s, 459 |
+| 2 B | 596, 865 | 1255 | 30.4 / 41.3 / 51.1 | 29 541, 64.7 s, 456 |
+| 3 A | 482, 769 | 1119 | 28.5 / 37.3 / 48.8 | 29 607, 65.5 s, 452 |
+| 4 B | 583, 864 | 1249 | 32.0 / 42.6 / 53.6 | 29 908, 71.8 s, 416 |
+
+Here the timings move between rounds by more than the 3.5 % of the setup above, and not one way:
+the cold prompt was faster on the branch (865 and 864 against 724 and 769 tokens/s), the pass of
+17 870 tokens within its spread (1252 against 1196 on average), the replay 4 % slower on average
+(436 against 456 tokens/s, with one round of each side alike). Which experts the CPU takes and
+where the slots lie differ from load to load (the RTX 4070 held 3360 or 3400 slots), and the
+CPU's share of a step costs more than the sums. So no cost of the sums shows here above the
+spread; none is shown to be absent either. Loads took 10.0 to 17.1 s on both.
+
 **What the sums take of VRAM.** 8 bytes a value, 16 KiB a row of the 35B. Each part keeps the
 sums of its widest step for good: 2, 4 and 8 MiB at steps of 128, 256 and 512 rows, which is
 all they take beside generation (steps of up to eight rows use none). A pass lends 16 KiB more a row from the
