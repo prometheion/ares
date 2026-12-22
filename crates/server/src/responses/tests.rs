@@ -414,6 +414,8 @@ fn reasoning_is_the_effort_of_the_chat_body_and_text_its_response_format() {
 fn what_is_not_served_is_refused_by_its_name() {
     let item = |item: Value| json!({"model": "m", "input": [item]});
     let part = |part: Value| item(json!({"role": "user", "content": [part]}));
+    let many_pairs: serde_json::Map<String, Value> =
+        (0..17).map(|i| (format!("k{i}"), json!("v"))).collect();
     let cases: Vec<(Value, &str, &str)> = vec![
         // State.
         (with(json!({"store": true})), "store", "keeps no responses"),
@@ -470,6 +472,11 @@ fn what_is_not_served_is_refused_by_its_name() {
         (with(json!({"max_tool_calls": 3})), "max_tool_calls", "no tools of its own"),
         (with(json!({"prompt_cache_options": "24h"})), "prompt_cache_options", "an object"),
         (with(json!({"metadata": "x"})), "metadata", "an object"),
+        // OpenAI's limits on metadata, which every response says back (#400).
+        (with(json!({"metadata": many_pairs})), "metadata", "at most 16"),
+        (with(json!({"metadata": {("k".repeat(65)): "v"}})), "metadata", "at most 64"),
+        (with(json!({"metadata": {"run": "v".repeat(513)}})), "metadata", "more than 512"),
+        (with(json!({"metadata": {"run": 7}})), "metadata.run", "a string"),
         (with(json!({"user": 7})), "user", "a string"),
         // Members of other APIs, and the sampler's fields of the chat route.
         (with(json!({"messages": []})), "messages", "input"),

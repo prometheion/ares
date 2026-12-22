@@ -844,7 +844,11 @@ Only this API's members are read: the chat route's sampler fields (`top_k`, `min
 - **Said back:** `instructions`, `max_output_tokens`, `temperature`, `top_p`, `tools`,
   `tool_choice`, `parallel_tool_calls`, `text`, `reasoning`, `metadata` and `user` as given (`null`
   where not given, except the model defaults named above), the `truncation` asked for (`disabled`
-  without one), `store: false`, `background: false`, `previous_response_id: null`.
+  without one), `store: false`, `background: false`, `previous_response_id: null`. They are said
+  back in `response.created`, `response.in_progress` and the response at the end, not in the
+  reports of progress, which come once a step of the prompt and name only the response; and
+  `metadata` is held to OpenAI's limits (16 pairs, keys of 64 characters, string values of 512).
+  The reply's size does not grow with the request's beyond that (#400).
 
 **Truncation and context shift elsewhere** (F18 of the feature checklist). A cut of a prompt to its
 last tokens is not built, and context shift is not possible:

@@ -21,14 +21,14 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
 | Ampere | 8.6 | RTX 30 | built and opened |
 | Ada | 8.9 | RTX 40 | built and opened |
 | Blackwell | 12.0 | RTX 50 (tested on an RTX 5060 Ti, #25) | built and opened |
-| Turing | 7.5 | RTX 20, GTX 16 | built only when `ARES_CUDA_ARCHS` names 75; untested on a real card (#26) |
+| Turing | 7.5 | RTX 20, GTX 16 | built and opened; the GPU suite has not run on such a card (#26) |
 | anything else | | | Vulkan |
 
 - **A build** has machine code for its classes only and no PTX, so no other GPU compiles the
-  kernels on first load and runs code nobody ran. The tested list is `TESTED` in
-  `crates/cuda/build.rs`; the classes a build has are `ares_cuda::BUILT_CLASSES`.
+  kernels on first load and runs code nobody ran. The default classes are `DEFAULT` in
+  `crates/cuda/build.rs`, the tested ones `TESTED`; the classes a build has are `ares_cuda::BUILT_CLASSES`.
 - **`ARES_CUDA_ARCHS`** (for example `89`, or `80`) builds other classes on purpose. The build
-  warns about each untested class. A class below 7.5 (no `ldmatrix`, no tensor-core product of
+  warns about each untested class it names. A class below 7.5 (no `ldmatrix`, no tensor-core product of
   16 rows) or one the toolkit does not list is a build error.
 - **`Device::open`** runs a device only if its capability is one of the build's exactly
   (`DeviceInfo::check_class`). That refuses an 8.7 Jetson Orin too, which could run the 8.6

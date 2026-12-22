@@ -12,12 +12,13 @@ its own where the kernels use what Turing lacks of Ampere (#26; how they work:
 | Tuned | not at all |
 
 This page is for someone with a Turing card: first whether it computes right, then where its time
-goes. 75 joins `TESTED` in `crates/cuda/build.rs` when the suite passes on such a card.
+goes. The default build has the class; 75 joins `TESTED` in `crates/cuda/build.rs` when the suite
+passes on such a card.
 
 ## Build
 
 ```sh
-export ARES_CUDA_ARCHS=75          # or 75,86,89,120 beside the other classes
+export ARES_CUDA_ARCHS=75          # only Turing; the default builds 75,86,89,120
 cargo build --release -p ares-server
 # sm_75 code in every module (the build script writes them to target/release/build/ares-cuda/<hash>/out/)
 find target/release/build -path '*ares-cuda*' -name '*.fatbin' -exec cuobjdump -lelf {} +
