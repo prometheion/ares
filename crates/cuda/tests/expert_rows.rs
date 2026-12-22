@@ -930,7 +930,7 @@ fn a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds() {
             .collect();
         let bits = |run: &Run| run.out.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
         let all = |_: u32| true;
-        let (a, b, c) = (|e: u32| e % 3 == 0, |e: u32| e % 3 == 1, |e: u32| e % 3 == 2);
+        let (a, b, c) = (|e: u32| e.is_multiple_of(3), |e: u32| e % 3 == 1, |e: u32| e % 3 == 2);
         let low = |e: u32| e < 6;
         let high = |e: u32| e >= 6;
         for device in gpus {

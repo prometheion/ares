@@ -1719,8 +1719,9 @@ mod tests {
         // 4 (a child of row 3): row 4 is at depth 3, behind the rows 0, 2 and 3.
         let path = [0u32, 2, 3, 4];
         let depth = path.len() as u32 - 1;
-        let mut ranges = vec![0..base];
-        ranges.extend(path.iter().map(|&row| base + row..base + row + 1));
+        let ranges: Vec<Range<u32>> = std::iter::once(0..base)
+            .chain(path.iter().map(|&row| base + row..base + row + 1))
+            .collect();
         let pos = base + 4;
         for swap in [None, Some((36u32, 900u32 | CONVERTED_BIT))] {
             let mut tree = Planner::new(geo, cfg, 1);
