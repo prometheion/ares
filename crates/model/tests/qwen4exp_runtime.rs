@@ -3233,7 +3233,8 @@ fn a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes() {
             let (streamed, missing) =
                 (wide.streamed - before.streamed, wide.missing - before.missing);
             eprintln!(
-                "STREAM {placement:?} {streams:?}: {streamed} experts streamed ({} layers, {}                  uploads, {:.1} MiB), {missing} missed, {} on the CPU; {said:?}",
+                "STREAM {placement:?} {streams:?}: {streamed} experts streamed ({} layers, {} \
+                 uploads, {:.1} MiB), {missing} missed, {} on the CPU; {said:?}",
                 store.stream_layers,
                 store.stream_uploads,
                 store.stream_bytes as f64 / (1 << 20) as f64,
