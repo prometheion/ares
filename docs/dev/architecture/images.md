@@ -226,6 +226,14 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   476 x 84 pixels): 6.3e-4 to 7.0e-4, allowed 2.9e-3 to 3.1e-3. The 289 rows took 159 ms on the
   4070 and 315 ms on the 3060 with CUDA, 1.13 s and 1.17 s with Vulkan (the test's runs, not a
   measurement).
+- `real_images` (ares-server): the UD-IQ2_XXS model with the Q4_K_M projector, its weights in
+  RAM (267 MiB of VRAM, 1.55 GiB page-locked), on the 4070 with CUDA and with Vulkan, names the
+  red circle and the blue square of the picture in English and in German. Vulkan's answers part
+  from CUDA's after 22 to 36 characters, or not at all (near ties; in two runs of one binary its
+  English answer was once CUDA's). Vulkan chose the cooperative matrices for the attention at
+  load, 2.3 and 2.5 times as fast as the tiles on 2001 patches of 16 heads. The weights in VRAM
+  (1.75 GiB) do not fit one card of 12 GiB beside the 30B: the load says that the devices hold
+  no context then.
 
 ## Images in a prompt
 

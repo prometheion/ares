@@ -74,16 +74,17 @@ fn files(model: &str, projector: &str) -> Option<(PathBuf, PathBuf)> {
     Some((PathBuf::from(m?), PathBuf::from(p?)))
 }
 
-/// How a model is asked: the variable of its template that keeps the answer short, and how
-/// many tokens it may write.
+/// How a model is asked: the variable of its template that keeps the answer short, how many
+/// tokens it may write, and whether its tower's weights fit one card beside it.
 #[derive(Clone, Copy)]
 struct Asking {
     chat_var: &'static str,
     max_tokens: u32,
+    vram: bool,
 }
 
 /// Qwen's models without their thinking.
-const QWEN: Asking = Asking { chat_var: "enable_thinking=false", max_tokens: 60 };
+const QWEN: Asking = Asking { chat_var: "enable_thinking=false", max_tokens: 60, vram: true };
 
 /// The answers to two questions about the picture on a backend (`--backend`, `None` for the
 /// default), with the prompt's tokens and the log of the load.
@@ -147,13 +148,17 @@ fn muse_glimmer_reads_an_image_on_cuda_and_on_vulkan() {
     let Some((model, projector)) = files("ARES_TEST_MUSE_IQ2", "ARES_TEST_MUSE_MMPROJ") else {
         return;
     };
-    let asking = Asking { chat_var: "reasoning_effort=low", max_tokens: 400 };
+    // The 30B's 10 GiB and its tower's 1.75 GiB in VRAM leave no room for a context on one card
+    // of 12 GiB, so the tower runs from RAM only here; the VRAM home gives the rows of the RAM
+    // home bit for bit (`muse_glimmer_vision_device` in ares-model).
+    let asking = Asking { chat_var: "reasoning_effort=low", max_tokens: 400, vram: false };
     reads_the_picture(&model, &projector, asking, 3);
 }
 
 /// The model reads the picture on every backend that is enabled, the tower's weights in RAM
-/// (the default) and in VRAM; the answers of Vulkan are CUDA's up to a near tie, and name what
-/// is on it. `ports` is the first offset of the ports it listens on (three are taken).
+/// (the default) and, where they fit beside the model, in VRAM; the answers of Vulkan are
+/// CUDA's up to a near tie, and name what is on it. `ports` is the first offset of the ports it
+/// listens on (three are taken).
 fn reads_the_picture(model: &Path, projector: &Path, asking: Asking, ports: u16) {
     let (cuda, vulkan) = (
         std::env::var_os("ARES_TEST_CUDA").is_some(),
@@ -192,7 +197,7 @@ fn reads_the_picture(model: &Path, projector: &Path, asking: Asking, ports: u16)
     };
     let on_cuda = cuda.then(|| run(None, "ram"));
     let on_vulkan = vulkan.then(|| run(Some("vulkan"), "ram"));
-    let in_vram = vulkan.then(|| run(Some("vulkan"), "vram"));
+    let in_vram = (vulkan && asking.vram).then(|| run(Some("vulkan"), "vram"));
     for text in on_cuda.iter().chain(&on_vulkan).chain(&in_vram) {
         let lower = text[0].to_lowercase();
         assert!(lower.contains("circle") && lower.contains("square"), "{text:?}");
