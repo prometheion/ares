@@ -717,6 +717,11 @@ from the host), so the load needs `shaderFloat64` and refuses a device without i
 selector decodes every weight type `weight_value.glsl` takes.
 The draft tree (`dflash_tree.comp`) is CUDA's walk of one thread, on invocation 0 of a workgroup
 of 32 per sequence.
+A drafter's product of more than 8 rows (Muse Glimmer's block of 16, a prompt's inject) takes the
+tile kernels where the device has them for the weight's type, else the decode kernels 8 rows at a
+time (`Drafter::product_at`). The tile kernels of every type but Q4_K round the activations to f16
+where the decode kernels and CUDA's tiles of most types round them to int8, so the drafts of a wide
+pass may part from CUDA's, or from narrow passes', at a near tie (`model/tests/dflash.rs`).
 
 ## The mixture models' kernels (#42)
 

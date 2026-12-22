@@ -171,6 +171,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN35_MTP_FILE` | the 27B's MTP block in a file of its own (architecture `qwen35-mtp`) |
 | `ARES_TEST_DRAFT_VOCAB` | a draft vocabulary for the 27B's MTP block (`--draft-vocab`) |
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
+| `ARES_TEST_DFLASH_GLIMMER` | Muse Glimmer 1.5 30B's DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`) |
 | `ARES_TEST_DSPARK_27B` | the 27B's DSpark drafter, which the DFlash kind refuses |
 | `ARES_TEST_DFLASH_FLASHNEXT` | Flash-Next's DFlash2 drafter |
 | `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
