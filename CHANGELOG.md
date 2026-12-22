@@ -55,6 +55,7 @@ the release's notes.
 - On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#0)
+- A log file on a busy drive no longer stops the requests that run (#0)
 
 ### Other
 
