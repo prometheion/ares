@@ -16,11 +16,10 @@ Coming:
 ## 1. Now: DFlash and vision everywhere
 
 In work:
-- **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers. Trees are in both pipelines since #437.
+- **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers (they work, but are not faster there yet). Trees are in both pipelines since #437.
 - **DFlash on Vulkan** (#448): the drafter's kernels as shaders, for the dense pipeline and the mixtures.
 - **Faster DFlash** (#14): the drafter's own kernels made cheaper, then few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
 - **Vision:** Muse Glimmer's tower on both backends (#450), and video (#428). The qwen3vl tower is on Vulkan since #459.
-- **Vulkan:** #439 a transfer queue, so uploads overlap compute.
 
 ## 2. Before the first release
 
@@ -47,7 +46,8 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - several cards and `--vram`.
 - **Hardware:**
   - #207: integrated GPUs with unified memory;
-  - #345 and #438: waiting for a check on an AMD card.
+  - #345 and #438: waiting for a check on an AMD card;
+  - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafting:** #22 DFlash on a split by layers.
 - **Measurements for the README** (#314): the same setups for every engine (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), one request and four, prompts, decode and memory.
 - **The release** (#314), made by hand through a workflow from main and marked as the latest: tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
