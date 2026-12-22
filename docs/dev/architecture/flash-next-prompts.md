@@ -402,12 +402,8 @@ every other request waiting for seconds.
   the last rounds that read it, and a layer's first round waits for the event behind its uploads
   and finds the streamed experts in its table. A streamed layer has no CPU share and guesses
   nothing it streamed; what the stream did not bring (only in the file, beyond the half) comes
-  through transit after the record as before. What no tier holds of the layer after the streamed
-  one is read from the file meanwhile, in the order of the file, into the RAM tier's free slots
-  (#194, `ExpertStore::stream_ahead`; nothing gives way for it), so that its stream finds it in
-  RAM: after a load with a tier that has room for every expert, the first prompt's drive reads
-  run beside the layers rather than after their records. Until both are measured (the first pass
-  after a load) and where the link is the slower, a pass routes its experts. Lent with the pass, the
+  through transit after the record as before. Until both are measured (the first pass after a
+  load) and where the link is the slower, a pass routes its experts. Lent with the pass, the
   halves cost decode nothing (a permanent transit of a whole layer cost 80 slots of VRAM).
   `ModelOptions::streams` forces either way for tests and measurements
   (`a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes`).

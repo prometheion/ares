@@ -618,9 +618,6 @@ pub struct StoreStats {
     pub stream_bytes: u64,
     pub stream_ms: f64,
     pub stream_left: u64,
-    /// Experts no tier held that a pass that streams asked to be read ahead into free RAM slots
-    /// (`ExpertStore::stream_ahead`, #194).
-    pub stream_ahead: u64,
     /// Experts that came from the file through staging and were kept in the
     /// RAM tier afterwards, by their heat.
     pub transit_admitted: u64,

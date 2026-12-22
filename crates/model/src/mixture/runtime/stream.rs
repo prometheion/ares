@@ -209,14 +209,6 @@ impl<B: MixtureGpu> PassStream<B> {
                 table[expert as usize] = base.offset(byte).as_raw();
             }
             self.holds[half] = Some((visit, table));
-            // What no tier holds of the visit after it is read from the file meanwhile, into
-            // free RAM slots, so that its stream finds it there (#194).
-            if visit + 1 < visits {
-                let after = model_layer(visit + 1);
-                let at = feed.layout().store_layer(index, after);
-                let owned = |expert: u32| routing.owns(after, expert);
-                feed.store.stream_ahead(at, &owned);
-            }
             self.next += 1;
         }
         Ok(())

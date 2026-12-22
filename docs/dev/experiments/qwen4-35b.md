@@ -2439,9 +2439,11 @@ each card owns):
   21 and 2539 on main. That the loan of the stream's two halves (a whole layer each) sends more
   out of VRAM is likely, not checked.
 - **The first prompt after the load** took 3.74-5.03 s on the branch against 2.48-4.80 s on main.
-  The branch read 1009-1125 experts from the drive in it every time (#194's read-ahead into the
-  tier's free slots, and the larger tier's fill); main read 1-61 when it loaded first and
-  1049-1564 when it loaded after the branch.
+  The branch read 1009-1125 experts from the drive in it every time (the larger tier's fill,
+  and a read-ahead into the tier's free slots that these runs had and that the review round took
+  out again: it reads only into empty slots, so it acts only while the tier fills after a load,
+  and these runs did not count it); main read 1-61 when it loaded first and 1049-1564 when it
+  loaded after the branch.
 - **Memory.** The branch's run kept at least 9.3 GiB available on one card (main 17.1 GiB) and
   13.5 GiB on two (main 21.6 GiB): the tier's page-locked copies.
 - **Decode** after the prompts (16 tokens, so the spread is wide): 77.6-110.8 tok/s against
