@@ -2452,8 +2452,27 @@ matches run 3 in decode. The prompt steps are where the sums work: the replay's 
 3 % longer on the branch (19.73 s against 19.15 s, each the mean of two runs), the second cold
 prompt 4 % slower in the undisturbed pair (1686 against 1757 tokens/s). Two rounds with one
 disturbed run do not settle a cost of that size; it is the number to weigh against the
-repeatable reply. The sums take 8 bytes a value in VRAM, 16 KiB a row of the 35B, for each row
-of a chunk of a pass and of a wide step.
+repeatable reply.
+
+**What the sums take of VRAM.** 8 bytes a value, 16 KiB a row of the 35B. Each part keeps the
+sums of its widest step for good: 2, 4 and 8 MiB at steps of 128, 256 and 512 rows, which is
+all they take beside generation (steps of up to eight rows use none). A pass lends 16 KiB more a row from the
+expert slots while it runs and gives it back after: by the sizes of `PassSizes::chunk`, a row
+of a chunk takes about 60 KiB on the part that holds the streams (44 KiB before) and 28 KiB on
+a worker (12 KiB before). Loads of IQ3_XXS with `--drafters none --parallel 1`, main `7ab10598`
+against the branch at `aeaaeeae`, 2026-12-22 16:52 to 16:54, load 5.7 to 9.6 (the two cards from
+the A/B above):
+
+| setup | step buffers, main / branch | expert slots, main / branch | rows of a pass, main / branch |
+| --- | --- | --- | --- |
+| RTX 4070 alone, `--vram 6G --ram 10G --context 131072` | 211.4 / 215.4 MiB | 3000 / 2960 | 32768 / 32768 |
+| RTX 4070 alone, `--vram 4G --ram 10G --context 65536` | 117.3 / 119.3 MiB | 1240 / 1240 | 16181 / 13771 |
+| both cards, `--ram 10G --context 65536`, device 0 | 339.8 / 347.8 MiB | 7440 / 7440 | 32768 / 32768 |
+| the same, device 1 | 125.0 / 133.0 MiB | 10040 / 10000 | |
+
+A device's slots are counted for its 40 layers together, so a few MiB more of step buffers can
+cost one slot a layer where the room tips (40 slots, 44 MiB of experts). Where the slots lend
+little (4 GiB), a pass holds 15 % fewer rows, so a long prompt read alone takes more passes.
 
 **From start to start**, the same model and flags, each start with an empty cache directory (the
 warm-up learns its usage profile from its own text), four starts of the branch before the mixer's
