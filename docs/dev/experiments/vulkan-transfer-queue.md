@@ -35,6 +35,11 @@ waits alone (`stream.rs`, "Queues, and the order between streams"). The tests in
 | two streams write one range, in each pairing of the two queues, 10 rounds each | the second's data |
 | the image tower's ping-pong: two slots, `uploaded` and `consumed`, 1000 units of 64 KiB | every unit, to the bit |
 | kernel output to the host on a copy stream after an event | to the bit |
+| `DeviceBuffer::read` and `write` of the last 8 MiB after a copy stream uploaded 256 MiB and was flushed (read after write, write after write), 3 rounds | the upload's bytes and then the write's, every byte; the same test on a build whose chunks wait for nothing fails at its first read (stale bytes) |
+
+A device whose copy queue fails its first submission, or does not answer, is opened again without
+it and serves (a test makes the check fail, hang and switches it off on both cards:
+`a_copy_queue_that_fails_its_first_submission_is_given_up_and_the_device_serves`).
 
 The expert store runs on the copy queue under `ARES_TEST_VULKAN_COPIES=transfer` with the same
 bits as a run with every expert in a slot (`experts_uploaded_for_a_step_change_nothing_on_vulkan`:
