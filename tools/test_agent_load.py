@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Tests of tools/agent-load.py against a small server of their own.
+
+    python3 tools/test_agent_load.py
+"""
+import contextlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC = importlib.util.spec_from_file_location("agent_load", os.path.join(HERE, "agent-load.py"))
+agent_load = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(agent_load)
+
+
+class FakeServer:
+    """Streams `max_tokens` words, or does what `behave(number, body)` says for a request:
+    "refuse", "cut", "error", "no usage", or the number of tokens to stop after."""
+
+    def __init__(self, behave=lambda number, body: None, cached=True):
+        self.bodies = []
+        self.running = self.most_running = 0
+        lock = threading.Lock()
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data": [{"id": "fake"}]}')
+
+            def event(self, value):
+                self.wfile.write(b"data: " + json.dumps(value).encode() + b"\n\n")
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with lock:
+                    fake.bodies.append(body)
+                    number = len(fake.bodies)
+                    fake.running += 1
+                    fake.most_running = max(fake.most_running, fake.running)
+                try:
+                    self.answer(body, behave(number, body))
+                finally:
+                    with lock:
+                        fake.running -= 1
+
+            def answer(self, body, way):
+                if way == "refuse":
+                    self.send_error(503, "no room")
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b": keep-alive\n\n")
+                self.event({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})
+                tokens = way if isinstance(way, int) else body["max_tokens"]
+                for _ in range(tokens):
+                    time.sleep(0.001)
+                    self.event({"choices": [{"index": 0, "delta": {"content": "word "}}]})
+                if way == "cut":
+                    return
+                if way == "error":
+                    self.event({"error": {"message": "out of memory"}})
+                    return
+                self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if isinstance(way, int) else "length"}]})
+                if way != "no usage":
+                    usage = {"prompt_tokens": 1000, "completion_tokens": tokens}
+                    if cached:
+                        usage["prompt_tokens_details"] = {"cached_tokens": 900}
+                    self.event({"choices": [], "usage": usage})
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.http.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.http.shutdown()
+        self.http.server_close()
+
+
+def run(server, *more):
+    """The exit code, what was printed, and what --json wrote."""
+    with tempfile.TemporaryDirectory() as directory:
+        file = pathlib.Path(directory, "run.json")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = agent_load.main(["--url", server.url, "--agents", "3", "--turns", "3", "--reply-tokens", "20",
+                                    "--stagger", "0.01", "--tool-seconds", "0", "--json", str(file), *more])
+        return code, out.getvalue() + err.getvalue(), json.loads(file.read_text()) if file.exists() else None
+
+
+def by_agent(bodies):
+    """The bodies in an order that does not depend on which agent was quicker."""
+    return sorted((json.dumps(body, sort_keys=True) for body in bodies), key=lambda text: (len(text), text))
+
+
+class Run(unittest.TestCase):
+    def test_a_whole_run(self):
+        with FakeServer() as server:
+            code, out, raw = run(server)
+        self.assertEqual(code, 0, out)
+        self.assertIn("9 of 9", out)
+        self.assertNotIn("NOTE", out)
+        self.assertGreater(server.most_running, 1)
+        summary = raw["summary"]
+        self.assertEqual(summary["tokens_written"], sum(body["max_tokens"] for body in server.bodies))
+        self.assertEqual((summary["prompt_tokens"], summary["cached_tokens"]), (9000, 8100))
+        self.assertAlmostEqual(summary["turns_a_minute"], 9 * 60 / summary["seconds"])
+        self.assertEqual(len(raw["requests"]), 9)
+
+    def test_the_requests_are_greedy_and_of_a_fixed_length(self):
+        with FakeServer() as server:
+            run(server)
+        for body in server.bodies:
+            self.assertEqual((body["temperature"], body["ignore_eos"], body["stream"]), (0, True, True))
+            self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertGreater(len({body["max_tokens"] for body in server.bodies}), 1)
+
+    def test_a_turn_adds_the_reply_and_a_tool_output(self):
+        with FakeServer() as server:
+            run(server, "--agents", "1")
+        first, second, _ = (body["messages"] for body in server.bodies)
+        self.assertEqual(second[: len(first)], first)
+        self.assertEqual([message["role"] for message in second[len(first):]], ["assistant", "user"])
+        self.assertEqual(second[-2]["content"], "word " * server.bodies[0]["max_tokens"])
+
+    def test_the_same_tag_sends_the_same_requests(self):
+        sent = []
+        for tag in ("1", "1", "2"):
+            with FakeServer() as server:
+                run(server, "--tag", tag)
+            sent.append(by_agent(server.bodies))
+        self.assertEqual(sent[0], sent[1])
+        self.assertNotEqual(sent[0], sent[2])
+
+    def test_a_run_has_a_tag_of_its_own_in_the_first_line(self):
+        with FakeServer() as server:
+            _, _, one = run(server)
+            _, _, two = run(server)
+        lines = {body["messages"][0]["content"].splitlines()[0] for body in server.bodies}
+        self.assertEqual(lines, {f"Run {raw['setup']['tag']}" for raw in (one, two)})
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(one["setup"]["work"], two["setup"]["work"])
+
+    def test_the_warm_up_is_not_measured_and_shares_no_prompt(self):
+        with FakeServer() as server:
+            _, _, raw = run(server, "--warm")
+        self.assertEqual(len(server.bodies), 10)
+        self.assertEqual(len(raw["requests"]), 9)
+        self.assertEqual(server.bodies[0]["messages"][0]["role"], "user")
+
+    def test_members_can_be_added_and_taken_out(self):
+        with FakeServer() as server:
+            run(server, "--body", '{"logit_bias": {"7": -100}, "ignore_eos": null}')
+        self.assertEqual(server.bodies[0]["logit_bias"], {"7": -100})
+        self.assertNotIn("ignore_eos", server.bodies[0])
+
+    def test_a_short_reply_is_named(self):
+        with FakeServer(lambda number, _: 2 if number == 4 else None) as server:
+            code, out, raw = run(server)
+        self.assertEqual(code, 0)
+        self.assertIn("1 replies have another length", out)
+        self.assertIn("2 of ", out)
+        self.assertEqual(len(raw["summary"]["other_length"]), 1)
+
+    def test_a_server_that_does_not_tell_its_cache(self):
+        with FakeServer(cached=False) as server:
+            code, out, raw = run(server)
+        self.assertEqual(code, 0)
+        self.assertIsNone(raw["summary"]["cached_tokens"])
+        self.assertIn("the server does not tell", out)
+
+
+class Failures(unittest.TestCase):
+    def check(self, way, message):
+        with FakeServer(lambda number, _: way if number == 2 else None) as server:
+            code, out, raw = run(server)
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED: 1 requests failed", out)
+        self.assertIn(message, out)
+        summary = raw["summary"]
+        self.assertEqual(len(summary["failed"]), 1)
+        # Its agent stops, the others go on.
+        self.assertEqual(summary["turns_finished"] + 1 + summary["not_sent"], 9)
+        self.assertGreaterEqual(summary["turns_finished"], 6)
+
+    def test_a_refused_request(self):
+        self.check("refuse", "HTTP 503")
+
+    def test_a_stream_that_is_cut(self):
+        self.check("cut", "ended before the reply did")
+
+    def test_an_error_in_the_stream(self):
+        self.check("error", "out of memory")
+
+    def test_a_reply_without_usage(self):
+        self.check("no usage", "without its usage")
+
+    def test_every_request_fails(self):
+        with FakeServer(lambda *_: "refuse") as server:
+            code, out, raw = run(server)
+        self.assertEqual(code, 1)
+        self.assertIn("0 of 9", out)
+        self.assertEqual(raw["summary"]["not_sent"], 6)
+
+    def test_no_server(self):
+        with FakeServer() as server:
+            pass
+        code, out, _ = run(server)
+        self.assertEqual(code, 1)
+        self.assertIn("no server at", out)
+
+
+class Numbers(unittest.TestCase):
+    def record(self, agent, sent, text, written, **more):
+        return {"agent": agent, "turn": 1, "sent": sent, "text": text, "ended": text[-1][0], "written": written,
+                "asked": written, "prompt": 10, "cached": 0, "finish": "length", "thinking": "", **more}
+
+    def test_the_speed_beside_a_prompt_and_without(self):
+        # The first replies from 1 to 5: 10 tokens a second, and 5 while the second is read (2 to 4).
+        first = self.record(1, 0.0, [(1.0, 5), (2.0, 50), (4.0, 50), (5.0, 50)], 31)
+        second = self.record(2, 2.0, [(4.0, 5), (5.0, 50)], 11)
+        beside, alone = agent_load.reply_speeds([first, second])
+        self.assertAlmostEqual(beside[0], 2.0)
+        self.assertAlmostEqual(beside[1], 10.0)
+        self.assertAlmostEqual(alone[0], 3.0)
+        self.assertAlmostEqual(alone[1], 30.0)
+
+    def test_the_sums_of_a_run(self):
+        first = self.record(1, 0.0, [(1.0, 5), (2.0, 50), (4.0, 50), (5.0, 50)], 31)
+        second = self.record(2, 2.0, [(4.0, 5), (6.0, 50)], 11)
+        summary = agent_load.summarize([first, second], 2)
+        self.assertAlmostEqual(summary["seconds"], 6.0)
+        self.assertAlmostEqual(summary["turns_a_minute"], 20.0)
+        self.assertAlmostEqual(summary["tokens_a_second"], 7.0)
+        self.assertAlmostEqual(summary["first_token_median"], 1.5)
+        self.assertAlmostEqual(summary["first_token_worst"], 2.0)
+        self.assertAlmostEqual(summary["longest_gap"]["seconds"], 2.0)
+
+    def test_spans(self):
+        self.assertEqual(agent_load.union([(3, 5), (0, 1), (4, 6), (1, 2)]), [[0, 2], [3, 6]])
+        self.assertEqual(agent_load.overlap(1, 4, [[0, 2], [3, 6]]), 2)
+
+
+class Work(unittest.TestCase):
+    def test_every_agent_has_files_and_a_language_of_its_own(self):
+        agents = agent_load.plan(agent_load.arguments(["--agents", "8"]))
+        first = [agent["said"][0] for agent in agents]
+        self.assertEqual(len(set(first)), 8)
+        self.assertIn("Antworte immer auf Deutsch", first[1])
+        outputs = [output for agent in agents[:4] for output in agent["said"]]
+        self.assertEqual(len(set(outputs)), len(outputs))
+        for output in outputs:
+            self.assertLess(3500, len(output))
+            self.assertLess(len(output), 9000)
+
+    def test_the_lengths_keep_the_mean_and_stay_below_the_guards(self):
+        self.assertEqual(sum(agent_load.LENGTHS) / len(agent_load.LENGTHS), 1.0)
+        for agent in agent_load.plan(agent_load.arguments([])):
+            self.assertLess(max(agent["lengths"]), 256)
+
+
+@unittest.skipUnless(sys.platform == "linux", "reads /proc")
+class MemoryOfAProcess(unittest.TestCase):
+    def test_a_child_is_counted_with_its_shared_memory(self):
+        # The child of the child holds 64 MiB of shared memory, as page-locked buffers show.
+        inner = ("import mmap, sys; m = mmap.mmap(-1, 64 << 20); m.write(b'x' * (64 << 20)); "
+                 "print('ready', flush=True); sys.stdin.read()")
+        outer = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {inner!r}])"
+        with subprocess.Popen([sys.executable, "-c", outer], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            child.stdout.readline()
+            memory = agent_load.Memory(child.pid)
+            memory.look_ram()
+            child.stdin.close()
+        self.assertGreaterEqual(memory.ram["peak"]["shared"], 64 << 20)
+        self.assertGreaterEqual(memory.ram["peak"]["held"], memory.ram["peak"]["shared"])
+
+    def test_no_such_process(self):
+        memory = agent_load.Memory(2**22 + 1)
+        memory.look_ram()
+        self.assertEqual(memory.ram["peak"]["held"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
