@@ -2453,3 +2453,25 @@ each card owns):
   runs. The 4K one takes one of three wordings, each in main's runs and the branch's; the warm
   one one of four, three of them in main's runs (the branch's fourth differs from one of them
   from its 75th character on). Main's own runs differ from each other in both (#457).
+
+**After the fixes** (the passes planned without the stream's halves, 71916e46; a pass that
+streams keeps its lent width before its stream, cbb50cc8; a loan taken over serves a streaming
+pass only with its stream, fd8f7b47), one card at `--ram 21G`, two more rounds under `gpu.sh
+exclusive` against main (main, then cbb50cc8; fd8f7b47, then main):
+
+| run (load) | warm | 4K | 32K | 121K | drive misses | tier GiB | streamed/routed | MemAvailable MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| main, 3 (1.46) | 3.97 | 2.20 | 14.54 | 55.32 | 1027, 5, 16, 2319 | 4.46 | 0, 0 | 16860 |
+| cbb50cc8 (1.46) | 4.10 | 2.17 | 14.47 | 52.97 | 1007, 0, 0, 0 | 11.85 | 5, 6 | 9261 |
+| fd8f7b47 (1.43) | 3.87 | 2.14 | 14.38 | 52.83 | 1024, 0, 0, 0 | 11.85 | 6, 3 | 9161 |
+| main, 4 (1.35) | 3.66 | 2.17 | 14.46 | 54.71 | 990, 5, 31, 2377 | 4.46 | 0, 0 | 16812 |
+
+- The times are those of the runs above, within their spread; in these two rounds the 121K
+  prompt took 52.83-52.97 s against main's 54.71-55.32 s, with no expert read from the drive
+  against 2319 and 2377. At cbb50cc8 two passes of 30338 and 16844 rows routed on a loan taken
+  over from the pass before, where the stream did not fit beside their rows; at fd8f7b47 6 of 9
+  passes stream, as in the first runs. One pass took the stream on an upload measured at 0 us
+  (no upload since the one before).
+- The replies: the 32K one is the same in all four. The 121K one takes one of three wordings:
+  main's two runs here differ from each other (one is that of the eight runs above), cbb50cc8's
+  is main's second, fd8f7b47's a third. Main differs from itself at 121K as well (#457).
