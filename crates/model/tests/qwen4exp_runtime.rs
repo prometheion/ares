@@ -6131,8 +6131,10 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
 /// when `away`, the model holds the 4070 and the drafter with its ring and a copy of the draft
 /// head the 3060. Every window carries three of its drafts, one sequence at a time and two at
 /// once, and after a prompt of 1100 tokens, read 8 rows a step (a mixture's most on Vulkan).
-/// The text is the text without drafts (after the long prompt, up to a near tie), and one
-/// sequence at a time the drafter drafts on its own device what it drafts beside the head.
+/// The text is the text without drafts up to a near tie, judged as Flash-Next's are: on Vulkan
+/// the short texts may part too (2026-12-22: one run in 29, with the drafter on its own
+/// device, parted one sequence at a time at token 16; the test did not yet say by how much).
+/// One sequence at a time the drafter drafts on its own device what it drafts beside the head.
 #[test]
 fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_the_head() {
     let Some(devices) = common::gpu::vulkan_list() else { return };
@@ -6169,25 +6171,48 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
             .collect();
         let counters = runtime.snapshot().expect("the runtime is running").counters;
         runtime.measure_drafts(None);
-        let plain: Vec<Vec<u32>> = prompts
+        let judged = Sampling {
+            logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+            ..greedy.clone()
+        };
+        let plain: Vec<Said> = prompts
             .iter()
             .zip(21..)
-            .map(|(p, id)| ask_sampled(&runtime, id, p, 40, greedy.clone(), false).0)
+            .map(|(p, id)| ask_sampled(&runtime, id, p, 40, judged.clone(), false))
             .collect();
         let report = model.away_report();
         runtime.shutdown();
         let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+        let place = if away { "on its own device" } else { "beside the head" };
         eprintln!(
-            "RES DFlash on Vulkan {}: {} passes, {:.3} ms a pass; tested by position {:?}, \
+            "RES DFlash on Vulkan {place}: {} passes, {:.3} ms a pass; tested by position {:?}, \
              accepted {:?}; {report:?}",
-            if away { "on its own device" } else { "beside the head" },
             counters.model_draft_steps,
             counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
             &tested[..4],
             &accepted[..4],
         );
-        assert_eq!(alone, plain, "the drafts changed the text, one sequence at a time");
-        assert_eq!(together, plain, "the drafts changed the text, two sequences at once");
+        for (what, texts) in
+            [("one sequence at a time", &alone), ("two sequences at once", &together)]
+        {
+            for (got, (want, probs)) in texts.iter().zip(&plain) {
+                let Some(at) = got.iter().zip(want).position(|(a, b)| a != b) else {
+                    assert_eq!(got.len(), want.len(), "the drafts changed the length, {what}");
+                    continue;
+                };
+                let there = probs.get(at).expect("the reply without drafts reports every token");
+                let alternative = there.alternatives.iter().find(|a| a.token == got[at]);
+                let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+                eprintln!(
+                    "RES DFlash on Vulkan {place}, {what}: the text parts at token {at}, {behind} \
+                     below the token without drafts"
+                );
+                assert!(
+                    behind <= NEAR_TIE_NATS,
+                    "the drafts changed the text, {what}, at token {at}: {got:?} against {want:?}"
+                );
+            }
+        }
         assert!(tested[0] >= 20, "the drafter drafted: {tested:?}");
         assert_eq!(report.is_some(), away, "the drafter's device: {report:?}");
         if let Some(report) = report {
