@@ -165,3 +165,17 @@ claves en `/tmp/ds4-mapping-report.md`.
   `candidate_source_layer=0` en slices renumerados.
 - `ds4_run` (example) sirve para el gate 1: acepta `--ids`, `--text` o `--chat`,
   `--generate`, `--threads`, `--logits`.
+
+
+## Modelo completo (sin Engram real aún) contra Maya (2026-12-22 22:00)
+
+- Con `/tmp/ds4-model-links` (shard 5 disperso de ceros), `ds4_run --ids 0
+  --generate 0 --threads 16` sobre las 40 capas reales tardó ~11.3 s (debug
+  opt-level=1) y produjo logits de 129 280 valores.
+- `full_oracle.py` (Maya `ref_gguf.py` con embed Q6_K y Engram IQ4_NL
+  parcheados) hizo el forward completo de 40 capas sobre el mismo pack y token
+  0. Comparación de logits: `max_abs=1.43e-5`, `rms_err=1.99e-6`,
+  `rel_l2=8.06e-7`, argmax y top-5 idénticos (`5,201,372,30,1897`).
+- Esto valida las 40 capas (indexers 24/28/32/36, sharing 20->21..39, máscara de
+  candidatos, cabeza y greedy) con pesos reales; solo falta repetirlo con la
+  tabla Engram real del shard 5 (que sigue bajando).
