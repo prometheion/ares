@@ -429,7 +429,7 @@ impl Device {
     /// destroyed for the question.
     fn memory_type_bits(&self, usage: vk::BufferUsageFlags) -> Option<u32> {
         let raw = self.raw();
-        let families = self.physical().sharing_families();
+        let families = self.sharing_families();
         let info = crate::instance::shared_by(
             vk::BufferCreateInfo::default().size(4096).usage(usage),
             &families,

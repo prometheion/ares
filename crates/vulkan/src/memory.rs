@@ -17,7 +17,7 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::error::{Check, Error, Result};
-use crate::instance::{BUFFER_USAGE, Physical, shared_by};
+use crate::instance::{BUFFER_USAGE, shared_by};
 use crate::placement::{LARGE_ALLOCATION, Watch};
 use crate::transfer;
 
@@ -535,7 +535,7 @@ impl DeviceBuffer {
             Source::ImportHost { .. } => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
         };
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
-        let families = device.physical().sharing_families();
+        let families = device.sharing_families();
         let mut info =
             shared_by(vk::BufferCreateInfo::default().size(len).usage(BUFFER_USAGE), &families);
         if !handle_type.is_empty() {
@@ -774,8 +774,8 @@ impl DeviceBuffer {
     /// after it returns, on any stream, sees all of `data`. (Returning when
     /// the data had only been handed to the driver is the bug this call
     /// exists to avoid.) The copy is ordered after everything already
-    /// submitted to the device, but not after commands that are still only
-    /// recorded in a stream: flush that stream first.
+    /// submitted to the device, to either of its queues, but not after commands that are still
+    /// only recorded in a stream: flush that stream first.
     ///
     /// This is the convenient path for loading and for tests. The hot path
     /// uses a [`StagingBuffer`] and
@@ -834,8 +834,9 @@ unsafe impl Send for HostMemory {}
 impl HostMemory {
     /// Allocates `len` zeroed bytes of host-visible, coherent memory and maps
     /// it.
-    pub(crate) fn create(raw: &ash::Device, physical: &Physical, len: usize) -> Result<Self> {
-        let families = physical.sharing_families();
+    pub(crate) fn create(device: &Device, len: usize) -> Result<Self> {
+        let (raw, physical) = (device.raw(), device.physical());
+        let families = device.sharing_families();
         let info = shared_by(
             vk::BufferCreateInfo::default()
                 .size(len as u64)
@@ -942,7 +943,7 @@ impl StagingBuffer {
         if len == 0 {
             return Err(Error::invalid("staging allocation", "a buffer of 0 bytes was requested"));
         }
-        let memory = HostMemory::create(device.raw(), device.physical(), len)?;
+        let memory = HostMemory::create(device, len)?;
         Ok(Self { device: device.clone(), memory: Some(memory) })
     }
 

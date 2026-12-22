@@ -18,9 +18,13 @@
 //!   waits for it (the handoff of a split step, where the compute queue waits for a miss),
 //!   against the same on one compute stream.
 //!
-//! The rule ([`rule`]) takes the copy queue where the device has one, at least half of the
-//! shorter of the kernels and the upload is hidden when they run together, and the handoff is no
-//! slower than on the compute queue beyond the spread of its own repeats.
+//! The rule ([`rule`]) takes the copy queue where the device has one that writes timestamps (the
+//! mixture's pricing of an upload reads them), at least half of the shorter of the kernels and
+//! the upload is hidden when they run together, and the handoff is no slower than on the compute
+//! queue beyond the noise of the figure ([`HANDOFF_MARGIN`]).
+//!
+//! The load measures where a pipeline copies (the expert store), not at every load: a dense model
+//! never opens a stream for copies, and pays nothing for the copy queue but the queue.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -42,13 +46,36 @@ pub enum CopyQueue {
     Transfer,
 }
 
-/// The test switch `ARES_TEST_VULKAN_COPIES=compute|transfer`: every device's copies run on that
-/// queue, where the device has it, and nothing is measured. Read once.
+/// The test switch `ARES_TEST_VULKAN_COPIES=compute|transfer|none`: `compute` and `transfer` put
+/// every device's copies on that queue, where the device has it, and time nothing; `none` opens
+/// the devices without a copy queue at all, as main does, so that a device whose copy queue does
+/// not work can still be tested. Read once.
 pub const COPIES_SWITCH: &str = "ARES_TEST_VULKAN_COPIES";
 
+/// What [`COPIES_SWITCH`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopySwitch {
+    /// The queue exists; the copies run on the compute queue.
+    Compute,
+    /// The copies run on the copy queue, where the device has one.
+    Transfer,
+    /// The device is opened without a copy queue.
+    Off,
+}
+
+impl CopySwitch {
+    /// The queue the copies run on under the switch.
+    pub fn queue(self) -> CopyQueue {
+        match self {
+            CopySwitch::Transfer => CopyQueue::Transfer,
+            CopySwitch::Compute | CopySwitch::Off => CopyQueue::Compute,
+        }
+    }
+}
+
 /// What [`COPIES_SWITCH`] asks for: `None` where it is not set.
-pub fn copy_queue_switch() -> Result<Option<CopyQueue>> {
-    static SWITCH: OnceLock<std::result::Result<Option<CopyQueue>, String>> = OnceLock::new();
+pub fn copy_queue_switch() -> Result<Option<CopySwitch>> {
+    static SWITCH: OnceLock<std::result::Result<Option<CopySwitch>, String>> = OnceLock::new();
     SWITCH
         .get_or_init(|| match std::env::var(COPIES_SWITCH) {
             Err(_) => Ok(None),
@@ -58,11 +85,12 @@ pub fn copy_queue_switch() -> Result<Option<CopyQueue>> {
         .map_err(|why| Error::invalid(COPIES_SWITCH, why))
 }
 
-fn parse_switch(text: &str) -> std::result::Result<CopyQueue, String> {
+fn parse_switch(text: &str) -> std::result::Result<CopySwitch, String> {
     match text.trim() {
-        "compute" => Ok(CopyQueue::Compute),
-        "transfer" => Ok(CopyQueue::Transfer),
-        other => Err(format!("{other:?} is neither compute nor transfer")),
+        "compute" => Ok(CopySwitch::Compute),
+        "transfer" => Ok(CopySwitch::Transfer),
+        "none" => Ok(CopySwitch::Off),
+        other => Err(format!("{other:?} is neither compute, transfer nor none")),
     }
 }
 
@@ -81,6 +109,12 @@ const WARM: usize = 1;
 const ROUNDS: usize = 3;
 /// The share of the shorter of the kernels and the upload that must be hidden by overlap.
 pub const HIDDEN_SHARE: f32 = 0.5;
+/// The share of the handoff on the compute queue by which a handoff on the copy queue may be
+/// slower and still be taken for the same: the two figures are separate measurements, each with
+/// noise of its own that a few repeats do not bound (a quiet 4070 gives 0.108 and 0.117 ms and,
+/// run after run, either order), and a margin made of the repeats alone would flip the choice
+/// between loads of one machine.
+pub const HANDOFF_MARGIN: f32 = 0.1;
 
 /// The times the load took on one device, in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +137,8 @@ pub struct CopyFigures {
     pub piece_transfer: f32,
     /// The slowest less the fastest of the counted runs of `piece_transfer`.
     pub piece_spread: f32,
+    /// The same of the counted runs of `piece_compute`.
+    pub piece_spread_compute: f32,
     /// How long the whole measurement took the host, and its pinned and device memory held.
     pub took: Duration,
 }
@@ -124,10 +160,17 @@ impl CopyFigures {
 pub enum Stays {
     /// The device has no copy queue.
     NoQueue,
+    /// The device opened without its copy queue because the queue failed its first submission
+    /// (an error, or no answer in time): why.
+    QueueFailed(String),
+    /// The copy queue's family writes no timestamps, or cannot reset them, which the pricing of
+    /// an upload by the mixture reads on the stream it uploads on.
+    NoTimestamps,
     /// Overlap hid less than [`HIDDEN_SHARE`] of the shorter of the kernels and the upload.
     Hides { hidden: f32, needed: f32 },
-    /// A handoff is slower on the copy queue by more than the spread of its repeats.
-    Slower { transfer: f32, compute: f32, spread: f32 },
+    /// A handoff is slower on the copy queue by more than the noise of the figure
+    /// ([`HANDOFF_MARGIN`] and the spread of the repeats of both figures).
+    Slower { transfer: f32, compute: f32, margin: f32 },
     /// A figure is not a time (the clock gave zero), or the measurement failed.
     NotMeasured(String),
     /// The test switch asked for it ([`COPIES_SWITCH`]).
@@ -143,7 +186,7 @@ pub struct CopyChoice {
     /// Why the copies stay on the compute queue, where they do.
     pub stays: Option<Stays>,
     /// The test switch that decided it.
-    pub switch: Option<CopyQueue>,
+    pub switch: Option<CopySwitch>,
 }
 
 /// The rule: `None` where the copy queue pays, else why the copies stay on the compute queue.
@@ -165,30 +208,34 @@ pub fn rule(figures: &CopyFigures) -> Option<Stays> {
     if hidden < needed {
         return Some(Stays::Hides { hidden, needed });
     }
-    if figures.piece_transfer > figures.piece_compute + figures.piece_spread {
+    let margin = figures
+        .piece_spread
+        .max(figures.piece_spread_compute)
+        .max(HANDOFF_MARGIN * figures.piece_compute);
+    if figures.piece_transfer > figures.piece_compute + margin {
         return Some(Stays::Slower {
             transfer: figures.piece_transfer,
             compute: figures.piece_compute,
-            spread: figures.piece_spread,
+            margin,
         });
     }
     None
 }
 
-/// The choice for a device: whether it has a copy queue, what the switch asks, and the figures
-/// where they were taken. A pure function.
+/// The choice for a device: why it cannot use a copy queue (`unusable`), what the switch asks,
+/// and the figures where they were taken. A pure function.
 pub fn decide(
-    has_queue: bool,
-    switch: Option<CopyQueue>,
+    unusable: Option<Stays>,
+    switch: Option<CopySwitch>,
     figures: Option<CopyFigures>,
 ) -> CopyChoice {
     let on = |queue, stays| CopyChoice { queue, figures, stays, switch };
-    if !has_queue {
-        return on(CopyQueue::Compute, Some(Stays::NoQueue));
+    if let Some(why) = unusable {
+        return on(CopyQueue::Compute, Some(why));
     }
     match switch {
-        Some(CopyQueue::Transfer) => on(CopyQueue::Transfer, None),
-        Some(CopyQueue::Compute) => on(CopyQueue::Compute, Some(Stays::Switch)),
+        Some(CopySwitch::Transfer) => on(CopyQueue::Transfer, None),
+        Some(CopySwitch::Compute | CopySwitch::Off) => on(CopyQueue::Compute, Some(Stays::Switch)),
         None => match figures.as_ref().and_then(rule) {
             None if figures.is_some() => on(CopyQueue::Transfer, None),
             None => on(CopyQueue::Compute, Some(Stays::NotMeasured("no figures".into()))),
@@ -221,6 +268,14 @@ impl CopyChoice {
                  and one queue in the compute family)"
                     .to_string()
             }
+            (Some(Stays::QueueFailed(why)), _) => {
+                format!(
+                    "copies stay on the compute queue: the device opened without its copy queue: {why}"
+                )
+            }
+            (Some(Stays::NoTimestamps), _) => "copies stay on the compute queue: the copy queue's \
+                 family writes no timestamps (or cannot reset them), which pricing an upload reads"
+                .to_string(),
             (Some(Stays::Switch), _) => {
                 format!("copies stay on the compute queue{switch}")
             }
@@ -233,9 +288,9 @@ impl CopyChoice {
                  {figures}",
                 HIDDEN_SHARE * 100.0
             ),
-            (Some(Stays::Slower { transfer, compute, spread }), _) => format!(
+            (Some(Stays::Slower { transfer, compute, margin }), _) => format!(
                 "copies stay on the compute queue: a handoff takes {transfer:.3} ms on the copy \
-                 queue against {compute:.3} ms on the compute queue (repeats spread {spread:.3} \
+                 queue against {compute:.3} ms on the compute queue (noise margin {margin:.3} \
                  ms): {figures}"
             ),
         }
@@ -270,20 +325,21 @@ fn piece_text(bytes: u64) -> String {
 }
 
 impl Device {
-    /// Chooses the queue this device's copies run on, once for the device and the process (a
-    /// second call returns the first choice): the test switch where it is set, else the
-    /// measurement of the module's documentation and [`rule`]. `piece` is the size of the upload
-    /// whose handoff is timed, the expert slot of a mixture (bytes). The measurement holds 64
-    /// MiB of page-locked host memory and 192 MiB of device memory for about 100 ms, and frees
-    /// them before it returns. A measurement that fails leaves the copies on the compute queue,
-    /// and says why in the choice.
+    /// Chooses the queue this device's copies run on, once for the device (a second call returns
+    /// the first choice): the test switch where it is set, else the measurement of the module's
+    /// documentation and [`rule`]. Call it where a pipeline copies, not at every load: the
+    /// expert store of a mixture does, a dense model never needs it. `piece` is the size of the
+    /// upload whose handoff is timed, one expert of the model (bytes). The measurement holds 64
+    /// MiB of page-locked host memory and 192 MiB of device memory for about 100 ms (about 500
+    /// ms where the bus is slow), and frees them before it returns. A measurement that fails
+    /// leaves the copies on the compute queue, and says why in the choice.
     pub fn choose_copy_queue(&self, piece: u64) -> Result<CopyChoice> {
         if let Some(choice) = self.0.copies.get() {
             return Ok(choice.clone());
         }
-        let has_queue = self.info().transfer_queue.is_some();
         let switch = copy_queue_switch()?;
-        let figures = if has_queue && switch.is_none() {
+        let unusable = self.copy_queue_unusable()?;
+        let figures = if unusable.is_none() && switch.is_none() {
             match measure(self, piece) {
                 Ok(figures) => Ok(figures),
                 Err(error) => Err(error.to_string()),
@@ -292,8 +348,8 @@ impl Device {
             Err(String::new())
         };
         let choice = match figures {
-            Ok(figures) => decide(has_queue, switch, Some(figures)),
-            Err(why) if why.is_empty() => decide(has_queue, switch, None),
+            Ok(figures) => decide(unusable, switch, Some(figures)),
+            Err(why) if why.is_empty() => decide(unusable, switch, None),
             Err(why) => CopyChoice {
                 queue: CopyQueue::Compute,
                 figures: None,
@@ -304,6 +360,23 @@ impl Device {
         Ok(self.0.copies.get_or_init(|| choice).clone())
     }
 
+    /// Why this device's copies cannot run on a copy queue, where they cannot: the test switch
+    /// turned it off, the device has none, it failed its first submission, or its family writes
+    /// no timestamps.
+    fn copy_queue_unusable(&self) -> Result<Option<Stays>> {
+        Ok(if copy_queue_switch()? == Some(CopySwitch::Off) {
+            Some(Stays::Switch)
+        } else if let Some(why) = self.copy_queue_failure() {
+            Some(Stays::QueueFailed(why.to_owned()))
+        } else if self.transfer_queue().is_none() {
+            Some(Stays::NoQueue)
+        } else if !self.copy_queue_times() {
+            Some(Stays::NoTimestamps)
+        } else {
+            None
+        })
+    }
+
     /// The queue [`Stream::copies`] opens streams on: the choice of [`Device::choose_copy_queue`]
     /// where it was made; else the test switch; else the compute queue.
     pub fn copies_on(&self) -> Result<CopyQueue> {
@@ -311,7 +384,7 @@ impl Device {
             return Ok(choice.queue);
         }
         Ok(match copy_queue_switch()? {
-            Some(CopyQueue::Transfer) if self.info().transfer_queue.is_some() => {
+            Some(CopySwitch::Transfer) if self.copy_queue_unusable()?.is_none() => {
                 CopyQueue::Transfer
             }
             _ => CopyQueue::Compute,
@@ -321,9 +394,20 @@ impl Device {
     /// The choice of [`Device::choose_copy_queue`] in words, for the log (`copies on the
     /// transfer queue (...)`), or that none was made.
     pub fn copies_note(&self) -> String {
+        let locks = self.locks_note();
         match self.0.copies.get() {
-            Some(choice) => choice.describe(self.info().transfer_queue, &self.locks_note()),
-            None => "copies on the compute queue (the queue was not measured)".to_string(),
+            Some(choice) => choice.describe(self.transfer_queue(), &locks),
+            None => match (self.copy_queue_failure(), self.transfer_queue()) {
+                (Some(why), _) => format!(
+                    "copies on the compute queue: the device opened without its copy queue: \
+                     {why}"
+                ),
+                (None, Some(_)) => format!(
+                    "copies not measured: a load measures them where an expert store uploads \
+                     ({locks})"
+                ),
+                (None, None) => format!("no copy queue ({locks})"),
+            },
         }
     }
 }
@@ -369,6 +453,14 @@ impl Add {
 
 fn ms(since: Instant) -> f32 {
     since.elapsed().as_secs_f32() * 1e3
+}
+
+/// The slowest less the fastest of the counted runs (those after the warm-up).
+fn spread_of(runs: &[f32]) -> f32 {
+    let counted = runs.get(WARM..).unwrap_or(&[]);
+    let spread = counted.iter().copied().fold(f32::MIN, f32::max)
+        - counted.iter().copied().fold(f32::MAX, f32::min);
+    if spread.is_finite() && spread > 0.0 { spread } else { 0.0 }
 }
 
 /// Times the queues of `device` as the module's documentation says.
@@ -460,20 +552,21 @@ fn measure(device: &Device, piece: u64) -> Result<CopyFigures> {
         1
     };
     // The rest is timed in turn, round after round.
-    let mut piece_transfer_runs = Vec::new();
+    let (mut piece_compute_runs, mut piece_transfer_runs) = (Vec::new(), Vec::new());
     let best = ares_core::timing::fastest(4, WARM, ROUNDS, |figure| match figure {
         0 => kernels(launches),
         1 => together(launches),
-        2 => handoffs(false),
+        2 => {
+            let t = handoffs(false)?;
+            piece_compute_runs.push(t);
+            Ok(t)
+        }
         _ => {
             let t = handoffs(true)?;
             piece_transfer_runs.push(t);
             Ok(t)
         }
     })?;
-    let counted = piece_transfer_runs.get(WARM..).unwrap_or(&[]);
-    let spread = counted.iter().copied().fold(f32::MIN, f32::max)
-        - counted.iter().copied().fold(f32::MAX, f32::min);
     Ok(CopyFigures {
         upload_bytes: UPLOAD_BYTES as u64,
         upload_compute: uploads[0],
@@ -483,7 +576,8 @@ fn measure(device: &Device, piece: u64) -> Result<CopyFigures> {
         piece_bytes: piece as u64,
         piece_compute: best[2],
         piece_transfer: best[3],
-        piece_spread: if spread.is_finite() && spread > 0.0 { spread } else { 0.0 },
+        piece_spread: spread_of(&piece_transfer_runs),
+        piece_spread_compute: spread_of(&piece_compute_runs),
         took: began.elapsed(),
     })
 }
@@ -505,8 +599,13 @@ mod tests {
             piece_compute: 0.19,
             piece_transfer: 0.21,
             piece_spread: 0.04,
+            piece_spread_compute: 0.001,
             took: Duration::from_millis(60),
         }
+    }
+
+    fn usable(figures: CopyFigures) -> CopyChoice {
+        decide(None, None, Some(figures))
     }
 
     #[test]
@@ -515,7 +614,7 @@ mod tests {
         // 3.02 + 2.61 - 3.31 = 2.32 ms hidden, 1.305 ms needed.
         assert!((f.hidden() - 2.32).abs() < 1e-4);
         assert_eq!(rule(&f), None);
-        let choice = decide(true, None, Some(f));
+        let choice = usable(f);
         assert_eq!(choice.queue, CopyQueue::Transfer);
         assert_eq!(choice.stays, None);
     }
@@ -526,7 +625,7 @@ mod tests {
         let f = CopyFigures { together: 5.4, ..figures() };
         let Some(Stays::Hides { hidden, needed }) = rule(&f) else { panic!("{:?}", rule(&f)) };
         assert!((hidden - 0.23).abs() < 1e-4 && (needed - 1.305).abs() < 1e-4);
-        assert_eq!(decide(true, None, Some(f)).queue, CopyQueue::Compute);
+        assert_eq!(usable(f).queue, CopyQueue::Compute);
         // Just under and just over the line: half of 2.61 ms (the shorter) hidden.
         let at = |hidden: f32| CopyFigures { together: 3.02 + 2.61 - hidden, ..figures() };
         assert!(matches!(rule(&at(1.30)), Some(Stays::Hides { .. })));
@@ -534,34 +633,74 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_slower_beyond_the_spread_of_its_repeats_stays_on_the_compute_queue() {
-        // 0.21 against 0.19: within a spread of 0.04, and beyond one of 0.01.
-        assert_eq!(rule(&CopyFigures { piece_spread: 0.04, ..figures() }), None);
-        let slower = CopyFigures { piece_spread: 0.01, ..figures() };
-        assert!(matches!(rule(&slower), Some(Stays::Slower { .. })));
-        let choice = decide(true, None, Some(slower));
+    fn a_handoff_slower_beyond_the_noise_of_its_figures_stays_on_the_compute_queue() {
+        // 0.21 against 0.19 is 10.5 % over: more than the margin of 0.019 ms, and than quiet
+        // repeats, but inside the spread of 0.04 that a busy machine shows.
+        let quiet = CopyFigures { piece_spread: 0.001, ..figures() };
+        let Some(Stays::Slower { margin, .. }) = rule(&quiet) else { panic!("{:?}", rule(&quiet)) };
+        assert!((margin - 0.019).abs() < 1e-6, "{margin}");
+        assert_eq!(rule(&figures()), None);
+        let choice = usable(quiet);
         assert_eq!(choice.queue, CopyQueue::Compute);
         assert!(choice.describe(None, "").contains("a handoff takes 0.210 ms on the copy queue"));
+        // The spread of the compute queue's own repeats counts too.
+        let noisy = CopyFigures { piece_spread: 0.001, piece_spread_compute: 0.03, ..figures() };
+        assert_eq!(rule(&noisy), None);
+    }
+
+    /// The choice must not flip between two loads of one machine (#439, review): the quiet 4070
+    /// gave 0.117 ms against 0.108 ms with repeats 0.001 ms apart, and another run 0.124 against
+    /// 0.118. Both are noise of the figure, which the relative margin says.
+    #[test]
+    fn a_handoff_a_few_percent_slower_does_not_flip_the_choice() {
+        let at = |transfer: f32, compute: f32, spread: f32| CopyFigures {
+            piece_compute: compute,
+            piece_transfer: transfer,
+            piece_spread: spread,
+            piece_spread_compute: spread,
+            ..figures()
+        };
+        for (transfer, compute, spread) in
+            [(0.117, 0.108, 0.001), (0.124, 0.118, 0.01), (0.108, 0.117, 0.001)]
+        {
+            assert_eq!(rule(&at(transfer, compute, spread)), None, "{transfer} {compute}");
+        }
+        // A copy queue whose handoff takes a quarter more, whatever the spread says, does not.
+        assert!(matches!(rule(&at(0.135, 0.108, 0.001)), Some(Stays::Slower { .. })));
     }
 
     #[test]
-    fn a_device_without_a_copy_queue_stays_on_the_compute_queue_whatever_the_switch_says() {
-        for switch in [None, Some(CopyQueue::Transfer), Some(CopyQueue::Compute)] {
-            let choice = decide(false, switch, None);
-            assert_eq!(choice.queue, CopyQueue::Compute);
-            assert_eq!(choice.stays, Some(Stays::NoQueue));
+    fn a_device_without_a_usable_copy_queue_stays_on_the_compute_queue_whatever_the_switch_says() {
+        let failed = Stays::QueueFailed("no answer in 5 s".into());
+        for why in [Stays::NoQueue, Stays::NoTimestamps, failed, Stays::Switch] {
+            for switch in
+                [None, Some(CopySwitch::Transfer), Some(CopySwitch::Compute), Some(CopySwitch::Off)]
+            {
+                let choice = decide(Some(why.clone()), switch, None);
+                assert_eq!(choice.queue, CopyQueue::Compute);
+                assert_eq!(choice.stays, Some(why.clone()));
+            }
         }
+        let line = decide(Some(Stays::QueueFailed("no answer in 5 s".into())), None, None)
+            .describe(None, "");
+        assert!(line.contains("opened without its copy queue: no answer in 5 s"), "{line}");
+        let line = decide(Some(Stays::NoTimestamps), None, None).describe(None, "");
+        assert!(line.contains("writes no timestamps"), "{line}");
     }
 
     #[test]
     fn the_switch_decides_without_figures() {
-        let on = decide(true, Some(CopyQueue::Transfer), None);
+        let on = decide(None, Some(CopySwitch::Transfer), None);
         assert_eq!((on.queue, on.stays.clone()), (CopyQueue::Transfer, None));
         assert!(on.describe(None, "").contains("not measured"));
-        let off = decide(true, Some(CopyQueue::Compute), None);
-        assert_eq!((off.queue, off.stays.clone()), (CopyQueue::Compute, Some(Stays::Switch)));
-        assert_eq!(parse_switch("transfer"), Ok(CopyQueue::Transfer));
-        assert_eq!(parse_switch(" compute\n"), Ok(CopyQueue::Compute));
+        for off in [CopySwitch::Compute, CopySwitch::Off] {
+            let off = decide(None, Some(off), None);
+            assert_eq!((off.queue, off.stays.clone()), (CopyQueue::Compute, Some(Stays::Switch)));
+        }
+        assert_eq!(parse_switch("transfer"), Ok(CopySwitch::Transfer));
+        assert_eq!(parse_switch(" compute\n"), Ok(CopySwitch::Compute));
+        assert_eq!(parse_switch("none"), Ok(CopySwitch::Off));
+        assert_eq!(CopySwitch::Off.queue(), CopyQueue::Compute);
         assert!(parse_switch("both").is_err());
     }
 
@@ -573,15 +712,22 @@ mod tests {
             CopyFigures { piece_transfer: f32::NAN, ..figures() },
         ] {
             assert!(matches!(rule(&broken), Some(Stays::NotMeasured(_))));
-            assert_eq!(decide(true, None, Some(broken)).queue, CopyQueue::Compute);
+            assert_eq!(usable(broken).queue, CopyQueue::Compute);
         }
+    }
+
+    #[test]
+    fn the_spread_of_runs_leaves_out_the_warm_up() {
+        assert_eq!(spread_of(&[9.0, 1.0, 1.5, 1.25]), 0.5);
+        assert_eq!(spread_of(&[1.0]), 0.0);
+        assert_eq!(spread_of(&[]), 0.0);
     }
 
     #[test]
     fn the_line_names_what_decided_it() {
         let queue = Some(TransferQueueInfo { family: 1, index: 0, dedicated: true });
-        let line = decide(true, None, Some(figures()))
-            .describe(queue, "submits under one lock for the device (NVIDIA)");
+        let line =
+            usable(figures()).describe(queue, "submits under one lock for the device (NVIDIA)");
         assert!(
             line.starts_with(
                 "copies on the transfer queue (family 1, transfer only; submits under one lock \
@@ -593,13 +739,11 @@ mod tests {
             "{line}"
         );
         let second = Some(TransferQueueInfo { family: 0, index: 1, dedicated: false });
-        assert!(
-            decide(true, None, Some(figures()))
-                .describe(second, "")
-                .contains("the second queue of family 0")
-        );
-        let hidden = decide(true, None, Some(CopyFigures { together: 5.4, ..figures() }));
+        assert!(usable(figures()).describe(second, "").contains("the second queue of family 0"));
+        let hidden = usable(CopyFigures { together: 5.4, ..figures() });
         assert!(hidden.describe(queue, "").contains("overlap hid 0.23 ms"));
-        assert!(decide(false, None, None).describe(None, "").contains("no copy queue"));
+        assert!(
+            decide(Some(Stays::NoQueue), None, None).describe(None, "").contains("no copy queue")
+        );
     }
 }

@@ -458,6 +458,18 @@ impl std::fmt::Debug for StreamInner {
 }
 
 impl StreamInner {
+    /// For a stream on the copy queue that has submitted work: the timeline that work signals and
+    /// the value of its last submission. What the synchronous copies of
+    /// [`DeviceBuffer::write`](crate::DeviceBuffer::write) and `read` wait for, so that they come
+    /// after the copies this stream was given (see [`Device::copy_queue_work`]).
+    pub(crate) fn copy_queue_work(&self) -> Option<(vk::Semaphore, u64)> {
+        if self.queue.role != Role::Transfer {
+            return None;
+        }
+        let submitted = lock(&self.state).submitted;
+        (submitted > 0).then_some((self.timeline, submitted))
+    }
+
     fn create(
         device: &Device,
         role: Role,

@@ -130,8 +130,8 @@ pub use attention::{
     FAR_ENTRY, FarTable, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
 };
 pub use copies::{
-    COPIES_SWITCH, CopyChoice, CopyFigures, CopyQueue, HIDDEN_SHARE, Stays, copy_queue_switch,
-    decide as decide_copy_queue, rule as copy_queue_rule,
+    COPIES_SWITCH, CopyChoice, CopyFigures, CopyQueue, CopySwitch, HANDOFF_MARGIN, HIDDEN_SHARE,
+    Stays, copy_queue_switch, decide as decide_copy_queue, rule as copy_queue_rule,
 };
 pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress,

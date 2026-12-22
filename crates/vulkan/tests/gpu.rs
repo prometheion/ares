@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    Args, CopyQueue, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
-    FIRST_BATCH, HostFill, HostGate, HostPages, HostRegistration, Kernels, LARGE_ALLOCATION,
+    Args, CopyQueue, CopySwitch, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error,
+    Event, FIRST_BATCH, HostFill, HostGate, HostPages, HostRegistration, Kernels, LARGE_ALLOCATION,
     LargeAllocation, MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stays, Stream, Wait,
     device_count, devices, host_bytes_outside_rss, test_devices,
 };
@@ -115,7 +115,7 @@ fn upload_f32(device: &Device, values: &[f32]) -> DeviceBuffer {
 /// device has one (#439).
 fn streams_of_each_kind(device: &Device) -> Vec<(&'static str, Stream)> {
     let mut streams = vec![("compute queue", Stream::new(device).unwrap())];
-    if device.info().transfer_queue.is_some() {
+    if device.transfer_queue().is_some() {
         streams.push(("copy queue", Stream::on_transfer_queue(device).unwrap()));
     }
     streams
@@ -2088,7 +2088,7 @@ fn pinned_f32(device: &Device, values: &[f32]) -> PinnedBuffer {
 /// The devices of the tests that have a copy queue; the others are named and left out.
 fn with_copy_queue(gpus: &'static [Gpu]) -> impl Iterator<Item = &'static Gpu> {
     gpus.iter().filter(|gpu| {
-        let has = gpu.device.info().transfer_queue.is_some();
+        let has = gpu.device.transfer_queue().is_some();
         if !has {
             eprintln!("skipped on {}: it has no copy queue", gpu.device.info().name);
         }
@@ -2287,6 +2287,46 @@ fn a_copy_stream_brings_kernel_output_to_the_host_after_the_event() {
     }
 }
 
+/// A synchronous read or write of a buffer comes after the work the copy queue's streams have
+/// submitted (#439, review): `DeviceBuffer::write` and `read` run on the compute queue, whose
+/// barriers do not cover the copy queue, so they wait for the streams' last submissions.
+/// A copy stream uploads 256 MiB (milliseconds on the card, a hundred on a slow bus) and is
+/// flushed; the call then reads or writes the buffer's last chunk, which the upload fills last.
+#[test]
+fn a_synchronous_read_and_write_come_after_what_the_copy_queue_has_submitted() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in with_copy_queue(gpus) {
+        let name = &device.info().name;
+        let (len, tail) = (256usize << 20, 8usize << 20);
+        let from = (len - tail) as u64;
+        let mut pinned = PinnedBuffer::for_device(device, len).unwrap();
+        pinned.fill(0xa5);
+        let buffer = DeviceBuffer::new(device, len as u64).unwrap();
+        let copy = Stream::on_transfer_queue(device).unwrap();
+        let mut out = vec![0u8; tail];
+        for round in 0..3 {
+            // Read after write: the tail is zero until the upload reaches it.
+            buffer.write(from, &vec![0u8; tail]).unwrap();
+            // SAFETY: the pinned memory is alive and unchanged, and the buffer holds `len` bytes,
+            // until the synchronisation below.
+            unsafe { copy.copy_from_host(buffer.ptr(), pinned.as_ptr(), len).unwrap() };
+            copy.flush().unwrap();
+            buffer.read(from, &mut out).unwrap();
+            assert!(out.iter().all(|b| *b == 0xa5), "{name}: round {round}: a read after a copy");
+            copy.synchronize().unwrap();
+
+            // Write after write: the write must land after the upload, not under it.
+            // SAFETY: as above.
+            unsafe { copy.copy_from_host(buffer.ptr(), pinned.as_ptr(), len).unwrap() };
+            copy.flush().unwrap();
+            buffer.write(from, &vec![0x5a; tail]).unwrap();
+            copy.synchronize().unwrap();
+            buffer.read(from, &mut out).unwrap();
+            assert!(out.iter().all(|b| *b == 0x5a), "{name}: round {round}: a write after a copy");
+        }
+    }
+}
+
 /// A fill on the copy queue writes whole words where it is told and nothing else, and refuses
 /// what Vulkan cannot fill (the refusals of every stream kind are in
 /// `copies_and_fills_refuse_what_vulkan_cannot_do`).
@@ -2437,9 +2477,8 @@ fn recorded_copies_are_not_lost_when_a_stream_of_either_kind_is_dropped_or_a_buf
             buffer.read(0, &mut bytes).unwrap();
             bytes
         };
-        let kinds = [false, true]
-            .into_iter()
-            .filter(|copies| !copies || device.info().transfer_queue.is_some());
+        let kinds =
+            [false, true].into_iter().filter(|copies| !copies || device.transfer_queue().is_some());
         for copies in kinds {
             let make = || {
                 if copies {
@@ -2500,7 +2539,7 @@ fn the_load_measures_what_overlap_gains_and_chooses_the_copy_queue_by_the_rule()
         let before = device.own_usage();
         assert_eq!(
             device.copies_on().unwrap() == CopyQueue::Transfer,
-            switch == Some(CopyQueue::Transfer) && device.info().transfer_queue.is_some()
+            switch == Some(CopySwitch::Transfer) && device.transfer_queue().is_some()
         );
         let choice = device.choose_copy_queue(2 << 20).unwrap();
         eprintln!("{name}: {}", device.copies_note());
@@ -2508,9 +2547,12 @@ fn the_load_measures_what_overlap_gains_and_chooses_the_copy_queue_by_the_rule()
         assert_eq!(device.copies_on().unwrap(), choice.queue);
         let stream = Stream::copies(device).unwrap();
         assert_eq!(stream.is_on_transfer_queue(), choice.queue == CopyQueue::Transfer);
-        if device.info().transfer_queue.is_none() {
+        if device.transfer_queue().is_none() {
             assert_eq!(choice.queue, CopyQueue::Compute);
-            assert_eq!(choice.stays, Some(Stays::NoQueue));
+            assert!(
+                matches!(choice.stays, Some(Stays::NoQueue | Stays::Switch)),
+                "{name}: {choice:?}"
+            );
             continue;
         }
         if switch.is_some() {

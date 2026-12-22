@@ -157,10 +157,11 @@ fn check_preset(options: cli::Options) -> ExitCode {
 /// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
 ///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
 ///   so that a tester can time each lever against main's behaviour with one build.
-/// - `ARES_TEST_VULKAN_COPIES=compute|transfer` puts the copies of the Vulkan pipelines (the
+/// - `ARES_TEST_VULKAN_COPIES=compute|transfer|none` puts the copies of the Vulkan pipelines (the
 ///   expert store's uploads) on the compute queue or on the copy queue, where the device has one,
 ///   and the load does not time which queue pays (`ares_vulkan::copy_queue_switch`, #439), so
-///   that a tester can compare the two queues with one build.
+///   that a tester can compare the two queues with one build; `none` opens the devices without a
+///   copy queue at all, for a card whose copy queue does not work.
 fn test_switches() -> Result<(), String> {
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
@@ -198,14 +199,27 @@ fn test_switches() -> Result<(), String> {
              switch, not for serving)"
         );
     }
-    if let Some(queue) = ares_vulkan::copy_queue_switch()
+    if let Some(switch) = ares_vulkan::copy_queue_switch()
         .map_err(|e| format!("{}: {e}", ares_vulkan::COPIES_SWITCH))?
     {
+        let (name, what) = match switch {
+            ares_vulkan::CopySwitch::Transfer => (
+                "transfer",
+                "the copies of the Vulkan pipelines run on the copy queue where the device has \
+                 one, and no queue is timed",
+            ),
+            ares_vulkan::CopySwitch::Compute => (
+                "compute",
+                "the copies of the Vulkan pipelines run on the compute queue, and no queue is \
+                 timed",
+            ),
+            ares_vulkan::CopySwitch::Off => {
+                ("none", "the Vulkan devices open without a copy queue, as before it was added")
+            }
+        };
         tracing::warn!(
-            "{}={}: the copies of the Vulkan pipelines run on the {} queue where the device has              it, and no queue is timed (a test switch, not for serving)",
-            ares_vulkan::COPIES_SWITCH,
-            if queue == ares_vulkan::CopyQueue::Transfer { "transfer" } else { "compute" },
-            if queue == ares_vulkan::CopyQueue::Transfer { "copy" } else { "compute" },
+            "{}={name}: {what} (a test switch, not for serving)",
+            ares_vulkan::COPIES_SWITCH
         );
     }
     Ok(())

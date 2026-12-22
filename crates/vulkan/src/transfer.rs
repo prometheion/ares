@@ -53,6 +53,10 @@ pub(crate) struct Transfer {
     staging: Option<HostMemory>,
 }
 
+/// What a chunk waits for before it starts: the work the copy queue's streams have submitted
+/// (their last submission's value on their timelines).
+type Waits = [(vk::Semaphore, u64)];
+
 /// One piece of a transfer: `len` bytes between a slot of the staging memory
 /// and `buffer_offset` of the device buffer.
 struct Chunk {
@@ -118,7 +122,7 @@ impl Transfer {
             *fence = unsafe { raw.create_fence(&vk::FenceCreateInfo::default(), None) }
                 .check("vkCreateFence")?;
         }
-        self.staging = Some(HostMemory::create(raw, device.physical(), 2 * CHUNK)?);
+        self.staging = Some(HostMemory::create(device, 2 * CHUNK)?);
         Ok(())
     }
 
@@ -166,7 +170,13 @@ impl Transfer {
     }
 
     /// Records and submits the copy of one chunk between its slot and `buffer`.
-    fn submit_chunk(&mut self, device: &Device, buffer: vk::Buffer, chunk: Chunk) -> Result<()> {
+    fn submit_chunk(
+        &mut self,
+        device: &Device,
+        buffer: vk::Buffer,
+        chunk: Chunk,
+        waits: &Waits,
+    ) -> Result<()> {
         let Chunk { slot, buffer_offset, len, is_write, host_start } = chunk;
         let raw = device.raw();
         let cb = self.command_buffers[slot];
@@ -185,9 +195,10 @@ impl Transfer {
             raw.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
                 .check("vkResetCommandBuffer")?;
             raw.begin_command_buffer(cb, &begin).check("vkBeginCommandBuffer")?;
-            // After everything submitted before: the data a read fetches may
+            // After everything submitted before to this queue: the data a read fetches may
             // have been written by a kernel, and a write must not overtake a
-            // kernel that still reads the old contents.
+            // kernel that still reads the old contents. What the copy queue was given waits
+            // in the submission's semaphores.
             let before = full_barrier()
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
             raw.cmd_pipeline_barrier(
@@ -220,7 +231,7 @@ impl Transfer {
             );
             raw.end_command_buffer(cb).check("vkEndCommandBuffer")?;
         }
-        device.submit(Role::Compute, &[cb], &[], &[], self.fences[slot])?;
+        device.submit(Role::Compute, &[cb], waits, &[], self.fences[slot])?;
         self.slots[slot] = Slot::Busy((!is_write).then_some((host_start, len)));
         Ok(())
     }
@@ -234,6 +245,11 @@ impl Transfer {
     ) -> Result<()> {
         let total = host.len();
         let is_write = matches!(host, Host::Source(_));
+        // Behind everything the copy queue's streams had submitted when the call began. The
+        // streams are held until the call returns: their timelines are waited for by the chunks.
+        let before = device.copy_queue_work();
+        let waits: Vec<(vk::Semaphore, u64)> =
+            before.iter().map(|(_, timeline, value)| (*timeline, *value)).collect();
         let mut result = Ok(());
         let (mut done, mut index) = (0usize, 0usize);
         while done < total {
@@ -257,7 +273,7 @@ impl Transfer {
                     is_write,
                     host_start: done,
                 };
-                self.submit_chunk(device, buffer, chunk)
+                self.submit_chunk(device, buffer, chunk, &waits)
             });
             if let Err(error) = step {
                 result = Err(error);
@@ -272,6 +288,7 @@ impl Transfer {
             let drained = self.finish(device, slot, &mut host);
             result = result.and(drained);
         }
+        drop(before);
         result
     }
 }

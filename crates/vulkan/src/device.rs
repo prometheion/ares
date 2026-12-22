@@ -354,8 +354,13 @@ pub(crate) struct Inner {
     pub(crate) raw: ash::Device,
     /// The queue the kernels run on, and the locks around a submission to it ([`LockPolicy`]).
     queue: Queue,
-    /// The queue the copies run on, where the device has one ([`DeviceInfo::transfer_queue`]).
+    /// The queue the copies run on, where the device has one ([`DeviceInfo::transfer_queue`])
+    /// and was opened with it ([`Device::transfer_queue`]).
     copy_queue: Option<Queue>,
+    /// Where the copy queue is ([`Device::transfer_queue`]).
+    copy_info: Option<TransferQueueInfo>,
+    /// Why the device was opened without the copy queue it lists ([`Device::copy_queue_failure`]).
+    copy_failure: Option<String>,
     /// The queue the copies run on, once chosen ([`Device::choose_copy_queue`]).
     pub(crate) copies: OnceLock<crate::copies::CopyChoice>,
     /// The lock across the device's queues, where the driver needs one ([`LockPolicy`]).
@@ -409,6 +414,17 @@ pub(crate) struct Inner {
     slowest: Mutex<Vec<(Arc<str>, std::time::Duration)>>,
 }
 
+/// How long the copy queue has to finish its first (empty) submission when the device opens.
+const COPY_QUEUE_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What went wrong with a copy queue's first submission.
+#[derive(Debug)]
+struct CopyQueueFailure {
+    why: String,
+    /// The queue never answered: the device may never be idle.
+    hung: bool,
+}
+
 /// How many of the slowest pipelines a device keeps the names of ([`Device::slowest_pipelines`]).
 const SLOWEST_PIPELINES: usize = 3;
 
@@ -455,7 +471,28 @@ impl Device {
     }
 
     /// Opens device `ordinal`. `wait` chooses how threads wait for it.
+    ///
+    /// The device gets its copy queue where it lists one, and the queue takes one empty
+    /// submission before the device is handed out. A queue that fails it, or does not answer in
+    /// [`COPY_QUEUE_CHECK`], is given up: the device is opened again without it, as main opens
+    /// it, and [`Device::copy_queue_failure`] says why (a driver that lists a queue it cannot
+    /// run must not keep the whole device from serving). `ARES_TEST_VULKAN_COPIES=none` opens
+    /// it without the queue at once.
     pub fn open_with(ordinal: u32, wait: Wait) -> Result<Self> {
+        let with_queue = crate::copies::copy_queue_switch()? != Some(crate::CopySwitch::Off);
+        Self::open_checked(ordinal, wait, with_queue, &|device| {
+            device.check_copy_queue(COPY_QUEUE_CHECK)
+        })
+    }
+
+    /// [`Device::open_with`] with the copy queue's first submission as `check`, so that a test
+    /// can make it fail.
+    fn open_checked(
+        ordinal: u32,
+        wait: Wait,
+        with_queue: bool,
+        check: &dyn Fn(&Device) -> std::result::Result<(), CopyQueueFailure>,
+    ) -> Result<Self> {
         let instance = instance()?;
         let physical = instance
             .physical
@@ -467,7 +504,37 @@ impl Device {
                 reason: reason.clone(),
             });
         }
+        let wanted = physical.info.transfer_queue.filter(|_| with_queue);
+        let device = Self::open_queues(instance, physical, wait, wanted, None)?;
+        let failure = wanted.and_then(|_| check(&device).err());
+        let device = match failure {
+            None => device,
+            Some(failure) => {
+                if failure.hung {
+                    // The device may never be idle, and dropping it waits for that: it stays,
+                    // unused, for the life of the process.
+                    std::mem::forget(device);
+                } else {
+                    drop(device);
+                }
+                Self::open_queues(instance, physical, wait, None, Some(failure.why))?
+            }
+        };
+        let mut open = lock(&OPEN);
+        open.retain(|d| d.strong_count() > 0);
+        open.push(Arc::downgrade(&device.0));
+        Ok(device)
+    }
 
+    /// Opens the logical device with its compute queue and `transfer` as the copy queue (`None`:
+    /// no copy queue, because the device has none or it was given up for `failure`).
+    fn open_queues(
+        instance: &'static Instance,
+        physical: &'static Physical,
+        wait: Wait,
+        transfer: Option<TransferQueueInfo>,
+        failure: Option<String>,
+    ) -> Result<Self> {
         // One queue: the engine's streams are command buffers that are
         // submitted to it in order (see the `stream` module).
         //
@@ -481,7 +548,6 @@ impl Device {
         // The compute queue, and beside it the copy queue where the device has one: a queue of
         // a family of its own, or the second queue of the compute family.
         let priorities = [1.0f32, 1.0];
-        let transfer = physical.info.transfer_queue;
         let queue_infos: Vec<vk::DeviceQueueCreateInfo> = match transfer {
             Some(t) if t.dedicated => vec![
                 vk::DeviceQueueCreateInfo::default()
@@ -642,7 +708,7 @@ impl Device {
             0,
         );
         // The copy queue's work is copies and fills: their stage and their accesses only.
-        let transfer = transfer.map(|t| {
+        let transfer_queue = transfer.map(|t| {
             make(
                 QueueFacts {
                     role: Role::Transfer,
@@ -672,7 +738,9 @@ impl Device {
             physical,
             raw,
             queue,
-            copy_queue: transfer,
+            copy_queue: transfer_queue,
+            copy_info: transfer,
+            copy_failure: failure,
             copies: OnceLock::new(),
             device_lock: locks.device_wide.then(|| Mutex::new(())),
             wait,
@@ -699,32 +767,82 @@ impl Device {
             pipeline_ns: AtomicU64::new(0),
             slowest: Mutex::new(Vec::new()),
         }));
-        // The copy queue takes one empty submission, so that a driver that lists a queue it
-        // cannot run is found now and by name, not by a hang in the first copy.
-        device.check_copy_queue()?;
-        let mut open = lock(&OPEN);
-        open.retain(|d| d.strong_count() > 0);
-        open.push(Arc::downgrade(&device.0));
         Ok(device)
     }
 
-    /// Submits an empty batch to the copy queue, where the device has one, and waits for it.
-    fn check_copy_queue(&self) -> Result<()> {
+    /// Submits an empty batch to the copy queue, where the device has one, and waits for it for
+    /// `limit`: a driver that lists a queue it cannot run is found now and by name, not by a
+    /// hang in the first copy.
+    fn check_copy_queue(
+        &self,
+        limit: std::time::Duration,
+    ) -> std::result::Result<(), CopyQueueFailure> {
         if self.0.copy_queue.is_none() {
             return Ok(());
         }
+        let broken = |error: Error| CopyQueueFailure {
+            why: format!("its first submission failed: {error}"),
+            hung: false,
+        };
         let raw = self.raw();
         // SAFETY: the device is alive.
         let fence = unsafe { raw.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .check("vkCreateFence")?;
-        let waited = self.submit(Role::Transfer, &[], &[], &[], fence).and_then(|()| {
-            // SAFETY: the fence was submitted just above and is alive.
-            unsafe { raw.wait_for_fences(&[fence], true, u64::MAX) }
-                .check_lost(self, "vkWaitForFences")
-        });
-        // SAFETY: the fence has signalled, or its submission failed: nothing waits on it.
-        unsafe { raw.destroy_fence(fence, None) };
-        waited
+            .check("vkCreateFence")
+            .map_err(broken)?;
+        if let Err(error) = self.submit(Role::Transfer, &[], &[], &[], fence) {
+            // SAFETY: the submission failed: nothing waits on the fence.
+            unsafe { raw.destroy_fence(fence, None) };
+            return Err(broken(error));
+        }
+        let nanoseconds = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: the fence was submitted just above and is alive.
+        match unsafe { raw.wait_for_fences(&[fence], true, nanoseconds) } {
+            Ok(()) => {
+                // SAFETY: the fence has signalled: nothing waits on it.
+                unsafe { raw.destroy_fence(fence, None) };
+                Ok(())
+            }
+            // The fence stays: the submission may still be pending on it.
+            Err(vk::Result::TIMEOUT) => Err(CopyQueueFailure {
+                why: format!("it did not finish an empty submission in {} s", limit.as_secs_f32()),
+                hung: true,
+            }),
+            Err(code) => {
+                // SAFETY: as above: the wait failed, and the device is lost or out of memory.
+                unsafe { raw.destroy_fence(fence, None) };
+                Err(broken(Error::vk("vkWaitForFences", code)))
+            }
+        }
+    }
+
+    /// The copy queue the device was opened with ([`DeviceInfo::transfer_queue`] where the
+    /// device has one): `None` where it has none, it was turned off
+    /// (`ARES_TEST_VULKAN_COPIES=none`), or it was given up ([`Device::copy_queue_failure`]).
+    pub fn transfer_queue(&self) -> Option<TransferQueueInfo> {
+        self.0.copy_info
+    }
+
+    /// Why the device was opened without the copy queue it lists: the queue failed its first
+    /// submission, or did not finish it in time.
+    pub fn copy_queue_failure(&self) -> Option<&str> {
+        self.0.copy_failure.as_deref()
+    }
+
+    /// Whether a stream on the copy queue can time events (its family writes timestamps, and
+    /// it, or the device, resets a query pool): what the mixture's pricing of an upload needs.
+    pub(crate) fn copy_queue_times(&self) -> bool {
+        self.0.copy_queue.as_ref().is_some_and(|queue| {
+            queue.facts.timestamp_valid_bits > 0
+                && (queue.facts.resets_queries || self.0.physical.host_query_reset)
+        })
+    }
+
+    /// The families a buffer of this device is shared by: the compute family and a family of
+    /// the copy queue's own, where the device was opened with one, else `None` (one family
+    /// uses every buffer). With `SHARING_MODE_CONCURRENT` over both a buffer needs no hand-over
+    /// of ownership between the queues.
+    pub(crate) fn sharing_families(&self) -> Option<[u32; 2]> {
+        crate::instance::shared_families(self.0.physical.queue_family, self.0.copy_info)
     }
 
     /// The devices of the process that are open now: page-locked host memory
@@ -1162,6 +1280,30 @@ impl Device {
         }
     }
 
+    /// The work the copy queue's streams have submitted so far, as (stream, last submission): a
+    /// synchronous copy through the device's staging memory ([`crate::DeviceBuffer::write`]) runs
+    /// on the compute queue, and waits for it so that it comes after what was submitted to the
+    /// copy queue, as it does after what was submitted to its own. The streams are returned so
+    /// that their timelines stay alive until the copy has run. Empty on a device without a copy
+    /// queue, and for work that is only recorded in a stream (its owner flushes it).
+    pub(crate) fn copy_queue_work(&self) -> Vec<(Arc<StreamInner>, vk::Semaphore, u64)> {
+        if self.0.copy_queue.is_none() {
+            return Vec::new();
+        }
+        let streams: Vec<Arc<StreamInner>> = {
+            let mut registry = lock(&self.0.streams);
+            registry.retain(|stream| stream.strong_count() > 0);
+            registry.iter().filter_map(Weak::upgrade).collect()
+        };
+        streams
+            .into_iter()
+            .filter_map(|stream| {
+                let (timeline, value) = stream.copy_queue_work()?;
+                Some((stream, timeline, value))
+            })
+            .collect()
+    }
+
     pub(crate) fn register_stream(&self, stream: &Arc<StreamInner>) {
         let mut registry = lock(&self.0.streams);
         registry.retain(|stream| stream.strong_count() > 0);
@@ -1244,5 +1386,73 @@ mod tests {
             "submits under one lock for each queue, queues not internally synchronized"
         );
         assert!(note(VENDOR_NVIDIA, false, 2).contains("the device and one for each queue"));
+    }
+
+    /// A first submission that fails (or never finishes, with `hung`), as a test makes it.
+    fn fails(hung: bool) -> impl Fn(&Device) -> std::result::Result<(), CopyQueueFailure> {
+        move |_| Err(CopyQueueFailure { why: "a made-up fault".into(), hung })
+    }
+
+    /// A copy queue that fails its first submission, or never answers, does not keep the device
+    /// from opening: the device is opened again without it and serves as it did before the queue
+    /// was added, and says why (#439, review). `ARES_TEST_VULKAN=1`; the failure is made up, as no
+    /// card here has a broken queue.
+    #[test]
+    fn a_copy_queue_that_fails_its_first_submission_is_given_up_and_the_device_serves() {
+        if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+            return;
+        }
+        let listed = crate::devices().unwrap();
+        for ordinal in crate::testing::test_devices().unwrap() {
+            if listed[ordinal as usize].transfer_queue.is_none() {
+                continue;
+            }
+            let name = &listed[ordinal as usize].name;
+            for (case, device) in [
+                ("failed", Device::open_checked(ordinal, Wait::default(), true, &fails(false))),
+                ("hung", Device::open_checked(ordinal, Wait::default(), true, &fails(true))),
+                (
+                    "switched off",
+                    Device::open_checked(ordinal, Wait::default(), false, &|_| {
+                        panic!("no copy queue to check")
+                    }),
+                ),
+            ] {
+                let device = device.unwrap();
+                eprintln!("{name}, {case}: {}", device.copies_note());
+                assert_eq!(device.transfer_queue(), None, "{name}, {case}");
+                assert!(device.queue(Role::Transfer).is_err(), "{name}, {case}");
+                assert_eq!(device.sharing_families(), None, "{name}, {case}");
+                assert_eq!(
+                    device.copy_queue_failure(),
+                    (case != "switched off").then_some("a made-up fault"),
+                    "{name}, {case}"
+                );
+                // The copies stay on the compute queue, and the choice says why.
+                let choice = device.choose_copy_queue(2 << 20).unwrap();
+                assert_eq!(choice.queue, crate::CopyQueue::Compute, "{name}, {case}");
+                assert!(
+                    matches!(
+                        (&choice.stays, case),
+                        (Some(crate::Stays::QueueFailed(_) | crate::Stays::Switch), _)
+                            | (Some(crate::Stays::NoQueue), "switched off")
+                    ),
+                    "{name}, {case}: {choice:?}"
+                );
+                assert!(!crate::Stream::copies(&device).unwrap().is_on_transfer_queue());
+                // The device serves: a buffer takes data and gives it back through a stream.
+                let buffer = crate::DeviceBuffer::new(&device, 1 << 20).unwrap();
+                let data: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 % 251) as u8).collect();
+                buffer.write(0, &data).unwrap();
+                let stream = crate::Stream::new(&device).unwrap();
+                // SAFETY: the range is inside the buffer, aligned to words.
+                unsafe { stream.fill(buffer.ptr(), 0x33, 4096).unwrap() };
+                stream.synchronize().unwrap();
+                let mut back = vec![0u8; 1 << 20];
+                buffer.read(0, &mut back).unwrap();
+                assert!(back[..4096].iter().all(|b| *b == 0x33), "{name}, {case}");
+                assert_eq!(back[4096..], data[4096..], "{name}, {case}");
+            }
+        }
     }
 }

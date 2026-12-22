@@ -369,14 +369,6 @@ pub(crate) struct Physical {
 }
 
 impl Physical {
-    /// The queue families that use a buffer, where they are two: the compute family and a family
-    /// of its own for copies. Every buffer of the engine is then shared by both
-    /// (`SHARING_MODE_CONCURRENT`), which for a buffer costs nothing and needs no hand-over of
-    /// ownership between the queues. `None` where one family uses them all.
-    pub(crate) fn sharing_families(&self) -> Option<[u32; 2]> {
-        shared_families(self.queue_family, self.info.transfer_queue)
-    }
-
     /// Whether the tile kernels (exactly 32) must require 32: wherever the kernels do not run at
     /// a fixed 32. `Module::function_with` requires it then, and `Device::open` enables the
     /// extension for it; one condition, so the two cannot disagree.
@@ -607,13 +599,16 @@ pub(crate) struct Sharing {
 }
 
 /// The families a buffer is shared by, for the compute family `compute` and the copy queue
-/// `transfer` ([`Physical::sharing_families`]).
-fn shared_families(compute: u32, transfer: Option<TransferQueueInfo>) -> Option<[u32; 2]> {
+/// `transfer` ([`Device::sharing_families`](crate::Device)).
+pub(crate) fn shared_families(
+    compute: u32,
+    transfer: Option<TransferQueueInfo>,
+) -> Option<[u32; 2]> {
     let transfer = transfer?;
     (transfer.family != compute).then_some([compute, transfer.family])
 }
 
-/// `info` for a buffer that more than one family of queues uses (`Physical::sharing_families`):
+/// `info` for a buffer that more than one family of queues uses (`Device::sharing_families`):
 /// shared by them all. One helper for every buffer of the crate and the probe of its memory
 /// types, which must ask about the same buffer.
 pub(crate) fn shared_by<'a>(
