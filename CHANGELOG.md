@@ -38,15 +38,20 @@ the release's notes.
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#0)
+- Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 
 ### Bug fixes
 
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
 - `--drafters dflash` finds Muse Glimmer's drafter for a file of any of its quants, not only UD-Q4_K_XL (#495)
+- A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
+- Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
+- A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
 
 ### Other
 
 - `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484, #493)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
+- Branches from 0.1.0 on: `main` takes the fixes, `dev/0.2` everything else (#497)
 - CI builds every kernel and shader on a machine that is not the author's (#3)

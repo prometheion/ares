@@ -924,14 +924,15 @@ fn run() -> Result<(), AnyError> {
         args.devices.iter().map(|d| Device::open(*d, Wait::Spin)).collect::<Result<_, _>>()?;
 
     if args.read_time {
-        // What the session measures at load to choose the mixer.
+        // What the session measures at load to choose the mixer, five times.
         for device in &devices {
             let mut us: Vec<f64> = (0..5)
                 .map(|_| read_time::<ares_gpu::Cuda>(device, &c, &w).map(|t| t.as_secs_f64() * 1e6))
                 .collect::<Result<_, _>>()?;
             us.sort_by(f64::total_cmp);
             println!(
-                "a read of a stream mixer on {}: {:.1} us (fastest of 5 times 64, slowest {:.1})",
+                "a read of a stream mixer on {}: {:.1} us (fastest of 5 measurements as the load \
+                 takes them, slowest {:.1})",
                 device.info().name,
                 us[0],
                 us[4]

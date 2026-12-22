@@ -19,6 +19,9 @@
 //! - *The products*: the hidden values and the output of every type and tile against
 //!   the exact layer, and the hidden values of a row bit for bit alone and in a batch.
 //! - *Missing experts* (no address) add nothing, are reported and are not read.
+//! - *The rows' sums* are the same bits whatever the order of the adds: the experts in one
+//!   call or divided between calls in any order, sums added from elsewhere (the CPU's)
+//!   before, between or after them, and run after run (#362).
 
 use ares_core::GgmlType;
 use ares_cuda::{
@@ -380,6 +383,33 @@ fn run(
     tile: u32,
     present: &dyn Fn(u32) -> bool,
 ) -> Run {
+    run_rounds(device, layer, x, picks, n_rows, tile, &[present], None)
+}
+
+/// Sums computed elsewhere (as the CPU's of a layer are) for rows `first..` of a run,
+/// added to the rows' sums before round `before` (the number of rounds: after the last).
+struct Extra<'a> {
+    before: usize,
+    first: u32,
+    sums: &'a [f32],
+}
+
+/// Runs the layer's experts as [`run`] does, in one call of the kernels per entry of
+/// `rounds`, each with the addresses of the present experts it says, in that order on one
+/// plan, as the rounds of a layer of a wide step do; `extra` is added to the rows' sums
+/// between them.
+#[allow(clippy::too_many_arguments)]
+fn run_rounds(
+    device: &Device,
+    layer: &Layer<'_>,
+    x: &[f32],
+    picks: &Picks,
+    n_rows: u32,
+    tile: u32,
+    rounds: &[&dyn Fn(u32) -> bool],
+    extra: Option<Extra<'_>>,
+) -> Run {
+    let present = |e: u32| rounds.iter().any(|r| r(e));
     let shape = &layer.shape;
     let rows = ExpertRowKernels::load(device).unwrap();
     let kernels = Kernels::load(device).unwrap();
@@ -410,8 +440,18 @@ fn run(
         pool.write(base + shape.down_offset().unwrap(), &down).unwrap();
         addresses[e as usize] = pool.ptr().as_raw() + base;
     }
-    let table = DeviceBuffer::new(device, 8 * u64::from(shape.n_experts)).unwrap();
-    table.write(0, &addresses.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    // A table per round, with the addresses of its experts only.
+    let tables: Vec<DeviceBuffer> = rounds
+        .iter()
+        .map(|round| {
+            let table = DeviceBuffer::new(device, 8 * u64::from(shape.n_experts)).unwrap();
+            let bytes: Vec<u8> = (0..shape.n_experts)
+                .flat_map(|e| if round(e) { addresses[e as usize] } else { 0 }.to_le_bytes())
+                .collect();
+            table.write(0, &bytes).unwrap();
+            table
+        })
+        .collect();
 
     let x_buf = DeviceBuffer::new(device, 4 * x.len() as u64).unwrap();
     x_buf.write(0, &f32_bytes(x)).unwrap();
@@ -427,9 +467,22 @@ fn run(
     hidden.write(0, &vec![0xC3u8; shape.rows_hidden_bytes(n_rows) as usize]).unwrap();
     let out = DeviceBuffer::new(device, 4 * u64::from(n_rows) * n as u64).unwrap();
     out.write(0, &vec![0u8; 4 * n_rows as usize * n]).unwrap();
+    let sum = DeviceBuffer::new(device, shape.rows_sum_bytes(n_rows)).unwrap();
+    // Not zero: the run clears it, as the first round of a layer does.
+    sum.write(0, &vec![0x77u8; shape.rows_sum_bytes(n_rows) as usize]).unwrap();
+    let extra_buf = extra.as_ref().map(|e| {
+        assert!(
+            e.sums.len().is_multiple_of(n)
+                && e.first as usize + e.sums.len() / n <= n_rows as usize
+        );
+        let buf = DeviceBuffer::new(device, 4 * e.sums.len() as u64).unwrap();
+        buf.write(0, &f32_bytes(e.sums)).unwrap();
+        buf
+    });
+    let factors = act.ptr().offset(shape.rows_activation_scales_offset(n_rows));
 
     // SAFETY: every buffer was sized for this shape, number of rows and tile; the
-    // table names slots of the pool that hold the experts.
+    // tables name slots of the pool that hold the experts.
     unsafe {
         kernels
             .prepare_prefill_activations(
@@ -442,18 +495,31 @@ fn run(
             )
             .unwrap();
         rows.plan_rows(&stream, shape, n_rows, tile, record_buf.ptr(), plan.ptr(), 1).unwrap();
-        rows.rows_experts(
-            &stream,
-            shape,
-            n_rows,
-            tile,
-            table.ptr(),
-            plan.ptr(),
-            act.ptr(),
-            hidden.ptr(),
-            out.ptr(),
-        )
-        .unwrap();
+        stream.fill(sum.ptr(), 0, sum.len() as usize).unwrap();
+        for at in 0..=rounds.len() {
+            if let (Some(e), Some(buf)) = (&extra, &extra_buf)
+                && e.before == at
+            {
+                let rows_of = (e.sums.len() / n) as u32;
+                let to = sum.ptr().offset(u64::from(e.first) * n as u64 * 8);
+                let factors = factors.offset(u64::from(e.first) * 4);
+                rows.rows_sum_add(&stream, shape, rows_of, factors, to, buf.ptr()).unwrap();
+            }
+            let Some(table) = tables.get(at) else { break };
+            rows.rows_experts(
+                &stream,
+                shape,
+                n_rows,
+                tile,
+                table.ptr(),
+                plan.ptr(),
+                act.ptr(),
+                hidden.ptr(),
+                sum.ptr(),
+            )
+            .unwrap();
+        }
+        rows.rows_sum_fold(&stream, shape, n_rows, factors, out.ptr(), sum.ptr()).unwrap();
     }
     stream.synchronize().unwrap();
     let mut out_bytes = vec![0u8; 4 * n_rows as usize * n];
@@ -828,6 +894,74 @@ fn rows_of_any_magnitude_keep_their_precision() {
                     .map(|(g, e)| (f64::from(*g), *e)),
             );
             assert!(dev <= 2e-3, "row {row}: off by {dev}");
+        }
+    }
+}
+
+/// The output of a row is the same bits however its experts were divided between rounds,
+/// in whatever order the rounds ran and sums from elsewhere came, and run after run: the
+/// experts of a layer of a wide step are computed in rounds as the host brings them and the
+/// CPU's sums come when the CPU is done, and with f32 adds in the order of the schedule the
+/// 35B's greedy reply to a long prompt changed from run to run (#362).
+#[test]
+fn a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds() {
+    let Some(gpus) = gpus() else { return };
+    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ1_M] {
+        let layer = synthetic_layer(gate_ty, 40, 8, 61);
+        let shape = &layer.shape;
+        let n = shape.n_embd as usize;
+        let mut rng = Rng(0x5eed);
+        let n_rows = 200u32;
+        let mut x = activations(&mut rng, n_rows, shape.n_embd);
+        // Rows of every size: the fixed point of a row's sum follows its activations.
+        for (row, factor) in [1e-3f32, 1.0, 1e3].iter().cycle().take(n_rows as usize).enumerate() {
+            x[row * n..(row + 1) * n].iter_mut().for_each(|v| *v *= factor);
+        }
+        // Every row picks expert 5: hundreds of adds to the same values in one item.
+        let picks = picks(&Pattern::OneExpertTakesEveryRow, shape, n_rows, &mut rng);
+        // What the CPU would add for rows 30 to 79, of the size of an expert's output.
+        let first = 30u32;
+        let cpu: Vec<f32> = (0..50 * n)
+            .map(|i| {
+                let row = first as usize + i / n;
+                rng.activation()
+                    * (x[row * n..(row + 1) * n].iter().fold(0f32, |m, v| m.max(v.abs()))).powi(2)
+            })
+            .collect();
+        let bits = |run: &Run| run.out.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let all = |_: u32| true;
+        let (a, b, c) = (|e: u32| e.is_multiple_of(3), |e: u32| e % 3 == 1, |e: u32| e % 3 == 2);
+        let low = |e: u32| e < 6;
+        let high = |e: u32| e >= 6;
+        for device in gpus {
+            let one = |rounds: &[&dyn Fn(u32) -> bool], before: usize| {
+                let extra = Extra { before, first, sums: &cpu };
+                bits(&run_rounds(device, &layer, &x, &picks, n_rows, 16, rounds, Some(extra)))
+            };
+            let reference = one(&[&all], 1);
+            for (what, run) in [
+                ("again", one(&[&all], 1)),
+                ("the CPU's sums first", one(&[&all], 0)),
+                ("three rounds", one(&[&a, &b, &c], 3)),
+                ("three rounds the other way", one(&[&c, &b, &a], 1)),
+                ("two rounds", one(&[&high, &low], 2)),
+                ("two rounds the other way", one(&[&low, &high], 0)),
+            ] {
+                let differ = reference.iter().zip(&run).filter(|(r, o)| r != o).count();
+                assert_eq!(differ, 0, "{gate_ty}: {what}: {differ} of {} values differ", run.len());
+            }
+            // And the sum is the layer's, to within the precision of the kernels.
+            let full = run(device, &layer, &x, &picks, n_rows, 16, &all);
+            let exact = exact(&layer, &x, &picks, n_rows, &all);
+            for row in 0..n_rows as usize {
+                let dev = relative_rms(
+                    full.out[row * n..(row + 1) * n]
+                        .iter()
+                        .zip(&exact.out[row * n..(row + 1) * n])
+                        .map(|(g, e)| (f64::from(*g), *e)),
+                );
+                assert!(dev <= 2e-3, "{gate_ty}: row {row}: off by {dev}");
+            }
         }
     }
 }

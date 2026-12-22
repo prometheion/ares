@@ -30,7 +30,7 @@ use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
-use ares_model::mixture::placement::layer_bounds;
+use ares_model::mixture::placement::{READ_ROUNDS, layer_bounds};
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
     Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
@@ -95,11 +95,13 @@ const DRAFT_WINDOW: u32 = 4;
 /// each device, before the context is decided.
 const TRIAL_CONTEXT: u32 = 8192;
 
-/// The bytes a load reads of the model's file at random places, where the tier of experts cannot
-/// hold what it wants, to price an expert read from the drive for the near pages of K and V
-/// (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four threads, about 10 ms on an NVMe drive and
-/// 0.2 s on a slow one.
+/// The bytes a load reads of the model's file at random places in a round, where the tier of
+/// experts cannot hold what it wants, to price an expert read from the drive for the near pages
+/// of K and V (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four
+/// threads, some tens of milliseconds on an NVMe drive and 0.2 s on a slow one. The fastest of
+/// [`NEAR_DRIVE_ROUNDS`] rounds counts (`selfcheck::drive::random_rate`).
 const NEAR_DRIVE_READ: u64 = 32 << 20;
+const NEAR_DRIVE_ROUNDS: u32 = 3;
 
 /// The rows of the micro-batches a prompt read alone runs in (#409): `asked` (the own rows, or
 /// what `--ubatch-size` asks above them), never more than `--batch-size` `batch` where it is
@@ -1328,21 +1330,30 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
-        let drive = (held < 1.0)
-            .then(|| crate::selfcheck::drive::random_rate(&self.options.model, NEAR_DRIVE_READ));
+        let drive = (held < 1.0).then(|| {
+            crate::selfcheck::drive::random_rate(
+                &self.options.model,
+                NEAR_DRIVE_READ,
+                NEAR_DRIVE_ROUNDS,
+            )
+        });
         let (drive_rate, drive_said) = match drive {
             None => {
                 (None, "the tier of experts holds all it wants: a miss is an upload".to_owned())
             }
-            Some(Ok((direct, rate))) => (
-                Some(rate.bytes_per_second),
+            Some(Ok(rate)) => (
+                Some(rate.fastest.bytes_per_second),
                 format!(
                     "the tier of experts holds {:.0} % of what it wants, the rest is read from \
-                     the drive at {}/s (measured at random places{}, {} ms)",
+                     the drive at {}/s (the fastest of {} rounds of {} at random places{}, {} \
+                     ms; the slowest {}/s)",
                     held * 100.0,
-                    Bytes(rate.bytes_per_second as u64),
-                    if direct { "" } else { " through the page cache" },
-                    (rate.seconds * 1e3).round()
+                    Bytes(rate.fastest.bytes_per_second as u64),
+                    rate.rounds,
+                    Bytes(NEAR_DRIVE_READ),
+                    if rate.direct { "" } else { " through the page cache" },
+                    (rate.fastest.seconds * 1e3).round(),
+                    Bytes(rate.slowest as u64),
                 ),
             ),
             Some(Err(e)) => (
@@ -2170,6 +2181,54 @@ fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
             ),
         }
     );
+    if let Some(tensor) = &placement.tensor {
+        let devices: Vec<u32> = held.iter().map(|h| h.device.ordinal()).collect();
+        let share = tensor.choice.core_share;
+        if let Some(line) = mixer_reads_choice(&tensor.reads, tensor.mixer, &devices, share) {
+            tracing::info!("plan: {line}");
+        }
+    }
+}
+
+/// What the load measured of the devices that share every layer and what it chose by it: the
+/// time of a read of a stream mixer on each (`devices`: their ordinals), the mixer (`mixer`,
+/// an index into both) and by how much it is the fastest, or how much slower it is where it
+/// was given, and the mixer's share of the recurrent heads (`core_share`), which follows the
+/// times. `None` where nothing was measured.
+fn mixer_reads_choice(
+    reads: &[std::time::Duration],
+    mixer: usize,
+    devices: &[u32],
+    core_share: f64,
+) -> Option<String> {
+    if reads.len() != devices.len() || mixer >= reads.len() {
+        return None;
+    }
+    let us = |d: usize| reads[d].as_secs_f64() * 1e6;
+    let times =
+        join((0..reads.len()).map(|d| format!("device {} {:.1} us", devices[d], us(d))), ", ");
+    let others = (0..reads.len()).filter(|d| *d != mixer);
+    let next = others.min_by(|a, b| reads[*a].cmp(&reads[*b]))?;
+    let margin = |slow: usize, fast: usize| format!("{:.1} us", us(slow) - us(fast));
+    let choice = if reads[mixer] <= reads[next] {
+        format!("device {} mixes, the fastest by {}", devices[mixer], margin(next, mixer))
+    } else {
+        format!(
+            "device {} mixes as given, {} slower than device {}",
+            devices[mixer],
+            margin(mixer, next),
+            devices[next]
+        )
+    };
+    let heads = if core_share < 1.0 {
+        format!(" and computes {:.0} % of every layer's recurrent heads", 100.0 * core_share)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "a read of a stream mixer at load, the fastest of {READ_ROUNDS} rounds: {times}; \
+         {choice}{heads}"
+    ))
 }
 
 /// The plan's line of the formats of K and V and of the drafters.
@@ -2631,6 +2690,36 @@ mod tests {
         assert!(!one_device_for_ram_tier(&split, &[true, false]), "a split was asked for");
         let devices = LoadOptions { devices: Some(vec![0, 1]), ..options };
         assert!(!one_device_for_ram_tier(&devices, &[true, false]), "devices were named");
+    }
+
+    /// #363: the start log says how fast each device read a stream mixer and by how much the
+    /// mixer won, so a start that mixed on the slower card shows why.
+    #[test]
+    fn the_log_names_the_mixers_read_times_and_its_margin() {
+        let us = |us: u64| std::time::Duration::from_nanos(us * 100);
+        let reads = [us(248), us(391)];
+        assert_eq!(
+            mixer_reads_choice(&reads, 0, &[0, 1], 1.0).as_deref(),
+            Some(
+                "a read of a stream mixer at load, the fastest of 9 rounds: device 0 24.8 us, \
+                 device 1 39.1 us; device 0 mixes, the fastest by 14.3 us"
+            )
+        );
+        assert_eq!(
+            mixer_reads_choice(&reads, 1, &[0, 1], 0.4).as_deref(),
+            Some(
+                "a read of a stream mixer at load, the fastest of 9 rounds: device 0 24.8 us, \
+                 device 1 39.1 us; device 1 mixes as given, 14.3 us slower than device 0 and \
+                 computes 40 % of every layer's recurrent heads"
+            )
+        );
+        // Three devices: the margin is to the next fastest.
+        let three = [us(300), us(250), us(260)];
+        let line = mixer_reads_choice(&three, 1, &[2, 0, 1], 1.0).unwrap();
+        assert!(line.ends_with("device 0 mixes, the fastest by 1.0 us"), "{line}");
+        // Nothing measured (a plan by numbers), or reads that are not one a device.
+        assert_eq!(mixer_reads_choice(&[], 0, &[0, 1], 1.0), None);
+        assert_eq!(mixer_reads_choice(&reads, 0, &[0], 1.0), None);
     }
 
     /// A mixture file with YaRN keys of its own (#344) keeps its own context as the context a

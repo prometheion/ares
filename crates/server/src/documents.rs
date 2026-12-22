@@ -26,8 +26,21 @@
 //! name, and that is read as text). A PDF without a text layer (a scan, or
 //! pages of pictures) is refused by that name: nothing here recognizes
 //! characters in a picture.
+//!
+//! A PDF is read in a process of its own ([`pdf_text`]): the parser meets
+//! untrusted bytes, and the release build ends the process on a panic
+//! (`panic = "abort"`), as it does on a stack that overflows. The server starts
+//! its own image again as the reader ([`READER`], [`serve_reader`]), gives it
+//! the bytes and takes back the text, so a file that makes the parser fail is
+//! refused with the request's 400 while the server and its models stay up.
 //! A document at a URL or by a file id is refused as an image is: the server
 //! fetches nothing and keeps no files.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::error::ApiError;
 
@@ -189,6 +202,201 @@ fn too_much_text_in_request() -> String {
     )
 }
 
+/// The variable of the environment that starts the server's image as the
+/// reader of a PDF ([`serve_reader`]) instead of a server. Its value is what
+/// the request's PDFs used of its budget before this one: the bytes of text and
+/// the bytes decompressed, apart by a space.
+pub const READER: &str = "ARES_READ_PDF";
+
+/// How long the reader may take for one PDF before it is stopped and the PDF
+/// refused: a parser that loops on a file is a refusal too.
+const READER_PATIENCE: Duration = Duration::from_secs(60);
+
+/// The most address space the reader may take (`RLIMIT_AS`): what lopdf builds
+/// of a file it is given stays far below it ([`MAX_PDF_DECOMPRESSED`] bounds
+/// the streams), and a file that would take more ends the reader, not the
+/// machine's memory that the server's models hold.
+const READER_ADDRESS_SPACE: u64 = 8 << 30;
+
+/// The program that reads PDFs: the server's own image (`/proc/self/exe`), set
+/// at its start ([`read_pdfs_with`]).
+static READER_PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+
+/// Names the program that reads the PDFs of requests: an image of this server,
+/// which [`serve_reader`] runs when [`READER`] is set. The server sets it to
+/// itself at its start; a test that serves the routes in its own process names
+/// the `ares` binary. Without it a PDF is refused (outside the unit tests of
+/// this crate, which read it here).
+pub fn read_pdfs_with(program: PathBuf) {
+    let _ = READER_PROGRAM.set(program);
+}
+
+/// The reader of a PDF, in the process the server started for it
+/// ([`READER`]): the PDF on standard input, the budget of the request in the
+/// variable, and on standard output `ok <text bytes> <decompressed bytes>` and
+/// the text, or `no` and the reason, on the line after. It takes at most
+/// 8 GiB of address space (`READER_ADDRESS_SPACE`). A panic or an abort of the
+/// parser ends this process and nothing else, and leaves no core dump.
+pub fn serve_reader(budget: &str) -> ExitCode {
+    if let Err(error) = bound_reader() {
+        eprintln!("the reader cannot be bounded: {error}");
+        return ExitCode::from(2);
+    }
+    let used = budget.split_once(' ').and_then(|(text, decompressed)| {
+        Some(DocumentBudget { text: text.parse().ok()?, decompressed: decompressed.parse().ok()? })
+    });
+    let Some(mut budget) = used else {
+        eprintln!("{READER}={budget}: not the bytes of text and decompressed");
+        return ExitCode::from(2);
+    };
+    let mut bytes = Vec::new();
+    if let Err(error) = std::io::stdin().lock().read_to_end(&mut bytes) {
+        eprintln!("the PDF could not be read from standard input: {error}");
+        return ExitCode::from(2);
+    }
+    let answer = match pdf_text_here(&bytes, &mut budget) {
+        Ok(text) => format!("ok {} {}\n{text}", budget.text, budget.decompressed),
+        Err(why) => format!("no\n{why}"),
+    };
+    let mut out = std::io::stdout().lock();
+    if out.write_all(answer.as_bytes()).and_then(|()| out.flush()).is_err() {
+        return ExitCode::from(2);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Bounds the reader's own process before it meets the PDF: at most
+/// [`READER_ADDRESS_SPACE`] of address space, and no core dump when the parser
+/// fails. The release build aborts on a panic, so every PDF that breaks the
+/// parser ends the reader with a signal that dumps core; a client that sends
+/// such files again and again would have the machine's core handler
+/// (systemd-coredump) store a core of a process named `ares` each time, and
+/// list it beside real crashes of the server. A core size of 0 keeps the core
+/// from being written; a process that may not be dumped is not handed to the
+/// core handler at all (with the size alone, systemd-coredump still logs
+/// every crash).
+fn bound_reader() -> std::io::Result<()> {
+    let check = |done: libc::c_int| {
+        if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    let memory = libc::rlimit { rlim_cur: READER_ADDRESS_SPACE, rlim_max: READER_ADDRESS_SPACE };
+    let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // The arguments of `prctl` are read as unsigned longs.
+    let no: libc::c_ulong = 0;
+    // SAFETY: calls with valid pointers to limits of this process, and a `prctl`
+    // that takes no pointer.
+    unsafe {
+        check(libc::setrlimit(libc::RLIMIT_CORE, &core))?;
+        check(libc::prctl(libc::PR_SET_DUMPABLE, no, no, no, no))?;
+        check(libc::setrlimit(libc::RLIMIT_AS, &memory))
+    }
+}
+
+/// The text of the pages of a PDF ([`pdf_text_here`]), read in a process of
+/// its own: the program [`read_pdfs_with`] names, started with [`READER`]. A
+/// reader that fails (a panic, an abort, a stack that overflowed, more memory
+/// than [`READER_ADDRESS_SPACE`]) or takes longer than [`READER_PATIENCE`]
+/// refuses the document; the request ends with a 400 and the server runs on.
+fn pdf_text(bytes: &[u8], budget: &mut DocumentBudget) -> Result<String, String> {
+    let Some(program) = READER_PROGRAM.get() else {
+        if cfg!(test) {
+            // The unit tests of this crate have no `ares` binary to start.
+            return pdf_text_here(bytes, budget);
+        }
+        return Err("this server reads no PDFs: send the text of the document instead".into());
+    };
+    let mut command = Command::new(program);
+    command.env(READER, format!("{} {}", budget.text, budget.decompressed));
+    read_with(command, READER_PATIENCE, bytes, budget)
+}
+
+/// Runs `command` as the reader of the PDF `bytes` ([`serve_reader`]), stopped after
+/// `patience`, and charges `budget` with what it read.
+fn read_with(
+    mut command: Command,
+    patience: Duration,
+    bytes: &[u8],
+    budget: &mut DocumentBudget,
+) -> Result<String, String> {
+    let failed = |why: &dyn std::fmt::Display| {
+        tracing::warn!("the reader of a PDF failed: {why}");
+        unreadable(&"the reader failed on it")
+    };
+    // No code runs between the fork and the exec (the reader bounds its own memory), so the
+    // child is spawned without a copy of the page tables of the server, which maps the model
+    // and pins much of the RAM (`posix_spawn`).
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| failed(&format!("not started: {error}")))?;
+    let (mut stdin, mut stdout, mut stderr) = (
+        child.stdin.take().expect("piped"),
+        child.stdout.take().expect("piped"),
+        child.stderr.take().expect("piped"),
+    );
+    // The bytes go in, and the answer and the reader's last words come out, at
+    // once: a pipe holds only so much.
+    let (answer, error) = std::thread::scope(|scope| {
+        let input = scope.spawn(move || {
+            let _ = stdin.write_all(bytes);
+        });
+        let words = scope.spawn(move || {
+            let mut words = Vec::new();
+            let _ = stderr.by_ref().take(64 << 10).read_to_end(&mut words);
+            words
+        });
+        let (sender, answer) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let mut answer = Vec::new();
+            let read = stdout.read_to_end(&mut answer).map(|_| answer);
+            let _ = sender.send(read);
+        });
+        let answer = match answer.recv_timeout(patience) {
+            Ok(answer) => Some(answer),
+            Err(_) => {
+                // The reader by its own process id; its pipes close with it.
+                let _ = child.kill();
+                None
+            }
+        };
+        let _ = input.join();
+        (answer, words.join().unwrap_or_default())
+    });
+    let status = child.wait().map_err(|error| failed(&error))?;
+    let Some(answer) = answer else {
+        tracing::warn!("the reader of a PDF took longer than {patience:?} and was stopped");
+        return Err(unreadable(&format!(
+            "reading it took longer than {} seconds",
+            patience.as_secs_f64()
+        )));
+    };
+    let words = String::from_utf8_lossy(&error);
+    let words = words.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    let answer = answer.map_err(|error| failed(&error))?;
+    if !status.success() {
+        return Err(failed(&format!("{status}: {words}")));
+    }
+    let answer = String::from_utf8(answer).map_err(|_| failed(&"its answer is not UTF-8"))?;
+    let (head, text) = answer.split_once('\n').unwrap_or((answer.as_str(), ""));
+    if head == "no" {
+        return Err(text.to_owned());
+    }
+    let used = head.strip_prefix("ok ").and_then(|used| {
+        let (text, decompressed) = used.split_once(' ')?;
+        Some((text.parse::<usize>().ok()?, decompressed.parse::<usize>().ok()?))
+    });
+    let Some((text_used, decompressed_used)) = used else {
+        return Err(failed(&format!("its answer begins '{head}'")));
+    };
+    // The reader charged the request's budget as the parse here would have.
+    budget.charge_text(text_used.saturating_sub(budget.text))?;
+    budget.charge_decompressed(decompressed_used.saturating_sub(budget.decompressed))?;
+    Ok(text.to_owned())
+}
+
+/// Why a PDF cannot be read, as the client is told.
+fn unreadable(why: &dyn std::fmt::Display) -> String {
+    format!("the PDF cannot be read ({why}); send the text of the document instead")
+}
+
 /// The text of the pages of a PDF, in the order of the pages, the text of a
 /// page apart from the one of the next by a blank line. Why not, as a message
 /// for the client, when the file cannot be read, is encrypted, or has no text
@@ -199,13 +407,10 @@ fn too_much_text_in_request() -> String {
 /// laid out again. A PDF is refused when it has more than [`MAX_PDF_PAGES`]
 /// pages, its text is longer than [`MAX_PDF_TEXT`] bytes, or its page content
 /// and font streams decompress past [`MAX_PDF_DECOMPRESSED`] bytes. A parser
-/// meets untrusted bytes here, so a panic inside it is a refusal of the
-/// document, not a lost request.
-fn pdf_text(bytes: &[u8], budget: &mut DocumentBudget) -> Result<String, String> {
-    let unreadable = |why: &dyn std::fmt::Display| {
-        format!("the PDF cannot be read ({why}); send the text of the document instead")
-    };
-    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+/// meets untrusted bytes here: the server runs this in a process of its own
+/// ([`pdf_text`]).
+fn pdf_text_here(bytes: &[u8], budget: &mut DocumentBudget) -> Result<String, String> {
+    let read = (|| {
         // While loading, lopdf bounds each object and cross-reference stream
         // separately; the page content and font streams share the budget below.
         let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_PDF_DECOMPRESSED);
@@ -373,11 +578,8 @@ fn pdf_text(bytes: &[u8], budget: &mut DocumentBudget) -> Result<String, String>
             }
         }
         Ok((pages, failed))
-    }));
-    let (pages, failed) = match read {
-        Ok(result) => result?,
-        Err(_) => return Err(unreadable(&"the reader failed on it")),
-    };
+    })();
+    let (pages, failed) = read?;
     if pages.is_empty() {
         return Err(if failed > 0 {
             unreadable(&format!("the text of {failed} parts of its pages could not be decoded"))
@@ -845,5 +1047,66 @@ mod tests {
         let mut text = "Read this.\n\n".to_owned();
         push_block(&mut text, "B");
         assert_eq!(text, "Read this.\n\nB");
+    }
+
+    /// A reader that is the shell running `script`, with the PDF on its standard input.
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn a_reader_gives_the_text_and_what_it_used_of_the_budget() {
+        let mut budget = DocumentBudget { text: 3, decompressed: 10 };
+        let script = "test \"$(cat)\" = '%PDF-x' && printf 'ok 8 40\nthe\ntext'";
+        let text = read_with(shell(script), Duration::from_secs(30), b"%PDF-x", &mut budget);
+        assert_eq!(text.as_deref(), Ok("the\ntext"));
+        assert_eq!((budget.text, budget.decompressed), (8, 40));
+        // A refusal is the reader's reason, and charges nothing.
+        let refusal = read_with(
+            shell("cat >/dev/null; printf 'no\nthe PDF has no text layer'"),
+            Duration::from_secs(30),
+            b"%PDF-x",
+            &mut budget,
+        );
+        assert_eq!(refusal, Err("the PDF has no text layer".into()));
+        assert_eq!((budget.text, budget.decompressed), (8, 40));
+        // A reader that says it used more than the request may is held to the request's budget.
+        let greedy = format!("cat >/dev/null; printf 'ok {} 0\nx'", MAX_REQUEST_PDF_TEXT + 1);
+        let over = read_with(shell(&greedy), Duration::from_secs(30), b"%PDF-x", &mut budget);
+        assert_eq!(over, Err(too_much_text_in_request()));
+    }
+
+    #[test]
+    fn a_reader_that_fails_or_hangs_refuses_the_pdf() {
+        let reason = unreadable(&"the reader failed on it");
+        // The stand-ins leave no core dump behind (`ulimit -c 0`).
+        for script in [
+            // A panic of the release build, a stack that overflowed.
+            "ulimit -c 0; cat >/dev/null; echo 'thread main panicked' >&2; kill -ABRT $$",
+            "ulimit -c 0; kill -SEGV $$",
+            // A panic that unwound out of `main`.
+            "cat >/dev/null; exit 101",
+            // An answer that is not one.
+            "cat >/dev/null; printf 'maybe\nx'",
+            "cat >/dev/null; printf 'ok\nx'",
+            "cat >/dev/null",
+        ] {
+            let mut budget = DocumentBudget::new();
+            let refused = read_with(shell(script), Duration::from_secs(30), b"%PDF-x", &mut budget);
+            assert_eq!(refused, Err(reason.clone()), "{script}");
+            assert_eq!((budget.text, budget.decompressed), (0, 0), "{script}");
+        }
+        // A reader that takes too long is stopped, whether it reads its input or not.
+        for script in ["exec sleep 30", "cat >/dev/null; exec sleep 30"] {
+            let started = std::time::Instant::now();
+            let mut budget = DocumentBudget::new();
+            let patience = Duration::from_millis(200);
+            let big = vec![b'%'; 4 << 20];
+            let refused = read_with(shell(script), patience, &big, &mut budget);
+            assert!(refused.unwrap_err().contains("took longer than 0.2 seconds"), "{script}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{script}");
+        }
     }
 }
