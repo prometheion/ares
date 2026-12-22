@@ -113,7 +113,8 @@ checkpoint, the replayed rows and the computed rows.
 
 ### Which go first
 
-When the byte budget is full (`PrefixIndex::checkpoint_ranks`):
+When the byte budget is full, what a conversation goes on from stays (below), and of the
+others go first (`PrefixIndex::checkpoint_ranks`):
 
 1. **Aged before fresh.** A checkpoint on one branch of the text is aged when a later request
    has checkpoints below it (TokenSpeed), or when three or more lie below it: a conversation
@@ -130,6 +131,46 @@ When the byte budget is full (`PrefixIndex::checkpoint_ranks`):
 
 A checkpoint goes without its K/V page; a page evicted from the end of a chain takes its
 checkpoint along.
+
+**What a conversation goes on from** (`crates/runtime/src/cache/anchors.rs`). The ranking alone
+gives an anchor up first: it lies closest after another checkpoint. The cache knows each
+request's anchor (until it is taken, the checkpoint the request resumed from, which is within a
+page of the end already for a turn of a few rows) and keeps those of as many conversations as
+there are slots, running ones before ended ones. Of these go, the first first:
+
+1. for a request that resumed from nothing, the last checkpoint before its anchor: the same text
+   with another last message parts before the anchor;
+2. the anchors of other conversations, the one used longest ago first;
+3. roots;
+4. the checkpoint the newest request resumed from (#198);
+5. the anchor of the conversation used last.
+
+Only an anchor pushes one of these out, and a root one of the first two. An end state, a
+checkpoint inside a prompt or one of a reply that finds nothing else to push out is not taken:
+it spares the rows since the anchor, the others up to the whole text. With `--cache`, what goes
+comes back from the drive, so a checkpoint inside a prompt or of a reply pushes out the first two
+as well, and an end state the first.
+
+At the floor of two places that comes to:
+
+| Situation | The two places hold | The next turn replays |
+| --- | --- | --- |
+| After a first prompt | its anchor and the last checkpoint before it | the reply (sent back whole or not); with another last message, at most the rows since the last checkpoint inside the prompt |
+| After a later turn | its anchor and where it resumed | the reply |
+| Two conversations read side by side | both anchors | the reply, for the one that goes on first |
+| Conversations that take turns | the last one's anchor and where it resumed | all of its text, for every other one |
+
+The last row is what several agents pay at the floor: with `n` of them it takes `n + 1` places
+to keep them all (a place is 112.6 MiB on Flash-Next, 63.1 MiB on the 35B).
+
+Until #491 only one place besides the roots was guarded (`Cache::anchor`). With two, a request's
+end state took the anchor's place and left an older checkpoint of the same prompt: the same text
+with another question replayed 73 344 rows (170 s) of a prompt of 327 408 tokens on Flash-Next.
+
+**A long replay.** Replayed rows are read in the same passes as a prompt read anew, with the
+checkpoints they pass saved inside. A request that replays 1024 rows or more says so in the log
+(`request_replays`): the rows, where it resumed, and what became of the nearer checkpoint
+(`ares_api::LostState`).
 
 **The anchor over the end state.** With room for one checkpoint besides the roots (Flash-Next
 at `--ram 8G` or 40G on one card: the expert tier takes the rest), a request's end state does

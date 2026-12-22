@@ -435,6 +435,9 @@ const PROGRESS_LINES: Duration = Duration::from_secs(3);
 /// A line of the progress is due when another tenth of the prompt is done or
 /// this time has passed since the last.
 const PROGRESS_SILENCE: Duration = Duration::from_secs(10);
+/// A prompt that runs this many of its cached tokens again says so in the log,
+/// and why (#491): fewer are a turn's reply or the rows since a message.
+const MUCH_REPLAYED: u32 = 1024;
 
 impl Drop for Run {
     /// A request that is dropped before its end (the client went away, the server stops, a queue
@@ -758,6 +761,24 @@ impl Run {
                 progress.cached,
                 progress.total.saturating_sub(progress.cached),
             );
+            if let Some(replay) = progress.replay.filter(|replay| replay.rows >= MUCH_REPLAYED) {
+                tracing::info!(
+                    event = "request_replays",
+                    request = %id,
+                    replayed_tokens = replay.rows,
+                    resumed_at = replay.from,
+                    checkpoint_places = replay.places,
+                    "request {id} runs {} of the {} tokens from the cache again to rebuild the \
+                     recurrent state, from token {} on: the prompt cache holds no checkpoint of \
+                     it nearer to their end ({}); it has places for {} now, and more with more \
+                     --ram",
+                    replay.rows,
+                    progress.cached,
+                    replay.from,
+                    replay.why,
+                    replay.places,
+                );
+            }
             return;
         }
         let t = progress.elapsed;

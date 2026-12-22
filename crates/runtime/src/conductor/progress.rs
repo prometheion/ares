@@ -42,6 +42,8 @@ pub(super) struct PromptProgress {
     replayed: Option<u32>,
     /// The reply's tokens the last [`Event::Generated`] said.
     generated: u32,
+    /// What the prompt replays of the cached tokens, as the request started.
+    pub(super) replay: Option<ares_api::Replay>,
 }
 
 impl PromptProgress {
@@ -125,6 +127,7 @@ impl Active {
             cached: self.cached_prompt,
             processed,
             elapsed: self.stop.since_start().unwrap_or_default(),
+            replay: self.progress.replay,
         }
     }
 }

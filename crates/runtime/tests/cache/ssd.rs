@@ -538,10 +538,8 @@ fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long()
     // conversation is shorter than the drive's least text). The floor's two places (#198) keep it
     // while the second turn, which resumed from it, is the newest; the third turn, another text,
     // takes the floor, and the anchor leaves its place for the drive. The turn that parts inside
-    // the first reply gets it back from the buffer it was written from, without a read: it left
-    // last, after the second turn's checkpoints, which the writer may hold back while prompts are
-    // computed (`Cache::hold_writes`). Until 2026-12-07 the writer wrote a checkpoint that came as
-    // the hold ended ahead of those it held, and now and then the anchor was read from the drive.
+    // the first reply gets it back, from the buffer it was written from or from the drive: it
+    // leaves before the second turn's own anchor (#491), whose write may take the buffer.
     let at = SsdConfig { min_cells: 200, ..store(&dir.0) };
     let e = engine(&model, config(256, 1, Some(at)));
     let first = text_of(100, 150);
@@ -557,8 +555,8 @@ fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long()
     assert_eq!(c.run.text, fresh(&other, 8));
     assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
     let back = e.snapshot().counters.ssd;
-    let came = (back.states_kept - s.counters.ssd.states_kept, back.states_read);
-    assert_eq!(came, (1, s.counters.ssd.states_read), "from its buffer, not the drive: {back:?}");
+    let came = |c: &SsdCounters| c.states_kept + c.states_read;
+    assert_eq!(came(&back), came(&s.counters.ssd) + 1, "it came back once: {back:?}");
     e.consistent();
 
     // Short conversations alone write nothing, as before #90: until review 2

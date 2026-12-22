@@ -326,6 +326,12 @@ impl Conductor {
             }
             if !a.ran {
                 a.cached_prompt = cached.min(u64::from(a.prompt_len)) as u32;
+                a.progress.replay = (a.replay_left > 0).then(|| {
+                    let from = (replay.start / u64::from(self.pool.cells_per_page())) as usize;
+                    let shared = &probe.found.hashes;
+                    let (why, places) = cache.why_replayed(shared, from);
+                    ares_api::Replay { rows: a.replay_left, from: replay.start as u32, why, places }
+                });
             }
         }
         a.ran = true;
@@ -379,6 +385,7 @@ impl Conductor {
         // The text it leaves, for the choice of the conversation kept above the tier (#332).
         let pages = &a.chain.hashes()[..full.min(a.chain.hashes().len())];
         cache.ended(pages, target.filter(|_| !rest.is_empty()));
+        cache.turn_ended(a.owner, true);
         if let Some(hash) = target
             && !restored
             && a.state_pos() == cells
@@ -477,6 +484,7 @@ impl Conductor {
         } else if let Some(cache) = &mut self.cache {
             cache.cancel_restore(slot);
             cache.index.withdraw(a.owner);
+            cache.turn_ended(a.owner, false);
         }
         self.stats.report(RequestReport {
             id: a.id,

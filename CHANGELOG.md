@@ -41,6 +41,7 @@ the release's notes.
 
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
+- A turn that parts near the end of a long prompt resumes there again, and does not replay all of it (#0)
 
 ### Other
 

@@ -85,6 +85,7 @@ use crate::record::{PageCopy, RecordFull, RecordWriter, StateCopy, StateCopyKind
 /// replayed all of it (71 to 85 s after a prompt of 121 316 tokens on the 35B).
 pub const FLOOR_PLACES: u32 = 2;
 
+mod anchors;
 mod moves;
 mod places;
 mod ram;
@@ -419,6 +420,8 @@ pub(crate) struct Cache {
     /// floor keeps it while the newest checkpoint is that request's
     /// beside the newest.
     resumed: Option<(Owner, ChainHash)>,
+    /// The anchors of the conversations used last, which go last ([`anchors`]).
+    anchors: anchors::Anchors,
     /// The pool pages the model keeps in host memory ([`Model::far_pages`]),
     /// and the bytes of host memory that those only the index holds take:
     /// they rank as prompt cache (the owner's rule of 2026-11-22).
@@ -532,6 +535,7 @@ impl Cache {
             page_floor: 0,
             place_floor: 0,
             resumed: None,
+            anchors: anchors::Anchors::new(config.max_slots),
             capacity,
             policy,
             next_place: 0,

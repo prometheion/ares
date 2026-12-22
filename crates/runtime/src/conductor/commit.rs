@@ -466,7 +466,8 @@ impl Conductor {
                     let page = (at / cells) as usize;
                     let root = cache.at_root(&a.boundaries, at);
                     let hash = a.chain.hashes()[page - 1];
-                    let saved = cache.attach(save.place, hash, a.owner, root);
+                    let incoming = cache.incoming(a.prompt_len, &a.boundaries, at);
+                    let saved = cache.attach(save.place, hash, a.owner, root, incoming);
                     self.stats.counters.checkpoints_saved += u64::from(saved.taken);
                     self.stats.counters.checkpoints_dropped += u64::from(saved.dropped);
                     a.checkpoint_at = at;
@@ -514,7 +515,10 @@ impl Conductor {
                         }
                         PrefixIndex::tail_hash(prior, rest)
                     };
-                    let saved = cache.save(part.slot, hash, a.owner, root);
+                    let saved = match cache.at_anchor(a.prompt_len, &a.boundaries, at) {
+                        true => cache.save_anchor(part.slot, hash, a.owner, root),
+                        false => cache.save(part.slot, hash, a.owner, root),
+                    };
                     self.stats.counters.checkpoints_saved += u64::from(saved.taken);
                     self.stats.counters.checkpoints_dropped += u64::from(saved.dropped);
                     // The spacing of later checkpoints counts from the page

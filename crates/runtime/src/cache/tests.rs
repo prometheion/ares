@@ -2,6 +2,7 @@
 
 use ares_state::Priority;
 
+use super::anchors::Incoming;
 use super::*;
 
 const PER_PAGE: u32 = 4;
@@ -184,14 +185,14 @@ fn a_place_whose_checkpoint_is_dropped_waits_for_the_restore_that_reads_it() {
     // another checkpoint is taken: the budget holds one, so the first is
     // dropped from the index, and its place is not reused yet.
     cache.restore(3, CheckpointId(0), Owner(1));
-    let second = cache.save(1, hashes[1], Owner(2), false);
+    let second = cache.save_anchor(1, hashes[1], Owner(2), false);
     assert_eq!((second.taken, second.dropped), (false, 1), "the only place is still read");
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
     let (copies, _) = written(&mut cache);
     assert_eq!(copies, [StateCopy { kind: StateCopyKind::Restore, slot: 3, place: 0 }]);
 
     // With the record written the place is free for the next checkpoint.
-    assert!(cache.save(1, hashes[1], Owner(2), false).taken);
+    assert!(cache.save_anchor(1, hashes[1], Owner(2), false).taken);
     let (copies, _) = written(&mut cache);
     assert_eq!(copies, [StateCopy { kind: StateCopyKind::Save, slot: 1, place: 0 }]);
 }
@@ -204,12 +205,12 @@ fn a_restore_that_is_cancelled_frees_the_place_that_waited_for_it() {
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     written(&mut cache);
     cache.restore(3, CheckpointId(0), Owner(1));
-    assert!(!cache.save(1, hashes[1], Owner(2), false).taken);
+    assert!(!cache.save_anchor(1, hashes[1], Owner(2), false).taken);
     // The sequence that was to restore it ended before the record: the
     // restore is not carried out, and the place is free.
     assert!(cache.cancel_restore(3));
     assert!(!cache.cancel_restore(3));
-    assert!(cache.save(1, hashes[1], Owner(2), false).taken);
+    assert!(cache.save_anchor(1, hashes[1], Owner(2), false).taken);
     let (copies, _) = written(&mut cache);
     assert_eq!(copies, [StateCopy { kind: StateCopyKind::Save, slot: 1, place: 0 }]);
 }
@@ -224,7 +225,11 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     // stays, before the restore.
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     cache.restore(0, CheckpointId(0), Owner(1));
-    assert_eq!(cache.reserve(), (None, 1), "the only place is still read");
+    assert_eq!(
+        cache.reserve(Incoming::Anchor, Owner(1)),
+        (None, 1),
+        "the only place is still read"
+    );
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
     let (copies, _) = written(&mut cache);
     assert_eq!(
@@ -237,7 +242,7 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     // When the restore is cancelled instead, its save has nothing to save.
     assert!(cache.save(1, hashes[1], Owner(2), false).taken);
     cache.restore(3, CheckpointId(0), Owner(1));
-    assert_eq!(cache.reserve(), (None, 1));
+    assert_eq!(cache.reserve(Incoming::Anchor, Owner(1)), (None, 1));
     assert!(cache.cancel_restore(3));
     let (copies, _) = written(&mut cache);
     assert!(copies.is_empty(), "{copies:?}");
@@ -257,7 +262,11 @@ fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
     let id = f.cache.index.checkpoint(hashes[0]).unwrap();
     let place = id.0 as u32;
     f.cache.restore(0, id, Owner(1));
-    assert_eq!(f.cache.reserve(), (Some(place), 1), "the place the restore reads");
+    assert_eq!(
+        f.cache.reserve(Incoming::Anchor, Owner(1)),
+        (Some(place), 1),
+        "the place the restore reads"
+    );
     assert_eq!(f.cache.index.checkpoint(hashes[0]), None);
     assert!(f.cache.states_out.is_empty());
     let (copies, _) = written(&mut f.cache);
@@ -269,7 +278,7 @@ fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
         ]
     );
     // The save inside names its page at the commit.
-    assert!(f.cache.attach(place, hashes[1], Owner(1), false).taken);
+    assert!(f.cache.attach(place, hashes[1], Owner(1), false, Incoming::Plain).taken);
     assert_eq!(f.cache.index.checkpoint(hashes[1]), Some(id));
 }
 
@@ -1413,7 +1422,8 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
     let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
-    let place = f.cache.reserve().0.expect("a place for a save inside the step");
+    let place =
+        f.cache.reserve(Incoming::Plain, Owner(1)).0.expect("a place for a save inside the step");
     let mut inner = vec![crate::InnerSave { slot: 1, place, position: 5 }];
     assert_eq!(f.cache.pending_locks(), 2 * STATE);
     assert_eq!(f.cache.fit_saves(&mut inner), 0, "room enough");

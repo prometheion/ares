@@ -74,7 +74,9 @@ impl Conductor {
             if !self.parts.iter().any(|p| p.slot == slot) {
                 continue;
             }
-            let (place, dropped) = cache.reserve();
+            let Some(a) = &self.slots[slot as usize] else { continue };
+            let incoming = cache.incoming(a.prompt_len, &a.boundaries, position);
+            let (place, dropped) = cache.reserve(incoming, a.owner);
             self.stats.counters.checkpoints_dropped += u64::from(dropped);
             if let Some(place) = place {
                 self.inner.push(crate::InnerSave { slot, place, position: position as u32 });

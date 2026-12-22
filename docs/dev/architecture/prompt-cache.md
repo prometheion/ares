@@ -50,10 +50,11 @@ it (`Active::enters_cache`; "Decisions" in [sequence-state.md](sequence-state.md
 A page arrives as the most recently used of what left the devices, and the devices give a text
 up from its end, so a text goes from its end here too. A checkpoint goes alone or with its page.
 
-When the cache gives memory back down to its floor, the index's checkpoint used last (the
-deepest) goes last, whatever the ranking says (`give_up_toward_floor`). The ranking keeps roots
-longest; without this rule it kept a long prompt's root and gave up its anchor, so the same
-prompt sent again replayed every row.
+When the cache gives memory back down to its floor, the anchor of the conversation used last goes
+last, whatever the ranking says (`give_up_toward_floor`, "Which go first" in
+[sequence-state.md](sequence-state.md#which-go-first)). The ranking keeps roots longest; without
+this rule it kept a long prompt's root and gave up its anchor, so the same prompt sent again
+replayed every row.
 
 **Memory.** Pages and checkpoints are the prompt cache's share of the engine's page-locked RAM,
 its lowest user ([host-memory.md](host-memory.md)). The cache takes what the allowance leaves
@@ -337,12 +338,13 @@ The SSD level lies below the RAM level, which follows what the machine has
   floor place, its pages pass through the floor), and what leaves the devices still reaches the
   drive at the drive's pace. Without `--cache` the floor is the two places alone, for a model
   with recurrent state.
-- **What the two places hold.** The newest checkpoint and the one its request resumed from
-  (`Cache::restore` notes it with its request; a checkpoint of another request ends that). The
-  trim and the room for a save give both up last (`Cache::give_up_ranked`); a budget of one
-  place keeps the newest. At the floor the cache takes no more than these two places, even
+- **What the two places hold.** The anchor of the conversation used last and the checkpoint its
+  request resumed from (`Cache::restore` notes it with its request; a checkpoint of another
+  request ends that), or for a request that resumed from nothing the last one before its anchor
+  ([sequence-state.md](sequence-state.md#which-go-first)). The trim and the room for a save give
+  both up last (`Cache::next_to_go`); a budget of one place keeps the anchor. At the floor the cache takes no more than these two places, even
   where the second's chunk has room for more (`Cache::policy_now`). So a conversation resumes
-  from its last checkpoint, and a second follow-up of the same history resumes from where the
+  from its last prompt's end, and a second follow-up of the same history resumes from where the
   first began. With one place, every later follow-up replayed the whole history (71 to 85 s
   after 121 316 tokens on the 35B; host test
   `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`).
