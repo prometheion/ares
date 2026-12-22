@@ -388,9 +388,12 @@ every other request waiting for seconds.
 - *The stream* (#304, `runtime/stream.rs`, `expert_store/stream.rs`). A pass of a thousand rows
   and more picks nearly every expert of a layer, so it need not wait for the router to know which
   ones VRAM lacks. Where the link brings them in no more time than a layer of the pass's rows
-  computes, as this machine measured both (the store's uploads since the load against the stage
-  costs of the passes before, logged per pass and device: "a pass of 4096 rows on device 0 streams
-  its experts ahead of their routers: ..."), the pass streams: its loan holds two halves of a
+  computes, as this machine measured both (the link by the device's clock, a probe of copies from
+  page-locked RAM at the load until the device has timed a stream's own uploads between two
+  events, against the stage costs of the passes before; logged at the load, "the link of CUDA0:
+  an expert of 1.13 MiB goes up ... in 45 us", and per pass and device, "a pass of 4096 rows on
+  device 0 streams its experts ahead of their routers: ..."; the store's host-timed uploads
+  ranged from 0 to 5 ms an expert on one load), the pass streams: its loan holds two halves of a
   whole layer's experts beside its rows (`PassLayout::stream`, sized in the store's plan beside
   transit, `StoreConfig::stream_slots`; the loan takes slots of every layer, so VRAM lacks more of
   a layer while a pass runs than at the load, and the choice counts that share; the passes are

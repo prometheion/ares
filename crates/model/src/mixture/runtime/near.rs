@@ -398,6 +398,47 @@ fn upload_time<B: MixtureGpu>(
     Ok(best)
 }
 
+/// Seconds a byte takes from page-locked RAM to `device`, uploaded in copies of `bytes`: the
+/// fastest of [`ROUNDS`] rounds of four copies, each copy of bytes no copy read before, so that
+/// no cache of the device serves them (other work on the link makes a round slower, never
+/// faster). The price of a pass's stream (`stream.rs`) until the device has timed its own
+/// uploads. Takes `4 * ROUNDS * bytes` of page-locked RAM and `bytes` of VRAM for a moment.
+pub(super) fn link_price<B: MixtureGpu>(
+    device: &B::Device,
+    bytes: u64,
+) -> Result<f64, ares_gpu::Error> {
+    let len = bytes.max(4096) as usize;
+    let copies = 4 * ROUNDS as usize;
+    let host = B::PinnedBuffer::new(device, copies * len)?;
+    let target = B::DeviceBuffer::new(device, len as u64)?;
+    let stream = B::Stream::new(device)?;
+    let mut best = f64::MAX;
+    for round in 0..ROUNDS as usize {
+        let (start, stop) = (B::Event::timed(device)?, B::Event::timed(device)?);
+        start.record(&stream)?;
+        for k in 0..4 {
+            // SAFETY: the host buffer holds `copies` times `len` bytes, the target `len`; both
+            // outlive the copies, which have run when `stop` is waited for.
+            unsafe {
+                stream.copy_from_host(
+                    target.ptr(),
+                    host.as_ptr().add((round * 4 + k) * len),
+                    len,
+                )?
+            };
+        }
+        stop.record(&stream)?;
+        stop.synchronize()?;
+        best = best.min(f64::from(stop.elapsed_ms_since(&start)?) / 1e3 / 4.0);
+    }
+    Ok(best / len as f64)
+}
+
+/// The page-locked bytes [`link_price`] takes for a moment for copies of `bytes`.
+pub(super) fn link_price_bytes(bytes: u64) -> u64 {
+    4 * u64::from(ROUNDS) * bytes.max(4096)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

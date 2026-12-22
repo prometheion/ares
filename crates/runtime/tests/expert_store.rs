@@ -3847,3 +3847,28 @@ fn a_streams_uploads_are_on_their_way_until_the_device_has_run_them() {
     rig.store.return_scratch(0).unwrap();
     rig.settle();
 }
+
+/// A stream is priced by the device's clock (#304): what the load measured a byte of the link to
+/// take, until the device has timed uploads of a stream; then those. A time or a size of zero is
+/// no measurement, and before any the link is not measured.
+#[test]
+fn a_stream_is_priced_by_what_the_device_timed_of_the_link() {
+    let mut rig = rig(8, 16, |config| config.stream_slots = vec![5]);
+    assert_eq!(rig.store.link_per_byte(0), None);
+    rig.store.set_link_price(0, 0.0);
+    assert_eq!(rig.store.link_per_byte(0), None, "a price of 0 is none");
+    rig.store.set_link_price(0, 40e-12);
+    assert_eq!(rig.store.link_per_byte(0), Some(40e-12));
+    rig.store.stream_timed(0, 0.0, 1 << 20);
+    rig.store.stream_timed(0, 1e-3, 0);
+    assert_eq!(rig.store.link_per_byte(0), Some(40e-12), "nothing was timed");
+    // Two halves timed: 3 ms for 50 MB, the mean of their bytes.
+    rig.store.stream_timed(0, 1e-3, 10_000_000);
+    rig.store.stream_timed(0, 2e-3, 40_000_000);
+    let per_byte = rig.store.link_per_byte(0).expect("timed");
+    assert!((per_byte - 60e-12).abs() < 1e-15, "{per_byte}");
+    // A device that does not exist has no link.
+    assert_eq!(rig.store.link_per_byte(3), None);
+    // A stream uploads the three matrices of an expert.
+    assert_eq!(rig.store.stream_expert_bytes(0), 352);
+}

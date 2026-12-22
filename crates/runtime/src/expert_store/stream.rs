@@ -46,16 +46,28 @@ struct OnItsWay {
     since: Instant,
 }
 
+/// What a device's link was measured to take for the bytes of a stream.
+#[derive(Clone, Copy, Debug, Default)]
+struct Link {
+    /// Seconds a byte took from page-locked RAM, measured at the load.
+    load: Option<f64>,
+    /// The seconds and bytes of the streams' uploads the device timed since the load.
+    seconds: f64,
+    bytes: u64,
+}
+
 /// The streams of the devices as the store keeps them.
 #[derive(Debug, Default)]
 pub(super) struct Streams {
     /// Per device: what is on its way, in the order of the device's upload stream.
     on_its_way: Vec<VecDeque<OnItsWay>>,
+    /// Per device: what its link was measured to take.
+    link: Vec<Link>,
 }
 
 impl Streams {
     pub(super) fn new(devices: usize) -> Self {
-        Self { on_its_way: vec![VecDeque::new(); devices] }
+        Self { on_its_way: vec![VecDeque::new(); devices], link: vec![Link::default(); devices] }
     }
 
     /// Whether an upload of a stream is on its way.
@@ -80,6 +92,43 @@ impl<D: SlotDevice> ExpertStore<D> {
             .get(device)
             .copied()
             .filter(|(slots, stride)| *slots > 0 && *stride > 0)
+    }
+
+    /// Seconds a byte of a stream takes over the link of `device`: what the device timed of the
+    /// streams' own uploads since the load ([`ExpertStore::stream_timed`]), or before any was
+    /// timed what the load measured ([`ExpertStore::set_link_price`]); `None` before either.
+    /// The store's upload times of the cost model are the host's, from one poll to the next,
+    /// and range from 0 to a hundred times the link's (#304's review): a stream is priced by
+    /// the device's clock alone.
+    pub fn link_per_byte(&self, device: usize) -> Option<f64> {
+        let link = self.transit.streams.link.get(device)?;
+        let timed =
+            (link.bytes > 0 && link.seconds > 0.0).then(|| link.seconds / link.bytes as f64);
+        timed.or(link.load).filter(|per_byte| *per_byte > 0.0)
+    }
+
+    /// The load measured that a byte takes `seconds` over the link of `device`, from
+    /// page-locked RAM.
+    pub fn set_link_price(&mut self, device: usize, seconds: f64) {
+        if let Some(link) = self.transit.streams.link.get_mut(device) {
+            link.load = Some(seconds).filter(|s| *s > 0.0);
+        }
+    }
+
+    /// The device timed the uploads of `bytes` of a stream into a half: they took `seconds`.
+    pub fn stream_timed(&mut self, device: usize, seconds: f64, bytes: u64) {
+        if let Some(link) = self.transit.streams.link.get_mut(device)
+            && seconds > 0.0
+            && bytes > 0
+        {
+            link.seconds += seconds;
+            link.bytes += bytes;
+        }
+    }
+
+    /// The bytes a stream uploads for an expert of `layer`.
+    pub fn stream_expert_bytes(&self, layer: usize) -> u64 {
+        self.layers[layer].lens.iter().map(|len| *len as u64).sum()
     }
 
     /// Whether uploads of a pass's stream into the loan of `device` are on their way, as far as

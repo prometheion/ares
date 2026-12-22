@@ -349,6 +349,13 @@ pub struct StorePlan {
 }
 
 impl StorePlan {
+    /// The slots of one half of a pass's stream on `device` and the bytes from one to the
+    /// next, as [`ExpertStore::stream_plan`] will have them; `None` where the device streams
+    /// nothing.
+    pub fn stream_plan(&self, device: usize) -> Option<(u32, u64)> {
+        self.transit.stream.get(device).copied().filter(|(slots, stride)| *slots > 0 && *stride > 0)
+    }
+
     /// The pools of `device` as `(slot bytes, slots)`, in the order a
     /// [`SlotDevice`] numbers them: the pools of the tier, then the transit
     /// pool if the device has one.

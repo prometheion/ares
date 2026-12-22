@@ -32,7 +32,7 @@ use super::super::placement::PartPlan;
 use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
-use super::{Qwen4Exp, pass, widest_rows};
+use super::{Qwen4Exp, near, pass, widest_rows};
 use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::away::{Away, AwayReport, DraftHead};
@@ -555,6 +555,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let devices: Vec<B::Device> = build.devices.iter().flatten().cloned().collect();
         // Before the tier is page-locked: the probe's memory is booked under the same limit.
         let prices = price_in_ram::<B>(&devices, layout, self.opts.in_ram, serve, Some(ram))?;
+        let links = self.link_prices(&plan, &devices, ram)?;
         let tier = HostRegion::elastic(
             plan.ram_bytes(),
             ram_start as usize,
@@ -567,7 +568,14 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             .then(|| cpu_pool(self.opts.cpu_workers, 1 + n).map(|pool| (pool, serve)))
             .transpose()?;
         let mut store = build_store(plan, layout, map, reader, slots, tier, cpu)?;
-        let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
+        let mut lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
+        for (d, link) in links.into_iter().enumerate() {
+            let Some((per_byte, line)) = link else { continue };
+            if let Some(per_byte) = per_byte {
+                store.set_link_price(d, per_byte);
+            }
+            lines.push(line);
+        }
         if let Some(log) = &self.log {
             for line in &lines {
                 log(line);
@@ -714,6 +722,55 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         });
         build.flow = Some(flow);
         Ok(())
+    }
+
+    /// Per device, where a pass may stream the experts it lacks (`runtime/stream.rs`), what a
+    /// byte takes over its link from page-locked RAM, measured now ([`near::link_price`], its
+    /// memory booked under the limit for a moment), with a line for the log: the price of the
+    /// stream until the device has timed its own uploads. `None` for a device that does not
+    /// stream; a failed measurement leaves the link unmeasured, and passes route until a
+    /// stream is timed.
+    #[allow(clippy::type_complexity)]
+    fn link_prices(
+        &self,
+        plan: &StorePlan,
+        devices: &[B::Device],
+        ram: &PinnedRam,
+    ) -> Result<Vec<Option<(Option<f64>, String)>>, ModelError> {
+        let mut links = Vec::with_capacity(devices.len());
+        for (d, device) in devices.iter().enumerate() {
+            let Some((_, stride)) = plan.stream_plan(d).filter(|_| self.reads_layer_by_layer())
+            else {
+                links.push(None);
+                continue;
+            };
+            let what = "the probe of the link a pass streams over";
+            let measured =
+                ram.book_for_a_moment(near::link_price_bytes(stride), what).and_then(|booked| {
+                    let price = near::link_price::<B>(device, stride).map_err(|e| e.to_string());
+                    drop(booked);
+                    price
+                });
+            let name = format!("{}{}", B::NAME, device.ordinal());
+            links.push(Some(match measured {
+                Ok(per_byte) => (
+                    Some(per_byte),
+                    format!(
+                        "the link of {name}: an expert of {:.2} MiB goes up from page-locked RAM                          in {:.0} us ({:.1} GB/s, measured at the load): what a pass's stream is                          priced at until its own uploads are timed",
+                        stride as f64 / (1 << 20) as f64,
+                        per_byte * stride as f64 * 1e6,
+                        1e-9 / per_byte,
+                    ),
+                ),
+                Err(e) => (
+                    None,
+                    format!(
+                        "the link of {name}: not measured ({e}); passes route their experts                          until a stream is timed"
+                    ),
+                ),
+            }));
+        }
+        Ok(links)
     }
 
     /// What the expert slots of `store` lend: the rows of the widest step a

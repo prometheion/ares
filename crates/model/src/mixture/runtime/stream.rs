@@ -30,10 +30,14 @@
 //!
 //! Whether a pass streams is decided when it takes its loan, per device, from what this machine
 //! measured: the experts a layer of the part lacks in VRAM, with its share of what the pass's
-//! loan takes, times the store's measured upload of one (the link, measured from the load's
-//! uploads on), against a layer's measured time per row
-//! of the part's passes (the stage costs, `hand_over.rs`) times the pass's rows. Until both are
-//! measured (the first pass), a pass routes its experts as before.
+//! loan takes, times what an expert takes over the link by the device's clock (the load's probe,
+//! `near::link_price`, until the device has timed the uploads of a stream, between an event
+//! before them and one behind them; `ExpertStore::link_per_byte`), against a layer's measured
+//! time per row of the part's passes (the stage costs, `hand_over.rs`) times the pass's rows.
+//! Until both are measured (the first pass), a pass routes its experts as before. The store's
+//! upload times of its cost model are the host's, from one poll to the next: on one load they
+//! ranged from 0 to 5 ms for an expert the link brings in about 45 us, and a choice on them was
+//! close to random.
 
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::StreamHalf;
@@ -132,7 +136,9 @@ impl<B: MixtureGpu> Flow<B> {
             let lent = super::pass::pass_held(sizes, &lendable, own, own, key.rows, far_slots)
                 .map_or(0, |held| held.iter().sum::<u64>());
             let lacking = lacking + lent as f64 / stride as f64 / n;
-            let upload = feed.store.cost_model().and_then(|model| model.upload_time(device));
+            // The link as the device's clock has it, the load's probe until a stream was timed:
+            // the cost model's upload times are the host's, from one poll to the next.
+            let upload = feed.store.link_per_byte(device).map(|per_byte| per_byte * stride as f64);
             let per_row = costs.get(device).and_then(|cost| cost.own_per_row());
             let choice = match self.streams {
                 Streams::Measured => choose(key.rows, lacking, slots, upload, per_row),
@@ -159,8 +165,11 @@ pub(super) struct PassStream<B: MixtureGpu> {
     /// Per half: the event behind the last kernels that read it, once any did.
     read: [B::Event; 2],
     read_once: [bool; 2],
-    /// Per half: the event behind its uploads.
+    /// Per half: the events before and behind its uploads (timed), and the bytes of the uploads
+    /// between them that are not timed yet (0: none).
+    began: [B::Event; 2],
     arrived: [B::Event; 2],
+    untimed: [u64; 2],
     /// Per half: the visit whose experts it holds, and their addresses by expert (0: not
     /// streamed). A visit is a layer of a group, `group * layers + layer`.
     holds: [Option<(usize, Vec<u64>)>; 2],
@@ -175,7 +184,9 @@ impl<B: MixtureGpu> PassStream<B> {
             halves,
             read: [B::Event::new(device)?, B::Event::new(device)?],
             read_once: [false; 2],
-            arrived: [B::Event::new(device)?, B::Event::new(device)?],
+            began: [B::Event::timed(device)?, B::Event::timed(device)?],
+            arrived: [B::Event::timed(device)?, B::Event::timed(device)?],
+            untimed: [0; 2],
             holds: [None, None],
             next: 0,
         })
@@ -200,12 +211,17 @@ impl<B: MixtureGpu> PassStream<B> {
             let at = feed.layout().store_layer(index, layer);
             let (device, _) = feed.store.place(at);
             let store = |e: ares_runtime::expert_store::StoreError| invalid(e.to_string());
+            self.time_half(feed, device, half)?;
             if self.read_once[half] {
                 feed.store.device_mut(device).uploads_wait(&self.read[half]).map_err(store)?;
             }
+            // The device times the uploads from when its link begins them (behind the kernels
+            // that read the half, and the uploads before) to when they have landed.
+            feed.store.device_mut(device).record_uploads(&self.began[half]).map_err(store)?;
             let owned = |expert: u32| routing.owns(layer, expert);
             let placed = feed.store.stream_layer(at, &self.halves[half], &owned).map_err(store)?;
             feed.store.device_mut(device).record_uploads(&self.arrived[half]).map_err(store)?;
+            self.untimed[half] = placed.len() as u64 * feed.store.stream_expert_bytes(at);
             let n = feed.layout().shapes[at].n_experts as usize;
             let base = feed.store.device(device).pool(self.halves[half].pool).0;
             let mut table = vec![0u64; n];
@@ -214,6 +230,22 @@ impl<B: MixtureGpu> PassStream<B> {
             }
             self.holds[half] = Some((visit, table));
             self.next += 1;
+        }
+        Ok(())
+    }
+
+    /// Takes the device's time of the uploads into `half`, where it has run them (else the
+    /// sample goes: nothing waits for it), into the store's price of the link of `device`.
+    fn time_half(
+        &mut self,
+        feed: &mut Feed<B>,
+        device: usize,
+        half: usize,
+    ) -> Result<(), ModelError> {
+        let bytes = std::mem::take(&mut self.untimed[half]);
+        if bytes > 0 && self.arrived[half].is_done()? && self.began[half].is_done()? {
+            let ms = self.arrived[half].elapsed_ms_since(&self.began[half])?;
+            feed.store.stream_timed(device, f64::from(ms) / 1e3, bytes);
         }
         Ok(())
     }
