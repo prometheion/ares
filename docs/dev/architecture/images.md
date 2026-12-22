@@ -277,6 +277,9 @@ An image goes from a request to the rows of a step through five places, each wit
 **3. The conductor** (`ares-runtime`, "Images" in its module documentation) keeps each request's
 images (`ImageSpan`, `Spans`) and its cells' names.
 
+- A request with an image of more rows than the tower takes (`Vision::max_rows`) is refused when
+  it comes in: the scratch holds no more, and a pass that fails ends every request of the engine.
+
 - The tower is a job of the device that holds it (`Executor::tower`, `DeviceModel::tower`), run
   between steps as prompt work. A piece of prompt starts with as many units of the pass (stem, 27
   blocks, merger parts) as fit a piece's time while sequences generate, by what the units took
