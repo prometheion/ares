@@ -23,6 +23,7 @@ fn main() {
     let mut generate = 16usize;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut logits_file: Option<PathBuf> = None;
+    let mut residuals_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().unwrap_or_else(|| panic!("{name} needs a value"));
         match arg.as_str() {
@@ -41,6 +42,7 @@ fn main() {
             "--generate" => generate = value("--generate").parse().expect("generate count"),
             "--threads" => threads = value("--threads").parse().expect("threads"),
             "--logits" => logits_file = Some(PathBuf::from(value("--logits"))),
+            "--residuals-dir" => residuals_dir = Some(PathBuf::from(value("--residuals-dir"))),
             other => panic!("unknown option {other}"),
         }
     }
@@ -48,7 +50,9 @@ fn main() {
     let gguf = Gguf::open(&model).unwrap_or_else(|e| panic!("{}: {e}", model.display()));
     let config = Config::from_gguf(&gguf).expect("configuration");
     let weights = Weights::load(&gguf, &config).expect("weights");
-    let reference = Reference::new(&config, &weights).threads(threads.max(1)).keep_residual(false);
+    let reference = Reference::new(&config, &weights)
+        .threads(threads.max(1))
+        .keep_residual(residuals_dir.is_some());
 
     let tokenizer = Tokenizer::from_gguf(&gguf).ok();
     let prompt_ids = if let Some(ids) = ids {
@@ -72,6 +76,17 @@ fn main() {
 
     let mut state = SequenceState::new(&config);
     let window = reference.forward(&mut state, &prompt_ids, LogitRows::Last).expect("prompt");
+    if let Some(dir) = &residuals_dir {
+        std::fs::create_dir_all(dir).expect("residuals dir");
+        for layer in 0..config.n_layer {
+            let r = window.residuals[layer].as_slice();
+            let mut bytes = Vec::with_capacity(r.len() * 4);
+            for v in r {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(dir.join(format!("layer.{layer}.f32")), bytes).expect("write residual");
+        }
+    }
     let mut logits = window.logits_of(window.rows() - 1).expect("last logits").to_vec();
     if let Some(path) = &logits_file {
         let mut bytes = Vec::with_capacity(logits.len() * 4);

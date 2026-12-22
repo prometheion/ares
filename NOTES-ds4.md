@@ -179,3 +179,28 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Esto valida las 40 capas (indexers 24/28/32/36, sharing 20->21..39, máscara de
   candidatos, cabeza y greedy) con pesos reales; solo falta repetirlo con la
   tabla Engram real del shard 5 (que sigue bajando).
+
+
+## Gate 1: capas reales OK; comparación de generación (2026-12-22 23:15)
+
+- Capas reales contra oráculo Maya (tras corregir Engram): 0, 1, 2, 14 y 20 pasan
+  (rel_l2 3e-7..4e-5); 40 capas con token 0 real: todas las capas rel_l2 < 1e-6.
+- Prueba de generación con prompt de 5 tokens:
+  - Maya (ref_gguf con fp8/fp4 roundings): primer token `11111` (" Paris").
+  - llama.cpp (sin simular los roundings fp8/fp4; compilado CPU): 16 tokens
+    `11111,16,455,6102,294,8760,344,11111,16,455,6102,294,8760,344,11111,16`.
+  - Nuestra referencia con roundings: primer token `671` ("The"); los logits
+    difieren rel_l2=0.29. Causa: los roundings FP8/FP4/bf16 crean
+    discontinuidades; una diferencia de ~1e-6 en capa 1 (f64 exacto frente a
+    f32 de torch) cruza un borde E2M1 en capa 2 y se amplifica ~3x por capa.
+  - Nuestra referencia sin roundings fp8/fp4 (bf16 sí): `11111,16,455` igual a
+    llama.cpp, luego `446` frente a `6102` (texto: " Paris. The Eiffel Tower is
+    in Paris..." frente a " Paris. The capital...").
+  - Matmul f32 con FMA/16 lanes mejora capa 1 de 4.6e-6 a 2.1e-6 pero no elimina
+    los saltos; no se adopta. Sin roundings la capa 1 falla el oráculo de Maya
+    (rel_l2 0.014..0.12 > 1e-3), así que se mantienen los roundings por defecto.
+- **Escalado (regla 7)**: el gate de tokens idénticos es sensible a la precisión
+  de la aritmética por los cuantizados simulados; conviene decidir si el oráculo
+  de generación es Maya (con roundings), llama.cpp (sin ellos) o si se acepta
+  una tolerancia por logits. Mientras, las capas reales y el modelo completo
+  token 0 están verificados contra Maya.
