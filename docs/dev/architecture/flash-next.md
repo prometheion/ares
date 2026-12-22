@@ -381,7 +381,11 @@ of which the drive's rate varied most. The decisions are where gain and cost cro
 or the copies flip where they win by little; the log says by how much. On two cards on every
 layer the mixer is measured too, as the device whose reads are fastest
 ([`devices.md`](devices.md), "The second card as an expert tier"); another mixer is another
-plan, and the replies of the two differ in their last bits.
+plan, and the replies of the two differ in their last bits. So may the price of a step measured
+at load, which decides how a prompt is cut into steps: within one start a greedy reply repeats
+bit for bit (the routed experts add in fixed point), from start to start its tokens held over
+eight starts and its log-probs were the same bits in five
+([`qwen4-35b.md`](../experiments/qwen4-35b.md), "The routed experts' sums in fixed point").
 
 Not built (#211): near pages per layer (the attention kernels would take a near count per layer
 instead of the table's far bit), and the locality of the indexer's picks (page 0 and the system

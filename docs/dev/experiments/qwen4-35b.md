@@ -2389,3 +2389,49 @@ runs a row), and 100 % reach T taken from the blocks of the 64 runs with the hig
 Each of 128 dimensions takes the larger of its two products, so a run's bound lies far above the
 scores of its blocks, and above T: no run can be skipped, and a pre-pass would only add its reads
 (an eighth of the keys' bytes). Not built.
+
+## The routed experts' sums in fixed point, and the plan from start to start (2026-12-22, branch `fix/determinism`, #363)
+
+The 35B's greedy reply to the same prompt changed from request to request within one start
+(#362): the many-row expert kernels added each pick's output to its row with f32 `red.add`, in
+the order the blocks ran. The branch adds them in fixed point (`expertrows_down.cuh`, the
+architecture in [`kernels.md`](../architecture/kernels.md)); main is `d3b2d745`, the branch's base.
+
+**Within one start.** Swift's IQ3_XXS on both cards in a tensor split, `--ram 10G --drafters
+none --context 16384 --parallel 1`, every expert in a slot (17 960 slots for 10 240 experts), so
+the CPU computes no misses; a cold prompt of about 3 000 tokens of code (`cache_prompt` false),
+16 greedy tokens with their log-probs, three times after each of two loads in one server
+(unload and load between), 2026-12-22 01:29 to 01:32, load 1.8 when main's run began and 24.6
+when the branch's began:
+
+| | replies | token sequences | log-prob vectors (load 1, load 2) | first token's log-prob |
+| --- | --- | --- | --- | --- |
+| main | 6 | 2 | 3, 3 | -0.43 to -0.74 |
+| branch | 6 | 1 | 1, 1 | -0.797 (load 1), -0.671 (load 2) |
+
+On the branch the three replies of a load are the same bits. The two loads differ because the
+first made the RTX 3060 the mixer: the device whose read of a stream mixer measured fastest, in
+one round of 64 reads at a load average of 24 (the trial of the roles then took 12.1 ms a decode
+step against 9.4 ms with the RTX 4070 mixing). The mixer is now the fastest of nine rounds
+(`placement::READ_ROUNDS`).
+
+**From start to start**, the same model and flags, each start with an empty cache directory (the
+warm-up learns its usage profile from its own text), four starts of the branch before the mixer's
+rounds and four after, in turn, 05:35 to 05:41, load 2.8 to 10.5: every start chose the RTX 4070
+to mix, the 16 tokens were the same in all eight, the log-probs the same bits in five (three of
+the first four differ, one in its first token: -0.386 against -0.671). The price of a step
+measured at each start, which decides how a prompt is cut, differed (64 rows 211 to 263 ms, 512
+rows 511 to 657 ms); it was not isolated further.
+
+**The plan of a model whose experts do not fit.** Q6_K on the RTX 4070 alone, `--ram 8G
+--context 131072 --drafters none`, the tier of experts holding 38 % of what it wants, six starts
+with empty cache directories, main and the branch in turn, 05:41 to 05:44, load 3.8 to 7.0:
+
+| | drive's rate | pages near | copies of far blocks (spare / cost a decode row) |
+| --- | --- | --- | --- |
+| main | 945 MiB/s, 1.21 GiB/s, 1.20 GiB/s (one round) | 25, 36, 36 | 715 to 772 us / 1168 to 1512 us |
+| branch | 1.29, 1.26, 1.33 GiB/s (fastest of three; slowest 1.15, 1.06, 1.11) | 38, 38, 40 | 768 to 773 us / 1071 to 1124 us |
+
+The rate the near pages are priced with spread by 31 % over main's three starts and by 6 % over
+the branch's; the near pages still move by two where the next page's gain and cost lie within
+1 us of each other (33.0 against 33.1 us), as the log says. The copies lost at every start.
