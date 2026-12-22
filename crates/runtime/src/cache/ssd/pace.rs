@@ -15,9 +15,11 @@ const CALM: Duration = Duration::from_secs(30);
 const CALM_MOST: Duration = Duration::from_secs(480);
 
 /// How long what RAM writes ahead may lack buffers without a break before the
-/// drive is behind too: a burst that a drive takes within it is no reason to
-/// spare it anything.
-const LACKS: Duration = Duration::from_secs(2);
+/// drive is behind too. When RAM fills up, everything only it holds is due at
+/// once: gigabytes, which a drive that keeps up with the engine takes within
+/// this, while nothing waits for them. (With two seconds a drive that wrote 235
+/// MB/s, over three times what four agents gave it, counted as behind.)
+const LACKS: Duration = Duration::from_secs(30);
 
 /// See the module's documentation. The time comes from the caller.
 #[derive(Debug)]
@@ -156,17 +158,17 @@ mod tests {
     fn a_drive_that_takes_a_burst_in_time_is_not_behind_and_one_that_never_catches_up_is() {
         let start = Instant::now();
         let mut pace = Pace::new(ms(500), start);
-        // Bursts that are through within two seconds each.
+        // Bursts that are through within half a minute each.
         for burst in 0..10 {
-            let at = start + ms(burst * 3000);
+            let at = start + ms(burst * 30_000);
             assert!(!pace.ahead(true, at));
-            assert!(!pace.ahead(true, at + ms(1900)));
-            assert!(!pace.ahead(false, at + ms(2100)));
+            assert!(!pace.ahead(true, at + ms(29_000)));
+            assert!(!pace.ahead(false, at + ms(29_500)));
         }
-        assert!(!pace.behind(start + ms(30_000)));
+        assert!(!pace.behind(start + ms(300_000)));
         // Buffers lack all the time.
-        assert!(!pace.ahead(true, start + ms(40_000)));
-        assert!(pace.ahead(true, start + ms(42_000)));
-        assert!(pace.behind(start + ms(42_000)));
+        assert!(!pace.ahead(true, start + ms(400_000)));
+        assert!(pace.ahead(true, start + ms(430_000)));
+        assert!(pace.behind(start + ms(430_000)));
     }
 }
