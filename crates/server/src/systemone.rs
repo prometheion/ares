@@ -701,10 +701,14 @@ fn refused_model(app: &App, error: ApiError, requested: &str, loc: Vec<Json>) ->
 
 /// [`run`] of requests whose models cannot all be held at once: each model in
 /// the order the body first names it, held while its requests run and let go
-/// before the next is loaded. `named` are the names the requests give, `ids`
-/// the ids of their models. [`run`] has checked that every model is served;
-/// a request that fails ends the batch, and the models after its own are not
-/// loaded.
+/// before the next is loaded. A model that is to give way to another load
+/// ([`Models::gives_way`]) comes last: taken first, it would be unloaded for
+/// that load and loaded again for the batch. `named` are the names the
+/// requests give, `ids` the ids of their models. [`run`] has checked that
+/// every model is served; a request that fails ends the batch, and the models
+/// after its own are not loaded.
+///
+/// [`Models::gives_way`]: crate::models::Models::gives_way
 async fn one_model_at_a_time(
     app: &App,
     asked: Vec<Asked>,
@@ -714,10 +718,16 @@ async fn one_model_at_a_time(
 ) -> Result<Vec<(Vec<Question>, DecisionResult)>, Refusal> {
     let mut asked: Vec<Option<Asked>> = asked.into_iter().map(Some).collect();
     let mut results: Vec<Option<(Vec<Question>, DecisionResult)>> = vec![None; ids.len()];
+    // Each model by the first request that names it.
+    let mut order: Vec<(bool, usize)> = Vec::new();
     for (first, id) in ids.iter().enumerate() {
-        if ids[..first].contains(id) {
-            continue;
+        if !ids[..first].contains(id) {
+            order.push((app.models.gives_way(id), first));
         }
+    }
+    order.sort_by_key(|&(gives_way, _)| gives_way);
+    for (_, first) in order {
+        let id = &ids[first];
         let mut name = id.clone();
         let lease = model_of(app, &mut name)
             .await

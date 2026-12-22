@@ -14,8 +14,11 @@ use std::time::Instant;
 /// Where a load is, as a client sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Load {
-    /// `planning` (opening the file, choosing the placement) or `uploading` (the weights go to
-    /// the devices; the engine's warm-up and measurements follow the last of them).
+    /// `planning` (opening the file, choosing the placement), `uploading` (the weights go to
+    /// the devices and the engine takes its first steps), `warming up` (a mixture's tiers of
+    /// experts fill before the first request) or `measuring` (the price of a step, measured as
+    /// the model will serve). A dense model has no warm-up, and measures its price while it
+    /// uploads.
     pub phase: &'static str,
     /// Bytes of weights uploaded to devices so far.
     pub bytes_done: u64,
@@ -75,9 +78,20 @@ fn with_here(change: impl FnOnce(&mut Open)) {
     }
 }
 
-/// The load of this thread has reached `phase`.
+/// The phases a client sees, in the order a load goes through them.
+const PHASES: [&str; 4] = ["planning", "uploading", "warming up", "measuring"];
+
+/// The load of this thread has reached `phase`, one of `PHASES`. The phase a client sees only
+/// moves forward: a load that tries drafters loads the model once for each, all in one account,
+/// and a client would see it start over at `planning` every time.
 pub fn phase(phase: &'static str) {
-    with_here(|load| load.phase = phase);
+    let rank = |phase: &str| PHASES.iter().position(|p| *p == phase);
+    debug_assert!(rank(phase).is_some(), "{phase} is not a phase of a load");
+    with_here(|load| {
+        if rank(phase) > rank(load.phase) {
+            load.phase = phase;
+        }
+    });
 }
 
 /// The files of the model of this thread's load are `bytes` in all.
