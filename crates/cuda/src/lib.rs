@@ -29,6 +29,7 @@ mod attention;
 mod device;
 mod dflash;
 mod driver;
+mod ds4;
 mod error;
 mod escape;
 mod experts;
@@ -64,6 +65,7 @@ pub use dflash::{
     DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
 };
 pub use driver::{DRIVER_NEEDED, LIBRARY_ENV, devices_lost, driver_version};
+pub use ds4::DeepSeek41Kernels;
 pub use error::{Error, Result};
 pub use escape::Escape;
 pub use experts::{

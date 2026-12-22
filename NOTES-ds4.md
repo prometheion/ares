@@ -204,3 +204,14 @@ claves en `/tmp/ds4-mapping-report.md`.
   de generación es Maya (con roundings), llama.cpp (sin ellos) o si se acepta
   una tolerancia por logits. Mientras, las capas reales y el modelo completo
   token 0 están verificados contra Maya.
+
+
+## Fase 3: primer lote de kernels CUDA (2026-12-22)
+
+- `crates/cuda/kernels/ds4.cu` y `crates/cuda/src/ds4.rs`:
+  `embed_streams`, `init_pre`, `hc_mix`, `hc_split`, `hc_pre_norm`, `hc_post`.
+- Tests GPU `crates/cuda/tests/ds4.rs`: 3/3 pasan con `ARES_TEST_CUDA=1`
+  (`hyper_connections_match_reference`, `embed_streams_round_bf16_and_replicate`,
+  `pre_init_is_identity`).
+- Siguiente: RoPE/finish/almacenamiento q8, compresor, indexer, atención,
+  router/FFN con clamp, Engram.
