@@ -69,7 +69,7 @@ The log says which backend and why.
 | --- | --- |
 | The 27B and the smaller `qwen35` models | one device; images with `--mmproj` (the tower runs on that device) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Both | steps of up to eight rows, so a prompt is read eight tokens a step, much slower than on CUDA; no DFlash2 drafter |
+| Both | no DFlash2 drafter |
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that

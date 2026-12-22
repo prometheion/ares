@@ -35,6 +35,7 @@ the release's notes.
 - Missed experts read in RAM by the card where the load measures it faster (#243)
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
+- Mixtures on Vulkan read prompts in wide steps and layer by layer, on many-row expert kernels (#0)
 
 ### Bug fixes
 
