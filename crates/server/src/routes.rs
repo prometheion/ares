@@ -77,6 +77,28 @@ pub(crate) async fn model_of(app: &App, model: &mut String) -> Result<Lease, Api
     Ok(lease)
 }
 
+/// [`model_of`] for a caller that holds `held` while it waits
+/// ([`Models::acquire_beside`]): `None` when the load waits for room that one
+/// of them is to give.
+pub(crate) async fn model_beside(
+    app: &App,
+    model: &mut String,
+    held: &[&Lease],
+) -> Result<Option<Lease>, ApiError> {
+    if model.is_empty() {
+        *model = wanted(app, None)?;
+    }
+    let mut stop = app.stop.clone();
+    let lease = tokio::select! {
+        lease = app.models.acquire_beside(model, held) => lease?,
+        error = stop.raised() => return Err(error),
+    };
+    if let Some(lease) = &lease {
+        lease.id().clone_into(model);
+    }
+    Ok(lease)
+}
+
 /// The one rule for a request that names a model, on every route: the name
 /// the request gives (`asked`), or, when it gives none or an empty one, the
 /// only model of the server. With several models a request without a name is

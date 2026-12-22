@@ -1178,11 +1178,11 @@ fn link_rate(info: &DeviceInfo) -> Option<f64> {
 }
 
 /// What the load log says of the kernels a CUDA device runs besides its class: the Turing paths
-/// on a Turing card (untested there) and in a test build of them on any card.
+/// on a Turing card (not tuned there) and in a test build of them on any card.
 fn kernel_paths(info: &DeviceInfo) -> &'static str {
     match (info.turing_paths(), ares_cuda::TURING_PATHS) {
         (false, _) => "",
-        (true, false) => ", the kernels' Turing paths (untested on a Turing card)",
+        (true, false) => ", the kernels' Turing paths (not tuned for a Turing card yet)",
         (true, true) => ", the kernels' Turing paths (a test build of them)",
     }
 }
@@ -1761,7 +1761,7 @@ mod tests {
         assert_eq!(survivors(tried).unwrap_err().to_string(), "device 0: no\ndevice 1: neither");
     }
 
-    /// The load log names a Turing card's kernels as its Turing paths, untested there, and
+    /// The load log names a Turing card's kernels as its Turing paths, not tuned there, and
     /// every card's in a test build of those paths.
     #[test]
     fn the_log_names_the_turing_paths() {
