@@ -33,7 +33,8 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
 
 - **Runtime delta, not merged weights.** A product adds `scale * B (A x)` after its own result
   (`y += B (A x)`), so an adapter's scale can change per request without a reload or a new
-  upload. `Mat::lora` indexes a `LoraGroup` in the device weights (`DeviceWeights::lora_groups`);
+  upload: a step's record holds one scale per adapter and row, the nodes of draft trees
+  included (`RecordWriter::lora_scales`). `Mat::lora` indexes a `LoraGroup` in the device weights (`DeviceWeights::lora_groups`);
   the arena places the adapter's `A` and `B` slices beside the model's weights, cut the same way
   as the matrix under a tensor split (rows of `B`, columns of `A`). `B` is stored transposed in
   the arena (rank rows of `n_out` values) so threads along the output read it coalesced. The
