@@ -111,6 +111,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 python3 tools/check-doc-links.py
+python3 tools/release.py check
 ```
 
 GPU tests:
@@ -165,6 +166,10 @@ GPU tests:
   - The body says why.
   - Commit as you go.
   - A coding agent ends its commits with a `Co-Authored-By:` line that names its model.
+- **Changelog.** Each pull request adds one short line under `## Unreleased` in `CHANGELOG.md`,
+  in its section (Breaking changes, Features, Performance, Bug fixes, Other), ending with its
+  number: `- <what changed> (#N)`. No prose. A release moves the lines under its version, and
+  they are its notes.
 - **Pull requests.** Work on a branch and open a pull request against `main`.
   - Its title follows the commit style.
   - It names the issues it closes (`Fixes #N`).
