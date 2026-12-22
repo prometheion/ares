@@ -235,14 +235,19 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if opts.part.pool_pages == 0 {
             return choice("the pools of K/V and keys need a number of pages");
         }
-        let config = Config::from_gguf(&gguf)?.mixture_only()?;
-        let longest = u32::try_from(config.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
+        let mut config = Config::from_gguf(&gguf)?.mixture_only()?;
+        let trained = u32::try_from(config.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
             OpenError::Choice(format!(
                 "the model's context length {} cannot be served",
                 config.n_ctx
             ))
         })?;
+        // Past the trained context the positions are scaled by YaRN (#344).
+        // Every attention layer of a mixture rotates its positions over the whole context.
+        let rope = &mut config.attention.rope;
+        let longest = crate::yarn::served_context(trained, rope.yarn, true, context);
         let context = context.clamp(1, longest);
+        rope.yarn = crate::yarn::served(rope.yarn, true, context, trained);
         if opts.part.cells != context {
             return choice("the cells of a sequence are the context of the model");
         }
@@ -912,6 +917,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             self.mtp.as_ref().map(|_| MTP_KV)
         );
         out.extend_from_slice(settings.as_bytes());
+        // K and the indexer's keys are stored rotated: another scaling is another store.
+        if let Some(yarn) = &self.config.attention.rope.yarn {
+            out.extend_from_slice(format!(" yarn {yarn:?}").as_bytes());
+        }
         for device in 0..self.placement.n_devices() {
             let PartPlan { role, first, shares, head, .. } =
                 self.placement.part(&self.config, device);

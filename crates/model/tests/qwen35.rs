@@ -193,15 +193,88 @@ fn a_missing_key_is_named() {
 #[test]
 fn a_key_of_the_architecture_that_is_not_known_is_refused() {
     let synth = Synth::new(Spec::default());
-    let mut b = synth.metadata(None).f32("qwen35.rope.scaling.factor", 4.0);
+    let mut b = synth.metadata(None).f32("qwen35.rope.scaling.unheard_of", 4.0);
     for t in &synth.tensors {
         b = b.tensor_f32(&t.name, &t.dims, &t.values);
     }
     let e = load_error(&b);
     assert!(
-        matches!(&e, Error::File(FileError::UnknownKey { key, .. }) if key == "qwen35.rope.scaling.factor"),
+        matches!(&e, Error::File(FileError::UnknownKey { key, .. }) if key == "qwen35.rope.scaling.unheard_of"),
         "{e}"
     );
+}
+
+/// The configuration of a file with the metadata `keys` added, metadata only.
+fn config_with(
+    keys: impl Fn(ares_gguf::GgufBuilder) -> ares_gguf::GgufBuilder,
+) -> Result<Config, Error> {
+    let synth = Synth::new(Spec::default());
+    let mut b = keys(synth.metadata(None));
+    for t in &synth.tensors {
+        b = b.tensor_f32(&t.name, &t.dims, &t.values);
+    }
+    let dir = TempDir::new("keys");
+    let gguf = Gguf::open(dir.file("m.gguf", &b.build())).unwrap();
+    Config::from_gguf(&gguf)
+}
+
+/// llama.cpp's keys of rotary scaling (#344): a file's YaRN is read with its
+/// factors and llama.cpp's defaults for the rest, the trained context is the file's
+/// `context_length` unless the file names another, `none` and a factor of 1 are
+/// no scaling, and a kind of scaling other than YaRN is refused by name.
+#[test]
+fn a_files_yarn_is_read_and_other_scalings_are_refused() {
+    let c = config_with(|b| b).unwrap();
+    assert_eq!(c.attention.rope.yarn, None);
+    let c = config_with(|b| {
+        b.str("qwen35.rope.scaling.type", "yarn").f32("qwen35.rope.scaling.factor", 4.0)
+    })
+    .unwrap();
+    assert_eq!(c.attention.rope.yarn, Some(ares_model::yarn::Yarn::new(4.0, c.n_ctx as u32)));
+    let c = config_with(|b| {
+        b.str("qwen35.rope.scaling.type", "yarn")
+            .f32("qwen35.rope.scaling.factor", 2.0)
+            .u32("qwen35.rope.scaling.original_context_length", 4096)
+            .f32("qwen35.rope.scaling.yarn_beta_fast", 16.0)
+            .f32("qwen35.rope.scaling.yarn_ext_factor", 0.0)
+    })
+    .unwrap();
+    let yarn = c.attention.rope.yarn.unwrap();
+    assert_eq!((yarn.factor, yarn.original_context), (2.0, 4096));
+    assert_eq!((yarn.beta_fast, yarn.beta_slow, yarn.ext_factor), (16.0, 1.0, 0.0));
+    for keys in [("none", 4.0), ("yarn", 1.0)] {
+        let c = config_with(|b| {
+            b.str("qwen35.rope.scaling.type", keys.0).f32("qwen35.rope.scaling.factor", keys.1)
+        })
+        .unwrap();
+        assert_eq!(c.attention.rope.yarn, None, "{keys:?}");
+    }
+    let e = config_with(|b| {
+        b.str("qwen35.rope.scaling.type", "linear").f32("qwen35.rope.scaling.factor", 4.0)
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("by yarn only"), "{e}");
+    let e = config_with(|b| {
+        b.str("qwen35.rope.scaling.type", "yarn").f32("qwen35.rope.scaling.factor", 0.5)
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("less than 1"), "{e}");
+    // A factor without a type is linear scaling to llama.cpp: refused by name, not run
+    // unscaled.
+    let e = config_with(|b| b.f32("qwen35.rope.scaling.factor", 4.0)).unwrap_err();
+    assert!(
+        e.to_string().contains("qwen35.rope.scaling.factor")
+            && e.to_string().contains("without rope.scaling.type"),
+        "{e}"
+    );
+    // llama.cpp reads the log multiplier for none of these architectures: unknown here too.
+    let e = config_with(|b| {
+        b.str("qwen35.rope.scaling.type", "yarn")
+            .f32("qwen35.rope.scaling.factor", 4.0)
+            .f32("qwen35.rope.scaling.yarn_log_multiplier", 0.1)
+    })
+    .unwrap_err();
+    assert!(matches!(e, Error::File(FileError::UnknownKey { .. })), "{e}");
 }
 
 /// The configuration of a file with `attention.recurrent_layers` as `recurrent` says (and

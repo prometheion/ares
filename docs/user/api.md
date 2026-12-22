@@ -124,7 +124,7 @@ no chat template.
 The answer has OpenAI's shape and more: `usage.prompt_tokens_details.cached_tokens`
 (the part of the prompt the prompt cache gave), `usage.completion_tokens_details.reasoning_tokens`,
 `usage.context_limit` and `usage.context_remaining` (the most context the request could hold,
-the model's own, the pool's and `--max-request-context`'s, whichever is smallest, and what it had
+the model's own (past it, what YaRN reaches under `--max-request-context`), the pool's and `--max-request-context`'s, whichever is smallest, and what it had
 left when it ended: 0 for a reply that ended at the limit; a client can compact its conversation
 at a share of the limit; in a stream they come with the usage chunk),
 `timings` (llama.cpp's fields: `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
