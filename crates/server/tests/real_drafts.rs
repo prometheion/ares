@@ -39,6 +39,12 @@ fn port() -> u16 {
     common::process::port(18951, 9)
 }
 
+/// How long anything of a server with the DFlash drafter may take: its first load writes the
+/// drafters in their bits (the MTP block in Q4 and Q2, the DFlash drafter in Q2: 47 s for the
+/// 27B's) and measures them in loads of their own (about 20 s each), more than a minute
+/// without a line of the log.
+const FIRST_LOAD: Duration = Duration::from_secs(300);
+
 fn draft_model() -> Option<PathBuf> {
     model_file("ARES_TEST_DRAFT_MODEL", "a model file with an MTP block")
 }
@@ -185,12 +191,14 @@ fn with_the_dflash_drafter_the_reply_with_drafts_is_the_reply_without() {
             "0,1",
             "--split",
             "tensor",
+            "--context",
+            "8192",
             "--parallel",
             "1",
             "--drafters",
             drafters.as_str(),
         ];
-        let server = serve(&model, port(), &flags);
+        let server = serve_model(&model, port(), &flags, FIRST_LOAD);
         for (how, extra) in [("the most probable token", &greedy), ("sampled", &sampled)] {
             for (question, parted) in replies_with_and_without_drafts(&server, extra) {
                 assert_eq!(parted, None, "--drafters {drafters}, {how}, {question}: they part");
@@ -237,8 +245,7 @@ fn with_the_dflash_drafter_the_reply_with_drafts_is_the_reply_without_on_vulkan(
         "--drafters",
         dflash.as_str(),
     ];
-    // A first load on Vulkan builds its pipelines and is silent for longer than a minute.
-    let server = serve_model(&model, port(), &flags, Duration::from_secs(300));
+    let server = serve_model(&model, port(), &flags, FIRST_LOAD);
     for (how, extra) in [("the most probable token", &greedy), ("sampled", &sampled)] {
         for (question, parted) in replies_with_and_without_drafts(&server, extra) {
             assert_eq!(parted, None, "Vulkan, {how}, {question}: they part");
