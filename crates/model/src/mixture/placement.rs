@@ -151,6 +151,10 @@ pub struct TensorPlan {
     /// memory (it then opens a mailbox for those), else the peer route. Three cards of which
     /// two reach each other directly use that link for their pair.
     pub routes: Vec<Route>,
+    /// Per device, the time of a read of a stream mixer measured at load ([`read_time`]), which
+    /// named the mixer (the fastest, unless the mixer was given) and the shares of the recurrent
+    /// heads; empty where nothing was measured (a plan by numbers).
+    pub reads: Vec<Duration>,
 }
 
 impl TensorPlan {
@@ -501,6 +505,7 @@ impl Placement {
                 choice: choice.clone(),
                 route,
                 routes: if routes.is_empty() { vec![route; n] } else { routes.to_vec() },
+                reads: Vec::new(),
             }),
             trial: None,
             layers: None,
@@ -757,7 +762,7 @@ fn core_shares(
 /// round slower, never faster. One round made the RTX 3060 the mixer of two cards beside an
 /// RTX 4070, whose reads are some 1.5 times as fast, at one of four loads under a load average
 /// of 24 (#363, 2026-12-22), and the plan and its bits went with it.
-const READ_ROUNDS: u32 = 9;
+pub const READ_ROUNDS: u32 = 9;
 
 /// The fastest of `rounds` times `round` measured.
 fn fastest_round(
@@ -979,7 +984,12 @@ pub(super) fn choose<B: MixtureGpu>(
                     return Err(Error::Invalid(format!("{} {SHARE_ONE_CARD}", named_twice(card))));
                 }
                 Some(choice) => {
-                    Placement::tensor(c, w, part, &memory, &choice, shared.route, &routes)?
+                    let mut placement =
+                        Placement::tensor(c, w, part, &memory, &choice, shared.route, &routes)?;
+                    if let Some(tensor) = placement.tensor.as_mut() {
+                        tensor.reads = times.iter().map(|t| Duration::from_secs_f64(*t)).collect();
+                    }
+                    placement
                 }
                 None => {
                     speeds = None;
