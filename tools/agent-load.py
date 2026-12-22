@@ -267,6 +267,9 @@ class Server:
                 record["finish"] = choice.get("finish_reason") or record.get("finish")
         if not done and not record.get("finish"):
             raise RuntimeError("the stream ended before the reply did")
+        finish = record.get("finish")
+        if finish not in ("stop", "length", "tool_calls"):
+            raise RuntimeError(f"the reply ended with finish_reason {json.dumps(finish)}")
         if not record["text"]:
             raise RuntimeError("the reply has no text")
         if "completion_tokens" not in usage or "prompt_tokens" not in usage:
@@ -275,6 +278,9 @@ class Server:
         record["prompt"] = usage["prompt_tokens"]
         details = usage.get("prompt_tokens_details") or {}
         record["cached"] = details.get("cached_tokens", (record.get("timings") or {}).get("cache_n"))
+        # An engine can end a reply this way after a fault of its own, or when its context is full.
+        if finish == "length" and record["written"] < record["asked"]:
+            raise RuntimeError(f"the reply ended as \"length\" after {record['written']} of {record['asked']} tokens")
 
 
 def run_agent(server, args, system, agent, work, begun, records):

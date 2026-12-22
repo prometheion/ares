@@ -25,7 +25,8 @@ SPEC.loader.exec_module(agent_load)
 
 class FakeServer:
     """Streams `max_tokens` words, or does what `behave(number, body)` says for a request:
-    "refuse", "cut", "error", "no usage", or the number of tokens to stop after."""
+    "refuse", "cut", "error", "no usage", the number of tokens to stop after, or a pair of that
+    number and the finish_reason."""
 
     def __init__(self, behave=lambda number, body: None, cached=True):
         self.bodies = []
@@ -66,7 +67,11 @@ class FakeServer:
                 self.end_headers()
                 self.wfile.write(b": keep-alive\n\n")
                 self.event({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})
-                tokens = way if isinstance(way, int) else body["max_tokens"]
+                tokens, finish = body["max_tokens"], "length"
+                if isinstance(way, int):
+                    tokens, finish = way, "stop"
+                elif isinstance(way, tuple):
+                    tokens, finish = way
                 for _ in range(tokens):
                     time.sleep(0.001)
                     self.event({"choices": [{"index": 0, "delta": {"content": "word "}}]})
@@ -75,7 +80,7 @@ class FakeServer:
                 if way == "error":
                     self.event({"error": {"message": "out of memory"}})
                     return
-                self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if isinstance(way, int) else "length"}]})
+                self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
                 if way != "no usage":
                     usage = {"prompt_tokens": 1000, "completion_tokens": tokens}
                     if cached:
@@ -214,6 +219,15 @@ class Failures(unittest.TestCase):
 
     def test_a_reply_without_usage(self):
         self.check("no usage", "without its usage")
+
+    def test_a_reply_that_ends_with_an_error(self):
+        self.check((3, "error"), 'finish_reason "error"')
+
+    def test_a_reply_that_never_says_why_it_ended(self):
+        self.check((3, None), "finish_reason null")
+
+    def test_a_reply_cut_short_as_length(self):
+        self.check((3, "length"), 'ended as "length" after 3 of ')
 
     def test_every_request_fails(self):
         with FakeServer(lambda *_: "refuse") as server:
