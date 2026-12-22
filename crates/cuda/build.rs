@@ -21,16 +21,20 @@
 //!   `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`,
 //!   `/usr/local/cuda/bin/nvcc`).
 //! - `ARES_CUDA_ARCHS`: comma-separated compute capabilities to build
-//!   machine code for, for example `89` (default: `TESTED`). A
+//!   machine code for, for example `89` (default: `DEFAULT`). A
 //!   developer names a class here to build it on purpose: every named class is
 //!   built, the build says which of them are untested, and a class the toolkit
 //!   does not list, or one below Turing (`TURING`), is an error. Turing (`75`)
-//!   builds its own paths of the kernels (`kernels/turing.cuh`) and is untested.
+//!   builds its own paths of the kernels (`kernels/turing.cuh`).
 //! - `ARES_CUDA_TURING_PATHS`: `1` builds every class with the Turing paths of
 //!   the kernels, the source and macros the sm_75 build takes, and the crate
 //!   makes the choices it makes for a Turing card (`ares_cuda::TURING_PATHS`):
 //!   a test build that runs the Turing paths on a newer card against the
 //!   reference. Unset or `0` builds each class with its own paths.
+//!
+//! A build needs a driver of the toolkit's major CUDA version or newer, and of 13 at least
+//! (`ares_cuda::DRIVER_NEEDED`): machine code of toolkit 13.x runs on every 13.x driver. A driver
+//! that is older is named when the crate loads it (`ares_cuda::Error::DriverTooOld`).
 //!
 //! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
 //! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
@@ -42,13 +46,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The compute capabilities the engine was run and tuned on, and the default
-/// build: 86 is Ampere (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50,
-/// tested on an RTX 5060 Ti). Machine code runs only on
+/// The compute capabilities built without `ARES_CUDA_ARCHS`: the tested ones and
+/// Turing (75: RTX 20 and GTX 16), whose GPU suite no Turing card has run yet (#26).
+const DEFAULT: &[u32] = &[75, 86, 89, 120];
+
+/// The compute capabilities the engine was run and tuned on: 86 is Ampere
+/// (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50, tested on an
+/// RTX 5060 Ti). Machine code runs only on
 /// the class it was built for here: the crate refuses a device whose compute
 /// capability is not one of the built classes exactly, so 8.7 (Jetson Orin),
 /// which could run 8.6 code, is refused too.
 const TESTED: &[u32] = &[86, 89, 120];
+
+/// The major CUDA version of the driver API the crate binds (`src/sys.rs` follows `cuda.h` of
+/// CUDA 13): a driver must implement at least this, also in a build without kernels.
+const API_MAJOR: u32 = 13;
 
 /// The lowest compute capability the kernels compile for: Turing, whose paths stand in
 /// for what the kernels use of Ampere (`cp.async`, the `mma` shapes m16n8k16 and
@@ -115,6 +127,13 @@ fn main() {
         );
     }
 
+    // Machine code of toolkit X.Y runs on a driver of any X.Z (CUDA's minor version
+    // compatibility; there is no PTX to compile at run time), so the driver needs the
+    // toolkit's major version and the API's.
+    let toolkit = toolkit_major(&nvcc);
+    fs::write(out_dir.join("driver_needed.rs"), format!("{}\n", toolkit.max(API_MAJOR)))
+        .expect("write driver_needed.rs");
+
     let archs = classes(&nvcc);
     // The classes the crate runs, for `ares_cuda::BUILT_CLASSES`.
     let list: Vec<String> =
@@ -167,7 +186,7 @@ fn turing_paths() -> bool {
     }
 }
 
-/// The compute capabilities to build: `TESTED`, or what `ARES_CUDA_ARCHS`
+/// The compute capabilities to build: `DEFAULT`, or what `ARES_CUDA_ARCHS`
 /// names. Each must be one the toolkit lists and at least `TURING`; each
 /// named class that is not tested gets a build warning.
 fn classes(nvcc: &Path) -> Vec<u32> {
@@ -179,7 +198,7 @@ fn classes(nvcc: &Path) -> Vec<u32> {
                 a.trim().parse().unwrap_or_else(|_| panic!("ARES_CUDA_ARCHS: bad entry '{a}'"))
             })
             .collect(),
-        None => TESTED.to_vec(),
+        None => DEFAULT.to_vec(),
     };
     archs.sort_unstable();
     archs.dedup();
@@ -205,7 +224,7 @@ fn classes(nvcc: &Path) -> Vec<u32> {
                 listed.join(", ")
             );
         }
-        if !TESTED.contains(arch) {
+        if named.is_some() && !TESTED.contains(arch) {
             println!(
                 "cargo:warning=building compute capability {class} as ARES_CUDA_ARCHS names it: \
                  it is untested (the engine was tested on {})",
@@ -229,6 +248,8 @@ fn without_kernels(out_dir: &Path) {
         println!("cargo:rerun-if-changed={path}");
     }
     fs::write(out_dir.join("classes.rs"), "&[]\n").expect("write classes.rs");
+    fs::write(out_dir.join("driver_needed.rs"), format!("{API_MAJOR}\n"))
+        .expect("write driver_needed.rs");
     for (_, fatbin) in MODULES {
         fs::write(out_dir.join(fatbin), []).expect("write an empty module");
     }
@@ -250,6 +271,21 @@ fn find_nvcc() -> Option<PathBuf> {
     candidates.push(PathBuf::from("/opt/cuda/bin/nvcc"));
     candidates.push(PathBuf::from("/usr/local/cuda/bin/nvcc"));
     candidates.into_iter().find(|path| path.is_file())
+}
+
+/// The major version of the toolkit `nvcc --version` names (`Cuda compilation tools, release
+/// 13.5, V13.5.79` -> 13).
+fn toolkit_major(nvcc: &Path) -> u32 {
+    let output = Command::new(nvcc)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_once("release ")
+        .and_then(|(_, rest)| rest.split(['.', ',']).next()?.trim().parse().ok())
+        .unwrap_or_else(|| {
+            panic!("{} --version names no release ('release X.Y'):\n{text}", nvcc.display())
+        })
 }
 
 /// The compute capabilities `nvcc --list-gpu-arch` reports (`compute_86` -> 86).

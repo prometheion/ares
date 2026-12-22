@@ -215,7 +215,7 @@ state: every response says `"store": false`.
 | `truncation` | `disabled` (default): too long is an error; `auto`: the oldest whole turns leave until it fits |
 | `stream_options` | `include_obfuscation: false` only |
 | `store`, `background` | `false` only |
-| `metadata`, `user`, `safety_identifier`, `service_tier`, `client_metadata`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options` | accepted, without effect |
+| `metadata`, `user`, `safety_identifier`, `service_tier`, `client_metadata`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options` | accepted, without effect; `metadata` within OpenAI's limits: at most 16 pairs, keys of at most 64 characters, string values of at most 512 |
 
 The usage has `input_tokens` (the whole prompt), `input_tokens_details.cached_tokens`,
 `output_tokens`, `output_tokens_details.reasoning_tokens` for a model that thinks,
@@ -498,7 +498,7 @@ the request started in the engine (its wait in line not counted). A client shows
 | --- | --- |
 | chat | a chunk with the role and no text (`delta: {"role": "assistant", "content": ""}`) |
 | completions | a chunk with `text: ""` |
-| Responses | a `response.in_progress` event |
+| Responses | a `response.in_progress` event, whose `response` has only its `id`, `object`, `created_at`, `status` and `model`: nothing of the request is said back once a step |
 
 The first comes when the request starts in the engine (`processed` is `cache`),
 one after every step that read rows of the prompt, and the last, with
@@ -518,7 +518,7 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 
 | Route | Fields and answer |
 | --- | --- |
-| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning" or "uploading", "bytes_done", "bytes_total"}`, the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
+| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning", "uploading", "warming up" or "measuring", "bytes_done", "bytes_total"}`, the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that; the phase only moves forward: a mixture fills its tiers of experts (`warming up`) and measures the price of a step after its upload, a dense model measures its price while it uploads, and a load that tries drafters measures them), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
 | `/lora-adapters` | `GET` answers `[{"id", "path", "scale"}, ...]` of the loaded model, without loading an unloaded one; `POST` takes an array of `{"id", "scale"}` entries and sets the global scales as llama.cpp does: every adapter not named is set to 0, an empty array turns every adapter off, and an entry without `scale` sets it to 0, answering `{"success": true}`; an unknown id or a malformed entry is a 400 and changes nothing. A request's own `lora` field overrides the global scales for that request. The global scales belong to the load: a reload or `idle-unload` starts them again at the `--lora` / `--lora-scaled` scales (or all 0 with `--lora-init-without-apply`). |
 | `/props` | `model`, `build_info` (what the binary is, as `ares --version` prints it), `loaded`, `context_length`, `default_generation_settings` (`params`, `n_ctx`), `chat_template`, `chat_template_caps` (tools, reasoning, effort, `enable_thinking`, thinks by default), `reasoning` (its tags), `modalities` (`vision` true when the model was loaded with `--mmproj`, or its preset names one; `audio` false), `drafters` (Ares' own: `active`, the drafters the model drafts with, and `left_out`, each with `name`, `why` and `named`, true where `--drafters` named it); a model that is not loaded is described from its file without a load |
 | `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters); at most 1,000,000 tokens and 16 MiB of pieces |

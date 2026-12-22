@@ -512,9 +512,16 @@ impl Planner {
             "the table has {} entries, {need} are needed",
             entries.len()
         );
+        // The row reads the swapped tile from its entry, so its pieces are cut by that entry's
+        // kind, as a window's rows are.
+        let mut kinds = Self::kinds(entries);
+        if let Some((tile, entry)) = swap {
+            assert!((tile as usize) < kinds.len(), "tile {tile} is past the row's cells");
+            kinds[tile as usize] = entry & CONVERTED_BIT != 0;
+        }
         self.sparse.push(Sparse {
             table,
-            kinds: Self::kinds(entries),
+            kinds,
             row,
             pos,
             ranges: ranges.to_vec(),
@@ -874,6 +881,20 @@ impl Builder {
             .expect("at most 16 vectors per item");
         let (swap_tile, swap_entry) = self.swap.map_or((0, 0), |(tile, entry)| (tile + 1, entry));
         for (slot, piece) in pieces.iter().enumerate() {
+            // An item reads the entries of one kind: the swapped tile in an item of the other
+            // would send the shader to a slot by a page's number, or to a page by a slot's.
+            if swap_tile != 0
+                && piece.ranges.iter().any(|r| {
+                    (r.start / ENTRY_CELLS..r.end.div_ceil(ENTRY_CELLS)).contains(&(swap_tile - 1))
+                })
+            {
+                assert_eq!(
+                    piece.converted,
+                    swap_entry & CONVERTED_BIT != 0,
+                    "the item of tile {} names an entry of the other kind",
+                    swap_tile - 1
+                );
+            }
             let ranges_off = self.plan.ranges.len() as u32;
             let mut before = 0;
             for r in &piece.ranges {
@@ -1239,6 +1260,45 @@ mod tests {
             .filter(|i| i.table == 0 && i.kv_head == 0 && i.row0 == 30)
             .collect();
         assert!(rows.len() > 1, "the row is cut into the budget's pieces");
+    }
+
+    /// The nodes of a draft tree from the point on where a tile leaves the newest cells read it
+    /// from the entry they are given, so their pieces are cut by that entry's kind. Until #469
+    /// they were cut by the table's: an item for exact entries that named a converted one, whose
+    /// page number the kernel took for a slot of the exact pool.
+    #[test]
+    fn a_row_of_a_tree_reads_a_tile_from_another_entry_in_an_item_of_its_kind() {
+        let geo = CacheGeometry { k: CacheFormat::Q5, v: CacheFormat::Q5, ..geometry() };
+        let cfg = PlanConfig::new(84, 16);
+        // Tile 0 exact, tiles 1 and 2 converted, tile 3 exact in the table and read converted
+        // (it leaves the newest cells inside the window), tiles 4 and 5 exact.
+        let mut entries: Vec<u32> = (0..6u32).map(|e| 100 + e).collect();
+        entries[1] |= CONVERTED_BIT;
+        entries[2] |= CONVERTED_BIT;
+        let swap = (3u32, 9 | CONVERTED_BIT);
+        // A path of the tree (its cells follow each other), and a branch.
+        let path: Vec<Range<u32>> = std::iter::once(0..645).collect();
+        for ranges in [path, vec![0..641, 643..645]] {
+            let mut planner = Planner::new(geo, cfg, 1);
+            planner.tree_row(0, &entries, 0, 644, &ranges, Some(swap));
+            let plan = planner.finish();
+            let mut cells = 0;
+            for item in plan.items.iter().filter(|i| i.kv_head == 0) {
+                assert_eq!((item.swap_tile, item.swap_entry), (swap.0 + 1, swap.1));
+                let list = &plan.ranges[item.ranges_off as usize..][..3 * item.n_ranges as usize];
+                for cell in list.chunks(3).flat_map(|r| r[0]..r[1]) {
+                    let tile = cell / ENTRY_CELLS;
+                    let entry = if tile == swap.0 { swap.1 } else { entries[tile as usize] };
+                    assert_eq!(
+                        item.flags & ITEM_CONVERTED != 0,
+                        entry & CONVERTED_BIT != 0,
+                        "cell {cell} of {ranges:?}"
+                    );
+                    cells += 1;
+                }
+            }
+            assert_eq!(cells, ranges.iter().map(|r| r.end - r.start).sum::<u32>());
+        }
     }
 
     #[test]

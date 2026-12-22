@@ -414,6 +414,8 @@ fn reasoning_is_the_effort_of_the_chat_body_and_text_its_response_format() {
 fn what_is_not_served_is_refused_by_its_name() {
     let item = |item: Value| json!({"model": "m", "input": [item]});
     let part = |part: Value| item(json!({"role": "user", "content": [part]}));
+    let many_pairs: serde_json::Map<String, Value> =
+        (0..17).map(|i| (format!("k{i}"), json!("v"))).collect();
     let cases: Vec<(Value, &str, &str)> = vec![
         // State.
         (with(json!({"store": true})), "store", "keeps no responses"),
@@ -470,6 +472,11 @@ fn what_is_not_served_is_refused_by_its_name() {
         (with(json!({"max_tool_calls": 3})), "max_tool_calls", "no tools of its own"),
         (with(json!({"prompt_cache_options": "24h"})), "prompt_cache_options", "an object"),
         (with(json!({"metadata": "x"})), "metadata", "an object"),
+        // OpenAI's limits on metadata, which every response says back (#400).
+        (with(json!({"metadata": many_pairs})), "metadata", "at most 16"),
+        (with(json!({"metadata": {("k".repeat(65)): "v"}})), "metadata", "at most 64"),
+        (with(json!({"metadata": {"run": "v".repeat(513)}})), "metadata", "more than 512"),
+        (with(json!({"metadata": {"run": 7}})), "metadata.run", "a string"),
         (with(json!({"user": 7})), "user", "a string"),
         // Members of other APIs, and the sampler's fields of the chat route.
         (with(json!({"messages": []})), "messages", "input"),
@@ -981,4 +988,56 @@ fn a_reply_sent_back_is_the_turn_the_chat_route_would_get_back() {
             {"role": "tool", "tool_call_id": "call_r_1", "content": "11 °C"},
         ])
     );
+}
+
+/// `truncation: "auto"`'s search, over `turns` turns of which the last `fitting` fit, started by
+/// keeping `guess`: the turns it drops, and the turns each of its counts kept.
+fn drop_search(turns: usize, fitting: usize, guess: usize) -> (Option<usize>, Vec<usize>) {
+    use super::{DropSearch, Next};
+    let (mut search, mut trying) = DropSearch::start(turns, guess);
+    let mut kept_read = Vec::new();
+    loop {
+        kept_read.push(turns - trying);
+        match search.tried(turns - trying <= fitting) {
+            Next::Try(next) => trying = next,
+            Next::Done(dropped) => return (dropped, kept_read),
+        }
+    }
+}
+
+/// `truncation: "auto"` finds the fewest turns to drop, and no count reads much more than the
+/// turns that fit: a conversation of a million short turns of which the last ten fit is counted
+/// a few dozen times, each over no more than twenty turns, even with no guess of what fits
+/// (#399). A conversation just past the context, as an agent's is at each turn, is settled in a
+/// few counts from the guess the whole prompt's count gives.
+#[test]
+fn truncation_finds_the_fewest_turns_and_reads_little_of_a_long_conversation() {
+    for (turns, fitting) in [(2usize, 1usize), (3, 1), (3, 2), (17, 5), (1_000_000, 10), (64, 63)] {
+        // No guess: the search starts from the last turn alone.
+        let (dropped, kept_read) = drop_search(turns, fitting, 1);
+        assert_eq!(dropped, Some(turns - fitting), "{turns} turns, {fitting} fit");
+        assert!(kept_read.len() <= 2 * (fitting.ilog2() as usize + 2), "{kept_read:?}");
+        assert!(kept_read.iter().all(|kept| *kept <= 2 * fitting), "{kept_read:?}");
+        // Any guess, right or wrong, finds the same answer.
+        for guess in [0, fitting / 2, fitting, fitting + 1, turns / 2, turns - 1, turns] {
+            let (dropped, _) = drop_search(turns, fitting, guess);
+            assert_eq!(dropped, Some(turns - fitting), "{turns} turns, {fitting} fit, {guess}");
+        }
+    }
+    // Five turns past the context of 200: a few counts from a near guess, where a search from
+    // the end takes more than three times as many.
+    let from_the_end = drop_search(200, 195, 1).1.len();
+    for guess in [194, 195, 196] {
+        let (dropped, kept_read) = drop_search(200, 195, guess);
+        assert_eq!(dropped, Some(5));
+        assert!(kept_read.len() <= 4 && 3 * kept_read.len() < from_the_end, "{kept_read:?}");
+    }
+    // The last turn alone does not fit: nothing is dropped, after one count from no guess, and
+    // whatever the guess.
+    let (mut search, trying) = super::DropSearch::start(1_000_000, 1);
+    assert_eq!(trying, 999_999);
+    assert_eq!(search.tried(false), super::Next::Done(None));
+    for guess in [2, 500_000, 999_999] {
+        assert_eq!(drop_search(1_000_000, 0, guess).0, None, "{guess}");
+    }
 }

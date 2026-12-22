@@ -1,0 +1,43 @@
+# Changelog
+
+One short line for each change, with its pull request. A pull request adds its line under
+Unreleased, in its section. A release moves the lines under its version, and that section is
+the release's notes.
+
+## Unreleased
+
+### Breaking changes
+
+### Features
+
+- Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
+- Qwen4-35B-A3B, dense Qwen4 and Muse Glimmer 1.5 30B text (#188, #263, #271, #431)
+- Every other GPU through Vulkan: dense models, mixtures, K and V in RAM, images (#121, #293, #317, #459)
+- CUDA on Blackwell (12.0), and on Turing (7.5) untested (#156, #295)
+- Experts in VRAM, RAM and on the SSD, placed by value per byte, one pool for several models (#303, #316)
+- K and V in RAM for long contexts on mixtures and dense Qwen4 (#201, #347)
+- Splits over several GPUs by tensor or by layers, measured at load (#274, #277, #372, #422)
+- Drafts from MTP blocks, DFlash2 and n-grams, verified as chains or trees (#222, #232, #283, #437)
+- A prompt cache in RAM and on the SSD that agent turns resume from (#97, #123, #352)
+- Tool calls and structured output held by grammars (#114, #326, #353)
+- Text and PDF documents in a prompt (#115, #226)
+- LoRA adapters in llama.cpp's GGUF format (#443)
+- Models and drafters by name, and `ares setup` (#151)
+- One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
+- A self-check for hardware reports (#118)
+- The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
+
+### Performance
+
+- Decode steps as CUDA graphs (#113, #348)
+- Faster expert, router and stream mixer kernels on CUDA (#110, #112, #268, #279)
+- Missed experts read in RAM by the card where the load measures it faster (#243)
+- QSA's sparse attention selection after Strata's (#298)
+- Conversations past the context cut after a few counts (#463)
+
+### Bug fixes
+
+### Other
+
+- Requests' parsing and work bounded against untrusted input (#416, #417, #418)
+- CI builds every kernel and shader on a machine that is not the author's (#3)

@@ -10,6 +10,18 @@ pub enum Error {
          (CUDA 13.0 or newer is needed)"
     )]
     MissingSymbol(&'static str),
+    /// The driver implements an older CUDA than this build needs ([`crate::DRIVER_NEEDED`]).
+    /// It says nothing of the GPUs: whether a newer driver runs them depends on their classes,
+    /// which this driver is not asked for.
+    #[error(
+        "the CUDA driver implements CUDA {}.{}, and this build needs {}.{} or newer{}",
+        .found.0,
+        .found.1,
+        .needed.0,
+        .needed.1,
+        driver_series(.needed.0)
+    )]
+    DriverTooOld { found: (u32, u32), needed: (u32, u32) },
     /// A driver call returned an error code.
     #[error("{call} failed: {name} ({code}): {description}")]
     Driver { call: &'static str, code: i32, name: String, description: String },
@@ -57,6 +69,15 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The NVIDIA driver series that first implements CUDA `major`, where it is known, for the
+/// message of [`Error::DriverTooOld`].
+fn driver_series(major: u32) -> &'static str {
+    match major {
+        13 => " (an NVIDIA driver of the 580 series or newer)",
+        _ => "",
+    }
+}
 
 /// An [`Error::Invalid`] about `what`.
 pub(crate) fn invalid(what: &'static str, detail: String) -> Error {

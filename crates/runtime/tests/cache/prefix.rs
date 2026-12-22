@@ -2067,6 +2067,45 @@ fn the_draft_trees_of_one_step_share_the_branch_slots_the_model_has() {
     e.rt.shutdown();
 }
 
+/// The rows of a draft tree carry the scales of their request's adapters as every other row
+/// does. The writer of a tree's rows left them out, and the engine stopped at the first tree of a
+/// model with an adapter: a step's record holds one scale per adapter and row.
+#[test]
+fn the_rows_of_a_draft_tree_carry_the_scales_of_the_adapters() {
+    let mut synthetic = SyntheticConfig::small(Split::Single, 1);
+    synthetic.context_length = 512;
+    repeating(&mut synthetic);
+    synthetic.mtp_accuracy = vec![1.0; 7];
+    let model = Arc::new(SyntheticModel::new(synthetic).unwrap().with_lora(&[1.0, 0.5]));
+    let cfg = RuntimeConfig { window_rows: 8, warm_up: false, ..config(512, 64) };
+    // The rows of draft trees that ran, and the first row with other scales than the request's.
+    let seen: Arc<Mutex<(u32, Option<String>)>> = Arc::default();
+    let watched = seen.clone();
+    let e = engine_with(&model, cfg, move |host| {
+        host.with_pool(512, PAGE).with_branch_trees().with_observer(move |view| {
+            let mut seen = watched.lock().unwrap();
+            for i in 0..view.segments() {
+                let segment = view.segment(i);
+                for row in segment.row0..segment.row0 + segment.n_rows {
+                    let scales = [0, 1].map(|adapter| view.lora_scale(row, adapter));
+                    if scales != [Some(1.0), Some(0.5)] {
+                        seen.1.get_or_insert(format!("row {row} of {segment:?}: {scales:?}"));
+                    }
+                    seen.0 += u32::from(view.tree(i));
+                }
+            }
+        })
+    });
+    e.rt.measure_drafts(Some((ares_runtime::DrafterKind::Mtp, 3)));
+    let prompt = Rng(31).prompt(40);
+    e.ask(&prompt, 24);
+    e.rt.measure_drafts(None);
+    let (tree_rows, wrong) = seen.lock().unwrap().clone();
+    assert!(tree_rows > 0, "no tree ran");
+    assert_eq!(wrong, None);
+    e.rt.shutdown();
+}
+
 /// A tree window whose model left a row without what it would have waited
 /// for: no child at or below the first inexact row is accepted, the window is
 /// counted as left, and the answer is the undrafted text.

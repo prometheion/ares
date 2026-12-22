@@ -6,15 +6,18 @@ driver's `libcuda.so.1` at run time: the CUDA toolkit is needed to build, not to
 
 ## GPUs
 
-CUDA runs only on the GPU classes Ares was tested on, and on Turing in a build that names it.
+CUDA runs only on the GPU classes Ares was tested on, on Turing, which a default build has too,
+and on the classes a build names. The [release binary](quickstart.md#the-release-binary) names the
+A100's class (8.0) too.
 
 | Class | Compute capability | Cards | CUDA |
 | --- | --- | --- | --- |
 | Ampere | 8.6 | RTX 30 | runs |
 | Ada | 8.9 | RTX 40 | runs |
 | Blackwell | 12.0 | RTX 50 | runs |
-| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | builds with `ARES_CUDA_ARCHS=75`, untested on a real card |
-| any other (8.0, 8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
+| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | built by default and in the release binary; not yet checked against the reference on such a card, not tuned |
+| Ampere (data centre) | 8.0 | A100, A30 | runs in the release binary and in a build that names 80, untested |
+| any other (8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
 
 A device of a refused class is skipped when it is opened, and the log says why. The load fails
 only when no device is left. Code for 8.6 does not run an 8.7 device. Every other GPU runs through
@@ -27,9 +30,9 @@ and 99 KiB of shared memory per block. It has paths of its own. These were run a
 reference on Ampere and Ada cards, but not on a Turing card, and none of them is tuned
 ([#26](https://github.com/prometheion/ares/issues/26)).
 
-Until someone runs the tests on one, a Turing card is safest on the Vulkan backend.
-[dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one. A default build
-has no code for 7.5 and sends a Turing card to Vulkan like any other class.
+Until someone runs the tests on one, a Turing card is safest on the Vulkan backend
+(`--backend vulkan`): a default build and the release binary have code for 7.5 and run a Turing
+card through CUDA. [dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one.
 
 </details>
 
@@ -39,9 +42,9 @@ has no code for 7.5 and sends a Turing card to Vulkan like any other class.
 
 | Value | Classes |
 | --- | --- |
-| (default) | the tested classes, `86,89,120` |
+| (default) | the tested classes and Turing, `75,86,89,120` |
 | `89` | one RTX 40 card |
-| `75,86,89,120` | the tested classes and Turing |
+| `75,80,86,89,120` | the release binary's classes |
 
 A class that is not tested can be named on purpose, and the build warns. A class below 7.5 is an
 error, and so is a class the installed `nvcc` does not list.
@@ -54,6 +57,7 @@ Without `--backend` ([options.md](options.md)) the server picks:
 | --- | --- |
 | The CUDA driver reports a device of a class this build runs | CUDA |
 | No CUDA driver, no CUDA device, or none of such a class | Vulkan |
+| A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version, the one needed and the classes a newer driver runs through CUDA (the old driver is not asked for its GPUs) |
 | A CUDA driver that is there but fails (cuInit, a library that does not match the kernel module, a library `ARES_LIBCUDA` names that does not load) | the load is refused with its error; `--backend vulkan` takes Vulkan on purpose |
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
 

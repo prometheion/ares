@@ -1209,10 +1209,19 @@ mod tests {
     }
 
     #[test]
-    fn the_build_is_named_by_version_commit_and_date() {
+    fn the_build_is_named_by_its_tag_or_commit_and_its_date() {
         let info = ares_server::BUILD_INFO;
-        let rest = info.strip_prefix(&format!("ares {} (", env!("CARGO_PKG_VERSION"))).unwrap();
-        let (commit, date) = rest.strip_suffix(')').unwrap().split_once(", ").unwrap();
+        let rest = info.strip_prefix("ares ").unwrap();
+        let (name, inside) = rest.split_once(" (").unwrap();
+        let inside = inside.strip_suffix(')').unwrap();
+        // A release names its tag and then the commit, any other build its commit alone.
+        let (commit, date) = match inside.split_once(", ") {
+            Some((commit, date)) => {
+                assert_eq!(name, format!("v{}", env!("CARGO_PKG_VERSION")), "{info}");
+                (commit, date)
+            }
+            None => (name, inside),
+        };
         assert!(!commit.is_empty() && !commit.contains(char::is_whitespace), "{info}");
         let parts: Vec<&str> = date.split('-').collect();
         assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [4, 2, 2], "{info}");

@@ -1,25 +1,34 @@
-//! Names the build: the commit the binary is built from and the day it is
-//! built on, for `ares --version`, the first line of the log and `/props`
-//! (`ares_server::BUILD_INFO`): `ares <version> (<commit>, <date>)`.
+//! Names the build, for `ares --version`, the first line of the log and `/props`
+//! (`ares_server::BUILD_INFO`): `ares v0.1.0 (3f2a1bc, 2026-12-21)` for a release, `ares
+//! 3f2a1bc (2026-12-21)` for any other commit (`build/describe.rs`).
+//!
+//! A release is a commit that carries the tag `v<version>` of the version in `Cargo.toml`; the
+//! release workflow (`.github/workflows/release.yml`) sets both. A tag of another name or
+//! version does not name the build.
 //!
 //! The commit is what `git rev-parse --short HEAD` says when the source is a
-//! checkout of its own repository. A tree without `.git` (a `git archive`
-//! snapshot, a copy made with rsync) names it in `ARES_BUILD_COMMIT`; without
-//! either the commit is `unknown`. A tree that lies inside some other
-//! repository is not taken for a checkout of that one.
+//! checkout of its own repository. A tree `git archive` wrote (GitHub's source
+//! archive of a release is one) names its commit and its release tag in
+//! `build/archive.txt`, which git fills in. Any other tree without `.git` (a copy
+//! made with rsync) names the commit in `ARES_BUILD_COMMIT`; without either the
+//! commit is `unknown`. A tree that lies inside some other repository is not
+//! taken for a checkout of that one.
 //!
 //! The day is the UTC date the build script ran, or the one of
 //! `SOURCE_DATE_EPOCH` (seconds since 1970) for a build that is to come out
-//! the same twice. The script runs again when the commit changes, not for
+//! the same twice. The script runs again when the commit or the tags change, not for
 //! every edit, so a build of changes not yet committed carries the day the
 //! commit was first built.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "build/describe.rs"]
+mod describe;
+
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/describe.rs");
     println!("cargo:rerun-if-env-changed=ARES_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
@@ -27,57 +36,33 @@ fn main() {
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // The workspace's root: crates/server/..
     let root = manifest.join("../..");
-    let commit = match checkout_commit(&root) {
-        Some(commit) => commit,
-        None => std::env::var("ARES_BUILD_COMMIT")
-            .ok()
-            .map(|commit| commit.trim().to_owned())
-            .filter(|commit| !commit.is_empty())
-            .unwrap_or_else(|| "unknown".to_owned()),
-    };
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
-    println!("cargo:rustc-env=ARES_BUILD_INFO=ares {version} ({commit}, {})", build_date());
-}
-
-/// The short commit of `root` when it is the top of a git checkout, and
-/// asks Cargo to run this script again when that checkout's HEAD moves.
-fn checkout_commit(root: &Path) -> Option<String> {
-    let top = git(root, &["rev-parse", "--show-toplevel"])?;
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    if !same(Path::new(&top), root) {
-        return None;
-    }
-    let commit = git(root, &["rev-parse", "--short", "HEAD"])?;
-    // HEAD names the branch, the branch's file or the packed refs the commit,
-    // and the log of HEAD changes with every commit, checkout and reset. A
-    // path that does not exist would make Cargo run the script every time.
-    let mut watched = vec!["HEAD".to_owned(), "logs/HEAD".to_owned(), "packed-refs".to_owned()];
-    if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
-        watched.push(branch);
-    }
-    for name in watched {
-        if let Some(path) = git(root, &["rev-parse", "--git-path", &name]) {
-            let path = root.join(path);
-            if path.exists() {
+    let (commit, tag) = match describe::checkout(&root, &version) {
+        Some(checkout) => {
+            for path in &checkout.watched {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
+            (checkout.commit, checkout.tag)
         }
-    }
-    Some(commit)
-}
-
-/// What `git` prints to `args` in `dir`, trimmed; `None` when it is not
-/// there, fails or prints nothing.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (!text.is_empty()).then_some(text)
+        None => {
+            println!("cargo:rerun-if-changed=build/archive.txt");
+            let archived = std::fs::read_to_string(manifest.join("build/archive.txt"))
+                .ok()
+                .and_then(|text| describe::archive(&text, &version));
+            match archived {
+                Some(archived) => (archived.commit, archived.tag),
+                None => {
+                    let named = std::env::var("ARES_BUILD_COMMIT")
+                        .ok()
+                        .map(|commit| commit.trim().to_owned())
+                        .filter(|commit| !commit.is_empty());
+                    (named.unwrap_or_else(|| "unknown".to_owned()), None)
+                }
+            }
+        }
+    };
+    let info = describe::build_info(tag.as_deref(), &commit, &build_date());
+    println!("cargo:rustc-env=ARES_BUILD_INFO={info}");
 }
 
 /// The day of the build, `YYYY-MM-DD` in UTC.

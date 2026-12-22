@@ -69,7 +69,10 @@ fn a_better_priority_takes_the_place_of_a_running_request_which_comes_back_the_s
     assert_eq!(urgent.finish, FinishReason::Length);
     let after = snapshot(&rt).counters;
     assert_eq!(after.requests_outranked - before.requests_outranked, 1, "{after:?}");
-    assert_eq!(rt.sequences().unwrap().len(), 1, "the long one is back, and only it");
+    // The urgent one's end reaches the test before the long one is seated again: the next
+    // turn of the conductor takes what it is asked first and seats the long one after.
+    let id = long.id;
+    wait_until("the long one is back, and only it", &rt, |s| s.len() == 1 && s[0].id == id);
 
     // The long one comes back and says what it says alone, and the request
     // of its own priority starts only after it.
