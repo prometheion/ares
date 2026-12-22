@@ -1,10 +1,38 @@
 # Quickstart
 
-From the source to a first answer. Ares serves GGUF models on one or a few GPUs under Linux, over
-the OpenAI and Anthropic APIs. NVIDIA cards of the tested classes run through CUDA, every other
-GPU through Vulkan ([hardware.md](hardware.md)).
+From the release binary or the source to a first answer. Ares serves GGUF models on one or a few
+GPUs under Linux, over the OpenAI and Anthropic APIs. NVIDIA cards of the tested classes run
+through CUDA, every other GPU through Vulkan ([hardware.md](hardware.md)).
 
-## What you need
+## The release binary
+
+One binary for Linux on x86_64, from the
+[latest release](https://github.com/prometheion/ares/releases/latest):
+
+```sh
+curl -LO https://github.com/prometheion/ares/releases/latest/download/ares-linux-x86_64.tar.gz
+curl -LO https://github.com/prometheion/ares/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf ares-linux-x86_64.tar.gz
+ares-linux-x86_64/ares --version
+```
+
+| Item | Needed for |
+| --- | --- |
+| Linux on x86_64 with glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and newer) | running |
+| For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, untested on a real card | NVIDIA cards |
+| Otherwise a Vulkan 1.2 driver, such as Mesa's RADV for AMD | every other GPU |
+
+The binary picks the backend when it loads a model: CUDA where the NVIDIA driver is there and new
+enough, Vulkan otherwise, and the log says which and why. An NVIDIA driver older than CUDA 13
+runs the card through Vulkan, with a warning ([hardware.md](hardware.md#cuda-or-vulkan)).
+
+The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` here, or
+`target/release/ares` for a build from the source.
+
+## Build from the source
+
+### What you need
 
 | Item | Needed for |
 | --- | --- |
@@ -35,7 +63,7 @@ sudo apt update && sudo apt remove glslc && sudo apt install shaderc
 
 </details>
 
-## Build
+### Build
 
 ```sh
 cargo build --release
@@ -49,14 +77,14 @@ a while.
 | `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card. A class that is not tested builds with a warning; a class below Turing (7.5), or one the installed `nvcc` does not list, is an error. | the tested classes and Turing, `75,86,89,120` |
 | `NVCC` | The CUDA compiler. | `$CUDA_PATH/bin/nvcc`, `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`, `/usr/local/cuda/bin/nvcc` |
 | `GLSLC` | The shader compiler. | `glslc` on `PATH`, `$VULKAN_SDK/bin/glslc`, `/usr/bin/glslc`, `/usr/local/bin/glslc` |
-| `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is no git checkout (a `git archive` snapshot, a copy without `.git`). | git's commit in a checkout, else `unknown` |
+| `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is neither a git checkout nor an archive git wrote (a copy without `.git`). An archive git wrote, such as a release's source archive on GitHub, names its commit and release itself. | git's commit in a checkout or an archive, else `unknown` |
 | `SOURCE_DATE_EPOCH` | The build date `ares --version` names, in seconds since 1970, for a build that comes out the same twice. | the day of the build |
 
 ## Set it up
 
 ```sh
-target/release/ares setup
-target/release/ares --models-preset ares.ini
+ares setup
+ares --models-preset ares.ini
 ```
 
 `ares setup` asks two questions and writes a preset file that serves the answer:
@@ -86,7 +114,7 @@ Hugging Face (6 to 51 GiB for the 27B, checked by sha256) and serves it. The nex
 in the models directory.
 
 ```sh
-target/release/ares --model qwen3.8-27b
+ares --model qwen3.8-27b
 ```
 
 [options.md](options.md#a-model-by-name) says what is fetched and how,
@@ -95,7 +123,7 @@ target/release/ares --model qwen3.8-27b
 A file of your own, with everything else left to the server:
 
 ```sh
-target/release/ares --model ~/models/Qwen3.8-27B-UD-Q4_K_S.gguf
+ares --model ~/models/Qwen3.8-27B-UD-Q4_K_S.gguf
 ```
 
 The server picks the devices, the split and the context from what the GPUs report, and the log
@@ -106,7 +134,7 @@ Flash-Next from a split file (name any part), with its MTP block (fetched), 40 G
 experts and the prompt cache, and the prompt cache on the SSD:
 
 ```sh
-target/release/ares --model ~/models/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf \
+ares --model ~/models/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf \
   --drafters mtp --ram 40G --cache ~/.cache/ares-prompts
 ```
 

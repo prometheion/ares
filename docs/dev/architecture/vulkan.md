@@ -6,7 +6,9 @@ held to the same references and tests as CUDA's. It is the backend for every GPU
 build does not run ([overview.md, "Scope"](overview.md#scope)).
 
 - The server takes Vulkan devices with `--backend vulkan`, or where the CUDA driver reports no
-  device of a class the build runs.
+  device of a class the build runs, and where the driver is older than the build needs
+  (`ares_cuda::DRIVER_NEEDED`: the toolkit's major version, 13 at least; a warning names both
+  versions).
 - A build without the CUDA toolkit builds `ares-cuda` without kernels (it refuses every CUDA
   device), so a machine without `nvcc` builds the server for Vulkan.
 - The shader compiler (`glslc`) is needed to build, not to run; `build.rs` compiles every

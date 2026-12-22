@@ -1,0 +1,265 @@
+# Makes a release: one server binary for Linux x86_64, the tag v<version> on main, and the
+# GitHub release, marked as the latest, with the binary, its checksums and the notes from
+# CHANGELOG.md.
+#
+# Started by hand (Actions, release, Run workflow) on main, with the version X.Y.Z. The build
+# job writes the release commit in its own clone (Unreleased of CHANGELOG.md under the version,
+# the version in Cargo.toml and Cargo.lock) and tags it, runs the host tests on it, builds the
+# binary from it and checks the binary. Only then does the publish job push the commit and the
+# tag to main in one atomic push and publish the release. A failure before that publishes
+# nothing. With dry_run every step but the publish job runs, on any branch, and the files stay
+# as the run's artifact.
+#
+# The publish job pushes to main with the workflow's token: a rule on main must let GitHub
+# Actions push. docs/dev/releases.md says how a release is made and what to do when one fails.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version, X.Y.Z (the tag is vX.Y.Z)
+        required: true
+        type: string
+      dry_run:
+        description: Build and check everything, publish nothing
+        required: false
+        type: boolean
+        default: false
+
+# The build job reads; only the publish job writes.
+permissions:
+  contents: read
+
+# One release at a time: a second waits instead of racing the first to main.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The input goes into the scripts only through this variable, and is checked first.
+  VERSION: ${{ inputs.version }}
+  # The machine code of the binary: Turing, Ampere (A100 and RTX 30), Ada and Blackwell. No
+  # PTX: ares-cuda refuses every class it has no machine code for, and those run on Vulkan.
+  RELEASE_CUDA_ARCHS: 75,80,86,89,120
+  # The oldest glibc the binary runs on: RHEL 8 and its rebuilds, Debian 10, Ubuntu 20.04.
+  RELEASE_GLIBC: "2.28"
+  # The linker that builds against that glibc, pinned (ziglang.org's index gives the sum).
+  ZIG_VERSION: 0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+  CARGO_ZIGBUILD_VERSION: 0.25.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    outputs:
+      commit: ${{ steps.commit.outputs.sha }}
+    container:
+      # The image of build.yml: CUDA 13, pinned by digest, from Google's mirror of Docker Hub.
+      image: mirror.gcr.io/nvidia/cuda@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266
+      # Docker's default seccomp profile refuses io_uring, which ares-io's tests open.
+      options: --security-opt seccomp=unconfined
+    steps:
+      - name: From main
+        if: ${{ !inputs.dry_run && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::A release is made from main; this run is on ${GITHUB_REF}. Run it on main, or with dry_run."
+          exit 1
+
+      - name: System packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential curl ca-certificates git pkg-config python3 xz-utils
+
+      # The whole history: the tags, to refuse a version that has one.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: The version
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The version '$VERSION' is not X.Y.Z (for example 0.1.0, without the v)."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::The tag v$VERSION exists already: a version is released once."
+            exit 1
+          fi
+          python3 tools/release.py check
+
+      - name: Shader compiler
+        run: |
+          curl -sS -o /etc/apt/trusted.gpg.d/lunarg.asc https://packages.lunarg.com/lunarg-signing-key-pub.asc
+          curl -sS -o /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y shaderc
+          glslc --version
+
+      # rust-toolchain.toml picks the version.
+      - name: Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # Unreleased goes under the version (tools/release.py fails with the reason where it
+      # cannot: no line, an older version), and Cargo.toml and Cargo.lock take the version.
+      # Nothing else may change.
+      - name: The release commit
+        id: commit
+        run: |
+          python3 tools/release.py prepare "$VERSION" "$(date -u +%Y-%m-%d)"
+          cargo update --workspace
+          for file in $(git diff --name-only); do
+            case "$file" in
+              CHANGELOG.md | Cargo.toml | Cargo.lock) ;;
+              *)
+                echo "::error::The release changes $file, not only CHANGELOG.md, Cargo.toml and Cargo.lock."
+                exit 1
+                ;;
+            esac
+          done
+          others=$(git diff -U0 Cargo.lock | grep '^[-+]' | grep -v '^[-+][-+]' | grep -v '^[-+]version = ' || true)
+          if [ -n "$others" ]; then
+            echo "::error::Cargo.lock changes more than the workspace's version:"
+            echo "$others"
+            exit 1
+          fi
+          git diff --stat
+          bot=(-c "user.name=github-actions[bot]" -c "user.email=41898282+github-actions[bot]@users.noreply.github.com")
+          git "${bot[@]}" commit -q -a -m "Release $VERSION" \
+            -m "CHANGELOG.md's Unreleased under $VERSION, and the version in Cargo.toml and Cargo.lock. Made by the release workflow, run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          git "${bot[@]}" tag -a "v$VERSION" -m "Ares $VERSION"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --stat
+
+      # On the release commit, with its tag: the tests see the name a release has. The kernels
+      # are the tested classes, as in build.yml; the host tests open no GPU.
+      - name: Host tests
+        run: cargo test --workspace --locked
+
+      - name: Free the test build
+        run: |
+          rm -rf target/debug
+          df -h .
+
+      - name: Zig and cargo-zigbuild
+        run: |
+          curl -sSfL -o /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          rm /tmp/zig.tar.xz
+          echo /opt/zig >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+
+      # Linked by zig against the glibc of RELEASE_GLIBC, so it runs on distributions older
+      # than this image's. The CUDA kernels and the shaders are built as everywhere.
+      - name: Build
+        run: |
+          ARES_CUDA_ARCHS="$RELEASE_CUDA_ARCHS" cargo zigbuild --release --locked \
+            -p ares-server --bin ares --target "x86_64-unknown-linux-gnu.$RELEASE_GLIBC"
+
+      - name: Check the binary
+        run: |
+          bin=target/x86_64-unknown-linux-gnu/release/ares
+          ls -l "$bin"
+          readelf -d "$bin" | grep NEEDED
+          highest=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -1)
+          echo "The newest glibc symbol it needs: $highest"
+          if [ "$(printf '%s\n' "$highest" "GLIBC_$RELEASE_GLIBC" | sort -V | tail -1)" != "GLIBC_$RELEASE_GLIBC" ]; then
+            echo "::error::The binary needs $highest, newer than glibc $RELEASE_GLIBC."
+            exit 1
+          fi
+          said=$("$bin" --version)
+          echo "$said"
+          want="ares v$VERSION ($(git rev-parse --short HEAD), "
+          if [[ "$said" != "$want"* ]]; then
+            echo "::error::'ares --version' says '$said', not '$want...'."
+            exit 1
+          fi
+          # Without a CUDA driver or a Vulkan loader here, the binary starts and says so.
+          "$bin" --list-devices
+
+      - name: Package
+        run: |
+          mkdir -p dist/ares-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/ares LICENSE THIRD-PARTY-NOTICES dist/ares-linux-x86_64/
+          stamp=$(git log -1 --format=%ct)
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$stamp" \
+            -czf dist/ares-linux-x86_64.tar.gz ares-linux-x86_64
+          rm -r dist/ares-linux-x86_64
+          (cd dist && sha256sum ares-linux-x86_64.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          python3 tools/release.py notes "$VERSION" > dist/notes.md
+          cat dist/notes.md
+          # The release commit and its tag, for the publish job: the commit before it is
+          # the one this run started from, which that job checks out.
+          git bundle create dist/release.bundle "refs/tags/v$VERSION" "^$GITHUB_SHA"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ inputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ inputs.version }}
+          path: dist
+
+      # Fast-forward only: when main moved since the run started, the push is refused and
+      # nothing is published (run the workflow again; hold merges to main while it runs). Run
+      # again for a failed publish job alone, it finds its tag pushed and goes on with the
+      # release.
+      - name: Push the release commit and its tag
+        env:
+          BUILT: ${{ needs.build.outputs.commit }}
+        run: |
+          git bundle verify dist/release.bundle
+          git fetch dist/release.bundle "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          sha=$(git rev-parse "v$VERSION^{commit}")
+          if [ "$sha" != "$BUILT" ] || [ "$(git rev-parse "$sha^")" != "$GITHUB_SHA" ]; then
+            echo "::error::The bundle's tag points to $sha, not to the commit built ($BUILT) on $GITHUB_SHA."
+            exit 1
+          fi
+          # The commit a tag of the name on origin points to: its peeled line comes last.
+          pushed=$(git ls-remote --tags origin | awk -v tag="refs/tags/v$VERSION" \
+            '$2 == tag || $2 == tag "^{}" { commit = $1 } END { print commit }')
+          if [ -z "$pushed" ]; then
+            git push --atomic origin "$sha:refs/heads/main" "refs/tags/v$VERSION"
+          elif [ "$pushed" = "$sha" ]; then
+            echo "The tag v$VERSION is on origin already, at $sha."
+          else
+            echo "::error::The tag v$VERSION is on origin already, at $pushed, not $sha."
+            exit 1
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "v$VERSION" --verify-tag --latest --title "Ares $VERSION" \
+            --notes-file dist/notes.md dist/ares-linux-x86_64.tar.gz dist/SHA256SUMS
