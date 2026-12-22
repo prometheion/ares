@@ -474,7 +474,7 @@ impl Device {
     ///
     /// The device gets its copy queue where it lists one, and the queue takes one empty
     /// submission before the device is handed out. A queue that fails it, or does not answer in
-    /// [`COPY_QUEUE_CHECK`], is given up: the device is opened again without it, as main opens
+    /// 5 seconds, is given up: the device is opened again without it, as main opens
     /// it, and [`Device::copy_queue_failure`] says why (a driver that lists a queue it cannot
     /// run must not keep the whole device from serving). `ARES_TEST_VULKAN_COPIES=none` opens
     /// it without the queue at once.
