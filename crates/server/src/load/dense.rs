@@ -808,11 +808,22 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         Ok((split, why))
     }
 
-    /// The device of `devices` the model goes on alone: the first, in the order
-    /// given, that holds it; the first one if none does, so that its ledger
-    /// says what is missing.
+    /// The device of `devices` the model goes on alone: the first, in the order given, that
+    /// holds it with the image tower beside it. If none does (`--split single`), the first that
+    /// holds it without the tower: beside the tower it may still have room for a shorter context.
+    /// Else the first one, so that its ledger says what is missing.
     fn single_device(&self, devices: &[DeviceFacts]) -> Result<usize, LoadError> {
-        Ok(self.alone(devices)?.unwrap_or(0))
+        if let Some(at) = self.alone(devices)? {
+            return Ok(at);
+        }
+        if self.tower.is_some() {
+            for (i, device) in devices.iter().enumerate() {
+                if self.holds(std::slice::from_ref(device), &Spread::Single)? {
+                    return Ok(i);
+                }
+            }
+        }
+        Ok(0)
     }
 
     /// How `split` spreads the model over `devices`: the shares of the weights
@@ -2027,6 +2038,17 @@ mod tests {
         let devices = on([model + tower, just], tower);
         assert_eq!(split(&with_tower, &devices), SplitKind::Single);
         assert_eq!(with_tower.single_device(&devices).unwrap(), 0);
+
+        // `--split single` where no device holds both: the one that holds the model, which has
+        // room for a shorter context beside the tower, not the first, which holds nothing.
+        let nearly = model + tower - 1;
+        let devices = on([model / 2, nearly], tower);
+        assert_eq!(with_tower.alone(&devices).unwrap(), None);
+        assert_eq!(with_tower.single_device(&devices).unwrap(), 1);
+        let beside = DeviceFacts { room: nearly - tower, ..devices[1].clone() };
+        assert!(with_tower.pages_that_fit(&[beside], &[f]) > 0);
+        // No device holds even the model: the first.
+        assert_eq!(with_tower.single_device(&on([model / 2, model / 2], tower)).unwrap(), 0);
 
         // No projector: the first that holds the model. A tower in the RAM home holds back its
         // slots and scratch on its device, and the plan is told of no tower in VRAM.
