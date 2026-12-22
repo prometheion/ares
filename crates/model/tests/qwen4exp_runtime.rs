@@ -1567,7 +1567,7 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
 #[test]
 fn prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
-    prompts_on_the_many_row_kernels(&[device.clone()], Placement::One);
+    prompts_on_the_many_row_kernels(std::slice::from_ref(device), Placement::One);
 }
 
 /// [`prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan`] on the Vulkan
