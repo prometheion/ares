@@ -52,33 +52,50 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 ## 3. After the first release
 
-- **The mixture pipeline as a whole** (#451), the first large work after the release: large gains from the system around the kernels, new approaches included, even where they rewrite much of it.
-  - First one profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
-  - Then how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out, as one design. Ideas are tested against recorded agent runs before they are built.
-  - Cheap changes with a clear gain are built at once.
-- **Bugs at the edges:**
-  - drafting and determinism: #356, #82;
-  - the prompt cache: #29, #364, and #483: a long conversation kept in RAM takes the experts' room, so a resumed prompt of 1M tokens is slower than a cold one;
+Four pieces. The first decides what all speed work after it is about; bugs and features run beside them the whole time.
+
+### 1. The profile (#451)
+
+One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
+
+**It sorts every open speed issue.** Each gets a number for what it would bring to a whole agent run, and is then built, joined with others into one design, or closed because it is not worth it. None of these is built before that:
+- mixtures and two cards: #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
+- the SSD: #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
+- steps: #354, #341;
+- drafting: #247, #22, #456, #57, #205, #358, #359;
+- dense Qwen4: #355, #365;
+- CPU and GPU classes: #26, #209, #340, #435, #444;
+- LoRA: #45; Vulkan: #367, and attention for wide windows (#42);
+- the experiments #43, #94, #445 where the profile speaks for them.
+
+### 2. What it finds
+
+- Cheap changes with a clear gain are built at once.
+- **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. New approaches are welcome even where they rewrite much of it. Ideas are tested against recorded agent runs before they are built.
+
+### 3. The pipelines made general
+
+In the same rewrite, so that a new model is a description and a few parts:
+- the server asks one table of architectures instead of comparing names;
+- the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
+- the mixture pipeline takes other kinds of layers, experts and routers;
+- tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
+- one set of tests that every model of a pipeline runs.
+
+### 4. New models
+
+First #320 DeepSeek-V4.1-Flash, then #411 Mistral 5 Nano.
+
+### Beside them: bugs and features
+
+These do not wait for the profile.
+- **Bugs:**
+  - the prompt cache: #29, #364, and #483, a long conversation kept in RAM that takes the experts' room;
+  - drafting and determinism: #356, #82, and what is left of #363;
   - server bounds: #398, #401, #402;
-  - tests that fail for their own reasons: #487, #488;
-  - inputs: #407, #249 and #471 (NVFP4 files with a scale for each matrix).
-- **Features:** #360, #27, #209, #282, #328, #310, #312.
-- **Speed:**
-  - mixtures and two cards: #196, #338, #339, #342, #366, #414, #415, #425, #172, #211;
-  - #210: K and V streamed from the SSD beyond RAM, and what is left of cutting the drive's writes;
-  - steps: #354, #341;
-  - DFlash: #247 with experts in RAM, #22 on a split by layers;
-  - drafting: #456, #57, #205, #359, #358;
-  - LoRA: #45;
-  - dense Qwen4: #355, #365;
-  - CPU and GPU classes: #26 (Turing runs; its speed), #340, #435, #444;
-  - Vulkan: #367, and attention for wide windows (#42; 2 to 6.5 times CUDA's time).
-- **New models made simple**, before the next one is added:
-  - the server asks one table of architectures instead of comparing names;
-  - the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
-  - tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
-  - one set of tests that every dense model runs.
-- **New models:** first #320 DeepSeek-V4.1-Flash, then #411 Mistral 5 Nano. They come after the mixture pipeline is made general, so that they are descriptions and parts of it and not pipelines of their own. For #411 it learns layers with experts, dense or without a feed-forward, and other kinds of experts and routers.
+  - inputs: #407, #249 and #471 (NVFP4 files with a scale for each matrix);
+  - tests that fail for their own reasons: #487, #488.
+- **Features:** #360, #27, #282, #328, #310, #312.
 
 ## Tests
 
@@ -87,9 +104,3 @@ Hardware checks run between the steps above, not as a step of their own. Before 
 ## When Qwen4 is complete
 
 When Qwen4-Flash and Qwen4-27B are released and run, **Qwen3.8-Flash-Next and Qwen3.8-27B leave the supported models**. Ares keeps nothing for compatibility. Dropping the 27B may retire the `qwen35` architecture altogether.
-
-## Later
-
-- #445 an experiment: an output-only vocabulary allow-list.
-- #43 an experiment: reusing K and V after an earlier part of a conversation changed.
-- #94 an experiment: stand-in experts as an opt-in rule.
