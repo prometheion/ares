@@ -765,7 +765,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             .unwrap_or(0);
         // A pass's loan holds the two halves of the stream of the experts the device lacks
         // (`runtime/stream.rs`), as the store's plan sizes them, where a pass of more than the
-        // own rows fits beside them; where none would, passes do not stream.
+        // own rows fits beside them; where none would, passes do not stream. The passes are
+        // planned without them (their rows, their micro-batches' width and the loan kept for
+        // them): the stream takes no rows from a pass, and a pass whose loan has no room for
+        // the halves beside its rows routes its experts (with the halves planned in, the lent
+        // micro-batches of #409 no longer fitted beside a pass of the most rows).
         let stream_half =
             |d: usize| store.stream_plan(d).map_or(0, |(slots, stride)| u64::from(slots) * stride);
         build.pass_sizes = (0..n)
@@ -781,6 +785,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 *sizes = sizes.without_stream();
             }
         }
+        let planned: Vec<PassSizes> = build.pass_sizes.iter().map(|s| s.without_stream()).collect();
         // The scratch of a step wider than the own rows, as each device's slots lend it: what
         // the loan of a pass keeps at the end of each piece when its micro-batches are wider
         // than the own rows (#409), and what is left of each piece for the rows of the pass.
@@ -802,7 +807,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         let mut pass_rows = match self.reads_layer_by_layer() {
             true => pass::pass_span(own, self.opts.pass_rows, |rows| {
-                pass::pass_fits(&build.pass_sizes, &build.lendable, own, own, rows, far_slots)
+                pass::pass_fits(&planned, &build.lendable, own, own, rows, far_slots)
             }),
             false => 0,
         };
@@ -818,7 +823,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 let fits_span = |span: u32| {
                     let width = pass::micro_width(own, rows, span);
                     let pieces = if width > own { &free } else { &build.lendable };
-                    pass::pass_fits(&build.pass_sizes, pieces, width, own, span, far_slots)
+                    pass::pass_fits(&planned, pieces, width, own, span, far_slots)
                 };
                 pass::pass_span(own, self.opts.pass_rows, fits_span)
             };
@@ -848,7 +853,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             let pass = match build.pass_rows {
                 0 => Vec::new(),
                 rows => pass::pass_held(
-                    &build.pass_sizes[d],
+                    &planned[d],
                     &free[d],
                     pass::micro_width(own, micro, rows),
                     own,

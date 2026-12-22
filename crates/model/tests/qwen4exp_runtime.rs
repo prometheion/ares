@@ -1833,9 +1833,10 @@ fn a_pass_in_lent_micro_batches_is_handed_over_as_the_costs_and_the_options_say(
 
 /// A prompt read layer by layer measures what the layers of each part take (`hand_over.rs`), per
 /// row, without a wait for experts, and what its layers waited for their experts in a pass read
-/// whole: the numbers the choice of the hand-over from one part to the next rests on. Nothing is
-/// measured before a pass, and a tensor split (both devices on every layer, which hands nothing
-/// over) measures nothing.
+/// whole: the numbers the choice of the hand-over from one part to the next rests on, and the
+/// choice of a pass's stream (`runtime/stream.rs`). Nothing is measured before a pass; a tensor
+/// split (both devices on every layer, which hands nothing over) measures its layers too, for
+/// the stream, and no group's wait.
 #[test]
 fn a_pass_measures_what_the_layers_of_each_part_take() {
     if !enabled() {
@@ -1870,7 +1871,7 @@ fn a_pass_measures_what_the_layers_of_each_part_take() {
             let StageReport { own, whole_wait: wait, group_wait: group } = report;
             match placement {
                 Placement::Shared => {
-                    assert_eq!((*own, *wait), (None, None), "part {part} hands nothing over");
+                    assert!(own.is_some_and(|ns| ns > 0.0), "{placement:?}: part {part}: {own:?}");
                     assert_eq!(*group, None, "part {part} hands nothing over");
                 }
                 _ => {

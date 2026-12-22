@@ -393,8 +393,9 @@ every other request waiting for seconds.
   its experts ahead of their routers: ..."), the pass streams: its loan holds two halves of a
   whole layer's experts beside its rows (`PassLayout::stream`, sized in the store's plan beside
   transit, `StoreConfig::stream_slots`; the loan takes slots of every layer, so VRAM lacks more of
-  a layer while a pass runs than at the load, and the choice counts that share), and at the start
-  of each layer the experts of the next layer that
+  a layer while a pass runs than at the load, and the choice counts that share; the passes are
+  planned without the halves, and one whose loan has no room for them beside its rows routes),
+  and at the start of each layer the experts of the next layer that
   VRAM lacks and RAM holds go up into one half, the hottest first, while the layer computes from
   the other. The device orders it, not the host: the uploads into a half wait for an event behind
   the last rounds that read it, and a layer's first round waits for the event behind its uploads
