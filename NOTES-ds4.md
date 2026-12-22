@@ -153,3 +153,15 @@ claves en `/tmp/ds4-mapping-report.md`.
   claves `ple.*`/`engram.*` (probado en `deepseek41.rs`).
 - Descarga reanudada por el usuario (PID 3101260) sigue con el shard 5
   (~52 GB de 110.6 GB al escribir esto). No se tocó.
+
+
+## Validación adicional (2026-12-22 21:55)
+
+- Slice real de 2 capas [20,21] (6.79 GiB) + oráculo Maya:
+  - `ds4_run --model slice --ids 1..8 --generate 2` dio `72225,47166`.
+  - El wrapper CPU de Maya sobre el mismo slice dio `[72225, 47166]`.
+  Esto valida el sharing K/V+indexer+candidato entre capa fuente (20) y
+  no-fuente (21), la cabeza de salida y el greedy; y el ajuste de
+  `candidate_source_layer=0` en slices renumerados.
+- `ds4_run` (example) sirve para el gate 1: acepta `--ids`, `--text` o `--chat`,
+  `--generate`, `--threads`, `--logits`.

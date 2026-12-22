@@ -402,7 +402,7 @@ impl Config {
             n_head: keys.uint("attention.indexer.head_count")?,
             key_dim: indexer_key_dim,
             top_k: keys.uint("attention.indexer.top_k")?,
-            candidate_source_layer: keys.uint("attention.indexer.candidate_source_layer")?,
+            candidate_source_layer: keys.uint0("attention.indexer.candidate_source_layer")?,
             candidate_top_k_blocks: keys.uint("attention.indexer.candidate_top_k_blocks")?,
             candidate_block_size: keys.uint("attention.indexer.candidate_block_size")?,
             source_layers: keys
