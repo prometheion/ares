@@ -38,6 +38,13 @@
 //! upload times of its cost model are the host's, from one poll to the next: on one load they
 //! ranged from 0 to 5 ms for an expert the link brings in about 45 us, and a choice on them was
 //! close to random.
+//!
+//! What the link carries of a layer counts every expert VRAM lacks: those the stream brings and
+//! those transit brings after the record (in no tier, beyond the half). Both go up on the
+//! store's one upload stream, in order: a layer's own transit uploads queue behind what is left
+//! of the next layer's stream when its record arrives. A layer whose link takes no longer than
+//! its compute has its stream done by then or soon after; the same transit uploads of a pass
+//! that routes queue behind that layer's own misses from RAM instead.
 
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::StreamHalf;
@@ -60,7 +67,8 @@ pub(super) struct StreamChoice {
 /// The choice for a pass of `rows` rows whose part lacks `lacking` experts a layer in VRAM (of
 /// them a half takes `slots`), the link bringing one in `upload` seconds and a layer taking
 /// `per_row` nanoseconds a row of the pass, each `None` before it was measured: it streams
-/// where the link brings what a half takes in no more time than a layer computes.
+/// where the link brings every expert a layer lacks in no more time than a layer computes,
+/// those a half takes and those beyond it, which transit brings over the same link behind them.
 pub(super) fn choose(
     rows: u32,
     lacking: f64,
@@ -83,14 +91,15 @@ pub(super) fn choose(
     if streamed < 1.0 {
         return StreamChoice { streams: false, why: "VRAM lacks no expert".to_owned() };
     }
-    let link = streamed * upload;
+    let link = lacking * upload;
     let compute = f64::from(rows) * per_row * 1e-9;
     let streams = link <= compute;
     StreamChoice {
         streams,
         why: format!(
-            "{}: the {streamed:.0} experts a layer VRAM lacks take the link {:.1} ms ({:.0} us \
-             an expert), a layer of its rows computes {:.1} ms ({per_row:.0} ns a row)",
+            "{}: the {lacking:.0} experts a layer VRAM lacks ({streamed:.0} of them streamed) \
+             take the link {:.1} ms ({:.0} us an expert), a layer of its rows computes {:.1} ms \
+             ({per_row:.0} ns a row)",
             if streams {
                 "streams its experts ahead of their routers"
             } else {
@@ -276,8 +285,8 @@ impl<B: MixtureGpu> PassStream<B> {
 mod tests {
     use super::*;
 
-    /// A pass streams where the link brings a half's experts in no more time than a layer of
-    /// its rows computes, and routes them before both are measured or where the link is
+    /// A pass streams where the link brings every expert a layer lacks in no more time than a
+    /// layer of its rows computes, and routes them before both are measured or where the link is
     /// slower.
     #[test]
     fn a_pass_streams_where_the_link_keeps_up_with_a_layer() {
@@ -287,8 +296,10 @@ mod tests {
         let per_row = Some(8000.0);
         assert!(choose(4096, 160.0, 200, link, per_row).streams);
         assert!(!choose(1024, 160.0, 200, link, per_row).streams);
-        // A half of 100 slots streams 100 of them: 8 ms, under the 8.2 ms of 1024 rows.
-        assert!(choose(1024, 160.0, 100, link, per_row).streams);
+        // A half of 100 slots streams 100 of them in 8 ms, under the 8.2 ms of 1024 rows; the
+        // other 60 go up through transit over the same link behind them: 12.8 ms.
+        assert!(!choose(1024, 160.0, 100, link, per_row).streams);
+        assert!(choose(2048, 160.0, 100, link, per_row).streams);
         for (upload, per_row) in [(None, per_row), (link, None), (None, None)] {
             let choice = choose(4096, 160.0, 200, upload, per_row);
             assert!(!choice.streams && choice.why.contains("not measured"), "{choice:?}");
