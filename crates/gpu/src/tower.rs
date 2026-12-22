@@ -1,4 +1,5 @@
-//! The image tower's kernels (the `qwen3vl_merger` projector): what its pass needs besides the
+//! The image tower's kernels (the `qwen3vl_merger` and `muse-glimmer-1.5` projectors): what
+//! their passes need besides the
 //! matrix products, with `ares_cuda::TowerKernels`'s methods (read `ares_cuda::tower` for what
 //! they compute). Both backends have them: `ares-vulkan`'s `TowerKernels` has the same entry
 //! points with the same arguments and the same semantics (its module says where the numbers
@@ -13,10 +14,11 @@ use crate::{DevicePtr, Gpu, HeadShape, PositionGrid, Result};
 /// Every launch is `unsafe` with the contract of the `ares-cuda` method of its name.
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
-    /// Loads the kernels on a device, given the weight kernels of the same device (which the
-    /// kernel of the attention is chosen by on Vulkan). A device that cannot run the tower is
+    /// Loads the kernels on a device for a tower whose heads have `head_dim` values, given the
+    /// weight kernels of the same device (on Vulkan the kernel of the attention is chosen by
+    /// them and by a check at load on the head size). A device that cannot run the tower is
     /// refused here, with the reason.
-    fn load(device: &B::Device, kernels: &B::Kernels) -> Result<Self>;
+    fn load(device: &B::Device, kernels: &B::Kernels, head_dim: u32) -> Result<Self>;
 
     /// Whether [`TowerKernels::attention`] has a kernel for heads of `head_dim` values.
     fn has_attention(head_dim: u32) -> bool;
@@ -105,5 +107,73 @@ pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         out: DevicePtr,
         shape: HeadShape,
         scale: f32,
+    ) -> Result<()>;
+
+    unsafe fn attention_window(
+        &self,
+        stream: &B::Stream,
+        heads: DevicePtr,
+        out: DevicePtr,
+        shape: HeadShape,
+        first: u32,
+        count: u32,
+        scale: f32,
+    ) -> Result<()>;
+
+    unsafe fn norm_f32(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        n: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()>;
+
+    unsafe fn gelu_erf_f16(
+        &self,
+        stream: &B::Stream,
+        y: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()>;
+
+    unsafe fn positions_at(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        table: DevicePtr,
+        pos: DevicePtr,
+        n: u32,
+        side: u32,
+        pw: u32,
+        ph: u32,
+    ) -> Result<()>;
+
+    unsafe fn rotate_planes(
+        &self,
+        stream: &B::Stream,
+        planes: DevicePtr,
+        bias: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+    ) -> Result<()>;
+
+    unsafe fn gather(
+        &self,
+        stream: &B::Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        index: DevicePtr,
+        n_rows: u32,
+        width: u32,
     ) -> Result<()>;
 }

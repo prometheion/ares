@@ -24,7 +24,7 @@ use crate::blocks::rows::{self, HostTable};
 use crate::blocks::step::{self, DrafterIds, Drafters, StepInputs};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::{self, step::Settle};
-use crate::qwen3vl::TowerAt;
+use crate::vision::TowerAt;
 use ares_gpu::Cuda;
 
 /// A part behind the runtime's interface.

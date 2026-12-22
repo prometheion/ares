@@ -1,0 +1,159 @@
+#version 450
+#include "mmvq_common.glsl"
+#include "weight_value.glsl"
+
+// The selector and the walk of the DFlash drafter, CUDA's `ares_dflash_select`
+// (crates/cuda/kernels/dflash.cu:313-409): grid (sequences), 256 invocations.
+// For sequence q and draft position j, the candidates are the `top_k` head columns
+// of the position (tokens through `head_tokens` when it is not null), the
+// predecessor tokens are `newest` at j = 0 and the candidates of the position before
+// afterwards, and the score of candidate c after predecessor p is
+// vals[c] + sum over e < rank of succ(token c)[e] * (pred(token p)[e] * gate[e]),
+// the tables rows of `rank` values in type `ty`, `row_bytes` apart. The rank is
+// walked in chunks of 64 to keep the shared rows inside 8 KiB: each invocation owns
+// one (p, c) pair and adds its dot in the order e = 0, 1, ... across chunks, so the
+// sums are CUDA's. The scores go to `lattice` (per position the k token ids as
+// floats, then k * k scores; at j = 0 every row is row 0); invocation 0 picks the
+// best column of row `picked` (first of equal ones), sums exp(row[c] - row[best]) in
+// order and records the draft and its share when j < wanted. `picked` starts at 0.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UIntRef { uint v[]; };
+
+layout(push_constant, std430) uniform Push {
+    uint64_t cols;
+    uint64_t vals;
+    uint64_t gate;
+    uint64_t head_tokens;
+    uint64_t successor;
+    uint64_t predecessor;
+    uint64_t seqs;
+    uint64_t lattice;
+    uint64_t record_tokens;
+    uint64_t drafts;
+    uint64_t probs;
+    uint64_t tables;
+    uint ty;
+    uint row_bytes;
+    uint rank;
+    uint top_k;
+    uint positions;
+} pc;
+
+const uint RANK_CHUNK = 64u;
+const uint MAX_K = 16u;
+
+shared float s_rows[MAX_K][RANK_CHUNK];
+shared float p_rows[MAX_K][RANK_CHUNK];
+shared uint tokens[2][MAX_K];
+shared float scores[MAX_K][MAX_K];
+shared uint picked;
+
+uint word(uint64_t a) { return UIntRef(a).v[0]; }
+float word_f(uint64_t a) { return FloatRefRO(a).v[0]; }
+
+void main() {
+    const uint q = uint(ares_group());
+    const uint tid = gl_LocalInvocationID.x;
+    const uint k = pc.top_k;
+    const uint positions = pc.positions;
+    const uint stride = k + k * k;
+    const uint64_t seq_at = 16ul * uint64_t(q);
+    const uint newest = word(pc.seqs + seq_at);
+    const uint record_row = word(pc.seqs + seq_at + 4ul);
+    const uint wanted = word(pc.seqs + seq_at + 8ul);
+    const uint place = word(pc.seqs + seq_at + 12ul);
+    if (tid == 0u) {
+        picked = 0u;
+    }
+    barrier();
+    const uint p_pair = tid / k;
+    const uint c_pair = tid % k;
+    const bool owns = tid < k * k;
+    for (uint j = 0u; j < positions; ++j) {
+        const uint at = q * positions + j;
+        const uint now = j & 1u;
+        const uint before = now ^ 1u;
+        if (tid < k) {
+            const uint c = word(pc.cols + 4ul * (uint64_t(at) * uint64_t(k) + uint64_t(tid)));
+            if (pc.head_tokens != 0ul) {
+                tokens[now][tid] = word(pc.head_tokens + 4ul * uint64_t(c));
+            } else {
+                tokens[now][tid] = c;
+            }
+        }
+        barrier();
+        const uint n_pred = j == 0u ? 1u : k;
+        float dot = 0.0;
+        for (uint base = 0u; base < pc.rank; base += RANK_CHUNK) {
+            const uint chunk = min(RANK_CHUNK, pc.rank - base);
+            for (uint i = tid; i < k * chunk; i += 256u) {
+                const uint c = i / chunk;
+                const uint e = i % chunk;
+                const uint64_t row = uint64_t(tokens[now][c]) * uint64_t(pc.row_bytes);
+                s_rows[c][e] = weight_value(pc.successor + row, pc.ty, base + e, pc.tables);
+            }
+            for (uint i = tid; i < n_pred * chunk; i += 256u) {
+                const uint p = i / chunk;
+                const uint e = i % chunk;
+                const uint t = j == 0u ? newest : tokens[before][p];
+                const uint64_t row = uint64_t(t) * uint64_t(pc.row_bytes);
+                p_rows[p][e] = weight_value(pc.predecessor + row, pc.ty, base + e, pc.tables) *
+                    word_f(pc.gate + 4ul * (uint64_t(at) * uint64_t(pc.rank) + uint64_t(base + e)));
+            }
+            barrier();
+            if (owns && p_pair < n_pred) {
+                for (uint e = 0u; e < chunk; ++e) {
+                    dot += s_rows[c_pair][e] * p_rows[p_pair][e];
+                }
+            }
+            barrier();
+        }
+        if (owns) {
+            const uint p = p_pair;
+            const uint c = c_pair;
+            scores[p][c] = word_f(pc.vals + 4ul * (uint64_t(at) * uint64_t(k) + uint64_t(c))) + dot;
+        }
+        barrier();
+        if (j == 0u) {
+            for (uint i = tid; i < k * k; i += 256u) {
+                scores[i / k][i % k] = scores[0][i % k];
+            }
+            barrier();
+        }
+        const uint64_t dest = pc.lattice + 4ul * uint64_t(at) * uint64_t(stride);
+        if (tid < k) {
+            FloatRef(dest + 4ul * uint64_t(tid)).v[0] = float(tokens[now][tid]);
+        }
+        if (tid < k * k) {
+            const uint p = tid / k;
+            const uint c = tid % k;
+            FloatRef(dest + 4ul * (uint64_t(k) + uint64_t(tid))).v[0] = scores[p][c];
+        }
+        if (tid == 0u) {
+            const uint row = picked;
+            uint best = 0u;
+            for (uint c = 1u; c < k; ++c) {
+                if (scores[row][c] > scores[row][best]) {
+                    best = c;
+                }
+            }
+            float sum = 0.0;
+            for (uint c = 0u; c < k; ++c) {
+                sum += exp(scores[row][c] - scores[row][best]);
+            }
+            if (j < wanted) {
+                const uint token = tokens[now][best];
+                if (record_row != 0xffffffffu) {
+                    UIntRef(pc.record_tokens + 4ul * (uint64_t(record_row) + uint64_t(j))).v[0] =
+                        token;
+                }
+                UIntRef(pc.drafts + 4ul * (uint64_t(place) + uint64_t(j))).v[0] = token;
+                FloatRef(pc.probs + 4ul * (uint64_t(place) + uint64_t(j))).v[0] =
+                    div_rn(1.0, sum);
+            }
+            picked = best;
+        }
+        barrier();
+    }
+}

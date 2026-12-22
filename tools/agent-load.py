@@ -7,8 +7,8 @@ the whole run. The work is the same for every engine (Ares, llama-server, Strata
 
 - `--agents` agents start `--stagger` seconds apart. They share one system prompt (the texts of
   their tools and this repository's AGENTS.md). Each has a task and files of its own: Rust
-  sources, German prose with sources, English documents, and documents and sources in turn. The
-  second agent works in German.
+  sources, the output of searches, listings and configuration files, English documents, and
+  documents and sources in turn.
 - Each of the `--turns` turns sends the whole conversation. It has grown by the engine's own reply
   and by a tool output of `--tool-chars` characters (about 2K tokens). Before each next request
   `--tool-seconds` pass, as if the tool ran.
@@ -24,6 +24,9 @@ the whole run. The work is the same for every engine (Ares, llama-server, Strata
 The first line of the system prompt holds a run tag, by default a new one each time, so a run finds
 nothing of an earlier one in the prompt cache. `--tag` with an earlier run's tag sends its requests
 again.
+
+For a server that asks for a key, set AGENT_LOAD_API_KEY, or give `--api-key` (which other users of
+the machine can see in the process list). `--json` does not write it.
 
 Give the server at least as many slots as there are agents. A prompt counts as waiting from its
 request to its first token, and that includes a wait in the server's queue. A server that queues
@@ -60,6 +63,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import signal
 import statistics
 import subprocess
@@ -69,7 +73,6 @@ import time
 import urllib.parse
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-GERMAN = pathlib.Path(__file__).resolve().parent / "agent-load-german.txt"
 
 RULES = """You are a coding agent in a terminal. You work on one task over many turns, together with
 a harness that runs your tools.
@@ -78,7 +81,7 @@ a harness that runs your tools.
   call yourself and never ask for one: answer in plain text.
 - After each tool output say what it shows, how it bears on the task, what is still open and what
   you want to see next. Go into detail: every answer has at least 400 words.
-- Answer in the language of the task. Name files, functions and settings exactly as they are written.
+- Name files, functions and settings exactly as they are written.
 - Do not repeat a file back, and do not invent content that you have not seen."""
 
 # name, what it does, parameters (name, type, what it is)
@@ -110,10 +113,9 @@ ROLES = [
     ("rust", "Task: find out how this code handles memory that runs out, and where an error could be lost on "
              "its way to the caller. You get the source files one after another.",
      "Go on with the task: explain in detail what this output shows."),
-    ("german", "Aufgabe: Du überarbeitest das Betriebshandbuch eines kleinen Servers zu Hause. Prüfe die Texte und "
-               "die Dateien, die du nacheinander bekommst, und erkläre, was ins Handbuch gehört und was fehlt. "
-               "Antworte immer auf Deutsch.",
-     "Mach mit der Aufgabe weiter: Erkläre ausführlich auf Deutsch, was diese Ausgabe zeigt."),
+    ("tools", "Task: find out how this project is laid out and built, and what its checks run, from the output of "
+              "searches, listings and configuration files. You get one output after another.",
+     "Go on with the task: explain in detail what this output shows."),
     ("english", "Task: write a guide for a new developer from the documents you are given one after another. Say "
                 "what each contributes, and where two of them disagree.",
      "Go on with the task: explain in detail what this output shows."),
@@ -139,14 +141,47 @@ def pieces(files, chars):
                 yield f"{path.relative_to(REPO)} (from character {start}):\n{piece}"
 
 
-def german_pieces(chars):
-    """Whole paragraphs of the German text, at least `chars` characters each time, round and round."""
-    paragraphs = itertools.cycle(GERMAN.read_text().strip().split("\n\n"))
-    while True:
-        taken = []
-        while sum(map(len, taken)) < chars:
-            taken.append(next(paragraphs))
-        yield "handbuch/entwurf.txt:\n" + "\n\n".join(taken)
+# What the agent of the tools searches for.
+SEARCHES = ("unsafe", "TODO|not built", "#\\[test\\]", "tracing::(warn|error)", "pub trait", "Mutex", "impl Drop", "env::var")
+
+
+def tool_pieces(lane, chars):
+    """What the tools of an agent return but whole files, `chars` characters each: matches of a search,
+    a listing of a directory, and a configuration file or a script, in turn."""
+    sources = sorted(REPO.glob("crates/*/src/**/*.rs"))
+
+    def matches():
+        for turn in itertools.count(lane):
+            pattern = SEARCHES[turn % len(SEARCHES)]
+            wanted = re.compile(pattern)
+            lines, size = [], 0
+            for path in sources[(7 * turn) % len(sources) :] + sources[: (7 * turn) % len(sources)]:
+                for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                    if wanted.search(line) and size < chars:
+                        lines.append(f"{path.relative_to(REPO)}:{number}:{line.strip()[:160]}")
+                        size += len(lines[-1]) + 1
+                if size >= chars:
+                    break
+            yield f"search pattern={pattern!r} path=crates\n" + "\n".join(lines)[:chars]
+
+    def listings():
+        crates = sorted({path.parent for path in REPO.glob("crates/*/*/**/*") if path.is_file()})
+        for turn in itertools.count(3 * lane):
+            lines, size = [], 0
+            for directory in crates[turn % len(crates) :] + crates[: turn % len(crates)]:
+                for path in sorted(p for p in directory.iterdir() if p.is_file()):
+                    if size < chars:
+                        lines.append(f"-rw-r--r-- {path.stat().st_size:>9} {path.relative_to(REPO)}")
+                        size += len(lines[-1]) + 1
+                if size >= chars:
+                    break
+            yield "list depth=9\n" + "\n".join(lines)[:chars]
+
+    configured = [*sorted(REPO.glob(".github/workflows/*.yml")), REPO / "Cargo.toml", REPO / "Cargo.lock",
+                  *sorted(REPO.glob("crates/*/Cargo.toml")), *sorted(REPO.glob("tools/*.py"))]
+    first = 5 * lane % len(configured)
+    whole = itertools.cycle(list(pieces(configured[first:] + configured[:first], chars)))
+    return itertools.chain.from_iterable(zip(matches(), listings(), whole))
 
 
 def tool_outputs(agent, chars):
@@ -162,10 +197,8 @@ def tool_outputs(agent, chars):
         return rust
     if kind == "english":
         return english
-    if kind == "german":
-        # A third is German prose, the rest source: an agent that works in German reads code too.
-        code = pieces(sorted(REPO.glob("crates/*/src/**/*.rs"))[lane::LANES], chars * 2 // 3)
-        return (f"{prose}\n\n{source}" for prose, source in zip(german_pieces(chars // 3), code))
+    if kind == "tools":
+        return tool_pieces(lane, chars)
     return itertools.chain.from_iterable(zip(english, rust))
 
 
@@ -205,15 +238,16 @@ def work_id(args, agents):
 
 
 class Server:
-    def __init__(self, url, timeout, model=None):
+    def __init__(self, url, timeout, model=None, key=None):
         parts = urllib.parse.urlsplit(url)
         self.connect = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         self.host, self.path, self.timeout = parts.netloc, parts.path.rstrip("/"), timeout
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.model = model or self.first_model()
 
     def first_model(self):
         connection = self.connect(self.host, timeout=self.timeout)
-        connection.request("GET", f"{self.path}/v1/models")
+        connection.request("GET", f"{self.path}/v1/models", headers=self.headers)
         response = connection.getresponse()
         body = response.read()
         connection.close()
@@ -239,7 +273,7 @@ class Server:
         connection = self.connect(self.host, timeout=self.timeout)
         try:
             connection.request("POST", f"{self.path}/v1/chat/completions", body=data,
-                               headers={"Content-Type": "application/json"})
+                               headers={"Content-Type": "application/json", **self.headers})
             response = connection.getresponse()
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}: {response.read()[:300].decode(errors='replace')}")
@@ -642,6 +676,8 @@ def json_object(text):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="without /v1")
+    parser.add_argument("--api-key", metavar="KEY", default=os.environ.get("AGENT_LOAD_API_KEY"),
+                        help="sent as a bearer token; without it AGENT_LOAD_API_KEY of the environment")
     parser.add_argument("--model", help="the first of /v1/models if not given")
     parser.add_argument("--agents", type=int, default=4)
     parser.add_argument("--turns", type=int, default=10)
@@ -682,7 +718,7 @@ def main(argv=None):
     system = system_prompt(tag)
     work = work_id(args, agents)
     try:
-        server = Server(args.url, args.timeout, args.model)
+        server = Server(args.url, args.timeout, args.model, args.api_key)
     except Exception as error:  # noqa: BLE001
         print(f"no server at {args.url}: {error}", file=sys.stderr)
         return 1
@@ -722,7 +758,7 @@ def main(argv=None):
     print(table(summary, used))
     print(f"{'load average, before and after':<35}{load[0][0]} and {load[1][0]}")
     if args.json:
-        setup = {name: value for name, value in vars(args).items() if name != "json"}
+        setup = {name: value for name, value in vars(args).items() if name not in ("json", "api_key")}
         args.json.write_text(json.dumps({
             "setup": setup | {"model": server.model, "tag": tag, "work": work, "load_average": load},
             "summary": summary, "memory": used, "requests": records}, ensure_ascii=False, indent=1))

@@ -124,7 +124,7 @@ no chat template.
 The answer has OpenAI's shape and more: `usage.prompt_tokens_details.cached_tokens`
 (the part of the prompt the prompt cache gave), `usage.completion_tokens_details.reasoning_tokens`,
 `usage.context_limit` and `usage.context_remaining` (the most context the request could hold,
-the model's own, the pool's and `--max-request-context`'s, whichever is smallest, and what it had
+the model's own (past it, what YaRN reaches under `--max-request-context`), the pool's and `--max-request-context`'s, whichever is smallest, and what it had
 left when it ended: 0 for a reply that ended at the limit; a client can compact its conversation
 at a share of the limit; in a stream they come with the usage chunk),
 `timings` (llama.cpp's fields: `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
@@ -383,6 +383,11 @@ An image has at most 16384 pixels a side and 64 megapixels, within the 64 MiB of
 a body; one request carries at most 64 images and 256 MiB of decoded RGB pixels
 together. Remote URLs are not fetched. One image becomes at most
 `--image-max-tokens` tokens; a larger one is shrunk.
+
+Video is not read. A `video_url` or `input_video` part (llama-server's names) is refused with a
+400 that names the part and says why: its frames would have to be decoded, and no video decoder
+under a licence Ares takes code under is part of it (llama.cpp uses ffmpeg). Frames sent as
+images are read as pictures one by one.
 
 ## Documents
 

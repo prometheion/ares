@@ -589,6 +589,27 @@ pub struct RopeParams {
     pub sections: [u32; 4],
     /// Plain adjacent-pair RoPE: every pair takes the token position, without sections.
     pub normal: bool,
+    /// How the angles are scaled past the trained context, `None` for not at all.
+    pub yarn: Option<RopeYarn>,
+}
+
+/// YaRN's scaling of the rotary angles past the trained context, as the table kernel takes
+/// it (`ares_model::yarn`): pair `p` turns by its angle times
+/// `mix + (1 - mix) / factor`, where `mix` is `keep` for `p <= low`, 0 for `p >= high` and
+/// falls linearly between, and cosine and sine are multiplied by `magnitude`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RopeYarn {
+    /// How many times the trained context the positions reach; more than 1.
+    pub factor: f32,
+    /// The last pair that keeps its angle whole (times `keep`).
+    pub low: u32,
+    /// The first pair whose angle is divided by `factor` whole.
+    pub high: u32,
+    /// The share of the trained angle the pairs up to `low` keep, from 0 to 1 (YaRN's
+    /// `ext_factor`).
+    pub keep: f32,
+    /// What cosine and sine are multiplied by.
+    pub magnitude: f32,
 }
 
 /// The shapes of attention's inputs.
@@ -1017,6 +1038,21 @@ impl LayerKernels {
             return Ok(());
         }
         let r64 = (r * 18_446_744_073_709_551_616.0) as u64;
+        // YaRN as fractions of 2^64 (`layer_rope_table.comp`); `inv64` 0 is no scaling.
+        let (inv64, keep64, ramp64, low, high, magnitude) = match rope.yarn {
+            None => (0, 0, 0, 0, 0, 1.0),
+            Some(y) => {
+                if !(y.factor > 1.0 && (0.0..=1.0).contains(&y.keep)) {
+                    return Err(invalid("rope", format!("{rope:?}")));
+                }
+                let fraction =
+                    |x: f64| (x * 18_446_744_073_709_551_616.0).min(u64::MAX as f64) as u64;
+                let ramp = u64::MAX / u64::from(y.high.saturating_sub(y.low).max(1));
+                let (keep, inv) =
+                    (fraction(f64::from(y.keep)), fraction(1.0 / f64::from(y.factor)));
+                (inv, keep, ramp, y.low, y.high, y.magnitude)
+            }
+        };
         let [s0, s1, s2, s3] = rope.sections;
         let args = Args::new()
             .ptr(step)
@@ -1027,7 +1063,13 @@ impl LayerKernels {
             .u32(s1)
             .u32(s2)
             .u32(s3)
-            .u32(u32::from(rope.normal));
+            .u32(u32::from(rope.normal))
+            .u64(inv64)
+            .u64(keep64)
+            .u64(ramp64)
+            .u32(low)
+            .u32(high)
+            .f32(magnitude);
         let pairs = u64::from(dims.n_rows) * u64::from(half);
         let groups = u32::try_from(pairs.div_ceil(256))
             .map_err(|_| invalid("rope", format!("{} rows of {half} pairs", dims.n_rows)))?;

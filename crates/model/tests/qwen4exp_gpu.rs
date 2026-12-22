@@ -303,6 +303,7 @@ fn rope_params(c: &Config) -> RopeParams {
         freq_base: r.freq_base,
         sections: r.sections.map(|s| s as u32),
         normal: false,
+        yarn: r.yarn.map(|y| y.device(r.dim, r.freq_base)),
     }
 }
 

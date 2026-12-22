@@ -10,7 +10,7 @@ use ares_api::{Json, Tool};
 use ares_runtime::{Boundary, EncodedPrompt, ImageInput, ImageSpan, Vision};
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
-use crate::qwen3vl::Projector;
+use crate::vision::{Markers, Projector, QWEN3VL_MARKERS};
 
 /// What a model on devices is to the text of a request, the same for every
 /// architecture: its name and context, its tokenizer and how its chat
@@ -81,9 +81,10 @@ impl ModelText {
         Ok(())
     }
 
-    /// The token a chat writes for every cell of an image.
+    /// The token a chat writes for every cell of an image: the projector's, Qwen's without one.
     pub(crate) fn image_pad(&self) -> Option<u32> {
-        self.tokenizer.special_token_id(IMAGE_PAD)
+        let markers = self.projector().map_or(QWEN3VL_MARKERS, |p| p.markers());
+        self.tokenizer.special_token_id(markers.pad)
     }
 
     pub(crate) fn projector(&self) -> Option<&Arc<Projector>> {
@@ -112,7 +113,7 @@ impl ModelText {
     pub(crate) fn vision(&self) -> Option<Vision> {
         self.projector.as_ref().map(|(projector, device)| Vision {
             width: self.width,
-            max_rows: projector.limits().max_rows as u32,
+            max_rows: projector.rows().1 as u32,
             device: *device,
             units: projector.units(),
         })
@@ -208,12 +209,6 @@ pub(crate) fn encode_with_boundaries(
 /// [`BOUNDARY`]'s), which no text of a request has (one that does is refused).
 const IMAGE: char = '\u{f8fd}';
 
-/// The text of the markers around an image's rows, as llama.cpp's `mtmd`
-/// writes them for Qwen3-VL's projector, with one pad token where the rows go.
-const IMAGE_START: &str = "<|vision_start|>";
-const IMAGE_PAD: &str = "<|image_pad|>";
-const IMAGE_END: &str = "<|vision_end|>";
-
 /// A message's text with [`IMAGE`] at the place of each of its images.
 fn with_image_marks(message: &ares_api::Message) -> Result<String, EngineError> {
     if message.content.contains(IMAGE) {
@@ -240,7 +235,8 @@ fn with_image_marks(message: &ares_api::Message) -> Result<String, EngineError> 
 
 /// The tokens of a rendering with [`IMAGE`] at each image: the text between
 /// the images tokenized piece by piece, as llama.cpp's `mtmd` does, and for
-/// each image its start marker, a pad token per row and its end marker. Also
+/// each image the projector's start marker, a pad token per row and its end
+/// marker ([`Markers`]). Also
 /// the tokens with one pad per image (whose text is the rendering with the
 /// markers in place of [`IMAGE`]) and where each such pad is, for the
 /// boundaries.
@@ -255,6 +251,7 @@ fn tokens_with_images(
     tokenizer: &Tokenizer,
     text: &str,
     images: &[(u32, Option<Arc<ImageInput>>)],
+    markers: Markers,
 ) -> Result<WithImages, EngineError> {
     let id = |text: &str| {
         tokenizer.special_token_id(text).ok_or_else(|| {
@@ -263,7 +260,7 @@ fn tokens_with_images(
             ))
         })
     };
-    let (start, pad, end) = (id(IMAGE_START)?, id(IMAGE_PAD)?, id(IMAGE_END)?);
+    let (start, pad, end) = (id(markers.start)?, id(markers.pad)?, id(markers.end)?);
     let pieces: Vec<&str> = text.split(IMAGE).collect();
     if pieces.len() != images.len() + 1 {
         return Err(EngineError::InvalidRequest(
@@ -338,9 +335,8 @@ fn encode_prompt(
                         "a system message cannot hold images".into(),
                     ));
                 }
-                let image_error = |e: crate::qwen3vl::Error| {
-                    EngineError::InvalidRequest(format!("an image: {e}"))
-                };
+                let image_error =
+                    |e: crate::vision::Error| EngineError::InvalidRequest(format!("an image: {e}"));
                 all.iter()
                     .map(|image| {
                         let projector = projector.expect("checked above");
@@ -393,7 +389,8 @@ fn encode_prompt(
             let special = EncodeOptions { add_special: true, parse_special: true };
             if !images.is_empty() {
                 let text = render(messages.clone())?;
-                let encoded = tokens_with_images(tokenizer, &text, &images)?;
+                let marks = projector.expect("images need one, checked above").markers();
+                let encoded = tokens_with_images(tokenizer, &text, &images, marks)?;
                 if !with_boundaries {
                     return Ok(EncodedPrompt {
                         tokens: encoded.tokens,
@@ -402,7 +399,7 @@ fn encode_prompt(
                 }
                 // The boundaries of the rendering with one pad token per image,
                 // moved behind the rows of the images before them.
-                let markers = format!("{IMAGE_START}{IMAGE_PAD}{IMAGE_END}");
+                let markers = format!("{}{}{}", marks.start, marks.pad, marks.end);
                 let with_markers = |messages: Vec<Message>| {
                     render(messages).map(|text| text.replace(IMAGE, &markers))
                 };
@@ -1190,11 +1187,10 @@ mod tests {
         };
         let gguf = ares_gguf::Gguf::open(std::path::Path::new(&model)).unwrap();
         let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-        let limits = crate::qwen3vl::Limits::default();
         let projector = Arc::new(
             Projector::open(
                 ares_gguf::Gguf::open(std::path::Path::new(&mmproj)).unwrap(),
-                limits,
+                None,
                 crate::qwen3vl::Home::Ram,
                 crate::qwen3vl::Layout::of::<ares_gpu::Cuda>(),
             )
@@ -1226,7 +1222,8 @@ mod tests {
         let counted = encode(&tokenizer, &chat, Some(&projector), &prompt).unwrap();
         assert_eq!(counted, encoded.tokens);
         let id = |text: &str| tokenizer.special_token_id(text).unwrap();
-        let (start, pad, end) = (id(IMAGE_START), id(IMAGE_PAD), id(IMAGE_END));
+        let m = QWEN3VL_MARKERS;
+        let (start, pad, end) = (id(m.start), id(m.pad), id(m.end));
         assert_eq!(encoded.images.len(), 2);
         for span in &encoded.images {
             assert_eq!((span.image.nx, span.image.ny), (20, 15));

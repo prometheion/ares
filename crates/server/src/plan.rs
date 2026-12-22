@@ -291,8 +291,9 @@ pub struct LoadOptions {
     /// Where the projector's weights stay between images.
     pub mmproj_weights: ProjectorWeights,
     /// The most rows (tokens) one image becomes; a larger image is shrunk to
-    /// fit ([`IMAGE_MAX_TOKENS`] by default, as llama.cpp).
-    pub image_max_tokens: u32,
+    /// fit. `None`: the projector's default, as llama.cpp's (4096 rows for
+    /// Qwen's, 1024 for Muse Glimmer's).
+    pub image_max_tokens: Option<u32>,
     /// The n-gram table of the model (`--ngram-table`), in place of the table its own files
     /// hold. `None`: the model's own.
     pub ngram_table: Option<NgramTable>,
@@ -309,8 +310,8 @@ pub enum NgramTable {
     Type(GgmlType),
 }
 
-/// The fewest and the most rows an image becomes: llama.cpp's limits for this
-/// projector. `--image-max-tokens` lowers the most.
+/// The range of `--image-max-tokens`: the fewest and the most rows it may let
+/// an image become (llama.cpp's limits for Qwen's projector).
 pub const IMAGE_MIN_TOKENS: u32 = 8;
 pub const IMAGE_MAX_TOKENS: u32 = 4096;
 
@@ -367,7 +368,7 @@ impl LoadOptions {
             mtp_window: false,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,
-            image_max_tokens: IMAGE_MAX_TOKENS,
+            image_max_tokens: None,
             ngram_table: None,
         }
     }

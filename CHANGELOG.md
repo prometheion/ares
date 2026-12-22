@@ -21,11 +21,14 @@ the release's notes.
 - A prompt cache in RAM and on the SSD that agent turns resume from (#97, #123, #352)
 - Tool calls and structured output held by grammars (#114, #326, #353)
 - Text and PDF documents in a prompt (#115, #226)
+- Images on Muse Glimmer 1.5 through its projector, on CUDA and on Vulkan; video is refused by name (#480)
 - LoRA adapters in llama.cpp's GGUF format (#443)
 - Models and drafters by name, and `ares setup` (#151)
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
+- YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
+- The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 
 ### Performance
 
@@ -38,12 +41,14 @@ the release's notes.
 
 ### Bug fixes
 
+- `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
+- With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#0)
 - Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#0)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#0)
 
 ### Other
 
-- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479)
+- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484, #493)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - CI builds every kernel and shader on a machine that is not the author's (#3)

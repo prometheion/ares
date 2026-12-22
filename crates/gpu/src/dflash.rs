@@ -1,11 +1,12 @@
-//! The DFlash drafter's own kernels (`ares_cuda::DflashKernels`): its taps of the model's
-//! residual stream, its convolution, heads, ring of keys and values, attention, SwiGLU and the
-//! selector of its drafts. They are not built on Vulkan: `load` refuses there by name, so a
-//! model that asks for the drafter on a Vulkan device is refused at open.
+//! The DFlash drafter's own kernels (`ares_cuda::DflashKernels` on CUDA,
+//! `ares_vulkan::DflashKernels` on Vulkan): its taps of the model's residual stream, its
+//! convolution, heads, ring of keys and values, attention, SwiGLU, the selector of its drafts
+//! and the best-first draft tree.
 
 use crate::{DevicePtr, Gpu, Result, Ring, Selector};
 
-/// The DFlash drafter's kernels on a device, with `ares_cuda::DflashKernels`'s methods.
+/// The DFlash drafter's kernels on a device, with `ares_cuda::DflashKernels`'s methods and
+/// `ares_vulkan::DflashKernels`'s.
 ///
 /// # Safety
 ///

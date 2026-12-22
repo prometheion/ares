@@ -2113,6 +2113,7 @@ fn image() -> Arc<ImageInput> {
         pixels: Vec::new(),
         nx,
         ny,
+        positions: ares_runtime::ImagePositions::Grid,
     })
 }
 
@@ -5031,6 +5032,21 @@ fn start_flash_with(
         Placement::One
     };
     let devices = open_devices(placement);
+    start_flash_on(devices, placement, path, draft, dflash, vocabulary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_flash_on<D: GpuDevice>(
+    devices: Vec<D>,
+    placement: Placement,
+    path: &std::path::Path,
+    draft: Option<&std::path::Path>,
+    dflash: Option<Arc<ares_model::dflash::File>>,
+    vocabulary: Option<&[u32]>,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, 16, MAX_ROWS, MAX_ROWS);
@@ -5350,6 +5366,108 @@ fn flash_next_with_its_dflash_drafter_on_the_second_card_writes_what_it_writes_w
     );
 }
 
+/// [`flash_next_with_its_dflash_drafter_on_the_second_card_writes_what_it_writes_without`] on two
+/// Vulkan devices (`ARES_TEST_VULKAN`, two devices): Flash-Next on the first with its DFlash
+/// drafter beside the head and on the second, whose taps go there over the lanes after each
+/// step and whose drafts come back. A greedy reply cannot show a wrong draft (the verification
+/// rejects it), so the drafts accepted with the drafter on its own device are held to those
+/// accepted beside the head: a drafter that read its taps late, or into another slot, drafts for
+/// another text, and few of its drafts would be taken. Needs `ARES_TEST_FLASH_NEXT` and
+/// `ARES_TEST_DFLASH_FLASHNEXT`.
+#[test]
+fn flash_next_with_its_dflash_drafter_on_a_second_vulkan_device_writes_what_it_writes_without() {
+    let Some(devices) = common::gpu::vulkan_list() else { return };
+    if devices.len() < 2 {
+        eprintln!("skipped: the drafter's own device is the second Vulkan device");
+        return;
+    }
+    let (Some(path), Some(file)) = (
+        std::env::var_os("ARES_TEST_FLASH_NEXT").map(PathBuf::from),
+        std::env::var_os("ARES_TEST_DFLASH_FLASHNEXT").map(PathBuf::from),
+    ) else {
+        eprintln!(
+            "skipped: set ARES_TEST_FLASH_NEXT to the first part of Flash-Next and \
+             ARES_TEST_DFLASH_FLASHNEXT to its DFlash2 file"
+        );
+        return;
+    };
+    let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
+    let greedy = Sampling {
+        temperature: Some(0.0),
+        logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+        ..Sampling::default()
+    };
+    let mut seen = Vec::new();
+    for away in [false, true] {
+        let place = if away { "on the second device" } else { "beside the head" };
+        let (runtime, model) = start_flash_one_on(
+            vec![devices[0].clone()],
+            away.then(|| devices[1].clone()),
+            &path,
+            file.clone(),
+        );
+        let drafted = ask(&runtime, 1, &FLASH_PROMPT, 64);
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        let (plain, probs) = ask_sampled(&runtime, 2, &FLASH_PROMPT, 64, greedy.clone(), false);
+        let report = model.away_report();
+        let stats = model.take_store_stats();
+        runtime.shutdown();
+        let tested: u64 = counters.drafts_tested_at[2][..7].iter().sum();
+        let accepted: u64 = counters.drafts_accepted_at[2][..7].iter().sum();
+        eprintln!(
+            "RES Flash-Next with DFlash on Vulkan {place}: {} tokens in {} steps, {:.2} ms a step \
+             that only drafts ({} of them); tested by position {:?}, accepted {:?}; {report:?}",
+            counters.tokens,
+            counters.steps,
+            counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
+            counters.model_draft_steps,
+            &counters.drafts_tested_at[2][..7],
+            &counters.drafts_accepted_at[2][..7],
+        );
+        if let Some(stats) = stats {
+            assert_eq!(stats.cpu_experts, 0, "the CPU computed experts on Vulkan: {stats:?}");
+        }
+        assert_eq!(plain[..4], FLASH_CONTINUATION, "the reference's first tokens");
+        assert!(accepted > 0, "no DFlash draft was accepted ({place})");
+        assert_eq!(report.is_some(), away, "the drafter's device: {report:?}");
+        match drafted.iter().zip(&plain).position(|(a, b)| a != b) {
+            None => assert_eq!(drafted.len(), plain.len(), "drafts changed the length ({place})"),
+            Some(at) => {
+                let token = drafted[at];
+                let there = probs.get(at).expect("the reply without drafts reports every token");
+                let alternative = there.alternatives.iter().find(|a| a.token == token);
+                let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+                eprintln!(
+                    "RES Flash-Next with DFlash on Vulkan {place}: the reply with drafts parts at \
+                     token {at}: {token} and not {}, {behind} below it without drafts",
+                    plain[at]
+                );
+                assert!(
+                    behind <= NEAR_TIE_NATS,
+                    "DFlash drafts {place} changed a greedy reply on Vulkan: token {at} is \
+                     {token}, {behind} below the token without drafts ({drafted:?} against \
+                     {plain:?})"
+                );
+            }
+        }
+        seen.push((tested, accepted));
+    }
+    let [(_, beside), (_, there)] = [seen[0], seen[1]];
+    eprintln!(
+        "RES drafts tested and accepted on Vulkan: beside {:?}, on the second device {:?}",
+        seen[0], seen[1]
+    );
+    // The run this bound was set by took the same drafts in both places (2026-12-22: 57
+    // tested and 44 accepted, the same at every position). Three quarters leave room for a reply
+    // that parts at a near tie, after which the windows differ; a drafter that reads its taps
+    // late or into another slot drafts for another text, and few of its drafts are taken.
+    assert!(
+        there * 4 >= beside * 3,
+        "the drafter on the second Vulkan device had {there} drafts accepted, {beside} beside the \
+         head: {seen:?}"
+    );
+}
+
 /// Flash-Next on the first card alone, with the DFlash drafter of `file` beside the head or,
 /// with `away`, on the second card. Windows of eight rows.
 fn start_flash_one(
@@ -5357,7 +5475,21 @@ fn start_flash_one(
     file: Arc<ares_model::dflash::File>,
     away: bool,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(Placement::One);
+    let other = away.then(|| Device::open(1, Wait::Spin).expect("open the second device"));
+    start_flash_one_on(open_devices(Placement::One), other, path, file)
+}
+
+/// [`start_flash_one`] on `devices` of any backend, with the drafter on `other` where it is
+/// given.
+fn start_flash_one_on<D: GpuDevice>(
+    devices: Vec<D>,
+    other: Option<D>,
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
@@ -5368,9 +5500,8 @@ fn start_flash_one(
         .unwrap()
         .with_dflash(file)
         .expect("the DFlash drafter fits");
-    if away {
-        let other = Device::open(1, Wait::Spin).expect("open the second device");
-        inner = inner.with_draft_device(&other).expect("a device the model does not use");
+    if let Some(other) = &other {
+        inner = inner.with_draft_device(other).expect("a device the model does not use");
     }
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
@@ -5404,10 +5535,27 @@ fn start_dflash_window(
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
     away: bool,
-    (rows, cells): (u32, u32),
+    shape: (u32, u32),
     window_rows: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(Placement::One);
+    let other = away.then(|| Device::open(1, Wait::Spin).expect("open the second device"));
+    start_dflash_with(devices, other, path, file, shape, window_rows)
+}
+
+/// [`start_dflash_window`] on devices of any backend, with `other` a device of the drafter's
+/// own when not `None`.
+fn start_dflash_with<D: GpuDevice>(
+    devices: Vec<D>,
+    other: Option<D>,
+    path: &std::path::Path,
+    file: Arc<ares_model::dflash::File>,
+    (rows, cells): (u32, u32),
+    window_rows: u32,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, rows);
@@ -5416,9 +5564,8 @@ fn start_dflash_window(
         .unwrap()
         .with_dflash(file)
         .expect("the drafter fits the model");
-    if away {
-        let other = Device::open(1, Wait::Spin).expect("open the second device");
-        inner = inner.with_draft_device(&other).expect("a device the model does not use");
+    if let Some(other) = &other {
+        inner = inner.with_draft_device(other).expect("a device the model does not use");
     }
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
@@ -5485,10 +5632,83 @@ fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
     synth.shape.top_k = 128;
     std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
     let file = small_dflash();
-    // DFlash needs CUDA, and a backend that does not build it refuses the
-    // drafter by name.
     let (runtime, _) = start_dflash_window(&path, file, false, (MAX_ROWS, CELLS), 8);
     dflash_tree_answers_unchanged(runtime, "on CUDA");
+}
+
+/// [`a_dflash_tree_in_a_mixture_verifies_like_a_chain`] on one Vulkan device: the drafter's
+/// best-first trees verify like chains in the made-up mixture (the drafts change no token of a
+/// greedy answer), and a tree's accepted path is carried into the next step. On the default
+/// made-up model the made-up drafter's drafts were not taken on Vulkan (2026-12-22: 128 tested,
+/// none accepted), and the test of that model on CUDA asks for none; the tree test's model is
+/// the one whose drafts are taken.
+#[test]
+fn a_dflash_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-tree-dflash-vulkan.gguf");
+    let mut synth = model(43);
+    synth.shape.top_k = 128;
+    std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
+    let devices = vec![device.clone()];
+    let (runtime, _) =
+        start_dflash_with(devices, None, &path, small_dflash(), (MAX_ROWS, CELLS), 8);
+    dflash_tree_answers_unchanged(runtime, "on Vulkan");
+}
+
+/// The same with the real Flash-Next and its DFlash drafter on one Vulkan device: Flash-Next
+/// writes with its drafts, greedy, what it writes without, and some of them are accepted.
+#[test]
+fn flash_next_writes_with_dflash_drafts_what_it_writes_without_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let (Some(path), Some(file)) = (
+        std::env::var_os("ARES_TEST_FLASH_NEXT").map(PathBuf::from),
+        std::env::var_os("ARES_TEST_DFLASH_FLASHNEXT").map(PathBuf::from),
+    ) else {
+        eprintln!(
+            "skipped: set ARES_TEST_FLASH_NEXT to the first part of Flash-Next and \
+             ARES_TEST_DFLASH_FLASHNEXT to its DFlash2 file"
+        );
+        return;
+    };
+    let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
+    let vocabulary = draft_vocabulary();
+    for vocabulary in
+        [None, vocabulary.as_deref()].into_iter().take(1 + vocabulary.is_some() as usize)
+    {
+        let view = vocabulary
+            .map_or("the whole head".to_owned(), |v| format!("a draft vocabulary of {}", v.len()));
+        let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+        let (runtime, model) = start_flash_on(
+            vec![device.clone()],
+            Placement::One,
+            &path,
+            None,
+            Some(file.clone()),
+            vocabulary,
+        );
+        let drafted = ask(&runtime, 1, &FLASH_PROMPT, 64);
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        let (plain, _) = ask_sampled(&runtime, 2, &FLASH_PROMPT, 64, greedy, false);
+        let stats = model.take_store_stats();
+        runtime.shutdown();
+        eprintln!(
+            "RES Flash-Next with DFlash on Vulkan, {view}: {} tokens in {} steps; tested by \
+             position {:?}, accepted {:?}",
+            counters.tokens,
+            counters.steps,
+            &counters.drafts_tested_at[2][..7],
+            &counters.drafts_accepted_at[2][..7],
+        );
+        if let Some(stats) = stats {
+            assert_eq!(stats.cpu_experts, 0, "the CPU computed experts on Vulkan: {stats:?}");
+        }
+        assert_eq!(plain[..4], FLASH_CONTINUATION, "the reference's first tokens");
+        assert!(counters.drafts_accepted_at[2][0] > 0, "no DFlash draft was accepted on Vulkan");
+        assert_eq!(
+            drafted, plain,
+            "DFlash drafts changed a greedy reply of Flash-Next on Vulkan, {view}"
+        );
+    }
 }
 
 /// The files of a made-up model and its MTP block whose indexer budget (`top_k` 128: a dense
@@ -6020,6 +6240,154 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
         runs.push((lone.drafts_tested_at[2], lone.drafts_accepted_at[2]));
     }
     assert_eq!(runs[0], runs[1], "the drafter on its own device drafted otherwise");
+}
+
+/// [`a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head`] on two
+/// Vulkan devices (`ARES_TEST_VULKAN`, two devices): the 4070 and the 3060 hold the model and,
+/// when `away`, the model holds the 4070 and the drafter with its ring and a copy of the draft
+/// head the 3060. Every window carries three of its drafts, one sequence at a time and two at
+/// once, and after a prompt of 1100 tokens, read 8 rows a step (a mixture's most on Vulkan).
+/// The text is the text without drafts, token for token (after the long prompt, up to a near
+/// tie, as on CUDA), and one sequence at a time the drafter drafts on its own device what it
+/// drafts beside the head.
+///
+/// Every expert has a VRAM slot before the first request ([`warm`]): Vulkan reads no expert
+/// where it lies in RAM, so a miss of a cold store is uploaded or computed on the CPU, whichever
+/// the measured costs say at that moment, and the CPU's arithmetic is not the device's. With a
+/// cold store the first text parted now and then at a near tie (2026-12-22: 3 runs in 59, at
+/// token 16 of the first prompt, 0.249 nats below the token without drafts, beside the head as
+/// well as away).
+#[test]
+fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_the_head() {
+    let Some(devices) = common::gpu::vulkan_list() else { return };
+    if devices.len() < 2 {
+        eprintln!("skipped: the drafter's own device is the second Vulkan device");
+        return;
+    }
+    let path = gguf_path(41);
+    let file = small_dflash();
+    let prompts = [prompt(40, 3), prompt(29, 8)];
+    let long = prompt(1100, 5);
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let judged = Sampling {
+        logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+        ..greedy.clone()
+    };
+    let mut runs = Vec::new();
+    for away in [false, true] {
+        let place = if away { "on its own device" } else { "beside the head" };
+        let (runtime, model) = start_dflash_with(
+            vec![devices[0].clone()],
+            away.then(|| devices[1].clone()),
+            &path,
+            file.clone(),
+            (MAX_ROWS, CELLS),
+            4,
+        );
+        warm(&model);
+        runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+        let alone: Vec<Vec<u32>> =
+            prompts.iter().zip(1..).map(|(p, id)| ask(&runtime, id, p, 40)).collect();
+        let lone = runtime.snapshot().expect("the runtime is running").counters;
+        let together: Vec<Vec<u32>> = prompts
+            .iter()
+            .zip(11..)
+            .map(|(p, id)| submit(&runtime, id, p, 40))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|rx| rx.recv_timeout(Duration::from_secs(300)).expect("an answer").unwrap())
+            .collect();
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.measure_drafts(None);
+        let plain: Vec<Said> = prompts
+            .iter()
+            .zip(21..)
+            .map(|(p, id)| ask_sampled(&runtime, id, p, 40, judged.clone(), false))
+            .collect();
+        assert_nothing_missed(&model, &format!("the texts with filled tiers, {place}"));
+        let report = model.away_report();
+        runtime.shutdown();
+        let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+        eprintln!(
+            "RES DFlash on Vulkan {place}: {} passes, {:.3} ms a pass; tested by position {:?}, \
+             accepted {:?}; {report:?}",
+            counters.model_draft_steps,
+            counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
+            &tested[..4],
+            &accepted[..4],
+        );
+        for (what, texts) in
+            [("one sequence at a time", &alone), ("two sequences at once", &together)]
+        {
+            for (got, (want, probs)) in texts.iter().zip(&plain) {
+                if let Some(at) = got.iter().zip(want).position(|(a, b)| a != b) {
+                    let there =
+                        probs.get(at).expect("the reply without drafts reports every token");
+                    let alternative = there.alternatives.iter().find(|a| a.token == got[at]);
+                    let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+                    panic!(
+                        "the drafts changed the text {place}, {what}, at token {at}, {behind} \
+                         below the token without drafts: {got:?} against {want:?}"
+                    );
+                }
+                assert_eq!(got.len(), want.len(), "the drafts changed the length, {what}");
+            }
+        }
+        assert!(tested[0] >= 20, "the drafter drafted: {tested:?}");
+        assert_eq!(report.is_some(), away, "the drafter's device: {report:?}");
+        if let Some(report) = report {
+            assert!(report.taken > 0 && report.taken <= report.room, "{report:?}");
+        }
+        let (runtime, model) = start_dflash_with(
+            vec![devices[0].clone()],
+            away.then(|| devices[1].clone()),
+            &path,
+            file.clone(),
+            (MAX_ROWS, 2048),
+            4,
+        );
+        warm(&model);
+        runtime.measure_drafts(Some((DrafterKind::Dflash, 3)));
+        let drafted = ask(&runtime, 31, &long, 24);
+        let wide = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.measure_drafts(None);
+        let (undrafted, probs) = ask_sampled(&runtime, 32, &long, 24, judged.clone(), false);
+        runtime.shutdown();
+        eprintln!(
+            "RES DFlash on Vulkan {place} after {} tokens of prompt: {} steps, {} passes; tested \
+             by position {:?}, accepted {:?}",
+            long.len(),
+            wide.steps,
+            wide.model_draft_steps,
+            &wide.drafts_tested_at[2][..4],
+            &wide.drafts_accepted_at[2][..4],
+        );
+        // After the long prompt the made-up model's logits are flat: a window's rows may part
+        // from the rows alone at a near tie, judged as Flash-Next's are (as on CUDA).
+        if let Some(at) = drafted.iter().zip(&undrafted).position(|(a, b)| a != b) {
+            let there = probs.get(at).expect("the reply without drafts reports every token");
+            let alternative = there.alternatives.iter().find(|a| a.token == drafted[at]);
+            let behind = alternative.map_or(f32::INFINITY, |a| there.logprob - a.logprob);
+            eprintln!(
+                "RES DFlash on Vulkan {place}: the reply after the long prompt parts at token \
+                 {at}, {behind} below the token without drafts"
+            );
+            assert!(
+                behind <= NEAR_TIE_NATS,
+                "the drafts changed the text after a long prompt at token {at}: {drafted:?} \
+                 against {undrafted:?}"
+            );
+        }
+        assert!(wide.drafts_tested_at[2][0] >= 10, "the drafter drafted: {wide:?}");
+        let pieces = long.len().div_ceil(MAX_ROWS as usize) as u64;
+        assert!(
+            wide.steps <= pieces + 24,
+            "the prompt was read {MAX_ROWS} rows a step: {} steps",
+            wide.steps
+        );
+        runs.push((lone.drafts_tested_at[2], lone.drafts_accepted_at[2]));
+    }
+    assert_eq!(runs[0], runs[1], "the drafter on its own Vulkan device drafted otherwise");
 }
 
 /// Every 64 steps the tier of experts weighs its RAM slots against what a byte of the prompt

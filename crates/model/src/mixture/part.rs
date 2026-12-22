@@ -1147,6 +1147,7 @@ impl<B: MixtureGpu> Part<B> {
                 freq_base: a.rope.freq_base,
                 sections: a.rope.sections.map(|s| s as u32),
                 normal: false,
+                yarn: a.rope.yarn.map(|y| y.device(a.rope.dim, a.rope.freq_base)),
             },
             attn_shape: AttentionShape {
                 n_head: a.n_head as u32,

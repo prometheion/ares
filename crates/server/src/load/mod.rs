@@ -86,22 +86,33 @@ pub(crate) const VRAM_HEADROOM: u64 = 256 * MIB;
 type ModelLoad =
     fn(Gguf, &LoadOptions, &Site, &Arc<AtomicBool>, Instant) -> Result<Loaded, LoadError>;
 
-/// One architecture of a model this build loads as a main model: its `general.architecture`
-/// and the load that runs it. [`MODEL_ARCHITECTURES`] is the one table `load_until` dispatches
-/// through and `ares --help-json` lists, so an architecture cannot be loaded without being
-/// named there.
+/// One architecture of a model this build loads as a main model: its `general.architecture`,
+/// the pipeline its files run on and the load that runs it. [`MODEL_ARCHITECTURES`] is the one
+/// table `load_until` dispatches through and `ares --help-json` lists, so an architecture cannot
+/// be loaded without being named there.
 struct ModelArchitecture {
     name: &'static str,
+    /// Whether a file of it runs on the dense pipeline; the others run on the mixtures'.
+    dense: fn(&Gguf) -> Result<bool, LoadError>,
     load: ModelLoad,
 }
 
 /// The architectures that have an implementation on the devices, in the stable order
 /// `ares --help-json` lists them. Drafter files (`dflash`, the MTP blocks) are not main models.
 const MODEL_ARCHITECTURES: &[ModelArchitecture] = &[
-    ModelArchitecture { name: ares_model::qwen35::config::ARCHITECTURE, load: load_qwen35 },
-    ModelArchitecture { name: ares_model::qwen4exp::config::ARCHITECTURE, load: load_qwen4exp },
+    ModelArchitecture {
+        name: ares_model::qwen35::config::ARCHITECTURE,
+        dense: |_| Ok(true),
+        load: load_qwen35,
+    },
+    ModelArchitecture {
+        name: ares_model::qwen4exp::config::ARCHITECTURE,
+        dense: dense_qwen4,
+        load: load_qwen4exp,
+    },
     ModelArchitecture {
         name: ares_model::muse_glimmer::config::ARCHITECTURE,
+        dense: |_| Ok(true),
         load: load_muse_glimmer,
     },
 ];
@@ -115,6 +126,17 @@ pub fn architectures() -> impl Iterator<Item = &'static str> {
 /// Whether `architecture` is one of the models this build loads as a main model.
 pub fn is_implemented(architecture: &str) -> bool {
     architectures().any(|name| name == architecture)
+}
+
+/// Whether the model of `gguf` (which may be a header alone) runs on the dense pipeline, all of it
+/// on the devices, and not on the mixtures': [`MODEL_ARCHITECTURES`] says so of each architecture.
+pub(crate) fn is_dense(gguf: &Gguf) -> Result<bool, LoadError> {
+    let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?;
+    let model = MODEL_ARCHITECTURES
+        .iter()
+        .find(|model| model.name == architecture)
+        .ok_or_else(|| LoadError::Architecture(architecture.to_owned()))?;
+    (model.dense)(gguf)
 }
 
 /// Why a model could not be loaded.
@@ -907,7 +929,7 @@ fn check_ngram_table(
 
 /// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
 /// (Q8 of `docs/dev/architecture/pipelines.md`), decided by the file, never by its name.
-pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
+fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
     if gguf.architecture() != Some(ares_model::qwen4exp::config::ARCHITECTURE) {
         return Ok(false);
     }
@@ -951,6 +973,65 @@ fn log_context(
     );
 }
 
+/// The longest sequence a model whose file gives the context `trained` is served with
+/// (`ares_model::yarn::served_context`, #344): what the file's own scaling `file` reaches; or,
+/// when `--max-request-context` lets one request hold more (up to `--context`) and a load may
+/// scale the model's positions (`scalable`), the file's context times YaRN's factor; else the
+/// file's context. `--context` alone never turns YaRN on: it is the pool of all sequences.
+/// Silent: a load says it with [`log_rope`], an outlook does not.
+fn served_context(
+    options: &LoadOptions,
+    trained: u32,
+    file: Option<ares_model::yarn::Yarn>,
+    scalable: bool,
+) -> u32 {
+    let wanted = options
+        .max_request_context
+        .map_or(trained, |most| options.context.unwrap_or(trained).min(most));
+    ares_model::yarn::served_context(trained, file, scalable, wanted)
+}
+
+/// The load's lines on the rotation of a model whose file gives the context `trained`, served
+/// up to `served` ([`served_context`]): a warning when the load scales its positions by YaRN,
+/// and a note when `--context` passes the trained context with no `--max-request-context`.
+fn log_rope(
+    options: &LoadOptions,
+    trained: u32,
+    file: Option<ares_model::yarn::Yarn>,
+    scalable: bool,
+    served: u32,
+) {
+    if let Some(file) = file {
+        if served > trained {
+            tracing::info!(
+                "rope: the file scales its positions by YaRN, factor {}, from {} tokens: a \
+                 request may hold up to {served} tokens",
+                file.factor,
+                file.original_context
+            );
+        }
+        return;
+    }
+    if served > trained {
+        tracing::warn!(
+            "rope: --max-request-context lets one request hold more than the {trained} tokens \
+             the model was trained for: its positions are scaled by YaRN, factor {}, up to \
+             {served} tokens, which changes every reply a little (a --max-request-context of \
+             {trained} or less keeps them unscaled)",
+            served / trained
+        );
+    } else if scalable
+        && options.max_request_context.is_none()
+        && options.context.is_some_and(|context| context > trained)
+    {
+        tracing::info!(
+            "rope: --context is the pool of all sequences: one request holds at most the \
+             {trained} tokens the model was trained for (--max-request-context raises that, \
+             with YaRN)"
+        );
+    }
+}
+
 /// The load's last line of the context, for a model whose sequence state is all in VRAM.
 fn log_all_in_vram(context: u32) {
     tracing::info!("context: {context} tokens of sequence state, all of it in VRAM");
@@ -964,6 +1045,45 @@ mod tests {
     use ares_runtime::DropLatch;
 
     use super::*;
+
+    /// YaRN by load (#344): only `--max-request-context` lets one request hold more than the
+    /// trained context, up to `--context`, and then the cap rises by the next power of two;
+    /// `--context` alone is the pool of all sequences and keeps it, as does a file that scales
+    /// itself.
+    #[test]
+    fn a_request_past_the_trained_context_is_served_under_yarn() {
+        let trained = 262_144;
+        let served = |context: Option<u32>, most: Option<u32>, file: bool| {
+            let options = LoadOptions {
+                context,
+                max_request_context: most,
+                ..LoadOptions::new("model.gguf")
+            };
+            let file = file.then(|| ares_model::yarn::Yarn::new(4.0, 65_536));
+            served_context(&options, trained, file, true)
+        };
+        assert_eq!(served(None, None, false), trained);
+        assert_eq!(served(Some(100_000), None, false), trained);
+        // The pool alone: four sequences of the trained context are not one of four times it.
+        assert_eq!(served(Some(1 << 20), None, false), trained);
+        assert_eq!(served(Some(400_000), None, false), trained);
+        // A bound past the trained context, within the pool.
+        assert_eq!(served(Some(1 << 20), Some(1 << 20), false), 1 << 20);
+        assert_eq!(served(Some(400_000), Some(1 << 20), false), 524_288);
+        assert_eq!(served(Some(1 << 20), Some(300_000), false), 524_288);
+        assert_eq!(served(Some(1 << 20), Some(trained), false), trained);
+        // A bound without a pool named holds no more than the trained context.
+        assert_eq!(served(None, Some(1 << 20), false), trained);
+        // A file's own scaling (4 times 65 536) keeps the file's context.
+        assert_eq!(served(Some(1 << 20), Some(1 << 20), true), trained);
+        // A model whose rotated layers are all windowed is never scaled at load.
+        let options = LoadOptions {
+            context: Some(1 << 21),
+            max_request_context: Some(1 << 21),
+            ..LoadOptions::new("model.gguf")
+        };
+        assert_eq!(served_context(&options, trained, None, false), trained);
+    }
 
     /// Memory of a model that another thread holds a moment after the runtime's last handle:
     /// set to freed by its drop, before its latch says it is gone.

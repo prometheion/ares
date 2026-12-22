@@ -94,7 +94,7 @@ pub use exec::{
 };
 pub use gone::{DropLatch, DropWatch, Dropped};
 pub use gpu::{GpuConfig, GpuExecutor, required_ram};
-pub use image::{ImageInput, ImageName, ImageSpan, Spans, cell_name};
+pub use image::{ImageInput, ImageName, ImagePositions, ImageSpan, Spans, cell_name};
 pub use links::{Links, MAX_DEVICES};
 pub use model::{
     Backend, ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, DraftTreeNode, Drafter,

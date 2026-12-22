@@ -28,8 +28,8 @@ use ares_model::dense::{
     Dense, DenseArchitecture, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape,
     Spread, checkpoint_bytes, fit_shares,
 };
-use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::MixtureGpu;
+use ares_model::vision::{self, Projector};
 use ares_runtime::{Backend, Runtime, worth};
 use ares_tokenizer::Tokenizer;
 
@@ -86,7 +86,8 @@ pub(super) const MUSEGLIMMER: Kind = Kind {
     name: "a muse-glimmer model",
     mtp: Ok(MtpFiles { is_block: |_| false, described: "a muse-glimmer model has no MTP block" }),
     no_dflash: None,
-    images: false,
+    // Through its `muse-glimmer-1.5` projector (`ares_model::muse_glimmer::vision`).
+    images: true,
 };
 
 /// A `qwen4exp` file without experts (Q7 of `docs/dev/architecture/pipelines.md`).
@@ -225,6 +226,11 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
             smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
             kv_in_ram,
             tower_ram: asked.projector.as_ref().map_or(0, Projector::pinned_bytes),
+            tower: tower_at
+                .filter(|_| {
+                    asked.projector.as_ref().is_some_and(|p| p.home() == vision::Home::Vram)
+                })
+                .map(|at| (at, tower_bytes)),
             heap: HeapCap::of_held(&held),
         };
 
@@ -290,7 +296,11 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
             let (context, why) = plan.context(options, &config, site, &known, &footprint, fit)?;
             (context, why, Near::all())
         };
-        let longest = context.min(config.n_ctx as u32);
+        let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
+        let scalable = config.rotates_whole_context();
+        let served = super::served_context(options, trained, file, scalable);
+        super::log_rope(options, trained, file, scalable, served);
+        let longest = context.min(served);
         let pages = plan::pool_pages(context, parallel);
         log_split(&held, split, why_split, &spread, why_shares);
         log_context(options, context, &why_context, pages, longest, parallel);
@@ -668,6 +678,11 @@ struct Planning<'a, A: DenseArchitecture> {
     /// The page-locked RAM of the image tower's weights (`--mmproj-weights ram`), 0 without
     /// one: the plan of K and V in RAM leaves it out, as the runtime does.
     tower_ram: u64,
+    /// The device whose room has the VRAM of an image tower with its weights in VRAM
+    /// (`--mmproj-weights vram`) held back already, and that VRAM: a model that goes on another
+    /// device alone takes the tower there ([`Planning::alone`]). `None` without one and for a
+    /// tower whose weights stay in RAM.
+    tower: Option<(usize, u64)>,
     /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
     heap: Option<HeapCap>,
 }
@@ -740,6 +755,21 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         Ok(fit >= plan::pool_pages(self.smallest, self.parallel))
     }
 
+    /// The first of `devices`, in the order given, that holds the model alone, with the image
+    /// tower beside it, which then runs there ([`Planning::tower`]).
+    fn alone(&self, devices: &[DeviceFacts]) -> Result<Option<usize>, LoadError> {
+        for (i, device) in devices.iter().enumerate() {
+            let mut device = device.clone();
+            if let Some((_, bytes)) = self.tower.filter(|(at, _)| *at != i) {
+                device.room = device.room.saturating_sub(bytes);
+            }
+            if self.holds(std::slice::from_ref(&device), &Spread::Single)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     /// The split, as asked, or one device if one holds the model with a
     /// useful context, else a tensor split, or a split by layers for an
     /// architecture that does not take a tensor split by default
@@ -767,17 +797,11 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             }
             Some(kind) => kind,
             None if devices.len() == 1 => SplitKind::Single,
-            None => {
-                let mut alone = false;
-                for candidate in devices {
-                    alone |= self.holds(std::slice::from_ref(candidate), &Spread::Single)?;
-                }
-                match (alone, A::TENSOR_SPLIT_BY_DEFAULT) {
-                    (true, _) => SplitKind::Single,
-                    (false, true) => SplitKind::Tensor,
-                    (false, false) => SplitKind::Layer,
-                }
-            }
+            None => match (self.alone(devices)?, A::TENSOR_SPLIT_BY_DEFAULT) {
+                (Some(_), _) => SplitKind::Single,
+                (None, true) => SplitKind::Tensor,
+                (None, false) => SplitKind::Layer,
+            },
         };
         let why = match (options.split, split) {
             (Some(_), _) => "as asked",
@@ -788,13 +812,19 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         Ok((split, why))
     }
 
-    /// The device of `devices` the model goes on alone: the first, in the order
-    /// given, that holds it; the first one if none does, so that its ledger
-    /// says what is missing.
+    /// The device of `devices` the model goes on alone: the first, in the order given, that
+    /// holds it with the image tower beside it. If none does (`--split single`), the first that
+    /// holds it without the tower: beside the tower it may still have room for a shorter context.
+    /// Else the first one, so that its ledger says what is missing.
     fn single_device(&self, devices: &[DeviceFacts]) -> Result<usize, LoadError> {
-        for (i, candidate) in devices.iter().enumerate() {
-            if self.holds(std::slice::from_ref(candidate), &Spread::Single)? {
-                return Ok(i);
+        if let Some(at) = self.alone(devices)? {
+            return Ok(at);
+        }
+        if self.tower.is_some() {
+            for (i, device) in devices.iter().enumerate() {
+                if self.holds(std::slice::from_ref(device), &Spread::Single)? {
+                    return Ok(i);
+                }
             }
         }
         Ok(0)
@@ -1368,7 +1398,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         draft_vocabulary: None,
         mmproj: None,
         mmproj_weights: plan::ProjectorWeights::Ram,
-        image_max_tokens: plan::IMAGE_MAX_TOKENS,
+        image_max_tokens: None,
         expert_prune: None,
         ..options.clone()
     };
@@ -1382,6 +1412,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
         kv_in_ram: plan::AttentionKind::of(gguf).kv_in_ram(),
         tower_ram: 0,
+        tower: None,
         heap: None,
     };
     let (split, _) = plan.split(&options, devices, devices.len())?;
@@ -1869,6 +1900,7 @@ mod tests {
             smallest: 1024,
             kv_in_ram: true,
             tower_ram: 0,
+            tower: None,
             heap: None,
         };
         let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
@@ -1949,6 +1981,85 @@ mod tests {
             .expect("the keys of the context pass the largest buffer");
         assert!(!matches!(refused, LoadError::NoRoom(_)), "{refused}");
         assert!(refused.to_string().contains("makes no buffer over"), "{refused}");
+    }
+
+    /// #481: a device holds a model alone only with the image tower beside it where the tower's
+    /// weights lie in VRAM (`--mmproj-weights vram`). Two devices that each hold Muse Glimmer
+    /// alone and not beside a tower of a tenth of it split it; one with room for both takes both;
+    /// without a tower in VRAM the first device that holds the model takes it, as ever.
+    #[test]
+    fn a_model_no_device_holds_beside_its_image_tower_is_split() {
+        use ares_model::muse_glimmer::Architecture;
+        let named = ares_hub::table::named("muse-glimmer").unwrap();
+        let (header, bytes) = named.header(named.quant("UD-IQ2_XXS").unwrap(), false);
+        let gguf = Gguf::hollow(&header, bytes).unwrap();
+        let config = planned::<Architecture>(&gguf).unwrap();
+        let options =
+            LoadOptions { context: Some(8192), parallel: Some(1), ..LoadOptions::new("m.gguf") };
+        let asked = Asked::read::<Architecture>(&gguf, &config, &options, false, &MUSEGLIMMER);
+        let part = asked.unwrap().part_options(&options).unwrap();
+        let planning = |tower| Planning {
+            estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: 1,
+            smallest: 8192,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower,
+            heap: None,
+        };
+        let plain = planning(None);
+        let one = device(None);
+        let placement = plain.estimate.place(&Spread::Single, &part).unwrap();
+        let f = plain.footprint_of(&placement, std::slice::from_ref(&one))[0];
+        let model = VRAM_HEADROOM + f.total(1, plan::pool_pages(8192, 1));
+        let tower = f.weights / 10;
+        // Devices of these rooms, with the tower held back on the first as the load does.
+        let on = |rooms: [u64; 2], held_back: u64| {
+            [
+                DeviceFacts { room: rooms[0] - held_back, ..device(None) },
+                DeviceFacts { ordinal: 1, room: rooms[1], ..device(None) },
+            ]
+        };
+        let split = |plan: &Planning<'_, Architecture>, devices: &[DeviceFacts]| {
+            plan.split(&options, devices, 2).unwrap().0
+        };
+        let just = model + tower / 2;
+        let with_tower = planning(Some((0, tower)));
+
+        // Neither holds both: split, and the split has room for the context asked for.
+        let devices = on([just, just], tower);
+        assert_eq!(split(&with_tower, &devices), SplitKind::Tensor);
+        let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
+        let (spread, _) =
+            with_tower.spread(&options, &config, &site, &devices, SplitKind::Tensor).unwrap();
+        assert!(with_tower.holds(&devices, &spread).unwrap());
+
+        // The other device holds both, or the tower's own does.
+        let devices = on([just, model + tower], tower);
+        assert_eq!(split(&with_tower, &devices), SplitKind::Single);
+        assert_eq!(with_tower.single_device(&devices).unwrap(), 1);
+        let devices = on([model + tower, just], tower);
+        assert_eq!(split(&with_tower, &devices), SplitKind::Single);
+        assert_eq!(with_tower.single_device(&devices).unwrap(), 0);
+
+        // `--split single` where no device holds both: the one that holds the model, which has
+        // room for a shorter context beside the tower, not the first, which holds nothing.
+        let nearly = model + tower - 1;
+        let devices = on([model / 2, nearly], tower);
+        assert_eq!(with_tower.alone(&devices).unwrap(), None);
+        assert_eq!(with_tower.single_device(&devices).unwrap(), 1);
+        let beside = DeviceFacts { room: nearly - tower, ..devices[1].clone() };
+        assert!(with_tower.pages_that_fit(&[beside], &[f]) > 0);
+        // No device holds even the model: the first.
+        assert_eq!(with_tower.single_device(&on([model / 2, model / 2], tower)).unwrap(), 0);
+
+        // No projector: the first that holds the model. A tower in the RAM home holds back its
+        // slots and scratch on its device, and the plan is told of no tower in VRAM.
+        assert_eq!(split(&plain, &on([just, just], 0)), SplitKind::Single);
+        assert_eq!(plain.single_device(&on([just, just], 0)).unwrap(), 0);
+        assert_eq!(split(&plain, &on([just, just], tower)), SplitKind::Single);
+        assert_eq!(plain.single_device(&on([just, just], tower)).unwrap(), 1);
     }
 
     /// Review 1 of #257: a named context whose pages pass a device's largest buffer is refused

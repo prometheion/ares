@@ -35,14 +35,14 @@ use crate::qwen3vl::weights::{Matrix, Weights};
 
 /// Every tensor starts at a multiple of this in its unit: a line of the
 /// devices' caches, more than any kernel asks for.
-const TENSOR_ALIGN: u64 = 256;
+pub(crate) const TENSOR_ALIGN: u64 = 256;
 /// Every unit starts at a multiple of this in the image (a page of the host).
-const UNIT_ALIGN: u64 = 4096;
+pub(crate) const UNIT_ALIGN: u64 = 4096;
 /// Every region of the scratch starts at a multiple of this.
-const SCRATCH_ALIGN: u64 = 256;
+pub(crate) const SCRATCH_ALIGN: u64 = 256;
 /// The rows of a merger part are a multiple of this: the tile of the
 /// products' large shape.
-const PART_ROWS: u32 = 128;
+pub(crate) const PART_ROWS: u32 = 128;
 
 /// The patches whose row-by-row work of a block runs at a time. It bounds the
 /// scratch (about 34 KiB a patch for the 27B's tower) and not the speed: the
@@ -213,30 +213,30 @@ pub struct Plan {
 }
 
 /// Places tensors one after the other in a unit.
-struct Cursor(u64);
+pub(crate) struct Cursor(pub(crate) u64);
 
 impl Cursor {
-    fn take(&mut self, bytes: u64) -> u64 {
+    pub(crate) fn take(&mut self, bytes: u64) -> u64 {
         let at = self.0.next_multiple_of(TENSOR_ALIGN);
         self.0 = at + bytes;
         at
     }
 
-    fn vector(&mut self, values: usize) -> u64 {
+    pub(crate) fn vector(&mut self, values: usize) -> u64 {
         self.take(values as u64 * 4)
     }
 
-    fn norm(&mut self, n: usize) -> NormAt {
+    pub(crate) fn norm(&mut self, n: usize) -> NormAt {
         NormAt { weight: self.vector(n), bias: self.vector(n) }
     }
 
-    fn matrix(&mut self, ty: GgmlType, n_in: u32, n_out: u32) -> MatrixAt {
+    pub(crate) fn matrix(&mut self, ty: GgmlType, n_in: u32, n_out: u32) -> MatrixAt {
         let mut matrix = MatrixAt { ty, n_in, n_out, at: 0 };
         matrix.at = self.take(matrix.bytes());
         matrix
     }
 
-    fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.0.next_multiple_of(TENSOR_ALIGN)
     }
 }
@@ -245,7 +245,7 @@ impl Cursor {
 /// for a float matrix the next multiple of the backend's step (the tile kernels
 /// take inputs in steps of [`Layout::input_multiple`]). A quantized matrix's
 /// blocks cannot be padded.
-fn device_inputs(layout: &Layout, name: &str, ty: GgmlType, n_in: usize) -> Result<u32> {
+pub(crate) fn device_inputs(layout: &Layout, name: &str, ty: GgmlType, n_in: usize) -> Result<u32> {
     let unsupported = |problem: String| Error::Device { what: name.to_owned(), problem };
     let n_in = u32::try_from(n_in).map_err(|_| unsupported(format!("{n_in} inputs")))?;
     let step = layout.input_multiple(ty);
@@ -260,6 +260,32 @@ fn device_inputs(layout: &Layout, name: &str, ty: GgmlType, n_in: usize) -> Resu
             layout.backend
         )))
     }
+}
+
+/// The output rows of a matrix of `n_out` rows of `n_in` values of `ty`, cut into as few parts
+/// of whole tiles ([`PART_ROWS`]) as fit a slot of `slot` bytes beside `extra` bytes of the
+/// part's other tensors; `what` names the matrices for the error when not even one tile fits.
+pub(crate) fn parts(
+    ty: GgmlType,
+    n_in: u32,
+    n_out: u32,
+    extra: u64,
+    slot: u64,
+    what: &str,
+) -> Result<Vec<Range<u32>>> {
+    let row = ty.bytes_for(u64::from(n_in)).expect("whole blocks");
+    for count in 1..=n_out.div_ceil(PART_ROWS) {
+        let rows = n_out.div_ceil(count).next_multiple_of(PART_ROWS).min(n_out);
+        // Room for the part's rows, its tensors besides and the alignment.
+        if u64::from(rows) * row + extra + 4 * TENSOR_ALIGN <= slot {
+            let starts = (0..n_out).step_by(rows as usize);
+            return Ok(starts.map(|r| r..(r + rows).min(n_out)).collect());
+        }
+    }
+    Err(Error::Device {
+        what: what.to_owned(),
+        problem: format!("a part of {PART_ROWS} rows does not fit a slot of {slot} bytes"),
+    })
 }
 
 impl Plan {
@@ -352,21 +378,7 @@ impl Plan {
         let slot = units.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0);
         let mm0_in = device_inputs(layout, "mm.0", types.mm0, group)?;
         let mm2_in = device_inputs(layout, "mm.2", types.mm2, group)?;
-        let parts = |ty: GgmlType, n_in: u32, n_out: u32, extra: u64| -> Result<Vec<Range<u32>>> {
-            let row = ty.bytes_for(u64::from(n_in)).expect("whole blocks");
-            for count in 1..=n_out.div_ceil(PART_ROWS) {
-                let rows = n_out.div_ceil(count).next_multiple_of(PART_ROWS).min(n_out);
-                // Room for the part's rows, its tensors besides and the alignment.
-                if u64::from(rows) * row + extra + 4 * TENSOR_ALIGN <= slot {
-                    let starts = (0..n_out).step_by(rows as usize);
-                    return Ok(starts.map(|r| r..(r + rows).min(n_out)).collect());
-                }
-            }
-            Err(Error::Device {
-                what: "the merger".to_owned(),
-                problem: format!("a part of {PART_ROWS} rows does not fit a slot of {slot} bytes"),
-            })
-        };
+        let parts = |ty, n_in, n_out, extra| parts(ty, n_in, n_out, extra, slot, "the merger");
         let vectors = 4 * (2 * e as u64 + group as u64);
         let mm0_out = dim(group, "mm.0")?;
         let mm0_parts = parts(types.mm0, mm0_in, mm0_out, vectors)?;
