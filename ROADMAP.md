@@ -17,7 +17,6 @@ Coming:
 
 In work:
 - **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers (they work, but are not faster there yet). Trees are in both pipelines since #437.
-- **DFlash on Vulkan** (#448): the drafter's kernels as shaders, for the dense pipeline and the mixtures.
 - **Faster DFlash** (#14): the drafter's own kernels made cheaper, then few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
 
 ## 2. Before the first release
@@ -25,6 +24,7 @@ In work:
 The first release brings more testers. Before it come the bugs a user meets, the missing features testers ask for, and the speed work with the largest gains. Everything else waits until after it (step 3).
 
 - **Bugs:**
+  - #490: some loads of a dense model on Vulkan decode 4.5 times slower after a long prompt (in work);
   - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed (in work);
   - #455: the next turn of a drafted reply replays rows from the prompt cache (in work);
