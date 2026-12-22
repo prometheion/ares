@@ -59,7 +59,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Bugs at the edges:**
   - drafting and determinism: #356, #82;
   - the prompt cache: #29, #364;
-  - server bounds: #398, #399, #401, #402;
+  - server bounds: #398, #401, #402;
   - inputs: #407, #249.
 - **Features:** #360, #27, #344, #209, #282, #328, #310, #312.
 - **Speed:**
