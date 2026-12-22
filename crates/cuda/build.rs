@@ -21,11 +21,11 @@
 //!   `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`,
 //!   `/usr/local/cuda/bin/nvcc`).
 //! - `ARES_CUDA_ARCHS`: comma-separated compute capabilities to build
-//!   machine code for, for example `89` (default: `TESTED`). A
+//!   machine code for, for example `89` (default: `DEFAULT`). A
 //!   developer names a class here to build it on purpose: every named class is
 //!   built, the build says which of them are untested, and a class the toolkit
 //!   does not list, or one below Turing (`TURING`), is an error. Turing (`75`)
-//!   builds its own paths of the kernels (`kernels/turing.cuh`) and is untested.
+//!   builds its own paths of the kernels (`kernels/turing.cuh`).
 //! - `ARES_CUDA_TURING_PATHS`: `1` builds every class with the Turing paths of
 //!   the kernels, the source and macros the sm_75 build takes, and the crate
 //!   makes the choices it makes for a Turing card (`ares_cuda::TURING_PATHS`):
@@ -42,9 +42,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The compute capabilities the engine was run and tuned on, and the default
-/// build: 86 is Ampere (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50,
-/// tested on an RTX 5060 Ti). Machine code runs only on
+/// The compute capabilities built without `ARES_CUDA_ARCHS`: the tested ones and
+/// Turing (75: RTX 20 and GTX 16), whose GPU suite no Turing card has run yet (#26).
+const DEFAULT: &[u32] = &[75, 86, 89, 120];
+
+/// The compute capabilities the engine was run and tuned on: 86 is Ampere
+/// (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50, tested on an
+/// RTX 5060 Ti). Machine code runs only on
 /// the class it was built for here: the crate refuses a device whose compute
 /// capability is not one of the built classes exactly, so 8.7 (Jetson Orin),
 /// which could run 8.6 code, is refused too.
@@ -167,7 +171,7 @@ fn turing_paths() -> bool {
     }
 }
 
-/// The compute capabilities to build: `TESTED`, or what `ARES_CUDA_ARCHS`
+/// The compute capabilities to build: `DEFAULT`, or what `ARES_CUDA_ARCHS`
 /// names. Each must be one the toolkit lists and at least `TURING`; each
 /// named class that is not tested gets a build warning.
 fn classes(nvcc: &Path) -> Vec<u32> {
@@ -179,7 +183,7 @@ fn classes(nvcc: &Path) -> Vec<u32> {
                 a.trim().parse().unwrap_or_else(|_| panic!("ARES_CUDA_ARCHS: bad entry '{a}'"))
             })
             .collect(),
-        None => TESTED.to_vec(),
+        None => DEFAULT.to_vec(),
     };
     archs.sort_unstable();
     archs.dedup();
@@ -205,7 +209,7 @@ fn classes(nvcc: &Path) -> Vec<u32> {
                 listed.join(", ")
             );
         }
-        if !TESTED.contains(arch) {
+        if named.is_some() && !TESTED.contains(arch) {
             println!(
                 "cargo:warning=building compute capability {class} as ARES_CUDA_ARCHS names it: \
                  it is untested (the engine was tested on {})",

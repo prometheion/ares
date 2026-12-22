@@ -46,7 +46,7 @@ a while.
 
 | Build variable | Meaning | Default |
 | --- | --- | --- |
-| `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card, or `75,86,89,120` to add Turing. A class that is not tested builds with a warning; a class below Turing (7.5), or one the installed `nvcc` does not list, is an error. | the tested classes, `86,89,120` |
+| `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card. A class that is not tested builds with a warning; a class below Turing (7.5), or one the installed `nvcc` does not list, is an error. | the tested classes and Turing, `75,86,89,120` |
 | `NVCC` | The CUDA compiler. | `$CUDA_PATH/bin/nvcc`, `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`, `/usr/local/cuda/bin/nvcc` |
 | `GLSLC` | The shader compiler. | `glslc` on `PATH`, `$VULKAN_SDK/bin/glslc`, `/usr/bin/glslc`, `/usr/local/bin/glslc` |
 | `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is no git checkout (a `git archive` snapshot, a copy without `.git`). | git's commit in a checkout, else `unknown` |
