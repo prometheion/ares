@@ -384,6 +384,11 @@ a body; one request carries at most 64 images and 256 MiB of decoded RGB pixels
 together. Remote URLs are not fetched. One image becomes at most
 `--image-max-tokens` tokens; a larger one is shrunk.
 
+Video is not read. A `video_url` or `input_video` part (llama-server's names) is refused with a
+400 that names the part and says why: its frames would have to be decoded, and no video decoder
+under a licence Ares takes code under is part of it (llama.cpp uses ffmpeg). Frames sent as
+images are read as pictures one by one.
+
 ## Documents
 
 A text document, or the text of a PDF, goes into the prompt where the part that carries it stands, as a block

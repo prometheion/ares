@@ -1,11 +1,11 @@
 // The attention of the image tower on cooperative matrices (the counterpart of CUDA's
 // `ares_tower_attention_*` on tensor cores, `kernels/tower_attention.cuh`; the fast variant
-// of `tower_attention_tile.glsl`, which has the same semantics and push constants). Compiled
-// once per head size (`-DTOWER_D=72`, `tower_attention_cm_d72`).
+// of `tower_attention_tile.glsl`, which has the same semantics, windows and push constants).
+// Compiled once per head size (`-DTOWER_D=72`, `tower_attention_cm_d72`; 96 for Muse Glimmer).
 //
 // The shape of FlashAttention 2 on 16 x 16 x 16 matrices of f16 with f32 sums: a workgroup of 4
 // subgroups of 32 holds 64 queries of one head, 16 to a subgroup, as five matrices of A in
-// registers (the head's 80 padded values are five slabs of 16), and walks the keys in chunks of
+// registers (the head's 80 padded values are five slabs of 16, 96 six), and walks the keys in chunks of
 // 32 staged in shared memory as f16 rows. For a chunk, a subgroup
 // - forms S = Q K^T as two matrices of 16 x 16 (f32 sums of products of f16 operands, the same
 //   products the tile kernel sums, only in the order of the tensor cores),
@@ -17,11 +17,12 @@
 // - adds P V: the probabilities as matrices of A, the values as matrices of B, into five
 //   matrices of f32.
 // At the end the accumulators are divided by the sums and written as f32 rows of the tower's
-// width. Queries past the last patch are computed on zeros and not written; keys past it are
-// staged as zeros and left out of the softmax.
+// width. Queries past the window's last patch are computed on zeros and not written; keys past
+// it are staged as zeros and left out of the softmax.
 //
 // Queries, keys and values are f16 rows of PITCH values (the head's values, then zeros up to a
-// multiple of 16), `heads[part][head][patch]` as `tower_rotate_heads.comp` writes them. Grid:
+// multiple of 16), `heads[part][head][patch]` as `tower_rotate_heads.comp` writes them. The
+// window is patches `w_first .. w_end`, its queries from `q_first` in this launch. Grid:
 // (queries / 64 rounded up, heads). Needs cooperative matrices of 16 x 16 x 16 f16 with f32
 // accumulators and subgroups of exactly 32; the host loads it only where the device has such
 // matrices that the load trusts, and checks it against the tile kernel and times it against
@@ -67,6 +68,8 @@ layout(push_constant, std430) uniform Push {
     uint n_patches;
     uint n_head;
     uint q_first;
+    uint w_first;
+    uint w_end;
     float scale_log2;
 } pc;
 
@@ -119,7 +122,7 @@ void main() {
         const uint t = i - r * octas;
         const uint q = q0 + r;
         uvec4 w = uvec4(0u);
-        if (q < n) {
+        if (q < pc.w_end) {
             w = load_octa(q_base + 2 * (uint64_t(q) * PITCH + 8 * t));
         }
         put_octa(r * ROW + 8 * t, w);
@@ -140,7 +143,8 @@ void main() {
     float m = MASKED;
     float l = 0.0;
 
-    const uint n_chunks = (n + KEYS - 1) / KEYS;
+    const uint n_chunks = (pc.w_end - pc.w_first + KEYS - 1) / KEYS;
+    const uint w_count = pc.w_end - pc.w_first;
     for (uint c = 0; c < n_chunks; c++) {
         barrier();
         for (uint i = tid; i < 2 * KEYS * octas; i += 128) {
@@ -148,9 +152,9 @@ void main() {
             const uint rest = i - which * KEYS * octas;
             const uint r = rest / octas;
             const uint t = rest - r * octas;
-            const uint key = c * KEYS + r;
+            const uint key = pc.w_first + c * KEYS + r;
             uvec4 w = uvec4(0u);
-            if (key < n) {
+            if (key < pc.w_end) {
                 w = load_octa((which == 0u ? k_base : v_base)
                               + 2 * (uint64_t(key) * PITCH + 8 * t));
             }
@@ -182,7 +186,7 @@ void main() {
         float sv[16];
         float top = MASKED;
         [[unroll]] for (uint t = 0; t < 16; t++) {
-            const bool valid = c * KEYS + first + t < n;
+            const bool valid = c * KEYS + first + t < w_count;
             sv[t] = valid ? scores[sg][row * SCORE_ROW + first + t] * pc.scale_log2 : MASKED;
             top = max(top, sv[t]);
         }
@@ -191,7 +195,7 @@ void main() {
         const float alpha = exp2(m - next);
         float sum = 0.0;
         [[unroll]] for (uint t = 0; t < 16; t++) {
-            const bool valid = c * KEYS + first + t < n;
+            const bool valid = c * KEYS + first + t < w_count;
             probs[sg][row * PROB_ROW + first + t] = float16_t(valid ? exp2(sv[t] - next) : 0.0);
         }
         [[unroll]] for (uint t = 0; t < 16; t++) {
@@ -256,7 +260,7 @@ void main() {
             const uint r = idx >> 4;
             const uint dim = 16 * s2 + (idx & 15u);
             const uint q = q0 + sg * 16 + r;
-            if (q < n && dim < D) {
+            if (q < pc.w_end && dim < D) {
                 const uint64_t at = pc.out_ + 4 * (uint64_t(q) * pc.n_head * D + uint64_t(head) * D + dim);
                 FloatRef(at).v[0] = scores[sg][idx] * factors[sg][r];
             }

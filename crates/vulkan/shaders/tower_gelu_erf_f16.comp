@@ -1,0 +1,72 @@
+#version 450
+#include "tower_common.glsl"
+
+// The exact GELU, 0.5 x (1 + erf(x / sqrt 2)), of `y + bias` written as f16 activations (CUDA's
+// `ares_tower_gelu_erf_f16`), as `tower_gelu_f16.comp` writes the tanh one: rows of `n` values
+// in, rows of `n_pad` values out, the values from `n` on zero. `bias` may be 0 for none (Muse
+// Glimmer's adapter has no biases). One workgroup per row; the values are computed twice, the
+// second time to be written.
+//
+// GLSL has no erf: it is the approximation of Abramowitz and Stegun (7.1.26, within 1.5e-7 of
+// erf), as llama.cpp's Vulkan backend computes its `gelu_erf` (`op_gelu_erf` of
+// ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl at commit
+// 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb, MIT; see THIRD-PARTY-NOTICES).
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t y;
+    uint64_t bias;
+    uint64_t out_;
+    uint n;
+    uint n_pad;
+    uint n_rows;
+} pc;
+
+float gelu_erf(float a) {
+    const float p_erf = 0.3275911;
+    const float a1 = 0.254829592;
+    const float a2 = -0.284496736;
+    const float a3 = 1.421413741;
+    const float a4 = -1.453152027;
+    const float a5 = 1.061405429;
+    const float z = a * 0.70710678118654752;
+    const float x = abs(z);
+    const float t = 1.0 / (1.0 + p_erf * x);
+    const float e = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-x * x);
+    return 0.5 * a * (1.0 + sign(z) * e);
+}
+
+float activated(uint64_t src, uint i) {
+    if (i >= pc.n) {
+        return 0.0;
+    }
+    precise float v = ldf(src + 4 * uint64_t(i));
+    if (pc.bias != uint64_t(0)) {
+        v = v + ldf(pc.bias + 4 * uint64_t(i));
+    }
+    return gelu_erf(v);
+}
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint row = uint(g);
+    const uint64_t src = pc.y + 4 * uint64_t(row) * pc.n;
+    float peak = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < pc.n; i += 256) {
+        peak = max(peak, abs(activated(src, i)));
+    }
+    peak = tower_block_max(peak);
+    float down, up;
+    f16_act_scale(peak, down, up);
+    for (uint c = gl_LocalInvocationID.x; c < pc.n_pad / 4; c += 256) {
+        const vec4 v = vec4(activated(src, 4 * c), activated(src, 4 * c + 1),
+                            activated(src, 4 * c + 2), activated(src, 4 * c + 3));
+        f16_act_store(pc.out_, uint64_t(row) * pc.n_pad + 4 * c, v, down);
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        FloatRef(f16_act_factor(pc.out_, pc.n_pad, pc.n_rows, row)).v[0] = up;
+    }
+}

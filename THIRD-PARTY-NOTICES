@@ -56,6 +56,17 @@ From its CUDA backend (ggml/src/ggml-cuda/mma.cuh at commit
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86, the Turing branches of `mma`): the
 tensor-core products of Turing, m16n8k16 as two m16n8k8 and m16n8k32 as four
 m8n8k16 over the same fragment registers (crates/cuda/kernels/turing.cuh).
+From its Vulkan backend (op_gelu_erf of
+ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl at commit
+50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb): the approximation of erf in the
+exact GELU (crates/vulkan/shaders/tower_gelu_erf_f16.comp).
+From its multimodal library (tools/mtmd at commit
+50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb: models/muse-glimmer.cpp,
+mtmd-graph.cpp, mtmd-subcontext.cpp, mtmd.cpp): Muse Glimmer's projector as
+that code computes it, written anew in crates/model/src/muse_glimmer/vision
+(the size rule of muse_glimmer_grid_size, the window order of the patches
+and its inverse, the 2D rotation of build_rope_2d, the merge of 2 x 2
+patches and its column order, the markers around an image).
 
 MIT License
 

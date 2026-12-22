@@ -2647,8 +2647,12 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
 
 #[allow(clippy::too_many_arguments)]
 impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
-    fn load(_device: &ares_vulkan::Device, kernels: &ares_vulkan::Kernels) -> Result<Self> {
-        Ok(ares_vulkan::TowerKernels::load(kernels)?)
+    fn load(
+        _device: &ares_vulkan::Device,
+        kernels: &ares_vulkan::Kernels,
+        head_dim: u32,
+    ) -> Result<Self> {
+        Ok(ares_vulkan::TowerKernels::load(kernels, head_dim)?)
     }
 
     fn has_attention(head_dim: u32) -> bool {
@@ -2834,6 +2838,166 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 vk(out),
                 vk_head_shape(shape),
                 scale,
+            )
+        }?)
+    }
+
+    unsafe fn attention_window(
+        &self,
+        stream: &Stream,
+        heads: DevicePtr,
+        out: DevicePtr,
+        shape: crate::HeadShape,
+        first: u32,
+        count: u32,
+        scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::attention_window`,
+        // which the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::attention_window(
+                self,
+                stream,
+                vk(heads),
+                vk(out),
+                vk_head_shape(shape),
+                first,
+                count,
+                scale,
+            )
+        }?)
+    }
+
+    unsafe fn norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        n: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`, which
+        // the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::norm_f32(
+                self,
+                stream,
+                vk(x),
+                vk(weight),
+                vk(bias),
+                n,
+                n_rows,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn gelu_erf_f16(
+        &self,
+        stream: &Stream,
+        y: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::gelu_erf_f16`,
+        // which the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::gelu_erf_f16(
+                self,
+                stream,
+                vk(y),
+                vk(bias),
+                vk(out),
+                n,
+                n_pad,
+                n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn positions_at(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        table: DevicePtr,
+        pos: DevicePtr,
+        n: u32,
+        side: u32,
+        pw: u32,
+        ph: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::positions_at`,
+        // which the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::positions_at(
+                self,
+                stream,
+                vk(x),
+                vk(table),
+                vk(pos),
+                n,
+                side,
+                pw,
+                ph,
+            )
+        }?)
+    }
+
+    unsafe fn rotate_planes(
+        &self,
+        stream: &Stream,
+        planes: DevicePtr,
+        bias: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: crate::HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::rotate_planes`,
+        // which the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::rotate_planes(
+                self,
+                stream,
+                vk(planes),
+                vk(bias),
+                vk(heads),
+                vk(pos),
+                vk_head_shape(shape),
+                p0,
+                n_rows,
+                step,
+            )
+        }?)
+    }
+
+    unsafe fn gather(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        index: DevicePtr,
+        n_rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::gather`, which the
+        // Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::TowerKernels::gather(
+                self,
+                stream,
+                vk(src),
+                vk(dst),
+                vk(index),
+                n_rows,
+                width,
             )
         }?)
     }

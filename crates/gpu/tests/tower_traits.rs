@@ -30,14 +30,15 @@ fn the_backends_take_inputs_in_their_own_steps() {
 }
 
 /// Both backends implement the tower's kernels, and only the attention's head sizes they have
-/// kernels for are named by `has_attention` (72 is the Qwen3.8 projectors').
+/// kernels for are named by `has_attention` (72 is the Qwen3.8 projectors', 96 Muse Glimmer's).
 #[test]
 fn both_backends_have_the_tower_kernels_for_the_projectors_heads() {
     fn has<B: Gpu>(head_dim: u32) -> bool {
         <B::TowerKernels as TowerKernels<B>>::has_attention(head_dim)
     }
-    for head in [72, 64, 80] {
-        assert_eq!(has::<Cuda>(head), head == 72, "CUDA, heads of {head}");
-        assert_eq!(has::<Vulkan>(head), head == 72, "Vulkan, heads of {head}");
+    for head in [72, 96, 64, 80, 128] {
+        let expect = head == 72 || head == 96;
+        assert_eq!(has::<Cuda>(head), expect, "CUDA, heads of {head}");
+        assert_eq!(has::<Vulkan>(head), expect, "Vulkan, heads of {head}");
     }
 }

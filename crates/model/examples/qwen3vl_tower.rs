@@ -118,7 +118,8 @@ fn main() {
         }
         let device = ares_vulkan::Device::open(args.device).expect("device");
         let kernels = ares_vulkan::Kernels::load(&device).expect("kernels");
-        let tower = ares_vulkan::TowerKernels::load(&kernels).expect("tower kernels");
+        // The heads of the Qwen3.8 projectors.
+        let tower = ares_vulkan::TowerKernels::load(&kernels, 72).expect("tower kernels");
         println!("{}", tower.attention_kind());
         measure::<Vulkan>(&args, &device, &kernels);
     } else {
@@ -237,7 +238,7 @@ fn measure<B: Gpu>(args: &Args, device: &B::Device, kernels: &B::Kernels) {
         }
 
         // The attention of one block alone (its time does not depend on the values).
-        let tower = B::TowerKernels::load(device, kernels).unwrap();
+        let tower = B::TowerKernels::load(device, kernels, config.head_dim() as u32).unwrap();
         let shape = HeadShape {
             n_head: config.n_head as u32,
             head_dim: config.head_dim() as u32,

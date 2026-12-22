@@ -3,8 +3,9 @@
 //! and the implementation on devices that is held to it.
 //!
 //! `qwen35` (dense) and `qwen4exp` (a mixture of experts) exist so far, with
-//! `qwen3vl`, the image tower and merger that both read images through, and
-//! `dflash`, the drafter both can draft with; `reference` holds what their
+//! `qwen3vl`, the image tower and merger that both read images through (Muse
+//! Glimmer's projector is `muse_glimmer::vision`, and [`vision`] serves either
+//! kind), and `dflash`, the drafter both can draft with; `reference` holds what their
 //! CPU references share. `chat` is the way from a request's prompt to a model's
 //! tokens; `drafters` writes a drafter smaller; the blocks (`blocks/`) are the
 //! parts of a step every model is built from, and `files` is what every model
@@ -31,5 +32,6 @@ pub mod qwen3vl;
 pub mod qwen4exp;
 pub mod reference;
 pub mod synthetic;
+pub mod vision;
 
 pub use blocks::far::copies::pause_far_copies;

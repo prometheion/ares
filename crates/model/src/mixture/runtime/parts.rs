@@ -37,8 +37,8 @@ use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::away::{Away, AwayReport, DraftHead};
 use crate::pipeline::meeting::Meeting;
-use crate::qwen3vl::TowerAt;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
+use crate::vision::TowerAt;
 use ares_gpu::Cuda;
 
 /// What the parts hand each other while they open.

@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use ares_core::units::Bytes;
 use ares_gguf::Gguf;
-use ares_model::qwen3vl::{self, Projector};
+use ares_model::vision::{self, Projector};
 use ares_tokenizer::ChatOptions;
 
 use super::{LoadError, refuse};
-use crate::plan::{self, Backend, Drafter, LoadOptions, ProjectorWeights};
+use crate::plan::{Backend, Drafter, LoadOptions, ProjectorWeights};
 
 /// Whether the model's MTP block takes part in speculation: when
 /// `--drafters` names `mtp`, or names nothing and the model has one
@@ -114,9 +114,7 @@ pub(crate) fn open_projector(
     n_embd: usize,
 ) -> Result<Option<Projector>, LoadError> {
     let Some(path) = &options.mmproj else {
-        if options.mmproj_weights != ProjectorWeights::Ram
-            || options.image_max_tokens != plan::IMAGE_MAX_TOKENS
-        {
+        if options.mmproj_weights != ProjectorWeights::Ram || options.image_max_tokens.is_some() {
             return Err(refuse(
                 "--mmproj-weights and --image-max-tokens are for a projector, and --mmproj names \
                  none",
@@ -132,24 +130,22 @@ pub(crate) fn open_projector(
             gguf.architecture().unwrap_or("not declared")
         )));
     }
-    let limits = qwen3vl::Limits {
-        min_rows: plan::IMAGE_MIN_TOKENS as usize,
-        max_rows: options.image_max_tokens as usize,
-    };
     let home = match options.mmproj_weights {
-        ProjectorWeights::Ram => qwen3vl::Home::Ram,
-        ProjectorWeights::Vram => qwen3vl::Home::Vram,
+        ProjectorWeights::Ram => vision::Home::Ram,
+        ProjectorWeights::Vram => vision::Home::Vram,
     };
     // The layout of the weights and of the scratch follows the backend's tile kernels (the step
     // of their inputs, the form of their activations), so it is planned for the backend the
     // load will run on.
     let (backend, _) = super::devices::backend_of(options)?;
     let layout = match backend {
-        Backend::Cuda => qwen3vl::Layout::of::<ares_gpu::Cuda>(),
-        Backend::Vulkan => qwen3vl::Layout::of::<ares_gpu::Vulkan>(),
+        Backend::Cuda => vision::Layout::of::<ares_gpu::Cuda>(),
+        Backend::Vulkan => vision::Layout::of::<ares_gpu::Vulkan>(),
     };
+    let max_rows = options.image_max_tokens.map(|rows| rows as usize);
     let projector =
-        Projector::open(gguf, limits, home, layout).map_err(|e| failed(e.to_string()))?;
+        Projector::open(gguf, max_rows, home, layout).map_err(|e| failed(e.to_string()))?;
+    let (min_rows, max_rows) = projector.rows();
     if projector.n_out() as usize != n_embd {
         return Err(failed(format!(
             "its rows have {} values and the model's {n_embd}: it is another model's projector",
@@ -158,15 +154,16 @@ pub(crate) fn open_projector(
     }
     tracing::info!(
         path = %path.display(),
-        "images: the projector's tower on {} ({} blocks), images of {} to {} rows, its weights in {} \
-         ({} of VRAM and {} of page-locked RAM)",
+        "images: the projector's tower on {} ({}, {} blocks), images of {} to {} rows, its \
+         weights in {} ({} of VRAM and {} of page-locked RAM)",
         projector.backend(),
-        projector.config().n_layer,
-        limits.min_rows,
-        limits.max_rows,
+        projector.kind().name(),
+        projector.n_layer(),
+        min_rows,
+        max_rows,
         match home {
-            qwen3vl::Home::Ram => "RAM, uploaded block by block for every new image",
-            qwen3vl::Home::Vram => "VRAM",
+            vision::Home::Ram => "RAM, uploaded block by block for every new image",
+            vision::Home::Vram => "VRAM",
         },
         Bytes(projector.vram_bytes()),
         Bytes(projector.pinned_bytes()),

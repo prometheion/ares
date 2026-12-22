@@ -21,6 +21,7 @@ the release's notes.
 - A prompt cache in RAM and on the SSD that agent turns resume from (#97, #123, #352)
 - Tool calls and structured output held by grammars (#114, #326, #353)
 - Text and PDF documents in a prompt (#115, #226)
+- Images on Muse Glimmer 1.5 through its projector, on CUDA and on Vulkan; video is refused by name (#480)
 - LoRA adapters in llama.cpp's GGUF format (#443)
 - Models and drafters by name, and `ares setup` (#151)
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
@@ -40,5 +41,6 @@ the release's notes.
 
 ### Other
 
+- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - CI builds every kernel and shader on a machine that is not the author's (#3)

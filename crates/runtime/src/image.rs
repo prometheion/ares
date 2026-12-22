@@ -11,12 +11,14 @@
 //! drafter's corpus, the n-gram embedding of Flash-Next, the counts) sees one
 //! token there.
 //!
-//! **Rotary positions** follow llama.cpp's `mtmd` for Qwen3-VL's images
-//! (M-RoPE): a text cell at rotary position `p` has `(p, p, p)`; row `j` of an
-//! image that starts at rotary position `p` has `(p, p + j / nx, p + j % nx)`,
-//! and the cell after the image is at `p + max(nx, ny)`. The rotary position
-//! of a text cell is therefore its cell less, for every image before it,
-//! `nx * ny - max(nx, ny)`.
+//! **Rotary positions** follow llama.cpp's `mtmd` for the image's projector
+//! ([`ImagePositions`]). For Qwen3-VL's images (M-RoPE) a text cell at rotary
+//! position `p` has `(p, p, p)`; row `j` of an image that starts at rotary
+//! position `p` has `(p, p + j / nx, p + j % nx)`, and the cell after the image
+//! is at `p + max(nx, ny)`. The rotary position of a text cell is therefore its
+//! cell less, for every image before it, `nx * ny - max(nx, ny)`. Muse
+//! Glimmer's images take one position a row, as text does: row `j` is at
+//! `p + j` and the cell after the image at `p + nx * ny`.
 //!
 //! **The store** keeps the rows of the images the tower has computed, by the
 //! image's name, so that a prompt that sends the same image again (every turn
@@ -32,6 +34,17 @@ use std::sync::Arc;
 /// same pixels are one image.
 pub type ImageName = [u8; 32];
 
+/// How the rows of an image take rotary positions (see the module).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImagePositions {
+    /// By their place in the grid, the image advancing the position by its longer side
+    /// (M-RoPE, Qwen3-VL's projector).
+    #[default]
+    Grid,
+    /// One a row, as text (Muse Glimmer's projector).
+    Sequential,
+}
+
 /// An image as the tower takes it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImageInput {
@@ -44,6 +57,8 @@ pub struct ImageInput {
     /// Its rows: `nx` across, `ny` down.
     pub nx: u32,
     pub ny: u32,
+    /// How its rows take rotary positions.
+    pub positions: ImagePositions,
 }
 
 impl std::fmt::Debug for ImageInput {
@@ -89,7 +104,10 @@ impl ImageInput {
 
     /// What the image advances the rotary position by.
     pub fn advance(&self) -> u32 {
-        self.nx.max(self.ny)
+        match self.positions {
+            ImagePositions::Grid => self.nx.max(self.ny),
+            ImagePositions::Sequential => self.rows(),
+        }
     }
 }
 
@@ -162,7 +180,10 @@ impl Spans {
                 let p = span.first - self.shifts[i];
                 let j = cell - span.first;
                 let nx = span.image.nx;
-                [p, p + j / nx, p + j % nx]
+                match span.image.positions {
+                    ImagePositions::Grid => [p, p + j / nx, p + j % nx],
+                    ImagePositions::Sequential => [p + j; 3],
+                }
             }
             _ => {
                 let shift = match i.checked_sub(1) {
@@ -274,6 +295,7 @@ mod tests {
             pixels: Vec::new(),
             nx,
             ny,
+            positions: ImagePositions::Grid,
         })
     }
 
@@ -324,6 +346,29 @@ mod tests {
         assert_eq!(spans.at(11), None);
         assert_eq!(spans.from(11), Some(1));
         assert_eq!(spans.from(39), None);
+    }
+
+    /// Images whose rows take one position each leave the positions of the text as its cells,
+    /// beside a grid image before them.
+    #[test]
+    fn sequential_images_take_one_position_a_row() {
+        let sequential = |nx, ny, seed| {
+            let mut input = (*image(nx, ny, seed)).clone();
+            input.positions = ImagePositions::Sequential;
+            Arc::new(input)
+        };
+        let spans = Spans::new(vec![
+            ImageSpan { first: 2, image: image(4, 2, 1) },
+            ImageSpan { first: 12, image: sequential(3, 2, 2) },
+        ]);
+        assert_eq!(spans.rotary(13), [12 - 4 + 1; 3]);
+        assert_eq!(spans.rotary(17), [12 - 4 + 5; 3]);
+        assert_eq!(spans.rotary(18), [18 - 4; 3], "the text after it: only the grid image's 4");
+        assert_eq!(spans.shift(30), 4);
+        let alone = Spans::new(vec![ImageSpan { first: 3, image: sequential(5, 3, 3) }]);
+        for cell in 0..30 {
+            assert_eq!(alone.rotary(cell), [cell; 3]);
+        }
     }
 
     #[test]
