@@ -485,7 +485,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
             dot *= rms_scale(hh, c.rms_eps) * rms_scale(kk, c.rms_eps);
             dot *= (n as f64).powf(-0.5);
-            let signed = dot.copysign(dot.abs().max(1e-6).sqrt());
+            let signed = dot.abs().max(1e-6).sqrt().copysign(dot);
             gate[stream] = ods_sigmoid(signed) as f32;
         }
         let value = &kv[hc * n..(hc + 1) * n];
