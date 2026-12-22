@@ -215,7 +215,7 @@ impl<B: Gpu> DeviceTower<B> {
                 format!("it was planned for {}, and the device is {}'s", layout.backend, B::NAME),
             ));
         }
-        let tower = B::TowerKernels::load(device, kernels)?;
+        let tower = B::TowerKernels::load(device, kernels, config.head_dim() as u32)?;
         if !B::TowerKernels::has_attention(config.head_dim() as u32) {
             return Err(unsupported(
                 "the attention",

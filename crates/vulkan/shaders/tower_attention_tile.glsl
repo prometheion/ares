@@ -1,7 +1,9 @@
 // The attention of the image tower on every device (the counterpart of CUDA's
-// `ares_tower_attention_*`, `kernels/tower_attention.cuh`): every patch attends every patch of
-// the image, head by head, with no mask and no cache. Compiled once per head size
-// (`-DTOWER_D=72`, `tower_attention_tile_d72`).
+// `ares_tower_attention_*`, `kernels/tower_attention.cuh`): every patch of a window attends
+// every patch of the window, head by head, with no mask and no cache. A window is a range of
+// patches: the whole image (Qwen's towers), or one of the windows Muse Glimmer's sparse layers
+// attend in, which its patch order makes ranges. Compiled once per head size (`-DTOWER_D=72`,
+// `tower_attention_tile_d72`; 96 for Muse Glimmer).
 //
 // The language models' attention reads stored pages and wants heads of a multiple of 32
 // values; the tower's heads have 72 and its keys are the image's patches, all present at once,
@@ -15,13 +17,14 @@
 // S = Q K^T with f32 sums of products of f16 operands (exact in f32, so only the order of the
 // sum differs from the tensor cores'), the softmax online in f32 in base 2 (the scores scaled by
 // scale * log2 e), the probabilities rounded to f16 and summed as rounded (see "The rounding"
-// below), O += P V in f32, and O / l at the end. Queries past the last patch are computed
-// on zeros and not written; keys past it are left out of the chunk.
+// below), O += P V in f32, and O / l at the end. Queries past the window's last patch are
+// computed on zeros and not written; keys past it are left out of the chunk.
 //
 // Queries, keys and values are f16 rows of PITCH values (the head's values, then zeros up to a
 // multiple of 16), `heads[part][head][patch]` as `tower_rotate_heads.comp` writes them. `out_`
-// has rows of `n_head * D` f32 values per patch. The host launches the queries in chunks:
-// `q_first` is the first query of the launch. Grid: (queries / 64 rounded up, heads).
+// has rows of `n_head * D` f32 values per patch. The window is patches `w_first .. w_end`. The
+// host launches the window's queries in chunks: `q_first` is the first query of the launch.
+// Grid: (queries / 64 rounded up, heads).
 //
 // The rounding: the probabilities go through shared memory as packed f16 pairs and are read back
 // from there, so that the sum and the product use the same rounded numbers. It is not
@@ -51,6 +54,8 @@ layout(push_constant, std430) uniform Push {
     uint n_patches;
     uint n_head;
     uint q_first;
+    uint w_first;
+    uint w_end;
     float scale_log2;
 } pc;
 
@@ -79,20 +84,20 @@ void main() {
     vec4 q4[D4];
     vec4 o4[D4];
     [[unroll]] for (uint t = 0; t < D4; t++) {
-        q4[t] = q < n ? load_quad(q_base + 2 * (uint64_t(q) * PITCH + 4 * t)) : vec4(0.0);
+        q4[t] = q < pc.w_end ? load_quad(q_base + 2 * (uint64_t(q) * PITCH + 4 * t)) : vec4(0.0);
         o4[t] = vec4(0.0);
     }
     float m = MASKED;
     float l = 0.0;
 
-    const uint n_chunks = (n + KEYS - 1) / KEYS;
+    const uint n_chunks = (pc.w_end - pc.w_first + KEYS - 1) / KEYS;
     for (uint c = 0; c < n_chunks; c++) {
         barrier();
         for (uint i = tid; i < KEYS * D4; i += QUERIES) {
             const uint r = i / D4;
             const uint t = i - r * D4;
-            const uint key = c * KEYS + r;
-            if (key < n) {
+            const uint key = pc.w_first + c * KEYS + r;
+            if (key < pc.w_end) {
                 key_rows[i] = load_quad(k_base + 2 * (uint64_t(key) * PITCH + 4 * t));
                 value_rows[i] = load_quad(v_base + 2 * (uint64_t(key) * PITCH + 4 * t));
             } else {
@@ -101,7 +106,7 @@ void main() {
             }
         }
         barrier();
-        const uint valid = min(KEYS, n - c * KEYS);
+        const uint valid = min(KEYS, pc.w_end - pc.w_first - c * KEYS);
 
         float s[KEYS];
         float top = MASKED;
@@ -141,7 +146,7 @@ void main() {
         }
     }
 
-    if (q < n) {
+    if (q < pc.w_end) {
         const uint64_t at = pc.out_ + 4 * (uint64_t(q) * pc.n_head * D + uint64_t(head) * D);
         [[unroll]] for (uint t = 0; t < D4; t++) {
             LVec4(at + 16 * t).v[0] = o4[t] / l;
