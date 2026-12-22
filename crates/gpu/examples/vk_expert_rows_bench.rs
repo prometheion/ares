@@ -8,9 +8,12 @@
 //! one, from the wall clock to the end of the stream.
 //!
 //! ```sh
-//! gpu.sh exclusive cargo run --release -p ares-gpu --example vk_expert_rows_bench -- [--device N] [--rows 128,512,4096] [--types Q4_K/Q5_K,Q5_K/Q6_K] [--present 100] [--no-cuda]
+//! gpu.sh exclusive cargo run --release -p ares-gpu --example vk_expert_rows_bench -- [--device N] [--rows 128,512,4096] [--types Q4_K/Q5_K,Q5_K/Q6_K] [--present 100] [--tile 64] [--no-cuda]
 //! ```
 //!
+//! `--tile <pairs>` cuts the plan's items at 8, 16, 32 or 64 pairs instead of by the rows: which one
+//! is fastest at a number of rows may differ on a card whose compute units hold one workgroup of
+//! the largest (37 KiB of shared memory) and two of the next.
 //! `--present <percent>` gives that share of the experts an address, as a round of a layer with
 //! misses has. `ARES_TEST_VULKAN_PLAIN=1` times Vulkan's kernels on tiles in shared memory.
 
@@ -97,6 +100,7 @@ fn times<B: Gpu>(
     layer: &Layer,
     rows: &[u32],
     present: u32,
+    tile: Option<u32>,
 ) -> ares_gpu::Result<Vec<[f64; 3]>> {
     let shape = &layer.shape;
     let kernels = B::Kernels::load(device)?;
@@ -127,7 +131,7 @@ fn times<B: Gpu>(
         let act_bytes = B::Kernels::prefill_activation_bytes(PrefillPath::F16, shape.n_embd, n);
         let act = B::DeviceBuffer::new(device, act_bytes)?;
         let record = buffer(&record(shape, n))?;
-        let tile = B::ExpertRowKernels::tile_for(shape, n);
+        let tile = tile.unwrap_or_else(|| B::ExpertRowKernels::tile_for(shape, n));
         let plan = B::DeviceBuffer::new(device, shape.rows_plan_bytes(n, tile))?;
         let hidden = B::DeviceBuffer::new(device, shape.rows_hidden_bytes(n))?;
         let sums = buffer(&vec![0u8; 4 * (n * shape.n_embd) as usize])?;
@@ -204,6 +208,7 @@ fn main() {
         |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let only = arg("--device").map(|d| d.parse::<u32>().unwrap());
     let present = arg("--present").map_or(100, |p| p.parse().unwrap());
+    let tile = arg("--tile").map(|t| t.parse().unwrap());
     let rows: Vec<u32> = arg("--rows")
         .map_or(ROW_COUNTS.to_vec(), |r| r.split(',').map(|n| n.parse().unwrap()).collect());
     let types: Vec<(GgmlType, GgmlType)> = arg("--types")
@@ -237,8 +242,10 @@ fn main() {
         });
         for (gate_ty, down_ty) in &types {
             let layer = layer(*gate_ty, *down_ty);
-            let v = times::<Vulkan>(&device, &layer, &rows, present).expect("Vulkan");
-            let c = twin.as_ref().map(|d| times::<Cuda>(d, &layer, &rows, present).expect("CUDA"));
+            let v = times::<Vulkan>(&device, &layer, &rows, present, tile).expect("Vulkan");
+            let c = twin
+                .as_ref()
+                .map(|d| times::<Cuda>(d, &layer, &rows, present, tile).expect("CUDA"));
             for (i, n) in rows.iter().enumerate() {
                 let line = |t: &[f64; 3]| format!("{:.0} + {:.0} + {:.0}", t[0], t[1], t[2]);
                 let sum = |t: &[f64; 3]| t.iter().sum::<f64>();
