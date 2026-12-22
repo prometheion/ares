@@ -210,7 +210,11 @@ fn main() {
         .unwrap_or("Q4_K/Q5_K,Q6_K/Q6_K,IQ3_S/IQ3_S,IQ2_S/IQ2_S".into())
         .split(',')
         .map(|pair| {
-            let ty = |name: &str| ExpertShape::types().find(|t| t.name() == name).expect("a type");
+            let ty = |name: &str| {
+                ExpertShape::types()
+                    .find(|t| t.name().eq_ignore_ascii_case(name))
+                    .unwrap_or_else(|| panic!("no weight type {name}"))
+            };
             let (gate, down) = pair.split_once('/').expect("<gate and up>/<down>");
             (ty(gate), ty(down))
         })

@@ -109,6 +109,7 @@ dependencies = [
  "ares-cuda",
  "ares-quant",
  "ares-sampler",
+ "ares-testing",
  "ares-vulkan",
  "thiserror",
 ]
