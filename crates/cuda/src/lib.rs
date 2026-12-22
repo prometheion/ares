@@ -80,7 +80,7 @@ pub use kernels::{
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, OutputGate,
-    RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord,
+    RecurrentShape, RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord,
 };
 pub use layers::{
     DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, chunk_stripe,

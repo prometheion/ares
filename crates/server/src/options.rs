@@ -532,8 +532,8 @@ pub const OPTIONS: &[Opt] = &[
         "--context",
         "<TOKENS>",
         "Tokens of sequence state held for all sequences together; one request holds at \
-         most this or the model's own context. A model with full attention holds them in VRAM; \
-         one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
+         most this or the model's own context (--max-request-context may raise that past the \
+         model's own, with YaRN). A model with full attention holds them in VRAM; one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
          --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the \
          default gives them loads with a warning that says what is left for the experts and \
          the prompt cache [default: the model's own context, as far as VRAM holds it, or the \
@@ -1125,7 +1125,9 @@ pub const OPTIONS: &[Opt] = &[
         "<TOKENS>",
         "The most context one request may hold, its prompt and reply together, whatever its \
          max_tokens says: a bound of the server that requests do not set and that never raises \
-         what the model and the pool allow. A prompt of this many tokens or more is refused \
+         what the pool allows. Past the model's own context it turns YaRN on: a request may \
+         then hold up to it, within --context, under positions scaled by the factor that \
+         reaches it, which the load warns of. A prompt of this many tokens or more is refused \
          (400, context_length_exceeded, naming it), a reply ends with length when prompt and \
          reply reach it, and truncation auto cuts to it. It reserves nothing: --context \
          divided by the agents that must run side by side keeps that many requests inside the \

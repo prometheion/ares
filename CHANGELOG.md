@@ -27,6 +27,7 @@ the release's notes.
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
+- YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 
 ### Performance
@@ -45,6 +46,6 @@ the release's notes.
 
 ### Other
 
-- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484)
+- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484, #493)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - CI builds every kernel and shader on a machine that is not the author's (#3)
