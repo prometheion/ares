@@ -86,8 +86,32 @@ row is a second launch (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16).
 - and windows whose draft rows the block fills, from 2 rows to the longest window, for the time of
   its chain by length.
 
-The steps that run keep the table true ([below](#prices-that-stay-true)). A context term (per cell
-a row reads) is fitted separately (`ares_sched::PriceTable`).
+The steps that run keep the table true ([below](#prices-that-stay-true)).
+
+**Rounds and steps for prompts have a table each** (`ares_sched::PriceTable`,
+`Conductor::prices` and `prompt_prices`). Both start from the load's measurement, and each step
+corrects its own. The drafts are chosen from the rounds' table, the size of a prompt's step and the
+share from the prompts'. A table has a term for the cells its rows read, and a cell costs a round
+about fifteen times what it costs a prompt's step, whose hundreds of rows read it together (27B on
+the two cards: 0.20 ms against 0.013 for 1,000 cells). One term over both followed whichever ran
+last, and had prompts read in steps too small.
+
+**The cells of a round are those its rows really read** (`Load::window`):
+
+- the rows of a chain read the cells before the window together, once, whatever the chain's length;
+- every row of a tree reads them again, since the rows see different ancestors
+  (`Planner::tree_row`). A tree of eight rows costs the 27B about 45 ms more than a chain of eight
+  at 32K cells and 1 ms more at 1K, so trees are chosen at the start of a context and chains deep
+  in one;
+- where a row selects its cells (`Model::attention_span`), every row counts its own span.
+
+**What a cell costs is what steps take beyond the load's price of their rows**, over the cells they
+read: one number, a line through zero (`ExcessFit`). Every step that reads cells tells it, also
+where all have the same rows at the same depth (one request that decodes). A step counts by the
+square of its cells, and hardly while its rows stand shallower than about 1,000 cells, where a busy
+machine's milliseconds would be read as dear cells. A model whose steps wait for what they fetch
+takes longer than at load for other reasons, so its term is fitted together with base and rows over
+the steps that ran (`ContextFit`).
 
 ### Acceptance is measured per drafter, position and sequence
 
@@ -153,6 +177,12 @@ without the size and is replaced by one step at the trial price. A size not take
 trial price cannot pay at any price. Trying costs at most two steps per size in 256, and their rows
 still verify drafts. The prompt's share of the time (`Share`) reads the plain prices, so a trial
 price never shortens a prompt's turn.
+
+The size of a prompt's step follows the same rule (`Conductor::piece_rows`): it is halved while its
+price is above `RuntimeConfig::piece_ms`, and once the price of the size above the one that fits is
+old (256 steps for prompts without it), that size is taken where it fits at the trial price. Only
+the next size, so that a trial takes about twice the time of a step that fits and not many times
+(`a_size_of_a_prompts_steps_that_was_given_up_is_tried_again_and_taken_back`).
 
 **The measurement at load stays.** It gives every size a price before the first request, all taken
 under the same conditions, which fixes the table's shape (where a launch ends), and its first steps

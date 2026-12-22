@@ -37,6 +37,7 @@ the release's notes.
 - Missed experts read in RAM by the card where the load measures it faster (#243)
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
+- Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#0)
 
 ### Bug fixes
 
