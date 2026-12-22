@@ -32,8 +32,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - A test runs Muse Glimmer from the prompt cache past its attention window.
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
-  - #210: K and V streamed from the SSD beyond RAM, with the drive's writes cut to the least;
-  - #93: read-ahead within the drive's budget.
+  - #93: experts read ahead of their use, within the drive's budget.
 - **Speed:**
   - several agents at once, the first part of #451: prompts are read faster while other replies are written. Replies keep their speed beside a prompt today, where llama.cpp and Strata nearly stop them, but over a whole run Ares gets only 15 to 20 % more done;
   - #161 and #245 for agent runs: a turn asked again resumes at its prompt's end (8 times slower than Strata today), and an idle conversation does not slow every later request;
@@ -65,6 +64,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Features:** #360, #27, #209, #282, #328, #310, #312.
 - **Speed:**
   - mixtures and two cards: #196, #338, #339, #342, #366, #414, #415, #425, #172, #211;
+  - #210: K and V streamed from the SSD beyond RAM, and what is left of cutting the drive's writes;
   - steps: #354, #341;
   - DFlash: #247 with experts in RAM, #22 on a split by layers;
   - drafting: #456, #57, #205, #359, #358;
