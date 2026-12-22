@@ -3208,8 +3208,12 @@ fn a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses() {
 /// ahead of the layer's router (#304, `runtime/stream.rs`): the first round of a layer reads them
 /// where they lie, behind their uploads, and the CPU takes no part. In every placement (a split
 /// by layers handed over in groups, so that the halves serve layers of two groups in turn) the
-/// layers find their misses streamed, and the prompt's own token is the reference's, as it is for
-/// passes that route their experts.
+/// layers find their misses streamed, and every token of the answer is the reference's or a near
+/// tie of it, read along the answer, as for passes that route their experts: a half read before
+/// its uploads landed, or with another layer's experts, moves the tokens after the prompt's too.
+/// (Where the CPU took a part of a routing pass's misses, its 8-bit rows flip the made-up model's
+/// near ties after the prompt from run to run, and the prompt's own token is held:
+/// [`a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses`].)
 #[test]
 fn a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes() {
     if !enabled() {
@@ -3234,13 +3238,13 @@ fn a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes() {
             runtime.shutdown();
             let (streamed, missing) =
                 (wide.streamed - before.streamed, wide.missing - before.missing);
+            let on_cpu = wide.cpu_experts - before.cpu_experts;
             eprintln!(
                 "STREAM {placement:?} {streams:?}: {streamed} experts streamed ({} layers, {} \
-                 uploads, {:.1} MiB), {missing} missed, {} on the CPU; {said:?}",
+                 uploads, {:.1} MiB), {missing} missed, {on_cpu} on the CPU; {said:?}",
                 store.stream_layers,
                 store.stream_uploads,
                 store.stream_bytes as f64 / (1 << 20) as f64,
-                wide.cpu_experts - before.cpu_experts,
             );
             match streams {
                 Streams::Always => {
@@ -3251,12 +3255,11 @@ fn a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes() {
                 }
                 _ => assert_eq!((streamed, store.stream_layers), (0, 0)),
             }
-            assert_near_the_reference(
-                &format!("{placement:?} {streams:?}"),
-                &path,
-                &prompt,
-                &said[..1],
-            );
+            let what = format!("{placement:?} {streams:?}");
+            assert_near_the_reference(&what, &path, &prompt, &said[..1]);
+            if on_cpu == 0 {
+                assert_near_the_reference_after_drift(&what, &path, &prompt, &said);
+            }
         }
     }
 }
