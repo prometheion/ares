@@ -55,7 +55,10 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 ## 3. After the first release
 
-- **Profiling** (#451) of every pipeline step and kernel, and of serving many at once: what is left of parallel requests, and several models side by side over the unified expert cache and shared K and V. What it finds is built here, new methods included.
+- **The mixture pipeline as a whole** (#451), the first large work after the release: large gains from the system around the kernels, new approaches included, even where they rewrite much of it.
+  - First one profile of the whole engine: every step and kernel, many requests at once, and several models side by side.
+  - Then how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out, as one design. Ideas are tested against recorded agent runs before they are built.
+  - Cheap changes with a clear gain are built at once.
 - **Bugs at the edges:**
   - drafting and determinism: #356, #82;
   - the prompt cache: #29, #364, and #483: a long conversation kept in RAM takes the experts' room, so a resumed prompt of 1M tokens is slower than a cold one;
