@@ -189,6 +189,8 @@ position each, one after the other (`ares_runtime::ImagePositions::Sequential`: 
 Glimmer's image chunks no 2D positions), and the text after it goes on behind them. The language
 model puts every input row, the image's too, through its weightless RMS norm, as llama.cpp's
 does.
+Video is refused by name: the template has a place for it, but its frames would have to be
+decoded by a decoder under a licence Ares may take (llama.cpp uses ffmpeg).
 
 **On the device** (`device`, `DeviceTower<B: Gpu>`) the pass runs on Qwen's kernels where they
 are the same operation and on kernels of its own where Glimmer's differ, on CUDA and on Vulkan:

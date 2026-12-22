@@ -363,7 +363,8 @@ through its own projector (`mmproj-Muse-Glimmer-1.5-30B-*.gguf`, projector type
 `muse-glimmer-1.5`; at most 1024 rows an image unless `--image-max-tokens` says more). The
 projector of another model is refused. Without it, a request with an image is refused. Images
 come as data URLs in all three API styles ([api.md](api.md#images),
-[options.md](options.md#images)).
+[options.md](options.md#images)). Video, which Muse Glimmer's template has a place for, is
+refused by name ([api.md](api.md#images)).
 
 ## What was run
 
