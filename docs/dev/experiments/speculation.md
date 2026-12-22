@@ -542,32 +542,50 @@ rounds are within 1.3 % of each other, the table holds the second.
 
 **Decode on Vulkan with and without the drafter.** The 27B `Qwen3.8-27B-UD-IQ2_XXS` (no MTP block)
 on the RTX 4070 alone, `--backend vulkan --devices Vulkan0 --context 20480 --parallel 1`, release
-builds; A is origin/main d3b2d745 with `--drafters none` (main refuses the DFlash drafter on Vulkan,
+builds; A is origin/main 3d6d7921 with `--drafters none` (main refuses the DFlash drafter on Vulkan,
 and its default would fetch the MTP block), B the branch with `--drafters
 Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (the first load, not measured, kept the drafter as it is: 2.11
-drafts of three right), C the branch with `--drafters none`. One server per run; each run asks a
-German, an English and a code task of 256 tokens at depth 0, then a German and an English summary
-after a prompt of 15,765 tokens (the second reads its last 7,570 again), greedy. Runs A1 B1 (load
-1.6 to 2.9) and A2 B2 C2 (load 0.9 to 10.1, falling), each pair in one `gpu.sh exclusive` hold.
-Tokens per second (drafts accepted of proposed):
+drafts of three right, against 1.97 in Q2), C the branch with `--drafters none`. One server per
+run; each run asks a German, an English and a code task of 256 tokens at depth 0, then a German and
+an English summary after a prompt of 15,765 tokens (the second from the cache, 7,552 tokens of it
+read again), greedy. Two rounds of A B C in one `gpu.sh exclusive` hold, load 2.1 to 1.0. Tokens
+per second (drafts accepted of proposed):
 
 | Run | German | English | Code | German at 16K | English at 16K |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| A1 main | 47.5 | 48.0 | 47.8 | 9.3 | 9.3 |
-| B1 DFlash | 67.7 (144/316) | 77.5 (160/270) | 87.7 (166/258) | 48.9 (157/299) | 49.2 (162/351) |
-| A2 main | 46.0 | 47.7 | 47.9 | 9.3 | 9.3 |
-| B2 DFlash | 72.4 (149/339) | 75.7 (167/289) | 66.5 (160/306) | 44.9 (153/256) | 50.6 (167/375) |
-| C2 branch, no drafts | 47.0 | 48.2 | 48.3 | 42.3 | 42.3 |
+| A1 main | 46.4 | 48.1 | 48.2 | 9.3 | 9.3 |
+| B1 DFlash | 72.5 (149/343) | 76.5 (166/291) | 58.9 (160/330) | 51.2 (158/297) | 52.4 (155/295) |
+| C1 branch, no drafts | 47.3 | 48.7 | 49.0 | 42.8 | 42.9 |
+| A2 main | 47.3 | 48.8 | 49.0 | 42.8 | 42.8 |
+| B2 DFlash | 68.4 (152/365) | 73.4 (173/310) | 59.9 (153/246) | 46.4 (66/140) | 55.6 (157/278) |
+| C2 branch, no drafts | 47.2 | 48.8 | 48.6 | 42.7 | 42.7 |
 
-- **At depth 0 the drafter decodes 50 to 61 % faster** (German +50 %, English +60 %, code +61 %, the
-  sums of both pairs), with 44 to 64 % of its drafts accepted. The branch without drafts (C2)
-  decodes as main does there (within 1 %).
-- **At 16K main's steps of one row took 108 ms** (9.3 tok/s in both A runs), the branch's 23.6 ms
-  without drafts (C2). That is the step of [vulkan-host-after-long.md](vulkan-host-after-long.md)
-  ("Found beside it: attention at 31k cells"), where one binary gave both and the attention's
-  launches made the difference; it was not profiled here. The branch does not change the attention;
-  main read the prompt faster (31.5 and 32.0 s against 38.5 s), so it may have read it in other
-  pieces. Against C2 the drafter decodes 6 to 20 % faster at 16K (one run of C).
-- The greedy texts differ between servers even without drafts (A1 against A2: other token hashes on
-  every task), so the hashes cannot hold A to B. That the text with drafts is the text without is
-  the tests' matter (`qwen35_mtp_runtime`, `real_drafts`).
+- **The drafter decodes 22 to 54 % faster at depth 0 and 14 to 26 % faster at 16K** (B against C,
+  the sums of both rounds: German +49 %, English +54 %, code +22 %; at 16K German +14 %, English
+  +26 %), with 42 to 62 % of its drafts accepted.
+- **Without drafts the branch decodes as main does**: A2, C1 and C2 within 1 % on every task, and
+  their texts are the same token for token (the same hashes on all five tasks).
+- **A1's 9.3 tok/s at 16K is a load of main's, not main**: its decode step of one row took 108
+  ms against 23.4 ms. Its load reserved 218.3 KiB of attention plans and 221.9 MiB of step scratch
+  where every fast load reserved 231.4 KiB and 225.8 MiB, and its texts differ from A2's on every
+  task. A plan's bytes follow the planner's target (`PlanConfig::plan_bytes_bound`,
+  `crates/vulkan/src/attention/plan.rs`), which a dense model's part measures again when it loads
+  its attention kernels (`dense/part.rs`, `resident_workgroups`), a ladder step apart from one load
+  to the next; a mixture keeps the first measurement for the process (`kept_plan`), a dense part
+  does not. Five loads more under `gpu.sh shared`, with the file's pages dropped from the page
+  cache before three of them: three took the small plan, among them one of the branch without
+  drafts (C) and one of main (A), which both decoded the 16K German summary at 9.3 tok/s with
+  the same text; a load of main and one of the branch (from a cold file) took the big plan and
+  both decoded it at 40.9 tok/s, with the same text. So the slow decode at 16K is not the
+  branch's: main and the branch alike decode slowly after a load that measured the small
+  target. It is the step of [vulkan-host-after-long.md](vulkan-host-after-long.md) ("Found
+  beside it: attention at 31k cells"), where the same binary gave both.
+- With drafts the texts part from the texts without on most tasks (B1, B2 and C differ, B2 at 16K
+  in German does not): rows verified together may round otherwise than one at a time, and over
+  256 tokens a near tie flips (the determinism of #363 and #457). That the text with drafts is
+  the text without is held at a short reply by the tests (`real_drafts`' Vulkan DFlash test,
+  `qwen4exp_runtime`).
+- A load takes 4.5 s without the drafter (A2, C1, C2) and 5.1 to 5.8 s with it (B1, B2: its 1.05
+  GiB of weights), from the start of the process to its first answer to `/v1/models`; the first
+  load with the drafter, which writes it in Q2 and measures both in loads of their own, took 117
+  s. A server stops in 0.2 to 0.3 s (the engine in 180 to 233 ms).
