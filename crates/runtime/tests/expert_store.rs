@@ -3800,7 +3800,10 @@ fn a_stream_reads_ahead_what_no_tier_holds_into_free_ram_slots_only() {
     rig.store.begin_step().unwrap();
     assert_eq!(rig.store.stream_ahead(0, &|_| true), 8);
     assert_eq!(rig.store.stream_ahead(1, &|e| e % 2 == 1), 4);
-    rig.settle_guesses(|store| (8..EXPERTS).all(|e| store.in_ram(0, e)));
+    // Both layers' reads: those of layer 1 may land after layer 0's.
+    rig.settle_guesses(|store| {
+        (8..EXPERTS).all(|e| store.in_ram(0, e) && store.in_ram(1, e) == (e % 2 == 1))
+    });
     for expert in 8..EXPERTS {
         assert!(rig.store.in_ram(0, expert), "layer 0 expert {expert}");
         assert_eq!(rig.store.in_ram(1, expert), expert % 2 == 1, "layer 1 expert {expert}");
