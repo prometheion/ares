@@ -22,7 +22,11 @@
 //!
 //! The first layer of a pass streams its own and the next layer's at the pass's start, the
 //! last streams nothing ahead. A pass handed over in groups streams every layer of every group
-//! in the order it runs them. A paused pass keeps its loan, so what is streamed stays valid.
+//! in the order it runs them. A paused pass keeps its loan, so what is streamed stays valid. Its
+//! step ends behind its kernels, not behind the uploads of the next layers: a pass given up while
+//! paused leaves them on their way into the loan, and the pass that takes the loan over waits
+//! until the store has seen them land (`ExpertStore::streaming`), since its rows may lie where
+//! the halves lay.
 //!
 //! Whether a pass streams is decided when it takes its loan, per device, from what this machine
 //! measured: the experts a layer of the part lacks in VRAM, with its share of what the pass's

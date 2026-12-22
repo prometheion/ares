@@ -403,8 +403,12 @@ every other request waiting for seconds.
   and finds the streamed experts in its table. A streamed layer has no CPU share and guesses
   nothing it streamed; what the stream did not bring (only in the file, beyond the half) comes
   through transit after the record as before. Until both are measured (the first pass after a
-  load) and where the link is the slower, a pass routes its experts. Lent with the pass, the
-  halves cost decode nothing (a permanent transit of a whole layer cost 80 slots of VRAM).
+  load) and where the link is the slower, a pass routes its experts. A paused pass's step ends
+  behind its kernels, not behind the uploads of its next layers: a pass given up while paused
+  leaves them on their way into its loan, and a pass that takes the loan over waits until the store
+  has seen them land (`ExpertStore::streaming`) before its rows go where the halves lay. Lent with
+  the pass, the halves cost decode nothing (a permanent transit of a whole layer cost 80 slots of
+  VRAM).
   `ModelOptions::streams` forces either way for tests and measurements
   (`a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes`).
 - *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its

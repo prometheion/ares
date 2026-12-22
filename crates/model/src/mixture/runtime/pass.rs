@@ -637,6 +637,15 @@ impl<B: MixtureGpu> Flow<B> {
             let top = &tops[device];
             // What the loan of the pass before holds, which this pass is laid out in.
             let taken = pieces[device].clone();
+            // A pass given up while paused (a pause ends its step behind its kernels) may have
+            // left its stream's uploads of the next layers on their way into the loan, and this
+            // pass's rows lie where its halves lay: they land first. A new loan waits for them
+            // in `lend_pieces`.
+            while !lend && feed.store.streaming(device) {
+                self.check(started, "the stream of the pass before landed in its loan")?;
+                feed.store.poll().map_err(|e| invalid(e.to_string()))?;
+                std::hint::spin_loop();
+            }
             let asked: Vec<u64> = (0..pieces[device].len())
                 .map(|k| {
                     layout.held.get(k).copied().unwrap_or(0) + top.get(k).copied().unwrap_or(0)

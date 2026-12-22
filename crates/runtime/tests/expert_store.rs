@@ -3808,3 +3808,42 @@ fn a_stream_uploads_what_vram_lacks_into_the_loan_the_hottest_first() {
     rig.store.return_scratch(0).unwrap();
     rig.settle();
 }
+
+/// A pass given up between the micro-batches of a layer leaves its stream's uploads on their way
+/// into its loan: its step ended behind its kernels, not behind the uploads. The store says so
+/// until the device has run them, also between steps, so that a pass that takes the loan over
+/// waits for them before it writes its rows where the halves lay (`place_pass` of `ares-model`).
+#[test]
+fn a_streams_uploads_are_on_their_way_until_the_device_has_run_them() {
+    let mut rig = rig(8, 16, |config| config.stream_slots = vec![5]);
+    for first in [0u32, 8] {
+        let picks: Vec<u32> = (first..first + 8).collect();
+        rig.step(&[&picks, &picks, &picks]);
+    }
+    rig.settle();
+    let loan = lend_one(&mut rig.store, 10 * SLOT_BYTES).unwrap().expect("a loan");
+    rig.settle();
+    assert!(rig.store.scratch_ready(0).unwrap());
+    let half = StreamHalf { pool: loan.pool, at: u64::from(loan.first) * loan.stride, slots: 5 };
+    assert!(!rig.store.streaming(0), "nothing streamed yet");
+
+    rig.store.begin_step().unwrap();
+    let streamed = rig.store.stream_layer(0, &half, &|_| true).unwrap();
+    assert!(!streamed.is_empty(), "VRAM lacks experts that RAM holds");
+    // The device has run everything before the stream: what waits is its uploads.
+    let uploads = rig.store.device(0).waiting();
+    assert!(uploads > 1, "{uploads} operations");
+    rig.store.end_step().unwrap();
+    // The step has ended, the device has not run the uploads: polled, they are on their way.
+    rig.store.poll().unwrap();
+    assert!(rig.store.streaming(0), "the uploads went before the device ran them");
+    // All but the last upload: still on their way.
+    rig.store.device_mut(0).run(uploads - 1);
+    rig.store.poll().unwrap();
+    assert!(rig.store.streaming(0), "the uploads went before the last ran");
+    rig.store.device_mut(0).run(usize::MAX);
+    rig.store.poll().unwrap();
+    assert!(!rig.store.streaming(0), "the uploads stayed after they ran");
+    rig.store.return_scratch(0).unwrap();
+    rig.settle();
+}

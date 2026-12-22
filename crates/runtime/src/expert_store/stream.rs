@@ -82,6 +82,16 @@ impl<D: SlotDevice> ExpertStore<D> {
             .filter(|(slots, stride)| *slots > 0 && *stride > 0)
     }
 
+    /// Whether uploads of a pass's stream into the loan of `device` are on their way, as far as
+    /// the store has polled the device ([`ExpertStore::poll`]). A pass given up between the
+    /// micro-batches of a layer leaves the uploads of its next layers on their way: its step
+    /// ended behind its kernels, not behind the uploads. A pass that takes its loan over lays
+    /// its rows out where the halves lay, so it waits until this is `false` (a new loan waits so
+    /// in [`ExpertStore::lend_pieces`]).
+    pub fn streaming(&self, device: usize) -> bool {
+        self.transit.streams.on_its_way.get(device).is_some_and(|queue| !queue.is_empty())
+    }
+
     /// Uploads into `half` the experts of `layer` that `owned` names, VRAM neither holds nor has
     /// on its way, and the RAM tier holds, the hottest first, as many as the half has slots:
     /// returns each with the byte of its pool where it starts (the half's `at` and a stride
