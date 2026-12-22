@@ -168,7 +168,7 @@ What is left out is decided from the devices and the model, and the log says how
 | --- | --- | --- |
 | `--mmproj <FILE>` | The projector the model reads images through: the `mmproj` GGUF of its image tower. Images come in requests as data URLs; remote URLs are not fetched. | none: images are refused |
 | `--mmproj-weights <ram\|vram>` | Where the projector's weights stay between images: `ram` (page-locked inside `--ram`, uploaded block by block for every new image) or `vram` (about 0.9 GiB that the context gives up). Only with `--mmproj`. | `ram` |
-| `--image-max-tokens <ROWS>` | The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096). Only with `--mmproj`. | `4096`, as llama.cpp |
+| `--image-max-tokens <ROWS>` | The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's projector). Only with `--mmproj`. | the projector's, as llama.cpp: `4096` for Qwen's, `1024` for Muse Glimmer's |
 
 ## LoRA adapters
 

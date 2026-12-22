@@ -36,7 +36,7 @@ use crate::dense::Shape;
 use crate::dense::{DenseArchitecture, Tensors};
 use crate::pipeline::model::{self, text_half};
 use crate::pipeline::{self, step::Settle};
-use crate::qwen3vl::{Projector, TowerAt};
+use crate::vision::{Projector, TowerAt};
 
 /// How to spread the model over the devices.
 #[derive(Clone, Debug, PartialEq)]

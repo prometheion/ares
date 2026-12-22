@@ -1,8 +1,14 @@
 # The image tower
 
-`ares-model::qwen3vl` holds the projector both language models read images through
-(`clip.projector_type = qwen3vl_merger`; one file per model, the same shape with other weights
-and another output width). It sits beside `qwen35` and `qwen4exp` with the same parts:
+Two projectors are built. `ares-model::qwen3vl` holds the one the Qwen models read images
+through (`clip.projector_type = qwen3vl_merger`; one file per model, the same shape with other
+weights and another output width); `ares-model::muse_glimmer::vision` holds Muse Glimmer's
+(`clip.vision.projector_type = muse-glimmer-1.5`, [below](#muse-glimmers-projector)), which
+reuses its kernels, its homes and its device code where the two passes agree.
+`ares-model::vision` is what a model sees of either: it reads the projector type of a file and
+opens the projector it names (`vision::Projector`, `vision::TowerAt`), with the markers its
+images are written between in a prompt (`vision::Markers`). Qwen's sits beside `qwen35` and
+`qwen4exp` with the same parts:
 
 | Part | What it is |
 | --- | --- |
@@ -135,6 +141,80 @@ Both projectors, all 21 cases up to 4060 rows:
   cards and in both homes.
 
 </details>
+
+## Muse Glimmer's projector
+
+`ares-model::muse_glimmer::vision` has the same parts as `qwen3vl` (`config`, `weights`,
+`synthetic`, `image`, `reference`, `device`, `plan`, `projector`), each read strictly: an unknown
+`clip.*` key, another projector type, a merge other than 2 x 2, a bias the pass has no place
+for (the patch kernels and the adapter have none) and a missing or misshapen tensor are refused
+by name. The graph is llama.cpp's `mtmd` for this projector (`models/muse-glimmer.cpp` and
+`build_vit` in `mtmd-graph.cpp` at 50283ac0), stage by stage.
+
+**Pixels** (`image`). The size rule is transformers' `get_aspect_ratio_preserving_size` as
+`muse_glimmer_grid_size` writes it, in `f64`: in cells of 28 pixels (two patches of 14 a side),
+the sides are scaled down by the square root of the excess when they cover more than the most
+rows, rounded down and up, and of the four sizes that fit the one whose ratio of height to width
+is closest to the image's is taken, the larger on a tie (none fits: both rounded, at least one
+cell). The most is `--image-max-tokens`, 1024 by default as llama.cpp's for this projector
+(`set_default_max_tokens`; it takes 4096); there is no least. The image is stretched to that
+size with Pillow's Lanczos filter (`qwen3vl::resize` with `Resample::Lanczos`, the same 22-bit
+fixed point as the bicubic one) and normalised with mean and std 0.5.
+
+**The pass** (`reference`):
+
+1. Patch rows of 588 values through the sum of the two patch kernels (no bias), plus the 32 x 32
+   learned position table resized bilinearly to the grid at half cells (ggml's `UPSCALE`
+   without aligned corners, its arithmetic: `a (1 - dx)(1 - dy) + b dx (1 - dy) + c (1 - dx) dy
+   + d dx dy`).
+2. The rows in window order (`muse_glimmer_sp_perm`): windows of 32 x 32 patches row by row over
+   the grid, those at the right and bottom edges cut, and inside a window its patches row by row
+   (`image::Order`). Every window is then a range of rows.
+3. `v.pre_ln`, then 50 blocks: layer norm; query, key and value, three matrices with bias; query
+   and key rotated by ggml's 2D rotation (`build_rope_2d`, normal mode: neighbouring pairs; the
+   first 48 values of a head by the patch's column plus one, the last 48 by its row plus one,
+   base 10000 over 48 values); attention over the patch's window in the sparse blocks and over
+   the image in every fourth block and the last (13 of 50); the output matrix with bias; the
+   residual; layer norm; up with bias, the exact GELU (`erf`), down with bias; the residual.
+4. `v.post_ln`, the rows back in the grid's order, and every 2 x 2 cell of patches into one row
+   of 6144 values, channel by channel (`c * 4 + s`, patch `s` of the cell row by row).
+5. The adapter: `mm.0` (6144 to 4096), the exact GELU, `mm.1` (4096 to 4096), the exact GELU,
+   `mm.2` (4096 to the language model's 6656). No biases.
+
+In a prompt an image is `<|image_start|>`, one `<|patch|>` per row, `<|image_end|>` (the
+markers `mtmd` writes for this projector). As for Qwen's, an image part reaches the template as
+text with the private-use character at its place, as llama-server hands it its media marker, so
+the `<|patch|>` the template writes for an image part of its own is not used. Its rows take one
+position each, one after the other (`ares_runtime::ImagePositions::Sequential`: llama.cpp gives
+Glimmer's image chunks no 2D positions), and the text after it goes on behind them. The language
+model puts every input row, the image's too, through its weightless RMS norm, as llama.cpp's
+does.
+
+**On the device** (`device`, `DeviceTower<B: Gpu>`) the pass runs on Qwen's kernels where they
+are the same operation and on kernels of its own where Glimmer's differ, on CUDA and on Vulkan:
+
+| Piece | How |
+| --- | --- |
+| Products | the tile kernels' f16 path, as Qwen's tower. The Q4_K_M file's blocks are Q4_1 (query, key, output, up) and Q8_0 (value, down); the adapter is BF16. The patch matrix (588 inputs) gets zero columns to the backend's step: 608 on CUDA, 640 on Vulkan. `mm.0`'s columns are permuted at load so that a merged row is the four patch rows side by side (device column `s * 1536 + c` is the file's `c * 4 + s`), which the gather and the norm write in one pass; a quantized `mm.0` would be stored as F16 for that. |
+| Row kernels | the f32 norm (`v.pre_ln`, in place on the residual), the exact GELU writing the next product's f16 input (`tower_gelu_erf_f16`; on Vulkan the erf of llama.cpp's `unary_ops.glsl`), the positions at half cells (`positions_at`, the host's arithmetic), the rotation of the three planes with their biases (`rotate_planes`, angles built by multiplying on in `f32` as the reference does), and the gather of the patch rows into the merged rows (`gather`). The norms with an f16 output, the residual and the placing of parts are Qwen's. |
+| Attention | Qwen's kernel in a variant for heads of 96 values (`attention_window`: a range of rows attends over itself), launched once per window in the sparse blocks and once over the image in the global ones. CUDA: 53248 bytes of shared memory a block; Vulkan: 14336 (tiles) and 27904 (cooperative matrices), chosen at load by timing as for Qwen's. |
+| Weights | the units are the stem, the 50 blocks and the adapter's matrices in parts no larger than a block; both homes as Qwen's (`crate::vision::placed`, shared), the same rows bit for bit. |
+
+### Checked
+
+- `muse_glimmer_vision` (host): the configuration and its refusals by name, the size rule
+  against llama.cpp's formula, the window order, the positions at half cells, the layout of the
+  real file's units (none larger than a block; the scratch about 209 MiB at 1024 rows) and
+  `mm.0`'s column order.
+- `muse_glimmer_vision_real` against llama.cpp's CPU (`llama-mtmd-debug` at 50283ac0, `-fa off`,
+  the Q4_K_M file; checkerboard, gray and rainbow at 224 and 476 pixels). llama.cpp's CPU path
+  rounds the input of every Q4_1 and Q8_0 matrix to 8 bits in blocks of 32, the pixels and the
+  patch kernels to f16 and the adapter's input to bf16; the reference with those roundings
+  (`Arithmetic::ForkCpu`) gives every stage's sum of the first block within 2.6e-5 of llama.cpp's
+  (a part of the sum of the magnitudes) and of every block within 1.3e-3. Its rows are 0.03 to
+  0.11 from llama.cpp's (relative root of the squared differences), the exact reference's 0.10
+  to 0.23: the 8-bit roundings alone move the rows 0.11 to 0.26 through 50 blocks, and two
+  images are 0.72 to 1.12 apart.
 
 ## Images in a prompt
 

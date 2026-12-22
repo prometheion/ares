@@ -134,6 +134,9 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   - `qwen4exp` (`crates/model/src/qwen4exp/synthetic`): mixtures of experts and dense Qwen4
     shapes, small and of realistic widths written streamed (`q4synth`).
   - `qwen3vl` (`crates/model/src/qwen3vl/synthetic`): the made-up `clip` projector.
+  - `muse-glimmer-1.5` (`crates/model/src/muse_glimmer/vision/synthetic.rs`): Muse Glimmer's
+    made-up projector, small (`Shape::small`, for the host tests) or with the real one's heads
+    of 96, patches of 14 and block types (`Shape::device`, for the device tests).
   - `muse-glimmer` has no generator in the module: `crates/model/tests/muse_glimmer.rs` writes its
     own small made-up files (sliding and full layers) for the reference and the pipeline on one
     device and on a tensor split, and `ARES_TEST_MUSE` names the real file for the tokenizer and
@@ -150,7 +153,10 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   tests (`qwen3vl_device`, with `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN4_35B_MMPROJ` and
   `ARES_TEST_QWEN3VL_FLASH`, the projectors of the 27B, the 35B and Flash-Next) run the
   tower on every Vulkan device against the exact reference and, with `ARES_TEST_CUDA=1` too,
-  against the CUDA tower of the same card. Splits and CUDA graphs are CUDA's only.
+  against the CUDA tower of the same card. Muse Glimmer's tower (`muse_glimmer_vision_device`)
+  runs its made-up projector, and with `ARES_TEST_MUSE_MMPROJ` the real one, on every CUDA card
+  and every Vulkan device against the exact reference, and Vulkan against CUDA on the same card.
+  Splits and CUDA graphs are CUDA's only.
 - **One standard for both backends.** The crate `ares-testing` (`crates/testing`, never
   published) holds what the crates' tests share: a generator with a fixed sequence, weight
   blocks of every type, the CPU emulation of a weight product with its allowed deviations
@@ -182,6 +188,8 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
+| `ARES_TEST_MUSE_IQ2` | Muse Glimmer 1.5 30B in IQ2_XXS (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, one card), which `real_images` serves with its projector on CUDA and on Vulkan |
+| `ARES_TEST_MUSE_MMPROJ` | Muse Glimmer's image projector (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`), for the tower's tests and `real_images` |
 | `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense` |
 | `ARES_TEST_QWEN4_T2_BYTES` | T2 with a byte-level vocabulary (`q4synth OUT dense-35b q4_k 1 bytes`), which `real_qwen4_dense` serves |
 | `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN3VL_FLASH` | the image projectors of the 27B and of Flash-Next (the 27B's also for `real_images`, which reads an image with `ARES_TEST_QWEN38_27B_IQ2` on CUDA and on Vulkan) |
@@ -201,6 +209,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN3VL_REF` | llama.cpp's reference dumps of the image tower (`pixels/<pattern>-<side>.f32`) |
 | `ARES_TEST_QWEN3VL_PILLOW` | own images as bytes (`manifest.txt`, `<name>.src.rgb`), resized and normalised here |
 | `ARES_TEST_QWEN3VL_ROWS` | where the reference's rows of every image case are kept, computed when missing; the Vulkan image tests keep the CUDA tower's rows of their own images there too (`<case>.cuda.f32`, written by a run with CUDA, read by a run without) |
+| `ARES_TEST_MUSE_REF` | llama.cpp's dumps of Muse Glimmer's tower (`<pattern>-<side>-faoff.bin` and `.sums`, from `llama-mtmd-debug`; the test makes the patterns' pixels itself), for `muse_glimmer_vision_real` |
 | `ARES_TEST_LLAMA_TOKENIZE` | a working `llama-tokenize`, which one tokenizer test asks |
 
 </details>
@@ -234,6 +243,8 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN3VL_MAX_ROWS` | the largest image to run, in rows (4096 adds the Vulkan tests' 2048 x 2048 image) | `1024` |
 | `ARES_TEST_QWEN3VL_SIDE` | the largest side the CPU tower test runs | `512` |
 | `ARES_TEST_QWEN3VL_THREADS` | threads of the image reference | all |
+| `ARES_TEST_MUSE_SIDE` | the largest side `muse_glimmer_vision_real` runs | `476` |
+| `ARES_TEST_MUSE_STAGES` | set: `muse_glimmer_vision_real` prints every stage's sum beside llama.cpp's | off |
 | `ARES_TEST_QWEN3VL_PEAKS`, `ARES_TEST_QWEN3VL_STAGES` | set: print every block's largest values, every stage's sum beside llama.cpp's | off |
 | `ARES_TEST_VERBOSE` | set: the attention tests print every case | off |
 

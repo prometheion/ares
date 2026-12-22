@@ -31,7 +31,6 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::mixture::placement::layer_bounds;
-use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
     Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
@@ -39,6 +38,7 @@ use ares_model::qwen4exp::device::{
     reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
+use ares_model::vision::Projector;
 use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile};
 use ares_runtime::worth::{self, ExpertPrices};
 use ares_runtime::{Model, Runtime};

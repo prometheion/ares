@@ -60,6 +60,13 @@ From its Vulkan backend (op_gelu_erf of
 ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl at commit
 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb): the approximation of erf in the
 exact GELU (crates/vulkan/shaders/tower_gelu_erf_f16.comp).
+From its multimodal library (tools/mtmd at commit
+50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb: models/muse-glimmer.cpp,
+mtmd-graph.cpp, mtmd-subcontext.cpp, mtmd.cpp): Muse Glimmer's projector as
+that code computes it, written anew in crates/model/src/muse_glimmer/vision
+(the size rule of muse_glimmer_grid_size, the window order of the patches
+and its inverse, the 2D rotation of build_rope_2d, the merge of 2 x 2
+patches and its column order, the markers around an image).
 
 MIT License
 

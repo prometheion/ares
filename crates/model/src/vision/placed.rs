@@ -1,5 +1,5 @@
 //! Where an image tower's weights stay between images, and how a pass reaches them: the part
-//! the towers share ([`crate::qwen3vl::DeviceTower`]).
+//! both towers share ([`crate::qwen3vl::DeviceTower`], [`crate::muse_glimmer::vision`]).
 //!
 //! A tower lays its weights out as one image of bytes cut into *units* that a pass uses one
 //! after the other (its plan). In [`Home::Vram`] the image is uploaded once and a unit is read

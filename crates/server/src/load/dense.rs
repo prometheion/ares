@@ -28,8 +28,8 @@ use ares_model::dense::{
     Dense, DenseArchitecture, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape,
     Spread, checkpoint_bytes, fit_shares,
 };
-use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::MixtureGpu;
+use ares_model::vision::Projector;
 use ares_runtime::{Backend, Runtime, worth};
 use ares_tokenizer::Tokenizer;
 
@@ -86,7 +86,8 @@ pub(super) const MUSEGLIMMER: Kind = Kind {
     name: "a muse-glimmer model",
     mtp: Ok(MtpFiles { is_block: |_| false, described: "a muse-glimmer model has no MTP block" }),
     no_dflash: None,
-    images: false,
+    // Through its `muse-glimmer-1.5` projector (`ares_model::muse_glimmer::vision`).
+    images: true,
 };
 
 /// A `qwen4exp` file without experts (Q7 of `docs/dev/architecture/pipelines.md`).
@@ -1368,7 +1369,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         draft_vocabulary: None,
         mmproj: None,
         mmproj_weights: plan::ProjectorWeights::Ram,
-        image_max_tokens: plan::IMAGE_MAX_TOKENS,
+        image_max_tokens: None,
         expert_prune: None,
         ..options.clone()
     };

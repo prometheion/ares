@@ -441,14 +441,14 @@ pub(crate) fn attention_scale(config: &Config) -> f32 {
 }
 
 /// A value rounded to the nearest f16.
-fn to_half(v: f32) -> f32 {
+pub(crate) fn to_half(v: f32) -> f32 {
     f16_to_f32(f32_to_f16(v))
 }
 
 /// Rows of `n` values as the device's tile kernels take them: each row
 /// divided by the power of two above its largest magnitude, rounded to f16 and
 /// multiplied back.
-fn half_rows(x: &mut [f32], n: usize) {
+pub(crate) fn half_rows(x: &mut [f32], n: usize) {
     for row in x.chunks_exact_mut(n) {
         let largest = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         // frexp: largest = f * 2^e with f in [0.5, 1). A normal number is
@@ -488,7 +488,7 @@ pub fn gelu_fork(x: f32) -> f32 {
 
 /// Mean and variance over each row, then weight and bias:
 /// `(x - mean) / sqrt(variance + eps) * weight + bias`.
-fn layer_norm(norm: &Norm, eps: f32, x: &[f32]) -> Vec<f32> {
+pub(crate) fn layer_norm(norm: &Norm, eps: f32, x: &[f32]) -> Vec<f32> {
     let n = norm.weight.len();
     let mut out = Vec::with_capacity(x.len());
     for row in x.chunks_exact(n) {
@@ -502,11 +502,11 @@ fn layer_norm(norm: &Norm, eps: f32, x: &[f32]) -> Vec<f32> {
     out
 }
 
-fn add(x: &mut [f32], y: &[f32]) {
+pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(a, b)| *a += b);
 }
 
-fn add_bias(x: &mut [f32], bias: &[f32]) {
+pub(crate) fn add_bias(x: &mut [f32], bias: &[f32]) {
     x.chunks_exact_mut(bias.len()).for_each(|row| add(row, bias));
 }
 
@@ -515,7 +515,7 @@ fn add_bias(x: &mut [f32], bias: &[f32]) {
 /// added in a fixed tree, and the remaining elements follow in order. Every
 /// product is exact in `f64`.
 #[inline(always)]
-fn dot(a: &[f32], b: &[f32]) -> f64 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f64 {
     let mut acc = [0.0f64; 16];
     let ((a16, a_tail), (b16, b_tail)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
     for (x, y) in a16.iter().zip(b16) {
@@ -536,7 +536,14 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 /// `y[t] = W x[t]` for `n` rows of `cols` values: every output is one [`dot`]
 /// rounded to `f32`. The loops are cut into tiles that stay in a core's
 /// cache; a tile changes which products are computed next, not their sums.
-fn matmul(threads: usize, w: &[f32], rows: usize, cols: usize, x: &[f32], n: usize) -> Vec<f32> {
+pub(crate) fn matmul(
+    threads: usize,
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+) -> Vec<f32> {
     assert_eq!((w.len(), x.len()), (rows * cols, n * cols), "matrix or rows of the wrong size");
     let tile = (65_536 / cols).max(1);
     parallel(threads, n, |range| {
@@ -563,7 +570,14 @@ fn matmul(threads: usize, w: &[f32], rows: usize, cols: usize, x: &[f32], n: usi
 /// values weighted and summed in the order of `j`, and the division. With
 /// `half` the exponentials are rounded to f16 before they are summed and used.
 #[inline(always)]
-fn attend(q: &[f32], k: &[f32], v: &[f32], d: usize, scale: f64, half: bool) -> Vec<f32> {
+pub(crate) fn attend(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    d: usize,
+    scale: f64,
+    half: bool,
+) -> Vec<f32> {
     const QUERIES: usize = 16;
     const KEYS: usize = 256;
     let n = k.len() / d;
@@ -609,7 +623,11 @@ fn attend(q: &[f32], k: &[f32], v: &[f32], d: usize, scale: f64, half: bool) -> 
 
 /// Runs `work` on contiguous ranges of `0..n` on up to `threads` threads and
 /// concatenates what the ranges return, in order.
-fn parallel(threads: usize, n: usize, work: impl Fn(Range<usize>) -> Vec<f32> + Sync) -> Vec<f32> {
+pub(crate) fn parallel(
+    threads: usize,
+    n: usize,
+    work: impl Fn(Range<usize>) -> Vec<f32> + Sync,
+) -> Vec<f32> {
     let threads = threads.min(n).max(1);
     if threads == 1 {
         return work(0..n);
@@ -632,7 +650,7 @@ fn parallel(threads: usize, n: usize, work: impl Fn(Range<usize>) -> Vec<f32> + 
 /// multiplication and an addition into one operation and keeps the order of
 /// every sum, so the result has the same bits either way; only the time
 /// differs.
-fn fast<R>(work: impl FnOnce() -> R) -> R {
+pub(crate) fn fast<R>(work: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2")]

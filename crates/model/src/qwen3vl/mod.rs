@@ -26,7 +26,7 @@
 
 pub mod config;
 pub mod device;
-mod error;
+pub(crate) mod error;
 pub mod image;
 pub mod projector;
 pub mod reference;

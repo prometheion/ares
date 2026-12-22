@@ -756,8 +756,9 @@ pub const OPTIONS: &[Opt] = &[
         "--image-max-tokens",
         "<ROWS>",
         "The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to \
-         fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096) [default: \
-         4096, as llama.cpp]",
+         fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's \
+         projector) [default: the projector's, as llama.cpp: 4096 for Qwen's, 1024 for Muse \
+         Glimmer's]",
     ),
     Opt::model(
         "--chat-var",
@@ -1623,7 +1624,7 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             if !(plan::IMAGE_MIN_TOKENS..=plan::IMAGE_MAX_TOKENS).contains(&rows) {
                 return Err(invalid("--image-max-tokens", value, "a number of rows, 8 to 4096"));
             }
-            load.image_max_tokens = rows;
+            load.image_max_tokens = Some(rows);
         }
         "--chat-template-file" => {
             if value.trim().is_empty() {
