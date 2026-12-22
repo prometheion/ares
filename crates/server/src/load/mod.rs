@@ -87,9 +87,9 @@ type ModelLoad =
     fn(Gguf, &LoadOptions, &Site, &Arc<AtomicBool>, Instant) -> Result<Loaded, LoadError>;
 
 /// One architecture of a model this build loads as a main model: its `general.architecture`,
-/// the pipeline its files run on and the load that runs it. [`MODEL_ARCHITECTURES`] is the one table `load_until` dispatches
-/// through and `ares --help-json` lists, so an architecture cannot be loaded without being
-/// named there.
+/// the pipeline its files run on and the load that runs it. [`MODEL_ARCHITECTURES`] is the one
+/// table `load_until` dispatches through and `ares --help-json` lists, so an architecture cannot
+/// be loaded without being named there.
 struct ModelArchitecture {
     name: &'static str,
     /// Whether a file of it runs on the dense pipeline; the others run on the mixtures'.
