@@ -172,7 +172,9 @@ the models directory and loads the faster; the later loads read it. `--draft-dev
 drafter beside the model without a measurement. Where the drafter's card has lost the room since
 (another program took it), the load puts the drafter beside the model, and the model is served. With
 the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to 36 % faster and
-Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
+Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts. On Vulkan, with the same two
+cards, Flash-Next's drafter on the 3060 had the drafts accepted that it had beside the model (44 of
+57 in both places), and its step that only drafts took 127 ms there against 55 ms beside the model.
 
 The card must be of the model's backend, and the drafter the DFlash drafter: the MTP block, which
 Flash-Next and the 35B draft with by default, does not go there, so name the DFlash drafter
