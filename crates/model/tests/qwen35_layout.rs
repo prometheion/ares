@@ -757,82 +757,54 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
     }
 }
 
-/// The layouts are chosen for the rows of the steps the model runs: one row without drafts,
-/// the rows of the window (at most one launch of the few-row kernels) with them. The probes of
-/// the log carry the rows they were timed with, and the model in each of the choices stays
-/// within the references' limits (the synthetic model against the CPU reference, block by
-/// block and token by token, is `the_synthetic_model_in_either_layout_matches_the_reference`,
-/// which opens the measured choice with a window of 16).
+/// What the load log tells of the choice of layouts (`layouts_line` of the server): the rows
+/// the probes were timed at, the shapes probed, and every matrix of the device counted in one
+/// layout or the other, for the measured choice and for the two fixed ones.
 #[test]
-fn the_layouts_are_probed_at_the_rows_of_the_window() {
+fn the_report_of_the_layouts_tells_the_rows_and_the_matrices() {
     let Some(device) = gpu() else { return };
     let path = common::synthetic_qwen35_path();
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
-    let reference = Reference::new(&c, &w);
-    let ids = common::synthetic_prompt(40, c.n_vocab, 11);
-    let mut state = SequenceState::new(&c);
-    let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
-    let want: Vec<Vec<f64>> =
-        (0..ids.len()).map(|r| log_softmax(window.logits_of(r).unwrap())).collect();
-    for (window_rows, decode) in [(0u32, 1u32), (1, 1), (2, 2), (4, 4), (8, 8), (16, 8)] {
-        let options = Options {
-            layouts: Layouts::default(),
-            max_rows: 256,
-            logit_rows: 16,
-            window_rows,
-            ..Options::default()
-        };
-        let mut harness =
-            Harness::open(device, &c.shape(), &w.tensors(), &options, 1, 512).unwrap();
+    let mut counted = Vec::new();
+    for (name, layouts) in
+        [("measured", Layouts::default()), ("file", Layouts::File), ("device", Layouts::Device)]
+    {
+        let options = Options { layouts, max_rows: 256, logit_rows: 16, ..Options::default() };
+        let harness = Harness::open(device, &c.shape(), &w.tensors(), &options, 1, 512).unwrap();
         let report = harness.part().layouts().clone();
-        let probed: Vec<u32> = report.probes.iter().map(|p| p.decode_rows).collect();
         eprintln!(
-            "RES window {window_rows}: {} shapes probed at {:?} rows, {} matrices in the file's \
-             layout, {} in the device layout",
-            probed.len(),
-            probed.iter().copied().max(),
-            report.matrices[0],
-            report.matrices[1]
+            "RES {name}: {} shapes probed, decode rows {}, prompt rows {}, matrices {:?}, bytes {:?}, padding {}",
+            report.probes.len(),
+            report.decode_rows,
+            report.prompt_rows,
+            report.matrices,
+            report.bytes,
+            report.padding
         );
-        assert!(!probed.is_empty(), "window {window_rows}: no shape was probed");
-        assert!(
-            probed.iter().all(|n| *n == decode),
-            "window {window_rows}: probed at {probed:?} rows, not {decode}"
-        );
-        // What the load log tells (`layouts_line`): the rows of the model's probes, and every
-        // matrix counted in one layout or the other.
-        assert_eq!(report.decode_rows, decode, "window {window_rows}: the report's decode rows");
-        assert!(report.prompt_rows > 0, "window {window_rows}: the report's prompt rows");
-        assert!(
-            report.matrices[0] + report.matrices[1] > 0,
-            "window {window_rows}: no matrix was counted"
-        );
-        // The choice that follows reads the prompt as the reference does.
-        let mut agree = 0usize;
-        for (chunk, tokens) in ids.chunks(8).enumerate() {
-            let at = chunk * 8;
-            let rows: Vec<u32> = (0..tokens.len() as u32).collect();
-            let logits = harness.step(&direct(tokens.len(), at), tokens, &rows).unwrap();
-            let vocab = logits.len() / tokens.len();
-            for (r, row) in logits.chunks_exact(vocab).enumerate() {
-                let pick = argmax(row) as usize;
-                let expect = &want[at + r];
-                let best = (0..vocab).max_by(|&a, &b| expect[a].total_cmp(&expect[b])).unwrap();
-                let gap = expect[best] - expect[pick];
-                let diff = (log_softmax(row)[pick] - expect[pick]).abs();
-                assert!(
-                    gap <= 0.5 && diff <= 0.5,
-                    "window {window_rows}: row {}: pick {pick} against best {best}: gap {gap:.3}, \
-                     logprob difference {diff:.3}",
-                    at + r
-                );
-                agree += usize::from(pick == best);
+        assert_eq!(report.decode_rows, 1, "{name}: a decode step is one row");
+        assert!(report.prompt_rows > 0, "{name}: the rows of a prompt group");
+        assert!(report.matrices[0] + report.matrices[1] > 0, "{name}: no matrix was counted");
+        assert!(report.bytes[0] + report.bytes[1] > 0, "{name}: no bytes were counted");
+        match layouts {
+            Layouts::Measured { .. } => {
+                assert!(!report.probes.is_empty(), "the measured choice probes");
+                assert!(report.probes.iter().all(|p| p.decode_rows == report.decode_rows));
             }
+            _ => assert!(report.probes.is_empty(), "{name}: a fixed layout probes nothing"),
         }
-        eprintln!("RES window {window_rows}: {agree}/{} tops agree with the reference", ids.len());
+        counted.push((name, report.matrices));
     }
+    // A fixed layout puts every matrix that can take it in the one layout.
+    let file = counted[1].1;
+    let device = counted[2].1;
+    assert_eq!(file[1], 0, "every matrix in the file's layout: {file:?}");
+    assert!(
+        device[1] > 0 && device[1] >= device[0],
+        "every matrix in the device layout: {device:?}"
+    );
+    assert_eq!(file[0] + file[1], device[0] + device[1], "the same matrices {file:?} {device:?}");
 }
 
 fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_tokens: u32) -> String {

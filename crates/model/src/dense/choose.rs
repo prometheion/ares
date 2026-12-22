@@ -56,10 +56,9 @@
 //! "not slower" means is [`AS_GOOD_WITHIN`], two percent of the group's
 //! time; of assignments that are equal in both, the one with the most
 //! matrices in the device layout is taken, because there the exact
-//! arithmetic costs nothing. The decode rows are one, or the rows of the
-//! window (at most [`MAX_BATCH`]) when the model verifies drafts
-//! (`decode_rows_of` in `part.rs`), where the device layout is rarely the
-//! slower one.
+//! arithmetic costs nothing. The decode rows are one, or the rows of a
+//! window when the model verifies its own drafts in every step, where the
+//! device layout is rarely the slower one.
 //!
 //! [`Layouts::Measured`] carries the factor by which prompts may buy decode
 //! time, for whoever serves long prompts: with a factor `w` the cost of an
@@ -246,8 +245,7 @@ pub struct LayoutProbe {
 pub struct LayoutReport {
     /// The shapes that were probed.
     pub probes: Vec<LayoutProbe>,
-    /// The rows of a decode step the model's products were probed at (the rows of the
-    /// drafter's window for a model that verifies drafts, else one; set by the load, not by
+    /// The rows of a decode step the model's products were probed at (set by the load, not by
     /// the chooser) and of a group of prompt rows.
     pub decode_rows: u32,
     pub prompt_rows: u32,

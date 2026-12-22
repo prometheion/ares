@@ -294,20 +294,17 @@ with the vocabulary); its scratch grows by the staged rows (0.6 and 1.1 MiB); ev
 At load the dense pipeline first times how the few-row kernels launch for every matrix shape
 that can have the device layout (`Kernels::tune_layout`: four launches over the probe buffer,
 about 1.5 s per card). It then probes its own products in both layouts, for every type and shape,
-at the rows of a decode step and at a prompt group. Each group of matrices gets the layout that
-does not slow a decode step by more than a probe's noise (2 % of the group) and is fastest for
-prompts after that. The decode step is one row for a model without drafts and the rows of its
-window for a model with them (at most the 8 rows of one launch of the few-row kernels,
-`decode_rows_of`): where the file's layout runs 8 rows in kernels that are slower than the device
-layout's, the window's steps take the device layout. A load with a drafter therefore places some
-matrices otherwise than a load without one, and the two compute different bits within the limits
-of the reference (the text with drafts is not the text without them under the measured choice,
-`the_text_with_drafts_and_fast_products`). The load log of every device says what the choice was
-made by and what it did: "weight layouts: 52 matrices in the file's layout (3.00 GiB), 410 in the
-device layout (10.00 GiB, 1.0 MiB of it padding), chosen by timing both at 8 rows of a decode step,
-the rows of the drafter's window and 128 rows of a prompt group in 25 shapes; the weight products
-of a decode step take 29.50 ms as chosen, 30.25 ms with every matrix in the file's layout" (the
-rows are 1 without a drafter; `layouts_line`).
+at one row and at a prompt group. Each group of matrices gets the layout that does not slow a
+decode step by more than a probe's noise (2 % of the group) and is fastest for prompts after
+that. The decode probe uses one row whether or not the model drafts: a choice that depended on
+the window could change the text with drafts (it was tried with the rows of the drafter's window,
+at most 8, and dropped: the step at 5 to 8 rows got 0.1 to 0.7 ms cheaper and Glimmer's pass
+1.0 ms, but a request's speed moved by 1 % at most and the 27B's German with its MTP block by
+-3 %, `docs/dev/experiments/speculation.md`). The load log of every device says what the choice was
+made by and what it did: "weight layouts: 37 matrices in the file's layout (959.9 MiB), 471 in the
+device layout (7.93 GiB, 1.1 MiB of it padding), chosen by timing both at 1 row of a decode step and
+256 rows of a prompt group in 66 shapes; the weight products of a decode step take 20.36 ms as
+chosen, 20.46 ms with every matrix in the file's layout" (`layouts_line`).
 
 The choice varies a little between loads (probes within 2 % go either way). The 2- and 3-bit
 i-quants have no device layout and stay in the file's.
