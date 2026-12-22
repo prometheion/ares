@@ -418,4 +418,23 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                                ssm_a, state, slot_stride, nullptr,           \
                                                                n_k_heads, n_v_heads, 0xffffffffu, nullptr,   \
                                                                0);                                           \
+    }                                                                                                        \
+    ARES_KERNEL ares_delta_commit_layers_f32_##SUFFIX(const AresStep* step, const AresCommitLayer* layers,   \
+                                                      uint64_t slot_stride, uint32_t n_k_heads,              \
+                                                      uint32_t n_v_heads) {                                  \
+        const AresCommitLayer l = layers[blockIdx.z];                                                        \
+        ares_delta_body<DK, LPR, RB, TC, float, false, false>(step, nullptr, l.kv, l.alpha, l.beta_in,      \
+                                                              l.dt_bias, l.ssm_a, static_cast<float*>(l.state), \
+                                                              slot_stride, nullptr, n_k_heads, n_v_heads,    \
+                                                              0xffffffffu, nullptr, 0);                      \
+    }                                                                                                        \
+    ARES_KERNEL ares_delta_commit_layers_f16_##SUFFIX(const AresStep* step, const AresCommitLayer* layers,   \
+                                                      uint64_t slot_stride, uint32_t n_k_heads,              \
+                                                      uint32_t n_v_heads) {                                  \
+        const AresCommitLayer l = layers[blockIdx.z];                                                        \
+        ares_delta_body<DK, LPR, RB, TC, __half, false, false>(step, nullptr, l.kv, l.alpha, l.beta_in,     \
+                                                               l.dt_bias, l.ssm_a,                           \
+                                                               static_cast<__half*>(l.state), slot_stride,   \
+                                                               nullptr, n_k_heads, n_v_heads, 0xffffffffu,   \
+                                                               nullptr, 0);                                  \
     }

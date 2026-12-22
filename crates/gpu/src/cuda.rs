@@ -922,6 +922,35 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         }?)
     }
 
+    unsafe fn commit_layers(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        table: DevicePtr,
+        n_layers: u32,
+        conv_slot_stride: u64,
+        state_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::commit_layers(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                format,
+                table,
+                n_layers,
+                conv_slot_stride,
+                state_slot_stride,
+            )
+        }?)
+    }
+
     unsafe fn gated_norm_quant(
         &self,
         stream: &Stream,

@@ -57,6 +57,21 @@ struct AresStep {
     uint32_t off_out;
 };
 
+// One recurrent layer in the table of the commit of all layers in one launch (the kernels
+// `ares_conv_commit_layers` and `ares_delta_commit_layers_*`): the addresses its commit reads and writes,
+// 8 bytes each, in this order (`ares_cuda::COMMIT_LAYER_BYTES`). The state is the delta-rule matrices of
+// the layer's slot arena, f32 or f16 by the kernel.
+struct AresCommitLayer {
+    const float* qkv;
+    const float* kv;
+    const float* alpha;
+    const float* beta_in;
+    const float* dt_bias;
+    const float* ssm_a;
+    float* conv_state;
+    void* state;
+};
+
 static __device__ __forceinline__ const AresSeg* ares_step_segs(const AresStep* s) {
     return reinterpret_cast<const AresSeg*>(reinterpret_cast<const uint8_t*>(s) + s->off_segs);
 }

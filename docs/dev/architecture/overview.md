@@ -148,7 +148,7 @@ a second model uses it as it is.
 | K and V beyond VRAM | `blocks/far.rs` | The far pages of a mixture in page-locked RAM ([Flash-Next](flash-next.md)). |
 | The indexer | `blocks/indexer.rs` | QSA's pooled keys per page (in VRAM), the carry per slot, and per step the window, the commit and the selection of the cells a row past the dense limit reads. |
 | The stream mixer | `blocks/mixer.rs` | The read of a residual of several streams into a half: the pending write, the norm, the low-rank gate, the mix with its inject. Fused for a few rows, else the chain of kernels around exact products. |
-| The recurrent block | `blocks/recurrent.rs` | The gated delta rule's extents in a slot (convolution window, matrices) and a window's kept inputs; the window and the deferred commit. |
+| The recurrent block | `blocks/recurrent.rs` | The gated delta rule's extents in a slot (convolution window, matrices) and a window's kept inputs; the window and the deferred commit, which covers all the layers of the part in two launches (`commit_layers`). |
 | The slot arena and checkpoints | `blocks/slots.rs` | A slot per sequence, the blocks' extents in it (`SlotLayout`), checkpoints in page-locked RAM (`Places`), what a page is, the copies of a record, what the prefix cache is told (`Declared`). |
 | Token rows | `blocks/rows.rs` | Where a step's embedding rows come from, and rows another computation splices in (`splice_rows`, the image tower). |
 | The head view | `blocks/head.rs` | The head's rows ordered by a draft vocabulary, the draft head every drafter reads, the column-to-token list for the sampler. |

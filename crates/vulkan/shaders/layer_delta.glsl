@@ -48,6 +48,9 @@
 #ifndef DELTA_TREE
 #define DELTA_TREE 0
 #endif
+#ifndef DELTA_LAYERS
+#define DELTA_LAYERS 0
+#endif
 
 const uint DK = 128;          // head width
 const uint CHUNKS = DK / 4;   // chunks of 4 values per row of S
@@ -56,6 +59,20 @@ const uint THREADS = DELTA_RB * DELTA_LPR;
 
 layout(local_size_x = DELTA_RB * DELTA_LPR) in;
 
+#if DELTA_LAYERS
+// The commit of every recurrent layer of a table in one launch (DELTA_WINDOW 0 only): layer z
+// of the table `layers`, 64 bytes an entry (the addresses of `AresCommitLayer` in
+// `kernels/layer_step.cuh`: qkv, kv, alpha, beta_in, dt_bias, ssm_a, conv_state, state), grid
+// (n_v_heads * d / DELTA_RB, n_segs, n_layers).
+layout(push_constant, std430) uniform Push {
+    uint64_t step;
+    uint64_t layers;
+    uint64_t slot_stride;
+    uint n_k_heads;
+    uint n_v_heads;
+} pc;
+uint64_t p_kv, p_alpha, p_beta_in, p_dt_bias, p_ssm_a, p_state;
+#else
 layout(push_constant, std430) uniform Push {
     uint64_t step;
     uint64_t q;        // null for the commit
@@ -74,6 +91,13 @@ layout(push_constant, std430) uniform Push {
     uint64_t tree_branch_stride;
 #endif
 } pc;
+#define p_kv pc.kv
+#define p_alpha pc.alpha
+#define p_beta_in pc.beta_in
+#define p_dt_bias pc.dt_bias
+#define p_ssm_a pc.ssm_a
+#define p_state pc.state
+#endif
 
 shared vec4 ks[DELTA_TC][CHUNKS];
 shared float vs[DELTA_TC][DELTA_RB];
@@ -148,6 +172,15 @@ vec4 held(vec4 v) { return v; }
 #endif
 
 void main() {
+#if DELTA_LAYERS
+    const uint64_t layer = pc.layers + 64ul * uint64_t(gl_WorkGroupID.z);
+    p_kv = ldu64(layer + 8ul);
+    p_alpha = ldu64(layer + 16ul);
+    p_beta_in = ldu64(layer + 24ul);
+    p_dt_bias = ldu64(layer + 32ul);
+    p_ssm_a = ldu64(layer + 40ul);
+    p_state = ldu64(layer + 56ul);
+#endif
     const Seg seg = step_seg(pc.step, gl_WorkGroupID.y);
     const bool direct = (seg.flags & SEG_DIRECT) != 0u;
     // Every invocation of a workgroup takes the same way out here, so the barriers below
@@ -178,7 +211,7 @@ void main() {
     const uint sub = tid % DELTA_LPR;  // the invocation inside the row
 
     const uint64_t row_state =
-        pc.state + (CHUNK_BYTES / 4) * (uint64_t(seg.slot) * pc.slot_stride +
+        p_state + (CHUNK_BYTES / 4) * (uint64_t(seg.slot) * pc.slot_stride +
                                         (uint64_t(h) * DK + slice * DELTA_RB + r) * DK);
     vec4 s[PER_LANE];
     [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
@@ -186,8 +219,8 @@ void main() {
     }
 
     const float scale = inversesqrt(float(DK));
-    const float dt = ldf(pc.dt_bias + 4 * uint64_t(h));
-    const float a = ldf(pc.ssm_a + 4 * uint64_t(h));
+    const float dt = ldf(p_dt_bias + 4 * uint64_t(h));
+    const float a = ldf(p_ssm_a + 4 * uint64_t(h));
 
 #if DELTA_WINDOW && DELTA_TREE
     if ((seg.flags & SEG_TREE) != 0u) {
@@ -205,19 +238,19 @@ void main() {
                 const uint t = idx / CHUNKS;
                 const uint c = idx % CHUNKS;
                 const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
-                ks[t][c] = ldv4(pc.kv + 4 * (row * kv_stride + kh * DK + 4 * c));
+                ks[t][c] = ldv4(p_kv + 4 * (row * kv_stride + kh * DK + 4 * c));
                 qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
             }
             for (uint idx = tid; idx < tc * DELTA_RB; idx += THREADS) {
                 const uint t = idx / DELTA_RB;
                 const uint m = idx % DELTA_RB;
                 const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[t]);
-                vs[t][m] = ldf(pc.kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
+                vs[t][m] = ldf(p_kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
             }
             if (tid < tc) {
                 const uint64_t row = uint64_t(seg.row0) + uint64_t(tree_nodes[tid]);
-                decays[tid] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
-                betas[tid] = l_sigmoid(ldf(pc.beta_in + 4 * (row * pc.n_v_heads + h)));
+                decays[tid] = exp(l_softplus(ldf(p_alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
+                betas[tid] = l_sigmoid(ldf(p_beta_in + 4 * (row * pc.n_v_heads + h)));
             }
             barrier();
             for (uint t = 0; t < tc; t++) {
@@ -301,7 +334,7 @@ void main() {
             const uint c = idx % CHUNKS;
             const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + t))
                                              : uint64_t(seg.row0) + t0 + t;
-            ks[t][c] = ldv4(pc.kv + 4 * (row * kv_stride + kh * DK + 4 * c));
+            ks[t][c] = ldv4(p_kv + 4 * (row * kv_stride + kh * DK + 4 * c));
 #if DELTA_WINDOW
             qs[t][c] = ldv4(pc.q + 4 * (row * key_dim + kh * DK + 4 * c));
 #endif
@@ -311,13 +344,13 @@ void main() {
             const uint m = idx % DELTA_RB;
             const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + t))
                                              : uint64_t(seg.row0) + t0 + t;
-            vs[t][m] = ldf(pc.kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
+            vs[t][m] = ldf(p_kv + 4 * (row * kv_stride + key_dim + h * DK + slice * DELTA_RB + m));
         }
         if (tid < tc) {
             const uint64_t row = commit_tree ? uint64_t(step_commit_row(pc.step, seg, t0 + tid))
                                              : uint64_t(seg.row0) + t0 + tid;
-            decays[tid] = exp(l_softplus(ldf(pc.alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
-            betas[tid] = l_sigmoid(ldf(pc.beta_in + 4 * (row * pc.n_v_heads + h)));
+            decays[tid] = exp(l_softplus(ldf(p_alpha + 4 * (row * pc.n_v_heads + h)) + dt) * a);
+            betas[tid] = l_sigmoid(ldf(p_beta_in + 4 * (row * pc.n_v_heads + h)));
         }
         barrier();
 

@@ -5,6 +5,36 @@ use crate::{
     PushSlot, RecurrentShape, Result, RopeParams, StateFormat, StepDims, Wire,
 };
 
+/// One recurrent layer's entry in the table of [`LayerKernels::commit_layers`]: the addresses of
+/// the arguments of the layer's [`LayerKernels::commit`].
+#[derive(Clone, Copy, Debug)]
+pub struct CommitLayer {
+    pub qkv: DevicePtr,
+    pub kv: DevicePtr,
+    pub alpha: DevicePtr,
+    pub beta_in: DevicePtr,
+    pub dt_bias: DevicePtr,
+    pub ssm_a: DevicePtr,
+    pub conv_state: DevicePtr,
+    pub state: DevicePtr,
+}
+
+impl CommitLayer {
+    /// The bytes of one entry (`ares_cuda::COMMIT_LAYER_BYTES`): eight little-endian addresses.
+    pub const BYTES: u64 = ares_cuda::COMMIT_LAYER_BYTES;
+
+    /// The table of `layers` as the device reads it.
+    pub fn table(layers: &[CommitLayer]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(layers.len() * Self::BYTES as usize);
+        for l in layers {
+            for p in [l.qkv, l.kv, l.alpha, l.beta_in, l.dt_bias, l.ssm_a, l.conv_state, l.state] {
+                bytes.extend_from_slice(&p.as_raw().to_le_bytes());
+            }
+        }
+        bytes
+    }
+}
+
 /// The layer kernels of a device (`ares_cuda::LayerKernels`, `ares_vulkan::LayerKernels`), with
 /// `ares_cuda::LayerKernels`'s methods and documentation.
 ///
@@ -154,6 +184,21 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         conv_state: DevicePtr,
         conv_slot_stride: u64,
         state: DevicePtr,
+        state_slot_stride: u64,
+    ) -> Result<()>;
+    /// The deferred commit of `n_layers` recurrent layers of one shape in two launches
+    /// (`ares_cuda::LayerKernels::commit_layers`): `table` is [`CommitLayer::table`] on the
+    /// device.
+    unsafe fn commit_layers(
+        &self,
+        stream: &B::Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        table: DevicePtr,
+        n_layers: u32,
+        conv_slot_stride: u64,
         state_slot_stride: u64,
     ) -> Result<()>;
     unsafe fn gated_norm_quant(

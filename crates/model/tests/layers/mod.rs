@@ -544,6 +544,205 @@ fn recurrent_protocol_f16_state_matches_the_reference_holding_f16() {
     }
 }
 
+/// The commit of several layers in two launches (`commit_layers`) leaves the state of every
+/// layer as each layer's own commit (`commit`) does, bit for bit: deferred segments of several
+/// lengths, one that accepts nothing, a direct one (which the deferred commit skips) and one
+/// draft tree (whose accepted rows are a path, not the first rows). The layers have inputs and
+/// weights of their own, and lie in one arena with the slot strides all of them share, as a
+/// part's do.
+fn the_commit_of_all_layers_is_the_commit_of_each_layer(gpu: &Gpu, format: StateFormat) {
+    let shape = RecurrentShape { n_k_heads: 2, n_v_heads: 4, head_dim: 128, conv_kernel: 4 };
+    let nv = shape.n_v_heads as usize;
+    let (kd, vd, cd) =
+        (shape.key_dim() as usize, shape.value_dim() as usize, shape.conv_dim() as usize);
+    let (conv_len, delta_len) = (shape.conv_state_len() as usize, shape.delta_state_len() as usize);
+    let state_bytes = match format {
+        StateFormat::F32 => 4,
+        StateFormat::F16 => 2,
+    };
+    let n_layers = 5usize;
+    let mut rng = Rng(0x1A7E55 + n_layers as u64);
+
+    // (rows, direct, accepted, slot); the fifth is the tree and accepts the path below.
+    let specs: [(u32, bool, u32, u32); 6] = [
+        (5, false, 3, 2),
+        (4, true, 4, 0),
+        (8, false, 8, 4),
+        (3, false, 0, 1),
+        (6, false, 3, 5),
+        (1, false, 1, 3),
+    ];
+    let tree_path = [0u32, 2, 5];
+    let mut segments = Vec::new();
+    let mut row0 = 0u32;
+    for &(n_rows, direct, _, slot) in &specs {
+        segments.push(Segment { row0, n_rows, slot, pos0: 0, direct });
+        row0 += n_rows;
+    }
+    let n = row0 as usize;
+    let trees: Vec<bool> = (0..specs.len()).map(|i| i == 4).collect();
+    let mut record = StepRecord::new_with_trees(&segments, &vec![0; n], None, &[], &trees).unwrap();
+    record.mark_tree(4).unwrap();
+    for (i, &(_, direct, accepted, _)) in specs.iter().enumerate() {
+        record.mark_commit(i).unwrap();
+        if !direct {
+            record.set_accepted(i, accepted).unwrap();
+        }
+    }
+    record.set_commit_path(4, &tree_path).unwrap();
+    let dims = record.dims();
+    let step = gpu.bytes(record.as_bytes());
+
+    // The kept inputs of the layers, one buffer for each kind with the layers one after the other.
+    let kept = |count: usize, rng: &mut Rng| -> Vec<Vec<f32>> {
+        (0..n_layers).map(|_| rng.floats(count, 1.0)).collect()
+    };
+    let (qkv, kv) = (kept(n * cd, &mut rng), kept(n * (kd + vd), &mut rng));
+    let alpha: Vec<Vec<f32>> = (0..n_layers).map(|_| rng.floats(n * nv, 2.0)).collect();
+    let beta_in: Vec<Vec<f32>> = (0..n_layers).map(|_| rng.floats(n * nv, 2.0)).collect();
+    let dt_bias: Vec<Vec<f32>> = (0..n_layers).map(|_| rng.floats(nv, 1.0)).collect();
+    let ssm_a: Vec<Vec<f32>> =
+        (0..n_layers).map(|_| rng.floats(nv, 1.5).iter().map(|v| -v.exp()).collect()).collect();
+    let up = |parts: &[Vec<f32>]| gpu.floats(&parts.concat());
+    let (qkv_b, kv_b, alpha_b, beta_b) = (up(&qkv), up(&kv), up(&alpha), up(&beta_in));
+    let (dt_b, a_b) = (up(&dt_bias), up(&ssm_a));
+    let at = |b: &DeviceBuffer, index: usize, len: usize| b.ptr().offset(4 * (index * len) as u64);
+
+    // The arena: n_slots slots, each with the layers' windows and matrices one after the other.
+    let n_slots = 6usize;
+    let (conv_stride, delta_stride) = (n_layers * conv_len + 64, n_layers * delta_len + 64);
+    let conv0 = rng.floats(n_slots * conv_stride, 1.0);
+    let delta0: Vec<f32> = rng
+        .floats(n_slots * delta_stride, 0.3)
+        .into_iter()
+        .map(|v| match format {
+            StateFormat::F32 => v,
+            StateFormat::F16 => ares_quant::f16_to_f32(ares_quant::f32_to_f16(v)),
+        })
+        .collect();
+    let delta0_bytes: Vec<u8> = match format {
+        StateFormat::F32 => delta0.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        StateFormat::F16 => {
+            delta0.iter().flat_map(|v| ares_quant::f32_to_f16(*v).to_le_bytes()).collect()
+        }
+    };
+    let arena = || (gpu.floats(&conv0), gpu.bytes(&delta0_bytes));
+    let read = |b: &DeviceBuffer, bytes: usize| -> Vec<u8> {
+        gpu.stream.synchronize().unwrap();
+        let mut out = vec![0u8; bytes];
+        b.read(0, &mut out).unwrap();
+        out
+    };
+    let conv_at = |b: &DeviceBuffer, l: usize| b.ptr().offset(4 * (l * conv_len) as u64);
+    let delta_at =
+        |b: &DeviceBuffer, l: usize| b.ptr().offset((l * delta_len * state_bytes) as u64);
+
+    // Each layer in its own launches.
+    let (conv_each, delta_each) = arena();
+    for l in 0..n_layers {
+        unsafe {
+            gpu.layers
+                .commit(
+                    &gpu.stream,
+                    step.ptr(),
+                    dims,
+                    shape,
+                    format,
+                    at(&qkv_b, l, n * cd),
+                    at(&kv_b, l, n * (kd + vd)),
+                    at(&alpha_b, l, n * nv),
+                    at(&beta_b, l, n * nv),
+                    at(&dt_b, l, nv),
+                    at(&a_b, l, nv),
+                    conv_at(&conv_each, l),
+                    conv_stride as u64,
+                    delta_at(&delta_each, l),
+                    delta_stride as u64,
+                )
+                .unwrap();
+        }
+    }
+    // All of them from a table.
+    let (conv_all, delta_all) = arena();
+    let words: Vec<u64> = (0..n_layers)
+        .flat_map(|l| {
+            [
+                at(&qkv_b, l, n * cd),
+                at(&kv_b, l, n * (kd + vd)),
+                at(&alpha_b, l, n * nv),
+                at(&beta_b, l, n * nv),
+                at(&dt_b, l, nv),
+                at(&a_b, l, nv),
+                conv_at(&conv_all, l),
+                delta_at(&delta_all, l),
+            ]
+            .map(DevicePtr::as_raw)
+        })
+        .collect();
+    let table = gpu.bytes(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    unsafe {
+        gpu.layers
+            .commit_layers(
+                &gpu.stream,
+                step.ptr(),
+                dims,
+                shape,
+                format,
+                table.ptr(),
+                n_layers as u32,
+                conv_stride as u64,
+                delta_stride as u64,
+            )
+            .unwrap();
+    }
+
+    let (conv_bytes, delta_bytes) =
+        (n_slots * conv_stride * 4, n_slots * delta_stride * state_bytes);
+    let (conv_want, delta_want) = (read(&conv_each, conv_bytes), read(&delta_each, delta_bytes));
+    let (conv_got, delta_got) = (read(&conv_all, conv_bytes), read(&delta_all, delta_bytes));
+    // The commit did something, to the slots of the segments that accept rows, and left the
+    // others alone.
+    let first = read(&arena().0, conv_bytes);
+    let first_delta = read(&arena().1, delta_bytes);
+    let slot_bytes = |bytes: &[u8], slot: usize, stride: usize, width: usize| -> Vec<u8> {
+        bytes[slot * stride * width..(slot + 1) * stride * width].to_vec()
+    };
+    for (i, &(_, direct, accepted, slot)) in specs.iter().enumerate() {
+        let slot = slot as usize;
+        let moved = slot_bytes(&conv_got, slot, conv_stride, 4)
+            != slot_bytes(&first, slot, conv_stride, 4)
+            && slot_bytes(&delta_got, slot, delta_stride, state_bytes)
+                != slot_bytes(&first_delta, slot, delta_stride, state_bytes);
+        let untouched = slot_bytes(&conv_got, slot, conv_stride, 4)
+            == slot_bytes(&first, slot, conv_stride, 4)
+            && slot_bytes(&delta_got, slot, delta_stride, state_bytes)
+                == slot_bytes(&first_delta, slot, delta_stride, state_bytes);
+        if direct || accepted == 0 {
+            assert!(untouched, "segment {i} (direct or accepting nothing): its state moved");
+        } else {
+            assert!(moved, "segment {i}: the commit left its state as it was");
+        }
+    }
+    assert!(conv_got == conv_want, "the convolution windows differ from each layer's own commit");
+    assert!(delta_got == delta_want, "the delta-rule matrices differ from each layer's own commit");
+}
+
+#[test]
+fn the_commit_of_all_layers_is_the_commit_of_each_layer_f32() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        the_commit_of_all_layers_is_the_commit_of_each_layer(&Gpu::new(device), StateFormat::F32);
+    }
+}
+
+#[test]
+fn the_commit_of_all_layers_is_the_commit_of_each_layer_f16() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        the_commit_of_all_layers_is_the_commit_of_each_layer(&Gpu::new(device), StateFormat::F16);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The synthetic qwen35 model.
 

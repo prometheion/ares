@@ -1,0 +1,3 @@
+#version 450
+#define CONV_LAYERS 1
+#include "layer_conv_commit.glsl"
