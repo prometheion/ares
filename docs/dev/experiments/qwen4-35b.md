@@ -2389,3 +2389,67 @@ runs a row), and 100 % reach T taken from the blocks of the 64 runs with the hig
 Each of 128 dimensions takes the larger of its two products, so a run's bound lies far above the
 scores of its blocks, and above T: no run can be skipped, and a pre-pass would only add its reads
 (an eighth of the keys' bytes). Not built.
+
+## Prompts with the stream, a tier for every expert and the read-ahead (2026-12-22, branch `experts/stream-prompts`, #304, #248, #194)
+
+The branch's three commits against main (d3b2d745), release builds of both, one A B A B per
+setup under `gpu.sh exclusive` (every second round in the other order; each run waited for the
+1-minute load to fall below 1.5, or 4 minutes; the load at its start is noted). UD-Q4_K_XL was no
+longer on the machine: the runs load Swift's GSQ-RCO IQ3_XXS (40 layers of 256 experts, 11.28 GiB
+of experts), `--context 131072`, greedy, prompts of 4036, 33689 and 121352 tokens after a warm
+prompt of 5029, 16 tokens written after each. The host has 31 GiB and about 27 GiB available, so
+`--ram 26G` would leave less than the 3 GiB the host keeps: one card ran at `--ram 21G`, where
+the tier has room for every expert, and both cards at `--ram 12G`. Prompt seconds; decode tok/s
+of the four prompts; the store's drive misses of each; the RAM tier; passes that streamed and
+routed; the least MemAvailable during the run.
+
+**RTX 4070 alone, `--devices 0 --ram 21G`** (VRAM for 71 % of the experts):
+
+| run (load) | warm | 4K | 32K | 121K | decode | drive misses | tier GiB | streamed/routed | MemAvailable MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| main, 1 (1.39) | 2.48 | 2.05 | 14.46 | 53.08 | 89.3, 98.2, 85.6, 71.4 | 1, 0, 30, 1634 | 5.34 | 0, 0 | 17395 |
+| branch, 1 (1.39) | 3.74 | 2.17 | 14.32 | 52.88 | 106.3, 77.6, 78.0, 110.8 | 1009, 0, 0, 0 | 11.85 | 6, 3 | 9392 |
+| branch, 2 (1.49) | 3.96 | 2.16 | 14.34 | 53.18 | 91.6, 84.2, 73.5, 104.5 | 1019, 0, 0, 0 | 11.85 | 6, 3 | 9318 |
+| main, 2 (1.48) | 4.04 | 2.21 | 14.51 | 60.08 | 86.5, 108.6, 74.5, 20.0 | 1049, 10, 12, 2330 | 4.46 | 0, 0 | 17133 |
+
+**RTX 4070 and 3060, `--devices 0,1 --ram 12G`** (both on every layer, VRAM for every expert
+each card owns):
+
+| run (load) | warm | 4K | 32K | 121K | decode | drive misses | tier GiB | streamed/routed | MemAvailable MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| main, 1 (1.15) | 3.52 | 2.77 | 27.89 | 74.94 | 114.0, 88.6, 91.5, 103.1 | 61, 25, 35, 21 | 0.49 | 0, 0 | 21689 |
+| branch, 1 (1.43) | 5.03 | 2.96 | 20.79 | 74.70 | 106.8, 92.3, 84.5, 101.7 | 1053, 3, 34, 422 | 10.52 | 14, 4 | 13646 |
+| branch, 2 (1.39) | 4.52 | 2.79 | 21.01 | 75.05 | 87.1, 95.9, 71.1, 102.1 | 1125, 3, 33, 465 | 10.52 | 14, 4 | 13516 |
+| main, 2 (1.40) | 4.80 | 3.25 | 21.11 | 75.09 | 50.0, 91.2, 61.7, 63.2 | 1564, 435, 1060, 2539 | 0.49 | 0, 0 | 21647 |
+
+- **Time.** Within the spread of the runs on both setups: 4K 2.16-2.17 s against 2.05-2.21 s on
+  one card, 2.79-2.96 s against 2.77-3.25 s on two; 32K 14.32-14.34 s against 14.46-14.51 s and
+  20.79-21.01 s against 21.11-27.89 s; 121K 52.88-53.18 s against 53.08-60.08 s and 74.70-75.05 s
+  against 74.94-75.09 s. In the passes that streamed (6 of 9 on one card, 14 of 18 on two) a
+  layer of their rows computed 45-443 ms and the link took 1.1-70 ms for what VRAM lacked: these
+  prompts are bound by the layers' compute, not by the link, so bringing the experts ahead of
+  the router saves nothing measurable here. The measured upload of an expert the choice rests on ranged
+  from 7 us to 4.2 ms on one load (the store's uploads under the pass's own traffic): one pass
+  of 30338 rows routed on that.
+- **The drive** (#248). On one card the branch's tier holds 11.85 GiB, a copy of every expert,
+  where main's holds 4.46-5.34 GiB: the 121K prompt read no expert from the drive (main: 1634
+  and 2330 misses, 4.1 GB), and 32K none (main 12-30). The time did not change with it. On two
+  cards VRAM holds every expert a card owns, and the branch's tier of 10.52 GiB (main 0.49 GiB)
+  holds copies no loan has needed yet: the 121K prompt missed 422-465 experts on the drive against
+  21 and 2539 on main. That the loan of the stream's two halves (a whole layer each) sends more
+  out of VRAM is likely, not checked.
+- **The first prompt after the load** took 3.74-5.03 s on the branch against 2.48-4.80 s on main.
+  The branch read 1009-1125 experts from the drive in it every time (#194's read-ahead into the
+  tier's free slots, and the larger tier's fill); main read 1-61 when it loaded first and
+  1049-1564 when it loaded after the branch.
+- **Memory.** The branch's run kept at least 9.3 GiB available on one card (main 17.1 GiB) and
+  13.5 GiB on two (main 21.6 GiB): the tier's page-locked copies.
+- **Decode** after the prompts (16 tokens, so the spread is wide): 77.6-110.8 tok/s against
+  71.4-108.6 on one card, with one run of main at 20.0 after the 121K prompt; 71.1-106.8 against
+  50.0-114.0 on two. 256 tokens after the warm prompt and the 4K one on one card (one round, main
+  first, at loads 1.48 and 1.38; the second round was given up to free the build gate): main
+  117.1 and 121.2 tok/s, the branch 124.2 and 123.9. Decode is not slower.
+- **The replies** (their first 80 characters): the 32K and 121K ones are the same in all eight
+  runs. The 4K one takes one of three wordings, each in main's runs and the branch's; the warm
+  one one of four, three of them in main's runs (the branch's fourth differs from one of them
+  from its 75th character on). Main's own runs differ from each other in both (#457).
