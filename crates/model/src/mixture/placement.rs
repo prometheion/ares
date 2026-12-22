@@ -774,7 +774,7 @@ fn fastest_round(
 /// How long a read of a stream mixer of the model's sizes takes on `device`:
 /// the two fused launches over weights of the first layer's types, which are
 /// bound by the device's memory as the model's dense products are; the fastest
-/// of [`READ_ROUNDS`] rounds.
+/// of nine rounds (`READ_ROUNDS`).
 pub fn read_time<B: MixtureGpu>(
     device: &B::Device,
     c: &Config,

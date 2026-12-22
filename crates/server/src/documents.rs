@@ -235,8 +235,8 @@ pub fn read_pdfs_with(program: PathBuf) {
 /// ([`READER`]): the PDF on standard input, the budget of the request in the
 /// variable, and on standard output `ok <text bytes> <decompressed bytes>` and
 /// the text, or `no` and the reason, on the line after. It takes at most
-/// [`READER_ADDRESS_SPACE`] of memory. A panic or an abort of the parser ends
-/// this process and nothing else.
+/// 8 GiB of address space (`READER_ADDRESS_SPACE`). A panic or an abort of the
+/// parser ends this process and nothing else.
 pub fn serve_reader(budget: &str) -> ExitCode {
     let limit = libc::rlimit { rlim_cur: READER_ADDRESS_SPACE, rlim_max: READER_ADDRESS_SPACE };
     // SAFETY: a call with a valid pointer to a limit of this process.

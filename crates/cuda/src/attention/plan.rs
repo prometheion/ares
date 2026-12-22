@@ -767,7 +767,7 @@ impl Planner {
     /// `pos` that sees `ranges` (the canonical cells before its window, then the cell of each
     /// of its ancestors and its own, root first) is the row alone at the position of its depth,
     /// whose cells are the same number from 0 on. It is cut into the pieces of that row alone
-    /// ([`Planner::tree_pieces`]). `swap` names one tile and the entry the row reads it from
+    /// (`Planner::tree_pieces`). `swap` names one tile and the entry the row reads it from
     /// instead of the table's, as in [`Planner::window`].
     pub fn tree_row(
         &mut self,
