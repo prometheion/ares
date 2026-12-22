@@ -1179,9 +1179,11 @@ impl Models {
     }
 
     /// [`Models::acquire`] for a caller that holds `held` and keeps them while
-    /// it waits: `None` when the load of `name` waits for room that one of
-    /// `held` is to give, which it gives only once the caller lets it go. The
-    /// caller then lets its leases go and takes the models one at a time (#387).
+    /// it waits: `None` when the load of `name` finds no room and one of `held`
+    /// is to give way, to this load or to another's. A model gives way only
+    /// once the caller lets it go, and while it has not, no other busy model
+    /// gives way: the wait would not end. The caller then lets its leases go
+    /// and takes the models one at a time (#387).
     pub async fn acquire_beside(
         &self,
         name: &str,
@@ -1197,6 +1199,22 @@ impl Models {
         let state = self.shared.lock();
         let index = self.shared.resolve_request(&state, name)?;
         Ok(state.entries[index].preset.id.clone())
+    }
+
+    /// Whether the model `name` is loaded and is to be unloaded once its
+    /// requests end: asked to, or to make room for a load that someone still
+    /// waits for. A load that nobody waits for any more is taken back at the
+    /// manager's next turn, and the model it gave way to stays.
+    pub fn gives_way(&self, name: &str) -> bool {
+        let state = self.shared.lock();
+        let Ok(index) = self.shared.resolve_request(&state, name) else { return false };
+        let entry = &state.entries[index];
+        let wanted = |taker: usize| {
+            let taker = &state.entries[taker];
+            taker.waiters > 0 || taker.asked
+        };
+        entry.phase == Phase::Loaded
+            && (entry.unload_asked || entry.gives_way_to.is_some_and(wanted))
     }
 
     /// The model `name` if it is loaded now, as [`Models::acquire`] names

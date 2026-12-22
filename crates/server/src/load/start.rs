@@ -91,7 +91,6 @@ where
         }),
         ..GpuConfig::new(&runtime_config, &**model)
     };
-    crate::progress::phase("uploading");
     tracing::info!("loading the weights");
     let loading = Instant::now();
     let machine = Some(ram::machine());
