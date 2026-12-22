@@ -563,11 +563,8 @@ impl Conductor {
                     ask.chain_id = Some(if measured { base_id } else { base_id + variants });
                 }
             }
-            if ask.tree_id.is_none() && ask.chain_id.is_none() {
-                fixed += part.rows;
-                fixed_cells += load_of(self.span, part.from, part.rows).cells;
-                continue;
-            }
+            // A window that keeps none of its drafts (the pass made none, or the request's rule
+            // forbids them) offers nothing: it is cut to its newest token's row below.
             asks.push(ask);
         }
         let offers: Vec<Vec<Offer<'_>>> = asks

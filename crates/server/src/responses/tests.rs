@@ -989,3 +989,55 @@ fn a_reply_sent_back_is_the_turn_the_chat_route_would_get_back() {
         ])
     );
 }
+
+/// `truncation: "auto"`'s search, over `turns` turns of which the last `fitting` fit, started by
+/// keeping `guess`: the turns it drops, and the turns each of its counts kept.
+fn drop_search(turns: usize, fitting: usize, guess: usize) -> (Option<usize>, Vec<usize>) {
+    use super::{DropSearch, Next};
+    let (mut search, mut trying) = DropSearch::start(turns, guess);
+    let mut kept_read = Vec::new();
+    loop {
+        kept_read.push(turns - trying);
+        match search.tried(turns - trying <= fitting) {
+            Next::Try(next) => trying = next,
+            Next::Done(dropped) => return (dropped, kept_read),
+        }
+    }
+}
+
+/// `truncation: "auto"` finds the fewest turns to drop, and no count reads much more than the
+/// turns that fit: a conversation of a million short turns of which the last ten fit is counted
+/// a few dozen times, each over no more than twenty turns, even with no guess of what fits
+/// (#399). A conversation just past the context, as an agent's is at each turn, is settled in a
+/// few counts from the guess the whole prompt's count gives.
+#[test]
+fn truncation_finds_the_fewest_turns_and_reads_little_of_a_long_conversation() {
+    for (turns, fitting) in [(2usize, 1usize), (3, 1), (3, 2), (17, 5), (1_000_000, 10), (64, 63)] {
+        // No guess: the search starts from the last turn alone.
+        let (dropped, kept_read) = drop_search(turns, fitting, 1);
+        assert_eq!(dropped, Some(turns - fitting), "{turns} turns, {fitting} fit");
+        assert!(kept_read.len() <= 2 * (fitting.ilog2() as usize + 2), "{kept_read:?}");
+        assert!(kept_read.iter().all(|kept| *kept <= 2 * fitting), "{kept_read:?}");
+        // Any guess, right or wrong, finds the same answer.
+        for guess in [0, fitting / 2, fitting, fitting + 1, turns / 2, turns - 1, turns] {
+            let (dropped, _) = drop_search(turns, fitting, guess);
+            assert_eq!(dropped, Some(turns - fitting), "{turns} turns, {fitting} fit, {guess}");
+        }
+    }
+    // Five turns past the context of 200: a few counts from a near guess, where a search from
+    // the end takes more than three times as many.
+    let from_the_end = drop_search(200, 195, 1).1.len();
+    for guess in [194, 195, 196] {
+        let (dropped, kept_read) = drop_search(200, 195, guess);
+        assert_eq!(dropped, Some(5));
+        assert!(kept_read.len() <= 4 && 3 * kept_read.len() < from_the_end, "{kept_read:?}");
+    }
+    // The last turn alone does not fit: nothing is dropped, after one count from no guess, and
+    // whatever the guess.
+    let (mut search, trying) = super::DropSearch::start(1_000_000, 1);
+    assert_eq!(trying, 999_999);
+    assert_eq!(search.tried(false), super::Next::Done(None));
+    for guess in [2, 500_000, 999_999] {
+        assert_eq!(drop_search(1_000_000, 0, guess).0, None, "{guess}");
+    }
+}

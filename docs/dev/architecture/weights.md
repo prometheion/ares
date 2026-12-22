@@ -33,19 +33,21 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
 
 - **Runtime delta, not merged weights.** A product adds `scale * B (A x)` after its own result
   (`y += B (A x)`), so an adapter's scale can change per request without a reload or a new
-  upload. `Mat::lora` indexes a `LoraGroup` in the device weights (`DeviceWeights::lora_groups`);
-  the arena places the adapter's `A` and `B` slices beside the model's weights, cut the same way
-  as the matrix under a tensor split (rows of `B`, columns of `A`). `B` is stored transposed in
-  the arena (rank rows of `n_out` values) so threads along the output read it coalesced. The
-  embedding table stays on the host, so `token_embd.weight` has its own `lora_embed` pairs (`A`
-  one row of rank per token, `B` stored as rank rows of `n_embd` values), placed only on the
-  part that gathers the embedding table. A tied output head uses the same pair, transposing its
-  sides for the matrix product; an embedding adapter therefore also applies to the tied head, as
-  merged weights would, rather than as an unmerged PEFT adapter would. The down projection of SwiGLU reads a plain
-  `f32` activation (`silu_mul_f32`) when it is adapted, and a mixture's fused stream mixer gives
-  way to the chain of products when one of its matrices is adapted: two devices that share
-  every layer need the fused read, so with an adapter on a mixer matrix the auto spread keeps
-  the layers apart and `--spread tensor` is refused by name at the plan.
+  upload: a step's record holds one scale per adapter and row, the nodes of draft trees included
+  (`RecordWriter::lora_scales`). `Mat::lora` indexes a `LoraGroup` in the device weights
+  (`DeviceWeights::lora_groups`); the arena places the adapter's `A` and `B` slices beside the
+  model's weights, cut the same way as the matrix under a tensor split (rows of `B`, columns of
+  `A`). `B` is stored transposed in the arena (rank rows of `n_out` values) so threads along the
+  output read it coalesced. The embedding table stays on the host, so `token_embd.weight` has its
+  own `lora_embed` pairs (`A` one row of rank per token, `B` stored as rank rows of `n_embd`
+  values), placed only on the part that gathers the embedding table. A tied output head uses the
+  same pair, transposing its sides for the matrix product; an embedding adapter therefore also
+  applies to the tied head, as merged weights would, rather than as an unmerged PEFT adapter would.
+  The down projection of SwiGLU reads a plain `f32` activation (`silu_mul_f32`) when it is adapted,
+  and a mixture's fused stream mixer gives way to the chain of products when one of its matrices is
+  adapted: two devices that share every layer need the fused read, so with an adapter on a mixer
+  matrix the auto spread keeps the layers apart and `--spread tensor` is refused by name at the
+  plan.
 - **Merged tensors.** The real files of the mixture store some pairs of matrices as one tensor
   (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), which the loader cuts into two
   `Matrix` halves. A half remembers its name and the row of the tensor it starts at
