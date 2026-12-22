@@ -821,16 +821,21 @@ impl Cache {
         // due at the stop ([`Cache::stop_out`]). One whose save waits for a
         // record is not in its place yet and is not written; the conductor
         // runs the saves that wait (a request's end state) in a record of
-        // their own before the drain (#81), so none waits here.
+        // their own before the drain (#81), so none waits here. A drive that
+        // did not keep up lately is spared those of RAM whose conversation
+        // resumes from a deeper one: they gather in RAM while it is behind,
+        // and the stop would wait for gigabytes of them (#482).
+        let slow = self.ssd.as_mut().is_some_and(Ssd::slow);
         let saved = |cache: &Self, place: u32| !cache.saves.iter().any(|copy| copy.place == place);
         for hash in &order {
-            let due = self.in_ram.as_ref().and_then(|ram| ram.get(*hash)).is_some_and(|entry| {
-                entry.parts.is_some()
-                    && entry
-                        .checkpoint
-                        .is_some_and(|h| h.at_stop && !h.stored && saved(self, h.place))
-            });
-            if due {
+            let entry = self.in_ram.as_ref().and_then(|ram| ram.get(*hash));
+            let held = entry.filter(|entry| entry.parts.is_some()).and_then(|e| e.checkpoint);
+            let due = held.filter(|h| h.at_stop && !h.stored && saved(self, h.place));
+            if due.is_some_and(|held| slow && held.followed) {
+                let ssd = self.ssd.as_mut().expect("checked above");
+                ssd.counters.states_skipped += 1;
+                ssd.counters.states_behind += 1;
+            } else if due.is_some() {
                 self.clean(Item::Checkpoint, *hash);
                 self.settle_leaving(pool, exec);
             }

@@ -833,6 +833,11 @@ impl Ssd {
         self.pace.behind(Instant::now())
     }
 
+    /// Whether the drive is behind or was a short while ago.
+    pub(super) fn slow(&mut self) -> bool {
+        self.pace.slow(Instant::now())
+    }
+
     /// Something that must leave RAM finds every buffer with the writer, and
     /// the loop may not wait for one: the drive is behind.
     pub(super) fn short(&mut self) {

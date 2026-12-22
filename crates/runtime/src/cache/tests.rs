@@ -2277,6 +2277,13 @@ fn a_tail_whose_text_went_on_is_told_from_the_end_of_a_conversation() {
     };
     assert!(held(&f, first).followed);
     assert!(!held(&f, last).followed);
+    // A stop writes both, but for a drive that did not keep up lately: the first gathered in RAM
+    // for its sake, and a conversation resumes from the last (#482).
+    f.cache.ssd.as_mut().unwrap().short();
+    f.cache.drain(&mut f.pool, &mut devices);
+    let ssd = f.cache.ssd.as_ref().unwrap();
+    assert!(!ssd.stored(Kind::State, first) && ssd.stored(Kind::State, last));
+    assert_eq!((ssd.counters.states_behind, ssd.counters.states_written), (1, 1));
 }
 
 #[test]
