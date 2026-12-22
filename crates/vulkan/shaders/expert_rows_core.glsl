@@ -74,14 +74,17 @@ void store_step(uint stage) {
 }
 
 #if ER_COOP
-// Each of the four subgroups takes 32 weight rows (two matrices of 16) by half of the pairs. With
-// 16 pairs there is one matrix of them: the two subgroups of the same weight rows share the
-// values of K, and their sums are added when they are read.
+// Each of the four subgroups takes 32 weight rows (two matrices of 16) by half of the pairs, or with
+// 16 pairs, which are one matrix, 16 weight rows. A sum adds its products in the order of K at
+// every size, so that the values of a pair are the same bits whatever the size.
+const uint NA = NT == 16 ? 1 : 2;
 const uint NB = NT == 64 ? 2 : 1;
-const uint KSPLIT = NT == 16 ? 2 : 1;
-#define SUMS_ARE_SPLIT (KSPLIT == 2)
 
-coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][NB];
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NA][NB];
+
+// The first weight row and the first pair of this subgroup.
+uint first_weight() { return NA == 1 ? (tid >> 5) * 16 : (tid >> 6) * 32; }
+uint first_pair() { return NA == 1 ? 0 : ((tid >> 5) & 1u) * (NT / 2); }
 #else
 // The register tiling of mul_mm.comp as in mm_tile_core.glsl: 128 invocations in four groups of
 // 32, each group 32 weight rows by half of the pairs, each invocation two blocks of 4 weight rows
@@ -95,14 +98,13 @@ const uint WNITER = NT / 32;
 const uint WSUBM = WM / WMITER;
 const uint WSUBN = WN / WNITER;
 const uint PAIRS = 2;
-#define SUMS_ARE_SPLIT false
 
 float sums[WMITER * TM * WNITER * TN];
 #endif
 
 void products_begin() {
 #if ER_COOP
-    [[unroll]] for (uint a = 0; a < 2; a++) {
+    [[unroll]] for (uint a = 0; a < NA; a++) {
         [[unroll]] for (uint b = 0; b < NB; b++) {
             acc[a][b] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
         }
@@ -118,15 +120,13 @@ void products_begin() {
 void products(uint cur) {
     const uint a0 = cur * MT * ROW;
 #if ER_COOP
-    const uint sg = tid >> 5;
-    const uint m_base = (sg >> 1) * 32;
-    const uint n_base = KSPLIT == 2 ? 0 : (sg & 1u) * (NT / 2);
+    const uint m_base = first_weight();
+    const uint n_base = first_pair();
     const uint b0 = cur * NT * ROW16;
-    [[unroll]] for (uint k = 0; k < 4 / KSPLIT; k++) {
-        const uint kk = k + (KSPLIT == 2 ? 2 * (sg & 1u) : 0);
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[2];
+    [[unroll]] for (uint kk = 0; kk < 4; kk++) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[NA];
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[NB];
-        [[unroll]] for (uint a = 0; a < 2; a++) {
+        [[unroll]] for (uint a = 0; a < NA; a++) {
             coopMatLoad(ma[a], sa, a0 + (m_base + 16 * a) * ROW + 8 * kk, ROW,
                         gl_CooperativeMatrixLayoutRowMajor);
         }
@@ -134,7 +134,7 @@ void products(uint cur) {
             coopMatLoad(mb[b], sb, b0 + (n_base + 16 * b) * ROW16 + 2 * kk, ROW16,
                         gl_CooperativeMatrixLayoutColumnMajor);
         }
-        [[unroll]] for (uint a = 0; a < 2; a++) {
+        [[unroll]] for (uint a = 0; a < NA; a++) {
             [[unroll]] for (uint b = 0; b < NB; b++) {
                 acc[a][b] = coopMatMulAdd(ma[a], mb[b], acc[a][b]);
             }
@@ -176,13 +176,9 @@ void products(uint cur) {
 // The sums into shared memory: weight row r of pair n at n * 64 + r.
 void stage_sums() {
 #if ER_COOP
-    const uint sg = tid >> 5;
-    const uint m_base = (sg >> 1) * 32;
-    // The two halves of K of 16 pairs lie 16 pairs apart.
-    const uint n_base = (sg & 1u) * (KSPLIT == 2 ? 16 : NT / 2);
-    [[unroll]] for (uint a = 0; a < 2; a++) {
+    [[unroll]] for (uint a = 0; a < NA; a++) {
         [[unroll]] for (uint b = 0; b < NB; b++) {
-            coopMatStore(acc[a][b], sa, (n_base + 16 * b) * MT + m_base + 16 * a, MT,
+            coopMatStore(acc[a][b], sa, (first_pair() + 16 * b) * MT + first_weight() + 16 * a, MT,
                          gl_CooperativeMatrixLayoutColumnMajor);
         }
     }
@@ -205,10 +201,7 @@ void stage_sums() {
 #endif
 }
 
-float staged_sum(uint n, uint r) {
-    const float v = uintBitsToFloat(sa[n * MT + r]);
-    return SUMS_ARE_SPLIT ? v + uintBitsToFloat(sa[(n + 16) * MT + r]) : v;
-}
+float staged_sum(uint n, uint r) { return uintBitsToFloat(sa[n * MT + r]); }
 
 #if ER_DOWN
 
