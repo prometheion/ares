@@ -1275,8 +1275,8 @@ fn fill_every_slot<B: MixtureGpu>(model: &Qwen4Exp<B>) -> bool {
 
 /// [`k_and_v_beyond_vram_change_no_token`] on one Vulkan device (`ARES_TEST_VULKAN`): each
 /// locked piece of the far pool is an import at an address of its own there, which the shaders
-/// find through a table of the pieces (`ares_vulkan::FarTable`). In steps of the decode kernels
-/// (Vulkan has no many-row expert kernels), with K and V in `q8` (rows written straight into the
+/// find through a table of the pieces (`ares_vulkan::FarTable`). In steps of the decode kernels,
+/// with K and V in `q8` (rows written straight into the
 /// far pool) and `q6` (tiles converted into it), and every expert in a slot, a prompt of three
 /// pages answers token for token as with every page in VRAM, as CUDA's far pool does; and so
 /// does a prompt of twelve pages, whose far pages lie in several pieces of the pool.
@@ -1558,6 +1558,72 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
             );
         }
     }
+}
+
+/// Prompts read alone on one Vulkan device (`ARES_TEST_VULKAN`), in every way CUDA's tests above
+/// and below read them: in steps of the own scratch, in steps on VRAM the expert slots lend, and
+/// layer by layer with micro-batches in one chunk and in several, with the misses through transit
+/// and with every one of them in RAM on the CPU. The first tokens are the CPU reference's.
+#[test]
+fn prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let devices = || vec![device.clone()];
+    let (warm_up, prompt) = (prompt(400, 9), prompt(400, 5));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let one = Placement::One;
+    let near = |what: &str, got: &[u32]| {
+        eprintln!("VULKAN {what}: {got:?}");
+        assert_near_the_reference_after_drift(what, &path, &prompt, got);
+    };
+    let start = |pass_rows, own, serve, slot_bytes| {
+        let config = RuntimeConfig::default();
+        let handing = HANDING.get();
+        start_serving_on(
+            devices(),
+            &path,
+            one,
+            16,
+            pass_rows,
+            own,
+            serve,
+            slot_bytes,
+            config,
+            None,
+            handing,
+        )
+    };
+    // Steps of 32 rows on the loan, of eight in the part's own memory.
+    let (runtime, model) = start_lending_on(devices(), &path, one, 16, LENT_ROWS, MAX_ROWS);
+    let lent = ask(&runtime, 1, &prompt, 16);
+    let stats = model.take_store_stats().expect("the parts are open");
+    runtime.shutdown();
+    assert!(stats.scratch_loans >= 1, "no step lent VRAM");
+    near("lent steps", &lent);
+    for own in [32, 16] {
+        let (runtime, model) = start(0, own, Serve::Measured, None);
+        let steps = ask(&runtime, 1, &prompt, 16);
+        let wide = model.wide_stats().expect("the parts are open");
+        runtime.shutdown();
+        assert!(wide.layers > 0 && wide.missing > 0, "steps of {own} rows: {wide:?}");
+        near(&format!("steps of {own} rows"), &steps);
+        let (runtime, model) = start(512, own, Serve::Measured, None);
+        let passed = ask(&runtime, 1, &prompt, 16);
+        // Asked again, the prompt comes from the cache: its last rows run as a step.
+        let again = ask(&runtime, 2, &prompt, 16);
+        let stats = model.take_store_stats().expect("the parts are open");
+        runtime.shutdown();
+        assert!(stats.scratch_loans >= 1, "no pass lent VRAM");
+        near(&format!("a pass in micro-batches of {own} rows"), &passed);
+        near(&format!("after a pass in micro-batches of {own} rows"), &again);
+    }
+    let (runtime, model) = start(512, 32, Serve::Cpu, Some(16 << 20));
+    // A first prompt brings experts into RAM, whose misses the CPU takes.
+    let _ = ask(&runtime, 1, &warm_up, 4);
+    let passed = ask(&runtime, 2, &prompt, 16);
+    let wide = model.wide_stats().expect("the parts are open");
+    runtime.shutdown();
+    assert!(wide.cpu_experts > 0, "the CPU computed nothing");
+    near("a pass whose misses the CPU computes", &passed[..1]);
 }
 
 /// A prompt read alone in a pass whose micro-batches are wider than the parts' own scratch
@@ -3440,6 +3506,29 @@ fn start_serving_handing(
     handing: HandOver,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
+    start_serving_on(
+        devices, path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
+    )
+}
+
+/// [`start_serving_handing`] on `devices` of any backend, the ones `placement` names.
+#[allow(clippy::too_many_arguments)]
+fn start_serving_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+    handing: HandOver,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, own);
@@ -3478,7 +3567,21 @@ fn start_lending(
     rows: u32,
     own: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+    start_lending_on(open_devices(placement), path, placement, pages, rows, own)
+}
+
+/// [`start_lending`] on `devices` of any backend, the ones `placement` names.
+fn start_lending_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    rows: u32,
+    own: u32,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);

@@ -67,7 +67,8 @@ pub(super) fn plan_bytes(shape: &ExpertShape, rows: u32) -> u64 {
 /// Bytes of the scratch that holds the f16 form of the input of a float product
 /// ([`Part::wide_product`]) for steps of up to `max_rows` rows: of the widest input a float
 /// matrix reads, which is the normalized streams (`wide` values) on a part that has them and
-/// the mixed input (`n` values) on a worker.
+/// the mixed input (`n` values) on a worker. CUDA's rows are at a pitch, so its size holds
+/// Vulkan's dense rows as well.
 pub(super) fn float_f16_bytes(streams: bool, wide: u64, n: u64, max_rows: u32) -> u64 {
     ares_cuda::Kernels::prefill_activation_bytes(
         PrefillPath::F16,
@@ -170,7 +171,7 @@ impl<B: MixtureGpu> State<B> {
         opts: &Options,
         frame: &Frame,
     ) -> Result<Self, ModelError> {
-        let rows = B::ExpertRowKernels::load(device).map_err(|e| {
+        let rows = B::ExpertRowKernels::load(device, kernels).map_err(|e| {
             invalid(format!("steps of {} rows need the many-row kernels: {e}", opts.max_rows))
         })?;
         for layer in &w.layers {
@@ -178,6 +179,8 @@ impl<B: MixtureGpu> State<B> {
                 invalid(format!("steps of {} rows, layer {}: {e}", opts.max_rows, layer.layer))
             })?;
         }
+        let shapes: Vec<ExpertShape> = w.layers.iter().map(|l| l.moe.shape).collect();
+        rows.prepare(&shapes)?;
         let types = dense_types(w);
         // The path of the tile kernels each quantized dense type takes (the float
         // matrices take the f16 path of `Part::wide_float`), measured on the device. The
@@ -355,7 +358,8 @@ impl<B: MixtureGpu> Part<B> {
             self.wide_state.as_ref().ok_or_else(|| invalid("a wide step without wide state"))?;
         let row_bytes = 4 * u64::from(m.n_in);
         let f32_at = |k: u32| act::Layout::of(u64::from(m.n_in) * u64::from(k)).values_at;
-        let tile = m.n_in.is_multiple_of(32) && m.n_in <= wide.float_width;
+        let multiple = B::Kernels::matmul_input_multiple(m.ty);
+        let tile = m.n_in.is_multiple_of(multiple) && m.n_in <= wide.float_width;
         if let Some(path) = m.range.path(tile.then_some(PrefillPath::F16)) {
             let f16 = self.at(self.f.s.float_f16);
             // SAFETY: the rows are inside the caller's buffer; the scratch holds the f16 form

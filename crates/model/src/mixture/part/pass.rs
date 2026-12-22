@@ -34,7 +34,7 @@
 
 use std::ops::Range;
 
-use ares_gpu::{DevicePtr, ExpertShape, PrefillPath};
+use ares_gpu::{DevicePtr, ExpertShape};
 use ares_runtime::ModelError;
 
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
@@ -1028,14 +1028,14 @@ impl<B: MixtureGpu> Part<B> {
         let m = state.running.ok_or_else(|| invalid("no micro-batch runs"))?;
         let (chunk, row0, _) = state.micro[m];
         let c = state.at.chunks[chunk];
-        let (values, scales) = f16_sections(self.n, rows);
-        let (chunk_values, _) = f16_sections(self.n, c.rows);
-        let pitch = values / u64::from(rows);
+        let (pitch, scales) = B::Kernels::f16_activation_sections(self.n, rows);
+        let (_, chunk_scales) = B::Kernels::f16_activation_sections(self.n, c.rows);
         // SAFETY: the chunk's input holds its rows in the same form, the caller the rest.
         unsafe {
-            stream.copy(c.xf16.offset(u64::from(row0) * pitch), prepared, values as usize)?;
+            let values = (pitch * u64::from(rows)) as usize;
+            stream.copy(c.xf16.offset(u64::from(row0) * pitch), prepared, values)?;
             stream.copy(
-                c.xf16.offset(chunk_values.next_multiple_of(16) + 4 * u64::from(row0)),
+                c.xf16.offset(chunk_scales + 4 * u64::from(row0)),
                 prepared.offset(scales),
                 4 * rows as usize,
             )?;
@@ -1178,16 +1178,6 @@ impl<B: MixtureGpu> Part<B> {
     pub(crate) fn pass_routed(&self, stream: &B::Stream, i: usize) -> Result<(), ModelError> {
         Ok(self.routed[i].record(stream)?)
     }
-}
-
-/// The bytes of the values of the f16 form of `rows` rows of `n` values, and where the
-/// scales of the rows start (`Kernels::prefill_activation_bytes`).
-fn f16_sections(n: u32, rows: u32) -> (u64, u64) {
-    let all = ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::F16, n, rows);
-    let scales = all - 4 * u64::from(rows);
-    let line = ares_cuda::Kernels::ACTIVATION_LINE;
-    let pitch = ((u64::from(n) * 2).div_ceil(line) + 1) | 1;
-    (pitch * line * u64::from(rows), scales)
 }
 
 #[cfg(test)]
