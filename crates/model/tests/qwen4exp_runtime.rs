@@ -1567,12 +1567,27 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
 #[test]
 fn prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
-    let devices = || vec![device.clone()];
+    prompts_on_the_many_row_kernels(&[device.clone()], Placement::One);
+}
+
+/// [`prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan`] on the Vulkan
+/// devices `ARES_TEST_DEVICES` names, split by layers.
+#[test]
+fn prompts_read_on_the_many_row_kernels_of_devices_split_by_layers_on_vulkan() {
+    let Some(devices) = common::gpu::vulkan_list().filter(|d| d.len() >= 2) else { return };
+    if devices.iter().any(|d| !d.imports_host_pages()) {
+        eprintln!("skipped: a device takes no host pages, so no RAM tier serves several (#438)");
+        return;
+    }
+    prompts_on_the_many_row_kernels(&devices, Placement::Layers);
+}
+
+fn prompts_on_the_many_row_kernels(devices: &[ares_vulkan::Device], placement: Placement) {
+    let devices = || devices.to_vec();
     let (warm_up, prompt) = (prompt(400, 9), prompt(400, 5));
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
-    let one = Placement::One;
     let near = |what: &str, got: &[u32]| {
-        eprintln!("VULKAN {what}: {got:?}");
+        eprintln!("VULKAN {placement:?}, {what}: {got:?}");
         assert_near_the_reference_after_drift(what, &path, &prompt, got);
     };
     let start = |pass_rows, own, serve, slot_bytes| {
@@ -1581,7 +1596,7 @@ fn prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan() {
         start_serving_on(
             devices(),
             &path,
-            one,
+            placement,
             16,
             pass_rows,
             own,
@@ -1593,7 +1608,7 @@ fn prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan() {
         )
     };
     // Steps of 32 rows on the loan, of eight in the part's own memory.
-    let (runtime, model) = start_lending_on(devices(), &path, one, 16, LENT_ROWS, MAX_ROWS);
+    let (runtime, model) = start_lending_on(devices(), &path, placement, 16, LENT_ROWS, MAX_ROWS);
     let lent = ask(&runtime, 1, &prompt, 16);
     let stats = model.take_store_stats().expect("the parts are open");
     runtime.shutdown();
