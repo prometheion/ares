@@ -770,6 +770,19 @@ fn load_of(span: u32, context: u64, rows: u32) -> Load {
     Load { rows, cells: head.cells + u64::from(rows - below) * span }
 }
 
+/// Whether the rows of a chain read the cells before their window together,
+/// once for all of them: under dense attention. Where a row reads at most a
+/// span, it selects its cells by itself.
+fn reads_together(span: u32) -> bool {
+    span == u32::MAX
+}
+
+/// The load of the window `part` of a round, whose drafts are a `tree` or a
+/// chain, for a model whose rows read at most `span` cells each.
+fn window_load(span: u32, part: &StepPart, tree: bool) -> Load {
+    Load::window(part.from.min(u64::from(span)), part.rows, reads_together(span) && !tree)
+}
+
 /// What the admission accounting may ask about the pool.
 struct View<'a> {
     pool: &'a PagePool,
@@ -2116,5 +2129,22 @@ mod tests {
         // A span of 10: rows at 8, 9 read their context, the rest the span.
         assert_eq!(load_of(10, 8, 5), Load { rows: 5, cells: 8 + 9 + 3 * 10 });
         assert_eq!(load_of(10, 50, 5), Load { rows: 5, cells: 50 });
+    }
+
+    #[test]
+    fn a_chain_reads_the_cells_before_its_window_once_and_a_tree_with_every_row() {
+        let part = StepPart {
+            slot: 0,
+            seq: SeqId(0),
+            from: 100,
+            rows: 5,
+            kind: PartKind::Window,
+            replay: false,
+        };
+        assert_eq!(window_load(u32::MAX, &part, false), Load { rows: 5, cells: 100 });
+        assert_eq!(window_load(u32::MAX, &part, true), Load { rows: 5, cells: 500 });
+        // Rows that select their cells: each its own span of them.
+        assert_eq!(window_load(10, &part, false), Load { rows: 5, cells: 50 });
+        assert_eq!(window_load(10, &part, true), Load { rows: 5, cells: 50 });
     }
 }

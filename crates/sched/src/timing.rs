@@ -19,6 +19,16 @@ impl Load {
         Self { rows, cells: n * context + n * n.saturating_sub(1) / 2 }
     }
 
+    /// The load of a window of `rows` rows of one sequence whose attention
+    /// reads `reads` cells: once for all of them when the rows are read
+    /// `together` (a chain under dense attention: its rows follow each other
+    /// and share one pass over the cells before them), and for every row again
+    /// when they are not (a draft tree, whose rows see different ancestors; a
+    /// sparse attention, where each row selects its own cells).
+    pub fn window(reads: u64, rows: u32, together: bool) -> Self {
+        Self { rows, cells: if together { reads } else { reads * u64::from(rows) } }
+    }
+
     /// The load of two parts of one step together.
     pub fn plus(self, other: Load) -> Self {
         Self { rows: self.rows + other.rows, cells: self.cells + other.cells }
@@ -181,6 +191,13 @@ impl ContextFit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_reads_its_cells_once_or_with_every_row() {
+        assert_eq!(Load::window(1000, 8, true), Load { rows: 8, cells: 1000 });
+        assert_eq!(Load::window(1000, 8, false), Load { rows: 8, cells: 8000 });
+        assert_eq!(Load::window(1000, 1, true), Load::window(1000, 1, false));
+    }
 
     /// Step times measured with llama.cpp on the target machine (Qwen3.8-27B,
     /// tensor split over two GPUs, 16k tokens of context).

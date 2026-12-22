@@ -150,7 +150,7 @@ mod tests {
             own.rates(engine, 0.6, 7, rates);
             let offers = [Offer { drafter: 1, chances: rates, parents: None }];
             let prices = Prices { step: &price, chain: &chain, spare_rows: 7 };
-            choose(&[Wish { reads: 100, offers: &offers }], &prices)[0].drafts
+            choose(&[Wish { reads: 100, together: false, offers: &offers }], &prices)[0].drafts
         };
         assert_eq!(drafts(&own, &engine, &mut rates), 0, "not worth a row and a link");
         // Rounds in which it is not asked: without fading this is for ever.
@@ -183,8 +183,9 @@ mod tests {
             own.rates(&engine, 0.6, 7, &mut rates);
             let offers = [Offer { drafter: 1, chances: &rates, parents: None }];
             let prices = Prices { step: &price, chain: &chain, spare_rows: 7 };
-            let drafts =
-                choose(&[Wish { reads: 100, offers: &offers }], &prices)[0].drafts as usize;
+            let drafts = choose(&[Wish { reads: 100, together: false, offers: &offers }], &prices)
+                [0]
+            .drafts as usize;
             if drafts > 0 {
                 tries += 1;
                 early += usize::from(round < 100);
