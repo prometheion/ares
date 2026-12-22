@@ -1631,6 +1631,13 @@ fn prompts_on_the_many_row_kernels(devices: &[ares_vulkan::Device], placement: P
         near(&format!("a pass in micro-batches of {own} rows"), &passed);
         near(&format!("after a pass in micro-batches of {own} rows"), &again);
     }
+    // With every page but the first in RAM the micro-batches read a copy of each layer's far
+    // slots on the loan (`Part::pass_stage`), which on Vulkan come from the pool's pieces.
+    let config = RuntimeConfig::default();
+    let (runtime, _) = start_passing_near_on(devices(), &path, placement, 512, 32, Some(1), config);
+    let far = ask(&runtime, 1, &prompt, 16);
+    runtime.shutdown();
+    near("a pass with K and V beyond VRAM", &far);
     let (runtime, model) = start(512, 32, Serve::Cpu, Some(16 << 20));
     // A first prompt brings experts into RAM, whose misses the CPU takes.
     let _ = ask(&runtime, 1, &warm_up, 4);
