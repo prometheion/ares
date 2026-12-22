@@ -532,3 +532,38 @@ fn a_reply_with_a_long_free_part_takes_as_many_of_the_models_drafts_as_one_witho
         );
     }
 }
+
+/// A rule that leaves every row free and admits no draft, as one that only bans the end of the
+/// reply admits none when the block drafts that end first.
+struct AdmitsNone;
+
+impl TokenFilter for AdmitsNone {
+    fn mask(&mut self, _: &[u32], _: &[u32], _: &mut TokenMask) -> bool {
+        false
+    }
+
+    fn admitted(&mut self, _: &[u32], _: &[u32]) -> usize {
+        0
+    }
+
+    fn free_rows(&mut self, _: &[u32], tokens: &[u32]) -> usize {
+        tokens.len() + 1
+    }
+}
+
+/// A window that keeps none of the drafts the model made for it is a window of its newest token.
+/// Since the draft trees (#437) it kept the rows of the drafts it no longer had, and the engine
+/// stopped at the record: "every row of the record is written".
+#[test]
+fn a_window_that_keeps_none_of_its_drafts_verifies_its_newest_token() {
+    let model = model_ending(&[], None);
+    let prompt = "none of these drafts is admitted";
+    let mut plain = request(prompt, Some(80));
+    plain.draft = false;
+    let expected = start_filtered(&quiet(&model), plain, AdmitsNone).unwrap().finish();
+    let windows = Windows::default();
+    let rt = runtime(&model, &windows, prompt.len());
+    let drafted = start_filtered(&rt, request(prompt, Some(80)), AdmitsNone).unwrap().finish();
+    assert_eq!(drafted, expected);
+    assert!(snapshot(&rt).counters.model_draft_steps > 0, "the block drafted");
+}
