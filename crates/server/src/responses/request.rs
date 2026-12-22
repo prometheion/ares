@@ -693,6 +693,7 @@ fn refuse_part(at: &str, kind: &str) -> ApiError {
         "input_image" => "an image stands in a message of the user",
         "input_file" => "a file stands in a message of the user",
         "input_audio" => "audio cannot be read: input other than text is not built",
+        "input_video" | "video_url" => crate::images::NO_VIDEO,
         _ => "it is not a kind of part this server reads here",
     };
     refuse(at, format!("{at}: a part of the type '{kind}' is not supported: {why}"))

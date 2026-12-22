@@ -1399,6 +1399,12 @@ fn content(
                         after_image = true;
                         after_file = false;
                     }
+                    (Some(video @ ("video_url" | "input_video")), _) => {
+                        return Err(ApiError::invalid_param(
+                            format!("{at}[{j}]"),
+                            format!("{at}[{j}] is a '{video}' part: {}", crate::images::NO_VIDEO),
+                        ));
+                    }
                     (other, _) => {
                         return Err(ApiError::invalid_param(
                             format!("{at}[{j}]"),
@@ -1568,6 +1574,26 @@ mod tests {
         let error = from_json(Endpoint::Chat, &parts(vec![remote]), RequestId(1)).unwrap_err();
         assert_eq!(error.param.as_deref(), Some("messages[0].content[0].image_url"));
         assert!(error.message.contains("data URL"), "{}", error.message);
+    }
+
+    /// A video part, as llama-server names it, is refused by name with the reason.
+    #[test]
+    fn a_video_part_is_refused_with_its_reason() {
+        use serde_json::json;
+        for (kind, part) in [
+            (
+                "video_url",
+                json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA"}}),
+            ),
+            ("input_video", json!({"type": "input_video", "input_video": {"data": "AA"}})),
+        ] {
+            let messages =
+                json!([{"role": "user", "content": [{"type": "text", "text": "a"}, part]}]);
+            let error = text(body(messages, json!({}))).err().unwrap();
+            assert_eq!(error.param.as_deref(), Some("messages[0].content[1]"), "{kind}");
+            assert!(error.message.contains(&format!("a '{kind}' part")), "{}", error.message);
+            assert!(error.message.contains(crate::images::NO_VIDEO), "{}", error.message);
+        }
     }
 
     #[test]

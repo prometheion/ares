@@ -169,6 +169,7 @@ impl Projector {
             pixels,
             nx: (tw / align) as u32,
             ny: (th / align) as u32,
+            positions: ares_runtime::ImagePositions::Grid,
         })
     }
 

@@ -36,8 +36,8 @@ use std::time::Duration;
 
 use ares_gpu::DeviceBuffer as _;
 use ares_gpu::{
-    Device as _, DevicePtr, Event as _, Gpu, HeadShape, Kernels as _, PinnedBuffer as _,
-    PositionGrid, PrefillPath, Stream as _, TowerKernels as _, WeightRange,
+    Device as _, DevicePtr, Gpu, HeadShape, Kernels as _, PositionGrid, PrefillPath, Stream as _,
+    TowerKernels as _, WeightRange,
 };
 
 use crate::qwen3vl::config::Config;
@@ -45,6 +45,7 @@ use crate::qwen3vl::error::{Error, Result};
 use crate::qwen3vl::image::patch_rows;
 use crate::qwen3vl::reference::{Rows, attention_scale, position_factor, rotation_step};
 use crate::qwen3vl::weights::Weights;
+use crate::vision::placed::Placed;
 
 pub use plan::{
     BlockAt, GROUP_PATCHES, Layout, MatrixAt, MatrixTypes, NormAt, PartAt, Plan, ScratchPlan,
@@ -120,22 +121,6 @@ impl<B: Gpu> Scratch<B> {
     }
 }
 
-/// The weights in page-locked RAM and what streams them to the device.
-struct Streamed<B: Gpu> {
-    host: B::PinnedBuffer,
-    slots: [B::DeviceBuffer; 2],
-    copy: B::Stream,
-    /// Recorded on the copy stream when a unit is in its slot.
-    uploaded: [B::Event; 2],
-    /// Recorded on the pass's stream when the unit in a slot is done with.
-    consumed: [B::Event; 2],
-}
-
-enum Placed<B: Gpu> {
-    Vram(B::DeviceBuffer),
-    Ram(Streamed<B>),
-}
-
 /// The geometry of one pass.
 struct Pass<'a, B: Gpu> {
     scratch: &'a Scratch<B>,
@@ -171,19 +156,6 @@ impl<B: Gpu> std::fmt::Debug for DeviceTower<B> {
     }
 }
 
-impl<B: Gpu> Drop for DeviceTower<B> {
-    /// In the RAM home the uploads read the page-locked image and the passes
-    /// read the slots: both wait for what is under way before they are freed.
-    fn drop(&mut self) {
-        if let Placed::Ram(s) = &self.placed {
-            let _ = s.copy.synchronize();
-            for event in &s.consumed {
-                let _ = event.synchronize();
-            }
-        }
-    }
-}
-
 /// The groups of a block's row-by-row work: (first patch, patches).
 fn groups(patches: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..patches)
@@ -215,7 +187,7 @@ impl<B: Gpu> DeviceTower<B> {
                 format!("it was planned for {}, and the device is {}'s", layout.backend, B::NAME),
             ));
         }
-        let tower = B::TowerKernels::load(device, kernels)?;
+        let tower = B::TowerKernels::load(device, kernels, config.head_dim() as u32)?;
         if !B::TowerKernels::has_attention(config.head_dim() as u32) {
             return Err(unsupported(
                 "the attention",
@@ -242,33 +214,11 @@ impl<B: Gpu> DeviceTower<B> {
         let plan = Plan::new(config, &MatrixTypes::of(weights), &layout)?;
         // The pipelines are made now, not by the first image.
         tower.prepare()?;
-        let placed = match home {
-            Home::Vram => {
-                let arena = B::DeviceBuffer::new(device, plan.image_bytes())?;
-                let mut staging = vec![0u8; plan.slot_bytes() as usize];
-                for unit in plan.units() {
-                    let bytes = &mut staging[..unit.bytes as usize];
-                    plan.write_unit(weights, unit, bytes);
-                    arena.write(unit.at, bytes)?;
-                }
-                Placed::Vram(arena)
-            }
-            Home::Ram => {
-                let mut host = B::PinnedBuffer::new(device, plan.image_bytes() as usize)?;
-                for unit in plan.units() {
-                    let (start, end) = (unit.at as usize, (unit.at + unit.bytes) as usize);
-                    plan.write_unit(weights, unit, &mut host[start..end]);
-                }
-                let slot = || B::DeviceBuffer::new(device, plan.slot_bytes());
-                Placed::Ram(Streamed {
-                    host,
-                    slots: [slot()?, slot()?],
-                    copy: B::Stream::new(device)?,
-                    uploaded: [B::Event::new(device)?, B::Event::new(device)?],
-                    consumed: [B::Event::new(device)?, B::Event::new(device)?],
-                })
-            }
-        };
+        let spans = plan.units().iter().map(|u| (u.at, u.bytes)).collect();
+        let placed =
+            Placed::new(device, home, plan.image_bytes(), plan.slot_bytes(), spans, |u, bytes| {
+                plan.write_unit(weights, &plan.units()[u], bytes)
+            })?;
         Ok(Self {
             device: device.clone(),
             config: config.clone(),
@@ -291,10 +241,7 @@ impl<B: Gpu> DeviceTower<B> {
     }
 
     pub fn home(&self) -> Home {
-        match self.placed {
-            Placed::Vram(_) => Home::Vram,
-            Placed::Ram(_) => Home::Ram,
-        }
+        self.placed.home()
     }
 
     /// The layout of the weights.
@@ -305,10 +252,7 @@ impl<B: Gpu> DeviceTower<B> {
     /// The VRAM the weights hold between images: the whole image in VRAM, the
     /// two slots in RAM.
     pub fn vram_bytes(&self) -> u64 {
-        match &self.placed {
-            Placed::Vram(arena) => arena.len(),
-            Placed::Ram(s) => s.slots.iter().map(|slot| slot.len()).sum(),
-        }
+        self.placed.vram_bytes()
     }
 
     /// What the attention of this tower runs on, for the load log
@@ -322,10 +266,7 @@ impl<B: Gpu> DeviceTower<B> {
     /// required (`ares_runtime::Model::pinned_ram`), so that it counts in the
     /// engine's RAM limit.
     pub fn pinned_bytes(&self) -> u64 {
-        match &self.placed {
-            Placed::Vram(_) => 0,
-            Placed::Ram(s) => s.host.len() as u64,
-        }
+        self.placed.pinned_bytes()
     }
 
     /// The layout of a scratch for images of up to `max_rows` rows.
@@ -423,52 +364,9 @@ impl<B: Gpu> DeviceTower<B> {
                 problem: "it was made for another device or another projector".to_owned(),
             });
         }
-        let end = range.end.min(self.plan.units().len());
-        let range = range.start.min(end)..end;
         let pass = Pass { scratch, nx, ny, rows, patches: 4 * rows, out };
-        match &self.placed {
-            Placed::Vram(arena) => {
-                for unit in &self.plan.units()[range] {
-                    self.run_unit(stream, &pass, unit, arena.ptr().offset(unit.at))?;
-                }
-            }
-            Placed::Ram(s) => {
-                let units = &self.plan.units()[..range.end];
-                let upload = |u: usize| -> Result<()> {
-                    let slot = u % 2;
-                    let unit = &units[u];
-                    s.copy.wait_event(&s.consumed[slot])?;
-                    // SAFETY: the unit lies inside the pinned image, which lives as long as
-                    // the tower, and fits the slot (the plan's slot is its largest unit); the
-                    // slot is free once the unit before in it is done (the wait above).
-                    unsafe {
-                        s.copy.copy_from_host(
-                            s.slots[slot].ptr(),
-                            s.host.as_ptr().add(unit.at as usize),
-                            unit.bytes as usize,
-                        )?;
-                    }
-                    s.uploaded[slot].record(&s.copy)?;
-                    Ok(())
-                };
-                for u in range.start..units.len().min(range.start + 2) {
-                    upload(u)?;
-                }
-                for (u, unit) in units.iter().enumerate().skip(range.start) {
-                    let slot = u % 2;
-                    stream.wait_event(&s.uploaded[slot])?;
-                    // A unit that fails half enqueued still marks its slot, so that the
-                    // next upload into it waits for the launches it did enqueue.
-                    let ran = self.run_unit(stream, &pass, unit, s.slots[slot].ptr());
-                    s.consumed[slot].record(stream)?;
-                    ran?;
-                    if u + 2 < units.len() {
-                        upload(u + 2)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        let units = self.plan.units();
+        self.placed.run(stream, range, |u, base| self.run_unit(stream, &pass, &units[u], base))
     }
 
     /// The pass of one image of normalised pixels, waited for: the patch rows
@@ -533,27 +431,7 @@ impl<B: Gpu> DeviceTower<B> {
     /// The time the uploads of all units take in the RAM home, alone on the
     /// tower's copy stream (`None` in the VRAM home). For measurements.
     pub fn upload_time(&mut self) -> Result<Option<Duration>> {
-        let Placed::Ram(s) = &self.placed else { return Ok(None) };
-        let (start, end) = (B::Event::timed(&self.device)?, B::Event::timed(&self.device)?);
-        s.copy.wait_event(&s.consumed[0])?;
-        s.copy.wait_event(&s.consumed[1])?;
-        start.record(&s.copy)?;
-        for (u, unit) in self.plan.units().iter().enumerate() {
-            // SAFETY: as in `enqueue_units`; no pass uses the slots meanwhile (the waits
-            // above, and `&mut self`), and the slots are written again by the next pass's
-            // uploads before it reads them.
-            unsafe {
-                s.copy.copy_from_host(
-                    s.slots[u % 2].ptr(),
-                    s.host.as_ptr().add(unit.at as usize),
-                    unit.bytes as usize,
-                )?;
-            }
-        }
-        end.record(&s.copy)?;
-        end.synchronize()?;
-        let ms = end.elapsed_ms_since(&start)?;
-        Ok(Some(Duration::from_secs_f64(f64::from(ms) / 1000.0)))
+        self.placed.upload_time(&self.device)
     }
 
     fn heads(&self, patches: u32) -> HeadShape {

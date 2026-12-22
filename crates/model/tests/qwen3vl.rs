@@ -7,8 +7,8 @@ use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::files::FileError;
 use ares_model::qwen3vl::{
-    Arithmetic, Config, Error, Limits, Reference, Stage, Weights, normalize, patch_position,
-    patch_rows, resize_bicubic, target_size,
+    Arithmetic, Config, Error, Limits, Reference, Resample, Stage, Weights, normalize,
+    patch_position, patch_rows, resize, resize_bicubic, target_size,
 };
 use ares_model::synthetic::qwen3vl::{Shape as ProjectorShape, Synthetic as Projector};
 use common::TempDir;
@@ -109,6 +109,48 @@ fn the_resize_is_the_bicubic_filter_of_pillow() {
     let red_only = resize_bicubic(&[10, 0, 0, 200, 0, 0], 2, 1, 4, 1);
     assert_eq!(red_only.iter().step_by(3).count(), 4);
     assert!(red_only.chunks(3).all(|p| p[1] == 0 && p[2] == 0));
+}
+
+/// The Lanczos filter (Muse Glimmer's projector) gives Pillow 13's bytes, the columns filtered
+/// first as llama.cpp's `resize_pillow` does (`Image.resize` of the width, then of the height,
+/// with `Image.LANCZOS`).
+#[test]
+fn the_lanczos_resize_is_the_filter_of_pillow() {
+    let lanczos = |rgb: &[u8], w, h, ow, oh| resize(rgb, w, h, ow, oh, Resample::Lanczos);
+    // Shrinking 4 to 2 and 6 to 2, enlarging 2 to 4 and 5, and 8 to 3: the values of Pillow.
+    assert_eq!(lanczos(&gray(&[0, 0, 255, 255]), 4, 1, 2, 1), gray(&[18, 237]));
+    assert_eq!(lanczos(&gray(&[0, 0, 0, 255, 255, 255]), 6, 1, 2, 1), gray(&[21, 234]));
+    assert_eq!(lanczos(&gray(&[100, 200]), 2, 1, 4, 1), gray(&[82, 123, 177, 218]));
+    assert_eq!(lanczos(&gray(&[0, 255]), 2, 1, 5, 1), gray(&[0, 22, 128, 233, 255]));
+    assert_eq!(
+        lanczos(&gray(&[0, 255, 0, 255, 0, 255, 0, 255]), 8, 1, 3, 1),
+        gray(&[112, 127, 143])
+    );
+    assert_eq!(lanczos(&gray(&[100, 200]), 1, 2, 1, 4), gray(&[82, 123, 177, 218]));
+    // A colour image of 7 x 5 (Python's `random.seed(3)`, `randrange(256)` per channel) to
+    // 3 x 4, and to 12 x 9 by the digest of Pillow's bytes.
+    let source: [u8; 105] = [
+        121, 66, 189, 242, 33, 6, 240, 132, 119, 98, 240, 243, 203, 77, 118, 77, 199, 7, 32, 81,
+        21, 154, 15, 137, 242, 198, 218, 202, 227, 68, 187, 49, 18, 69, 253, 111, 132, 223, 154,
+        215, 197, 179, 208, 118, 172, 14, 143, 83, 167, 53, 108, 136, 145, 63, 32, 246, 247, 45,
+        176, 34, 210, 77, 10, 150, 218, 212, 60, 22, 23, 193, 169, 142, 120, 18, 158, 3, 39, 55,
+        16, 101, 208, 149, 134, 79, 21, 173, 160, 184, 70, 193, 192, 235, 197, 52, 138, 220, 121,
+        154, 223, 132, 155, 173, 5, 212, 161,
+    ];
+    let small: [u8; 36] = [
+        206, 79, 113, 181, 166, 135, 91, 149, 67, 179, 120, 145, 132, 178, 84, 137, 208, 126, 122,
+        118, 109, 86, 86, 124, 67, 111, 94, 128, 145, 170, 125, 133, 196, 67, 156, 176,
+    ];
+    assert_eq!(lanczos(&source, 7, 5, 3, 4), small);
+    let large = lanczos(&source, 7, 5, 12, 9);
+    assert_eq!(&large[..12], &[106, 86, 226, 152, 49, 117, 229, 13, 0, 253, 39, 11]);
+    use sha2::Digest as _;
+    let digest: String = sha2::Sha256::digest(&large).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(digest, "4b6e7019a5a6ce56ffe55de860799e60d475463769cf01169ccfb5675a5201c9");
+    // A flat image stays flat; the same size is a copy.
+    let flat: Vec<u8> = [9u8, 130, 250].repeat(7 * 5);
+    assert_eq!(lanczos(&flat, 7, 5, 30, 44), [9u8, 130, 250].repeat(30 * 44));
+    assert_eq!(lanczos(&source, 7, 5, 7, 5), source);
 }
 
 #[test]

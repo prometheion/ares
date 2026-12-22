@@ -2113,6 +2113,7 @@ fn image() -> Arc<ImageInput> {
         pixels: Vec::new(),
         nx,
         ny,
+        positions: ares_runtime::ImagePositions::Grid,
     })
 }
 

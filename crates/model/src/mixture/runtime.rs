@@ -55,10 +55,10 @@ use crate::blocks::slots::Declared;
 use crate::blocks::step;
 use crate::chat::ModelText;
 use crate::pipeline::model::{self, text_half};
-use crate::qwen3vl::Projector;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
 use crate::qwen4exp::{Config, Error as FileError};
+use crate::vision::Projector;
 
 mod device;
 mod hand_over;

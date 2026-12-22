@@ -53,7 +53,9 @@
 //! # Images
 //!
 //! A prompt's images take cells of their own ([`crate::ImageSpan`]), whose
-//! rows the model's image tower computes. The tower runs between steps, on the
+//! rows the model's image tower computes. A request with an image of more rows
+//! than the tower takes ([`crate::Vision::max_rows`]) is refused when it comes
+//! in, so that no pass fails for it. The tower runs between steps, on the
 //! device that holds it, as prompt work: a piece of prompt starts with as many
 //! units of the tower's pass as fit the time of a piece while sequences
 //! generate, and with the whole pass while none does. Its time is charged to

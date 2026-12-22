@@ -1,0 +1,82 @@
+#version 450
+#include "tower_common.glsl"
+#include "trig.glsl"
+
+// Query, key and value of `n_rows` patches from three products (CUDA's
+// `ares_tower_rotate_planes`): `planes` holds the query's `n_rows` rows of `n_head * head_dim`
+// values, then the key's, then the value's, and `bias` their three biases one after the other.
+// They are written as `tower_rotate_heads.comp` writes them: f16 rows of `pitch` values per head
+// and patch, `heads[part][head][patch]`. Query and key are rotated by llama.cpp's 2D rotation
+// (`build_rope_2d`): a head's values are pairs of neighbours (2 i, 2 i + 1); the first half of
+// the pairs turns by the patch's column + 1, the second by its row + 1 (`pos[2 p]`,
+// `pos[2 p + 1]`), pair `i` of a half by `position * step^i`, the angle built by multiplying on
+// in f32 (`step` is the host's 10000^(-4 / head_dim)), its cosine and sine from `trig.glsl`.
+// The patches are `p0 .. p0 + n_rows` of `n_patches`. One workgroup per patch; `head_dim / 2`
+// is at most 128.
+layout(local_size_x = 128) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t planes;
+    uint64_t bias;
+    uint64_t heads;
+    uint64_t pos;
+    uint n_head;
+    uint head_dim;
+    uint pitch;
+    uint n_patches;
+    uint p0;
+    uint n_rows;
+    float step;
+} pc;
+
+shared vec2 turn[128];
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint pairs = pc.head_dim / 2, half_ = pairs / 2;
+    const uint p = pc.p0 + uint(g);
+    if (gl_LocalInvocationID.x < pairs) {
+        const uint j = gl_LocalInvocationID.x;
+        const uint at = ldu(pc.pos + 8 * uint64_t(p) + (j < half_ ? 0 : 4));
+        precise float theta = float(at + 1);
+        const uint turns = j < half_ ? j : j - half_;
+        for (uint k = 0; k < turns; k++) {
+            theta = theta * pc.step;
+        }
+        turn[j] = ares_cos_sin(theta);
+    }
+    barrier();
+    const uint width = pc.n_head * pc.head_dim;
+    const uint64_t plane = 4 * uint64_t(pc.n_rows) * width;
+    const uint64_t row = pc.planes + 4 * g * width;
+    const uint64_t part_stride = uint64_t(pc.n_head) * pc.n_patches * pc.pitch;
+    const uint per_part = pc.n_head * pc.pitch;
+    for (uint i = 2 * gl_LocalInvocationID.x; i < 3 * per_part; i += 2 * 128) {
+        const uint part = i / per_part;
+        const uint rest = i - part * per_part;
+        const uint head = rest / pc.pitch;
+        const uint k = rest - head * pc.pitch;
+        const uint64_t src = row + part * plane;
+        const uint64_t b = pc.bias + 4 * uint64_t(part) * width;
+        // The two values of this invocation are a pair: k is even.
+        float v[2] = float[2](0.0, 0.0);
+        if (k < pc.head_dim) {
+            const uint here = head * pc.head_dim + k;
+            precise float lo = ldf(src + 4 * uint64_t(here)) + ldf(b + 4 * uint64_t(here));
+            precise float hi = ldf(src + 4 * uint64_t(here + 1)) + ldf(b + 4 * uint64_t(here + 1));
+            v[0] = lo;
+            v[1] = hi;
+            if (part < 2) {
+                const vec2 cs = turn[k / 2];
+                // even' = even cos - odd sin, odd' = odd cos + even sin.
+                v[0] = fma(lo, cs.x, -(hi * cs.y));
+                v[1] = fma(hi, cs.x, lo * cs.y);
+            }
+        }
+        const uint64_t at_half = part * part_stride + (uint64_t(head) * pc.n_patches + p) * pc.pitch + k;
+        LWord(pc.heads + 2 * at_half).v[0] = packFloat2x16(f16vec2(v[0], v[1]));
+    }
+}

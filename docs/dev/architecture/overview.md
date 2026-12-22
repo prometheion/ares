@@ -17,7 +17,7 @@ compatibility.
 | `qwen35` | Qwen3.8-27B (the tests use synthetic `qwen35` files) | dense: every weight on the GPUs |
 | `qwen4exp` with experts | Qwen3.8-Flash-Next, Qwen4-35B-A3B | mixture: experts in VRAM slots, a RAM tier and the file on the SSD |
 | `qwen4exp` without experts | a dense Qwen4 (Qwen4-27B is announced, not released; the tests use made-up files) | dense |
-| `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter; no image tower yet |
+| `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer, and its image tower (`muse_glimmer::vision`, [images.md](images.md#muse-glimmers-projector)) | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter |
 
 On the development machine (two 12 GB cards, 31 GB of RAM, a 63.5 GiB file) Flash-Next runs
 only with streaming, so the mixture without streaming has no measurements there.

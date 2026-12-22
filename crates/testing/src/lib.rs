@@ -4,15 +4,46 @@
 //! type ([`blocks`]), the CPU emulation of a weight product against which a
 //! kernel's result is measured ([`matvec`]), the comparison of two runs of a
 //! request by their picks ([`picks`]), the synthetic `qwen35` file
-//! ([`synthetic`]) and temporary directories ([`temp`]). Nothing here opens a
-//! device; the tests' own `common` modules open their backend's and copy values
-//! to and from it.
+//! ([`synthetic`]), temporary directories ([`temp`]) and the exact GELU the
+//! towers' references and kernel tests share ([`gelu_erf`]). Nothing here opens
+//! a device; the tests' own `common` modules open their backend's and copy
+//! values to and from it.
 
 pub mod blocks;
 pub mod matvec;
 pub mod picks;
 pub mod synthetic;
 pub mod temp;
+
+/// The error function in `f64`, within a few units of the last place: the series
+/// `erf(x) = 2 / sqrt(pi) e^(-x^2) sum_n 2^n x^(2n+1) / (1 3 5 ... (2n+1))`, whose terms are
+/// all of one sign (no cancellation), to where they no longer count; beyond 6, where erf is 1
+/// to the precision of `f64`, the sign of `x`. (Rust's `f64::erf` is not stable.)
+pub fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let a = x.abs();
+    if a >= 6.0 {
+        return x.signum();
+    }
+    let (mut term, mut sum, mut n) = (a, a, 0u32);
+    loop {
+        term *= 2.0 * a * a / f64::from(2 * n + 3);
+        sum += term;
+        n += 1;
+        if term <= sum * 1e-17 {
+            break;
+        }
+    }
+    let value = 2.0 / std::f64::consts::PI.sqrt() * (-a * a).exp() * sum;
+    value.min(1.0).copysign(x)
+}
+
+/// The exact GELU, `0.5 x (1 + erf(x / sqrt 2))`, in `f64` (llama.cpp's `gelu_erf`).
+pub fn gelu_erf(x: f64) -> f64 {
+    0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2))
+}
 
 /// A small generator with a fixed sequence (xorshift), so that failures reproduce.
 #[derive(Clone, Debug)]
@@ -64,6 +95,32 @@ impl Rng {
 
 #[cfg(test)]
 mod tests {
+    /// The error function at values of C's `erf` (Python's `math.erf`, correctly rounded at
+    /// these): odd, 0 at 0, near 1 at 6.
+    #[test]
+    fn erf_is_the_error_function() {
+        for (x, expect) in [
+            (0.0, 0.0),
+            (0.1, 0.1124629160182849),
+            (0.5, 0.5204998778130465),
+            (1.0, 0.8427007929497149),
+            (2.0, 0.9953222650189527),
+            (3.0, 0.9999779095030014),
+            (5.0, 0.9999999999984626),
+        ] {
+            let got = super::erf(x);
+            assert!((got - expect).abs() <= 4.0 * f64::EPSILON * expect.max(1e-300), "{x}: {got}");
+            assert_eq!(super::erf(-x), -got);
+        }
+        assert_eq!(super::erf(7.0), 1.0);
+        // On the negative side `1 + erf` cancels: a few units of erf's last place become a
+        // relative 4e-14 at -3, which the `f32` a reference rounds it to does not see.
+        for (x, expect) in [(1.0, 0.8413447460685429), (-3.0, -0.004049694094890284)] {
+            let got = super::gelu_erf(x);
+            assert!((got - expect).abs() <= 1e-13 * f64::abs(expect), "{x}: {got}");
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -1,6 +1,7 @@
-//! The kernels of the image tower (`qwen3vl_merger`): what its pass needs besides the matrix
-//! products, which are the tile kernels of [`Kernels`] ([`Kernels::matmul`] over activations in
-//! the f16 form of [`Kernels::prepare_prefill_activations`]). The counterpart of
+//! The kernels of the image towers (`qwen3vl_merger`, `muse-glimmer-1.5`): what their passes
+//! need besides the matrix products, which are the tile kernels of [`Kernels`]
+//! ([`Kernels::matmul`] over activations in the f16 form of
+//! [`Kernels::prepare_prefill_activations`]). The counterpart of
 //! `ares_cuda::TowerKernels`, with the same methods, arguments and semantics, so that the tower
 //! of `ares-model` is written once for both backends:
 //!
@@ -11,10 +12,18 @@
 //! - the patches' bias and the learned position table resized to the grid of the image;
 //! - the bias of query, key and value, the rotation of query and key by the patch's row and
 //!   column, and their f16 rows per head;
-//! - attention of every patch over every patch, no mask (`shaders/tower_attention_tile.glsl`).
+//! - attention of every patch of a window over every patch of it, no mask: the whole image for
+//!   Qwen's towers, windows of it for Muse Glimmer's sparse layers
+//!   (`shaders/tower_attention_tile.glsl`);
+//! - for Muse Glimmer: the layer norm in place that starts its residual, the exact (erf) GELU,
+//!   the learned positions at each patch's place, the 2D rotation of query and key from three
+//!   separate products, and a gather of rows (`shaders/tower_norm_f32.comp`,
+//!   `tower_gelu_erf_f16.comp`, `tower_positions_at.comp`, `tower_rotate_planes.comp`,
+//!   `tower_gather.comp`).
 //!
-//! Patches are in the merger's order (the 2 x 2 groups row by row, inside a group (0,0), (0,1),
-//! (1,0), (1,1)).
+//! Qwen's patches are in the merger's order (the 2 x 2 groups row by row, inside a group (0,0),
+//! (0,1), (1,0), (1,1)); Muse Glimmer's in the order of its windows, with each patch's place in
+//! a buffer.
 //!
 //! # Against `ares_cuda::TowerKernels`
 //!
@@ -62,16 +71,31 @@ const MATRIX_ATTENTION_QUERIES: u32 = 64;
 const ATTENTION_CHUNK: u32 = 2048;
 
 /// The head sizes the attention has a kernel for, and the names of the images of its two
-/// kernels: on tiles in shared memory, and on cooperative matrices.
-const ATTENTION_HEADS: [(u32, &str, &str); 1] =
-    [(72, "tower_attention_tile_d72", "tower_attention_cm_d72")];
-/// The shared memory the attention on cooperative matrices takes
+/// kernels: on tiles in shared memory, and on cooperative matrices. Qwen's towers have heads of
+/// 72 values, Muse Glimmer's of 96.
+const ATTENTION_HEADS: [(u32, &str, &str); 2] = [
+    (72, "tower_attention_tile_d72", "tower_attention_cm_d72"),
+    (96, "tower_attention_tile_d96", "tower_attention_cm_d96"),
+];
+
+/// The shared memory the attention on cooperative matrices takes for heads of `head_dim` values
 /// (`shaders/tower_attention_cm.glsl`: keys and values of 32 rows and the queries' staging in
-/// rows of 88 halves, the probabilities of 4 subgroups in rows of 40 halves, their scores in
-/// rows of 36 floats, and the 16 factors of each subgroup's rows). A test holds it to the
-/// workgroup variables of the compiled shader.
-const MATRIX_ATTENTION_SHARED_BYTES: u32 =
-    2 * (2 * 32 * 88 + 4 * 16 * 40) + 4 * (4 * 16 * 36 + 4 * 16);
+/// rows of the pitch and 8 halves, 88 for heads of 72, the probabilities of 4 subgroups in rows
+/// of 40 halves, their scores in rows of 36 floats, and the 16 factors of each subgroup's
+/// rows). A test holds it to the workgroup variables of the compiled shaders.
+const fn matrix_attention_shared_bytes(head_dim: u32) -> u32 {
+    let row = head_dim.next_multiple_of(16) + 8;
+    2 * (2 * 32 * row + 4 * 16 * 40) + 4 * (4 * 16 * 36 + 4 * 16)
+}
+
+/// The shared memory the attention on tiles takes for heads of `head_dim` values
+/// (`shaders/tower_attention_tile.glsl`: keys and values of 16 rows of the head's f32 values,
+/// and the 64 queries' f16 probabilities of a chunk in pairs). A test holds it to the compiled
+/// shaders.
+#[cfg(test)]
+const fn tile_attention_shared_bytes(head_dim: u32) -> u32 {
+    2 * 16 * head_dim * 4 + 16 / 2 * 64 * 4
+}
 /// How far the attention on cooperative matrices may be from the one on tiles in the check at
 /// load (relative root of the summed squares): both sum the same f16 products in f32, so they
 /// part by the order of the sums and by probabilities that round to another f16 (about 1e-4).
@@ -134,7 +158,7 @@ pub struct PositionGrid {
 }
 
 /// What the check at load found of the attention on cooperative matrices, on a made-up problem
-/// of 16 heads of 72 values over 2001 patches.
+/// of 16 heads of the tower's head size over 2001 patches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttentionCheck {
     /// How far the kernel on matrices was from the one on tiles (relative root of the summed
@@ -146,7 +170,8 @@ pub struct AttentionCheck {
     pub tiles_ms: f32,
 }
 
-/// Which kernel runs the attention on a device, and why.
+/// Which kernel runs the attention of the head size the kernels were loaded for on a device, and
+/// why.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttentionKind {
     /// Cooperative matrices, which the check at load found within tolerance of the tiles'
@@ -185,10 +210,18 @@ pub struct TowerKernels {
     positions: Arc<Lazy>,
     rotate_heads: Arc<Lazy>,
     angles: Arc<Lazy>,
+    norm_f32: Arc<Lazy>,
+    gelu_erf_f16: Arc<Lazy>,
+    positions_at: Arc<Lazy>,
+    rotate_planes: Arc<Lazy>,
+    gather: Arc<Lazy>,
     /// The attention on tiles, by head size.
     attention: Vec<(u32, Arc<Lazy>)>,
     /// The attention on cooperative matrices, by head size (subgroups of exactly 32).
     attention_matrices: Vec<(u32, Arc<Lazy>)>,
+    /// The head size the check at load ran for, and what it picked; other head sizes run on
+    /// tiles.
+    head_dim: u32,
     kind: AttentionKind,
 }
 
@@ -197,10 +230,12 @@ fn invalid(what: &'static str, detail: String) -> Error {
 }
 
 impl TowerKernels {
-    /// Loads the kernels on the device of `kernels`. The tower computes in f16 (`shaderFloat16`),
-    /// as the f16 prefill kernels it multiplies with do: a device without it is refused here,
-    /// with the reason.
-    pub fn load(kernels: &Kernels) -> Result<Self> {
+    /// Loads the kernels on the device of `kernels` for a tower whose heads have `head_dim`
+    /// values: the check at load picks the attention's kernel for that head size
+    /// ([`TowerKernels::attention_kind`]); an attention of another head size runs on tiles. The
+    /// tower computes in f16 (`shaderFloat16`), as the f16 prefill kernels it multiplies with
+    /// do: a device without it is refused here, with the reason.
+    pub fn load(kernels: &Kernels, head_dim: u32) -> Result<Self> {
         let device = kernels.device();
         if !device.has_float16() {
             return Err(Error::Unsupported {
@@ -220,6 +255,11 @@ impl TowerKernels {
             positions: lazy("tower_positions")?,
             rotate_heads: lazy("tower_rotate_heads")?,
             angles: lazy("tower_angles")?,
+            norm_f32: lazy("tower_norm_f32")?,
+            gelu_erf_f16: lazy("tower_gelu_erf_f16")?,
+            positions_at: lazy("tower_positions_at")?,
+            rotate_planes: lazy("tower_rotate_planes")?,
+            gather: lazy("tower_gather")?,
             attention: ATTENTION_HEADS
                 .iter()
                 .map(|(d, tile, _)| Ok((*d, lazy(tile)?)))
@@ -228,11 +268,19 @@ impl TowerKernels {
                 .iter()
                 .map(|(d, _, matrices)| Ok((*d, Lazy::new_32(device, image(matrices)?))))
                 .collect::<Result<_>>()?,
+            head_dim,
             kind: AttentionKind::Tiles { why: String::new(), check: None },
         };
-        tower.kind = match matrices_unsupported(kernels) {
-            Some(why) => AttentionKind::Tiles { why, check: None },
-            None => kind_after_check(tower.check_matrices()),
+        tower.kind = if !Self::has_attention(head_dim) {
+            AttentionKind::Tiles {
+                why: format!("heads of {head_dim} values have no kernel of either kind"),
+                check: None,
+            }
+        } else {
+            match matrices_unsupported(kernels, head_dim) {
+                Some(why) => AttentionKind::Tiles { why, check: None },
+                None => kind_after_check(tower.check_matrices()),
+            }
         };
         Ok(tower)
     }
@@ -241,9 +289,15 @@ impl TowerKernels {
         &self.device
     }
 
-    /// Which kernel runs the attention here, and why (for the load log).
+    /// Which kernel runs the attention of the head size the kernels were loaded for here, and
+    /// why (for the load log).
     pub fn attention_kind(&self) -> &AttentionKind {
         &self.kind
+    }
+
+    /// Whether the attention of heads of `head_dim` values runs on cooperative matrices.
+    fn on_matrices(&self, head_dim: u32) -> bool {
+        head_dim == self.head_dim && matches!(self.kind, AttentionKind::Matrices(_))
     }
 
     /// Runs the attention of both kernels on a made-up problem and measures how far apart they
@@ -255,7 +309,8 @@ impl TowerKernels {
     fn check_matrices(&self) -> std::result::Result<AttentionCheck, String> {
         let failed =
             |what: &str, e: Error| format!("the check of the matrices failed at {what}: {e}");
-        let shape = HeadShape { n_head: CHECK_HEADS, head_dim: 72, n_patches: CHECK_PATCHES };
+        let shape =
+            HeadShape { n_head: CHECK_HEADS, head_dim: self.head_dim, n_patches: CHECK_PATCHES };
         let (heads_bytes, out_bytes) =
             (shape.bytes(), u64::from(CHECK_PATCHES) * u64::from(shape.width()) * 4);
         let mut raw = vec![0u8; heads_bytes as usize];
@@ -281,7 +336,17 @@ impl TowerKernels {
             let out = if tiles { &out_tiles } else { &out_matrices };
             let started = std::time::Instant::now();
             // SAFETY: both buffers have the sizes of `shape`, and the stream is waited for below.
-            unsafe { self.launch_attention(&stream, heads.ptr(), out.ptr(), shape, 0.12, tiles)? };
+            unsafe {
+                self.launch_attention(
+                    &stream,
+                    heads.ptr(),
+                    out.ptr(),
+                    shape,
+                    (0, CHECK_PATCHES),
+                    0.12,
+                    tiles,
+                )?
+            };
             stream.synchronize()?;
             Ok(started.elapsed().as_secs_f32() * 1000.0)
         };
@@ -330,15 +395,21 @@ impl TowerKernels {
             &self.place,
             &self.positions,
             &self.rotate_heads,
+            &self.norm_f32,
+            &self.gelu_erf_f16,
+            &self.positions_at,
+            &self.rotate_planes,
+            &self.gather,
         ];
         for lazy in all {
             lazy.get()?;
         }
-        let used = match self.kind {
-            AttentionKind::Matrices { .. } => &self.attention_matrices,
-            AttentionKind::Tiles { .. } => &self.attention,
+        let used = if self.on_matrices(self.head_dim) {
+            &self.attention_matrices
+        } else {
+            &self.attention
         };
-        for (_, lazy) in used {
+        for (_, lazy) in used.iter().filter(|(d, _)| *d == self.head_dim) {
             lazy.get()?;
         }
         Ok(())
@@ -622,11 +693,215 @@ impl TowerKernels {
         unsafe { self.rotate_heads.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
+    /// Layer norm of `n_rows` rows of `n` f32 values in place:
+    /// `(x - mean) / sqrt(variance + eps) * weight + bias`, the mean and variance in f32. Muse
+    /// Glimmer's norm before its blocks (`v.pre_ln`), whose output is the residual. `n` a
+    /// multiple of 4.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` must address
+    /// `n_rows * n` f32 values and `weight` and `bias` `n` each.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        n: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if n == 0 || !n.is_multiple_of(4) || n.checked_mul(n_rows).is_none() {
+            return Err(invalid(
+                "tower norm",
+                format!("{n_rows} rows of {n} values: n a multiple of 4"),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(x).ptr(weight).ptr(bias).u32(n).u32(n_rows).f32(eps);
+        // SAFETY: the argument list matches tower_norm_f32.comp; the ranges are the caller's
+        // guarantee.
+        unsafe { self.norm_f32.get()?.launch(stream, self.grid(n_rows), args) }
+    }
+
+    /// The exact GELU, `0.5 x (1 + erf(x / sqrt 2))`, of `y + bias` for `n_rows` rows of `n`
+    /// values, written as [`TowerKernels::gelu_f16`] writes the tanh one. `bias` may be
+    /// [`DevicePtr::NULL`] for none. The erf is the approximation of Abramowitz and Stegun
+    /// (within 1.5e-7), as llama.cpp's Vulkan backend computes it; CUDA's is `erff`.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::gelu_f16`], `bias` addressing `n` values unless null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gelu_erf_f16(
+        &self,
+        stream: &Stream,
+        y: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        if n == 0 || n_pad < n || !n_pad.is_multiple_of(4) || n_pad.checked_mul(n_rows).is_none() {
+            return Err(invalid(
+                "tower GELU",
+                format!("{n_rows} rows of {n} values padded to {n_pad} (a multiple of 4)"),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        check_alignment("tower GELU output", out, 16)?;
+        let args = Args::new().ptr(y).ptr(bias).ptr(out).u32(n).u32(n_pad).u32(n_rows);
+        // SAFETY: the argument list matches tower_gelu_erf_f16.comp; the ranges are the
+        // caller's guarantee.
+        unsafe { self.gelu_erf_f16.get()?.launch(stream, self.grid(n_rows), args) }
+    }
+
+    /// The learned positions at each patch's place, in place: `x += position` for the
+    /// `pw * ph` patches of `x` in any order, patch `p` at column `pos[2 p]` and row
+    /// `pos[2 p + 1]` (u32), its position the `side` x `side` table (rows `y * side + x` of `n`
+    /// values) resized bilinearly to the `pw` x `ph` grid with ggml's half-cell centres, in f32
+    /// in ggml's order of operations. No bias.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` must address
+    /// `pw * ph * n` f32 values, `table` `side * side * n` and `pos` `2 * pw * ph` u32 values
+    /// (8-byte aligned), each place inside the grid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn positions_at(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        table: DevicePtr,
+        pos: DevicePtr,
+        n: u32,
+        side: u32,
+        pw: u32,
+        ph: u32,
+    ) -> Result<()> {
+        let patches = u64::from(pw) * u64::from(ph);
+        if n == 0 || side == 0 || patches > u64::from(u32::MAX) {
+            return Err(invalid(
+                "tower positions",
+                format!("a grid of {pw} x {ph} patches of {n} values from a table of side {side}"),
+            ));
+        }
+        if patches == 0 {
+            return Ok(());
+        }
+        check_alignment("tower places", pos, 8)?;
+        let args = Args::new().ptr(x).ptr(table).ptr(pos).u32(n).u32(side).u32(pw).u32(ph);
+        // SAFETY: the argument list matches tower_positions_at.comp.
+        unsafe { self.positions_at.get()?.launch(stream, self.grid(patches as u32), args) }
+    }
+
+    /// Query, key and value of patches `p0 .. p0 + n_rows` of an image of `shape.n_patches`
+    /// patches as the attention reads them, from three products (`planes`: the query's `n_rows`
+    /// rows of `shape.width()` values, then the key's, then the value's; `bias` their three
+    /// biases one after the other), query and key rotated by llama.cpp's 2D rotation: pairs of
+    /// neighbours `(2 i, 2 i + 1)`, the first half turning by the patch's column + 1, the second
+    /// by its row + 1 (`pos`, as for [`TowerKernels::positions_at`]), pair `i` of a half by
+    /// `position * step^i`.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `planes` must address
+    /// `3 * n_rows * shape.width()` f32 values, `bias` `3 * shape.width()`, `pos`
+    /// `2 * shape.n_patches` u32 values and `heads` [`HeadShape::bytes`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rotate_planes(
+        &self,
+        stream: &Stream,
+        planes: DevicePtr,
+        bias: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+    ) -> Result<()> {
+        let pairs = shape.head_dim / 2;
+        let fits = p0.checked_add(n_rows).is_some_and(|end| end <= shape.n_patches);
+        if !shape.head_dim.is_multiple_of(4) || pairs > ROTATE_MAX_PAIRS || !fits {
+            return Err(invalid(
+                "tower rotation",
+                format!(
+                    "patches {p0} .. {p0} + {n_rows} of {} with heads of {} values (a multiple \
+                     of 4, at most {})",
+                    shape.n_patches,
+                    shape.head_dim,
+                    2 * ROTATE_MAX_PAIRS
+                ),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        check_alignment("tower heads", heads, 4)?;
+        let args = Args::new()
+            .ptr(planes)
+            .ptr(bias)
+            .ptr(heads)
+            .ptr(pos)
+            .u32(shape.n_head)
+            .u32(shape.head_dim)
+            .u32(shape.pitch())
+            .u32(shape.n_patches)
+            .u32(p0)
+            .u32(n_rows)
+            .f32(step);
+        // SAFETY: the argument list matches tower_rotate_planes.comp.
+        unsafe { self.rotate_planes.get()?.launch(stream, self.grid(n_rows), args) }
+    }
+
+    /// Rows by index: `dst[r] = src[index[r]]` for `n_rows` rows of `width` f32 values (`width`
+    /// a multiple of 4), `index` u32 values.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `dst` must address
+    /// `n_rows * width` f32 values and `index` `n_rows` u32 values, each the index of a row of
+    /// `src`; `src` and `dst` must not overlap and both be 16-byte aligned.
+    pub unsafe fn gather(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        index: DevicePtr,
+        n_rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        if width == 0 || !width.is_multiple_of(4) {
+            return Err(invalid("tower gather", format!("rows of {width} values")));
+        }
+        let groups = (u64::from(n_rows) * u64::from(width / 4)).div_ceil(u64::from(ROW_THREADS));
+        if groups > u64::from(u32::MAX) {
+            return Err(invalid("tower gather", format!("{n_rows} rows of {width} values")));
+        }
+        if groups == 0 {
+            return Ok(());
+        }
+        check_alignment("tower gather source", src, 16)?;
+        check_alignment("tower gather output", dst, 16)?;
+        let args = Args::new().ptr(src).ptr(dst).ptr(index).u32(n_rows).u32(width);
+        // SAFETY: the argument list matches tower_gather.comp.
+        unsafe { self.gather.get()?.launch(stream, self.grid(groups as u32), args) }
+    }
+
     /// Attention of every patch over every patch, head by head:
     /// `out[p][h * d ..] = sum_j softmax_j(q_p . k_j * scale) v_j` from `heads` in the form of
     /// [`HeadShape::bytes`], written as rows of `shape.width()` f32 values. Products of f16
     /// operands with f32 sums, the softmax in f32, the probabilities rounded to f16 for the
     /// second product. The queries are launched in chunks, so that no command runs for long.
+    /// The whole image is one window of [`TowerKernels::attention_window`].
     ///
     /// # Safety
     ///
@@ -641,28 +916,54 @@ impl TowerKernels {
         shape: HeadShape,
         scale: f32,
     ) -> Result<()> {
-        let tiles = matches!(self.kind, AttentionKind::Tiles { .. });
-        // SAFETY: the caller's guarantee.
-        unsafe { self.launch_attention(stream, heads, out, shape, scale, tiles) }
+        // SAFETY: the caller's guarantee; the window is the whole image.
+        unsafe { self.attention_window(stream, heads, out, shape, 0, shape.n_patches, scale) }
     }
 
-    /// [`TowerKernels::attention`] on the kernel on tiles in shared memory, whatever
+    /// The attention of the patches `first .. first + count` of an image among themselves, as
+    /// [`TowerKernels::attention`] computes it for all of them: their queries attend their keys
+    /// only, and their rows of `out` are written, no other. Muse Glimmer's sparse layers attend
+    /// in windows, which its patch order makes ranges of patches.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::attention`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attention_window(
+        &self,
+        stream: &Stream,
+        heads: DevicePtr,
+        out: DevicePtr,
+        shape: HeadShape,
+        first: u32,
+        count: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let tiles = !self.on_matrices(shape.head_dim);
+        // SAFETY: the caller's guarantee.
+        unsafe { self.launch_attention(stream, heads, out, shape, (first, count), scale, tiles) }
+    }
+
+    /// [`TowerKernels::attention_window`] on the kernel on tiles in shared memory, whatever
     /// [`TowerKernels::attention_kind`] says: the reference the check at load holds the kernel on
     /// matrices to, which the tests hold to the host's attention as well.
     ///
     /// # Safety
     ///
     /// As [`TowerKernels::attention`].
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn attention_on_tiles(
         &self,
         stream: &Stream,
         heads: DevicePtr,
         out: DevicePtr,
         shape: HeadShape,
+        first: u32,
+        count: u32,
         scale: f32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee.
-        unsafe { self.launch_attention(stream, heads, out, shape, scale, true) }
+        unsafe { self.launch_attention(stream, heads, out, shape, (first, count), scale, true) }
     }
 
     /// [`TowerKernels::attention`] on the kernel on tiles or the one on matrices.
@@ -670,15 +971,23 @@ impl TowerKernels {
     /// # Safety
     ///
     /// As [`TowerKernels::attention`].
+    #[allow(clippy::too_many_arguments)]
     unsafe fn launch_attention(
         &self,
         stream: &Stream,
         heads: DevicePtr,
         out: DevicePtr,
         shape: HeadShape,
+        (window, count): (u32, u32),
         scale: f32,
         tiles: bool,
     ) -> Result<()> {
+        let Some(end) = window.checked_add(count).filter(|end| *end <= shape.n_patches) else {
+            return Err(invalid(
+                "tower attention",
+                format!("a window of {count} patches at {window} of {}", shape.n_patches),
+            ));
+        };
         let kernels = if tiles { &self.attention } else { &self.attention_matrices };
         let Some((_, kernel)) = kernels.iter().find(|(d, _)| *d == shape.head_dim) else {
             return Err(invalid(
@@ -690,7 +999,7 @@ impl TowerKernels {
                 ),
             ));
         };
-        if shape.n_patches == 0 || shape.n_head == 0 {
+        if count == 0 || shape.n_head == 0 {
             return Ok(());
         }
         let limit = self.device.physical().max_work_group_count;
@@ -704,15 +1013,17 @@ impl TowerKernels {
         check_alignment("tower attention output", out, 16)?;
         let function = kernel.get()?;
         let scale_log2 = (f64::from(scale) * std::f64::consts::LOG2_E) as f32;
-        let mut first = 0;
-        while first < shape.n_patches {
-            let queries = ATTENTION_CHUNK.min(shape.n_patches - first);
+        let mut first = window;
+        while first < end {
+            let queries = ATTENTION_CHUNK.min(end - first);
             let args = Args::new()
                 .ptr(heads)
                 .ptr(out)
                 .u32(shape.n_patches)
                 .u32(shape.n_head)
                 .u32(first)
+                .u32(window)
+                .u32(end)
                 .f32(scale_log2);
             let per_group = if tiles { ATTENTION_QUERIES } else { MATRIX_ATTENTION_QUERIES };
             let grid = [queries.div_ceil(per_group), shape.n_head, 1];
@@ -774,7 +1085,7 @@ fn kind_after_check(check: std::result::Result<AttentionCheck, String>) -> Atten
 /// the host passed), with the shape of 16 x 16 x 16 of f16 into f32, subgroups of 32 and shared
 /// memory for the tiles. Which family serves the prefill's quantized products does not matter:
 /// the attention is timed against its own kernel on tiles.
-fn matrices_unsupported(kernels: &Kernels) -> Option<String> {
+fn matrices_unsupported(kernels: &Kernels, head_dim: u32) -> Option<String> {
     let device = kernels.device();
     let physical = device.physical();
     if !kernels.f16_matrices() {
@@ -787,10 +1098,11 @@ fn matrices_unsupported(kernels: &Kernels) -> Option<String> {
     if !physical.runs_32 {
         return Some("the matrices' kernel needs subgroups of 32".into());
     }
-    if physical.max_shared_memory < MATRIX_ATTENTION_SHARED_BYTES {
+    let needs = matrix_attention_shared_bytes(head_dim);
+    if physical.max_shared_memory < needs {
         return Some(format!(
-            "its workgroups have {} bytes of shared memory, the matrices' kernel needs \
-             {MATRIX_ATTENTION_SHARED_BYTES}",
+            "its workgroups have {} bytes of shared memory, the matrices' kernel needs {needs} \
+             for heads of {head_dim} values",
             physical.max_shared_memory
         ));
     }
@@ -884,14 +1196,16 @@ mod tests {
 
     /// The attention on tiles runs on every device, so its workgroup variables are within the 16
     /// KiB of shared memory Vulkan guarantees (the probabilities' read-back takes 2 KiB of the
-    /// 11).
+    /// 11 for heads of 72 values, of the 14 for heads of 96).
     #[test]
     fn the_attention_on_tiles_fits_the_shared_memory_every_device_has() {
-        for (_, name, _) in ATTENTION_HEADS {
+        assert_eq!(tile_attention_shared_bytes(72), 11264);
+        assert_eq!(tile_attention_shared_bytes(96), 14336);
+        for (d, name, _) in ATTENTION_HEADS {
             let words = spirv_words(image(name).unwrap()).unwrap();
             let bytes = workgroup_bytes(&words);
             assert!(bytes <= 16 * 1024, "{name}: {bytes} bytes");
-            assert_eq!(bytes, 11264, "{name}");
+            assert_eq!(bytes, u64::from(tile_attention_shared_bytes(d)), "{name}");
         }
     }
 
@@ -900,9 +1214,12 @@ mod tests {
     /// pipeline then cannot be made on.
     #[test]
     fn the_shared_memory_the_matrices_attention_needs_is_what_its_shader_declares() {
-        for (_, _, name) in ATTENTION_HEADS {
+        assert_eq!(matrix_attention_shared_bytes(72), 25856);
+        assert_eq!(matrix_attention_shared_bytes(96), 27904);
+        for (d, _, name) in ATTENTION_HEADS {
             let words = spirv_words(image(name).unwrap()).unwrap();
-            assert_eq!(u64::from(MATRIX_ATTENTION_SHARED_BYTES), workgroup_bytes(&words), "{name}");
+            let bytes = workgroup_bytes(&words);
+            assert_eq!(u64::from(matrix_attention_shared_bytes(d)), bytes, "{name}");
         }
     }
 }

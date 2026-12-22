@@ -129,6 +129,11 @@ GPU tests:
 - **What counts most is agent runs.** Rank speed work by what it does for an agent turn: decode at
   64K to 512K depth, then the short prefill of each turn on top of the prompt cache. Cold long
   prefills come last. `tools/agent-replay.py` is the standard A/B beside runs at depth.
+- **Engines are compared by throughput.** With several agents, prompts are read while other
+  replies are written. `tools/agent-load.py` runs several agents at once against any
+  OpenAI-compatible server, with the same work for each engine, and reports the turns a minute and
+  the tokens a second of the whole run. Its head says what each engine needs. Compare only runs
+  with the same work id and no NOTE or FAILED line.
 - **More than English.** Every decode benchmark and A/B includes a German task beside English and
   code. A token-frequency corpus (a draft vocabulary) includes German and shell text.
 - **A speed path goes on the default path** only if its A B A B gains, or a measurement at load

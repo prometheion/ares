@@ -6,7 +6,7 @@ use crate::files::FileError;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The file is not a projector of the kind implemented here.
-    #[error("{key} is {found}, the qwen3vl implementation needs {expected}")]
+    #[error("{key} is {found}, the implementation here needs {expected}")]
     Kind {
         /// The key that tells the kinds apart.
         key: &'static str,

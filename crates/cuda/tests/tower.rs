@@ -11,10 +11,11 @@
 //! ```
 
 use ares_cuda::{
-    DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid, PrefillPath, Stream, TowerKernels,
+    Device, DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid, PrefillPath, Stream,
+    TowerKernels,
 };
 use ares_quant::{f16_to_f32, f32_to_f16};
-use common::{Rng, download, gpus, read_f32, upload_f32};
+use common::{Rng, download, gpus, read_f32, upload, upload_f32};
 
 mod common;
 
@@ -37,6 +38,13 @@ fn decode_act(bytes: &[u8], n_in: usize, n_rows: usize) -> Vec<f32> {
     out
 }
 
+/// A buffer of `bytes` bytes of 0xFF: the activations' layouts leave a gap after every row,
+/// which the kernels do not write, so that two buffers compared byte for byte must start alike
+/// (a fresh allocation holds what the process freed before).
+fn poisoned(device: &Device, bytes: u64) -> DeviceBuffer {
+    upload(device, &vec![0xFFu8; bytes as usize])
+}
+
 /// Encodes f32 rows with `prepare_prefill_activations` and returns the bytes.
 fn convert(
     kernels: &Kernels,
@@ -48,7 +56,7 @@ fn convert(
     let device = kernels.device();
     let x = upload_f32(device, values);
     let bytes = Kernels::prefill_activation_bytes(PrefillPath::F16, n_in as u32, n_rows as u32);
-    let out = DeviceBuffer::new(device, bytes).unwrap();
+    let out = poisoned(device, bytes);
     // SAFETY: the buffers hold the rows and the prepared bytes.
     unsafe {
         kernels
@@ -92,7 +100,7 @@ fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
             let width = n * group;
             let bytes =
                 Kernels::prefill_activation_bytes(PrefillPath::F16, width as u32, n_rows as u32);
-            let out = DeviceBuffer::new(device, bytes).unwrap();
+            let out = poisoned(device, bytes);
             let (xb, wb, bb) =
                 (upload_f32(device, &x), upload_f32(device, &weight), upload_f32(device, &bias));
             // SAFETY: the buffers have the sizes the launch reads and writes.
@@ -139,7 +147,7 @@ fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
         let y = rng.floats(n_rows * n, 30.0);
         let bias = rng.floats(n, 5.0);
         let bytes = Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
-        let out = DeviceBuffer::new(device, bytes).unwrap();
+        let out = poisoned(device, bytes);
         let (yb, bb) = (upload_f32(device, &y), upload_f32(device, &bias));
         // SAFETY: as above.
         unsafe {
@@ -446,6 +454,385 @@ fn rotation_and_attention_match_the_host() {
             );
             assert!(ours.iter().all(|v| v.is_finite()));
             assert!(rel < 2e-3, "{nx} x {ny}: attention rel {rel:.2e}");
+        }
+    }
+}
+
+/// The attention in windows and with heads of 96 values (Muse Glimmer's tower): each window's
+/// queries attend its keys only, its rows are written and no other, and the values are the
+/// host's f64 attention over the same f16 rows within their rounding. The whole image as one
+/// window is what [`TowerKernels::attention`] computes.
+#[test]
+fn windows_attend_their_own_patches() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let tower = TowerKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = Rng(31);
+        for (d, patches, windows) in [
+            // Muse Glimmer: windows of 1024 patches and a partial one at the edge, one not a
+            // multiple of the block's 128 queries or the chunk's 64 keys.
+            (96usize, 2301usize, vec![(0usize, 1024usize), (1024, 1024), (2048, 253)]),
+            (96, 300, vec![(0, 300)]),
+            // Two windows of few patches, the rest of the image in none.
+            (96, 700, vec![(0, 5), (5, 130)]),
+            (72, 300, vec![(0, 77), (77, 223)]),
+        ] {
+            let n_head = 3usize;
+            let shape =
+                HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
+            let (pitch, width) = (shape.pitch() as usize, shape.width() as usize);
+            // Rows of f16 values in the form the rotation writes, padding zero.
+            let mut halves = vec![0u16; shape.bytes() as usize / 2];
+            let mut host = vec![0f32; halves.len()];
+            for (i, (h, v)) in halves.iter_mut().zip(host.iter_mut()).enumerate() {
+                if i % pitch < d {
+                    *h = f32_to_f16(rng.unit() * 4.0);
+                    *v = f16_to_f32(*h);
+                }
+            }
+            let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let heads = common::upload(device, &bytes);
+            let sentinel = vec![-7.5f32; patches * width];
+            let out = upload_f32(device, &sentinel);
+            let scale = 1.0 / (d as f32).sqrt();
+            for &(first, count) in &windows {
+                // SAFETY: the buffers have the sizes of the shape.
+                unsafe {
+                    tower
+                        .attention_window(
+                            &stream,
+                            heads.ptr(),
+                            out.ptr(),
+                            shape,
+                            first as u32,
+                            count as u32,
+                            scale,
+                        )
+                        .unwrap();
+                }
+            }
+            stream.synchronize().unwrap();
+            let ours = read_f32(&out, patches * width);
+            let row = |part: usize, head: usize, p: usize| {
+                let at = ((part * n_head + head) * patches + p) * pitch;
+                &host[at..at + d]
+            };
+            let (mut diff, mut norm) = (0f64, 0f64);
+            let covered: usize = windows.iter().map(|w| w.1).sum();
+            for &(first, count) in &windows {
+                for head in 0..n_head {
+                    for i in first..first + count {
+                        let q = row(0, head, i);
+                        let scores: Vec<f64> = (first..first + count)
+                            .map(|j| {
+                                let k = row(1, head, j);
+                                q.iter()
+                                    .zip(k)
+                                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                                    .sum::<f64>()
+                                    * f64::from(scale)
+                            })
+                            .collect();
+                        let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                        let total: f64 = weights.iter().sum();
+                        for t in 0..d {
+                            let expect = (first..first + count)
+                                .zip(&weights)
+                                .map(|(j, w)| w * f64::from(row(2, head, j)[t]))
+                                .sum::<f64>()
+                                / total;
+                            let got = f64::from(ours[i * width + head * d + t]);
+                            diff += (got - expect).powi(2);
+                            norm += expect * expect;
+                        }
+                    }
+                }
+            }
+            // The rows of no window keep what was there.
+            for (p, line) in ours.chunks(width).enumerate().skip(covered) {
+                assert!(line.iter().all(|v| *v == -7.5), "patch {p} is in no window");
+            }
+            let rel = (diff / norm).sqrt();
+            eprintln!(
+                "{}: heads of {d}, {patches} patches in {} windows: rel {rel:.2e}",
+                device.info().name,
+                windows.len()
+            );
+            assert!(rel < 2e-3, "heads of {d}, windows {windows:?}: rel {rel:.2e}");
+        }
+        // A window past the image is refused.
+        let shape = HeadShape { n_head: 1, head_dim: 96, n_patches: 10 };
+        let heads = DeviceBuffer::new(device, shape.bytes()).unwrap();
+        let out = DeviceBuffer::new(device, 10 * 96 * 4).unwrap();
+        // SAFETY: refused before a launch.
+        let refused =
+            unsafe { tower.attention_window(&stream, heads.ptr(), out.ptr(), shape, 4, 7, 0.1) };
+        assert!(refused.is_err());
+    }
+}
+
+/// The place of patch `p` of a `pw` x `ph` grid in an order that is not the raster's (a fixed
+/// shuffle, as Muse Glimmer's windows reorder the patches): (column, row) pairs.
+fn shuffled_places(pw: usize, ph: usize, rng: &mut Rng) -> Vec<(u32, u32)> {
+    let mut places: Vec<(u32, u32)> =
+        (0..pw * ph).map(|i| ((i % pw) as u32, (i / pw) as u32)).collect();
+    for i in (1..places.len()).rev() {
+        places.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+    }
+    places
+}
+
+/// ggml's bilinear resize of the position table at half cells, in f32 as its CPU computes it
+/// (`x = (i + 0.5) / (out / side) - 0.5`): the cells around output cell `i` and the weight.
+fn half_around(i: u32, out: usize, side: usize) -> (usize, usize, f32) {
+    let sf = out as f32 / side as f32;
+    let pos = (i as f32 + 0.5) / sf - 0.5;
+    let lo = (pos.floor() as i64).clamp(0, side as i64 - 1);
+    let hi = (pos.floor() as i64 + 1).clamp(0, side as i64 - 1);
+    (lo as usize, hi as usize, (pos - lo as f32).clamp(0.0, 1.0))
+}
+
+/// Muse Glimmer's row kernels against the host: the norm in place within f32 rounding of the
+/// f64 norm, the exact GELU (with its bias and without) in the f16 form of the tile kernels,
+/// the positions at shuffled places and the gather bit for bit, and the 2D rotation of three
+/// separate products within an f16 step.
+#[test]
+fn glimmer_row_kernels_match_the_host() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = Kernels::load(device).unwrap();
+        let tower = TowerKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = Rng(53);
+
+        // The norm in place: rows around offsets, some large, as the patch product's.
+        let (n, rows) = (1536usize, 7usize);
+        let mut x = rng.floats(rows * n, 3.0);
+        for (r, row) in x.chunks_mut(n).enumerate() {
+            row.iter_mut().for_each(|v| *v += if r % 2 == 0 { 300.0 } else { -0.25 });
+        }
+        let (weight, bias) = (rng.floats(n, 2.0), rng.floats(n, 0.5));
+        let (xb, wb, bb) =
+            (upload_f32(device, &x), upload_f32(device, &weight), upload_f32(device, &bias));
+        // SAFETY: the buffers hold the rows.
+        unsafe {
+            tower
+                .norm_f32(&stream, xb.ptr(), wb.ptr(), bb.ptr(), n as u32, rows as u32, 1e-5)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let ours = read_f32(&xb, rows * n);
+        for (r, (row, out)) in x.chunks(n).zip(ours.chunks(n)).enumerate() {
+            let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
+            let var = row.iter().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / n as f64;
+            let scale = 1.0 / (var + 1e-5).sqrt();
+            for i in 0..n {
+                let expect =
+                    (f64::from(row[i]) - mean) * scale * f64::from(weight[i]) + f64::from(bias[i]);
+                let got = f64::from(out[i]);
+                assert!((got - expect).abs() <= 2e-5 * (1.0 + expect.abs()), "row {r}: {got}");
+            }
+        }
+
+        // The exact GELU: rows of 8960 values (Muse Glimmer's ffn_up) with their bias, and
+        // rows of 4096 with none (its adapter), padded by one step.
+        // The rows' peaks stay clear of a power of two (below 7 with the bias, 5 without): a
+        // peak within half an f16 step below one rounds up to it, and `convert` scales a row
+        // with that peak by the next power.
+        for (n, pad, with_bias) in [(8960usize, 8960usize, true), (4090, 4128, false)] {
+            let n_rows = 5usize;
+            let y = rng.floats(n_rows * n, 5.0);
+            let bias = rng.floats(n, 2.0);
+            let bytes =
+                Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
+            let out = poisoned(device, bytes);
+            let (yb, bb) = (upload_f32(device, &y), upload_f32(device, &bias));
+            let bias_ptr = if with_bias { bb.ptr() } else { DevicePtr::NULL };
+            // SAFETY: as above.
+            unsafe {
+                tower
+                    .gelu_erf_f16(
+                        &stream,
+                        yb.ptr(),
+                        bias_ptr,
+                        out.ptr(),
+                        n as u32,
+                        pad as u32,
+                        n_rows as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let ours = download(&out, bytes as usize);
+            let decoded = decode_act(&ours, pad, n_rows);
+            assert_eq!(convert(&kernels, &stream, &decoded, pad, n_rows), ours, "GELU form");
+            for (row, out) in y.chunks(n).zip(decoded.chunks(pad)) {
+                assert!(out[n..].iter().all(|v| *v == 0.0), "padding");
+                let expect: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let v = if with_bias { row[i] + bias[i] } else { row[i] };
+                        ares_testing::gelu_erf(f64::from(v))
+                    })
+                    .collect();
+                let top = expect.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                for (a, b) in out.iter().zip(&expect) {
+                    assert!((f64::from(*a) - b).abs() <= top * 1e-3, "GELU {a} against {b}");
+                }
+            }
+        }
+
+        // The positions at shuffled places: a table of 6 x 6 cells of 8 values, grids larger,
+        // smaller, equal and odd.
+        let (side, n) = (6usize, 8usize);
+        let table = rng.floats(side * side * n, 4.0);
+        let tb = upload_f32(device, &table);
+        for (pw, ph) in [(6usize, 6usize), (10, 4), (2, 14), (4, 2), (7, 3)] {
+            let places = shuffled_places(pw, ph, &mut rng);
+            let flat: Vec<u32> = places.iter().flat_map(|&(x, y)| [x, y]).collect();
+            let pos = common::upload(device, &common::u32_bytes(&flat));
+            let patches = pw * ph;
+            let x = rng.floats(patches * n, 2.0);
+            let xb = upload_f32(device, &x);
+            // SAFETY: as above.
+            unsafe {
+                tower
+                    .positions_at(
+                        &stream,
+                        xb.ptr(),
+                        tb.ptr(),
+                        pos.ptr(),
+                        n as u32,
+                        side as u32,
+                        pw as u32,
+                        ph as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let ours = read_f32(&xb, patches * n);
+            let cell = |y: usize, x: usize, i: usize| table[(y * side + x) * n + i];
+            for (p, &(px, py)) in places.iter().enumerate() {
+                let ((y0, y1, dy), (x0, x1, dx)) =
+                    (half_around(py, ph, side), half_around(px, pw, side));
+                for i in 0..n {
+                    let v = cell(y0, x0, i) * (1.0 - dx) * (1.0 - dy)
+                        + cell(y0, x1, i) * dx * (1.0 - dy)
+                        + cell(y1, x0, i) * (1.0 - dx) * dy
+                        + cell(y1, x1, i) * dx * dy;
+                    let expect = x[p * n + i] + v;
+                    assert_eq!(ours[p * n + i].to_bits(), expect.to_bits(), "{pw} x {ph}: {p} {i}");
+                }
+            }
+        }
+
+        // The gather: rows by an index with repeats.
+        let (width, n_src, n_rows) = (1536usize, 40usize, 64usize);
+        let src = rng.floats(n_src * width, 9.0);
+        let index: Vec<u32> = (0..n_rows).map(|_| (rng.next() % n_src as u64) as u32).collect();
+        let (sb, ib) =
+            (upload_f32(device, &src), common::upload(device, &common::u32_bytes(&index)));
+        let dst = DeviceBuffer::new(device, (n_rows * width * 4) as u64).unwrap();
+        // SAFETY: as above.
+        unsafe {
+            tower
+                .gather(&stream, sb.ptr(), dst.ptr(), ib.ptr(), n_rows as u32, width as u32)
+                .unwrap()
+        };
+        stream.synchronize().unwrap();
+        let ours = read_f32(&dst, n_rows * width);
+        for (r, &from) in index.iter().enumerate() {
+            let from = from as usize;
+            assert_eq!(&ours[r * width..(r + 1) * width], &src[from * width..(from + 1) * width]);
+        }
+
+        // The rotation: heads of 96 (Muse Glimmer's) and of 8, part of the patches of an
+        // image, at shuffled places of a grid.
+        for (n_head, d, pw, ph, p0, n_rows) in
+            [(2usize, 96usize, 7usize, 5usize, 6usize, 21usize), (3, 8, 4, 4, 0, 16)]
+        {
+            let patches = pw * ph;
+            let shape =
+                HeadShape { n_head: n_head as u32, head_dim: d as u32, n_patches: patches as u32 };
+            let width = n_head * d;
+            let places = shuffled_places(pw, ph, &mut rng);
+            let flat: Vec<u32> = places.iter().flat_map(|&(x, y)| [x, y]).collect();
+            let pos = common::upload(device, &common::u32_bytes(&flat));
+            let planes = rng.floats(3 * n_rows * width, 2.0);
+            let bias = rng.floats(3 * width, 0.5);
+            let (qb, bb) = (upload_f32(device, &planes), upload_f32(device, &bias));
+            let heads = DeviceBuffer::new(device, shape.bytes()).unwrap();
+            heads.write(0, &vec![0u8; shape.bytes() as usize]).unwrap();
+            let step = 10000f32.powf(-4.0 / d as f32);
+            // SAFETY: as above.
+            unsafe {
+                tower
+                    .rotate_planes(
+                        &stream,
+                        qb.ptr(),
+                        bb.ptr(),
+                        heads.ptr(),
+                        pos.ptr(),
+                        shape,
+                        p0 as u32,
+                        n_rows as u32,
+                        step,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let pitch = shape.pitch() as usize;
+            let raw = download(&heads, shape.bytes() as usize);
+            let half_at = |part: usize, head: usize, p: usize, k: usize| {
+                let at = 2 * (((part * n_head + head) * patches + p) * pitch + k);
+                f16_to_f32(u16::from_le_bytes([raw[at], raw[at + 1]]))
+            };
+            let half = d / 4;
+            for r in 0..n_rows {
+                let p = p0 + r;
+                let (px, py) = places[p];
+                for part in 0..3 {
+                    for head in 0..n_head {
+                        let v = |k: usize| {
+                            let at = head * d + k;
+                            planes[(part * n_rows + r) * width + at] + bias[part * width + at]
+                        };
+                        for k in 0..pitch {
+                            let ours = half_at(part, head, p, k);
+                            if k >= d {
+                                assert_eq!(ours, 0.0, "padding");
+                                continue;
+                            }
+                            let value = if part == 2 {
+                                f64::from(v(k))
+                            } else {
+                                let pair = k / 2;
+                                let (base, t) =
+                                    if pair < half { (px, pair) } else { (py, pair - half) };
+                                let mut theta = (base + 1) as f32;
+                                for _ in 0..t {
+                                    theta *= step;
+                                }
+                                let (c, s) = (f64::from(theta.cos()), f64::from(theta.sin()));
+                                let (even, odd) = (f64::from(v(k & !1)), f64::from(v(k | 1)));
+                                if k % 2 == 0 { even * c - odd * s } else { odd * c + even * s }
+                            };
+                            let expect = f16_to_f32(f32_to_f16(value as f32));
+                            let ulp = f16_to_f32(f32_to_f16(expect.abs()) + 1) - expect.abs();
+                            assert!(
+                                (ours - expect).abs() <= ulp,
+                                "heads of {d}: part {part} head {head} patch {p} value {k}: \
+                                 {ours} against {expect}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Patches outside `p0 .. p0 + n_rows` are not written.
+            for p in (0..patches).filter(|p| *p < p0 || *p >= p0 + n_rows) {
+                assert!((0..pitch).all(|k| half_at(0, 0, p, k) == 0.0), "patch {p}");
+            }
         }
     }
 }
