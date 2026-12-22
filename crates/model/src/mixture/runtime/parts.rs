@@ -752,23 +752,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                     price
                 });
             let name = format!("{}{}", B::NAME, device.ordinal());
-            links.push(Some(match measured {
-                Ok(per_byte) => (
-                    Some(per_byte),
-                    format!(
-                        "the link of {name}: an expert of {:.2} MiB goes up from page-locked RAM                          in {:.0} us ({:.1} GB/s, measured at the load): what a pass's stream is                          priced at until its own uploads are timed",
-                        stride as f64 / (1 << 20) as f64,
-                        per_byte * stride as f64 * 1e6,
-                        1e-9 / per_byte,
-                    ),
-                ),
-                Err(e) => (
-                    None,
-                    format!(
-                        "the link of {name}: not measured ({e}); passes route their experts                          until a stream is timed"
-                    ),
-                ),
-            }));
+            let line = near::link_line(&name, stride, &measured);
+            links.push(Some((measured.ok(), line)));
         }
         Ok(links)
     }
