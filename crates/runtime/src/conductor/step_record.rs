@@ -630,6 +630,7 @@ impl Conductor {
                 context: self.spec.reduce(a.states[newest], first_cell),
             };
             writer.row_at(root, a.spans.rotary(first_cell)).map_err(full)?;
+            self.lora_rows.extend_from_slice(&a.lora);
             let sampler = a.sampler.row(
                 first_cell,
                 &a.tokens,
@@ -649,6 +650,7 @@ impl Conductor {
                     context: self.spec.reduce(states[i], position),
                 };
                 writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
+                self.lora_rows.extend_from_slice(&a.lora);
                 let sampler = a.sampler.row(
                     position,
                     &a.tokens,

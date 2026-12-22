@@ -215,7 +215,7 @@ state: every response says `"store": false`.
 | `truncation` | `disabled` (default): too long is an error; `auto`: the oldest whole turns leave until it fits |
 | `stream_options` | `include_obfuscation: false` only |
 | `store`, `background` | `false` only |
-| `metadata`, `user`, `safety_identifier`, `service_tier`, `client_metadata`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options` | accepted, without effect |
+| `metadata`, `user`, `safety_identifier`, `service_tier`, `client_metadata`, `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options` | accepted, without effect; `metadata` within OpenAI's limits: at most 16 pairs, keys of at most 64 characters, string values of at most 512 |
 
 The usage has `input_tokens` (the whole prompt), `input_tokens_details.cached_tokens`,
 `output_tokens`, `output_tokens_details.reasoning_tokens` for a model that thinks,
@@ -498,7 +498,7 @@ the request started in the engine (its wait in line not counted). A client shows
 | --- | --- |
 | chat | a chunk with the role and no text (`delta: {"role": "assistant", "content": ""}`) |
 | completions | a chunk with `text: ""` |
-| Responses | a `response.in_progress` event |
+| Responses | a `response.in_progress` event, whose `response` has only its `id`, `object`, `created_at`, `status` and `model`: nothing of the request is said back once a step |
 
 The first comes when the request starts in the engine (`processed` is `cache`),
 one after every step that read rows of the prompt, and the last, with

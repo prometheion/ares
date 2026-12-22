@@ -1174,7 +1174,29 @@ impl Models {
     /// future (the client went away) gives the wait up; a load that has begun
     /// is finished all the same.
     pub async fn acquire(&self, name: &str) -> Result<Lease, AcquireError> {
-        self.take(name, true, true).await
+        let lease = self.take(name, true, true, &[]).await?;
+        Ok(lease.expect("a wait that holds nothing waits for nothing it holds"))
+    }
+
+    /// [`Models::acquire`] for a caller that holds `held` and keeps them while
+    /// it waits: `None` when the load of `name` waits for room that one of
+    /// `held` is to give, which it gives only once the caller lets it go. The
+    /// caller then lets its leases go and takes the models one at a time (#387).
+    pub async fn acquire_beside(
+        &self,
+        name: &str,
+        held: &[&Lease],
+    ) -> Result<Option<Lease>, AcquireError> {
+        let held: Vec<usize> = held.iter().map(|lease| lease.0.home.1).collect();
+        self.take(name, true, true, &held).await
+    }
+
+    /// The id of the model a request that names `name` gets, as
+    /// [`Models::acquire`] resolves it, without a load or a hold.
+    pub fn known(&self, name: &str) -> Result<String, AcquireError> {
+        let state = self.shared.lock();
+        let index = self.shared.resolve_request(&state, name)?;
+        Ok(state.entries[index].preset.id.clone())
     }
 
     /// The model `name` if it is loaded now, as [`Models::acquire`] names
@@ -1182,10 +1204,19 @@ impl Models {
     /// model: reading its statistics or properties does not postpone its
     /// `idle-unload`.
     pub async fn loaded(&self, name: &str) -> Result<Lease, AcquireError> {
-        self.take(name, false, false).await
+        let lease = self.take(name, false, false, &[]).await?;
+        Ok(lease.expect("a wait that holds nothing waits for nothing it holds"))
     }
 
-    async fn take(&self, name: &str, load: bool, uses: bool) -> Result<Lease, AcquireError> {
+    /// The model `name`, loaded with `load`, for a caller that holds the
+    /// models at the places `held`: `None` when its load waits for one of them.
+    async fn take(
+        &self,
+        name: &str,
+        load: bool,
+        uses: bool,
+        held: &[usize],
+    ) -> Result<Option<Lease>, AcquireError> {
         let shared = &self.shared;
         let mut version = shared.version.subscribe();
         let mut waiting: Option<Waiter<'_>> = None;
@@ -1200,6 +1231,10 @@ impl Models {
                 }
                 let draining = state.draining;
                 let index = shared.resolve_request(&state, name)?;
+                // A model the caller holds is to give way, to this load or to another.
+                let held_gives_way = held
+                    .iter()
+                    .any(|&place| place != index && state.entries[place].gives_way_to.is_some());
                 let now = shared.clock.now();
                 let entry = &mut state.entries[index];
                 if entry.phase == Phase::Loaded
@@ -1219,7 +1254,7 @@ impl Models {
                     if uses {
                         entry.last_used = now;
                     }
-                    return Ok(Lease(Arc::new(Hold {
+                    return Ok(Some(Lease(Arc::new(Hold {
                         engine: Some(loaded.engine.clone()),
                         flight: loaded.flight.clone(),
                         id: entry.preset.id.clone(),
@@ -1230,7 +1265,7 @@ impl Models {
                         ram: loaded.ram,
                         home: (shared.clone(), index),
                         uses,
-                    })));
+                    }))));
                 }
                 if !load {
                     return Err(AcquireError::NotLoaded { model: entry.preset.id.clone() });
@@ -1258,6 +1293,11 @@ impl Models {
                         }
                     }
                     Some(_) => {}
+                }
+                // The load finds no room and waits for a busy model to give way: when the
+                // caller holds that model, the wait has no end.
+                if held_gives_way && entry.blocked.is_some() {
+                    return Ok(None);
                 }
                 if matches!(entry.phase, Phase::Unloaded | Phase::Fetching) {
                     shared.want(&mut state, index);

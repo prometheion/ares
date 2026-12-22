@@ -13,7 +13,7 @@ CUDA runs only on the GPU classes Ares was tested on, and on Turing in a build t
 | Ampere | 8.6 | RTX 30 | runs |
 | Ada | 8.9 | RTX 40 | runs |
 | Blackwell | 12.0 | RTX 50 | runs |
-| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | builds with `ARES_CUDA_ARCHS=75`, untested on a real card |
+| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | built by default; not yet checked against the reference on such a card, not tuned |
 | any other (8.0, 8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
 
 A device of a refused class is skipped when it is opened, and the log says why. The load fails
@@ -39,9 +39,8 @@ has no code for 7.5 and sends a Turing card to Vulkan like any other class.
 
 | Value | Classes |
 | --- | --- |
-| (default) | the tested classes, `86,89,120` |
+| (default) | the tested classes and Turing, `75,86,89,120` |
 | `89` | one RTX 40 card |
-| `75,86,89,120` | the tested classes and Turing |
 
 A class that is not tested can be named on purpose, and the build warns. A class below 7.5 is an
 error, and so is a class the installed `nvcc` does not list.

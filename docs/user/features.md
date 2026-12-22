@@ -97,5 +97,5 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
 | The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope, and the build's model architectures ([options.md](options.md)) |
 | Version | `ares --version` names the version, the commit and the build day; so do the log's first line and `/props` |
-| Turing on CUDA | a build with `ARES_CUDA_ARCHS=75` runs RTX 20 and GTX 16 cards on CUDA; untested on a real card ([hardware.md](hardware.md#gpus)) |
+| Turing on CUDA | the default build runs RTX 20 and GTX 16 cards on CUDA; not yet checked against the reference on such a card, not tuned ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the engine against its CPU reference, fixed benchmarks; a report sent nowhere ([self-check.md](self-check.md)) |
