@@ -383,6 +383,12 @@ impl Device {
             extensions.push(ash::ext::device_fault::NAME.as_ptr());
             features = features.push_next(&mut fault_features);
         }
+        let mut atomic_features = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
+            .shader_buffer_float32_atomic_add(true);
+        if physical.atomic_f32_add {
+            extensions.push(ash::ext::shader_atomic_float::NAME.as_ptr());
+            features = features.push_next(&mut atomic_features);
+        }
         // A subgroup width of the engine's own, where the kernels need one required
         // (`Physical::required_subgroup`) or the tile kernels need 32 (`Physical::runs_32`).
         // The extension is enabled whenever it is used: the instance is made for Vulkan 1.2,
