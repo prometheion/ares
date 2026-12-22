@@ -134,8 +134,9 @@ GPU tests:
   OpenAI-compatible server, with the same work for each engine, and reports the turns a minute and
   the tokens a second of the whole run. Its head says what each engine needs. Compare only runs
   with the same work id and no NOTE or FAILED line.
-- **More than English.** Every decode benchmark and A/B includes a German task beside English and
-  code. A token-frequency corpus (a draft vocabulary) includes German and shell text.
+- **What the texts are.** Every decode benchmark and A/B has English prose, code and the use of
+  tools (calls, and their output read back). A token-frequency corpus (a draft vocabulary) includes
+  German and shell text.
 - **A speed path goes on the default path** only if its A B A B gains, or a measurement at load
   picks it. Otherwise it stays off the default path.
 - **Where the numbers go.** Dated measurements go into `docs/dev/experiments/`.

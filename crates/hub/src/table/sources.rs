@@ -366,18 +366,20 @@ pub(super) static MODELS: &[Named] = &[
             },
         }),
         family: &[
-            Norm {
-                tensor: "output_norm.weight",
-                sha256: "b3ba4f3231a21b1559f52115d3bffc7c28dcd03e4be22df269ef97a3f5d4bfbf",
-            },
-            Norm {
-                tensor: "blk.0.attn_norm.weight",
-                sha256: "ba6e15470f040f5b46b0533ee632b3db609cee947fe1f2b59a8b3f8d3ca9488c",
-            },
-            Norm {
-                tensor: "blk.0.ssm_a",
-                sha256: "6fa020e5e381129d391bccf078e2926e67203bd70d765ad1cb590ddad40b9c07",
-            },
+            &[
+                Norm {
+                    tensor: "output_norm.weight",
+                    sha256: "b3ba4f3231a21b1559f52115d3bffc7c28dcd03e4be22df269ef97a3f5d4bfbf",
+                },
+                Norm {
+                    tensor: "blk.0.attn_norm.weight",
+                    sha256: "ba6e15470f040f5b46b0533ee632b3db609cee947fe1f2b59a8b3f8d3ca9488c",
+                },
+                Norm {
+                    tensor: "blk.0.ssm_a",
+                    sha256: "6fa020e5e381129d391bccf078e2926e67203bd70d765ad1cb590ddad40b9c07",
+                },
+            ],
         ],
         older_mtp: &[],
         shape: include_str!("../../data/qwen3.8-27b.shape"),
@@ -850,18 +852,20 @@ pub(super) static MODELS: &[Named] = &[
             },
         }),
         family: &[
-            Norm {
-                tensor: "output_hc_norm.weight",
-                sha256: "a31d120fe2c798e3dd3172a0f215937686d01decd6bfe6173452a3d69eb082ab",
-            },
-            Norm {
-                tensor: "blk.0.hc_attn_norm.weight",
-                sha256: "a2be4ca661ebebcffddfa452dab947242d92a1f71f14a5392110be41e55398a3",
-            },
-            Norm {
-                tensor: "blk.0.ssm_a",
-                sha256: "6e38a1018f33d34678019e53974ad84738381bd8ac092f65596d4cf800ded59d",
-            },
+            &[
+                Norm {
+                    tensor: "output_hc_norm.weight",
+                    sha256: "a31d120fe2c798e3dd3172a0f215937686d01decd6bfe6173452a3d69eb082ab",
+                },
+                Norm {
+                    tensor: "blk.0.hc_attn_norm.weight",
+                    sha256: "a2be4ca661ebebcffddfa452dab947242d92a1f71f14a5392110be41e55398a3",
+                },
+                Norm {
+                    tensor: "blk.0.ssm_a",
+                    sha256: "6e38a1018f33d34678019e53974ad84738381bd8ac092f65596d4cf800ded59d",
+                },
+            ],
         ],
         older_mtp: &[],
         shape: include_str!("../../data/qwen3.8-flash-next.shape"),
@@ -1400,18 +1404,20 @@ pub(super) static MODELS: &[Named] = &[
         mtp_by_default: true,
         dflash: None,
         family: &[
-            Norm {
-                tensor: "output_hc_norm.weight",
-                sha256: "0837e40f4625793182f4dd91c55d75322de6ff52c52a0691119c5042926f4c34",
-            },
-            Norm {
-                tensor: "blk.0.hc_attn_norm.weight",
-                sha256: "5df3323c8a2492249037aa2a40b8615b8241b3c78a0d5840e454fe7b0898b1c9",
-            },
-            Norm {
-                tensor: "blk.0.ssm_a",
-                sha256: "094579a070c826b86620235aa13fc130515ba693d2bbe5ab6e191947f2e25457",
-            },
+            &[
+                Norm {
+                    tensor: "output_hc_norm.weight",
+                    sha256: "0837e40f4625793182f4dd91c55d75322de6ff52c52a0691119c5042926f4c34",
+                },
+                Norm {
+                    tensor: "blk.0.hc_attn_norm.weight",
+                    sha256: "5df3323c8a2492249037aa2a40b8615b8241b3c78a0d5840e454fe7b0898b1c9",
+                },
+                Norm {
+                    tensor: "blk.0.ssm_a",
+                    sha256: "094579a070c826b86620235aa13fc130515ba693d2bbe5ab6e191947f2e25457",
+                },
+            ],
         ],
         older_mtp: &[
             Norm {
@@ -1632,18 +1638,34 @@ pub(super) static MODELS: &[Named] = &[
             },
         }),
         family: &[
-            Norm {
-                tensor: "output_norm.weight",
-                sha256: "9e8f656de07d5629bbc7ec4f19ee7f8910af79c5d4903ad6b68f655aecbcda98",
-            },
-            Norm {
-                tensor: "blk.0.attn_norm.weight",
-                sha256: "020cb7e74aa409794e380f061410234a39fe2ec5a680535b1505e88c1f819f41",
-            },
-            Norm {
-                tensor: "blk.0.ffn_norm.weight",
-                sha256: "39680a7e7bc9efcd5c97a8a03acac38ab4a49bddd416984cde768cb3863b98c3",
-            },
+            &[
+                Norm {
+                    tensor: "output_norm.weight",
+                    sha256: "ac1de3268769f0c03eab08773aa1b9f35b01eaec426d5787ebae65c6d377e407",
+                },
+                Norm {
+                    tensor: "blk.0.attn_norm.weight",
+                    sha256: "92a0e221727d81cabe26f1267bf5ef24a244247248cee9c4c13d85d95de01b5a",
+                },
+                Norm {
+                    tensor: "blk.0.ffn_norm.weight",
+                    sha256: "d540aa48b072aea9cf2ad70422be5de4a968c5bec7439c6e0c935c346cca70a0",
+                },
+            ],
+            &[
+                Norm {
+                    tensor: "output_norm.weight",
+                    sha256: "9e8f656de07d5629bbc7ec4f19ee7f8910af79c5d4903ad6b68f655aecbcda98",
+                },
+                Norm {
+                    tensor: "blk.0.attn_norm.weight",
+                    sha256: "020cb7e74aa409794e380f061410234a39fe2ec5a680535b1505e88c1f819f41",
+                },
+                Norm {
+                    tensor: "blk.0.ffn_norm.weight",
+                    sha256: "39680a7e7bc9efcd5c97a8a03acac38ab4a49bddd416984cde768cb3863b98c3",
+                },
+            ],
         ],
         older_mtp: &[],
         shape: include_str!("../../data/muse-glimmer.shape"),

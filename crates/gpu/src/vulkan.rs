@@ -919,6 +919,13 @@ fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
         freq_base: r.freq_base,
         sections: r.sections,
         normal: r.normal,
+        yarn: r.yarn.map(|y| ares_vulkan::RopeYarn {
+            factor: y.factor,
+            low: y.low,
+            high: y.high,
+            keep: y.keep,
+            magnitude: y.magnitude,
+        }),
     }
 }
 
@@ -2969,12 +2976,14 @@ mod tests {
                 freq_base: 1e7,
                 sections: [11, 11, 10, 0],
                 normal: false,
+                yarn: None,
             }),
             ares_vulkan::RopeParams {
                 dim: 64,
                 freq_base: 1e7,
                 sections: [11, 11, 10, 0],
                 normal: false,
+                yarn: None,
             }
         );
         assert_eq!(
