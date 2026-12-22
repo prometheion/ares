@@ -159,3 +159,36 @@ counter does not tell the two apart). Whether trees pay on that path is open: me
 alternating runs on the server before a claim of speed is made for Flash-Next. The server has no
 switch for chains now; build `bf7cc238` for its `--draft-trees off`, or use `qwen35_run
 --no-trees` on a model it can load.
+
+## A tree across the position where a tile leaves the exact cells (2026-12-22, #469)
+
+With K or V in `q7` to `q4`, a node of a tree past that position read the tile from the exact pool
+at the number of the tile's page (why, and the rule since:
+[kernels.md](../architecture/kernels.md), "Entries"). The 27B (`Qwen3.8-27B-UD-Q4_K_S`, `--kv q5`,
+its MTP block, an RTX 4070 and an RTX 3060 split by tensor), prompts of 1.5K to 2K tokens and 300
+tokens greedy, rounds in which the engine failed:
+
+| Requests at once | Before | After |
+| --- | --- | --- |
+| 1 | 7 of 24 | 0 of 24 |
+| 2 | 2 of 6 | 0 of 16 |
+| 4 | 6 of 11 | 0 of 18 |
+| 8 | 7 of 12 | 0 of 14 |
+| a 16K prompt beside two running replies | 6 of 11 | 0 of 18 |
+
+- One binary with the fix behind a switch, 1 request, off, on, off, on: 14 of 28 rounds failed with
+  it off and none of 28 with it on. Of the 15 steps in which a node read such a tile, 14 failed;
+  in the other one the page's number lay inside the pool. The row the sampler named was always
+  the first such node.
+- `9c00cf1a`, the commit before the trees (#437): 0 of 14. `d2230d31`, the trees: 7 of 14.
+- Without the fix, chains only and `--kv q8` (no exact entries): 0 of 14 each. A split by layers
+  4 of 14, one card (IQ2_XXS) 2 of 14; with it none.
+- It can be a wrong value and no failure: in the device test the attention output of such a node
+  is off by 77 %, and on Vulkan (one RTX 4070, IQ2_XXS) 6 steps of the unfixed build's 14 rounds
+  held such a node, with page numbers far past the pool's 9 slots, and none failed.
+- Decode speed, old, new, old, new, alone on the machine (load 1.3 to 3.7), over the rounds that
+  did not fail: 93.9, 94.4, 93.6 and 95.2 tokens/s at 1 request (the median request); 84.1, 89.9,
+  86.9 (one round) and 89.1 tokens/s for 4 requests together.
+
+The numbers before at 2 and 8 requests and at 16K are the report's; the others were measured for
+the fix.
