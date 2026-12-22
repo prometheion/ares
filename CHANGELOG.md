@@ -34,6 +34,7 @@ the release's notes.
 - Missed experts read in RAM by the card where the load measures it faster (#243)
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
+- Long prompts stream experts ahead of their router, with a RAM copy of every expert that fits (#0)
 
 ### Bug fixes
 
