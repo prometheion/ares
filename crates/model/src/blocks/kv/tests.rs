@@ -882,3 +882,181 @@ fn a_tree_rows_ranges_are_the_canonical_prefix_and_its_ancestor_rows() {
     assert_eq!(cells(3, &[0, 1, 2]), [(0, 6)]);
     assert_eq!(cells(0, &[0]), [(0, 1)]);
 }
+
+/// The rows of a draft tree that reaches across the point where a tile leaves the newest cells
+/// (`Group::ahead`): the nodes from that point on read the tile's converted entry, the ones
+/// before it the exact one, a straight path and a branch alike, and each gives what `KvHead`
+/// gives for the row behind its ancestors. Until #469 a node read the tile from the slot of the
+/// exact pool that has the page's number: another tile's cells, or memory behind the pool. (The
+/// pages here lie in the pool's numbers, so that the fault is a wrong value and not a fault of
+/// the device.)
+#[test]
+fn a_draft_tree_across_a_tiles_leaving_point_reads_what_kvhead_reads() {
+    use ares_cuda::Segment;
+    // The rows' parents: a path of depth 5 (rows 0 to 5), a second child of row 3 at depth 4
+    // with a child of its own, and a second child of the newest token's row.
+    const PARENTS: [i32; 9] = [-1, 0, 1, 2, 3, 4, 3, 6, 0];
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        for (k, v) in [(KvFormat::Q5, KvFormat::Q5), (KvFormat::Q4, KvFormat::Q4)] {
+            let label = format!("{k}/{v} on {}", device.info().name);
+            let policy = KvPolicy::new(k, v);
+            let newest = policy.exact_newest_cells as u32;
+            let exact = super::super::forms::exact_slots(newest, 2, 300, 2);
+            let mut rig = Rig::new(device, k, v, 256, exact, 24, 2);
+            let mut rng = Rng(41);
+            // Another sequence takes the first pages and gives slots back as its tiles are
+            // converted, so that our pages do not have the numbers of their slots.
+            let mut other = rig.seq(1);
+            for _ in 0..5 {
+                let t = tokens(&mut rng, 130);
+                rig.step(&mut [(&mut other, t, false)]);
+            }
+            // Tile 1 leaves the newest cells for the rows from `from` on: at depth 3 of the tree.
+            let from = newest + 2 * TILE as u32;
+            let base = from - 3;
+            let mut seq = rig.seq(0);
+            let mut text = tokens(&mut rng, base as usize);
+            while !text.is_empty() {
+                let rest = text.split_off(text.len().min(200));
+                rig.step(&mut [(&mut seq, text, false)]);
+                text = rest;
+            }
+
+            let n = PARENTS.len() as u32;
+            let (d, g) = (rig.geo.head_dim as usize, rig.geo.q_per_kv as usize);
+            let heads = rig.geo.kv_heads as usize;
+            let grown = seq.cells.append(&mut rig.pool, u64::from(n)).unwrap();
+            assert!(grown.copy.is_none());
+            rig.tabulate(&seq, 0);
+            rig.frees();
+            let reach = Reach { slot: 0, pos0: base, rows: n, writes: true, settles: false };
+            rig.pages
+                .prepare(
+                    Some(&rig.kernels),
+                    &rig.stream,
+                    &[reach],
+                    &rig.page_tab,
+                    DevicePtr::NULL,
+                    rig.converted.ptr(),
+                    rig.status.ptr(),
+                    true,
+                )
+                .unwrap();
+            let ahead = rig.pages.ahead(0).expect("a tile leaves the newest cells in the window");
+            assert_eq!((ahead.tile, ahead.from), (1, from), "{label}");
+            assert!(ahead.page < exact, "{label}: the page's number is in the exact pool");
+            assert_ne!(rig.pages.exact_slot(ahead.page), Some(ahead.page), "{label}");
+
+            // The nodes' K and V, by the text up to each, at their temporary cells.
+            let mut paths: Vec<u64> = Vec::new();
+            let (mut k_all, mut v_all, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+            for (l, parent) in PARENTS.iter().enumerate() {
+                let before = match usize::try_from(*parent) {
+                    Ok(parent) => paths[parent],
+                    Err(_) => *seq.path.last().unwrap(),
+                };
+                let path = mix(before, 1000 + l as u32);
+                paths.push(path);
+                let (k, v) = cell_rows(path, heads, d);
+                k_all.extend(k);
+                v_all.extend(v);
+                let pos = base + l as u32;
+                rows.push(AttnRow { table: 0, pos, slot_base: 0, n_slots: 0 });
+            }
+            let config = PlanConfig {
+                held_vecs: rig.kernels.plan_config().held_vecs,
+                ..PlanConfig::for_multiprocessors(device.info().multiprocessors)
+            };
+            let mut planner = Planner::new(rig.geo, config, n);
+            let segment = Segment { row0: 0, n_rows: n, slot: 0, pos0: base as i32, direct: false };
+            let stride = rig.stride;
+            let tab = &rig.page_tab;
+            rig.pages.plan_rows(&mut planner, &[segment], &[true], &PARENTS, tab, stride);
+            let plan = planner.finish();
+
+            let q: Vec<f32> = (0..n as usize * heads * g * d).map(|_| rng.gaussian()).collect();
+            let rows_dev = upload(device, &AttnRow::to_bytes(&rows));
+            let k_dev = upload(device, &bytes_of(&k_all, f32::to_le_bytes));
+            let v_dev = upload(device, &bytes_of(&v_all, f32::to_le_bytes));
+            let q_dev = upload(device, &bytes_of(&q, f32::to_le_bytes));
+            let out = zeroed(device, (q.len() * 4) as u64);
+            let scratch = zeroed(device, plan.state_bytes(&rig.geo));
+            let buffers = plan.upload(device).unwrap();
+            let args = AttendBuffers {
+                tables: rig.pages.table(DevicePtr::NULL),
+                exact_pool: rig.pages.exact(),
+                converted_pool: rig.converted.ptr(),
+                far_pool: DevicePtr::NULL,
+                far_map: DevicePtr::NULL,
+                far_blocks: DevicePtr::NULL,
+                q: q_dev.ptr(),
+                gate: None,
+                out: out.ptr(),
+                scratch: scratch.ptr(),
+            };
+            let scale = 1.0 / (d as f32).sqrt();
+            // SAFETY: the buffers have the sizes the geometry and the plan give; the table has
+            // the entries the rows name.
+            unsafe {
+                rig.kernels
+                    .append(
+                        &rig.stream,
+                        &rig.geo,
+                        rows_dev.ptr(),
+                        n,
+                        k_dev.ptr(),
+                        v_dev.ptr(),
+                        rig.pages.table(DevicePtr::NULL),
+                        rig.pages.exact(),
+                        rig.converted.ptr(),
+                        DevicePtr::NULL,
+                        DevicePtr::NULL,
+                        rig.status.ptr(),
+                    )
+                    .unwrap();
+                rig.kernels.attend(&rig.stream, &rig.geo, &buffers, &args, scale).unwrap();
+            }
+            rig.stream.synchronize().unwrap();
+            let got: Vec<f32> =
+                download(&out).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+
+            for l in 0..PARENTS.len() {
+                // The reference: a sequence of the text before the window and the node's path.
+                let mut path = vec![l];
+                while let Ok(parent) = usize::try_from(PARENTS[path[path.len() - 1]]) {
+                    path.push(parent);
+                }
+                let depth = path.len() as u32 - 1;
+                let text = seq.path.iter().copied().chain(path.iter().rev().map(|&r| paths[r]));
+                let rows: Vec<_> = text.map(|hash| cell_rows(hash, heads, d)).collect();
+                let cells = 0..rows.len();
+                for h in 0..heads {
+                    // The forms go by the cells before the row, `KvHead`'s by the row's too.
+                    let newest = policy.exact_newest_cells + 1;
+                    let before = KvPolicy { exact_newest_cells: newest, ..policy };
+                    let mut head = KvHead::new(before, d).unwrap();
+                    for (k, v) in &rows {
+                        head.append(&k[h * d..(h + 1) * d], &v[h * d..(h + 1) * d]).unwrap();
+                    }
+                    for gi in 0..g {
+                        let at = ((l * heads + h) * g + gi) * d;
+                        let cells = std::slice::from_ref(&cells);
+                        let want = head.attend(&q[at..at + d], scale, cells).unwrap().output;
+                        let big = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                        let off = (want.iter().zip(&got[at..at + d]))
+                            .fold(0.0f32, |m, (w, g)| m.max((w - g).abs()));
+                        assert!(
+                            off < 6e-3 * big,
+                            "{label}: node {l} at depth {depth}, head {h} query {gi}: off by {off} \
+                             of {big}"
+                        );
+                    }
+                }
+            }
+            seq.cells.truncate(&mut rig.pool, 0);
+            rig.end(seq);
+            rig.end(other);
+        }
+    }
+}
