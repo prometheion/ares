@@ -38,6 +38,8 @@ the release's notes.
 
 ### Bug fixes
 
+- `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#0)
+
 ### Other
 
 - `tools/agent-load.py` compares engines by the throughput of several agents at once (#479)

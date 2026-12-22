@@ -242,13 +242,8 @@ fn view_of(
     };
     let said = |e: LoadError| e.to_string();
     let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
-    // A dense model goes to the dense pipeline's plan: a `qwen35` or `muse-glimmer` model, and a
-    // `qwen4exp` one whose layers have no experts (decided by its header, as the load decides by
-    // the file).
-    let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
-        || named.architecture == ares_model::muse_glimmer::config::ARCHITECTURE
-        || crate::load::dense_qwen4(&hollow(false)?).map_err(said)?;
-    if dense {
+    // A dense model goes to the dense pipeline's plan, as the load decides by the file.
+    if crate::load::is_dense(&hollow(false)?).map_err(said)? {
         // With the block of a fetched drafter where the file has none.
         let gguf = hollow(drafts)?;
         let found = outlook::dense(&gguf, options, &machine.devices).map_err(said)?;
@@ -433,28 +428,34 @@ pub(crate) fn recommend(
     machine: &Machine,
     options: &LoadOptions,
 ) -> Recommendation {
-    let mut quants = Vec::with_capacity(named.quants.len());
-    for quant in named.quants {
-        match view(named, quant, options, machine) {
-            Ok(view) => quants.push(view),
-            // The same for every quant: a fact of the machine or of the options.
-            Err(why) => {
-                return Recommendation {
-                    model: named.name,
-                    title: named.title,
-                    quant: None,
-                    why,
-                    quants: Vec::new(),
-                };
-            }
+    let views = named.quants.iter().map(|quant| view(named, quant, options, machine));
+    let judged = views.collect::<Result<Vec<_>, _>>().and_then(|v| Ok((v, is_dense(named)?)));
+    let (quants, dense) = match judged {
+        Ok(judged) => judged,
+        // The same for every quant: a fact of the machine or of the options.
+        Err(why) => {
+            return Recommendation {
+                model: named.name,
+                title: named.title,
+                quant: None,
+                why,
+                quants: Vec::new(),
+            };
         }
-    }
-    let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
-        || named.architecture == ares_model::muse_glimmer::config::ARCHITECTURE;
+    };
     let (chosen, why) =
         if dense { choose_dense(&quants, options) } else { choose_experts(&quants, machine) };
     let quant = chosen.map(|at| quants[at].quant);
     Recommendation { model: named.name, title: named.title, quant, why, quants }
+}
+
+/// Whether the model runs on the dense pipeline, by the header of a quant, as a load decides by the
+/// file ([`crate::load::is_dense`]).
+pub(crate) fn is_dense(named: &Named) -> Result<bool, String> {
+    let quant = named.quants.first().ok_or_else(|| format!("{} has no quant", named.title))?;
+    let (header, bytes) = named.header(quant, false);
+    let gguf = Gguf::hollow(&header, bytes).map_err(|e| e.to_string())?;
+    crate::load::is_dense(&gguf).map_err(|e| e.to_string())
 }
 
 /// Whether Ares may recommend the quant: unsloth's dynamic ones, up to the 8-bit ones.
