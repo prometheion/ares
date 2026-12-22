@@ -11,10 +11,11 @@
 //! ```
 
 use ares_cuda::{
-    DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid, PrefillPath, Stream, TowerKernels,
+    Device, DeviceBuffer, DevicePtr, HeadShape, Kernels, PositionGrid, PrefillPath, Stream,
+    TowerKernels,
 };
 use ares_quant::{f16_to_f32, f32_to_f16};
-use common::{Rng, download, gpus, read_f32, upload_f32};
+use common::{Rng, download, gpus, read_f32, upload, upload_f32};
 
 mod common;
 
@@ -37,6 +38,13 @@ fn decode_act(bytes: &[u8], n_in: usize, n_rows: usize) -> Vec<f32> {
     out
 }
 
+/// A buffer of `bytes` bytes of 0xFF: the activations' layouts leave a gap after every row,
+/// which the kernels do not write, so that two buffers compared byte for byte must start alike
+/// (a fresh allocation holds what the process freed before).
+fn poisoned(device: &Device, bytes: u64) -> DeviceBuffer {
+    upload(device, &vec![0xFFu8; bytes as usize])
+}
+
 /// Encodes f32 rows with `prepare_prefill_activations` and returns the bytes.
 fn convert(
     kernels: &Kernels,
@@ -48,7 +56,7 @@ fn convert(
     let device = kernels.device();
     let x = upload_f32(device, values);
     let bytes = Kernels::prefill_activation_bytes(PrefillPath::F16, n_in as u32, n_rows as u32);
-    let out = DeviceBuffer::new(device, bytes).unwrap();
+    let out = poisoned(device, bytes);
     // SAFETY: the buffers hold the rows and the prepared bytes.
     unsafe {
         kernels
@@ -92,7 +100,7 @@ fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
             let width = n * group;
             let bytes =
                 Kernels::prefill_activation_bytes(PrefillPath::F16, width as u32, n_rows as u32);
-            let out = DeviceBuffer::new(device, bytes).unwrap();
+            let out = poisoned(device, bytes);
             let (xb, wb, bb) =
                 (upload_f32(device, &x), upload_f32(device, &weight), upload_f32(device, &bias));
             // SAFETY: the buffers have the sizes the launch reads and writes.
@@ -139,7 +147,7 @@ fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
         let y = rng.floats(n_rows * n, 30.0);
         let bias = rng.floats(n, 5.0);
         let bytes = Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
-        let out = DeviceBuffer::new(device, bytes).unwrap();
+        let out = poisoned(device, bytes);
         let (yb, bb) = (upload_f32(device, &y), upload_f32(device, &bias));
         // SAFETY: as above.
         unsafe {
@@ -639,7 +647,7 @@ fn glimmer_row_kernels_match_the_host() {
             let bias = rng.floats(n, 2.0);
             let bytes =
                 Kernels::prefill_activation_bytes(PrefillPath::F16, pad as u32, n_rows as u32);
-            let out = DeviceBuffer::new(device, bytes).unwrap();
+            let out = poisoned(device, bytes);
             let (yb, bb) = (upload_f32(device, &y), upload_f32(device, &bias));
             let bias_ptr = if with_bias { bb.ptr() } else { DevicePtr::NULL };
             // SAFETY: as above.

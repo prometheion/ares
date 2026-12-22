@@ -217,6 +217,15 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
   0.11 from llama.cpp's (relative root of the squared differences), the exact reference's 0.10
   to 0.23: the 8-bit roundings alone move the rows 0.11 to 0.26 through 50 blocks, and two
   images are 0.72 to 1.12 apart.
+- `muse_glimmer_vision_device` on the RTX 4070 and the RTX 3060, with CUDA and with Vulkan, in
+  both homes (the same rows bit for bit) and in ranges of units (the rows of a whole pass): the
+  real projector on an image of 476 x 476 pixels (289 rows) is 2.65e-2 from the exact reference
+  with CUDA and 3.15e-2 with Vulkan, where the reference with the device's f16 operands is 2.95e-2
+  from it (allowed: three times that and 1e-3), and Vulkan's rows are 9.97e-3 from CUDA's; after
+  the first two blocks the residual is within 5.2e-4. Made-up projectors (112 x 112, 280 x 168,
+  476 x 84 pixels): 6.3e-4 to 7.0e-4, allowed 2.9e-3 to 3.1e-3. The 289 rows took 159 ms on the
+  4070 and 315 ms on the 3060 with CUDA, 1.13 s and 1.17 s with Vulkan (the test's runs, not a
+  measurement).
 
 ## Images in a prompt
 
