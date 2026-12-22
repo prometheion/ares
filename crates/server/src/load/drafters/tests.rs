@@ -2,6 +2,7 @@
 //! scripts. No device is opened and nothing leaves the machine.
 
 use std::path::Path;
+use std::time::Duration;
 
 use ares_core::GgmlType;
 use ares_hub::client::Pace;
@@ -9,6 +10,7 @@ use ares_hub::table::Licence;
 use ares_hub::{File, Quant};
 use ares_model::qwen4exp::synthetic::Synthetic;
 
+use super::super::acceptance::{Extent, Within};
 use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratch};
 use super::*;
 use crate::load::DeviceLoader;
@@ -1469,8 +1471,15 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
             fails(asked.len(), o).map_or_else(|| host(o), Err)
         };
         let mut speeds = speeds.iter();
-        let mut measure =
-            |loaded: Loaded| Ok::<_, LoadError>((loaded, speeds.next().map(|s| speed(*s))));
+        let mut measure = |loaded: Loaded, _: &mut Option<Extent>, time: Duration| {
+            assert!(time <= away::LATER);
+            let found = match speeds.next() {
+                Some(0.0) => Within::TooSlow("it did not end in its time".to_owned()),
+                Some(rate) => Within::Speed(speed(*rate)),
+                None => Within::Stopped,
+            };
+            Ok::<_, LoadError>((loaded, found))
+        };
         let first = host(&options).unwrap();
         let device = (Backend::Cuda, 1);
         let loaded =
@@ -1485,11 +1494,38 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None, own]);
     assert_eq!(verdict(), Some(Some(1)));
+    // Not faster than the first: beside, kept, without another measurement.
+    let (loaded, asked) = run(&[36.0, 27.0], &never);
+    assert!(loaded.is_ok());
+    assert_eq!(asked, [own, None]);
+    assert_eq!(verdict(), Some(None));
+    let text = || fs::read_to_string(files.by_setup(&setup, "device")).unwrap();
+    assert!(text().contains("not surely faster there than beside the head"), "{}", text());
     // Not faster than the second: beside, kept, and the third load is the model's.
     let (loaded, asked) = run(&[27.0, 36.0, 36.0], &never);
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None]);
     assert_eq!(verdict(), Some(None));
+    // Too slow for the time it has (0.0): given up where that shows, beside, kept, and the model
+    // comes back loaded beside.
+    let loads = [
+        (vec![0.0], vec![], "beside the head it did not end"),
+        (vec![27.0, 0.0], vec![own, None], "with the drafter on CUDA1 it did not end"),
+        (vec![27.0, 36.0, 0.0], vec![own, None], "beside the head again it did not end"),
+    ];
+    for (speeds, loads, says) in loads {
+        fs::remove_file(files.by_setup(&setup, "device")).unwrap();
+        let (loaded, asked) = run(&speeds, &never);
+        assert!(loaded.is_ok());
+        assert_eq!(asked, loads, "{speeds:?}");
+        assert_eq!(verdict(), Some(None), "{speeds:?}");
+        assert!(text().contains("given up after") && text().contains(says), "{}", text());
+    }
+    // A stop keeps nothing.
+    fs::remove_file(files.by_setup(&setup, "device")).unwrap();
+    let (loaded, asked) = run(&[27.0], &never);
+    assert!(loaded.is_ok());
+    assert_eq!((asked, verdict()), (vec![own], None));
     // The load there fails: beside, kept, the model loaded beside.
     let broken = |_: usize, o: &LoadOptions| {
         o.draft_device.map(|_| LoadError::Model("the drafter's device: out of memory".into()))
@@ -1497,7 +1533,7 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
     let (loaded, asked) = run(&[27.0, 36.0, 27.0], &broken);
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None]);
-    let text = fs::read_to_string(files.by_setup(&setup, "device")).unwrap();
+    let text = text();
     assert!(text.starts_with("beside\n") && text.contains("out of memory"), "{text}");
     // No room beside another model: passed on, nothing kept, the server makes room.
     fs::remove_file(files.by_setup(&setup, "device")).unwrap();

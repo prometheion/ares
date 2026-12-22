@@ -1215,7 +1215,12 @@ fn device_of_dflash(
             );
             plan.options.draft_device = Some(DraftDevice::Own(device, None));
         }
-        Some(None) => {}
+        Some(None) => tracing::info!(
+            "drafter dflash: it stays beside the model's head, as the first load with these devices \
+             and options found ({}); --draft-device {} puts it on the device the model does not use",
+            away::verdict_path(&files, &setup, backend).display(),
+            backend.device_name(ordinal)
+        ),
         _ if mode == Mode::Decide => plan.weigh_device = Some((files, setup, (backend, ordinal))),
         _ => {}
     }
