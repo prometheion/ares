@@ -757,6 +757,76 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
     }
 }
 
+/// The layouts are chosen for the rows of the steps the model runs: one row without drafts,
+/// the rows of the window (at most one launch of the few-row kernels) with them. The probes of
+/// the log carry the rows they were timed with, and the model in each of the choices stays
+/// within the references' limits (the synthetic model against the CPU reference, block by
+/// block and token by token, is `the_synthetic_model_in_either_layout_matches_the_reference`,
+/// which opens the measured choice with a window of 16).
+#[test]
+fn the_layouts_are_probed_at_the_rows_of_the_window() {
+    let Some(device) = gpu() else { return };
+    let path = common::synthetic_qwen35_path();
+    let gguf = Gguf::open(path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let ids = common::synthetic_prompt(40, c.n_vocab, 11);
+    let mut state = SequenceState::new(&c);
+    let window = reference.forward(&mut state, &ids, LogitRows::All).unwrap();
+    let want: Vec<Vec<f64>> =
+        (0..ids.len()).map(|r| log_softmax(window.logits_of(r).unwrap())).collect();
+    for (window_rows, decode) in [(0u32, 1u32), (1, 1), (2, 2), (4, 4), (8, 8), (16, 8)] {
+        let options = Options {
+            layouts: Layouts::default(),
+            max_rows: 256,
+            logit_rows: 16,
+            window_rows,
+            ..Options::default()
+        };
+        let mut harness =
+            Harness::open(device, &c.shape(), &w.tensors(), &options, 1, 512).unwrap();
+        let report = harness.part().layouts().clone();
+        let probed: Vec<u32> = report.probes.iter().map(|p| p.decode_rows).collect();
+        eprintln!(
+            "RES window {window_rows}: {} shapes probed at {:?} rows, {} matrices in the file's \
+             layout, {} in the device layout",
+            probed.len(),
+            probed.iter().copied().max(),
+            report.matrices[0],
+            report.matrices[1]
+        );
+        assert!(!probed.is_empty(), "window {window_rows}: no shape was probed");
+        assert!(
+            probed.iter().all(|n| *n == decode),
+            "window {window_rows}: probed at {probed:?} rows, not {decode}"
+        );
+        // The choice that follows reads the prompt as the reference does.
+        let mut agree = 0usize;
+        for (chunk, tokens) in ids.chunks(8).enumerate() {
+            let at = chunk * 8;
+            let rows: Vec<u32> = (0..tokens.len() as u32).collect();
+            let logits = harness.step(&direct(tokens.len(), at), tokens, &rows).unwrap();
+            let vocab = logits.len() / tokens.len();
+            for (r, row) in logits.chunks_exact(vocab).enumerate() {
+                let pick = argmax(row) as usize;
+                let expect = &want[at + r];
+                let best = (0..vocab).max_by(|&a, &b| expect[a].total_cmp(&expect[b])).unwrap();
+                let gap = expect[best] - expect[pick];
+                let diff = (log_softmax(row)[pick] - expect[pick]).abs();
+                assert!(
+                    gap <= 0.5 && diff <= 0.5,
+                    "window {window_rows}: row {}: pick {pick} against best {best}: gap {gap:.3}, \
+                     logprob difference {diff:.3}",
+                    at + r
+                );
+                agree += usize::from(pick == best);
+            }
+        }
+        eprintln!("RES window {window_rows}: {agree}/{} tops agree with the reference", ids.len());
+    }
+}
+
 fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_tokens: u32) -> String {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));

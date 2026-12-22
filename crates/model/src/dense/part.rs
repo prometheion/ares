@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use ares_core::Ledger;
-use ares_cuda::{PUSH_MAX_ROWS, PUSH_MAX_VALUES, Segment};
+use ares_cuda::{MAX_BATCH, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Segment};
 use ares_gpu::{
     AttentionKernels as _, Device as _, DeviceBuffer as _, LayerKernels as _, PinnedBuffer as _,
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
@@ -672,6 +672,16 @@ pub fn exact_bytes(
         + kv::exact_pool_bytes(&draft, kv::slots_for(MTP_KV.0, MTP_KV.1, sizing))
 }
 
+/// The rows of the decode step the weight layouts are chosen for: the rows of the model's
+/// window when it verifies drafts, at most one launch of the few-row kernels ([`MAX_BATCH`]:
+/// the products cut a wider window into launches of that many), else one row. A step with
+/// drafts is not always a whole window (the length of a draft is chosen for every step), and
+/// without drafts a step is one row; the layouts that are slower at one row by a few percent
+/// are the price of the window's steps, where the file's layout is the slower one.
+pub(crate) fn decode_rows_of(opts: &Options) -> u32 {
+    if opts.window_rows > 1 { opts.window_rows.min(MAX_BATCH) } else { 1 }
+}
+
 /// The bytes of partial states the attention plans of an attention block with geometry
 /// `geo` can take on a device with `opts` and `slots` sequences
 /// ([`ares_gpu::PlanConfig::state_slots_bound`]): a step of up to `max_rows` rows, of which the
@@ -818,14 +828,16 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             ));
         }
         // The rows the matrices will be multiplied with, for the choice of
-        // their layouts: a decode step is one row, and so is the probe of a
-        // model that verifies windows of drafts. The layout decides the
-        // arithmetic of a product (the device layout's is the same for a row
-        // in any window, the file's integer kernels' is not that of its tile
-        // kernels), so a choice that depended on the window would let drafts
-        // change the text; prompts are read in groups under a split
-        // (`Part::plan_groups`) and in whole steps otherwise.
-        let decode_rows = 1;
+        // their layouts: those of the step the model runs most, which is a
+        // window of drafts when the model verifies them ([`decode_rows_of`]).
+        // The layout decides the arithmetic of a product (the device layout's
+        // is the same for a row in any window, the file's integer kernels' is
+        // not that of its tile kernels), so a model that drafts may place a
+        // matrix differently from a load without drafts and compute other
+        // bits; both stay within the references' limits. Prompts are read in
+        // groups under a split (`Part::plan_groups`) and in whole steps
+        // otherwise.
+        let decode_rows = decode_rows_of(opts);
         let prompt_rows = match (placement.split, opts.pipeline_rows) {
             (Split::Single, _) | (_, 0) => opts.max_rows,
             (Split::Layer, per) if opts.max_rows < 2 * per => opts.max_rows,
