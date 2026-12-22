@@ -55,6 +55,22 @@ impl Phase {
         }
     }
 
+    /// The phase a client sees of the load (`progress::Load::phase`, #312): `planning` up to
+    /// the engine's start, `uploading` while the weights go to the devices and the engine takes
+    /// its first steps, `warming up` while a mixture's tiers fill, `measuring` while the price
+    /// of a step is measured. `None` keeps the one before: the last lines of the log. The
+    /// account only moves forward, so the loads a trial of drafters runs one after another do
+    /// not take it back to `planning`.
+    pub(super) fn shown(self) -> Option<&'static str> {
+        match self {
+            Phase::Plan | Phase::Devices | Phase::Budget => Some("planning"),
+            Phase::Start => Some("uploading"),
+            Phase::WarmUp => Some("warming up"),
+            Phase::Prices => Some("measuring"),
+            Phase::Log => None,
+        }
+    }
+
     /// What the phase does, for its first line.
     fn what(self) -> &'static str {
         match self {
@@ -82,6 +98,9 @@ impl Phases {
     /// Ends the phase under way and begins `phase`.
     fn begin(&mut self, phase: Phase) {
         self.end();
+        if let Some(shown) = phase.shown() {
+            crate::progress::phase(shown);
+        }
         tracing::info!(
             event = "load_phase",
             phase = phase.name(),
@@ -305,5 +324,39 @@ mod tests {
         assert!(said[2].starts_with("devices: the devices held"), "{}", said[2]);
         assert!(said[3].starts_with("devices: done in "), "{}", said[3]);
         assert!(text.contains("event=\"load_phase_done\" phase=\"devices\" ms="), "{text}");
+    }
+
+    /// A client of `/v1/models` sees the phase of a load (#312): planning up to the engine's
+    /// start, then uploading, warming up and measuring; the log's last phase keeps the one
+    /// before.
+    #[test]
+    fn a_client_sees_each_phase_of_the_load() {
+        let model = "a-model-whose-phases-are-seen";
+        crate::progress::begin(model);
+        let seen = || crate::progress::of(model).unwrap().phase;
+        assert_eq!(seen(), "planning");
+        let mut phases = Phases::default();
+        for (phase, shown) in [
+            (Phase::Plan, "planning"),
+            (Phase::Devices, "planning"),
+            (Phase::Budget, "planning"),
+            (Phase::Start, "uploading"),
+            (Phase::WarmUp, "warming up"),
+            (Phase::Prices, "measuring"),
+            (Phase::Log, "measuring"),
+        ] {
+            phases.begin(phase);
+            assert_eq!(seen(), shown, "{phase:?}");
+        }
+        // A trial of drafters loads the model again in the same account: the phase a client
+        // sees does not go back.
+        let mut again = Phases::default();
+        again.begin(Phase::Plan);
+        again.begin(Phase::Start);
+        assert_eq!(seen(), "measuring");
+        phases.end();
+        again.end();
+        crate::progress::finish();
+        assert_eq!(crate::progress::of(model), None);
     }
 }

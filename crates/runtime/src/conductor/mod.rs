@@ -386,6 +386,9 @@ struct Active {
     progress: progress::PromptProgress,
     /// The request's own drafts, for its usage.
     drafts: ares_api::Drafts,
+    /// The experts of the steps the request ran in, for a model that streams them
+    /// ([`Conductor::count_experts`]).
+    experts: Option<ares_api::ExpertCounts>,
     /// The sequence's place in the corpus of all text. Its tokens enter the
     /// corpus when they are certain: prompt tokens when the step that
     /// computed their rows is back, generated tokens when they are accepted.
@@ -489,6 +492,7 @@ impl Active {
             replayed_prompt_tokens: self.progress.replayed(self.replayed),
             prompt_time: self.stop.prompt_time(),
             drafts: Some(self.drafts.clone()),
+            experts: self.experts.map(Box::new),
             context_limit: limit,
             context_remaining: limit.saturating_sub(self.tokens.len() as u32),
         }
@@ -814,6 +818,9 @@ pub(crate) struct Conductor {
     cache: Option<Cache>,
     /// The prompt cache's reads from RAM since its worth was last told (`worth.rs`).
     cache_tally: worth::CacheTally,
+    /// The model's expert counts before the model's drafters ran for the round, when they
+    /// did: the round's count starts there ([`Conductor::count_experts`]).
+    experts_before: Option<ares_api::ExpertCounts>,
     /// The image tower of a model that reads images, the rows it computed,
     /// the pass under way, and what a unit of a pass took per row of its
     /// image the last time (milliseconds).
@@ -1006,6 +1013,7 @@ impl Conductor {
                     .with_far(model.far_pages())
             }),
             cache_tally: worth::CacheTally::default(),
+            experts_before: None,
             admission: Admission::new(admission),
             slots: (0..slots).map(|_| None).collect(),
             free_slots: (0..config.max_slots).rev().collect(),
@@ -1945,6 +1953,7 @@ impl Conductor {
         // The model's drafters run first, as a step of their own, and the
         // round verifies what the conductor takes of their drafts.
         let chain_ms = if self.parts.iter().any(|p| self.takes_model_drafts(p)) {
+            self.experts_before = self.model.expert_counts();
             match self.chains_first() {
                 Ok(ms) => ms,
                 Err(message) => return self.fail(message),

@@ -110,6 +110,15 @@ impl Layout {
         layout
     }
 
+    /// The bytes of the region a slot of `pool` takes: its piece's bytes over its slots. A
+    /// piece is rounded up to whole pages, so this is more than the stride where the stride
+    /// is no multiple of a page (a file read through the page cache has no blocks to round
+    /// it to); the tier gives up and takes back these bytes, not the strides.
+    pub fn slot_room(&self, pool: usize) -> u64 {
+        let p = &self.pools[pool];
+        (p.pitch / p.per_piece) as u64
+    }
+
     /// Where slot `slot` of `pool` starts in the region.
     pub fn slot_at(&self, pool: usize, slot: u32) -> usize {
         let p = &self.pools[pool];

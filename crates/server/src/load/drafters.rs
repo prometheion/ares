@@ -1804,6 +1804,7 @@ impl Trial for Real<'_> {
             return Ok(None);
         }
         let begun = Instant::now();
+        crate::progress::phase("measuring");
         let found = acceptance::measure(loaded, self.kind, self.options, self.texts, self.stop)?;
         if let Some(found) = found {
             let seconds = begun.elapsed().as_secs_f64();
