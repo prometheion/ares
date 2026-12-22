@@ -22,7 +22,10 @@ them (`o200k_words`), and the classes of a code point as the scanners ask them
 (crates/tokenizer/src/pretok.rs, crates/tokenizer/src/unicode.rs); and the
 table of Unicode classes and case that src/unicode-data.cpp at that commit
 holds, which crates/tokenizer/tools/gen_unicode.py turns into
-crates/tokenizer/src/unicode_table.rs.
+crates/tokenizer/src/unicode_table.rs. From the same files at commit
+a10292098171621ff1daae85e880f6db0c0aeea4: the `joyai-llm` pre-tokenizer and
+the punctuation and symbol ranges of src/unicode-data.cpp it needs
+(crates/tokenizer/src/pretok.rs).
 From its server (tools/server at commit d92ea9bb126ab957849dd0c0f1f881a64de7dc86):
 the request member `return_progress`, the stream's `prompt_progress` and when
 it is sent (server-task.cpp, server-context.cpp; in
@@ -454,3 +457,37 @@ agreement.
 5.4. "Results" means any outcome obtained by computational analysis
 of Data, including for example machine learning models and models'
 insights.
+
+Project Maya
+------------
+https://github.com/mw00/project-maya (commit
+58ad9406b09306780e809c23f8ec70463f398b73, v1.2.16)
+
+Used in: crates/model/src/deepseek41/config.rs, weights.rs and reference/ (the
+DeepSeek-V4.1-Flash configuration, weight names, hyper-connections, compressed
+K/V attention and indexer, mixture of experts, Engram and the reference's
+activation roundings; after tools/ds4/ref.py, ref_gguf.py, engram_hash.py,
+pack_gguf.py and src/ds4/ds4_model.cu, ds4_kernels.cu of Project Maya; MIT).
+
+MIT License
+
+Copyright (c) 2026 Peasant Smith and the Project Maya contributors
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
