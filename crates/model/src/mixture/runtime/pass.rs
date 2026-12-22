@@ -307,14 +307,23 @@ pub(super) fn widths_to_try(own: u32, lent: u32, rows: u32) -> Vec<u32> {
 /// width of [`widths_to_try`] with the stream where the pass `streams` (`stream.rs`), then
 /// without it. A pass keeps the width its loan was planned for before it keeps its stream:
 /// the stream gives a compute-bound pass nothing, wider micro-batches give every pass less
-/// to route.
-pub(super) fn layouts_to_try(own: u32, lent: u32, rows: u32, streams: bool) -> Vec<(u32, bool)> {
+/// to route. On a loan `taken_over` from the pass before, a pass that streams tries the
+/// layouts with the stream alone: where none fits, a new loan may lend it.
+pub(super) fn layouts_to_try(
+    own: u32,
+    lent: u32,
+    rows: u32,
+    streams: bool,
+    taken_over: bool,
+) -> Vec<(u32, bool)> {
     let mut tries = Vec::new();
     for width in widths_to_try(own, lent, rows) {
         if streams {
             tries.push((width, true));
         }
-        tries.push((width, false));
+        if !(streams && taken_over) {
+            tries.push((width, false));
+        }
     }
     tries
 }
@@ -526,7 +535,8 @@ impl<B: MixtureGpu> Flow<B> {
     /// cannot lend the scratch of that width beside the pass's rows, at the own rows, which
     /// needs no scratch beside the parts' own. Where the pass `streams` and the slots cannot
     /// lend the stream beside its rows at a width, it routes its experts at that width before
-    /// it tries a narrower one ([`layouts_to_try`]).
+    /// it tries a narrower one ([`layouts_to_try`]); a loan taken over from the pass before
+    /// (`before`) serves such a pass only with the stream, so that a new loan may lend it.
     fn place_pass_at_a_width(
         &self,
         feed: &mut Feed<B>,
@@ -537,7 +547,9 @@ impl<B: MixtureGpu> Flow<B> {
         streams: &[bool],
     ) -> Result<Option<PassPlaced>, ModelError> {
         let wanted = streams.iter().any(|s| *s);
-        for (width, stream) in layouts_to_try(self.own_rows, self.pass_micro, key.rows, wanted) {
+        let tries =
+            layouts_to_try(self.own_rows, self.pass_micro, key.rows, wanted, before.is_some());
+        for (width, stream) in tries {
             let at = if stream { streams } else { &[] };
             let placed = self.place_pass(feed, key, width, pieces, before, far_slots, at)?;
             if let Some(placed) = placed {
@@ -1881,16 +1893,24 @@ mod tests {
 
     /// A pass that streams keeps its width before its stream: where the slots cannot lend the
     /// stream beside the lent width, it routes at that width, and only then tries the own rows
-    /// (with the stream first again). A pass that routes tries the widths alone.
+    /// (with the stream first again). A pass that routes tries the widths alone. On the loan of
+    /// the pass before, a pass that streams tries only the layouts with the stream: where none
+    /// fits, it takes a new loan, which may lend the stream, before it routes.
     #[test]
     fn a_streaming_pass_gives_up_its_stream_before_its_width() {
         assert_eq!(
-            layouts_to_try(512, 8192, 20000, true),
+            layouts_to_try(512, 8192, 20000, true, false),
             vec![(8192, true), (8192, false), (512, true), (512, false)]
         );
-        assert_eq!(layouts_to_try(512, 8192, 20000, false), vec![(8192, false), (512, false)]);
-        assert_eq!(layouts_to_try(512, 8192, 600, true), vec![(512, true), (512, false)]);
-        assert_eq!(layouts_to_try(512, 512, 20000, false), vec![(512, false)]);
+        assert_eq!(
+            layouts_to_try(512, 8192, 20000, false, false),
+            vec![(8192, false), (512, false)]
+        );
+        assert_eq!(layouts_to_try(512, 8192, 600, true, false), vec![(512, true), (512, false)]);
+        assert_eq!(layouts_to_try(512, 512, 20000, false, false), vec![(512, false)]);
+        assert_eq!(layouts_to_try(512, 8192, 20000, true, true), vec![(8192, true), (512, true)]);
+        assert_eq!(layouts_to_try(512, 512, 20000, true, true), vec![(512, true)]);
+        assert_eq!(layouts_to_try(512, 512, 20000, false, true), vec![(512, false)]);
     }
 
     #[test]
