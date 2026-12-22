@@ -27,6 +27,7 @@ In work:
 The first release brings more testers. Before it come the bugs a user meets, the missing features testers ask for, and the speed work with the largest gains. Everything else waits until after it (step 3).
 
 - **Bugs:**
+  - #469: the engine fails during requests with default drafting, before anything else;
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed;
   - #455: the next turn of a drafted reply replays rows from the prompt cache;
   - #378: a panic in the PDF reader aborts a release build;
