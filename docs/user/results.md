@@ -17,10 +17,10 @@ measurements, of builds since changed, are in
 
 ## The machines
 
-| Id | GPUs | RAM | Drive |
-| --- | --- | --- | --- |
-| A | RTX 4080 16 GB (PCIe 4.0 x16) | about 40 GB for the engine | Samsung 980 1 TB |
-| C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4) | 31 GiB, about 22 GB for the engine | NVMe |
+| Id | GPUs | RAM |
+| --- | --- | --- |
+| A | RTX 4080 16 GB (PCIe 4.0 x16) | 64 GB, about 40 GB for the engine |
+| C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4) | 32 GB, about 22 GB for the engine |
 
 ## The first release
 
