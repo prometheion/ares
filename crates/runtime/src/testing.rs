@@ -797,6 +797,7 @@ impl Executor for HostExecutor {
         let draft_time = self.link * longest;
         self.draft_ms = draft_time.as_secs_f64() * 1e3;
         let view = RecordView::new(&self.inputs).map_err(broken)?;
+        self.model.count_step(view.rows());
         if let Some(observer) = &mut self.observer {
             observer(&view);
         }

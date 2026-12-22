@@ -310,8 +310,12 @@ upload time), `load_phase` and `load_phase_done` (`phase`: `plan`, `devices`, `b
 load), `request_started` (`waited_ms`, prompt, cached and compute tokens), `request_finished`
 (`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts and the times),
 `request_drafts`, `request_counted` and `exit` (the last line of a server that stopped for a
-failure: `code`, `reason`). A request's own expert figures are not in the fields: the engine
-counts the experts per model, not per request.
+failure: `code`, `reason`). For a model that streams its experts, `request_finished` has the
+experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
+`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor
+gives each of its requests what the model's counts grew by (`Conductor::count_experts`, read
+through `Model::expert_counts`, which takes nothing from the model's books). A step's experts
+serve all of its rows, so requests that ran together each count all of them.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an
@@ -331,7 +335,8 @@ counts the experts per model, not per request.
   every answer the conductor gives itself, so a monitor's counters never fall back) and `Runtime::snapshot_quick` asks it for fresh ones, waiting at most `MONITOR_WAIT`
   (250 ms) before it takes the kept copy (at most about a second old, or the last answer the conductor gave). A step of any kind
   that outlasts the wait, a mixture's decode step streaming experts among them, is answered so. The model's own gauges come from the server, not the engine:
-  `progress.rs` keeps a load's account (phase, bytes uploaded since it began: `ares_model::
+  `progress.rs` keeps a load's account (the phase a client sees, which each of `phases.rs`'s
+  phases sets as it begins: `Phase::shown`; bytes uploaded since it began: `ares_model::
   uploaded_bytes`, a counter of `blocks/arena.rs`'s `Reader::upload`) for `GET /v1/models` and
   `/models/sse`, and at its end the load's time and the VRAM it took of each device
   (`Lease::loaded_in`), for `ares_last_load_seconds` and `ares_vram_bytes{device}`.
@@ -577,6 +582,17 @@ again after), and it is unloaded when its running requests end. No request gets 
 another model is busy (decision 16 of the feature checklist). `/v1/models` shows it as `loading`
 with `waiting for room: ...`. The cost: with requests for two models that cannot be loaded
 together, the server alternates at the pace of its loads.
+
+One request that holds a model while it waits for another (a System One batch over several
+models) waits with `Models::acquire_beside`: when the load it waits for needs the room of a model
+it holds, which gives way only once it is let go, or when a model it holds is to give way to
+another client's load, the wait ends instead of lasting forever. The batch then lets its models
+go and takes them one at a time, in the order the body first names them, except that a model
+that is to give way to a load someone still waits for (`Models::gives_way`) comes last: taken
+first, it would be unloaded and loaded again for the batch. Models that fit together are still
+held together and run side by side (#387). Every name in the batch is checked before the first
+load, so a batch with a model that is not served loads nothing. The batch holds its models by
+their ids: two names of one model (an alias and the id) hold it once.
 
 **Idle unload.** A model with `idle-unload` is unloaded when no request has held it for that long,
 counted from the end of its last request (decision 19 of the feature checklist).

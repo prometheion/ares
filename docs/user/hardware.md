@@ -13,7 +13,7 @@ CUDA runs only on the GPU classes Ares was tested on, and on Turing in a build t
 | Ampere | 8.6 | RTX 30 | runs |
 | Ada | 8.9 | RTX 40 | runs |
 | Blackwell | 12.0 | RTX 50 | runs |
-| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | builds with `ARES_CUDA_ARCHS=75`, untested on a real card |
+| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | built by default; not yet checked against the reference on such a card, not tuned |
 | any other (8.0, 8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
 
 A device of a refused class is skipped when it is opened, and the log says why. The load fails
@@ -39,9 +39,8 @@ has no code for 7.5 and sends a Turing card to Vulkan like any other class.
 
 | Value | Classes |
 | --- | --- |
-| (default) | the tested classes, `86,89,120` |
+| (default) | the tested classes and Turing, `75,86,89,120` |
 | `89` | one RTX 40 card |
-| `75,86,89,120` | the tested classes and Turing |
 
 A class that is not tested can be named on purpose, and the build warns. A class below 7.5 is an
 error, and so is a class the installed `nvcc` does not list.
@@ -63,8 +62,8 @@ The log says which backend and why.
 
 | Model | On Vulkan |
 | --- | --- |
-| The 27B and the smaller `qwen35` models | one device; no image tower |
-| Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA |
+| The 27B and the smaller `qwen35` models | one device; images with `--mmproj` (the tower runs on that device) |
+| Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 | Both | steps of up to eight rows, so a prompt is read eight tokens a step, much slower than on CUDA; no DFlash2 drafter |
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
@@ -79,6 +78,14 @@ matrices are used on drivers and architectures known to run them right; elsewher
 checks them against the host, and the line of products says what it found. Some drivers are never
 used for them (AMD's own drivers before RDNA3, Adreno without matrix units). The load log's line
 of products says which.
+
+**Images.** The projector's tower runs on the Vulkan device as on CUDA. On an RTX 4070 an image
+of 1024 x 1024 pixels takes 162 ms to encode against CUDA's 141 ms, and one of 2048 x 2048
+pixels 1.5 s against 1.0 s ([the measurements](../dev/experiments/vulkan-image-tower.md)); a
+device without cooperative matrices takes longer. With the projector's weights in RAM (the
+default of `--mmproj-weights`) every new image also waits for their upload, which Vulkan does not
+overlap with the pass as CUDA does (36 ms on a card with a fast link, 270 ms on a slow one):
+`--mmproj-weights vram` avoids it for 0.9 GiB of VRAM.
 
 **Lost devices.** When a driver loses a device (a crash or a reset), the error names what the
 driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access

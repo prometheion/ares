@@ -340,10 +340,19 @@ impl Generation {
 /// read and prepared it, counted by the engine and not run. An engine that
 /// cannot count answers 501.
 pub(crate) async fn count_prompt(lease: &Lease, request: GenerateRequest) -> Result<u32, ApiError> {
+    count_of(lease, request.model, request.prompt).await
+}
+
+/// [`count_prompt`] of `prompt` for `model`: all a count reads of a request.
+pub(crate) async fn count_of(
+    lease: &Lease,
+    model: String,
+    prompt: Prompt,
+) -> Result<u32, ApiError> {
     let engine = lease.engine().clone();
     // Rendering and tokenizing a long prompt takes its time.
     let counted =
-        tokio::task::spawn_blocking(move || engine.count_tokens(&request.model, &request.prompt))
+        tokio::task::spawn_blocking(move || engine.count_tokens(&model, &prompt))
             .await
             .map_err(|e| ApiError::internal(format!("the count of the prompt was lost: {e}")))?;
     counted.map_err(|e| ApiError::from_engine(&**lease.engine(), e))

@@ -30,7 +30,7 @@ use ares_gpu::Cuda;
 /// A part behind the runtime's interface.
 pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     /// The image tower, on the part that runs it.
-    pub(super) tower: Option<TowerAt>,
+    pub(super) tower: Option<TowerAt<B>>,
     pub(super) index: usize,
     pub(super) devices: usize,
     /// Whether the devices hold a range of layers each (and hand the residual
@@ -100,7 +100,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         flow: Arc<Flow<B>>,
         routing: Routing,
         resume: Resume<B>,
-        tower: Option<TowerAt>,
+        tower: Option<TowerAt<B>>,
         mtp: Option<MtpBlock<B>>,
         dflash_embedding: Option<Arc<HostTable>>,
     ) -> Self {
@@ -615,10 +615,7 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
 
     fn tower(&mut self, stream: &B::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
         match &mut self.tower {
-            Some(tower) => match B::cuda_stream(stream) {
-                Some(stream) => tower.run(stream, job),
-                None => Err(invalid("the image tower runs on CUDA only")),
-            },
+            Some(tower) => tower.run(stream, job),
             None => Err(invalid("this part has no image tower")),
         }
     }

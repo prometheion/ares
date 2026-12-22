@@ -146,7 +146,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut shares: Vec<f64> = heat.iter().map(|h| f64::from(h.max(0.0)) / total).collect();
         shares.sort_by(|a, b| b.total_cmp(a));
         let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
-        let per_byte = self.picks_per_step * read / self.ram_slot_stride(layer) as f64;
+        let per_byte = self.picks_per_step * read / self.ram_slot_room(layer) as f64;
         let skip = self.vram.slots(layer);
         let planned = self.ram.locals(layer).len();
         Some(
@@ -154,8 +154,11 @@ impl<D: SlotDevice> ExpertStore<D> {
         )
     }
 
-    fn ram_slot_stride(&self, layer: usize) -> u64 {
-        self.ram.pools[self.ram.pool_of[layer]].stride
+    /// The bytes of the region a RAM slot of `layer` takes: what the tier gives up with it,
+    /// the stride and its share of the page its piece is rounded to
+    /// ([`StorePlan::ram_slot_room`](super::StorePlan::ram_slot_room)).
+    pub fn ram_slot_room(&self, layer: usize) -> u64 {
+        self.pieces.layout.slot_room(self.ram.pool_of[layer])
     }
 
     /// The bytes of the tier in RAM worth more per byte than `per_byte`, what a byte of the
@@ -175,7 +178,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             known = true;
             let floor = self.ram.floor[layer].min(worth.len());
             let keep = (floor..worth.len()).find(|k| worth[*k] <= per_byte).unwrap_or(worth.len());
-            cut += (worth.len() - keep) as u64 * self.ram_slot_stride(layer);
+            cut += (worth.len() - keep) as u64 * self.ram_slot_room(layer);
         }
         known.then(|| (self.region.len() as u64).saturating_sub(cut))
     }
@@ -206,9 +209,9 @@ impl<D: SlotDevice> ExpertStore<D> {
                 let stride = self.vram.pools[self.vram.pool_of[layer]].stride;
                 curve.extend(picks.iter().map(|p| (stride, p * upload / stride as f64)));
             }
-            let stride = self.ram.pools[self.ram.pool_of[layer]].stride;
+            let room = self.ram_slot_room(layer);
             let skip = self.vram.slots(layer);
-            ram.extend(picks.iter().skip(skip).map(|p| (stride, p * read / stride as f64)));
+            ram.extend(picks.iter().skip(skip).map(|p| (room, p * read / room as f64)));
         }
         let mut curves: Vec<(Place, Worth)> = ordinals
             .iter()

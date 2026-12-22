@@ -274,6 +274,9 @@ pub struct PartReport {
     /// What the device's ledger holds when the part is open, by name: what the
     /// plan's estimate is checked against.
     pub ledger: Vec<(String, u64)>,
+    /// What the attention of the image tower runs on, on the part that runs
+    /// the tower (`None` on the others and without a projector): for the log.
+    pub tower_attention: Option<String>,
 }
 
 impl PartReport {
@@ -307,6 +310,7 @@ impl PartReport {
             experts: part.expert_choices(),
             mixer_reads: part.mixer_read_choices(),
             ledger: ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
+            tower_attention: None,
         }
     }
 }

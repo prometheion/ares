@@ -48,7 +48,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::bridge::DecisionRun;
 use crate::error::ApiError;
-use crate::routes::{App, model_of, next_request_id, read_body, unnamed_model};
+use crate::models::Lease;
+use crate::routes::{App, model_beside, model_of, next_request_id, read_body, unnamed_model};
 
 /// The API's default model name, which names the served model whatever it is
 /// (Flide's `jev-latest`).
@@ -628,52 +629,131 @@ async fn run(
             body_loc()
         }
     };
-    // Every request's model is resolved and held before any of them runs: a
-    // body with a model that is not served runs nothing.
+    // Every request's model is resolved before any of them runs: a body with a
+    // model that is not served runs nothing. The answer names the model of the
+    // first request that names none (or of the one request); when every request
+    // names its own, the body's model, else the first request's.
     let main = || resolve(app, model.as_deref());
-    let mut leases: HashMap<String, crate::models::Lease> = HashMap::new();
     let mut named = Vec::with_capacity(asked.len());
-    let mut main_id = None;
-    for (i, request) in asked.iter().enumerate() {
-        let requested = match &request.model {
+    for request in &asked {
+        named.push(match &request.model {
             Some(name) => resolve(app, Some(name))?,
             None => main()?,
-        };
-        if !leases.contains_key(&requested) {
-            let mut name = requested.clone();
-            let lease = model_of(app, &mut name).await.map_err(|e| match e.status {
-                StatusCode::NOT_FOUND => not_served(&requested, &app.models.offered()),
-                _ => Refusal::from_api(e, loc(i)),
-            })?;
-            leases.insert(requested.clone(), lease);
-        }
-        if main_id.is_none() && (request.model.is_none() || asked.len() == 1) {
-            main_id = Some(leases[&requested].id().to_owned());
-        }
-        named.push(requested);
+        });
     }
-    let main_id = match main_id {
-        Some(id) => id,
-        // Every request named a model of its own: the answer names the body's
-        // model, which is held like the others, so that a body with a model
-        // that is not served runs nothing. A body that names none is answered
-        // with the first request's model.
+    let id_of = |name: &str, loc: Vec<Json>| {
+        app.models.known(name).map_err(|e| refused_model(app, e.into(), name, loc))
+    };
+    // Every name is checked before the first load, in the order of the body:
+    // a batch that is refused loads nothing, and takes no other model's room.
+    // The models are held by their ids, so that two names of one model hold it
+    // once: a second hold would wait for the model to give way or unload while
+    // the first keeps it.
+    let mut ids = Vec::with_capacity(named.len());
+    for (i, requested) in named.iter().enumerate() {
+        ids.push(id_of(requested, loc(i))?);
+    }
+    let main_id = match asked.iter().position(|r| r.model.is_none() || asked.len() == 1) {
+        Some(i) => ids[i].clone(),
         None => match model.as_deref().filter(|name| !name.is_empty() && *name != DEFAULT_MODEL) {
-            Some(_) => {
-                let requested = main()?;
-                let mut name = requested.clone();
-                let lease = model_of(app, &mut name).await.map_err(|e| match e.status {
-                    StatusCode::NOT_FOUND => not_served(&requested, &app.models.offered()),
-                    _ => Refusal::from_api(e, body_loc()),
-                })?;
-                lease.id().to_owned()
-            }
-            None => leases[&named[0]].id().to_owned(),
+            Some(_) => id_of(&main()?, body_loc())?,
+            None => ids[0].clone(),
         },
     };
-    let mut runs = Vec::with_capacity(asked.len());
-    for (i, (request, requested)) in asked.into_iter().zip(named).enumerate() {
-        let lease = &leases[&requested];
+    // Each model is held while the next is loaded, so that the requests on
+    // different models run together. When a load waits for room that a held
+    // model is to give, which it gives only once it is let go, the models are
+    // taken one at a time instead (#387).
+    let mut leases: HashMap<String, Lease> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        if leases.contains_key(id) {
+            continue;
+        }
+        let held: Vec<&Lease> = leases.values().collect();
+        let mut name = id.clone();
+        match model_beside(app, &mut name, &held).await {
+            Ok(Some(lease)) => {
+                leases.insert(id.clone(), lease);
+            }
+            Ok(None) => {
+                drop(leases);
+                let results = one_model_at_a_time(app, asked, &named, &ids, &loc).await?;
+                return Ok((main_id, results));
+            }
+            Err(e) => return Err(refused_model(app, e, &named[i], loc(i))),
+        }
+    }
+    let work = asked.into_iter().zip(&ids).enumerate();
+    let work = work.map(|(i, (request, id))| (i, request, &leases[id]));
+    let results = decide_on(app, work.collect(), &loc).await?;
+    drop(leases);
+    Ok((main_id, results.into_iter().map(|(_, questions, result)| (questions, result)).collect()))
+}
+
+/// The refusal of a request whose model `requested` cannot be had: Flide's 404
+/// for one that is not served.
+fn refused_model(app: &App, error: ApiError, requested: &str, loc: Vec<Json>) -> Refusal {
+    match error.status {
+        StatusCode::NOT_FOUND => not_served(requested, &app.models.offered()),
+        _ => Refusal::from_api(error, loc),
+    }
+}
+
+/// [`run`] of requests whose models cannot all be held at once: each model in
+/// the order the body first names it, held while its requests run and let go
+/// before the next is loaded. A model that is to give way to another load
+/// ([`Models::gives_way`]) comes last: taken first, it would be unloaded for
+/// that load and loaded again for the batch. `named` are the names the
+/// requests give, `ids` the ids of their models. [`run`] has checked that
+/// every model is served; a request that fails ends the batch, and the models
+/// after its own are not loaded.
+///
+/// [`Models::gives_way`]: crate::models::Models::gives_way
+async fn one_model_at_a_time(
+    app: &App,
+    asked: Vec<Asked>,
+    named: &[String],
+    ids: &[String],
+    loc: &(dyn Fn(usize) -> Vec<Json> + Sync),
+) -> Result<Vec<(Vec<Question>, DecisionResult)>, Refusal> {
+    let mut asked: Vec<Option<Asked>> = asked.into_iter().map(Some).collect();
+    let mut results: Vec<Option<(Vec<Question>, DecisionResult)>> = vec![None; ids.len()];
+    // Each model by the first request that names it.
+    let mut order: Vec<(bool, usize)> = Vec::new();
+    for (first, id) in ids.iter().enumerate() {
+        if !ids[..first].contains(id) {
+            order.push((app.models.gives_way(id), first));
+        }
+    }
+    order.sort_by_key(|&(gives_way, _)| gives_way);
+    for (_, first) in order {
+        let id = &ids[first];
+        let mut name = id.clone();
+        let lease = model_of(app, &mut name)
+            .await
+            .map_err(|e| refused_model(app, e, &named[first], loc(first)))?;
+        let work = (first..ids.len())
+            .filter(|&i| ids[i] == *id)
+            .map(|i| (i, asked[i].take().expect("each request runs once"), &lease))
+            .collect();
+        for (i, questions, result) in decide_on(app, work, loc).await? {
+            results[i] = Some((questions, result));
+        }
+    }
+    Ok(results.into_iter().map(|result| result.expect("every request ran")).collect())
+}
+
+/// Starts the decisions of `work` (each request with its place in the body and
+/// the model it runs on) and waits for all of them. The first one, in the order
+/// of `work`, that cannot start or fails fails them all: the ones that run are
+/// cancelled. Returns each request's place, questions and answers.
+async fn decide_on(
+    app: &App,
+    work: Vec<(usize, Asked, &Lease)>,
+    loc: &(dyn Fn(usize) -> Vec<Json> + Sync),
+) -> Result<Vec<(usize, Vec<Question>, DecisionResult)>, Refusal> {
+    let mut runs = Vec::with_capacity(work.len());
+    for (i, request, lease) in work {
         let decision = DecisionRequest {
             model: lease.id().to_owned(),
             state: request.state,
@@ -690,14 +770,13 @@ async fn run(
         let questions = decision.questions.clone();
         let run = DecisionRun::start(lease.engine(), decision, app.stop.clone())
             .map_err(|e| Refusal::from_api(e, loc(i)))?;
-        runs.push((questions, run));
+        runs.push(((i, questions), run));
     }
-    let (questions, runs): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
+    let (heads, runs): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
     let outcomes = futures_util::future::join_all(runs.into_iter().map(DecisionRun::finish)).await;
     let mut results = Vec::with_capacity(outcomes.len());
-    for (i, (questions, outcome)) in questions.into_iter().zip(outcomes).enumerate() {
-        results.push((questions, outcome.map_err(|e| Refusal::from_api(e, loc(i)))?));
+    for ((i, questions), outcome) in heads.into_iter().zip(outcomes) {
+        results.push((i, questions, outcome.map_err(|e| Refusal::from_api(e, loc(i)))?));
     }
-    drop(leases);
-    Ok((main_id, results))
+    Ok(results)
 }

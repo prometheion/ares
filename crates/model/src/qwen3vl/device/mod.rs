@@ -2,9 +2,10 @@
 //! language model's width out, in a buffer on the device.
 //!
 //! The pass is the reference's ([`crate::qwen3vl::reference`]) on the kernels
-//! of `ares-cuda`: the products are the tile kernels over f16 operands with f32
-//! sums ([`Kernels::matmul`] on the f16 path), everything else is
-//! [`TowerKernels`]: the norms with their bias and the GELU written as the next
+//! of either backend, `ares-cuda` or `ares-vulkan` (through `ares-gpu`, so the
+//! tower is written once): the products are the tile kernels over f16 operands
+//! with f32 sums ([`ares_gpu::Kernels::matmul`] on the f16 path), everything else is
+//! [`ares_gpu::TowerKernels`]: the norms with their bias and the GELU written as the next
 //! product's f16 input, the residual in f32 with the product's bias, the
 //! position table resized on the device, query, key and value with their bias
 //! and rotation as f16 rows per head, and attention of every patch over every
@@ -25,15 +26,18 @@
 //!   but the two slots (a block each, 58 MiB together) is held between images.
 //!
 //! The two homes launch the same kernels on the same units, so they give the
-//! same rows bit for bit.
+//! same rows bit for bit. On Vulkan the device has one queue, so an upload does
+//! not run beside the pass's launches as CUDA's copy engine does: the two homes
+//! differ in the time the copies add (`docs/dev/experiments/vulkan-image-tower.md`).
 
 pub mod plan;
 
 use std::time::Duration;
 
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Event, HeadShape, Kernels, PinnedBuffer, PositionGrid,
-    PrefillPath, Stream, TowerKernels, WeightRange,
+use ares_gpu::DeviceBuffer as _;
+use ares_gpu::{
+    Device as _, DevicePtr, Event as _, Gpu, HeadShape, Kernels as _, PinnedBuffer as _,
+    PositionGrid, PrefillPath, Stream as _, TowerKernels as _, WeightRange,
 };
 
 use crate::qwen3vl::config::Config;
@@ -43,8 +47,8 @@ use crate::qwen3vl::reference::{Rows, attention_scale, position_factor, rotation
 use crate::qwen3vl::weights::Weights;
 
 pub use plan::{
-    BlockAt, GROUP_PATCHES, MatrixAt, MatrixTypes, NormAt, PartAt, Plan, ScratchPlan, StemAt, Unit,
-    UnitKind,
+    BlockAt, GROUP_PATCHES, Layout, MatrixAt, MatrixTypes, NormAt, PartAt, Plan, ScratchPlan,
+    StemAt, Unit, UnitKind,
 };
 
 /// Where the tower's weights are kept between images.
@@ -64,12 +68,12 @@ pub enum Home {
 /// [`Scratch::max_rows`] rows. The patch rows of an image go into
 /// [`Scratch::input`] before its pass.
 #[derive(Debug)]
-pub struct Scratch {
-    buffer: DeviceBuffer,
+pub struct Scratch<B: Gpu> {
+    buffer: B::DeviceBuffer,
     plan: ScratchPlan,
 }
 
-impl Scratch {
+impl<B: Gpu> Scratch<B> {
     /// The largest image, in output rows.
     pub fn max_rows(&self) -> u32 {
         self.plan.max_rows
@@ -107,7 +111,7 @@ impl Scratch {
 
     /// The buffer itself, for a caller that writes the input with a copy of its
     /// own (at the offset of [`Scratch::input`]).
-    pub fn buffer(&self) -> &DeviceBuffer {
+    pub fn buffer(&self) -> &B::DeviceBuffer {
         &self.buffer
     }
 
@@ -117,24 +121,24 @@ impl Scratch {
 }
 
 /// The weights in page-locked RAM and what streams them to the device.
-struct Streamed {
-    host: PinnedBuffer,
-    slots: [DeviceBuffer; 2],
-    copy: Stream,
+struct Streamed<B: Gpu> {
+    host: B::PinnedBuffer,
+    slots: [B::DeviceBuffer; 2],
+    copy: B::Stream,
     /// Recorded on the copy stream when a unit is in its slot.
-    uploaded: [Event; 2],
+    uploaded: [B::Event; 2],
     /// Recorded on the pass's stream when the unit in a slot is done with.
-    consumed: [Event; 2],
+    consumed: [B::Event; 2],
 }
 
-enum Placed {
-    Vram(DeviceBuffer),
-    Ram(Streamed),
+enum Placed<B: Gpu> {
+    Vram(B::DeviceBuffer),
+    Ram(Streamed<B>),
 }
 
 /// The geometry of one pass.
-struct Pass<'a> {
-    scratch: &'a Scratch,
+struct Pass<'a, B: Gpu> {
+    scratch: &'a Scratch<B>,
     nx: u32,
     ny: u32,
     rows: u32,
@@ -143,20 +147,21 @@ struct Pass<'a> {
 }
 
 /// The tower of one projector on one device.
-pub struct DeviceTower {
-    device: Device,
+pub struct DeviceTower<B: Gpu> {
+    device: B::Device,
     config: Config,
-    kernels: Kernels,
-    tower: TowerKernels,
+    kernels: B::Kernels,
+    tower: B::TowerKernels,
     plan: Plan,
-    placed: Placed,
+    layout: Layout,
+    placed: Placed<B>,
     /// The factor between the angles of neighbouring pairs of the rotation.
     step: f32,
     /// What the attention's scores are multiplied by.
     scale: f32,
 }
 
-impl std::fmt::Debug for DeviceTower {
+impl<B: Gpu> std::fmt::Debug for DeviceTower<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeviceTower")
             .field("device", &self.device)
@@ -166,7 +171,7 @@ impl std::fmt::Debug for DeviceTower {
     }
 }
 
-impl Drop for DeviceTower {
+impl<B: Gpu> Drop for DeviceTower<B> {
     /// In the RAM home the uploads read the page-locked image and the passes
     /// read the slots: both wait for what is under way before they are freed.
     fn drop(&mut self) {
@@ -186,24 +191,32 @@ fn groups(patches: u32) -> impl Iterator<Item = (u32, u32)> {
         .map(move |p0| (p0, GROUP_PATCHES.min(patches - p0)))
 }
 
-impl DeviceTower {
+impl<B: Gpu> DeviceTower<B> {
     /// Lays the weights of a projector out on `device` in `home`: uploads them
     /// to VRAM, or writes them into page-locked RAM and takes the two slots.
     /// `kernels` are the engine's kernels on the device (the tile kernels of
     /// the products); the tower's own are loaded here. Refused for a matrix
     /// whose type has no tile kernel, whose weights a tile does not hold, or a
-    /// head size the attention has no kernel for.
+    /// head size the attention has no kernel for. `layout` is the backend's
+    /// ([`Layout::of`]).
     pub fn load(
-        device: &Device,
-        kernels: &Kernels,
+        device: &B::Device,
+        kernels: &B::Kernels,
         config: &Config,
         weights: &Weights<'_>,
         home: Home,
+        layout: Layout,
     ) -> Result<Self> {
-        let tower = TowerKernels::load(device)?;
         let unsupported =
             |what: &str, problem: String| Error::Device { what: what.to_owned(), problem };
-        if !TowerKernels::has_attention(config.head_dim() as u32) {
+        if layout.backend != B::NAME {
+            return Err(unsupported(
+                "the layout",
+                format!("it was planned for {}, and the device is {}'s", layout.backend, B::NAME),
+            ));
+        }
+        let tower = B::TowerKernels::load(device, kernels)?;
+        if !B::TowerKernels::has_attention(config.head_dim() as u32) {
             return Err(unsupported(
                 "the attention",
                 format!("heads of {} values have no kernel", config.head_dim()),
@@ -226,10 +239,12 @@ impl DeviceTower {
                 return Err(unsupported(name, "a weight is beyond the range of f16".to_owned()));
             }
         }
-        let plan = Plan::new(config, &MatrixTypes::of(weights))?;
+        let plan = Plan::new(config, &MatrixTypes::of(weights), &layout)?;
+        // The pipelines are made now, not by the first image.
+        tower.prepare()?;
         let placed = match home {
             Home::Vram => {
-                let arena = DeviceBuffer::new(device, plan.image_bytes())?;
+                let arena = B::DeviceBuffer::new(device, plan.image_bytes())?;
                 let mut staging = vec![0u8; plan.slot_bytes() as usize];
                 for unit in plan.units() {
                     let bytes = &mut staging[..unit.bytes as usize];
@@ -239,18 +254,18 @@ impl DeviceTower {
                 Placed::Vram(arena)
             }
             Home::Ram => {
-                let mut host = PinnedBuffer::new(device, plan.image_bytes() as usize)?;
+                let mut host = B::PinnedBuffer::new(device, plan.image_bytes() as usize)?;
                 for unit in plan.units() {
                     let (start, end) = (unit.at as usize, (unit.at + unit.bytes) as usize);
                     plan.write_unit(weights, unit, &mut host[start..end]);
                 }
-                let slot = || DeviceBuffer::new(device, plan.slot_bytes());
+                let slot = || B::DeviceBuffer::new(device, plan.slot_bytes());
                 Placed::Ram(Streamed {
                     host,
                     slots: [slot()?, slot()?],
-                    copy: Stream::new(device, 0)?,
-                    uploaded: [Event::new(device)?, Event::new(device)?],
-                    consumed: [Event::new(device)?, Event::new(device)?],
+                    copy: B::Stream::new(device)?,
+                    uploaded: [B::Event::new(device)?, B::Event::new(device)?],
+                    consumed: [B::Event::new(device)?, B::Event::new(device)?],
                 })
             }
         };
@@ -260,13 +275,14 @@ impl DeviceTower {
             kernels: kernels.clone(),
             tower,
             plan,
+            layout,
             placed,
             step: rotation_step(config),
             scale: attention_scale(config),
         })
     }
 
-    pub fn device(&self) -> &Device {
+    pub fn device(&self) -> &B::Device {
         &self.device
     }
 
@@ -291,8 +307,14 @@ impl DeviceTower {
     pub fn vram_bytes(&self) -> u64 {
         match &self.placed {
             Placed::Vram(arena) => arena.len(),
-            Placed::Ram(s) => s.slots.iter().map(DeviceBuffer::len).sum(),
+            Placed::Ram(s) => s.slots.iter().map(|slot| slot.len()).sum(),
         }
+    }
+
+    /// What the attention of this tower runs on, for the load log
+    /// ([`ares_gpu::TowerKernels::attention_note`]).
+    pub fn attention_note(&self) -> String {
+        self.tower.attention_note()
     }
 
     /// The page-locked RAM the weights hold: the whole image in RAM, nothing in
@@ -308,15 +330,15 @@ impl DeviceTower {
 
     /// The layout of a scratch for images of up to `max_rows` rows.
     pub fn scratch_plan(&self, max_rows: u32) -> ScratchPlan {
-        ScratchPlan::new(&self.config, &self.plan, max_rows)
+        ScratchPlan::new(&self.config, &self.plan, &self.layout, max_rows)
     }
 
     /// A scratch for images of up to `max_rows` rows. It serves every tower of
     /// the same projector on this device (the two homes of one projector share
     /// one).
-    pub fn scratch(&self, max_rows: u32) -> Result<Scratch> {
+    pub fn scratch(&self, max_rows: u32) -> Result<Scratch<B>> {
         let plan = self.scratch_plan(max_rows);
-        Ok(Scratch { buffer: DeviceBuffer::new(&self.device, plan.bytes)?, plan })
+        Ok(Scratch { buffer: B::DeviceBuffer::new(&self.device, plan.bytes)?, plan })
     }
 
     /// Enqueues the pass of one image of `nx * ny` rows on `stream`: reads the
@@ -335,8 +357,8 @@ impl DeviceTower {
     /// until then.
     pub unsafe fn enqueue(
         &mut self,
-        stream: &Stream,
-        scratch: &Scratch,
+        stream: &B::Stream,
+        scratch: &Scratch<B>,
         nx: u32,
         ny: u32,
         out: DevicePtr,
@@ -354,8 +376,8 @@ impl DeviceTower {
     /// As [`DeviceTower::enqueue`].
     pub unsafe fn enqueue_units(
         &mut self,
-        stream: &Stream,
-        scratch: &Scratch,
+        stream: &B::Stream,
+        scratch: &Scratch<B>,
         nx: u32,
         ny: u32,
         out: DevicePtr,
@@ -376,8 +398,8 @@ impl DeviceTower {
     /// As [`DeviceTower::enqueue`], for the whole pass.
     pub unsafe fn enqueue_range(
         &mut self,
-        stream: &Stream,
-        scratch: &Scratch,
+        stream: &B::Stream,
+        scratch: &Scratch<B>,
         nx: u32,
         ny: u32,
         out: DevicePtr,
@@ -453,8 +475,8 @@ impl DeviceTower {
     /// uploaded, the pass, the rows read back. For tests and measurements.
     pub fn encode(
         &mut self,
-        stream: &Stream,
-        scratch: &Scratch,
+        stream: &B::Stream,
+        scratch: &Scratch<B>,
         pixels: &[f32],
         width: usize,
         height: usize,
@@ -474,7 +496,7 @@ impl DeviceTower {
         }
         let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
         scratch.buffer.write(scratch.plan.attended.start, &bytes)?;
-        let out = DeviceBuffer::new(&self.device, (nx * ny * n_out * 4) as u64)?;
+        let out = B::DeviceBuffer::new(&self.device, (nx * ny * n_out * 4) as u64)?;
         // SAFETY: `out` holds the rows and outlives the pass, which is waited for below.
         unsafe { self.enqueue(stream, scratch, nx as u32, ny as u32, out.ptr())? };
         stream.synchronize()?;
@@ -488,8 +510,8 @@ impl DeviceTower {
     /// rows of the tower's width in the merger's patch order. For tests.
     pub fn residual_after(
         &mut self,
-        stream: &Stream,
-        scratch: &Scratch,
+        stream: &B::Stream,
+        scratch: &Scratch<B>,
         pixels: &[f32],
         width: usize,
         height: usize,
@@ -512,7 +534,7 @@ impl DeviceTower {
     /// tower's copy stream (`None` in the VRAM home). For measurements.
     pub fn upload_time(&mut self) -> Result<Option<Duration>> {
         let Placed::Ram(s) = &self.placed else { return Ok(None) };
-        let (start, end) = (Event::timed(&self.device)?, Event::timed(&self.device)?);
+        let (start, end) = (B::Event::timed(&self.device)?, B::Event::timed(&self.device)?);
         s.copy.wait_event(&s.consumed[0])?;
         s.copy.wait_event(&s.consumed[1])?;
         start.record(&s.copy)?;
@@ -547,7 +569,7 @@ impl DeviceTower {
     /// `w`, `act` and `y` as [`Kernels::matmul`] wants them for `m` and `n_rows`.
     unsafe fn matmul(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &MatrixAt,
         w: DevicePtr,
         act: DevicePtr,
@@ -574,8 +596,8 @@ impl DeviceTower {
     /// Enqueues the work of one unit whose weights lie at `base`.
     fn run_unit(
         &self,
-        stream: &Stream,
-        pass: &Pass<'_>,
+        stream: &B::Stream,
+        pass: &Pass<'_, B>,
         unit: &Unit,
         base: DevicePtr,
     ) -> Result<()> {

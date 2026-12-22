@@ -13,8 +13,9 @@
 //! kernels on the same units, so their rows are the same bit for bit.
 //!
 //! In the image a matrix is stored as the file stores it, except that a matrix
-//! whose inputs are not a multiple of 32 (`ffn_down`, 4304 inputs) gets zero
-//! columns up to the next one, which the tile kernels need; and the patch
+//! whose inputs are not a multiple of the backend's step ([`Layout`]: 32 values
+//! on CUDA, 64 on Vulkan; `ffn_down`, 4304 inputs, becomes 4320 or 4352) gets
+//! zero columns up to the next one, which the tile kernels need; and the patch
 //! matrix is the sum of the file's two patch kernels, formed once in `f32`.
 //!
 //! **The activations** of one image lie in a scratch sized for the largest
@@ -26,7 +27,7 @@
 use std::ops::Range;
 
 use ares_core::GgmlType;
-use ares_cuda::{HeadShape, Kernels, PrefillPath};
+use ares_gpu::{Gpu, HeadShape, PrefillPath};
 
 use crate::qwen3vl::config::Config;
 use crate::qwen3vl::error::{Error, Result};
@@ -47,6 +48,46 @@ const PART_ROWS: u32 = 128;
 /// scratch (about 34 KiB a patch for the 27B's tower) and not the speed: the
 /// products of 2048 rows run at the rate of the tile kernels.
 pub const GROUP_PATCHES: u32 = 2048;
+
+/// What the layout of the weights and of the scratch takes from the backend that runs the tower:
+/// the step in which its tile kernels take the inputs of a matrix, and the bytes it prepares
+/// f16 activations in ([`ares_gpu::Kernels::matmul_input_multiple`],
+/// [`ares_gpu::Kernels::prefill_activation_bytes`]). Worked out from the backend's types alone,
+/// without a device, so that a projector is planned before the devices are opened.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// The backend's name ([`Gpu::NAME`]), which a tower checks against its own.
+    pub backend: &'static str,
+    input_multiple: fn(GgmlType) -> u32,
+    activation_bytes: fn(u32, u32) -> u64,
+}
+
+impl Layout {
+    /// The layout of backend `B`.
+    pub fn of<B: Gpu>() -> Self {
+        Self {
+            backend: B::NAME,
+            input_multiple: <B::Kernels as ares_gpu::Kernels<B>>::matmul_input_multiple,
+            activation_bytes: |n_in, n_rows| {
+                <B::Kernels as ares_gpu::Kernels<B>>::prefill_activation_bytes(
+                    PrefillPath::F16,
+                    n_in,
+                    n_rows,
+                )
+            },
+        }
+    }
+
+    /// The step in which a matrix of `ty` takes its inputs.
+    pub fn input_multiple(&self, ty: GgmlType) -> u32 {
+        (self.input_multiple)(ty)
+    }
+
+    /// The bytes of `n_rows` rows of `n_in` activations prepared for the f16 products.
+    pub fn activation_bytes(&self, n_in: u32, n_rows: u32) -> u64 {
+        (self.activation_bytes)(n_in, n_rows)
+    }
+}
 
 /// The type of every matrix of a projector: what the image's layout follows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,25 +242,30 @@ impl Cursor {
 }
 
 /// The inputs a matrix of `n_in` columns of `ty` has on the device: `n_in`, or
-/// for a float matrix the next multiple of 32 (the tile kernels take inputs in
-/// steps of 32). A quantized matrix's blocks cannot be padded.
-fn device_inputs(name: &str, ty: GgmlType, n_in: usize) -> Result<u32> {
+/// for a float matrix the next multiple of the backend's step (the tile kernels
+/// take inputs in steps of [`Layout::input_multiple`]). A quantized matrix's
+/// blocks cannot be padded.
+fn device_inputs(layout: &Layout, name: &str, ty: GgmlType, n_in: usize) -> Result<u32> {
     let unsupported = |problem: String| Error::Device { what: name.to_owned(), problem };
     let n_in = u32::try_from(n_in).map_err(|_| unsupported(format!("{n_in} inputs")))?;
-    if n_in.is_multiple_of(32) {
+    let step = layout.input_multiple(ty);
+    if n_in.is_multiple_of(step) {
         Ok(n_in)
     } else if matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
-        Ok(n_in.next_multiple_of(32))
+        Ok(n_in.next_multiple_of(step))
     } else {
         Err(unsupported(format!(
-            "{n_in} inputs of {ty} are not a multiple of 32, and only a float matrix can be padded"
+            "{n_in} inputs of {ty} are not a multiple of {step}, and only a float matrix can be \
+             padded (the {} kernels take inputs in steps of {step})",
+            layout.backend
         )))
     }
 }
 
 impl Plan {
-    /// The layout of a projector of `config` whose matrices have `types`.
-    pub fn new(config: &Config, types: &MatrixTypes) -> Result<Self> {
+    /// The layout of a projector of `config` whose matrices have `types`, for the
+    /// backend of `layout`.
+    pub fn new(config: &Config, types: &MatrixTypes, layout: &Layout) -> Result<Self> {
         let (e, group) = (config.n_embd, 4 * config.n_embd);
         if types.blocks.len() != config.n_layer {
             return Err(Error::Inconsistent {
@@ -237,11 +283,16 @@ impl Plan {
         let mut units = Vec::new();
 
         let mut c = Cursor(0);
-        let patch_in = device_inputs("the patch matrix", GgmlType::F32, config.patch_len())?;
+        let patch_in =
+            device_inputs(layout, "the patch matrix", GgmlType::F32, config.patch_len())?;
         if patch_in as usize != config.patch_len() {
             return Err(Error::Device {
                 what: "the patch matrix".to_owned(),
-                problem: format!("{} inputs are not a multiple of 32", config.patch_len()),
+                problem: format!(
+                    "{} inputs are not a multiple of {}",
+                    config.patch_len(),
+                    layout.input_multiple(GgmlType::F32)
+                ),
             });
         }
         let table_values = config.table_values().ok_or_else(|| Error::Device {
@@ -269,16 +320,25 @@ impl Plan {
             let name = |part: &str| format!("v.blk.{l}.{part}");
             let mut c = Cursor(0);
             let ln1 = c.norm(e);
-            let qkv = c.matrix(qkv, device_inputs(&name("attn_qkv"), qkv, e)?, dim(3 * e, "qkv")?);
+            let qkv = c.matrix(
+                qkv,
+                device_inputs(layout, &name("attn_qkv"), qkv, e)?,
+                dim(3 * e, "qkv")?,
+            );
             let qkv_bias = c.vector(3 * e);
-            let out = c.matrix(out, device_inputs(&name("attn_out"), out, e)?, dim(e, "out")?);
+            let out =
+                c.matrix(out, device_inputs(layout, &name("attn_out"), out, e)?, dim(e, "out")?);
             let out_bias = c.vector(e);
             let ln2 = c.norm(e);
-            let up = c.matrix(up, device_inputs(&name("ffn_up"), up, e)?, dim(config.n_ff, "up")?);
+            let up = c.matrix(
+                up,
+                device_inputs(layout, &name("ffn_up"), up, e)?,
+                dim(config.n_ff, "up")?,
+            );
             let up_bias = c.vector(config.n_ff);
             let down = c.matrix(
                 down,
-                device_inputs(&name("ffn_down"), down, config.n_ff)?,
+                device_inputs(layout, &name("ffn_down"), down, config.n_ff)?,
                 dim(e, "down")?,
             );
             let down_bias = c.vector(e);
@@ -290,8 +350,8 @@ impl Plan {
         // The slot holds the largest of the stem and the blocks; the merger's
         // matrices are cut into as few parts of whole tiles as fit it.
         let slot = units.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0);
-        let mm0_in = device_inputs("mm.0", types.mm0, group)?;
-        let mm2_in = device_inputs("mm.2", types.mm2, group)?;
+        let mm0_in = device_inputs(layout, "mm.0", types.mm0, group)?;
+        let mm2_in = device_inputs(layout, "mm.2", types.mm2, group)?;
         let parts = |ty: GgmlType, n_in: u32, n_out: u32, extra: u64| -> Result<Vec<Range<u32>>> {
             let row = ty.bytes_for(u64::from(n_in)).expect("whole blocks");
             for count in 1..=n_out.div_ceil(PART_ROWS) {
@@ -342,6 +402,20 @@ impl Plan {
     /// The units in the order the pass uses them.
     pub fn units(&self) -> &[Unit] {
         &self.units
+    }
+
+    /// The inputs of the widest `ffn_down` of the blocks, as the device has them: the
+    /// feed-forward width padded to the backend's step. A group's activations of the GELU are
+    /// this wide.
+    pub fn down_inputs(&self) -> u32 {
+        self.units
+            .iter()
+            .filter_map(|u| match &u.kind {
+                UnitKind::Block(_, b) => Some(b.down.n_in),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// The bytes of the whole image: what VRAM holds in the VRAM home, and
@@ -457,17 +531,16 @@ pub struct ScratchPlan {
 
 impl ScratchPlan {
     /// The scratch of a projector of `config` with `plan`'s weights for images
-    /// of up to `max_rows` rows.
-    pub fn new(config: &Config, plan: &Plan, max_rows: u32) -> Self {
+    /// of up to `max_rows` rows, for the backend of `layout`.
+    pub fn new(config: &Config, plan: &Plan, layout: &Layout, max_rows: u32) -> Self {
         let f16 = |n_in: usize, rows: u64| {
-            Kernels::prefill_activation_bytes(PrefillPath::F16, n_in as u32, rows as u32)
-                .next_multiple_of(SCRATCH_ALIGN)
+            layout.activation_bytes(n_in as u32, rows as u32).next_multiple_of(SCRATCH_ALIGN)
         };
         let (e, group) = (config.n_embd as u64, 4 * config.n_embd);
         let rows = u64::from(max_rows);
         let patches = 4 * rows;
         let g = patches.min(u64::from(GROUP_PATCHES));
-        let ff_pad = config.n_ff.next_multiple_of(32);
+        let ff_pad = plan.down_inputs() as usize;
         let shape = HeadShape {
             n_head: config.n_head as u32,
             head_dim: config.head_dim() as u32,
@@ -580,26 +653,35 @@ mod tests {
         }
     }
 
-    /// The RAM home of both real projectors: the units come in the order of the
-    /// pass, every tensor is aligned and inside its unit and no two overlap, the
-    /// slot is one block and every unit fits it, the merger's parts cover their
-    /// matrices' rows in whole tiles, and the image is the file's matrices plus
-    /// what the padding of `ffn_down` and the alignment add.
+    /// The layout of each backend, with the inputs its `ffn_down` of 4304 gets.
+    fn layouts() -> [(Layout, u32); 2] {
+        [(Layout::of::<ares_gpu::Cuda>(), 4320), (Layout::of::<ares_gpu::Vulkan>(), 4352)]
+    }
+
+    /// The RAM home of both real projectors on both backends: the units come in
+    /// the order of the pass, every tensor is aligned and inside its unit and no
+    /// two overlap, the slot is one block and every unit fits it, the merger's
+    /// parts cover their matrices' rows in whole tiles, and the image is the
+    /// file's matrices plus what the padding of `ffn_down` and the alignment add.
     #[test]
     fn the_ram_home_streams_units_no_larger_than_a_block() {
-        for (n_out, mm2_parts) in [(5120, 2), (2560, 1)] {
+        for ((layout, down), (n_out, mm2_parts)) in
+            layouts().into_iter().flat_map(|l| [(l, (5120, 2)), (l, (2560, 1))])
+        {
             let config = real(n_out);
-            let plan = Plan::new(&config, &MatrixTypes::all(&config, GgmlType::BF16)).unwrap();
+            let types = MatrixTypes::all(&config, GgmlType::BF16);
+            let plan = Plan::new(&config, &types, &layout).unwrap();
+            assert_eq!(plan.down_inputs(), down, "{}", layout.backend);
             let units = plan.units();
             assert_eq!(units.len(), 1 + 27 + 2 + mm2_parts, "{n_out}");
             assert!(matches!(units[0].kind, UnitKind::Stem(_)));
             for (l, unit) in units[1..28].iter().enumerate() {
                 assert!(matches!(unit.kind, UnitKind::Block(i, _) if i == l));
             }
-            // A block: the four matrices (down padded from 4304 to 4320 inputs) and
-            // the vectors, 29.1 MiB.
+            // A block: the four matrices (down padded from 4304 to the backend's
+            // step of inputs) and the vectors, 29.1 MiB.
             let block = units[1].bytes;
-            let matrices = 2 * 1152 * (3456 + 1152 + 4304) + 2 * 4320 * 1152;
+            let matrices = 2 * 1152 * (3456 + 1152 + 4304) + 2 * down as u64 * 1152;
             assert!(block >= matrices && block < matrices + 64 * 1024, "{block}");
             assert_eq!(plan.slot_bytes(), block, "the slot is a block");
             let mut end = 0;
@@ -642,8 +724,8 @@ mod tests {
                 }
             }
             // The file's tensors are 888.0 and 865.5 MiB; the image drops the second
-            // patch kernel (3.4 MiB) and adds the padding of down (0.6 MiB) and the
-            // alignment.
+            // patch kernel (3.4 MiB) and adds the padding of down (0.6 or 2.9 MiB)
+            // and the alignment.
             let file = if n_out == 5120 { 931_126_208u64 } else { 907_523_008 };
             let image = plan.image_bytes();
             assert!(image > file - 3_538_944 && image < file + 2 * 1024 * 1024, "{image} {file}");
@@ -657,30 +739,39 @@ mod tests {
     #[test]
     fn only_a_float_matrix_is_padded() {
         let config = real(2560);
-        let mut types = MatrixTypes::all(&config, GgmlType::BF16);
-        types.blocks[3][3] = GgmlType::Q8_0;
-        let error = Plan::new(&config, &types).unwrap_err().to_string();
-        assert!(error.contains("v.blk.3.ffn_down") && error.contains("4304"), "{error}");
-        types.blocks[3][3] = GgmlType::F16;
-        types.blocks[3][2] = GgmlType::Q8_0;
-        let plan = Plan::new(&config, &types).unwrap();
-        let UnitKind::Block(_, b) = &plan.units()[4].kind else { panic!() };
-        assert_eq!(
-            (b.up.ty, b.up.n_in, b.down.ty, b.down.n_in),
-            (GgmlType::Q8_0, 1152, GgmlType::F16, 4320)
-        );
+        for (layout, down) in layouts() {
+            let mut types = MatrixTypes::all(&config, GgmlType::BF16);
+            types.blocks[3][3] = GgmlType::Q8_0;
+            let error = Plan::new(&config, &types, &layout).unwrap_err().to_string();
+            assert!(error.contains("v.blk.3.ffn_down") && error.contains("4304"), "{error}");
+            types.blocks[3][3] = GgmlType::F16;
+            types.blocks[3][2] = GgmlType::Q8_0;
+            let plan = Plan::new(&config, &types, &layout).unwrap();
+            let UnitKind::Block(_, b) = &plan.units()[4].kind else { panic!() };
+            assert_eq!(
+                (b.up.ty, b.up.n_in, b.down.ty, b.down.n_in),
+                (GgmlType::Q8_0, 1152, GgmlType::F16, down)
+            );
+        }
     }
 
     /// The scratch: no two regions overlap; the merger's reuse fits the regions
     /// it takes; what grows with the image grows with it and the groups do not.
     #[test]
     fn the_scratch_grows_with_the_image_and_not_with_the_groups() {
-        let config = real(5120);
-        let plan = Plan::new(&config, &MatrixTypes::all(&config, GgmlType::BF16)).unwrap();
-        // 512 rows are one group of 2048 patches.
-        let small = ScratchPlan::new(&config, &plan, 512);
-        let large = ScratchPlan::new(&config, &plan, 4096);
-        for s in [&small, &large] {
+        for (layout, _) in layouts() {
+            let config = real(5120);
+            let types = MatrixTypes::all(&config, GgmlType::BF16);
+            let plan = Plan::new(&config, &types, &layout).unwrap();
+            // 512 rows are one group of 2048 patches.
+            let small = ScratchPlan::new(&config, &plan, &layout, 512);
+            let large = ScratchPlan::new(&config, &plan, &layout, 4096);
+            scratch_grows(&small, &large);
+        }
+    }
+
+    fn scratch_grows(small: &ScratchPlan, large: &ScratchPlan) {
+        for s in [small, large] {
             let regions = [&s.x, &s.heads, &s.attended, &s.act, &s.wide, &s.act_ff, &s.y];
             for (i, a) in regions.iter().enumerate() {
                 assert_eq!(a.start % SCRATCH_ALIGN, 0);

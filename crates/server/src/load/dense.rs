@@ -240,11 +240,6 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
                     super::devices::ordinals(&held)
                 )));
             }
-            if asked.projector.is_some() {
-                return Err(refuse(
-                    "the image tower is not built on Vulkan yet: load the model without --mmproj",
-                ));
-            }
         }
         if split == SplitKind::Single {
             if options.shares.is_some() {
@@ -1638,6 +1633,9 @@ fn log_taken<A: DenseArchitecture>(
         }
         if let Some(load) = &report.dflash {
             tracing::info!("device {}: {}", h.device.ordinal(), dflash_layouts_line(load));
+        }
+        if let Some(note) = &report.tower_attention {
+            tracing::info!("device {}: the image tower: {note}", h.device.ordinal());
         }
     }
     Ok(())

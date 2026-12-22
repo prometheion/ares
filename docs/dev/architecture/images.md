@@ -12,7 +12,8 @@ and another output width). It sits beside `qwen35` and `qwen4exp` with the same 
 | `reference` | a CPU pass, the test oracle, as the language models' references are |
 | `device` | the pass on a device ([below](#on-the-device)) |
 
-The tower runs on CUDA; the Vulkan backend refuses it by name ([vulkan.md](vulkan.md)).
+The tower runs on CUDA and on Vulkan, through the same code (`DeviceTower<B: Gpu>`); the Vulkan
+kernels of its non-matrix parts are in [vulkan.md, "Tower kernels"](vulkan.md#tower-kernels).
 
 ## Pixels and the pass
 
@@ -67,15 +68,16 @@ compared with.
 
 ## On the device
 
-`qwen3vl::DeviceTower` runs the pass on one device: an image's patch rows in
+`qwen3vl::DeviceTower<B>` runs the pass on one device of a backend `B` (`ares_gpu::Gpu`: CUDA
+or Vulkan; its `Layout` carries what differs, below): an image's patch rows in
 (`image::patch_rows`), the merged rows of the language model's width out, in a device buffer the
 language model reads ([Images in a prompt](#images-in-a-prompt)).
 
 | Piece | How |
 | --- | --- |
-| Products | the language models' tile kernels (`Kernels::matmul`) on their f16 path: f16 operands, f32 sums. Activations are prepared in that path's form (each row divided by the power of two above its largest value, so a row of thousands keeps its precision). `ffn_down` has 4304 inputs, not a multiple of 32: its rows get 16 zero columns at load and the GELU before it writes 16 zeros. The patch matrix is the sum of the file's two kernels, formed once in `f32` (768 inputs, no convolution). |
-| Everything else | `crates/cuda/kernels/tower.cu`, `ares_cuda::TowerKernels`: layer norm with bias, and bias with tanh GELU, each writing the next product's f16 input in the same launch; the residual add in `f32` with the product's bias; the patches' bias and the resized position table, every operation the reference's in its order without contraction, so these are its bits; query, key and value with bias, query and key rotated by row and column (angles built by multiplying on in `f32` as the reference does), as f16 rows per head |
-| Attention | every patch over every patch (up to 16384 patches for 4096 rows), no mask, no pages, so a kernel of its own in FlashAttention 2's shape: a block holds 128 queries of one head (8 warps of 16) in registers and walks the keys in chunks of 64, copying the next chunk into shared memory while this one computes. The 72-value head is padded to 80 for the products; sums and the online softmax are f32; probabilities are rounded to f16 for the second product and summed as rounded. |
+| Products | the language models' tile kernels (`Kernels::matmul`) on their f16 path: f16 operands, f32 sums. Activations are prepared in that path's form (each row divided by the power of two above its largest value, so a row of thousands keeps its precision). `ffn_down` has 4304 inputs, not a multiple of the backend's step (`Kernels::matmul_input_multiple`: 32 on CUDA, 64 on Vulkan): its rows get 16 zero columns at load on CUDA (4320) and 48 on Vulkan (4352), and the GELU before it writes as many zeros. The patch matrix is the sum of the file's two kernels, formed once in `f32` (768 inputs, no convolution). |
+| Everything else | `crates/cuda/kernels/tower.cu`, `ares_cuda::TowerKernels` (on Vulkan `crates/vulkan/shaders/tower_*`, `ares_vulkan::TowerKernels`, with the same arguments and semantics): layer norm with bias, and bias with tanh GELU, each writing the next product's f16 input in the same launch; the residual add in `f32` with the product's bias; the patches' bias and the resized position table, every operation the reference's in its order without contraction, so these are its bits; query, key and value with bias, query and key rotated by row and column (angles built by multiplying on in `f32` as the reference does), as f16 rows per head |
+| Attention | every patch over every patch (up to 16384 patches for 4096 rows), no mask, no pages, so a kernel of its own (on Vulkan one on cooperative matrices and one on tiles in shared memory, chosen at load by timing both on a made-up problem, and named in the load log) in FlashAttention 2's shape; CUDA's: a block holds 128 queries of one head (8 warps of 16) in registers and walks the keys in chunks of 64, copying the next chunk into shared memory while this one computes. The 72-value head is padded to 80 for the products; sums and the online softmax are f32; probabilities are rounded to f16 (to nearest) for the second product and summed as rounded, on Vulkan through shared memory as f16 (a compiler may fold a conversion and its inverse in registers away, NVIDIA's does). |
 | Groups | a block's work before and after attention is row by row, so it runs 2048 patches at a time. What grows with the image is the residual, query, key, value and the attention output (16.5 KiB a patch): scratch is 336.6 MiB for 4096 rows, 133 MiB for 1024 (its attention-output region also takes the merged rows at the end, which are wider). Groups of 4096 patches were 1.6 to 3.8 % faster on both cards but cost 68 MiB more scratch from 1024 rows on; the VRAM is worth more to the language model. |
 
 **Two homes for the weights** (`qwen3vl::Home`, `--mmproj-weights`; llama.cpp's `mmproj` with and
@@ -90,7 +92,9 @@ for the 27B's projector, 2 and 1 for Flash-Next's).
 | `ram` (default) | page-locked RAM, booked by the model that carries the tower as required memory inside `--ram` (`DeviceTower::pinned_bytes`, added to `Model::pinned_ram`). Every image uploads it unit by unit into two VRAM slots on the tower's own copy stream: unit `u + 2` goes into unit `u`'s slot once the pass has recorded that it is done with it, and the pass waits for a unit's upload before its first launch, so the next upload runs while the current unit computes. Between images it holds the two slots and nothing else. |
 
 Both homes launch the same kernels on the same units, so their rows are the same bit for bit (the
-tests compare them).
+tests compare them). On Vulkan, which has one queue per device, the copy stream and the compute
+stream are recording contexts the events order, so an upload shares the queue with the pass
+before it ([vulkan.md](vulkan.md#tower-kernels)).
 
 ### Checked on the device
 
@@ -107,6 +111,13 @@ have their own tests (`crates/cuda/tests/tower.rs`): the f16 rows the norm and G
 tile kernels' form byte for byte; the residual, the placing of parts and the positions are the
 host's `f32` bit for bit; the rotation is within an f16 step and attention within 2e-3 of the
 host's `f64`.
+
+On Vulkan (`ARES_TEST_VULKAN=1`) the same file runs the tower on every Vulkan device against the
+exact reference where the image is small enough for it (the dumps and images above are not needed:
+the images are the test's own), against the CUDA tower of the same card (`ARES_TEST_CUDA=1`, twice
+the distance), and in both homes bit for bit; `crates/vulkan/tests/tower.rs` holds its kernels
+as `crates/cuda/tests/tower.rs` holds CUDA's. Numbers and the time against CUDA:
+[experiments/vulkan-image-tower.md](../experiments/vulkan-image-tower.md).
 
 <details><summary>Measured on both cards (2026-11-16)</summary>
 

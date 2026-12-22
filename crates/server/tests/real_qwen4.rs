@@ -22,7 +22,7 @@
 //!     cargo test --release -p ares-server --test real_qwen4 -- --test-threads=1 --nocapture
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -643,14 +643,14 @@ fn data_url(media: &str, bytes: &[u8]) -> String {
     out
 }
 
-/// A PNG of 448 x 336 pixels: a red circle on the left and a blue square on the right, on white.
-fn shapes() -> Vec<u8> {
+/// A PNG of 448 x 336 pixels: a circle on the left and a square on the right, on white.
+fn shapes_in(circle: [u8; 3], square: [u8; 3]) -> Vec<u8> {
     let picture = image::RgbImage::from_fn(448, 336, |x, y| {
         let (dx, dy) = (f64::from(x) - 112.0, f64::from(y) - 168.0);
         if dx * dx + dy * dy < 80.0 * 80.0 {
-            image::Rgb([220, 20, 20])
+            image::Rgb(circle)
         } else if (256..=400).contains(&x) && (96..=240).contains(&y) {
-            image::Rgb([20, 40, 220])
+            image::Rgb(square)
         } else {
             image::Rgb([255, 255, 255])
         }
@@ -660,22 +660,18 @@ fn shapes() -> Vec<u8> {
     bytes.into_inner()
 }
 
-/// With its projector (`--mmproj`) the model reads an image in a chat: it names both shapes and
-/// their colours, in English and in German, and the image counts in the prompt's tokens.
-#[test]
-fn qwen4_35b_reads_an_image_through_its_projector() {
-    let Some(model) = model() else { return };
-    let Some(projector) =
-        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
-    else {
-        return;
-    };
-    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+/// The picture of the image tests: a red circle on the left and a blue square on the right.
+fn shapes() -> Vec<u8> {
+    shapes_in([220, 20, 20], [20, 40, 220])
+}
+
+/// The model reads an image in a chat: it names both shapes and their colours, in English and in
+/// German, and the image counts in the prompt's tokens. `on` names the backend and the devices.
+fn reads_an_image(model: &Path, projector: &Path, on: &[&str], port: u16) {
     let ram = ram();
     let projector = projector.display().to_string();
-    let flags = [
-        "--devices",
-        &devices,
+    let mut flags = on.to_vec();
+    flags.extend([
         "--ram",
         &ram,
         "--context",
@@ -684,8 +680,14 @@ fn qwen4_35b_reads_an_image_through_its_projector() {
         &projector,
         "--chat-var",
         "enable_thinking=false",
-    ];
-    let server = serve_model(&model, port(5), &flags, SLOW);
+    ]);
+    let mut server = serve_model(model, port, &flags, SLOW);
+    let log = server.logged().join("\n");
+    assert!(log.contains("the projector's tower on"), "{log}");
+    assert!(
+        log.contains("the image tower: the attention runs on"),
+        "the attention's kernel: {log}"
+    );
     let url = data_url("image/png", &shapes());
     let ask = |question: &str| {
         let body = json!({
@@ -710,6 +712,280 @@ fn qwen4_35b_reads_an_image_through_its_projector() {
     assert!(mentions(&text, &["kreis"]) && mentions(&text, &["quadrat"]), "{text:?}");
     assert!(mentions(&text, &["rot"]) && mentions(&text, &["blau"]), "{text:?}");
     server.stop();
+}
+
+/// The 35B with its projector on `on` (the backend and the devices), for the tests that compare the
+/// picture's answers across backends. Without drafters: which drafts a step verifies is chosen by
+/// the measured price of the step (#437), so two runs on CUDA verify other row layouts, and
+/// the score of a picture is not what these tests judge.
+fn picture_server(
+    model: &Path,
+    projector: &Path,
+    on: &[&str],
+    port: u16,
+) -> common::process::Server {
+    let ram = ram();
+    let projector = projector.display().to_string();
+    let mut flags = on.to_vec();
+    flags.extend([
+        "--ram",
+        &ram,
+        "--context",
+        "32768",
+        "--mmproj",
+        &projector,
+        "--drafters",
+        "none",
+        "--chat-var",
+        "enable_thinking=false",
+    ]);
+    serve_model(model, port, &flags, SLOW)
+}
+
+/// The question the picture tests ask: its answer names what the picture shows and where, so
+/// the words that carry the picture are a good part of the answer.
+const PICTURE_QUESTION: &str = "Which shapes are in this image, where are they and which colours \
+                                do they have? Answer in two sentences.";
+
+/// The request of the picture tests: `picture` and [`PICTURE_QUESTION`], and, when `start` is not
+/// empty, the first words of the answer as the assistant's message that the reply continues. `tokens`
+/// are asked for, with the 20 likeliest tokens' log-probabilities, and the prompt cache is off, so
+/// that each request reads the picture again.
+fn picture_request(model: &str, picture: &[u8], start: &str, tokens: u32) -> serde_json::Value {
+    let url = data_url("image/png", picture);
+    let mut messages = vec![json!({"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": PICTURE_QUESTION}]})];
+    if !start.is_empty() {
+        messages.push(json!({"role": "assistant", "content": start}));
+    }
+    let mut body = json!({
+        "model": model, "messages": messages, "max_tokens": tokens, "temperature": 0,
+        "logprobs": true, "top_logprobs": 20, "cache_prompt": false,
+    });
+    if !start.is_empty() {
+        body["continue_final_message"] = json!(true);
+    }
+    body
+}
+
+/// What a backend gives the tokens of a text as its answer to a picture: for each the
+/// log-probability after the picture and the tokens before it (`None` where it is not among the
+/// 20 likeliest), and whether it is the likeliest.
+struct Scored {
+    logprobs: Vec<Option<f64>>,
+    first: Vec<bool>,
+}
+
+impl Scored {
+    /// The sum of the log-probabilities that are there.
+    fn total(&self) -> f64 {
+        self.logprobs.iter().flatten().sum()
+    }
+
+    /// The words that are the likeliest ones.
+    fn ranked_first(&self) -> usize {
+        self.first.iter().filter(|first| **first).count()
+    }
+}
+
+/// The `words` (token texts with their ids) of an answer, put to `server` as the start of its own
+/// answer to `picture`, one token at a time: what the model gives each of them after the picture
+/// and the words before it, teacher-forced, so that a near tie cannot send two backends down two
+/// texts that nothing can then compare.
+fn score(server: &Client, picture: &[u8], words: &[(String, u64)]) -> Scored {
+    let mut scored = Scored { logprobs: Vec::new(), first: Vec::new() };
+    let mut start = String::new();
+    for (text, id) in words {
+        let request = picture_request(&server.model, picture, &start, 1);
+        let reply = server.post("/v1/chat/completions", &request);
+        let token = &tokens(&reply)[0];
+        scored.logprobs.push(logprob_of(token, *id));
+        scored.first.push(token_id(token) == *id);
+        start.push_str(text);
+    }
+    scored
+}
+
+/// How far the scores of two backends are from each other, over the words that both gave a
+/// log-probability: the mean and the largest change of a word's log-probability, and the change of
+/// their sum.
+fn distance(a: &Scored, b: &Scored) -> (f64, f64, f64) {
+    let pairs: Vec<(f64, f64)> =
+        a.logprobs.iter().zip(&b.logprobs).filter_map(|(x, y)| x.zip(*y)).collect();
+    let changes: Vec<f64> = pairs.iter().map(|(x, y)| (x - y).abs()).collect();
+    let mean = changes.iter().sum::<f64>() / changes.len().max(1) as f64;
+    let sum = pairs.iter().map(|(x, y)| x - y).sum::<f64>();
+    (mean, changes.iter().copied().fold(0.0, f64::max), sum)
+}
+
+/// The Vulkan tower's picture is read as CUDA's: Vulkan answers a question about the picture, the
+/// words of its answer are scored on both backends, each after the picture and the words before
+/// it (teacher forced), and the two give the words the same log-probabilities up to what the text
+/// model's rounding moves. What it holds the tower to, and what it leaves out:
+///
+/// - The scores of the words, not the words either backend would write after each other:
+///   free-running, two answers part at the first near tie, and which one that is changes from run
+///   to run on CUDA (on one server too: the experts that have no slot in VRAM are computed on the
+///   CPU or uploaded by the measured cost, see `docs/dev/experiments/vulkan-image-tower.md`),
+///   after which the texts have nothing left to compare. Vulkan writes the answer because it
+///   repeats bit for bit when every expert has a slot; on one card the text is the same in every
+///   run in practice, and the score of it on CUDA is what moves, by the rounding.
+/// - The scores of the 21 words of "There is a red circle on the left side of the image and a
+///   blue square on the right side." were, on the RTX 4070 in thirteen runs: Vulkan -2.96 to -3.44,
+///   CUDA -2.87 to -3.88; a word's score moved by 0.02 to 0.06 on average and at most 0.57
+///   between Vulkan and CUDA (the sums by 0.02 to 0.70), and by 0.04 and at most 0.24 between two
+///   runs of CUDA. The bounds are more than twice those: [`MEAN_SCORE_NATS`],
+///   [`LARGEST_SCORE_NATS`] and [`SUM_SCORE_NATS`], and CUDA ranks at least four of five words
+///   first as Vulkan wrote them (20 of 21 at the least).
+///   A fault of the tower changes the rows both text models read, and moves the words that name
+///   what the picture shows by many nats.
+/// - That the test can see it: the same words after the picture with the colours of its two
+///   shapes swapped score 11 to 13 nats lower on both backends (" red" -0.3 against -12), and the
+///   real picture must score at least [`PICTURE_NATS`] above the swapped one on each.
+#[test]
+fn the_35b_scores_the_answer_to_a_picture_on_vulkan_as_on_cuda() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
+        return;
+    }
+    let Some(model) = model() else { return };
+    let Some(projector) =
+        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
+    else {
+        return;
+    };
+    let device = common::test_device().to_string();
+    let (picture, swapped) = (shapes(), shapes_in([20, 40, 220], [220, 20, 20]));
+    // Vulkan answers, and scores its own words after the picture and after the swapped one.
+    let server = picture_server(
+        &model,
+        &projector,
+        &["--backend", "vulkan", "--devices", &device],
+        port(15),
+    );
+    let request = picture_request(&server.model, &picture, "", ANSWER_TOKENS);
+    let answer = tokens(&server.post("/v1/chat/completions", &request));
+    let words: Vec<(String, u64)> = answer
+        .iter()
+        .map(|t| (t["token"].as_str().unwrap_or("?").to_owned(), token_id(t)))
+        // The bytes of a character that the text of one token does not hold cannot be sent back.
+        .take_while(|(text, _)| !text.contains('\u{fffd}'))
+        .collect();
+    let text: String = words.iter().map(|(text, _)| text.as_str()).collect();
+    eprintln!("RES Vulkan writes {text:?}");
+    assert!(
+        mentions(&text, &["circle"]) && mentions(&text, &["square"]),
+        "the answer names both shapes: {text:?}"
+    );
+    assert!(
+        mentions(&text, &["red"]) && mentions(&text, &["blue"]),
+        "the answer names both colours: {text:?}"
+    );
+    let vulkan = score(&server, &picture, &words);
+    let vulkan_swapped = score(&server, &swapped, &words);
+    server.stop();
+    // CUDA scores the same words.
+    let server = picture_server(&model, &projector, &["--devices", &device], port(14));
+    let cuda = score(&server, &picture, &words);
+    let cuda_swapped = score(&server, &swapped, &words);
+    server.stop();
+    let (mean, largest, sum) = distance(&cuda, &vulkan);
+    eprintln!(
+        "RES {} words: Vulkan scores them {:.3} nats, CUDA {:.3} ({sum:+.3} apart; a word moves \
+         {mean:.3} on average and {largest:.3} at most); CUDA ranks {} of them first; with the \
+         colours of the two shapes swapped Vulkan scores them {:.3} and CUDA {:.3}",
+        words.len(),
+        vulkan.total(),
+        cuda.total(),
+        cuda.ranked_first(),
+        vulkan_swapped.total(),
+        cuda_swapped.total(),
+    );
+    assert!(words.len() >= 8, "the answer is {} tokens long: {text:?}", words.len());
+    let listed = |scored: &Scored| scored.logprobs.iter().all(Option::is_some);
+    assert!(listed(&vulkan) && listed(&cuda), "a word of the answer is not among the 20 likeliest");
+    assert!(mean <= MEAN_SCORE_NATS, "the words' scores are {mean:.3} nats apart on average");
+    assert!(largest <= LARGEST_SCORE_NATS, "a word's score is {largest:.3} nats apart");
+    assert!(sum.abs() <= SUM_SCORE_NATS, "the answers' scores are {sum:+.3} nats apart");
+    assert!(
+        cuda.ranked_first() * 5 >= words.len() * 4,
+        "CUDA ranks {} of {} words first as Vulkan wrote them",
+        cuda.ranked_first(),
+        words.len()
+    );
+    for (name, real, swapped) in
+        [("Vulkan", &vulkan, &vulkan_swapped), ("CUDA", &cuda, &cuda_swapped)]
+    {
+        assert!(
+            real.total() >= swapped.total() + PICTURE_NATS,
+            "{name}: the picture moves the score of the answer by {:.3} nats only: the test \
+             cannot see a fault of the picture",
+            real.total() - swapped.total()
+        );
+    }
+}
+
+/// Tokens of Vulkan's answer that the picture test asks for (it ends at 21 or so).
+const ANSWER_TOKENS: u32 = 40;
+/// The mean change of the log-probability of a word between the backends that the picture test
+/// accepts: 0.02 to 0.06 were measured, and between two runs of CUDA alone 0.04.
+const MEAN_SCORE_NATS: f64 = 0.15;
+/// The largest change of a word's log-probability: 0.57 at most was measured, CUDA's own 0.24.
+const LARGEST_SCORE_NATS: f64 = 1.5;
+/// The change of the sum of the scores: 0.70 at most was measured.
+const SUM_SCORE_NATS: f64 = 1.5;
+/// How far above the score after the picture with its shapes' colours swapped the score after the
+/// real picture is, on each backend, at least: 10.0 to 13.2 were measured.
+const PICTURE_NATS: f64 = 6.0;
+
+/// With its projector (`--mmproj`) the model reads an image in a chat on CUDA.
+#[test]
+fn qwen4_35b_reads_an_image_through_its_projector() {
+    let Some(model) = model() else { return };
+    let Some(projector) =
+        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
+    else {
+        return;
+    };
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    reads_an_image(&model, &projector, &["--devices", &devices], port(5));
+}
+
+/// The same on Vulkan (`ARES_TEST_VULKAN=1`), on one device (`ARES_TEST_DEVICE`) and, when
+/// `ARES_TEST_DEVICES` names two, split by layers: the tower runs on the device the plan chose
+/// for it (#450). What it checks is what the CUDA test checks: the log names the tower and the
+/// kernel of its attention, the image counts in the prompt, and the English and German answers
+/// name both shapes and both colours. It compares nothing with CUDA's text: the two backends'
+/// answers part at the first token or the second (CUDA with both cards "It looks like there are
+/// two shapes", Vulkan "It is a red circle and a blue square.", a text model of another
+/// placement rounding in another order). The comparison with CUDA is
+/// `the_35b_scores_the_answer_to_a_picture_on_vulkan_as_on_cuda` above: the words of CUDA's
+/// answer, scored on both backends.
+#[test]
+fn qwen4_35b_reads_an_image_through_its_projector_on_vulkan() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
+        return;
+    }
+    let (Some(model), Some(projector)) = (
+        std::env::var_os("ARES_TEST_QWEN4_35B").map(PathBuf::from),
+        std::env::var_os("ARES_TEST_QWEN4_35B_MMPROJ").map(PathBuf::from),
+    ) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_35B and ARES_TEST_QWEN4_35B_MMPROJ");
+        return;
+    };
+    let mut placements = vec![common::test_device().to_string()];
+    if let Ok(devices) = std::env::var("ARES_TEST_DEVICES")
+        && devices.contains(',')
+    {
+        placements.push(devices);
+    }
+    for (offset, devices) in placements.into_iter().enumerate() {
+        eprintln!("RES image on Vulkan devices {devices}");
+        let on = ["--backend", "vulkan", "--devices", &devices];
+        reads_an_image(&model, &projector, &on, port(11 + offset as u16));
+    }
 }
 
 /// AtomicChat's uncensored edit of the 35B (`ARES_TEST_QWEN4_35B_UNCENSORED`, revision cad1f6be,

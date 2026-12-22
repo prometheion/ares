@@ -1196,6 +1196,7 @@ mod tests {
                 ares_gguf::Gguf::open(std::path::Path::new(&mmproj)).unwrap(),
                 limits,
                 crate::qwen3vl::Home::Ram,
+                crate::qwen3vl::Layout::of::<ares_gpu::Cuda>(),
             )
             .unwrap(),
         );

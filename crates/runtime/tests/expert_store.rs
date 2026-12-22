@@ -595,7 +595,11 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     // when it is worth less than the coldest; nothing is said while the cache is worth nothing.
     let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
     let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
-    let (len, stride) = (plan.ram_bytes() as u64, plan.ram_slot_bytes(0));
+    // A slot counts the bytes of the region it takes. Where the stride is no multiple of a
+    // page (a scratch file on tmpfs is read through the page cache, in no blocks), a piece of
+    // two slots takes a whole page: a reach in strides was met by one piece, and the flat
+    // layer kept six slots.
+    let (len, room) = (plan.ram_bytes() as u64, plan.ram_slot_room(0));
     let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
     assert_eq!(store.ram_reach(1e-30), None, "no heat yet");
     for layer in 0..LAYERS {
@@ -604,11 +608,11 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     assert_eq!(store.ram_reach(0.0), None);
     assert_eq!(store.ram_reach(1e-30), Some(len), "every slot is worth more");
     let all_cut = store.ram_reach(1.0).unwrap();
-    assert_eq!(len - all_cut, 6 * stride, "down to the floors of 2 a layer: {ram:?}");
+    assert_eq!(len - all_cut, 6 * room, "down to the floors of 2 a layer: {ram:?}");
     // A RAM slot of the flat layer spares a step its expert's picks (2 of 16 a step) times a
-    // read from the drive (the store's guess of 3 ms until one was timed), per byte of the
-    // slot; layers 0 and 1 are at their floors.
-    let flat = 2.0 / 16.0 * 3e-3 / stride as f64;
+    // read from the drive (the store's guess of 3 ms until one was timed), per byte the slot
+    // takes; layers 0 and 1 are at their floors.
+    let flat = 2.0 / 16.0 * 3e-3 / room as f64;
     assert_eq!(store.ram_reach(flat * 0.9), Some(len));
     assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
 
@@ -3489,6 +3493,30 @@ fn a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set() {
     assert!(shares[0].1 > 0.99 && shares[1].1 == 0.0, "{shares:?}");
     drop(idle);
     drop(b);
+}
+
+/// The part of the hot set that VRAM does not hold is counted in RAM by the bytes of the
+/// region a slot takes, as the worth the store tells the pool is: the tier gives pieces up
+/// rounded to whole pages, and a floor counted in strides fell short of the slots it was to
+/// keep where the stride is no multiple of a page (a scratch file read through the page
+/// cache, or blocks of 512 bytes).
+#[test]
+fn the_hot_set_in_ram_counts_a_slot_by_the_bytes_of_the_region_it_takes() {
+    use ares_runtime::expert_store::{ExpertPool, Place};
+    let pool = ExpertPool::new();
+    // RAM in pieces of 2 slots: a piece is a page or more, more than two strides.
+    let mut rig = rig_in_pieces(4, 12, Some((2, 3 * 12 / 2)), |c| c.rebalance_every = 0);
+    let room = rig.store.ram_slot_room(0);
+    // Every layer picks nine experts as often, three a step: its hot set is five of them, one
+    // more than its 4 slots in VRAM hold.
+    let triples: [&[u32]; 3] = [&[0, 1, 2], &[3, 4, 5], &[6, 7, 8]];
+    for step in 0..63 {
+        let picks = triples[step % 3];
+        rig.step(&[picks, picks, picks]);
+    }
+    let a = pool.join("spilled", rig.store.slot_classes(&[3]));
+    rig.store.join_pool(a.clone(), vec![3]);
+    assert_eq!(a.floor(Place::Ram), LAYERS as u64 * room);
 }
 
 /// An expert beyond the range the store checks (a float weight beyond f16) keeps its copy in

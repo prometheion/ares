@@ -19,13 +19,13 @@
 
 use std::sync::Arc;
 
-use ares_cuda::{Device, Kernels, Stream};
 use ares_gguf::Gguf;
+use ares_gpu::{DeviceBuffer as _, Gpu, Stream as _};
 use ares_runtime::{ImageInput, ModelError, TowerJob};
 use sha2::{Digest, Sha256};
 
 use crate::qwen3vl::config::Config;
-use crate::qwen3vl::device::{DeviceTower, Home, MatrixTypes, Plan, Scratch, ScratchPlan};
+use crate::qwen3vl::device::{DeviceTower, Home, Layout, MatrixTypes, Plan, Scratch, ScratchPlan};
 use crate::qwen3vl::error::{Error, Result};
 use crate::qwen3vl::image::{Limits, normalize, patch_rows, resize_bicubic, target_size};
 use crate::qwen3vl::weights::Weights;
@@ -36,6 +36,9 @@ pub struct Projector {
     config: Config,
     limits: Limits,
     home: Home,
+    /// The backend whose kernels run the tower, which the layout of the weights and the scratch
+    /// follows ([`Layout`]).
+    layout: Layout,
     plan: Plan,
     /// The file's identity, which every image's name covers.
     identity: Vec<u8>,
@@ -47,6 +50,7 @@ impl std::fmt::Debug for Projector {
             .field("path", &self.gguf.path(0))
             .field("limits", &self.limits)
             .field("home", &self.home)
+            .field("backend", &self.layout.backend)
             .finish_non_exhaustive()
     }
 }
@@ -54,9 +58,9 @@ impl std::fmt::Debug for Projector {
 impl Projector {
     /// Opens a projector: its configuration and weights are read strictly
     /// (see [`Config::from_gguf`]), and the layout of its weights on a device
-    /// is planned. `limits` bounds the rows of one image; `home` is where the
-    /// weights stay between images.
-    pub fn open(gguf: Gguf, limits: Limits, home: Home) -> Result<Self> {
+    /// is planned for the backend of `layout` ([`Layout::of`]). `limits` bounds
+    /// the rows of one image; `home` is where the weights stay between images.
+    pub fn open(gguf: Gguf, limits: Limits, home: Home, layout: Layout) -> Result<Self> {
         let config = Config::from_gguf(&gguf)?;
         if limits.min_rows == 0 || limits.min_rows > limits.max_rows {
             return Err(Error::Image {
@@ -70,13 +74,13 @@ impl Projector {
         }
         let plan = {
             let weights = Weights::load(&gguf, &config)?;
-            Plan::new(&config, &MatrixTypes::of(&weights))?
+            Plan::new(&config, &MatrixTypes::of(&weights), &layout)?
         };
         let mut identity = b"qwen3vl projector\0".to_vec();
         for part in 0..gguf.n_parts() {
             crate::files::identity(gguf.path(part as u16), &mut identity);
         }
-        Ok(Self { gguf, config, limits, home, plan, identity })
+        Ok(Self { gguf, config, limits, home, layout, plan, identity })
     }
 
     pub fn config(&self) -> &Config {
@@ -91,6 +95,11 @@ impl Projector {
         self.home
     }
 
+    /// The backend it was planned for ([`Gpu::NAME`]).
+    pub fn backend(&self) -> &'static str {
+        self.layout.backend
+    }
+
     /// The width of a row it gives, which must be the language model's.
     pub fn n_out(&self) -> u32 {
         self.config.n_out as u32
@@ -103,7 +112,7 @@ impl Projector {
 
     /// The scratch of an image of the most rows, on the device.
     pub fn scratch_plan(&self) -> ScratchPlan {
-        ScratchPlan::new(&self.config, &self.plan, self.limits.max_rows as u32)
+        ScratchPlan::new(&self.config, &self.plan, &self.layout, self.limits.max_rows as u32)
     }
 
     /// The VRAM the tower holds on its device: its weights (all of them, or
@@ -163,10 +172,12 @@ impl Projector {
         })
     }
 
-    /// The tower on `device`, with the scratch of the largest image.
-    pub fn load(&self, device: &Device, kernels: &Kernels) -> Result<TowerAt> {
+    /// The tower on `device`, with the scratch of the largest image. `B` must be
+    /// the backend the projector was planned for.
+    pub fn load<B: Gpu>(&self, device: &B::Device, kernels: &B::Kernels) -> Result<TowerAt<B>> {
         let weights = Weights::load(&self.gguf, &self.config)?;
-        let tower = DeviceTower::load(device, kernels, &self.config, &weights, self.home)?;
+        let tower =
+            DeviceTower::load(device, kernels, &self.config, &weights, self.home, self.layout)?;
         let scratch = tower.scratch(self.limits.max_rows as u32)?;
         Ok(TowerAt { tower, scratch, units: self.units() })
     }
@@ -175,13 +186,13 @@ impl Projector {
 /// The tower of a projector on the device part that runs it, with its
 /// scratch: what a part does with the jobs of the image tower.
 #[derive(Debug)]
-pub struct TowerAt {
-    tower: DeviceTower,
-    scratch: Scratch,
+pub struct TowerAt<B: Gpu> {
+    tower: DeviceTower<B>,
+    scratch: Scratch<B>,
     units: u32,
 }
 
-impl TowerAt {
+impl<B: Gpu> TowerAt<B> {
     /// The VRAM it holds: its weights or their slots, and the scratch.
     pub fn vram_bytes(&self) -> u64 {
         self.tower.vram_bytes() + self.scratch.bytes()
@@ -192,12 +203,17 @@ impl TowerAt {
         self.tower.pinned_bytes()
     }
 
+    /// What the tower's attention runs on, for the load log of the device.
+    pub fn attention_note(&self) -> String {
+        self.tower.attention_note()
+    }
+
     /// Runs a job of the conductor on `stream` and waits for it: the units it
     /// names, after the image's patch rows went into the scratch when it is the
     /// first of its pass, and the rows read back when it is the last.
     pub fn run(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         job: &mut TowerJob,
     ) -> std::result::Result<(), ModelError> {
         let failed = |e: Error| ModelError::Invalid(e.to_string());

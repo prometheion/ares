@@ -566,6 +566,79 @@ where CUDA's is one item of 48 vectors on the tensor cores). A wide-window kerne
 matrices is not built. Table:
 [vulkan-kernels.md, "Attention against CUDA"](../experiments/vulkan-kernels.md#attention-against-cuda-2026-11-12).
 
+### Tower kernels
+
+The image tower ([images.md](images.md)) runs on Vulkan through the same code as on CUDA: the pass
+in `ares-model` is generic over `ares-gpu`'s `Gpu`, and `ares-gpu`'s trait `TowerKernels` has
+`ares_cuda::TowerKernels` and `ares_vulkan::TowerKernels` as its two implementations. The products
+are the weight kernels' f16 path (`Kernels::matmul` on `PrefillPath::F16`), so what is new is
+the rest of the pass (`shaders/tower_*`), held to the CUDA kernels' semantics and, for most of
+them, their bits.
+
+- **Row kernels**: layer norm with a bias and the tanh GELU after a bias, each writing the f16
+  activations of the next product in this backend's dense form (rows, then the per-row factors);
+  the residual add with the product's bias; the placing of the columns of a matrix computed in
+  parts; the patches' bias and the resized position table. These keep CUDA's operation order, so
+  the tests hold the residual, the placing and the positions to the host's `f32` bit for bit, and
+  the f16 rows to the tile kernels' form byte for byte. A row of the norm is read from global
+  memory by one workgroup (a 4608-value row does not fit the 16 KiB of shared memory every device
+  has).
+- **The rotation** needs the sine and cosine of angles up to a few hundred radians. GLSL defines
+  them only on a small range, and drivers differ within it, so `shaders/trig.glsl` takes them from
+  an integer phase: the angle's 24-bit significand times 1/2pi as an 88-bit product, kept in
+  turns as a fraction of 2^64, then the Taylor series of the remainder in fixed point that the
+  rope table uses (`layer_rope_table.comp` shares the file and is bit for bit what it was). The
+  test compares 100 000 angles in [0, 2048) with the host's correctly rounded `f32` values: all
+  within one step, almost all exact.
+- **The attention** (every patch over every patch, 72-value heads padded to 80, up to 16384
+  patches) has two kernels with CUDA's numeric form: sums and the online softmax in `f32`, the
+  probabilities rounded to f16 for the second product and summed as rounded.
+  `tower_attention_cm.glsl` runs on cooperative matrices (4 subgroups of 32 hold 64 queries,
+  keys and values staged 32 at a time in 25 KiB of shared memory); `tower_attention_tile.glsl`
+  runs on any device with f16 values (one query to an invocation, 16 keys staged as `f32` and the
+  probabilities' read-back, 11 KiB in all, which a test holds to the 16 KiB every device has).
+  The probabilities are rounded to f16 as CUDA's kernel does and summed as rounded, by
+  storing them as f16 (shared memory; packed pairs on tiles) and summing and multiplying what is
+  read back: `float(float16_t(x))` in registers is the identity on NVIDIA's compiler, which folds
+  the pair away (the pack and unpack of `packHalf2x16` too, on the tiles' kernel), so a first
+  version of both kernels did not round on the RTX cards, and the rounding on the bits (a copy
+  of `f2h`) cost the attention 46 % of its time. The test
+  `the_attention_rounds_the_probabilities_to_f16` (probabilities placed a fifth to two fifths
+  from an f16 value, in the normal and in the subnormal range, 7e-5 to 4e-4 from unrounded or
+  cut ones) holds both kernels to it.
+  The matrices are the attention's kernel where three things are so: the device has cooperative
+  matrices of f16 that the load trusts (`Kernels::f16_matrices`: the shapes are there and, on a
+  driver and architecture not known to compute them right, the prefill's check against the
+  host passed), the subgroup is 32 wide and the shared memory suffices (25 856 bytes, which a
+  test holds to the compiled shader's workgroup variables); and the load ran both kernels on a
+  made-up problem of 16 heads over 2001 patches and found the matrices within 5e-3 of the
+  tiles (relative root of the summed squares) and faster on it (best of three launches each).
+  The attention is a product of f16 values with no weights, not the dequantised Q4_K product
+  that decides the prefill kernels' family, so the family does not decide it: a device whose
+  prefill runs on tiles by a close probe still runs this attention on its matrices where they
+  are faster. The log of each load names what was found, on the device that runs the tower:
+  `device 0: the image tower: the attention runs on cooperative matrices (measured at load on
+  2001 patches of 16 heads: 1.36 ms on matrices, 2.61 ms on tiles, 1.6e-5 apart)` (an RTX
+  4070), or `on tiles in shared memory (<why>)` with the reason (no trusted matrices, a
+  subgroup other than 32, too little shared memory, a result too far from the tiles', or
+  matrices that are not faster, with both times). The check is eight launches of 1 to 4
+  ms (a first of each kernel, which makes its pipeline, and three timed) and the pipelines the
+  tower needs anyway.
+- **Padding.** The weight kernels of this backend take inputs in steps of 64 values, CUDA's in
+  steps of 32 (`Kernels::matmul_input_multiple`): `ffn_down` has 4304 inputs, so its rows are
+  padded to 4352 here and 4320 there, and the plan of the tower's VRAM works the sizes out
+  per backend (`Layout`).
+- **Streams.** One queue per device: the tower's copy stream and its compute stream are recording
+  contexts, which the events order (a wait on an event not yet recorded returns at once, so the
+  pass records the upload of a unit before the launches that read it, as on CUDA). The weights'
+  upload from page-locked RAM therefore goes through the queue in order with the compute, and
+  none of it is hidden behind the pass (0 to 5 % measured, where CUDA's copy engine hides 71 to
+  95 % on the RTX 4070): the RAM home adds the whole upload to an image on Vulkan (36 ms on the
+  RTX 4070, 270 ms on the RTX 3060), and `--mmproj-weights vram` does not.
+
+Checked against the exact reference and the CUDA tower of the same card, and measured against
+it: [experiments/vulkan-image-tower.md](../experiments/vulkan-image-tower.md).
+
 ### Sampler
 
 `SamplerKernels`, `shaders/sample_*.comp`, `lp_*.comp`, `draft_*.comp`: every step, record and
@@ -627,7 +700,7 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
 | CUDA graphs | a part launches kernel by kernel |
 | Two products in one launch (`matvec_two`) | separate launches (they overlap without a barrier) |
 | The tensor split (mesh slots and pushed sums) | the dense model takes one device; a mixture splits by layers; `--split tensor` refused by name |
-| The image tower, the DFlash drafter | refused by name (`--drafters dflash`) |
+| The DFlash drafter | refused by name (`--drafters dflash`) |
 | The chunked delta rule of prompts | the row walk |
 | Many-row expert kernels, experts read in RAM | see below |
 

@@ -146,8 +146,11 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   (`crates/model/tests/common/gpu.rs`), so they run with the default threads. The other crates'
   GPU tests need `--test-threads=1`.
 - **`ares-model` on Vulkan.** With `ARES_TEST_VULKAN=1` the `qwen35` device tests
-  (`qwen35_device`, `qwen35_device_runtime`) run on one Vulkan device. Splits and CUDA graphs are
-  CUDA's only.
+  (`qwen35_device`, `qwen35_device_runtime`) run on one Vulkan device, and the image tower's
+  tests (`qwen3vl_device`, with `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN4_35B_MMPROJ` and
+  `ARES_TEST_QWEN3VL_FLASH`, the projectors of the 27B, the 35B and Flash-Next) run the
+  tower on every Vulkan device against the exact reference and, with `ARES_TEST_CUDA=1` too,
+  against the CUDA tower of the same card. Splits and CUDA graphs are CUDA's only.
 - **One standard for both backends.** The crate `ares-testing` (`crates/testing`, never
   published) holds what the crates' tests share: a generator with a fixed sequence, weight
   blocks of every type, the CPU emulation of a weight product with its allowed deviations
@@ -176,13 +179,13 @@ variable, the same in every crate:
 | `ARES_TEST_FLASH_NEXT_MTP` | Flash-Next's MTP block (`mtp-q2_0.gguf`) |
 | `ARES_TEST_FLASH_NEXT_MTP_SOURCE` | Flash-Next's MTP block in many bits (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), which a host test writes smaller |
 | `ARES_TEST_QWEN4_35B` | Qwen4-35B-A3B, the first part of its split file (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; for the tokenizer's tests any file with its vocabulary) |
-| `ARES_TEST_QWEN4_35B_MMPROJ` | Qwen4-35B-A3B's image projector (`mmproj-F16.gguf`), for `real_qwen4` |
+| `ARES_TEST_QWEN4_35B_MMPROJ` | Qwen4-35B-A3B's image projector (`mmproj-F16.gguf`), for `real_qwen4` (on CUDA and, with `ARES_TEST_VULKAN=1`, on Vulkan) and the tower's tests |
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
 | `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense` |
 | `ARES_TEST_QWEN4_T2_BYTES` | T2 with a byte-level vocabulary (`q4synth OUT dense-35b q4_k 1 bytes`), which `real_qwen4_dense` serves |
-| `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN3VL_FLASH` | the image projectors of the 27B and of Flash-Next |
+| `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN3VL_FLASH` | the image projectors of the 27B and of Flash-Next (the 27B's also for `real_images`, which reads an image with `ARES_TEST_QWEN38_27B_IQ2` on CUDA and on Vulkan) |
 | `ARES_TEST_GGUF` | any model file whose tensors the kernel tests of `ares-cuda` and `ares-vulkan` check |
 
 <details>
@@ -198,7 +201,7 @@ variable, the same in every crate:
 | `ARES_TEST_DFLASH_SGLANG` | the directory `tools/dflash-sglang-ref.py` wrote from the 35B drafter's safetensors (SGLang's computation, for the BF16 file) |
 | `ARES_TEST_QWEN3VL_REF` | llama.cpp's reference dumps of the image tower (`pixels/<pattern>-<side>.f32`) |
 | `ARES_TEST_QWEN3VL_PILLOW` | own images as bytes (`manifest.txt`, `<name>.src.rgb`), resized and normalised here |
-| `ARES_TEST_QWEN3VL_ROWS` | where the reference's rows of every image case are kept, computed when missing |
+| `ARES_TEST_QWEN3VL_ROWS` | where the reference's rows of every image case are kept, computed when missing; the Vulkan image tests keep the CUDA tower's rows of their own images there too (`<case>.cuda.f32`, written by a run with CUDA, read by a run without) |
 | `ARES_TEST_LLAMA_TOKENIZE` | a working `llama-tokenize`, which one tokenizer test asks |
 
 </details>
@@ -229,7 +232,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4EXP_LAYERS` | the layers `qwen4exp_gpu`'s neighbouring-list test runs | `8` |
 | `ARES_TEST_QWEN4EXP_DRAFT_TOKENS` | fewer tokens for `qwen4exp_real`'s draft test | `99` |
 | `ARES_TEST_QWEN3VL_DEVICES` | the devices of the image tower's tests | all |
-| `ARES_TEST_QWEN3VL_MAX_ROWS` | the largest image to run, in rows | `1024` |
+| `ARES_TEST_QWEN3VL_MAX_ROWS` | the largest image to run, in rows (4096 adds the Vulkan tests' 2048 x 2048 image) | `1024` |
 | `ARES_TEST_QWEN3VL_SIDE` | the largest side the CPU tower test runs | `512` |
 | `ARES_TEST_QWEN3VL_THREADS` | threads of the image reference | all |
 | `ARES_TEST_QWEN3VL_PEAKS`, `ARES_TEST_QWEN3VL_STAGES` | set: print every block's largest values, every stage's sum beside llama.cpp's | off |

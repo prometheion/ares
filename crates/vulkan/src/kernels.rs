@@ -325,6 +325,16 @@ impl Kernels {
         self.0.prefill.as_ref().map(Prefill::family)
     }
 
+    /// Whether the device has cooperative matrices of f16 into f32 that the load trusts: their
+    /// shapes are there and, on a device whose driver and architecture are not known to compute
+    /// them right, the load's check against the host passed. It is true whichever family serves
+    /// the f16 prefill paths ([`Kernels::prefill_family`] picks that by the speed of a probe
+    /// product), so a kernel of another shape that wants matrices (the tower's attention) asks
+    /// this, and measures its own speed.
+    pub fn f16_matrices(&self) -> bool {
+        self.0.prefill.as_ref().is_some_and(Prefill::f16_matrices)
+    }
+
     fn grid_limit(&self) -> u32 {
         self.0.device.physical().max_work_group_count[0]
     }

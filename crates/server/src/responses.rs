@@ -220,46 +220,138 @@ async fn read(
 /// results), so that no result is left without its call. The system messages
 /// before the conversation and the last turn stay. A conversation that does
 /// not fit with its last turn alone is not cut and gets the error it gets
-/// without truncation. The number of turns to drop is found by halving: the
-/// prompt is counted a few times (a rendering and a tokenization each).
+/// without truncation. The number of turns to drop is found by a
+/// [`DropSearch`]: the whole prompt is counted once, and what is kept a few
+/// times more (a rendering and a tokenization each).
 async fn truncate(parsed: &mut Parsed, lease: &Lease) -> Result<(), ApiError> {
     let id = parsed.request.model.clone();
     let Some(card) = lease.engine().models().into_iter().find(|card| card.id == id) else {
         return Ok(());
     };
     let fits = |tokens: u32| tokens < card.context_length;
-    let count = |dropped: usize, parsed: &Parsed| {
-        let mut request = parsed.request.clone();
-        if let Prompt::Chat { messages, .. } = &mut request.prompt {
-            drop_turns(messages, dropped);
-        }
-        generate::count_prompt(lease, request)
-    };
     let turns = match &parsed.request.prompt {
         Prompt::Chat { messages, .. } => starts(messages).len(),
         Prompt::Text(_) => return Ok(()),
     };
-    if turns < 2 || fits(count(0, parsed).await?) {
+    if turns < 2 {
         return Ok(());
     }
-    // The fewest turns to drop that fit, between 1 and all but the last.
-    let (mut low, mut high) = (1, turns - 1);
-    if !fits(count(high, parsed).await?) {
+    let whole = generate::count_prompt(lease, parsed.request.clone()).await?;
+    if fits(whole) {
         return Ok(());
     }
-    while low < high {
-        let middle = (low + high) / 2;
-        if fits(count(middle, parsed).await?) {
-            high = middle;
-        } else {
-            low = middle + 1;
+    // The turns that would fit if every turn took as many tokens as the others: where the
+    // search starts. A conversation just past the context is settled in a few counts.
+    let guess = turns as u64 * u64::from(card.context_length) / u64::from(whole.max(1));
+    let guess = usize::try_from(guess).unwrap_or(turns);
+    let (mut search, mut trying) = DropSearch::start(turns, guess);
+    let dropped = loop {
+        let kept = kept_turns(&parsed.request.prompt, trying);
+        let fits = fits(generate::count_of(lease, id.clone(), kept).await?);
+        match search.tried(fits) {
+            Next::Try(dropped) => trying = dropped,
+            Next::Done(Some(dropped)) => break dropped,
+            Next::Done(None) => return Ok(()),
         }
-    }
-    tracing::info!(id = %parsed.request.id, dropped = low, of = turns, "truncation dropped turns");
+    };
+    tracing::info!(id = %parsed.request.id, dropped, of = turns, "truncation dropped turns");
     if let Prompt::Chat { messages, .. } = &mut parsed.request.prompt {
-        drop_turns(messages, low);
+        drop_turns(messages, dropped);
     }
     Ok(())
+}
+
+/// The search for the fewest of a conversation's turns to drop for the rest to
+/// fit, between 1 and all but the last; the conversation as a whole is known
+/// not to fit. The fewer turns a try drops, the more its count reads.
+///
+/// It starts where the whole prompt's count says the answer should be: the
+/// turns that would fit if every turn were of a size. From there it steps
+/// toward the answer, twice as far each time, until a try goes the other way,
+/// then halves between the two. A conversation just past the context is
+/// settled in a few counts, and a long one of which little fits starts near
+/// its end, so its counts read little more than what fits (#399). With no
+/// guess (one turn kept), it is a search from the end: the last turn alone,
+/// then twice as many turns kept each time.
+#[derive(Debug)]
+struct DropSearch {
+    turns: usize,
+    /// The turns the try drops.
+    trying: usize,
+    /// The fewest dropped that is known to fit (`turns`: none is known to).
+    fit: usize,
+    /// The most dropped that is known not to fit (0: the whole conversation).
+    over: usize,
+    /// While every try has gone the same way: whether they fit (none yet at
+    /// the start), and how far the next try steps.
+    gallop: Option<(Option<bool>, usize)>,
+}
+
+/// What a [`DropSearch`] wants next.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// A count of the conversation without this many turns.
+    Try(usize),
+    /// The fewest turns to drop, or `None` when the last turn alone does not fit.
+    Done(Option<usize>),
+}
+
+impl DropSearch {
+    /// The search over `turns` turns (at least 2) that starts by keeping `kept` of them, and
+    /// the turns its first try drops.
+    fn start(turns: usize, kept: usize) -> (Self, usize) {
+        let first = turns - kept.clamp(1, turns - 1);
+        (Self { turns, trying: first, fit: turns, over: 0, gallop: Some((None, 1)) }, first)
+    }
+
+    /// Takes whether the try fits, and says what comes next.
+    fn tried(&mut self, fits: bool) -> Next {
+        if fits {
+            self.fit = self.trying;
+        } else {
+            self.over = self.trying;
+        }
+        if let Some((way, step)) = self.gallop {
+            let next = match fits {
+                // Fewer turns dropped, while that may still fit.
+                true => self.trying.checked_sub(step).filter(|&next| next > self.over),
+                // More turns dropped, up to the last turn alone.
+                false => Some((self.trying + step).min(self.turns - 1))
+                    .filter(|&next| next > self.trying),
+            };
+            match next {
+                Some(next) if way.is_none_or(|way| way == fits) => {
+                    self.gallop = Some((Some(fits), step * 2));
+                    self.trying = next;
+                    return Next::Try(next);
+                }
+                _ => self.gallop = None,
+            }
+        }
+        if self.over + 1 < self.fit {
+            self.trying = self.over + (self.fit - self.over) / 2;
+            return Next::Try(self.trying);
+        }
+        // `fit` is still `turns` when the last turn alone does not fit.
+        Next::Done((self.fit < self.turns).then_some(self.fit))
+    }
+}
+
+/// The prompt of a conversation without its first `dropped` turns (as
+/// [`drop_turns`] leaves it), with copies of only the messages it keeps.
+fn kept_turns(prompt: &Prompt, dropped: usize) -> Prompt {
+    let Prompt::Chat { messages, tools, variables, continue_final } = prompt else {
+        return prompt.clone();
+    };
+    let starts = starts(messages);
+    let first = messages.iter().take_while(|m| m.role == ares_api::Role::System).count();
+    let from = if dropped == 0 || dropped >= starts.len() { first } else { starts[dropped] };
+    Prompt::Chat {
+        messages: messages[..first].iter().chain(&messages[from..]).cloned().collect(),
+        tools: tools.clone(),
+        variables: variables.clone(),
+        continue_final: *continue_final,
+    }
 }
 
 /// Where the turns of a conversation begin: at every message of the user.

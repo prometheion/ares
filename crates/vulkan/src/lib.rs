@@ -19,6 +19,9 @@
 //!   of the matrix, where the device's cooperative matrices allow it
 //!   ([`Kernels::layout_for`]). A device without cooperative matrices keeps the
 //!   file's layout.
+//! - [`TowerKernels`] holds what the image tower of a vision projector computes besides its
+//!   products: norms and GELU as f16 activations, the residual, the position table, the rotation
+//!   of query and key, and the attention over the patches of an image.
 //! - [`LayerKernels`] holds what a model computes between its products (embedding
 //!   gather, norms, convolution window, the gated delta rule, the fused norm and
 //!   SwiGLU, the rotary table), driven by the same step record as CUDA's.
@@ -119,6 +122,7 @@ mod sampler;
 mod stream;
 mod testing;
 mod timeline;
+mod tower;
 mod transfer;
 mod weights;
 
@@ -182,3 +186,4 @@ pub use stream::{
 };
 pub use testing::test_devices;
 pub use timeline::{Handoff, HostGate, SharedTimeline};
+pub use tower::{AttentionCheck, AttentionKind, HeadShape, PositionGrid, TowerKernels};

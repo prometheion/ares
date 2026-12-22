@@ -303,7 +303,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Some(peers) = peers {
             open::connect(&mut part, &self.placement, c, index, &peers)?;
         }
-        let report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
+        let mut report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
+        report.tower_attention = tower.as_ref().map(TowerAt::attention_note);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
         self.note_lora_part(&part)?;
         // The checkpoints of this device: what the model said it keeps of a
@@ -368,17 +369,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
 
     /// The image tower, on the part that runs it, before the part and its
     /// expert slots take what is left of the device.
-    fn open_tower(&self, cx: &mut DeviceContext<'_, B>) -> Result<Option<TowerAt>, ModelError> {
+    fn open_tower(&self, cx: &mut DeviceContext<'_, B>) -> Result<Option<TowerAt<B>>, ModelError> {
         match &self.text.projector {
             Some((projector, device)) if *device == cx.index => {
                 cx.ledger.reserve("image tower", projector.vram_bytes())?;
-                let (Some(device), Some(kernels)) =
-                    (B::cuda_device(cx.device), B::cuda_kernels(cx.kernels))
-                else {
-                    return Err(invalid("the image tower runs on CUDA only"));
-                };
                 let tower = projector
-                    .load(device, kernels)
+                    .load::<B>(cx.device, cx.kernels)
                     .map_err(|e| invalid(format!("the image tower: {e}")))?;
                 Ok(Some(tower))
             }

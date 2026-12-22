@@ -8,8 +8,9 @@
 //! here too (`docs/dev/architecture/pipelines.md`, step 11, and "Qwen4 dense", step Q2): the
 //! experts ([`ExpertKernels`], [`ExpertRowKernels`]), the stream mixer ([`MixerKernels`]), the
 //! exchange of two devices on every layer ([`ExchangeKernels`]), the indexer
-//! ([`IndexerKernels`]) and the n-gram block ([`NgramKernels`]). What a backend does not have
-//! it refuses by name at the call or at `load`.
+//! ([`IndexerKernels`]), the n-gram block ([`NgramKernels`]) and the image tower of a vision
+//! projector ([`TowerKernels`]). What a backend does not have it refuses by name at the call or
+//! at `load`.
 //!
 //! The plain data of the calls (addresses, shapes, formats, the step record) are
 //! `ares-cuda`'s types; the Vulkan side converts them into its twins, which hold the same
@@ -31,6 +32,7 @@ mod mesh;
 mod mixer;
 mod ngram;
 mod sampler;
+mod tower;
 mod vulkan;
 
 pub use arena::Arena;
@@ -46,6 +48,7 @@ pub use mesh::{Lane, Mesh};
 pub use mixer::{ExchangeKernels, MixerKernels};
 pub use ngram::NgramKernels;
 pub use sampler::{SamplePlan, SamplerKernels};
+pub use tower::TowerKernels;
 
 pub use cuda::Cuda;
 pub use vulkan::{NoDflash, NoExpertRows, Vulkan};
@@ -74,6 +77,7 @@ pub use ares_cuda::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
     SELECT_MAX_PICKS, SelectionRule,
 };
+pub use ares_cuda::{HeadShape, PositionGrid};
 /// Plain data of a step and its route between devices, which both backends read (the step
 /// record is uploaded as bytes; the route is the rule of `ares_cuda::Route::between`).
 pub use ares_cuda::{MAX_BATCH, Route, Segment, StepRecord, WeightRange};
@@ -211,19 +215,16 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     type DflashKernels: DflashKernels<Self>;
     type IndexerKernels: IndexerKernels<Self>;
     type NgramKernels: NgramKernels<Self>;
+    type TowerKernels: TowerKernels<Self>;
     type ExpertKernels: ExpertKernels<Self>;
     type ExpertRowKernels: ExpertRowKernels<Self>;
     type MixerKernels: MixerKernels<Self>;
     type ExchangeKernels: ExchangeKernels<Self>;
 
-    /// What exists on CUDA only and has no twin on this backend yet (CUDA graphs, the image
-    /// tower): the CUDA stream a stream of this backend is, or `None` on another backend. The
-    /// code that runs such a part asks here and refuses, or does without, by name.
+    /// What exists on CUDA only and has no twin on this backend yet (CUDA graphs): the CUDA
+    /// stream a stream of this backend is, or `None` on another backend. The code that runs such
+    /// a part asks here and refuses, or does without, by name.
     fn cuda_stream(stream: &Self::Stream) -> Option<&ares_cuda::Stream>;
-    /// As [`Gpu::cuda_stream`], for a device.
-    fn cuda_device(device: &Self::Device) -> Option<&ares_cuda::Device>;
-    /// As [`Gpu::cuda_stream`], for the weight kernels.
-    fn cuda_kernels(kernels: &Self::Kernels) -> Option<&ares_cuda::Kernels>;
 }
 
 /// The backend a device is a device of. A function that takes a device, a stream or a buffer

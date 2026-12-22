@@ -252,8 +252,10 @@ pass a device's largest buffer is refused by that buffer, also beside other mode
 - Every kernel family a pipeline calls has a trait there, with `ares-cuda`'s names. On Vulkan,
   what is not built is an error that names it (#42, #214).
 - What a backend cannot do is a capability the pipeline asks for, not a type test.
-  `Gpu::cuda_stream` and its kin serve that today for CUDA graphs and the image tower; they are
-  to become `StepRecording` (CUDA graphs; reused command buffers on Vulkan) and `Tower`.
+  `Gpu::cuda_stream` serves that today for CUDA graphs; it is to become `StepRecording` (CUDA
+  graphs; reused command buffers on Vulkan). The image tower is written once over the backend
+  (`TowerKernels`, `Kernels::matmul_input_multiple`, #450); the one thing the backends differ in
+  there, the padding of `ffn_down`, is the tower plan's `Layout`.
 - The plain data both backends share (shapes, formats, the step record) is to move out of
   `ares-cuda` into a crate without a backend (#42), so the Vulkan side stops converting twins.
 

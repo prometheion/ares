@@ -1,0 +1,46 @@
+#version 450
+#include "tower_common.glsl"
+
+// The tanh GELU of `y + bias` written as f16 activations (CUDA's `ares_tower_gelu_f16`): rows
+// of `n` values in, rows of `n_pad` values out, the values from `n` on zero (a product whose
+// inputs are not a multiple of the kernels' step reads its matrix padded with zero columns to
+// `n_pad`, a multiple of 4). One workgroup per row; the values are computed twice, the second
+// time to be written.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t y;
+    uint64_t bias;
+    uint64_t out_;
+    uint n;
+    uint n_pad;
+    uint n_rows;
+} pc;
+
+float activated(uint64_t src, uint i) {
+    return i < pc.n ? tower_gelu(ldf(src + 4 * uint64_t(i)) + ldf(pc.bias + 4 * uint64_t(i))) : 0.0;
+}
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint row = uint(g);
+    const uint64_t src = pc.y + 4 * uint64_t(row) * pc.n;
+    float peak = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < pc.n; i += 256) {
+        peak = max(peak, abs(activated(src, i)));
+    }
+    peak = tower_block_max(peak);
+    float down, up;
+    f16_act_scale(peak, down, up);
+    for (uint c = gl_LocalInvocationID.x; c < pc.n_pad / 4; c += 256) {
+        const vec4 v = vec4(activated(src, 4 * c), activated(src, 4 * c + 1),
+                            activated(src, 4 * c + 2), activated(src, 4 * c + 3));
+        f16_act_store(pc.out_, uint64_t(row) * pc.n_pad + 4 * c, v, down);
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        FloatRef(f16_act_factor(pc.out_, pc.n_pad, pc.n_rows, row)).v[0] = up;
+    }
+}
