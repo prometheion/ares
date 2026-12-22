@@ -199,6 +199,21 @@ impl DrafterBytes {
     }
 }
 
+/// What the drafter's load measured on its device for the matrices in the device layout, for
+/// the load log: the kernels of a type the model had not measured, and the launches of the
+/// few-row products of the drafter's shapes (a shape the model measured keeps its plan).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutLoad {
+    /// Matrices of the drafter in the device layout, and the distinct shapes (type, rows,
+    /// columns) among them.
+    pub matrices: usize,
+    pub shapes: usize,
+    /// The tables of the types the drafter measured itself.
+    pub tables: Vec<LayoutSummary>,
+    /// How long the tables and the shapes' launches took.
+    pub took: std::time::Duration,
+}
+
 /// How the drafter is sized on its device.
 #[derive(Clone, Copy, Debug)]
 pub struct DrafterSetup {
@@ -390,6 +405,8 @@ pub struct Drafter<B: Gpu = Cuda> {
     tree_host: B::PinnedBuffer,
     /// Whether the drafter fills best-first trees for its passes.
     trees: bool,
+    /// What the load measured for the device layout.
+    layouts: LayoutLoad,
     drafted: u32,
     clock: [B::Event; 2],
     clock_pending: bool,
@@ -574,23 +591,28 @@ impl<B: Gpu> Drafter<B> {
         // Which kernel of the device layout serves the rows above 16, and how the few-row kernels
         // launch for each shape, as measured on this device (the model's own load measured the
         // types and shapes it uses, which are kept): the products take them from `kernels`.
+        let begun = std::time::Instant::now();
         let mut shapes: Vec<(GgmlType, u32, u32)> = Vec::new();
+        let mut matrices = 0;
         for m in dw.matrices().into_iter().filter(|m| m.layout == WeightLayout::Device) {
+            matrices += 1;
             if !shapes.contains(&(m.ty, m.n_out, m.n_in)) {
                 shapes.push((m.ty, m.n_out, m.n_in));
             }
         }
-        let mut measured: Vec<GgmlType> = Vec::new();
+        let mut seen: Vec<GgmlType> = Vec::new();
+        let mut tables: Vec<LayoutSummary> = Vec::new();
         for &(ty, n_out, n_in) in &shapes {
-            if !measured.contains(&ty) {
-                measured.push(ty);
+            if !seen.contains(&ty) {
+                seen.push(ty);
                 let table: LayoutSummary = kernels.layout_table(ty)?.into();
                 if !table.measured {
-                    kernels.measure_layout(ty)?;
+                    tables.push(kernels.measure_layout(ty)?.into());
                 }
             }
             kernels.tune_layout_over(ty, n_out, n_in, &arena)?;
         }
+        let layouts = LayoutLoad { matrices, shapes: shapes.len(), tables, took: begun.elapsed() };
         let ring = B::DeviceBuffer::new(device, ring_bytes)?;
         let scratch_buf = B::DeviceBuffer::new(device, s.len)?;
         // Records: the inject's rows, an accepted tree path's rows, then the
@@ -638,6 +660,7 @@ impl<B: Gpu> Drafter<B> {
             probs_host: B::PinnedBuffer::new(device, drafted * 4)?,
             tree_host: B::PinnedBuffer::new(device, drafted * 16)?,
             trees: setup.trees,
+            layouts,
             drafted: 0,
             clock: [B::Event::timed(device)?, B::Event::timed(device)?],
             clock_pending: false,
@@ -648,6 +671,11 @@ impl<B: Gpu> Drafter<B> {
 
     pub fn config(&self) -> &Config {
         &self.c
+    }
+
+    /// What the load measured for the matrices in the device layout.
+    pub fn layouts(&self) -> &LayoutLoad {
+        &self.layouts
     }
 
     /// What the drafter takes on its device.

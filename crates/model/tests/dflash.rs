@@ -530,13 +530,7 @@ fn layer_zero(
         rope(&mut k[r * kv..(r + 1) * kv], hd, position + r as u32, c.rope_base);
     }
     let (scratch, ..) = drafter.lattice();
-    // The device layout's weights are f16 with their scale and minimum rounded to f16 first
-    // (`S * code + C`): a product is 1e-3 from the one the reference makes, twice what the
-    // 8-bit products of the file's layout were, and the softmax carries it into the attention.
-    let slack =
-        if ares_cuda::Kernels::has_device_layout(lw.q.ty(), c.n_embd as u32) { 2.5 } else { 1.0 };
     let report = |name: &str, want: &[f32], most: f32| {
-        let most = most * slack;
         let at = drafter.pass_buffer(name).unwrap();
         let got = read_f32(scratch, at, want.len());
         let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
@@ -584,7 +578,13 @@ fn layer_zero(
             }
         }
     }
-    report("o", &o, 2e-3);
+    // The device layout's weights are f16 with their scale and minimum rounded to f16 first
+    // (`S * code + C`), which the reference does not do: q, k and v measure 0.0006 to 0.00095
+    // against it and keep their bounds above. The softmax carries that error into the
+    // attention, which measures up to 0.0033 (the 35B drafter) against the 0.002 the file's
+    // layout kept: only `o` takes the room.
+    let device_layout = ares_cuda::Kernels::has_device_layout(lw.q.ty(), c.n_embd as u32);
+    report("o", &o, if device_layout { 4e-3 } else { 2e-3 });
     let attn = mul(&lw.out, &o);
     let a = conv(c, &attn, &dynamic, &base, 1);
     let ffn_in: Vec<f32> = a.iter().zip(&x).map(|(a, x)| a + x).collect();

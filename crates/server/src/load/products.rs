@@ -10,6 +10,7 @@ use ares_cuda::{
     ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
 };
 use ares_gpu::{LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels};
+use ares_model::dflash::LayoutLoad;
 
 use super::join;
 
@@ -198,6 +199,27 @@ fn rows_taking(other: [bool; 4]) -> String {
     if rows.is_empty() { "none".to_owned() } else { rows.join(", ") }
 }
 
+/// The log's line of what the DFlash drafter's load measured for its matrices in the device
+/// layout on one device, without its number: the types whose kernels it measured itself (the
+/// model's own are kept) and the shapes whose few-row launches it looked up or measured.
+pub(crate) fn dflash_layouts_line(load: &LayoutLoad) -> String {
+    let tables = if load.tables.is_empty() {
+        "no kernel table of its own (the model's measured every type it has)".to_owned()
+    } else {
+        format!(
+            "kernels of the device layout above a decode step's rows: {}",
+            join(load.tables.iter().map(table_text), ", ")
+        )
+    };
+    format!(
+        "DFlash drafter: {} matrices in the device layout, {} shapes whose few-row launches were \
+         measured or kept from the model's; {tables}; {:.0} ms",
+        load.matrices,
+        load.shapes,
+        load.took.as_secs_f64() * 1000.0
+    )
+}
+
 /// The log's line of the experts' decode kernels of one device, without its number: per shape
 /// of its layers with two kernels to choose from, which one each number of rows takes and the
 /// probe's times (microseconds a layer at 1, 2, 4 and 8 rows); `None` when no shape has two.
@@ -371,6 +393,42 @@ mod tests {
         assert_eq!(
             products_line(true, false, Some(int8_only), &[], &[]),
             "the tile kernels in shared memory sum f16 products in f32"
+        );
+    }
+
+    /// The drafter's load line says which types it measured and which shapes it planned.
+    #[test]
+    fn the_drafters_layouts_are_told_in_a_line() {
+        use ares_gpu::{LayoutBucket, LayoutKernelSummary};
+        let kernel =
+            |name, probe_ms| LayoutKernelSummary { name, f32_accumulation: true, probe_ms };
+        let table = LayoutSummary {
+            ty: GgmlType::Q6_K,
+            measured: true,
+            rows: vec![LayoutBucket {
+                up_to_rows: u32::MAX,
+                fast: kernel("tile", 0.5),
+                exact: kernel("tile", 0.5),
+            }],
+        };
+        let measured = LayoutLoad {
+            matrices: 40,
+            shapes: 7,
+            tables: vec![table],
+            took: std::time::Duration::from_millis(63),
+        };
+        assert_eq!(
+            dflash_layouts_line(&measured),
+            "DFlash drafter: 40 matrices in the device layout, 7 shapes whose few-row launches \
+             were measured or kept from the model's; kernels of the device layout above a decode \
+             step's rows: q6_K tile above (f32 sums, 0.500 ms); 63 ms"
+        );
+        let kept = LayoutLoad { tables: Vec::new(), ..measured };
+        assert_eq!(
+            dflash_layouts_line(&kept),
+            "DFlash drafter: 40 matrices in the device layout, 7 shapes whose few-row launches \
+             were measured or kept from the model's; no kernel table of its own (the model's \
+             measured every type it has); 63 ms"
         );
     }
 

@@ -1202,6 +1202,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         &self.w.layouts
     }
 
+    /// What the DFlash drafter's load measured for the device layout, on the device that
+    /// holds the drafter.
+    pub fn dflash_layouts(&self) -> Option<crate::dflash::LayoutLoad> {
+        self.dflash.get().map(|d| d.layouts().clone())
+    }
+
     /// Whether the fused reads of the stream mixers take one launch or two on this device, per
     /// shape, as measured when the part was built (empty for one stream).
     pub fn mixer_read_choices(&self) -> Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)> {
