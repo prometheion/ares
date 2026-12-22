@@ -458,7 +458,10 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
   caught in the server's own (#378): in the reader it ends that process alone. The reader may take
   8 GiB of address space (`RLIMIT_AS`) and 60 seconds; a reader that dies, overflows its stack,
   runs out of memory or is stopped refuses the PDF with the request's 400, and the server logs
-  what the reader said on its standard error. Starting the reader takes some tens of
+  what the reader said on its standard error. A reader that dies leaves no core dump: it sets its
+  core size to 0 and makes itself not dumpable (`PR_SET_DUMPABLE`), so the kernel hands its crash
+  to no core handler and `coredumpctl list` shows no crash of `ares` for a bad PDF (with the core
+  size alone, systemd-coredump still logs one each time). Starting the reader takes some tens of
   milliseconds beside the parse (35 ms for `ares --version` of a debug build).
 - A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page content and font
   streams decompress to at most 16 MiB together (measuring and extracting a page included). All

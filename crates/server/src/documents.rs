@@ -236,13 +236,10 @@ pub fn read_pdfs_with(program: PathBuf) {
 /// variable, and on standard output `ok <text bytes> <decompressed bytes>` and
 /// the text, or `no` and the reason, on the line after. It takes at most
 /// 8 GiB of address space (`READER_ADDRESS_SPACE`). A panic or an abort of the
-/// parser ends this process and nothing else.
+/// parser ends this process and nothing else, and leaves no core dump.
 pub fn serve_reader(budget: &str) -> ExitCode {
-    let limit = libc::rlimit { rlim_cur: READER_ADDRESS_SPACE, rlim_max: READER_ADDRESS_SPACE };
-    // SAFETY: a call with a valid pointer to a limit of this process.
-    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-        let error = std::io::Error::last_os_error();
-        eprintln!("the reader's address space cannot be bounded: {error}");
+    if let Err(error) = bound_reader() {
+        eprintln!("the reader cannot be bounded: {error}");
         return ExitCode::from(2);
     }
     let used = budget.split_once(' ').and_then(|(text, decompressed)| {
@@ -266,6 +263,33 @@ pub fn serve_reader(budget: &str) -> ExitCode {
         return ExitCode::from(2);
     }
     ExitCode::SUCCESS
+}
+
+/// Bounds the reader's own process before it meets the PDF: at most
+/// [`READER_ADDRESS_SPACE`] of address space, and no core dump when the parser
+/// fails. The release build aborts on a panic, so every PDF that breaks the
+/// parser ends the reader with a signal that dumps core; a client that sends
+/// such files again and again would have the machine's core handler
+/// (systemd-coredump) store a core of a process named `ares` each time, and
+/// list it beside real crashes of the server. A core size of 0 keeps the core
+/// from being written; a process that may not be dumped is not handed to the
+/// core handler at all (with the size alone, systemd-coredump still logs
+/// every crash).
+fn bound_reader() -> std::io::Result<()> {
+    let check = |done: libc::c_int| {
+        if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    let memory = libc::rlimit { rlim_cur: READER_ADDRESS_SPACE, rlim_max: READER_ADDRESS_SPACE };
+    let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // The arguments of `prctl` are read as unsigned longs.
+    let no: libc::c_ulong = 0;
+    // SAFETY: calls with valid pointers to limits of this process, and a `prctl`
+    // that takes no pointer.
+    unsafe {
+        check(libc::setrlimit(libc::RLIMIT_CORE, &core))?;
+        check(libc::prctl(libc::PR_SET_DUMPABLE, no, no, no, no))?;
+        check(libc::setrlimit(libc::RLIMIT_AS, &memory))
+    }
 }
 
 /// The text of the pages of a PDF ([`pdf_text_here`]), read in a process of
