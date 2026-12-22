@@ -263,6 +263,19 @@ The 27B (IQ2_XXS, no drafters, 15,765 tokens of prompt) says the same. With the 
 221.9 MiB of step scratch and decodes at their 9.3 tokens a second. With the driver's count ten loads
 in a row reserved 231.4 KiB and 225.8 MiB and decoded at 40.5 to 41.6 tokens a second.
 
+Main 1f7ab7e0 (A) against the branch (B), the same model on the RTX 4070 in one exclusive hold, load
+3.2 at the start and 1.0 to 1.4 after it, 256 tokens an answer, greedy, in tokens a second:
+
+| run | attention plans | English | code | tool use | English at 16K | tool use at 16K | load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 218.3 KiB | 46.3 | 48.0 | 38.3 | 9.3 | 8.9 | 11.9 s (cold file) |
+| B1 | 231.4 KiB | 47.4 | 49.0 | 48.5 | 42.8 | 42.8 | 4.1 s |
+| A2 | 231.4 KiB | 47.2 | 48.4 | 47.8 | 42.4 | 42.2 | 4.4 s |
+| B2 | 231.4 KiB | 47.0 | 48.4 | 48.2 | 42.4 | 42.3 | 4.1 s |
+
+A1 is a load that measured one multiprocessor. A2 is main with the right count: the branch decodes
+as it does, with the same texts on all five tasks.
+
 The text still varies from load to load, though no longer by the plan: nine of the ten wrote one
 text and the tenth another, which is also what the slow loads wrote. The conductor sizes the pieces
 of a prompt by measured times, so they differ between loads (the log's progress lines show it), and

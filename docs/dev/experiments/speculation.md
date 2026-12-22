@@ -608,5 +608,9 @@ about 25 minutes. Each of the three loads is measured by `acceptance::speed` (fo
 thousand tokens and the answers, at most 90 s of them), as on CUDA, where the 35B's three loads took
 307 s in all ([two-cards.md](two-cards.md)); on Vulkan every miss is uploaded or computed on the
 CPU, so a mixture whose experts come from the drive pays far more for it. The verdict is kept, and
-`--draft-device` skips the measurement. (Since then the measurement ends within five minutes, see
-[the architecture](../architecture/speculation.md#on-a-device-of-its-own).)
+`--draft-device` skips the measurement. Since then the
+measurement ends within five minutes ([the
+architecture](../architecture/speculation.md#on-a-device-of-its-own)): the same first load with `--ram
+10G` was up after 223 s (2026-12-22 23:58, `gpu.sh shared`, load 13 to 38), 77 s of them the Q2 write,
+110 s the drafter's own measurement and 32 s the one of its device, which was given up since the
+least that tells would have taken about 170 s where it may take 60; the next load was up in 32.5 s.
