@@ -134,22 +134,28 @@ pub fn flush() {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Taken {
+        shut: bool,
+        bytes: Vec<u8>,
+    }
+
     /// A destination that takes nothing while it is shut.
     #[derive(Clone, Default)]
-    struct Pipe(Arc<(Mutex<(bool, Vec<u8>)>, Condvar)>);
+    struct Pipe(Arc<(Mutex<Taken>, Condvar)>);
 
     impl Pipe {
         fn shut(&self, shut: bool) {
-            self.0.0.lock().unwrap().0 = shut;
+            self.0.0.lock().unwrap().shut = shut;
             self.0.1.notify_all();
         }
     }
 
     impl Write for Pipe {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let (inner, changed) = &*self.0;
-            let mut inner = changed.wait_while(inner.lock().unwrap(), |inner| inner.0).unwrap();
-            inner.1.extend_from_slice(bytes);
+            let (taken, changed) = &*self.0;
+            let mut taken = changed.wait_while(taken.lock().unwrap(), |taken| taken.shut).unwrap();
+            taken.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
@@ -175,7 +181,7 @@ mod tests {
         // It goes on: everything that was queued comes, in order.
         pipe.shut(false);
         assert!(queue.0.flush(Duration::from_secs(60)));
-        let written = String::from_utf8(pipe.0.0.lock().unwrap().1.clone()).unwrap();
+        let written = String::from_utf8(pipe.0.0.lock().unwrap().bytes.clone()).unwrap();
         let expected: String = (0..100).map(|i| format!("line {i}\n")).collect();
         assert_eq!(written, expected);
         assert_eq!(queue.0.waiting().lost, 0);
