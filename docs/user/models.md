@@ -165,7 +165,7 @@ part. Two runs of the same request without drafts may part there too.
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
 | `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | [when it drafts](#when-the-mtp-block-drafts) |
-| `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split, not on Vulkan (dense model and mixture alike) |
+| `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the model's MTP block, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the model's MTP block, from a file of its own | `shared-` and self-contained variants alike (details below) |
 | the 27B's own MTP file (`MTP/mtp-Qwen3.8-27B-*.gguf`, architecture `qwen35`) | the model's MTP block, from a file of its own | its embedding and head are left; the model's are used |

@@ -100,6 +100,7 @@
 
 mod attention;
 mod device;
+mod dflash;
 #[cfg(test)]
 mod division;
 mod error;
@@ -135,6 +136,10 @@ pub use attention::{
 pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress, Wait,
     device_count, devices,
+};
+pub use dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,
+    DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
 };
 pub use error::{Error, HeapState, Result};
 pub use expert_rows::{ExpertRowKernels, ROWS_TILES, RowsItem, RowsPlan, RowsPlanLayout};

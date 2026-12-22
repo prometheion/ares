@@ -7,7 +7,7 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | --- | --- | --- |
 | N-gram drafter (`ngram`) | continues the longest earlier occurrence of the current text, in this request or another: one suffix automaton over a corpus all sequences share (`NgramCorpus`, `NgramDrafter`; after TensorRT-LLM, SGLang and vLLM's suffix decoding), with a confidence per proposed token and a bound on memory. llama.cpp's map and cache variants are not built | built; takes part next to a model drafter, never alone |
 | MTP (`mtp`) | the model's own draft block: one more layer of its own kind | built for every model on one driver (`blocks/mtp.rs`) in every placement, from the model file or a file of the block. The chain and its picks stay on the device. A chain has up to the window's rows less one links (7 on the 27B, 3 on the mixtures by default) |
-| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
+| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures on CUDA and Vulkan, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The kernels are `crates/cuda/kernels/dflash.cu` and `crates/vulkan/shaders/dflash_*.comp`. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
 | Draft trees | several branches verified in one window, one row per node | built for every drafter (#21): the choice ranks tree offers by path chance, one row per node (`Offer::parents` in `crates/sched/src/window.rs`); DFlash grows a best-first lattice tree on the device (`ares_dflash_tree`; the CPU `dflash::grow_tree` is the reference it is checked against), the MTP block builds a tree from its links' candidate picks (`dflash::mtp_tree`, `blocks/mtp.rs`), and the n-gram drafter branches over suffix-automaton transitions best first by its acceptance table (`sched/src/ngram.rs`). Each tree is one record segment: row 0 is the newest token and rows 1.. are the selected nodes best first, with a per-row parent table and a depth-first traversal step word (`conductor::tree`). Shared blocks verify all nodes in one pass (attention ranges along ancestors, recurrent branch states saved in a device scratch slot, DFS traversal, n-gram and indexer ancestor reads); the accepted path commits its K/V rows at canonical cells and its recurrent/ngram/indexer inputs, MTP follow and DFlash taps by the path's source rows (`Commit::path`). Both the tree and the chain of the same pass compete as offers, in the same path-chance currency; the drafted nodes' first MoE layers' experts are read ahead from the store's online token route memory. Muse Glimmer verifies chains only (`DenseArchitecture::DRAFT_TREES`, false): the rows of a tree would read their sliding window over the cells of other rows, and a ring of a sliding layer has no commit for the cells of an accepted path, so its drafters offer chains and its plan keeps no tree memory |
@@ -519,8 +519,9 @@ row's sequence.
 at load) are uploaded with the pass's records. The layers run on the decode kernels (8 rows a
 sequence) with 8-bit activations like the model's own decode products; the head is the model's. The
 best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`
-(one block per sequence for the selector, which decodes the table rows it needs). The drafts go into
-the step record's token array and the step's list at the window's place.
+and `shaders/dflash_*.comp` (one block per sequence for the selector, which decodes the table
+rows it needs). The drafts go into the step record's token array and the step's list at the
+window's place.
 
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights as the kept
 file stores them; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
@@ -631,13 +632,16 @@ page-locked host memory between them otherwise.
   own books, started from its room when the drafter opens: two pieces of the lane, the copy of
   the draft head, the drafter's weights, ring and scratch. A drafter that does not fit is
   refused with what holds the device.
-- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a CUDA device of the machine
-  unused and `--draft-device` is not given, the first load with these options measures the model
-  with the drafter beside the head, on the unused device with the most room, and beside the head
-  again (`acceptance::speed`, as for the MTP block's verdict), and keeps the verdict beside the
-  drafter's files for the setup. The drafter goes there where it is surely faster than both
-  measurements beside the head; the later loads read the verdict. `--draft-device head` keeps it
-  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
+- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a device of the load's backend
+  unused (on Vulkan a discrete one) and `--draft-device` is not given, the first load with these
+  options measures the model with the drafter beside the head, on the unused device with the most
+  room, and beside the head again (`acceptance::speed`, as for the MTP block's verdict), and
+  keeps the verdict beside the drafter's files for the setup. The drafter goes there where it is
+  surely faster than both measurements beside the head; the later loads read the verdict. A
+  device of a GPU the model is on is not unused: Vulkan lists one card once for each driver that
+  runs it (RADV and AMDVLK), under two numbers with the same `deviceUUID` and PCI address, and
+  `with_draft_device` refuses it by its UUID as it refuses the model's own number.
+  `--draft-device head` keeps it beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
   drafter there that fails (the device lost room to another program since the verdict) is loaded
   with it beside the head, and only a load that fails there too goes without drafters and without
   the option; a DFlash drafter the plan leaves out (a fetch that failed, a kept `none`) takes

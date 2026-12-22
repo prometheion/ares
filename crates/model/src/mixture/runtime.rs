@@ -155,6 +155,9 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     away_report: Mutex<Option<AwayReport>>,
     /// The ordinals of the model's devices, in the order of its parts.
     ordinals: Vec<u32>,
+    /// The UUIDs of the GPUs those devices are (`MixtureGpu::identity`), in the same order: on
+    /// Vulkan one GPU may be listed twice, once for each of two drivers.
+    uuids: Vec<[u8; 16]>,
     /// The usage profile of the experts, for a model that keeps one.
     usage: Usage<B>,
     /// Set by the model's owner when it does not want the model any more:
@@ -227,6 +230,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             devices.iter().map(|d| ares_gpu::device_of(d).clone()).collect();
         let devices = devices.as_slice();
         let ordinals: Vec<u32> = devices.iter().map(|d| d.ordinal()).collect();
+        let uuids: Vec<[u8; 16]> = devices.iter().map(|d| B::identity(d).1).collect();
         let choice = |why: &str| Err(OpenError::Choice(why.to_owned()));
         if opts.part.pool_pages == 0 {
             return choice("the pools of K/V and keys need a number of pages");
@@ -343,6 +347,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             draft_device: None,
             away_report: Mutex::new(None),
             ordinals,
+            uuids,
             usage: Usage::default(),
             stop: Arc::default(),
             log: None,
@@ -503,9 +508,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
-        if !B::DFLASH {
-            return choice("the DFlash drafter's kernels are not built on this backend".into());
-        }
         if self.opts.part.window_rows < 2 {
             return choice("the DFlash drafter needs windows of at least two rows".into());
         }
@@ -605,10 +607,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if self.dflash.is_none() {
             return choice("--draft-device without a model drafter does nothing".into());
         }
-        if let Some(index) = self.ordinals.iter().position(|d| *d == device.ordinal()) {
+        let (_, uuid) = B::identity(&device);
+        if let Some(index) = part_on(&self.ordinals, &self.uuids, device.ordinal(), uuid) {
             return choice(format!(
-                "--draft-device {}: the model is on that device (part {index}); the drafter \
-                 goes to a device the model does not use",
+                "--draft-device {}: the model is on that device or its GPU (part {index}); the \
+                 drafter goes to a device the model does not use",
                 device.ordinal()
             ));
         }
@@ -1249,8 +1252,33 @@ fn places_for_every_expert(
     })
 }
 
+/// The part of a model on the devices `ordinals` (the GPUs `uuids`, in the order of its parts)
+/// that is on the device `ordinal`, or on its GPU `uuid` through another driver; `None` where the
+/// device is one the model does not use. A UUID of zeros, which some drivers give, says nothing.
+fn part_on(ordinals: &[u32], uuids: &[[u8; 16]], ordinal: u32, uuid: [u8; 16]) -> Option<usize> {
+    let known = uuid != [0; 16];
+    ordinals.iter().zip(uuids).position(|(o, u)| *o == ordinal || (known && *u == uuid))
+}
+
 #[cfg(test)]
 mod tests {
+    /// The drafter's own device is refused where the model has a part on it, by its number or,
+    /// on Vulkan, by its GPU: one card listed once for each of two drivers (RADV and AMDVLK)
+    /// is one GPU under two numbers.
+    #[test]
+    fn a_device_of_the_models_gpu_is_not_a_device_of_its_own() {
+        let (a, b, c) = ([1; 16], [2; 16], [3; 16]);
+        assert_eq!(super::part_on(&[0, 2], &[a, b], 2, b), Some(1));
+        assert_eq!(
+            super::part_on(&[0, 2], &[a, b], 1, a),
+            Some(0),
+            "the first's GPU, another number"
+        );
+        assert_eq!(super::part_on(&[0, 2], &[a, b], 1, c), None);
+        assert_eq!(super::part_on(&[0], &[[0; 16]], 1, [0; 16]), None, "zeros say nothing");
+        assert_eq!(super::part_on(&[0], &[[0; 16]], 0, [0; 16]), Some(0));
+    }
+
     /// Two devices that share every layer hold their own experts of it, each in a store layer
     /// of its own: an expert one of them holds is not outside, though the other's store layer
     /// lacks it (the gauge counted 9900 of 10 240 experts outside on two cards, #248).

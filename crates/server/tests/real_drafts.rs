@@ -7,7 +7,9 @@
 //! quantization of the 27B that fits one card, such as
 //! `Qwen3.8-27B-UD-IQ2_XXS-with-draft-block.gguf`, and for the tests on both
 //! cards `ARES_TEST_QWEN38_27B`, the Q4_K_S file; `ARES_TEST_DFLASH_27B` is the
-//! 27B's DFlash2 file. The test of a model without an MTP block uses the
+//! 27B's DFlash2 file, and the DFlash test on Vulkan (`ARES_TEST_VULKAN=1`) takes
+//! `ARES_TEST_QWEN38_27B_IQ2`, the 27B in IQ2_XXS without its MTP block. The
+//! test of a model without an MTP block uses the
 //! synthetic `qwen35` model. `ARES_TEST_PORT` is the port the
 //! servers listen on, one after the other (default 18960).
 //!
@@ -18,8 +20,9 @@
 //! ```
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use common::process::{Client, ENGLISH, GERMAN, serve};
+use common::process::{Client, ENGLISH, GERMAN, serve, serve_model};
 use common::socket::streamed_text;
 use common::{ModelPath, content_model_file, model_file};
 use serde_json::{Value, json};
@@ -35,6 +38,12 @@ fn model() -> Option<ModelPath> {
 fn port() -> u16 {
     common::process::port(18951, 9)
 }
+
+/// How long anything of a server with the DFlash drafter may take: its first load writes the
+/// drafters in their bits (the MTP block in Q4 and Q2, the DFlash drafter in Q2: 47 s for the
+/// 27B's) and measures them in loads of their own (about 20 s each), more than a minute
+/// without a line of the log.
+const FIRST_LOAD: Duration = Duration::from_secs(300);
 
 fn draft_model() -> Option<PathBuf> {
     model_file("ARES_TEST_DRAFT_MODEL", "a model file with an MTP block")
@@ -182,12 +191,14 @@ fn with_the_dflash_drafter_the_reply_with_drafts_is_the_reply_without() {
             "0,1",
             "--split",
             "tensor",
+            "--context",
+            "8192",
             "--parallel",
             "1",
             "--drafters",
             drafters.as_str(),
         ];
-        let server = serve(&model, port(), &flags);
+        let server = serve_model(&model, port(), &flags, FIRST_LOAD);
         for (how, extra) in [("the most probable token", &greedy), ("sampled", &sampled)] {
             for (question, parted) in replies_with_and_without_drafts(&server, extra) {
                 assert_eq!(parted, None, "--drafters {drafters}, {how}, {question}: they part");
@@ -197,6 +208,52 @@ fn with_the_dflash_drafter_the_reply_with_drafts_is_the_reply_without() {
         assert!(drafted.unwrap_or(0) > 0, "--drafters {drafters}: drafts were verified");
         server.stop();
     }
+}
+
+/// The DFlash drafter on one Vulkan device (`ARES_TEST_QWEN38_27B_IQ2`, the 27B in IQ2_XXS, and
+/// `ARES_TEST_DFLASH_27B`, its DFlash2 file): the reply with drafts is the reply without them,
+/// token for token, greedy and sampled, and the drafter's drafts are verified.
+#[test]
+fn with_the_dflash_drafter_the_reply_with_drafts_is_the_reply_without_on_vulkan() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests on Vulkan");
+        return;
+    }
+    let Some(model) = std::env::var_os("ARES_TEST_QWEN38_27B_IQ2").map(PathBuf::from) else {
+        eprintln!(
+            "skipped: set ARES_TEST_QWEN38_27B_IQ2 to the 27B IQ2_XXS file that fits one card"
+        );
+        return;
+    };
+    let Some(dflash) = std::env::var_os("ARES_TEST_DFLASH_27B") else {
+        eprintln!("skipped: set ARES_TEST_DFLASH_27B to the 27B's DFlash2 file");
+        return;
+    };
+    let dflash = dflash.to_string_lossy().into_owned();
+    let greedy = json!({"max_tokens": 300, "temperature": 0});
+    let sampled =
+        json!({"max_tokens": 300, "temperature": 0.8, "top_k": 20, "top_p": 0.95, "seed": 4711});
+    let flags = [
+        "--backend",
+        "vulkan",
+        "--devices",
+        "Vulkan0",
+        "--context",
+        "8192",
+        "--parallel",
+        "1",
+        "--drafters",
+        dflash.as_str(),
+    ];
+    let server = serve_model(&model, port(), &flags, FIRST_LOAD);
+    for (how, extra) in [("the most probable token", &greedy), ("sampled", &sampled)] {
+        for (question, parted) in replies_with_and_without_drafts(&server, extra) {
+            assert_eq!(parted, None, "Vulkan, {how}, {question}: they part");
+        }
+    }
+    let (_, _, drafted) = reply_tokens(&server, ENGLISH, true);
+    assert!(drafted.unwrap_or(0) > 0, "Vulkan: drafts were verified");
+    server.stop();
 }
 
 /// A server started with no drafters does not speculate, whatever the text

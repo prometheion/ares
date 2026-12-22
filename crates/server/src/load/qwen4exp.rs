@@ -211,13 +211,6 @@ impl Pipeline for MixtureLoad<'_> {
         debug_assert_eq!(held.len(), devices.len());
         let (draft, draft_held) = if draft { (devices.pop(), held.pop()) } else { (None, None) };
         let parallel = asked.parallel;
-        if !<D::Gpu as MixtureGpu>::DFLASH && asked.dflash.is_some() {
-            return Err(refuse(format!(
-                "--drafters dflash: a mixture's DFlash drafter is not built on {} yet; load it \
-                 with --drafters mtp or none",
-                <D::Gpu as ares_gpu::Gpu>::NAME
-            )));
-        }
         // How the devices share every layer is measured at load, and the state of
         // a sequence is laid out by it: the prompt cache on SSD keeps state that
         // another load reads only with the same split. With `--cache` the split

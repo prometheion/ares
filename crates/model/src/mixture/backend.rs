@@ -44,9 +44,6 @@ pub trait MixtureGpu: SlotMemory {
     /// ([`MixtureGpu::route_between`]).
     const EXCHANGE: bool;
 
-    /// Whether a DFlash drafter runs on devices of this backend (the MTP block runs on both).
-    const DFLASH: bool;
-
     /// Why one of `devices` cannot run the many-row expert kernels (`ExpertRowKernels`) a step of
     /// more than `MAX_BATCH` rows takes, if one cannot: every step then takes at most that many
     /// rows, and a prompt goes through the decode kernels a step at a time.
@@ -142,7 +139,6 @@ impl MixtureGpu for Cuda {
     const READS_IN_RAM: bool = true;
     const PAGEABLE_COPIES: bool = true;
     const EXCHANGE: bool = true;
-    const DFLASH: bool = true;
 
     fn open_cuda(
         model: &Qwen4Exp<Self>,
@@ -241,8 +237,6 @@ impl MixtureGpu for Vulkan {
     const PAGEABLE_COPIES: bool = false;
     // The exchange's kernels and a route into a peer's memory are not built on Vulkan (#42).
     const EXCHANGE: bool = false;
-    // DFlash's kernels are CUDA's.
-    const DFLASH: bool = false;
 
     fn open_cuda(
         _model: &Qwen4Exp<Self>,
