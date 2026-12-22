@@ -285,14 +285,19 @@ pub type CudaSlots = Slots<Cuda>;
 /// a slot whose old content is still on its way down waits for that copy,
 /// on the device.
 ///
-/// Those two are streams for copies ([`ares_gpu::Stream::for_copies`]): on Vulkan, on the device's
+/// The first is a stream for copies ([`ares_gpu::Stream::for_copies`]): on Vulkan, on the device's
 /// copy queue where the load found that overlap pays there (#439), so that an upload runs beside
-/// the kernels of the step. A stream of the copy queue is ordered against the model's streams by
-/// events alone, as CUDA's are, and the store already orders them so: the kernels of a layer wait
+/// the kernels of the step. The stream of copies down stays a stream as the model's are, on the
+/// compute queue: it also moves experts inside the device (`adopt`, the scratch's moves), which a
+/// copy queue does several times slower than the compute queue (3.5 to 6.6 times on the local
+/// cards, `docs/dev/experiments/vulkan-transfer-queue.md`), and the load times uploads only. A
+/// stream of the copy queue is ordered against the model's streams by events alone, as CUDA's are,
+/// and the store already orders them so: the kernels of a layer wait
 /// for its uploads, entries and replies ([`Slots::hand_over`]) and for the removals of the step
 /// before ([`Slots::fence`]), and a slot is reused only after the host has seen, through an event
-/// ([`SlotDevice::mark`], the route record's copy), that no kernel can read it. The claims and
-/// sums of the replies are a few kilobytes a step waits for and stay on the model's queue.
+/// ([`SlotDevice::mark`], the route record's copy), that no kernel can read it. An upload into a
+/// slot waits for the event of the copy or move out of it, across the queues. The claims and sums
+/// of the replies are a few kilobytes a step waits for and stay on the model's queue.
 #[derive(Debug)]
 pub struct Slots<B: SlotMemory = Cuda> {
     stream: B::Stream,
@@ -437,7 +442,7 @@ impl<B: SlotMemory> Slots<B> {
         }
         stream.synchronize()?;
         Self {
-            down: B::Stream::for_copies(device)?,
+            down: B::Stream::new(device)?,
             going_down: HashMap::new(),
             stream,
             pools: buffers,
@@ -565,10 +570,15 @@ impl<B: SlotMemory> Slots<B> {
         self.tables.ptr().offset(4 * layer as u64 * u64::from(self.n_experts))
     }
 
-    /// Whether the uploads and the copies down run on the device's copy queue
-    /// ([`ares_gpu::Stream::for_copies`]).
-    pub fn copies_on_the_copy_queue(&self) -> bool {
-        self.stream.on_copy_queue() && self.down.on_copy_queue()
+    /// Whether the uploads run on the device's copy queue ([`ares_gpu::Stream::for_copies`]).
+    pub fn uploads_on_the_copy_queue(&self) -> bool {
+        self.stream.on_copy_queue()
+    }
+
+    /// Whether the copies down and the moves inside the device run on the copy queue: never,
+    /// a copy queue does the moves several times slower than the compute queue.
+    pub fn copies_down_on_the_copy_queue(&self) -> bool {
+        self.down.on_copy_queue()
     }
 
     /// Makes work enqueued on `stream` after this call wait until the device
