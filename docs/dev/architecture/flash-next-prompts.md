@@ -79,8 +79,9 @@ newest token of every generating sequence riding along), runs every layer at tha
   evicted and no table entry is written, so the uploads start with the record, next to the first
   round, and every read of the layer is submitted at once. Whenever the device has finished a round
   and half of the transit slots hold arrived experts (or all that are left, or nothing more is on
-  its way), those are the next round's table; its outputs `red.add` into the same rows. A finished
-  round frees its transit slots.
+  its way), those are the next round's table; its outputs `red.add` into the same rows' sums, in
+  fixed point, and the CPU's sums too (`add_cpu_sums`); when the layer is done its rows' sums go
+  into their outputs once (`Part::fold_experts`). A finished round frees its transit slots.
 - *What a prompt used takes slots by its heat, on the device.* When a round that read an expert from
   transit has ended (`transit_release`), an expert that finds a free VRAM slot of its layer, or is
   hotter than the member that would leave (by the swap margin, `SwapRule`, when that member must be
@@ -224,8 +225,8 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
   (`ares_sched::Limits::shared_rows`): a model that reads layer by layer refuses a step of two
   sequences (`tests/cache/prefix.rs` `long_prompts_that_come_together_are_read_one_at_a_time`).
 - *Exact?* A wide step's rows use the same kernels as own-scratch steps; what differs is the step's
-  shape (the attention plans' pieces, and the order in which experts add into a row with `red.add`,
-  which differs from run to run already). `a_prompt_read_alone_runs_on_vram_the_expert_slots_lend`
+  shape (the attention plans' pieces; the experts' sums are fixed point, the same bits in any order
+  of their adds). `a_prompt_read_alone_runs_on_vram_the_expert_slots_lend`
   (`tests/qwen4exp_runtime.rs`) checks the answer against the CPU reference in every placement. A
   loan leaves few experts in VRAM, so the CPU computes more of a lent step's misses from int8 rows,
   and a near tie upstream can go either way: about 1 run in 200 turned the first token after one
@@ -257,8 +258,9 @@ every other request waiting for seconds.
   buffers, `PASS_RING`); then the layer's routed experts run once for every row (`Misses` over all rows, rounds
   over the chunks below); then the next layer. Each micro-batch's K/V and recurrent state of a layer
   are written before the next micro-batch's of that layer and after its own of the layer before, so
-  every row sees what a step of all rows would. Only the `red.add` order of the experts' outputs and
-  the attention plan's pieces differ, as between any two step widths.
+  every row sees what a step of all rows would. Only the attention plan's pieces differ, as between
+  any two step widths; the experts' outputs add in fixed point (the chunk's `sum` buffer), so their
+  order does not matter.
 - *Overlap by layers.* On a split by layers the pass's chunks can be **groups** of one chunk each
   (`PassGroup`): a device runs its layers for a group, writes the group's last layer into its
   residuals, sends them to the next device and goes on with the next group while the next device

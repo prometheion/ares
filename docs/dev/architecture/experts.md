@@ -271,8 +271,9 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
 - *The text is unchanged.* `qwen4exp_run --fingerprint` (the logits of a 600-token prompt, 24
   generated tokens and draft windows, bit for bit; split pinned, every miss uploaded) gives the
   same fingerprint with and without the predictions and reads ahead, at `--ram-gib 8` and 4
-  ([`flash-next.md`](../experiments/flash-next.md)). Wide steps admit no bit-for-bit comparison:
-  their experts add with `red.add` in schedule order, so two runs differ already.
+  ([`flash-next.md`](../experiments/flash-next.md)). Wide steps add their experts in fixed point,
+  the same bits in any order ([Kernels](kernels.md)), but the CPU computes the misses it takes
+  with its own arithmetic (int8 rows), and which it takes depends on when the experts arrive.
 - *Counted* (`StoreStats`, `/metrics`): experts predicted and of them picked
   (`ares_expert_predicted_total`, `ares_expert_predicted_picked_total`), reads ahead and their
   bytes, used and wasted (`ares_expert_ahead_*`, the wide steps' guesses included). A layer's wait

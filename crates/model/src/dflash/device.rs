@@ -24,21 +24,24 @@
 //!   whose drafts go straight into the step record's token array and into the
 //!   list the host reads.
 //!
-//! The products are the weight kernels of [`Kernels`]. A matrix of a type with a
-//! device layout (the K-quants, Q8_0 and the others `ares_quant::layout` lays out)
-//! is rearranged at open into that layout and multiplied with f16 activations by
-//! the few-row kernels, which read it once for 1 to 16 rows; the other types (BF16)
-//! stay as the file stores them, on the decode kernels up to 8 rows and the tile
-//! kernels above, with their activations in 8 bits where the type has an integer
-//! path.
+//! The products are the weight kernels of the backend's [`ares_gpu::Kernels`]. A
+//! matrix of a type with a device layout (the K-quants, Q8_0 and the others
+//! `ares_quant::layout` lays out) is rearranged at open into that layout, on a
+//! device with the kernels for it ([`ares_gpu::Kernels::layout_for`]), and
+//! multiplied with f16 activations, by kernels that read it once for up to 16
+//! rows. The other matrices (BF16, and every one on a Vulkan device without
+//! cooperative matrices) stay as the file stores them: the decode kernels up to 8
+//! rows, with their activations in 8 bits, and the tile kernels above, with their
+//! activations in 8 bits where the type has an integer tile kernel and in f16
+//! where it has not (on Vulkan every type but Q4_K); a device without a tile
+//! kernel of the type takes the decode kernels 8 rows at a time.
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{Kernels, MAX_BATCH, WeightRange};
+use ares_cuda::{MAX_BATCH, WeightRange};
 use ares_gpu::{
     ActivationForm, Cuda, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK,
     DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr, DflashSelect, DflashSeq, Gpu, GpuDevice,
     LayoutSummary, Precision, PrefillPath, Ring, Selector, WeightLayout,
-    dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 use ares_gpu::{
     DeviceBuffer as _, DflashKernels as _, Event as _, Kernels as _, PinnedBuffer as _, Stream as _,
@@ -231,11 +234,12 @@ pub struct DrafterSetup {
 }
 
 /// The sizes of the drafter on a device, before anything is allocated: what a
-/// placement counts in its VRAM plan.
+/// placement counts in its VRAM plan. The scratch is CUDA's, the larger of the two
+/// backends' (Vulkan's top and attention need none).
 pub fn bytes_of(c: &Config, w: &Weights<'_>, setup: &DrafterSetup) -> DrafterBytes {
     let (weights, ring, cells) = arena_and_ring(c, w, setup);
     let _ = cells;
-    let s = scratch(c, setup);
+    let s = scratch::<Cuda>(c, setup);
     DrafterBytes { weights, ring, scratch: s.len, records: record_bytes(c, setup) }
 }
 
@@ -244,11 +248,13 @@ fn ring_cells(c: &Config, setup: &DrafterSetup) -> u32 {
 }
 
 /// The bytes of a matrix of `ty` with `n_out` rows of `n_in` values in the arena: in the device
-/// layout (the rows rounded up to 16) where its type has one, else the file's `file_bytes`.
+/// layout (the rows rounded up to 16) where its type has one, else the file's `file_bytes`. Both
+/// backends' device layouts are the same bytes, and a device that keeps the file's needs no more.
 fn arena_bytes(ty: GgmlType, n_out: usize, n_in: usize, file_bytes: usize) -> u64 {
     let (n_out, n_in) = (n_out as u32, n_in as u32);
-    if Kernels::has_device_layout(ty, n_in) {
-        Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in).unwrap_or(file_bytes as u64)
+    if ares_cuda::Kernels::has_device_layout(ty, n_in) {
+        ares_cuda::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
+            .unwrap_or(file_bytes as u64)
     } else {
         file_bytes as u64
     }
@@ -307,7 +313,7 @@ fn record_bytes(c: &Config, setup: &DrafterSetup) -> u64 {
     .next_multiple_of(256)
 }
 
-fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
+fn scratch<B: Gpu>(c: &Config, setup: &DrafterSetup) -> Scratch {
     let (d, hd) = (c.n_embd as u64, c.head_dim as u64);
     let pass = u64::from(setup.max_slots) * c.block as u64;
     let drafted = u64::from(setup.max_slots) * c.drafts() as u64;
@@ -337,8 +343,8 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.logits = take(drafted * u64::from(setup.head_rows) * 4);
     s.cols = take(drafted * k * 4);
     s.vals = take(drafted * k * 4);
-    s.top = take(dflash_top_scratch_bytes(drafted as u32, setup.head_rows, k as u32));
-    s.attend = take(dflash_attend_scratch_bytes(
+    s.top = take(B::DflashKernels::top_scratch_bytes(drafted as u32, setup.head_rows, k as u32));
+    s.attend = take(B::DflashKernels::attend_scratch_bytes(
         setup.max_slots,
         c.n_head as u32,
         c.block as u32,
@@ -356,9 +362,23 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.iv = take(inject * kv * 4);
     let widest = [d, ff, qd, (c.tap_values() as u64)].into_iter().max().unwrap_or(d) as u32;
     let rows = pass.max(inject) as u32;
-    let act = Kernels::quantized_activation_bytes(widest, MAX_BATCH)
-        .max(Kernels::prefill_activation_bytes(PrefillPath::Int8, widest, rows))
-        .max(Kernels::prefill_activation_bytes(PrefillPath::F16, widest, rows));
+    // The activation scratch of each backend's three calls: CUDA's are the larger (or
+    // equal), and both sizes are taken so that `bytes_of` stays without a backend.
+    let cuda_act = ares_cuda::Kernels::quantized_activation_bytes(widest, MAX_BATCH)
+        .max(ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::Int8, widest, rows))
+        .max(ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::F16, widest, rows));
+    let vulkan_act = ares_vulkan::Kernels::quantized_activation_bytes(widest, MAX_BATCH)
+        .max(ares_vulkan::Kernels::prefill_activation_bytes(
+            ares_vulkan::PrefillPath::Int8,
+            widest,
+            rows,
+        ))
+        .max(ares_vulkan::Kernels::prefill_activation_bytes(
+            ares_vulkan::PrefillPath::F16,
+            widest,
+            rows,
+        ));
+    let act = cuda_act.max(vulkan_act);
     s.act = take(act);
     s.len = len;
     s
@@ -456,7 +476,7 @@ impl<B: Gpu> Drafter<B> {
             return Err(invalid("the mask token's row has another width than the drafter"));
         }
         let (weights, ring_bytes, cells) = arena_and_ring(c, w, &setup);
-        let s = scratch(c, &setup);
+        let s = scratch::<B>(c, &setup);
         let records = record_bytes(c, &setup);
         ledger.reserve("dflash drafter: weights", weights)?;
         ledger.reserve("dflash drafter: keys and values of the last window", ring_bytes)?;
@@ -483,7 +503,7 @@ impl<B: Gpu> Drafter<B> {
         let stream = B::Stream::new(device)?;
         let mat = |m: &Matrix<'_>| -> Result<DMat, ModelError> {
             let (ty, n_in, n_out) = (m.ty(), m.cols() as u32, m.rows() as u32);
-            if !Kernels::has_device_layout(ty, n_in) {
+            if kernels.layout_for(ty, n_in) == WeightLayout::File {
                 return Ok(DMat {
                     ty,
                     n_in,
@@ -493,7 +513,7 @@ impl<B: Gpu> Drafter<B> {
                     range: WeightRange::of(ty, m.bytes()),
                 });
             }
-            let size = Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
+            let size = B::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
                 .ok_or_else(|| invalid("a matrix's rows are not whole steps of its type"))?;
             let at = place(size);
             let file = m.bytes();
@@ -769,13 +789,14 @@ impl<B: Gpu> Drafter<B> {
         // the matrix is on the device as the file stores it.
         unsafe {
             // The integer path where the type has one; the f16 path (exact weights, f16
-            // rows) for the floats and the types without.
+            // rows) for the floats and the types without; the decode kernels where the device
+            // has no tile kernel of the type (a Vulkan device without them).
             let path = if ty.is_quantized() && kernels.has_prefill_path(ty, PrefillPath::Int8) {
-                PrefillPath::Int8
+                Some(PrefillPath::Int8)
             } else {
-                PrefillPath::F16
+                kernels.has_prefill_path(ty, PrefillPath::F16).then_some(PrefillPath::F16)
             };
-            match range.path(Some(path)) {
+            match path.and_then(|path| range.path(Some(path))) {
                 Some(path) if rows > MAX_BATCH => {
                     kernels.prepare_prefill_activations(stream, path, x, act, n_in, rows)?;
                     kernels.matmul(stream, ty, path, w, act, y, n_in, n_out, rows)?;

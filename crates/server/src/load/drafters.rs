@@ -46,7 +46,7 @@ use super::acceptance::Measured;
 use super::{LoadError, Loaded, VRAM_HEADROOM, acceptance, refuse};
 use crate::models::{Drafting, LeftOut};
 use crate::names;
-use crate::plan::{Backend, DraftDevice, Drafter, LoadOptions, SplitKind};
+use crate::plan::{DraftDevice, Drafter, LoadOptions, SplitKind};
 
 /// The directory of the drafters in the models directory, and in it the one of their downloads.
 const DRAFTERS: &str = "drafters";
@@ -372,17 +372,13 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
 pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
     let (found, others) = wanted(options, gguf)?;
     let official = |wanted: &&Wanted| matches!(wanted.origin, Origin::Official(_));
-    if found.iter().filter(official).any(|wanted| wanted.kind == Kind::Dflash) {
-        if options.split == Some(SplitKind::Layer) {
-            return Err(refuse(
-                "--drafters dflash: the DFlash drafter is not built for a layer split; use a \
-                 single device or a tensor split",
-            ));
-        }
-        // A driver that fails is the load's to report.
-        if super::devices::backend_of(options).is_ok_and(|(found, _)| found == Backend::Vulkan) {
-            return Err(refuse("--drafters dflash: the DFlash drafter is not built on Vulkan"));
-        }
+    if found.iter().filter(official).any(|wanted| wanted.kind == Kind::Dflash)
+        && options.split == Some(SplitKind::Layer)
+    {
+        return Err(refuse(
+            "--drafters dflash: the DFlash drafter is not built for a layer split; use a single \
+             device or a tensor split",
+        ));
     }
     let there = found.iter().filter_map(Wanted::as_it_is).chain(others).collect();
     let promised = found.iter().any(|wanted| official(&wanted));
@@ -1005,7 +1001,7 @@ struct Plan {
     weigh: Option<(Files, String)>,
     /// The DFlash drafter of a mixture whose load leaves a device unused, whose device is to be
     /// measured ([`away::weigh`]): its files, the setup and the device.
-    weigh_device: Option<(Files, String, u32)>,
+    weigh_device: Option<(Files, String, away::Device)>,
     /// The drafters whose verdict held for this setup is tried again ([`state`]), and whether each
     /// is settled (loaded as it is, with no choice): its verdict goes once it loads.
     retried: Vec<(Files, bool)>,
@@ -1138,9 +1134,9 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
         if mixture
             && wanted.kind == Kind::Dflash
             && options.draft_device.is_none()
-            && let Some(ordinal) = away::free_device(options)
+            && let Some(device) = away::free_device(options)
         {
-            device_of_dflash(options, &gguf, &wanted, ordinal, mode, &mut plan);
+            device_of_dflash(options, &gguf, &wanted, device, mode, &mut plan);
         }
         if let Some(said) = older_block(options, &gguf, &wanted) {
             tracing::warn!("{said}");
@@ -1193,14 +1189,14 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     Ok(Some(plan))
 }
 
-/// The device of the DFlash drafter `wanted` of a mixture whose load with `options` leaves CUDA
-/// device `ordinal` unused: the verdict kept for this setup goes into the plan's options, or
-/// the plan measures it ([`away::weigh`]).
+/// The device of the DFlash drafter `wanted` of a mixture whose load with `options` leaves the
+/// device `(backend, ordinal)` unused: the verdict kept for this setup goes into the plan's
+/// options, or the plan measures it ([`away::weigh`]).
 fn device_of_dflash(
     options: &LoadOptions,
     gguf: &Gguf,
     wanted: &Wanted,
-    ordinal: u32,
+    (backend, ordinal): away::Device,
     mode: Mode,
     plan: &mut Plan,
 ) {
@@ -1209,17 +1205,18 @@ fn device_of_dflash(
     else {
         return;
     };
-    match away::kept(&files, &setup) {
+    match away::kept(&files, &setup, backend) {
         Some(Some(device)) if device == ordinal => {
             tracing::info!(
-                "drafter dflash: it runs on CUDA{device}, a device the model does not use, as the \
-                 first load with these devices and options measured ({})",
-                files.by_setup(&setup, "device").display()
+                "drafter dflash: it runs on {}, a device the model does not use, as the first load \
+                 with these devices and options measured ({})",
+                backend.device_name(device),
+                away::verdict_path(&files, &setup, backend).display()
             );
             plan.options.draft_device = Some(DraftDevice::Own(device, None));
         }
         Some(None) => {}
-        _ if mode == Mode::Decide => plan.weigh_device = Some((files, setup, ordinal)),
+        _ if mode == Mode::Decide => plan.weigh_device = Some((files, setup, (backend, ordinal))),
         _ => {}
     }
 }
@@ -1264,11 +1261,11 @@ pub(super) fn load(
             _ => Ok((loaded, None)),
         })
         .and_then(|(loaded, out)| match weigh_device {
-            Some((files, setup, ordinal))
+            Some((files, setup, device))
                 if out.is_none() && settled.iter().any(|d| name_of(d) == Kind::Dflash.name()) =>
             {
                 let with = with(&options, settled.clone());
-                away::weigh(loaded, &with, ordinal, &files, &setup, stop, one).map(|l| (l, out))
+                away::weigh(loaded, &with, device, &files, &setup, stop, one).map(|l| (l, out))
             }
             _ => Ok((loaded, out)),
         });
@@ -1279,10 +1276,15 @@ pub(super) fn load(
             // A drafter on a device of its own is loaded beside the head before the model goes
             // without it: that device may have lost room to another program since its verdict,
             // and what failed there says nothing of the drafter beside the head.
-            if let Some(DraftDevice::Own(device, _)) = options.draft_device {
+            if let Some(DraftDevice::Own(device, named)) = options.draft_device {
+                // The backend where the options name it; the load's default is not probed again.
+                let name = named
+                    .or(options.device_backend)
+                    .or(options.backend)
+                    .map_or_else(|| format!("device {device}"), |b| b.device_name(device));
                 tracing::warn!(
-                    "drafter dflash: the load with it on CUDA{device}, a device of its own, \
-                     failed, so it is loaded beside the model's head: {error}"
+                    "drafter dflash: the load with it on {name}, a device of its own, failed, so \
+                     it is loaded beside the model's head: {error}"
                 );
                 let beside = LoadOptions { draft_device: Some(DraftDevice::Head), ..asked.clone() };
                 return load(&beside, mode, stop, rooms, one);

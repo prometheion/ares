@@ -67,6 +67,7 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
             pixels: Vec::new(),
             nx,
             ny,
+            positions: ares_runtime::ImagePositions::Grid,
         }),
     }]);
     let rotary3: Vec<[usize; 3]> =

@@ -1620,6 +1620,14 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         Ok(ares_cuda::DflashKernels::load(device)?)
     }
 
+    fn top_scratch_bytes(rows: u32, n: u32, k: u32) -> u64 {
+        ares_cuda::dflash_top_scratch_bytes(rows, n, k)
+    }
+
+    fn attend_scratch_bytes(sequences: u32, heads: u32, block: u32, window: u32) -> u64 {
+        ares_cuda::dflash_attend_scratch_bytes(sequences, heads, block, window)
+    }
+
     unsafe fn tap(
         &self,
         stream: &Stream,
@@ -1984,7 +1992,8 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
 
 #[allow(clippy::too_many_arguments)]
 impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
-    fn load(device: &ares_cuda::Device, _kernels: &ares_cuda::Kernels) -> Result<Self> {
+    fn load(device: &ares_cuda::Device, _kernels: &ares_cuda::Kernels, _head: u32) -> Result<Self> {
+        // One kernel per head size, nothing to check at load.
         Ok(ares_cuda::TowerKernels::load(device)?)
     }
 
@@ -2111,6 +2120,108 @@ impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::attention`.
         Ok(unsafe { ares_cuda::TowerKernels::attention(self, stream, heads, out, shape, scale) }?)
+    }
+
+    unsafe fn attention_window(
+        &self,
+        stream: &ares_cuda::Stream,
+        heads: DevicePtr,
+        out: DevicePtr,
+        shape: crate::HeadShape,
+        first: u32,
+        count: u32,
+        scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::attention_window`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::attention_window(
+                self, stream, heads, out, shape, first, count, scale,
+            )
+        }?)
+    }
+
+    unsafe fn norm_f32(
+        &self,
+        stream: &ares_cuda::Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        n: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::norm_f32(self, stream, x, weight, bias, n, n_rows, eps)
+        }?)
+    }
+
+    unsafe fn gelu_erf_f16(
+        &self,
+        stream: &ares_cuda::Stream,
+        y: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::gelu_erf_f16`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::gelu_erf_f16(self, stream, y, bias, out, n, n_pad, n_rows)
+        }?)
+    }
+
+    unsafe fn positions_at(
+        &self,
+        stream: &ares_cuda::Stream,
+        x: DevicePtr,
+        table: DevicePtr,
+        pos: DevicePtr,
+        n: u32,
+        side: u32,
+        pw: u32,
+        ph: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::positions_at`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::positions_at(self, stream, x, table, pos, n, side, pw, ph)
+        }?)
+    }
+
+    unsafe fn rotate_planes(
+        &self,
+        stream: &ares_cuda::Stream,
+        planes: DevicePtr,
+        bias: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: crate::HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::rotate_planes`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::rotate_planes(
+                self, stream, planes, bias, heads, pos, shape, p0, n_rows, step,
+            )
+        }?)
+    }
+
+    unsafe fn gather(
+        &self,
+        stream: &ares_cuda::Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        index: DevicePtr,
+        n_rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::gather`.
+        Ok(unsafe {
+            ares_cuda::TowerKernels::gather(self, stream, src, dst, index, n_rows, width)
+        }?)
     }
 }
 
@@ -2511,13 +2622,46 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         tile: u32,
         addresses: DevicePtr,
         plan: DevicePtr,
+        act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_down`.
         Ok(unsafe {
             ares_cuda::ExpertRowKernels::rows_down(
-                self, stream, shape, n_rows, tile, addresses, plan, hidden, out,
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, sum,
+            )
+        }?)
+    }
+
+    unsafe fn rows_sum_add(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_sum_add`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_sum_add(self, stream, shape, n_rows, factors, sum, x)
+        }?)
+    }
+
+    unsafe fn rows_sum_fold(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        out: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_sum_fold`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_sum_fold(
+                self, stream, shape, n_rows, factors, out, sum,
             )
         }?)
     }
@@ -2532,12 +2676,12 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_experts`.
         Ok(unsafe {
             ares_cuda::ExpertRowKernels::rows_experts(
-                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, out,
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, sum,
             )
         }?)
     }

@@ -621,9 +621,9 @@ q7 to q4 a draft tree's row cut its items by the table's kinds where the plan ha
 so the kernel read the exact pool at a page's number: NaN logits, an unmapped address, or another
 tile's cells. Not rerun on the merged tree with the retelling and new-reply prompts.
 
-## The round's commit and the selector's two kernels; the layouts for the window, dropped (2026-12-22, #14)
+## The selector's two kernels; one commit launch and the layouts for the window, dropped (2026-12-22, #14)
 
-The second batch of the lane: V7 (one commit launch for every recurrent layer, CUDA and Vulkan), D3
+The second batch of the lane: V7 (one commit launch for every recurrent layer, CUDA and Vulkan; dropped, below), D3
 (the selector's lattice in a block for each position, then the walk) and V5 (the weight layouts are
 chosen for the rows of the window; dropped after the review's A B A B, below). The 27B
 (`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, the draft
@@ -667,20 +667,12 @@ their gaps. The price of a step at load, mean over the three pairs (DFlash) and 
 (at one row the price does not move: 24.2 and 24.2 ms with DFlash, 24.15 and 24.1 with MTP). Tokens a second, medians of three pairs
 (DFlash) and two (MTP), German, English, code: 84.9 against 84.6, 122.7 against 123.3, 83.9 against
 84.4 with DFlash; 82.9 against 82.1, 96.6 against 98.6, 75.1 against 75.3 with MTP. V7 is 0.2 ms of a
-round of 32.8 ms (0.6 %): too little for a request's speed to show, and kept for what the trace
-shows (the round's own part of it: `commit+stage`, 0.62 ms down to 0.43 ms).
+round of 32.8 ms (0.6 %; the round's own part of it, `commit+stage`, 0.62 ms down to 0.43 ms): too
+little for a request's speed to show.
 
-*The trade, for whoever decides.* V7's gain shows in the trace, the price of a step at load and the
-launch count, not in a request's speed (medians of three pairs, DFlash: -0.3, +0.5, +0.5 %; MTP, two
-pairs: -1.0, +2.1, +0.4 %: inside the spread). It costs 856 added and 149 removed lines in 25 files
-(the test is 199 of the added; 51 lines in the CUDA kernels' headers and 81 of launch code, three
-Vulkan entry points of 3 to 5 lines over shader bodies that moved into included files, the trait
-method `commit_layers` and the table on both backends, 179 lines in `blocks/recurrent.rs`), and the
-Vulkan twin has to be kept equal to the CUDA kernels by hand (the test compares both with the
-per-layer commit). Nothing else depends on it: `git revert 0805ec6b` applies to the branch's tip
-without a conflict. VRAM: the commit table, 64 bytes for each recurrent layer a device holds (48
-layers: 3.0 KiB on each card of the 27B, "qwen35 commit table" in the ledger); the scratch of the
-commit kernels is the old one.
+**V7 was dropped at the merge (2026-12-23).** It cost 856 added lines, a trait method and a device
+table on both backends and a Vulkan twin to keep equal by hand, for 0.6 % of a round that no request
+shows.
 
 **D3: the selector.** `ares_dflash_select` was one block that walked the positions one after another
 (116.8 us on the 27B, 221.5 us on Glimmer, 297 to 393 passes a trace). `ares_dflash_lattice` is a
@@ -781,7 +773,7 @@ Price of a step (rows 1, 4, 8): the 27B with DFlash 24.3, 26.5, 30.2 on main and
 the tree; with the MTP block 24.1, 26.3, 29.5 and 24.1, 26.1, 29.2; Glimmer 24.1, 26.0, 28.3 on both (V7 and V5
 do not change its steps; its drafter's pass is where its gain is).
 
-## The pass takes the positions a window takes; its small kernels fused (2026-12-23, #14)
+## The pass takes the positions a window takes; its small kernels fused, dropped (2026-12-23, #14)
 
 The third batch of the lane: D7 (the final norm, the draft head, the best 16, the gate and the
 selector run for the positions the pass's windows take, not for the whole block) and D5 (the pass's
@@ -822,9 +814,9 @@ and the gate now run for those. The head of 15 rows ran on the tile kernel (973 
 trace) and of 8 rows or fewer it runs on the decode kernel (926 us); the best 16 and the gate fall by
 40 %. The pass is 0.153 ms shorter (2.5 %), 0.44 % of a round (plan: 0.2). The 27B's block of 8 has
 7 positions and 259 of the 280 passes in its D7 trace take all 7 (the rest are the load's probe): nothing
-moves (3.695 and 3.697 ms). Price of a pass at load, mean of rows 1 to 7: Glimmer 6.6 down to 5.5
-ms (the load's probe falls by 1.1 ms where the trace's pass falls by 0.15; I did not find why, and
-the trace's figure is the one for a round), the 27B 3.3 and 3.3. Tokens a second, the two pairs on
+moves (3.695 and 3.697 ms). Price of a pass at load, mean of rows 1 to 7: Glimmer 5.7 to
+6.6 ms over A's three loads and 5.5 with D7 (A's own loads are 0.9 ms apart, so the trace's 0.15 ms is
+D7's figure), the 27B 3.3 and 3.3. Tokens a second, the two pairs on
 Glimmer: English +5.5 and +2.7 %, code +2.8 and +2.5 %, tool output -0.7 and +1.7 %; the 27B:
 English +6.3 and -2.2 %, code +10.3 and -10.5 % (the modes), tool +0.4 and -0.3 %. That is inside the
 spread, as 0.44 % of a round must be. VRAM: none (the drafter's scratch reads 143.0 and 143.1 MiB on
@@ -841,12 +833,8 @@ moves 5.5 to 5.4 ms on Glimmer and 3.3 to 3.2 or 3.3 on the 27B. Tokens a second
 (the modes), tool +1.6 and +1.3 %: the spread again. VRAM: none (no new scratch; the scratch of the
 activations is the old one, and the drafter's scratch reads as in D7).
 
-*The trade of D5, for whoever decides.* A gain of 0.07 ms a pass shows in the trace on both models and
-in every request (six of six medians) and in no tokens a second. It costs two kernels and their
-launch code in `crates/cuda` (the final norm is a copy of `ares_rms_norm_f32`'s body, so the two have
-the same bits, and a test holds them to it), two methods of `DflashKernels` that the Vulkan twin has
-to implement once #489's drafter is merged, and two tests. Nothing else depends on it:
-`git revert` of its commit applies to the branch's tip.
+**D5 was dropped at the merge (2026-12-23)**: two kernels, two methods of `DflashKernels` for each
+backend and a copy of the final norm's body, for 0.2 % of a round that no request shows.
 
 **The drafts.** The tests hold the drafts: the made-up drafter's tokens, hidden rows and first tree
 nodes for a window of 1 to 3 positions are the pass of a whole block's, together and alone; the real
@@ -858,3 +846,112 @@ sessions, by the hash of their tokens: the 27B's English reply is one text in al
 three builds; the others vary within one build as well (Glimmer's code request: 3 texts in the 3
 sessions of A, 3 in the 6 of D7 and D5; the 27B's tool request: 3 in A), so a different text between builds
 is not told from the build's own variation.
+
+## The DFlash drafter on Vulkan, measured (2026-12-22)
+
+The drafter's costs per phase on the RTX 4070, CUDA and Vulkan on the same card, from
+`crates/model/examples/dflash_bench.rs` (dev build, which is optimized): the real `Drafter` with the
+file's weights, the first rows of the model's own `output.weight` as the draft head (the whole
+head, as on one card), the ring filled to 4,096 positions (the attention reads a full window of
+2,048 cells), each phase timed with timed events, alone on the stream; the median of 40 runs. The
+27B's `Qwen3.8-27B-DFlash2-Q4_K_M` (d 5120, block 8, 7 drafts) with the head of
+`Qwen3.8-27B-UD-Q4_K_S` (Q6_K, 248,320 rows), and Glimmer's `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`
+(d 6656, block 16, 15 drafts) with the head of `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` (Q4_K, 202,048
+rows). Two rounds of CUDA, Vulkan, CUDA, Vulkan under `gpu.sh exclusive`, load 1.5 to 2.7; the
+rounds are within 1.3 % of each other, the table holds the second.
+
+| Phase | 27B CUDA | 27B Vulkan | Glimmer CUDA | Glimmer Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| inject, 1 row (a decode step) | 318 | 380 | 439 | 516 |
+| inject, 8 rows | 418 | 511 | 560 | 693 |
+| inject, 16 rows | 822 | 1,405 | 1,067 | 2,008 |
+| pass: layers (8 or 16 rows) | 6,707 | 7,623 | 10,752 | 15,970 |
+| pass: draft head (7 or 15 rows) | 2,488 | 2,416 | 2,596 | 4,381 |
+| pass: select (top 16, gate, walk) | 2,503 | 2,729 | 2,242 | 2,587 |
+| **pass, total** | **11,699** | **12,767** | **15,589** | **22,939** |
+
+- **The 27B's pass costs 9 % more on Vulkan** (12.8 against 11.7 ms). Its products take the
+  decode kernels on both (8 rows and fewer) and cost about what CUDA's cost (the head 2.4 against
+  2.5 ms); the layers cost 0.9 ms more, of which the products about 0.2 (by the products-only
+  numbers before the port, 2.7 against 2.5 ms) and the drafter's own kernels, mostly the
+  attention's five launches over the window, about 0.7; the selection (the top 16 over the head,
+  then the selector) 0.2 ms more.
+- **Glimmer's pass costs 47 % more** (22.9 against 15.6 ms): its 16 rows take the tile kernels,
+  which cost 1.5 to 1.7 times CUDA's on Vulkan (the layers 16.0 against 10.8 ms, the head of 15 rows
+  4.4 against 2.6 ms). Before the port its products alone measured the same (`--products-only` on
+  main, 2026-12-20: the layers' 11.0 against 6.9 ms, the head 4.4 against 2.5); the drafter's own
+  kernels in the layers cost about 1.1 ms more. Two batches of the decode kernels would cost less
+  there (about 3.5 ms for the head by the 8-row numbers); choosing the path of 9 to 16 rows per
+  device is a speed change for both backends (#14), not part of the port.
+- **An inject of 16 rows** (a prompt's or a wide step's) costs 1.7 to 1.9 times CUDA's, for the
+  same reason; a decode step's inject of one row costs 62 to 77 µs more.
+
+**Decode on Vulkan with and without the drafter.** The 27B `Qwen3.8-27B-UD-IQ2_XXS` (no MTP block)
+on the RTX 4070 alone, `--backend vulkan --devices Vulkan0 --context 20480 --parallel 1`, release
+builds; A is origin/main 3d6d7921 with `--drafters none` (main refuses the DFlash drafter on Vulkan,
+and its default would fetch the MTP block), B the branch with `--drafters
+Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (the first load, not measured, kept the drafter as it is: 2.11
+drafts of three right, against 1.97 in Q2), C the branch with `--drafters none`. One server per
+run; each run asks a German, an English and a code task of 256 tokens at depth 0, then a German and
+an English summary after a prompt of 15,765 tokens (the second from the cache, 7,552 tokens of it
+read again), greedy. Two rounds of A B C in one `gpu.sh exclusive` hold, load 2.1 to 1.0. Tokens
+per second (drafts accepted of proposed):
+
+| Run | German | English | Code | German at 16K | English at 16K |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A1 main | 46.4 | 48.1 | 48.2 | 9.3 | 9.3 |
+| B1 DFlash | 72.5 (149/343) | 76.5 (166/291) | 58.9 (160/330) | 51.2 (158/297) | 52.4 (155/295) |
+| C1 branch, no drafts | 47.3 | 48.7 | 49.0 | 42.8 | 42.9 |
+| A2 main | 47.3 | 48.8 | 49.0 | 42.8 | 42.8 |
+| B2 DFlash | 68.4 (152/365) | 73.4 (173/310) | 59.9 (153/246) | 46.4 (66/140) | 55.6 (157/278) |
+| C2 branch, no drafts | 47.2 | 48.8 | 48.6 | 42.7 | 42.7 |
+
+- **The drafter decodes 22 to 54 % faster at depth 0 and 14 to 26 % faster at 16K** (B against C,
+  the sums of both rounds: German +49 %, English +54 %, code +22 %; at 16K German +14 %, English
+  +26 %), with 42 to 62 % of its drafts accepted.
+- **Without drafts the branch decodes as main does**: A2, C1 and C2 within 1 % on every task, and
+  their texts are the same token for token (the same hashes on all five tasks).
+- **A1's 9.3 tok/s at 16K is a load of main's, not main**: its decode step of one row took 108
+  ms against 23.4 ms. Its load reserved 218.3 KiB of attention plans and 221.9 MiB of step scratch
+  where every fast load reserved 231.4 KiB and 225.8 MiB, and its texts differ from A2's on every
+  task. A plan's bytes follow the planner's target (`PlanConfig::plan_bytes_bound`,
+  `crates/vulkan/src/attention/plan.rs`), which a dense model's part measures again when it loads
+  its attention kernels (`dense/part.rs`, `resident_workgroups`), a ladder step apart from one load
+  to the next; a mixture keeps the first measurement for the process (`kept_plan`), a dense part
+  does not. Five loads more under `gpu.sh shared`, with the file's pages dropped from the page
+  cache before three of them: three took the small plan, among them one of the branch without
+  drafts (C) and one of main (A), which both decoded the 16K German summary at 9.3 tok/s with
+  the same text; a load of main and one of the branch (from a cold file) took the big plan and
+  both decoded it at 40.9 tok/s, with the same text. So the slow decode at 16K is not the
+  branch's: main and the branch alike decode slowly after a load that measured the small
+  target. It is the step of [vulkan-host-after-long.md](vulkan-host-after-long.md) ("Found
+  beside it: attention at 31k cells"), where the same binary gave both.
+- With drafts the texts part from the texts without on most tasks (B1, B2 and C differ, B2 at 16K
+  in German does not): rows verified together may round otherwise than one at a time, and over
+  256 tokens a near tie flips (the determinism of #363 and #457). That the text with drafts is
+  the text without is held at a short reply by the tests (`real_drafts`' Vulkan DFlash test,
+  `qwen4exp_runtime`).
+- A load takes 4.5 s without the drafter (A2, C1, C2) and 5.1 to 5.8 s with it (B1, B2: its 1.05
+  GiB of weights), from the start of the process to its first answer to `/v1/models`; the first
+  load with the drafter, which writes it in Q2 and measures both in loads of their own, took 117
+  s. A server stops in 0.2 to 0.3 s (the engine in 180 to 233 ms).
+
+**A mixture's first load with the drafter on Vulkan.** Flash-Next IQ2_XS
+(`Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS`) on Vulkan0 (the RTX 4070), `--context 8192 --parallel
+1`, release builds, `gpu.sh shared`, load 11 to 21. Without drafters main and the branch are up in
+30.0 and 28.8 s (`--ram 10G`) and stop in 0.6 and 0.7 s. With its DFlash2
+(`Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf`) in an empty models directory and Vulkan1 (the RTX 3060)
+free, the first load writes the drafter in Q2, measures it as it is against Q2, and then weighs it
+beside the head, on the 3060 and beside again (piece 9):
+
+| `--ram` | Q2 write | as it is against Q2 | first of the three loads | the load on the 3060 |
+| --- | ---: | ---: | ---: | ---: |
+| 10G | 37 s | 75 s | 551 s (the experts from the drive: 312 GiB of reads) | cut by the job's limit |
+| 16G | 65 s | 249 s | 370 s | up in 13 s, cut by the job's limit |
+
+Neither first load ended inside the job's 15 minutes; by its parts the one with `--ram 16G` takes
+about 25 minutes. Each of the three loads is measured by `acceptance::speed` (four prompts of some
+thousand tokens and the answers, at most 90 s of them), as on CUDA, where the 35B's three loads took
+307 s in all ([two-cards.md](two-cards.md)); on Vulkan every miss is uploaded or computed on the
+CPU, so a mixture whose experts come from the drive pays far more for it. The verdict is kept, and
+`--draft-device` skips the measurement.

@@ -1,5 +1,7 @@
-// The attention of the image tower: every patch attends every patch of the
-// image, head by head, with no mask and no cache (src/tower.rs).
+// The attention of the image tower: every patch of a window attends every patch
+// of the window, head by head, with no mask and no cache (src/tower.rs). A window
+// is a range of patches; the whole image is one (Qwen's towers), and Muse Glimmer's
+// sparse layers attend in windows of the image that its patch order makes ranges.
 //
 // The language models' attention reads stored pages through tables and wants
 // heads of a multiple of 32 values; the tower's heads have 72 and its keys are
@@ -15,8 +17,8 @@
 //
 // Queries, keys and values are f16 rows of `PITCH` values (the head's values,
 // then zeros up to a multiple of 16), `heads[part][head][patch]` as
-// ares_tower_rotate_heads writes them. Keys past the last patch are masked;
-// queries past it are computed and not written.
+// ares_tower_rotate_heads writes them. Keys past the window's last patch are
+// masked; queries past it are computed and not written.
 #pragma once
 
 #include "common.cuh"
@@ -60,10 +62,12 @@ static __device__ __forceinline__ void ares_tower_load_rows(__half* dst, const _
 }
 
 // D: values of a head; PITCH: D rounded up to 16. `heads` as above, `out` rows of
-// `n_head * D` f32 values per patch. Grid: (patches / 128 rounded up, heads).
+// `n_head * D` f32 values per patch. The window is patches `first .. first + count`
+// of `n_patches`; its queries attend its keys. Grid: (count / 128 rounded up, heads).
 template <int D, int PITCH>
 static __device__ void ares_tower_attention_body(const __half* heads, float* out, uint32_t n_patches,
-                                                 uint32_t n_head, float scale_log2) {
+                                                 uint32_t n_head, uint32_t first, uint32_t count,
+                                                 float scale_log2) {
     static_assert(PITCH % 16 == 0 && PITCH >= D && PITCH - D < 16, "PITCH is D rounded up to 16");
     constexpr int SP = PITCH + 8;                 // halves per row in shared memory
     constexpr int KS = PITCH / 16;                // k-steps of Q K^T
@@ -74,21 +78,22 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
     static_assert(ARES_TOWER_ATT_QUERIES * SP <= STAGE, "the queries are staged in the second stage");
     extern __shared__ __align__(16) __half smem[];
 
-    const uint32_t head = blockIdx.y, q0 = blockIdx.x * ARES_TOWER_ATT_QUERIES;
+    const uint32_t head = blockIdx.y, q0 = first + blockIdx.x * ARES_TOWER_ATT_QUERIES;
+    const uint32_t end = first + count;
     const size_t part = static_cast<size_t>(n_head) * n_patches * PITCH;
     const __half* Q = heads + static_cast<size_t>(head) * n_patches * PITCH;
     const __half* K = Q + part;
     const __half* V = K + part;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const uint32_t n_chunks = (n_patches + KEYS - 1) / KEYS;
+    const uint32_t n_chunks = (count + KEYS - 1) / KEYS;
 
     // The first chunk into stage 0, the queries into stage 1, then the queries'
     // fragments into registers.
-    ares_tower_load_rows<PITCH>(smem, K, 0, n_patches, KEYS);
-    ares_tower_load_rows<PITCH>(smem + KEYS * SP, V, 0, n_patches, KEYS);
+    ares_tower_load_rows<PITCH>(smem, K, first, end, KEYS);
+    ares_tower_load_rows<PITCH>(smem + KEYS * SP, V, first, end, KEYS);
     cp_async_commit();
-    ares_tower_load_rows<PITCH>(smem + STAGE, Q, q0, n_patches, ARES_TOWER_ATT_QUERIES);
+    ares_tower_load_rows<PITCH>(smem + STAGE, Q, q0, end, ARES_TOWER_ATT_QUERIES);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -109,8 +114,8 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
     for (uint32_t c = 0; c < n_chunks; c++) {
         if (c + 1 < n_chunks) {
             __half* next = smem + ((c + 1) & 1) * STAGE;
-            ares_tower_load_rows<PITCH>(next, K, (c + 1) * KEYS, n_patches, KEYS);
-            ares_tower_load_rows<PITCH>(next + KEYS * SP, V, (c + 1) * KEYS, n_patches, KEYS);
+            ares_tower_load_rows<PITCH>(next, K, first + (c + 1) * KEYS, end, KEYS);
+            ares_tower_load_rows<PITCH>(next + KEYS * SP, V, first + (c + 1) * KEYS, end, KEYS);
             cp_async_commit();
             cp_async_wait<1>();
         } else {
@@ -139,14 +144,14 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
         }
 
         // The online softmax of rows g and g + 8 of the warp's tile.
-        const bool last = (c + 1) * KEYS > n_patches;
+        const bool last = (c + 1) * KEYS > count;
         float top0 = -INFINITY, top1 = -INFINITY;
 #pragma unroll
         for (int j = 0; j < KEYS / 8; j++) {
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 float v = s[j][e] * scale_log2;
-                if (last && c * KEYS + 8 * j + 2 * t + (e & 1) >= n_patches) {
+                if (last && c * KEYS + 8 * j + 2 * t + (e & 1) >= count) {
                     v = -INFINITY;
                 }
                 s[j][e] = v;
@@ -214,10 +219,10 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
 #pragma unroll
     for (int j = 0; j < NT; j++) {
         const uint32_t col = head * D + 8 * j + 2 * t;
-        if (r0 < n_patches) {
+        if (r0 < end) {
             *reinterpret_cast<float2*>(out + r0 * width + col) = make_float2(o[j][0] / l0, o[j][1] / l0);
         }
-        if (r1 < n_patches) {
+        if (r1 < end) {
             *reinterpret_cast<float2*>(out + r1 * width + col) = make_float2(o[j][2] / l1, o[j][3] / l1);
         }
     }
@@ -226,8 +231,12 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
 // The shared memory of a launch: two stages of 64 keys and 64 values.
 #define ARES_TOWER_ATT_SMEM(PITCH) (2 * 2 * ARES_TOWER_ATT_KEYS * ((PITCH) + 8) * 2)
 
-#define ARES_TOWER_ATTENTION(NAME, D, PITCH)                                                                \
-    extern "C" __global__ void __launch_bounds__(32 * ARES_TOWER_ATT_WARPS, 2)                              \
-        NAME(const __half* heads, float* out, uint32_t n_patches, uint32_t n_head, float scale_log2) {     \
-        ares_tower_attention_body<D, PITCH>(heads, out, n_patches, n_head, scale_log2);                    \
+// BLOCKS: the blocks an SM is to hold, which bounds the registers. Heads of 72 take 44 KiB of
+// shared memory, and two blocks fit; heads of 96 take 52 KiB, so one block is what an SM of
+// 100 KiB holds, and the bound of two would only spill its accumulators (32 bytes on sm_86).
+#define ARES_TOWER_ATTENTION(NAME, D, PITCH, BLOCKS)                                                        \
+    extern "C" __global__ void __launch_bounds__(32 * ARES_TOWER_ATT_WARPS, BLOCKS)                         \
+        NAME(const __half* heads, float* out, uint32_t n_patches, uint32_t n_head, uint32_t first,         \
+             uint32_t count, float scale_log2) {                                                             \
+        ares_tower_attention_body<D, PITCH>(heads, out, n_patches, n_head, first, count, scale_log2);      \
     }

@@ -6,15 +6,18 @@ driver's `libcuda.so.1` at run time: the CUDA toolkit is needed to build, not to
 
 ## GPUs
 
-CUDA runs only on the GPU classes Ares was tested on, and on Turing in a build that names it.
+CUDA runs only on the GPU classes Ares was tested on, on Turing, which a default build has too,
+and on the classes a build names. The [release binary](quickstart.md#the-release-binary) names the
+A100's class (8.0) too.
 
 | Class | Compute capability | Cards | CUDA |
 | --- | --- | --- | --- |
 | Ampere | 8.6 | RTX 30 | runs |
 | Ada | 8.9 | RTX 40 | runs |
 | Blackwell | 12.0 | RTX 50 | runs |
-| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | built by default; not yet checked against the reference on such a card, not tuned |
-| any other (8.0, 8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
+| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | built by default and in the release binary; not yet checked against the reference on such a card, not tuned |
+| Ampere (data centre) | 8.0 | A100, A30 | runs in the release binary and in a build that names 80, untested |
+| any other (8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
 
 A device of a refused class is skipped when it is opened, and the log says why. The load fails
 only when no device is left. Code for 8.6 does not run an 8.7 device. Every other GPU runs through
@@ -27,9 +30,9 @@ and 99 KiB of shared memory per block. It has paths of its own. These were run a
 reference on Ampere and Ada cards, but not on a Turing card, and none of them is tuned
 ([#26](https://github.com/prometheion/ares/issues/26)).
 
-Until someone runs the tests on one, a Turing card is safest on the Vulkan backend.
-[dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one. A default build
-has no code for 7.5 and sends a Turing card to Vulkan like any other class.
+Until someone runs the tests on one, a Turing card is safest on the Vulkan backend
+(`--backend vulkan`): a default build and the release binary have code for 7.5 and run a Turing
+card through CUDA. [dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one.
 
 </details>
 
@@ -41,6 +44,7 @@ has no code for 7.5 and sends a Turing card to Vulkan like any other class.
 | --- | --- |
 | (default) | the tested classes and Turing, `75,86,89,120` |
 | `89` | one RTX 40 card |
+| `75,80,86,89,120` | the release binary's classes |
 
 A class that is not tested can be named on purpose, and the build warns. A class below 7.5 is an
 error, and so is a class the installed `nvcc` does not list.
@@ -53,6 +57,7 @@ Without `--backend` ([options.md](options.md)) the server picks:
 | --- | --- |
 | The CUDA driver reports a device of a class this build runs | CUDA |
 | No CUDA driver, no CUDA device, or none of such a class | Vulkan |
+| A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version, the one needed and the classes a newer driver runs through CUDA (the old driver is not asked for its GPUs) |
 | A CUDA driver that is there but fails (cuInit, a library that does not match the kernel module, a library `ARES_LIBCUDA` names that does not load) | the load is refused with its error; `--backend vulkan` takes Vulkan on purpose |
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
 
@@ -64,7 +69,7 @@ The log says which backend and why.
 | --- | --- |
 | The 27B and the smaller `qwen35` models | one device; images with `--mmproj` (the tower runs on that device) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Both | steps of up to eight rows, so a prompt is read eight tokens a step, much slower than on CUDA; no DFlash2 drafter |
+| Both | steps of up to eight rows, so a prompt is read eight tokens a step, much slower than on CUDA |
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that
@@ -152,10 +157,10 @@ device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate m
 
 ### A drafter on a card of its own
 
-`--draft-device CUDA1` puts a mixture's DFlash drafter (`--drafters dflash`) on a card the model
-does not use (`--devices 0`): the model on the cards `--devices` names, the drafter with its
-context and buffers on the other one. The model's card keeps that room for its expert slots. The
-drafter makes there the drafts it makes beside the model.
+`--draft-device CUDA1` (`Vulkan1` on Vulkan) puts a mixture's DFlash drafter (`--drafters
+dflash`) on a card the model does not use (`--devices 0`): the model on the cards `--devices`
+names, the drafter with its context and buffers on the other one. The model's card keeps that
+room for its expert slots. The drafter makes there the drafts it makes beside the model.
 
 The drafter makes the drafts of a step that only drafts while the model's card waits, so a slower
 card makes them more slowly; the drafts of other steps cost the model's card nothing but the copy
@@ -165,18 +170,26 @@ of the step's rows. The log names the card and what the drafter took there:
 drafter: device CUDA1 holds the DFlash drafter, 1.77 GiB of the 11.57 GiB it had room for (...)
 ```
 
-Where `--devices` leaves a CUDA card unused and `--draft-device` is not given, the first load
-measures which is faster, the drafter beside the model or on that card (three loads: beside,
-there, beside again), keeps the verdict for these options in the models directory and loads the
-faster; the later loads read it. `--draft-device head` keeps the drafter beside the model without a
-measurement. Where the drafter's card has lost the room since (another program took it), the load
-puts the drafter beside the model, and the model is served. With the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to
-36 % faster and Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
+Where `--devices` leaves a card of the load's backend unused (on Vulkan a discrete one) and
+`--draft-device` is not given, the first load measures which is faster, the drafter beside the model
+or on that card (three loads: beside, there, beside again), keeps the verdict for these options in
+the models directory and loads the faster; the later loads read it. `--draft-device head` keeps the
+drafter beside the model without a measurement. Where the drafter's card has lost the room since
+(another program took it), the load puts the drafter beside the model, and the model is served. With
+the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to 36 % faster and
+Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts. On Vulkan, with the same two
+cards, Flash-Next's drafter on the 3060 had the drafts accepted that it had beside the model (44 of
+57 in both places), and its step that only drafts took 127 ms there against 55 ms beside the model.
+Vulkan reads no expert where it lies in RAM, so where a mixture's experts come from the drive the
+first load's measurement takes long: for Flash-Next IQ2_XS on the 4070 with `--ram 16G`, after
+5 minutes for the drafter's own measurement (as it is or in two bits), the first of the three
+loads alone took 6 minutes. `--draft-device head` or `--draft-device <DEVICE>` skips it.
 
 The card must be of the model's backend, and the drafter the DFlash drafter: the MTP block, which
 Flash-Next and the 35B draft with by default, does not go there, so name the DFlash drafter
 (`--drafters dflash`). Not built yet: the MTP block there, the 27B, and a card the model uses
-too.
+too. On Vulkan a card that two drivers list (RADV and AMDVLK) is one card under two names: with
+the model on one, the other is not a card of the drafter's own.
 
 ### Device names
 

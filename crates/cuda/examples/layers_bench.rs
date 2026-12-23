@@ -201,7 +201,13 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
     let kin = rig.half_floats(rows * u64::from(ATTN.n_kv_head) * 256);
     let qn = rig.half_floats(256);
     let kn = rig.half_floats(256);
-    let rope = RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0], normal: false };
+    let rope = RopeParams {
+        dim: 64,
+        freq_base: 1e7,
+        sections: [11, 11, 10, 0],
+        normal: false,
+        yarn: None,
+    };
     let table_rope = rig.buf(rows * 32 * 8, 0);
     let q_att = rig.buf(rows * u64::from(ATTN.n_head) * 256 * 4, 0);
     let g_att = rig.buf(rows * u64::from(ATTN.n_head) * 256 * 4, 0);

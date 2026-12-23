@@ -141,6 +141,57 @@ fn every_block_on<D: GpuDevice>(device: &D, path: &Path) {
     }
 }
 
+/// The attention blocks with YaRN (#344), on a model taken as trained to 64 tokens so that
+/// positions past 64 are scaled by 4 and the ramp lies among the rotated pairs: the
+/// device's rotary table and the reference's agree, and differ from the unscaled ones.
+#[test]
+fn the_attention_blocks_with_yarn_match_the_reference() {
+    let path = common::synthetic_qwen35_path();
+    if let Some(device) = gpu() {
+        yarn_blocks_on(device, &path);
+    }
+    if let Some(device) = vulkan() {
+        yarn_blocks_on(device, &path);
+    }
+}
+
+fn yarn_blocks_on<D: GpuDevice>(device: &D, path: &Path) {
+    let gguf = Gguf::open(path).unwrap();
+    let plain = Config::from_gguf(&gguf).unwrap();
+    let mut c = plain.clone();
+    let yarn = ares_model::yarn::Yarn::new(4.0, 64);
+    let [low, high] = yarn.correction(c.attention.rope.dim, c.attention.rope.freq_base);
+    assert!(low < high && high < (c.attention.rope.dim / 2) as f64, "{low} {high}");
+    c.attention.rope.yarn = Some(yarn);
+    let w = Weights::load(&gguf, &c).unwrap();
+    let (reference, unscaled) = (Reference::new(&c, &w), Reference::new(&plain, &w));
+    let ids = common::synthetic_prompt(400, c.n_vocab, 3);
+    let history = 300usize;
+    let mut state = SequenceState::new(&c);
+    reference.forward(&mut state, &ids[..history], LogitRows::None).unwrap();
+    let opts = Options { kv: (CacheFormat::F16, CacheFormat::F16), ..options(Precision::Exact) };
+    let mut harness = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
+    let n = 8usize;
+    let tokens = &ids[history..history + n];
+    let window = reference.window(&state, tokens, LogitRows::None).unwrap();
+    let mut worst = 0.0f64;
+    let mut apart = f64::INFINITY;
+    for layer in (0..c.n_layer).filter(|&l| c.is_attention(l)) {
+        let x_in = window.hidden[layer - 1].clone();
+        let want = reference.block(layer, &state, &x_in);
+        let other = unscaled.block(layer, &state, &x_in);
+        let (k, v) = state.kv(layer).unwrap();
+        harness.write_kv(layer, 0, history as u32, k, v).unwrap();
+        let got = harness.block(layer, &direct(n, history), &x_in).unwrap();
+        let delta = |v: &[f32]| -> Vec<f32> { v.iter().zip(&x_in).map(|(a, b)| a - b).collect() };
+        worst = worst.max(rel_l2(&delta(&got), &delta(&want)));
+        apart = apart.min(rel_l2(&delta(&other), &delta(&want)));
+    }
+    eprintln!("ERR {} yarn attention {worst:.2e}, unscaled apart {apart:.2e}", D::Gpu::NAME);
+    assert!(worst < 2e-2, "attention with yarn {worst}");
+    assert!(apart > 10.0 * worst, "the scaling changes the blocks: {apart} against {worst}");
+}
+
 /// Feeds `tokens` from position `pos0` in steps of `chunk` rows and returns
 /// the arg-max of every row's logits and the logits of the last row.
 fn feed<B: Gpu>(

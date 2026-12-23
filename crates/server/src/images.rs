@@ -13,6 +13,8 @@
 //! anything is decoded, and per request at most [`MAX_IMAGES`] images taking
 //! [`MAX_DECODED_BYTES`] of RGB pixels together. How many rows an image becomes
 //! is the model's business (its projector resizes it, `--image-max-tokens`).
+//!
+//! Video is not read, and a video part is refused by name ([`NO_VIDEO`]).
 
 use std::sync::Arc;
 
@@ -28,6 +30,17 @@ pub const MAX_PIXELS: u64 = 64 << 20;
 pub const MAX_IMAGES: usize = 64;
 /// The most decoded RGB bytes all images of one request may take together.
 pub const MAX_DECODED_BYTES: u64 = 256 << 20;
+
+/// Why a video part (`video_url` or `input_video`, as llama-server names them) is refused.
+/// Muse Glimmer reads video: its chat template writes `<|video|>` for such a part, and
+/// llama.cpp's `mtmd` puts the frames there between `<|vid_start|>` and `<|vid_end|>`, each
+/// with its time and its patches pooled. But the frames would have to be decoded from the
+/// video's file, and no video decoder under a licence this server takes code under (MIT, BSD
+/// or Apache-2.0) is part of it: llama.cpp decodes video with ffmpeg, which is LGPL or GPL.
+pub const NO_VIDEO: &str = "video input is not supported: its frames would have to be decoded, \
+                            and this server has no video decoder under a licence it may use \
+                            (llama.cpp decodes video with ffmpeg, which is LGPL or GPL); send \
+                            frames of it as images, which the model reads as pictures one by one";
 
 /// The image budget of one request, charged as each image is decoded.
 #[derive(Debug, Default)]

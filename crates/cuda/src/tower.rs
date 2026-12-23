@@ -1,5 +1,5 @@
-//! The kernels of the image tower (`qwen3vl_merger`): what its pass needs
-//! besides the matrix products, which are the tile kernels of [`Kernels`]
+//! The kernels of the image towers (`qwen3vl_merger`, `muse-glimmer-1.5`): what
+//! their passes need besides the matrix products, which are the tile kernels of [`Kernels`]
 //! (`crate::Kernels::matmul` over activations in the f16 form of
 //! `crate::Kernels::prepare_prefill_activations`).
 //!
@@ -11,11 +11,17 @@
 //!   the image;
 //! - the bias of query, key and value, the rotation of query and key by the
 //!   patch's row and column, and their f16 rows per head;
-//! - attention of every patch over every patch, no mask, on the tensor cores
-//!   (`kernels/tower_attention.cuh`).
+//! - attention of every patch of a window over every patch of it, no mask, on
+//!   the tensor cores (`kernels/tower_attention.cuh`): the whole image, or a
+//!   window of Muse Glimmer's sparse layers;
+//! - for Muse Glimmer (`kernels/tower_glimmer.cuh`): the layer norm in place
+//!   that starts its residual, the exact (erf) GELU, the learned positions at
+//!   each patch's place, the 2D rotation of query and key from three separate
+//!   products, and a gather of rows.
 //!
-//! Patches are in the merger's order (the 2 x 2 groups row by row, inside a
-//! group (0,0), (0,1), (1,0), (1,1)).
+//! Qwen's patches are in the merger's order (the 2 x 2 groups row by row,
+//! inside a group (0,0), (0,1), (1,0), (1,1)); Muse Glimmer's in the order of
+//! its windows, with each patch's place in a buffer.
 //!
 //! [`Kernels`]: crate::Kernels
 
@@ -45,8 +51,10 @@ const ROTATE_MAX_PAIRS: u32 = 128;
 /// Threads of [`TowerKernels::rotate_heads`]: at least one per pair.
 const ROTATE_THREADS: u32 = 128;
 
-/// The head sizes the attention has a kernel for, and its name.
-const ATTENTION_HEADS: [(u32, &str); 1] = [(72, "ares_tower_attention_d72")];
+/// The head sizes the attention has a kernel for, and its name: Qwen's towers have heads of 72
+/// values, Muse Glimmer's of 96.
+const ATTENTION_HEADS: [(u32, &str); 2] =
+    [(72, "ares_tower_attention_d72"), (96, "ares_tower_attention_d96")];
 
 /// The shape of the tower's attention over one image: `n_head` heads of
 /// `head_dim` values for each of `n_patches` patches.
@@ -106,6 +114,11 @@ pub struct TowerKernels {
     place: Function,
     positions: Function,
     rotate_heads: Function,
+    norm_f32: Function,
+    gelu_erf_f16: Function,
+    positions_at: Function,
+    rotate_planes: Function,
+    gather: Function,
     attention: Vec<(u32, Function)>,
 }
 
@@ -126,6 +139,11 @@ impl TowerKernels {
             place: module.function("ares_tower_place")?,
             positions: module.function("ares_tower_positions")?,
             rotate_heads: module.function("ares_tower_rotate_heads")?,
+            norm_f32: module.function("ares_tower_norm_f32")?,
+            gelu_erf_f16: module.function("ares_tower_gelu_erf_f16")?,
+            positions_at: module.function("ares_tower_positions_at")?,
+            rotate_planes: module.function("ares_tower_rotate_planes")?,
+            gather: module.function("ares_tower_gather")?,
             attention: ATTENTION_HEADS
                 .iter()
                 .map(|(d, name)| Ok((*d, module.function(name)?)))
@@ -419,11 +437,220 @@ impl TowerKernels {
         unsafe { self.rotate_heads.launch(stream, [n_rows, 1, 1], [ROTATE_THREADS, 1, 1], 0, args) }
     }
 
+    /// Layer norm of `n_rows` rows of `n` f32 values in place:
+    /// `(x - mean) / sqrt(variance + eps) * weight + bias`, the mean and
+    /// variance in f32. Muse Glimmer's norm before its blocks (`v.pre_ln`),
+    /// whose output is the residual. `n` a multiple of 4.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` must
+    /// address `n_rows * n` f32 values, 16-byte aligned, and `weight` and
+    /// `bias` `n` each.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        n: u32,
+        n_rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if n == 0 || !n.is_multiple_of(4) {
+            return Err(invalid("tower norm", format!("rows of {n} values: a multiple of 4")));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let shared = self.row_shared("tower norm", &self.norm_f32, n)?;
+        let args = Args::new().ptr(x).ptr(weight).ptr(bias).u32(n).f32(eps);
+        // SAFETY: the argument list matches ares_tower_norm_f32; the ranges are the caller's
+        // guarantee.
+        unsafe { self.norm_f32.launch(stream, [n_rows, 1, 1], [ROW_THREADS, 1, 1], shared, args) }
+    }
+
+    /// The exact GELU, `0.5 x (1 + erf(x / sqrt 2))`, of `y + bias` for
+    /// `n_rows` rows of `n` values, written as [`TowerKernels::gelu_f16`]
+    /// writes the tanh one: rows of `n_pad` f16 activations whose values from
+    /// `n` on are zero. `bias` may be [`DevicePtr::NULL`] for none (Muse
+    /// Glimmer's adapter has no biases).
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::gelu_f16`], `bias` addressing `n` values unless null.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gelu_erf_f16(
+        &self,
+        stream: &Stream,
+        y: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+        n_pad: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        if n == 0 || n_pad < n {
+            return Err(invalid("tower GELU", format!("rows of {n} values padded to {n_pad}")));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let shared = self.row_shared("tower GELU", &self.gelu_erf_f16, n_pad)?;
+        let args = Args::new().ptr(y).ptr(bias).ptr(out).u32(n).u32(n_pad).u32(n_rows);
+        // SAFETY: the argument list matches ares_tower_gelu_erf_f16; the ranges are the
+        // caller's guarantee.
+        unsafe {
+            self.gelu_erf_f16.launch(stream, [n_rows, 1, 1], [ROW_THREADS, 1, 1], shared, args)
+        }
+    }
+
+    /// The learned positions at each patch's place, in place: `x += position`
+    /// for the `pw * ph` patches of `x` in any order, patch `p` at column
+    /// `pos[2 p]` and row `pos[2 p + 1]` (u32), its position the `side` x
+    /// `side` table (rows `y * side + x` of `n` values) resized bilinearly to
+    /// the `pw` x `ph` grid with ggml's half-cell centres (no aligned corners),
+    /// in f32 in ggml's order of operations. No bias: Muse Glimmer's patches
+    /// have none.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` must
+    /// address `pw * ph * n` f32 values, `table` `side * side * n` and `pos`
+    /// `2 * pw * ph` u32 values, each place inside the grid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn positions_at(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        table: DevicePtr,
+        pos: DevicePtr,
+        n: u32,
+        side: u32,
+        pw: u32,
+        ph: u32,
+    ) -> Result<()> {
+        let patches = u64::from(pw) * u64::from(ph);
+        if n == 0 || side == 0 || patches > u64::from(u32::MAX) {
+            return Err(invalid(
+                "tower positions",
+                format!("a grid of {pw} x {ph} patches of {n} values from a table of side {side}"),
+            ));
+        }
+        if patches == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(x).ptr(table).ptr(pos).u32(n).u32(side).u32(pw).u32(ph);
+        // SAFETY: the argument list matches ares_tower_positions_at.
+        unsafe {
+            self.positions_at.launch(stream, [patches as u32, 1, 1], [ROW_THREADS, 1, 1], 0, args)
+        }
+    }
+
+    /// Query, key and value of patches `p0 .. p0 + n_rows` of an image of
+    /// `shape.n_patches` patches as the attention reads them, from three
+    /// products: `planes` holds the query's `n_rows` rows of `shape.width()`
+    /// values, then the key's, then the value's, and `bias` their three biases
+    /// one after the other. Written into `heads` in the form of
+    /// [`HeadShape::bytes`], query and key rotated by llama.cpp's 2D rotation
+    /// (`build_rope_2d`): a head's values are pairs of neighbours `(2 i, 2 i + 1)`,
+    /// the first half of the pairs turns by the patch's column + 1, the second
+    /// by its row + 1 (`pos[2 p]` and `pos[2 p + 1]`, as for
+    /// [`TowerKernels::positions_at`]), pair `i` of a half by
+    /// `position * step^i`, the angle built by multiplying on in f32.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `planes`
+    /// must address `3 * n_rows * shape.width()` f32 values, `bias`
+    /// `3 * shape.width()`, `pos` `2 * shape.n_patches` u32 values and `heads`
+    /// [`HeadShape::bytes`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rotate_planes(
+        &self,
+        stream: &Stream,
+        planes: DevicePtr,
+        bias: DevicePtr,
+        heads: DevicePtr,
+        pos: DevicePtr,
+        shape: HeadShape,
+        p0: u32,
+        n_rows: u32,
+        step: f32,
+    ) -> Result<()> {
+        let pairs = shape.head_dim / 2;
+        let fits = p0.checked_add(n_rows).is_some_and(|end| end <= shape.n_patches);
+        if !shape.head_dim.is_multiple_of(4) || pairs > ROTATE_MAX_PAIRS || !fits {
+            return Err(invalid(
+                "tower rotation",
+                format!(
+                    "patches {p0} .. {p0} + {n_rows} of {} with heads of {} values (a multiple \
+                     of 4, at most {})",
+                    shape.n_patches,
+                    shape.head_dim,
+                    2 * ROTATE_MAX_PAIRS
+                ),
+            ));
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(planes)
+            .ptr(bias)
+            .ptr(heads)
+            .ptr(pos)
+            .u32(shape.n_head)
+            .u32(shape.head_dim)
+            .u32(shape.pitch())
+            .u32(shape.n_patches)
+            .u32(p0)
+            .u32(n_rows)
+            .f32(step);
+        // SAFETY: the argument list matches ares_tower_rotate_planes.
+        unsafe {
+            self.rotate_planes.launch(stream, [n_rows, 1, 1], [ROTATE_THREADS, 1, 1], 0, args)
+        }
+    }
+
+    /// Rows by index: `dst[r] = src[index[r]]` for `n_rows` rows of `width`
+    /// f32 values (`width` a multiple of 4), `index` u32 values.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `dst` must
+    /// address `n_rows * width` f32 values and `index` `n_rows` u32 values,
+    /// each the index of a row of `src`; `src` and `dst` must not overlap and
+    /// both be 16-byte aligned.
+    pub unsafe fn gather(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        index: DevicePtr,
+        n_rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        if width == 0 || !width.is_multiple_of(4) {
+            return Err(invalid("tower gather", format!("rows of {width} values")));
+        }
+        let quads = u64::from(n_rows) * u64::from(width / 4);
+        if quads == 0 {
+            return Ok(());
+        }
+        let blocks = blocks_of(quads, VALUE_THREADS, "tower gather")?;
+        let args = Args::new().ptr(src).ptr(dst).ptr(index).u32(n_rows).u32(width);
+        // SAFETY: the argument list matches ares_tower_gather.
+        unsafe { self.gather.launch(stream, [blocks, 1, 1], [VALUE_THREADS, 1, 1], 0, args) }
+    }
+
     /// Attention of every patch over every patch, head by head:
     /// `out[p][h * d ..] = sum_j softmax_j(q_p . k_j * scale) v_j` from `heads`
     /// in the form of [`HeadShape::bytes`], written as rows of `shape.width()`
     /// f32 values. Products of f16 operands with f32 sums, the softmax in f32,
-    /// the probabilities rounded to f16 for the second product.
+    /// the probabilities rounded to f16 for the second product. The whole image
+    /// is one window of [`TowerKernels::attention_window`].
     ///
     /// # Safety
     ///
@@ -438,6 +665,36 @@ impl TowerKernels {
         shape: HeadShape,
         scale: f32,
     ) -> Result<()> {
+        // SAFETY: the caller's guarantee; the window is the whole image.
+        unsafe { self.attention_window(stream, heads, out, shape, 0, shape.n_patches, scale) }
+    }
+
+    /// The attention of the patches `first .. first + count` of an image among
+    /// themselves, as [`TowerKernels::attention`] computes it for all of them:
+    /// their queries attend their keys only, and their rows of `out` are
+    /// written, no other. Muse Glimmer's sparse layers attend in windows, which
+    /// its patch order makes ranges of patches.
+    ///
+    /// # Safety
+    ///
+    /// As [`TowerKernels::attention`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attention_window(
+        &self,
+        stream: &Stream,
+        heads: DevicePtr,
+        out: DevicePtr,
+        shape: HeadShape,
+        first: u32,
+        count: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if first.checked_add(count).is_none_or(|end| end > shape.n_patches) {
+            return Err(invalid(
+                "tower attention",
+                format!("a window of {count} patches at {first} of {}", shape.n_patches),
+            ));
+        }
         let Some((_, function)) = self.attention.iter().find(|(d, _)| *d == shape.head_dim) else {
             return Err(invalid(
                 "tower attention",
@@ -448,14 +705,29 @@ impl TowerKernels {
                 ),
             ));
         };
-        if shape.n_patches == 0 || shape.n_head == 0 {
+        if count == 0 || shape.n_head == 0 {
             return Ok(());
         }
         let shared = 2 * 2 * ATTENTION_KEYS * (shape.pitch() + 8) * 2;
+        if shared > self.device.info().max_shared_per_block_optin {
+            return Err(invalid(
+                "tower attention",
+                format!("heads of {} values need {shared} bytes of shared memory", shape.head_dim),
+            ));
+        }
+        if shared > 48 << 10 {
+            function.allow_dynamic_shared(shared)?;
+        }
         let scale_log2 = (f64::from(scale) * std::f64::consts::LOG2_E) as f32;
-        let args =
-            Args::new().ptr(heads).ptr(out).u32(shape.n_patches).u32(shape.n_head).f32(scale_log2);
-        let grid = [shape.n_patches.div_ceil(ATTENTION_QUERIES), shape.n_head, 1];
+        let args = Args::new()
+            .ptr(heads)
+            .ptr(out)
+            .u32(shape.n_patches)
+            .u32(shape.n_head)
+            .u32(first)
+            .u32(count)
+            .f32(scale_log2);
+        let grid = [count.div_ceil(ATTENTION_QUERIES), shape.n_head, 1];
         // SAFETY: the argument list matches ares_tower_attention_*.
         unsafe { function.launch(stream, grid, [ATTENTION_THREADS, 1, 1], shared, args) }
     }

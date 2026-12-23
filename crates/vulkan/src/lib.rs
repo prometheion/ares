@@ -100,6 +100,7 @@
 
 mod attention;
 mod device;
+mod dflash;
 #[cfg(test)]
 mod division;
 mod error;
@@ -135,6 +136,10 @@ pub use device::{
     ComponentType, CooperativeMatrix, Device, DeviceInfo, DeviceType, MemInfo, PciAddress, Wait,
     device_count, devices,
 };
+pub use dflash::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,
+    DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
+};
 pub use error::{Error, HeapState, Result};
 pub use experts::{
     EXPERT_DEFAULT_POLLS, EXPERT_MAX_EXPERTS, EXPERT_MAX_K, EXPERT_MAX_POLLS, ExpertChoice,
@@ -153,8 +158,8 @@ pub use kernels::{
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
-    NormKind, OutputGate, RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord,
-    Wire, partial_wire_bytes,
+    NormKind, OutputGate, RecurrentShape, RopeParams, RopeYarn, Segment, StateFormat, StepDims,
+    StepRecord, Wire, partial_wire_bytes,
 };
 pub use memory::{
     DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,

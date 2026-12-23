@@ -270,7 +270,9 @@ fn version_prints_what_the_binary_is_and_exits_cleanly() {
         assert!(output.status.success(), "{flag}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(stdout, format!("{}\n", ares_server::BUILD_INFO), "{flag}");
-        assert!(stdout.starts_with(&format!("ares {} (", env!("CARGO_PKG_VERSION"))));
+        // A release names its tag, any other build its commit; never the version alone.
+        let name = stdout.strip_prefix("ares ").unwrap().split_once(" (").unwrap().0;
+        assert_ne!(name, env!("CARGO_PKG_VERSION"), "{stdout}");
         assert!(output.stderr.is_empty(), "no log noise for {flag}");
     }
 }

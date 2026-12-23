@@ -770,6 +770,12 @@ async fn what_the_server_does_not_do_is_a_400_that_names_it() {
             "images are not fetched from URLs",
         ),
         (json!({"input": [{"type": "item_reference", "id": "msg_1"}]}), "item_reference"),
+        (
+            json!({"input": [{"role": "user", "content": [
+                {"type": "input_video", "video_url": "data:video/mp4;base64,AA"},
+            ]}]}),
+            "the type 'input_video' is not supported: video input is not supported",
+        ),
         (json!({"reasoning": {"summary": "detailed"}}), "reasoning.summary \"detailed\""),
         (json!({"top_k": 20}), "top_k is not supported"),
         (json!({"temperature": "hot"}), "temperature must be a number"),

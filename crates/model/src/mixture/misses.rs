@@ -22,9 +22,10 @@
 //! In a step of up to `Options::cpu_rows` rows the CPU takes part (`hybrid/wide.rs` of the
 //! store): of the misses in the RAM tier, those that the cost model gives it (the fewest
 //! rows first) are computed from the rows' mixed input, which the part copies to the host
-//! when it enqueues the layer ([`Part::cpu_act`]), and their sums are added to the layer's
-//! output behind the rounds ([`Part::add_cpu_sums`]). The layer is done when the rounds and
-//! the CPU are.
+//! when it enqueues the layer ([`Part::cpu_act`]), and their sums are added to the rows'
+//! sums behind the rounds ([`Part::add_cpu_sums`]). The layer is done when the rounds and
+//! the CPU are: then the rows' sums, which come to the same bits in whatever order the
+//! rounds and the CPU added to them, go into the layer's output ([`Part::fold_experts`]).
 //!
 //! [`Misses::advance`] never waits. The caller serves the store and calls it again.
 
@@ -594,7 +595,8 @@ impl<B: MixtureGpu> Misses<B> {
         Ok(())
     }
 
-    /// Ends the layer once the CPU's sums have been added too.
+    /// Ends the layer once the CPU's sums have been added too: the rows' sums go into the
+    /// layer's output.
     fn finish(
         &mut self,
         part: &mut Part<B>,
@@ -605,6 +607,7 @@ impl<B: MixtureGpu> Misses<B> {
         if !self.serve_cpu(part, env, feed)? {
             return Ok(Progress::Waiting);
         }
+        part.fold_experts(env)?;
         if self.stats.cpu_experts > 0 {
             self.stats.cpu_wait = ended.elapsed();
         }

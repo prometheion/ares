@@ -151,6 +151,10 @@ pub struct TensorPlan {
     /// memory (it then opens a mailbox for those), else the peer route. Three cards of which
     /// two reach each other directly use that link for their pair.
     pub routes: Vec<Route>,
+    /// Per device, the time of a read of a stream mixer measured at load ([`read_time`]), which
+    /// named the mixer (the fastest, unless the mixer was given) and the shares of the recurrent
+    /// heads; empty where nothing was measured (a plan by numbers).
+    pub reads: Vec<Duration>,
 }
 
 impl TensorPlan {
@@ -501,6 +505,7 @@ impl Placement {
                 choice: choice.clone(),
                 route,
                 routes: if routes.is_empty() { vec![route; n] } else { routes.to_vec() },
+                reads: Vec::new(),
             }),
             trial: None,
             layers: None,
@@ -752,9 +757,29 @@ fn core_shares(
     shares
 }
 
+/// The rounds of 64 reads [`read_time`] times on a device. The fastest counts: what else runs on
+/// the host or the device (a launch that waits for a core, a clock that still rises) makes a
+/// round slower, never faster. One round made the RTX 3060 the mixer of two cards beside an
+/// RTX 4070, whose reads are some 1.5 times as fast, at one of four loads under a load average
+/// of 24 (#363, 2026-12-22), and the plan and its bits went with it.
+pub const READ_ROUNDS: u32 = 9;
+
+/// The fastest of `rounds` times `round` measured.
+fn fastest_round(
+    rounds: u32,
+    mut round: impl FnMut() -> Result<Duration, Error>,
+) -> Result<Duration, Error> {
+    let mut fastest = Duration::MAX;
+    for _ in 0..rounds {
+        fastest = fastest.min(round()?);
+    }
+    Ok(fastest)
+}
+
 /// How long a read of a stream mixer of the model's sizes takes on `device`:
 /// the two fused launches over weights of the first layer's types, which are
-/// bound by the device's memory as the model's dense products are.
+/// bound by the device's memory as the model's dense products are; the fastest
+/// of nine rounds (`READ_ROUNDS`).
 pub fn read_time<B: MixtureGpu>(
     device: &B::Device,
     c: &Config,
@@ -819,9 +844,11 @@ pub fn read_time<B: MixtureGpu>(
         Ok(())
     };
     run(8)?;
-    let started = Instant::now();
-    run(64)?;
-    Ok(started.elapsed() / 64)
+    fastest_round(READ_ROUNDS, || {
+        let started = Instant::now();
+        run(64)?;
+        Ok(started.elapsed() / 64)
+    })
 }
 
 /// Whether the stream mixers of the model run as fused reads, which two devices that share every
@@ -957,7 +984,12 @@ pub(super) fn choose<B: MixtureGpu>(
                     return Err(Error::Invalid(format!("{} {SHARE_ONE_CARD}", named_twice(card))));
                 }
                 Some(choice) => {
-                    Placement::tensor(c, w, part, &memory, &choice, shared.route, &routes)?
+                    let mut placement =
+                        Placement::tensor(c, w, part, &memory, &choice, shared.route, &routes)?;
+                    if let Some(tensor) = placement.tensor.as_mut() {
+                        tensor.reads = times.iter().map(|t| Duration::from_secs_f64(*t)).collect();
+                    }
+                    placement
                 }
                 None => {
                     speeds = None;
@@ -1186,6 +1218,24 @@ mod bounds_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read's time is the fastest of its rounds: one slow round, as a launch that waited for
+    /// a core makes it, does not make the device the slower one (#363).
+    #[test]
+    fn a_reads_time_is_the_fastest_of_its_rounds() {
+        let us = Duration::from_micros;
+        let mut rounds = [us(31), us(90), us(19), us(24)].into_iter();
+        let mut timed = 0;
+        let fastest = fastest_round(4, || {
+            timed += 1;
+            Ok(rounds.next().unwrap())
+        });
+        assert_eq!(fastest.unwrap(), us(19));
+        assert_eq!(timed, 4);
+        // A round that fails fails the measurement.
+        let failed = fastest_round(3, || Err(Error::Invalid("no device".to_owned())));
+        assert!(failed.is_err());
+    }
 
     /// Two loads whose devices report free VRAM a few megabytes apart give both devices the
     /// same share of the experts, and every expert the same owner (#167): the share followed

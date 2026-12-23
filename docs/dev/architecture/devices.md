@@ -22,6 +22,7 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
 | Ada | 8.9 | RTX 40 | built and opened |
 | Blackwell | 12.0 | RTX 50 (tested on an RTX 5060 Ti, #25) | built and opened |
 | Turing | 7.5 | RTX 20, GTX 16 | built and opened; the GPU suite has not run on such a card (#26) |
+| Ampere (data centre) | 8.0 | A100, A30 | built only when `ARES_CUDA_ARCHS` names 80, as the release binary's does (`75,80,86,89,120`, [releases.md](../releases.md)); untested |
 | anything else | | | Vulkan |
 
 - **A build** has machine code for its classes only and no PTX, so no other GPU compiles the
@@ -36,6 +37,13 @@ CUDA runs only on tested classes. Every other GPU runs through the Vulkan backen
   classes, and says other GPUs run through Vulkan.
 - **The server's device choice** (`--devices`, or every device the driver reports) skips such a
   device with a log line while another remains, and refuses when none does.
+- **The driver's version** is read first when the library is loaded, before the other symbols
+  are bound: a driver older than `ares_cuda::DRIVER_NEEDED` (the major version of the toolkit
+  that built the kernels, 13 at least; machine code of 13.x runs on every 13.x driver) is
+  `Error::DriverTooOld`, which names both versions, and the server's default choice takes
+  Vulkan with a warning that names the classes a newer driver runs through CUDA. The old driver
+  is not asked for its devices, so the warning promises nothing for them; a build without
+  kernels takes Vulkan without one.
 - Every built class is Turing or newer, so every device that opens has the tensor-core kernels
   (prefill, attention, many-row experts, the image tower). There is no path without them.
 
@@ -392,7 +400,13 @@ every stream mixer, the routers, the attention layers with all their K and V, an
 worker holds a share of the recurrent heads (`core_share`), maybe the shared expert, and the
 experts it owns, and computes them. With `core_share` 1 and the shared expert on the mixer, the
 worker holds experts only: the second card is one more tier between the main card's slots and
-RAM, and computes what it holds.
+RAM, and computes what it holds. The mixer is the device whose read of a stream mixer is
+fastest (`placement::read_time`: the fastest of nine rounds of 64 reads, since other work on the
+host or the card only slows a round; with one round the RTX 3060 mixed beside the RTX 4070 at
+one load of four under load, #363). The load logs each device's read time and the margin of the
+mixer (`plan: a read of a stream mixer at load, the fastest of 9 rounds: device 0 ... us, device
+1 ... us; device 0 mixes, the fastest by ... us`), or how much slower a mixer is that was given
+(the first of `--devices`, or the split kept for the prompt cache).
 
 Lending the bytes instead (copying an expert from the second card to the first when picked) is
 not built: here the second card's link is slower than an upload from page-locked RAM to the

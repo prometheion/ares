@@ -10,7 +10,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "dev/**"]
   pull_request:
 
 # A check on a public repository needs no more, and a pull request from a fork
@@ -38,6 +38,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Doc links
         run: python3 tools/check-doc-links.py
+      # A release takes its notes from CHANGELOG.md: its form is checked on every change.
+      - name: Changelog
+        run: |
+          python3 tools/release.py check
+          python3 tools/test_release.py
+      - name: Tests of the load tool
+        run: python3 tools/test_agent_load.py
 
   # The three that build the kernels and shaders run side by side, each with a
   # cache of its own, so the slowest of them sets the time of a run.

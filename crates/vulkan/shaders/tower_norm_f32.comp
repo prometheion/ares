@@ -1,0 +1,52 @@
+#version 450
+#include "tower_common.glsl"
+
+// Layer norm of `n_rows` rows of `n` f32 values in place (CUDA's `ares_tower_norm_f32`):
+// `(x - mean) / sqrt(variance + eps) * weight + bias`, the mean and variance in f32 over the
+// values less the row's first value, as there (a row far from zero keeps the digits of its
+// spread; here also the division, which Vulkan does not round correctly, is of the small mean
+// of the differences). Muse Glimmer's norm before its blocks (`v.pre_ln`), whose output is the
+// residual. One workgroup per row; the row is read from memory in each pass and every
+// invocation writes only values it has read, after the statistics of the whole row are known
+// (the first value too: every invocation has read it before the first sum). `n` a multiple of 4.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t weight;
+    uint64_t bias;
+    uint n;
+    uint n_rows;
+    float eps;
+} pc;
+
+void main() {
+    const uint64_t g = ares_group();
+    if (g >= uint64_t(pc.n_rows)) {
+        return;
+    }
+    const uint n = pc.n;
+    const uint64_t src = pc.x + 4 * g * n;
+    const float shift = ldf(src);
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 256) {
+        precise float d = ldf(src + 4 * uint64_t(i)) - shift;
+        sum += d;
+    }
+    // The mean less the shift.
+    const float mean = tower_block_sum(sum) / float(n);
+    float squares = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 256) {
+        precise float d = (ldf(src + 4 * uint64_t(i)) - shift) - mean;
+        squares += d * d;
+    }
+    const float variance = tower_block_sum(squares) / float(n);
+    const float scale = 1.0 / sqrt(variance + pc.eps);
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 256) {
+        precise float d = (ldf(src + 4 * uint64_t(i)) - shift) - mean;
+        precise float v = d * scale;
+        precise float w = v * ldf(pc.weight + 4 * uint64_t(i));
+        precise float r = w + ldf(pc.bias + 4 * uint64_t(i));
+        FloatRef(src + 4 * uint64_t(i)).v[0] = r;
+    }
+}

@@ -30,6 +30,9 @@ pub struct Rope {
     /// The base of the geometric series of rotation frequencies (qwen35:
     /// `rope.freq_base`).
     pub freq_base: f32,
+    /// How the angles are scaled past the trained context, `None` for not at
+    /// all (`rope.scaling.*`, [`crate::yarn`]).
+    pub yarn: Option<crate::yarn::Yarn>,
 }
 
 /// The attention layers.
@@ -261,6 +264,15 @@ impl Shape {
         self.rotary.get(layer).copied().unwrap_or(true)
     }
 
+    /// Whether some attention layer rotates its positions without a window, so
+    /// that positions past the trained context reach the rotation and a load may
+    /// scale them (YaRN, `crate::yarn`). A model whose rotated layers are all
+    /// windowed never sees a distance past its window.
+    pub fn rotates_whole_context(&self) -> bool {
+        (0..self.n_layer())
+            .any(|l| self.is_attention(l) && self.rotates(l) && self.window(l).is_none())
+    }
+
     /// Whether layer `layer` can keep its K and V in a per-sequence ring of
     /// `window` cells rather than in the full-context pages: a sliding layer
     /// whose formats have no exact entries and whose attention has no indexer.
@@ -339,6 +351,7 @@ mod tests {
                     normal: true,
                     sections: [22, 21, 21, 0],
                     freq_base: 500000.0,
+                    yarn: None,
                 },
             },
             recurrent: Recurrent {
@@ -372,6 +385,19 @@ mod tests {
         assert!(!shape.ringed(0, q4, 512));
         // A context no larger than the ring keeps the pages.
         assert_eq!(sliding_shape(2048).ring_pages(q8, 512), 0);
+    }
+
+    /// A model whose rotated layers are all windowed (Muse Glimmer's layout: the global
+    /// layer has no rotation) never sees a rotated distance past its window, so a load does
+    /// not scale its positions; one global layer that rotates is enough to need it (#344).
+    #[test]
+    fn positions_reach_the_rotation_only_through_a_layer_without_a_window() {
+        let mut shape = sliding_shape(1 << 20);
+        assert!(!shape.rotates_whole_context());
+        shape.rotary = vec![true; 4];
+        assert!(shape.rotates_whole_context());
+        shape.windows = vec![Some(2048); 4];
+        assert!(!shape.rotates_whole_context());
     }
 
     /// The ring holds the live span of a full step in cells, whatever the window and the step:

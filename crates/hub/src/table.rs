@@ -51,8 +51,10 @@ pub struct Named {
     /// one of them in place of its own table (`--ngram-table`). Empty where the model has none
     /// or no quant keeps the table apart ([`Quant::table`]).
     pub tables: &'static [Table],
-    /// The norms that tell a file of this model, whatever its quant, from other models' files.
-    pub family: &'static [Norm],
+    /// The norms that tell a file of this model from other models' files: a set for each version of
+    /// the weights its quants are made of (Muse Glimmer's UD-Q4_K_XL is made of others than its
+    /// other quants), one of which a file has whole.
+    pub family: &'static [&'static [Norm]],
     /// The metadata and the tensors every quant has (`data/<name>.shape`).
     pub shape: &'static str,
     /// The tensors' types of every quant, in the order of the shape (`data/<name>.types`).
@@ -247,8 +249,8 @@ impl Named {
     /// left them; a finetune that trained them is not.
     pub fn is_of<'a>(&self, architecture: &str, data: &dyn Fn(&str) -> Option<&'a [u8]>) -> bool {
         let is = |norm: &Norm| data(norm.tensor).is_some_and(|data| sha256(data) == norm.sha256);
-        let known = self.architecture == architecture && !self.family.is_empty();
-        known && self.family.iter().all(is)
+        let has = |set: &&[Norm]| !set.is_empty() && set.iter().all(is);
+        self.architecture == architecture && self.family.iter().any(has)
     }
 
     /// Whether the MTP block of a file of this model (`data`, of a tensor by its name) is one of
