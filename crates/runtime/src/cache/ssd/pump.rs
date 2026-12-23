@@ -597,6 +597,24 @@ impl Cache {
         self.ssd.as_mut().expect("checked above").cut(Some(hash));
     }
 
+    /// The runs that come back from the drive give way: they end where they are, and the pages
+    /// they hold are the index's alone, so that a request that runs gets them. Whether any had
+    /// pages. The requests that wait for them go on with what the cache has. A run is for one
+    /// that waits, and what runs goes before it: until 2026-12-23 a run held its pages, and a
+    /// running request that found no other was ended as one that fills the pool alone, in the
+    /// middle of its reply (#491, `tests/cache/histories.rs`).
+    pub(crate) fn runs_give_way(&mut self, pool: &mut PagePool) -> bool {
+        let Some(ssd) = &mut self.ssd else { return false };
+        let mut gave = false;
+        for job in ssd.jobs.iter_mut().filter(|job| !job.held.pages().is_empty()) {
+            // The next round takes it off the list, once its reads are back.
+            job.failed |= job.done < job.pages.len();
+            std::mem::take(&mut job.held).release(pool);
+            gave = true;
+        }
+        gave
+    }
+
     /// Lets go of the pages of the runs that ended in the last pump: the
     /// index alone holds them now. The trim after that pump calls it when it
     /// is done, so that it never takes a run from the prompt that waited for

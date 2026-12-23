@@ -1362,6 +1362,7 @@ impl Conductor {
     /// One pass of the admission accounting: the pages the parts in
     /// `self.parts` claim, then who starts.
     fn settle(&mut self) -> Outcome {
+        self.runs_give_way_to_the_step();
         let mut claims = self.admission.begin(self.pool.free_pages());
         // The sequence of a paused step is in the middle of its rows.
         if let Some(p) = self.paused {
@@ -1383,6 +1384,27 @@ impl Conductor {
         }
         let index = self.cache.as_mut().map(|cache| &mut cache.index);
         claims.settle(&mut View { pool: &self.pool, slots: &self.slots, index })
+    }
+
+    /// When the pages the step must have are more than the pool can give, the runs that come
+    /// back from the drive for waiting requests let go of theirs, before anybody gives way.
+    fn runs_give_way_to_the_step(&mut self) {
+        let Some(cache) = &mut self.cache else { return };
+        let required: u32 = (self.parts.iter())
+            .filter(|part| !part.replay)
+            .filter_map(|part| {
+                let rows = match part.kind {
+                    PartKind::Prefill { .. } => part.rows,
+                    PartKind::Window => 1,
+                };
+                let a = self.slots[part.slot as usize].as_ref()?;
+                Some(a.cells.pages_to_append(&self.pool, u64::from(rows)))
+            })
+            .sum();
+        let free = self.pool.free_pages();
+        if required > free && required > free + cache.index.evictable(&self.pool) {
+            cache.runs_give_way(&mut self.pool);
+        }
     }
 
     /// Gives up `pages` cached pages that no sequence holds, from the ends of

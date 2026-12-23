@@ -8,9 +8,10 @@
 //! was the right state.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ares_runtime::{RuntimeConfig, SsdConfig, SsdLog, SyntheticConfig, SyntheticModel};
+use ares_runtime::{RuntimeConfig, SsdConfig, SsdGate, SsdLog, SyntheticConfig, SyntheticModel};
 
 use super::*;
 
@@ -683,5 +684,50 @@ fn requests_that_share_a_run_from_ssd_wait_for_it_together() {
     assert_eq!(s.counters.ssd.imports, 1, "one run serves all four: {s}");
     // 38 pages and the tail of the request's end (608).
     assert_eq!(s.counters.ssd.pages_read, 39, "{s}");
+    e.consistent();
+}
+
+/// A run that comes back from the drive for a request that waits held its pages of the pool, and
+/// the request that ran, which found no other, was ended in the middle of its reply as one that
+/// fills the pool alone (found by `histories`, seed 780).
+#[test]
+fn a_run_from_the_drive_gives_way_to_the_request_that_runs() {
+    let dir = TempDir::new("gives_way");
+    let model = model(7, |_| {});
+    // 41 pages of the pool's 64.
+    let long = text_of(1, 640);
+    let e = engine(&model, config(64, 8, Some(store(&dir.0))));
+    let first = e.ask(&long, 10);
+    drop(e);
+
+    // The drive reads 24 pages of the run, and the others once the running request has ended.
+    let (reads, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let gate = {
+        let ended = ended.clone();
+        SsdGate(Arc::new(move || {
+            let late = reads.fetch_add(1, Ordering::SeqCst) >= 24;
+            while late && !ended.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }))
+    };
+    let ssd = SsdConfig { before_read: Some(gate), ..store(&dir.0) };
+    // Steps slow enough for the drive to come between them.
+    let e = engine_with(&model, config(64, 8, Some(ssd)), |host| {
+        host.with_observer(|_| std::thread::sleep(Duration::from_micros(200)))
+    });
+    // 13 pages, and 45 with its reply.
+    let runs = text_of(2, 200);
+    let running = start(&e.rt, request(&runs, Some(520))).expect("accepted");
+    wait_until("the other request runs", &e.rt, |all| !all.is_empty());
+    let second = format!("{long}{}{}", first.run.text, text_of(3, 30));
+    let waits = start(&e.rt, request(&second, Some(10))).expect("accepted");
+    let running = running.finish();
+    ended.store(true, Ordering::SeqCst);
+    assert_eq!(running.text, fresh(&runs, 520));
+    assert_eq!(waits.finish().text, fresh(&second, 10));
+    let s = e.snapshot();
+    assert_eq!(s.counters.requests_exhausted, 0, "{s}");
+    assert!(s.counters.ssd.imports_cut > 0, "the run had room beside the reply: {s}");
     e.consistent();
 }
