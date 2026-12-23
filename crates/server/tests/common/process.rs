@@ -37,14 +37,14 @@ fn cache_home() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cache-home")
 }
 
-/// The drafters the tests name for the file `model` where they say nothing of them: its MTP block
-/// where Ares's table knows the model, or none where that has no block. Named by nobody, a known
-/// model's first load fetches every drafter it has and measures them for minutes.
+/// The drafters the tests name for the file `model` where they say nothing of them, if Ares's table
+/// knows the model: the MTP block the file carries, or none. Named by nobody, a known model's first
+/// load fetches every drafter it has and measures them for minutes.
 pub fn drafters_of(model: &Path) -> Option<&'static str> {
     let gguf = ares_gguf::Gguf::open(model).ok()?;
     let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
-    let named = ares_hub::table::family(gguf.architecture()?, &data)?;
-    Some(if named.mtp_by_default { "mtp" } else { "none" })
+    ares_hub::table::family(gguf.architecture()?, &data)?;
+    Some(if ares_model::drafters::Full::mtp(&gguf).is_some() { "mtp" } else { "none" })
 }
 
 /// The port `offset` of a suite whose ports start at `ARES_TEST_PORT`, or at
