@@ -37,12 +37,10 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #245 for agent runs: an idle conversation does not slow every later request;
   - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today; in work);
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
-- **Vulkan** (#42, with the AMD and Intel testers):
+- **Vulkan** (#42, with the AMD testers):
   - #486: many-row expert kernels, so that mixtures read long prompts in wide steps (97 tokens a second on an RX 9070 XT today; in work);
-  - #256: Intel's subgroup width;
   - several cards and `--vram`.
 - **Hardware:**
-  - #207: integrated GPUs with unified memory;
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafters by default:** #492: without `--drafters` Ares looks for a model's MTP block and DFlash drafter and uses the one that measures faster, or both (in work).
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
@@ -96,6 +94,7 @@ These do not wait for the profile.
   - server bounds: #402;
   - inputs: #471 (NVFP4 files with a scale for each matrix).
 - **Features:** #360, #27, #282, #328, #310, #312.
+- **Hardware**, with testers who have it: #256 Intel's subgroup width, #207 integrated GPUs with unified memory.
 - **FP4 on Blackwell** (#444): Basalt's prompt kernels for NVFP4 and MXFP4 files, taken over once such files load right (#471).
 
 ## Tests
