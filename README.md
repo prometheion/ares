@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Linux · NVIDIA (CUDA 13) · AMD and Intel (Vulkan) · Apache 2.0
+  Linux · NVIDIA (CUDA 13) · AMD (Vulkan) · Apache 2.0
 </p>
 
 Ares is a local inference server for GGUF models on one to a few consumer GPUs. It is compatible
@@ -27,7 +27,7 @@ with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it.
 
 | | |
 |---|---|
-| Linux | with your GPU's driver: NVIDIA's, or a Vulkan 1.2 driver such as Mesa's for AMD and Intel |
+| Linux | with your GPU's driver: NVIDIA's, or a Vulkan 1.2 driver such as Mesa's for AMD. Intel and integrated GPUs are [not supported yet](docs/user/hardware.md#vulkan) |
 | [Rust](https://rustup.rs) | `rustup`; the repository picks the version |
 | CUDA toolkit 13 | for NVIDIA RTX 20, 30, 40 and 50 and GTX 16 cards; leave it out for any other GPU |
 | `glslc` 2024 or newer | for the Vulkan shaders, from the Vulkan SDK or LunarG's `shaderc` |
@@ -47,7 +47,7 @@ git clone https://github.com/prometheion/ares.git && cd ares \
 <details>
 <summary>No NVIDIA card, or an old <code>glslc</code></summary>
 
-- **AMD, Intel or another GPU:** do not install a CUDA toolkit, not even a distribution's
+- **AMD or another GPU:** do not install a CUDA toolkit, not even a distribution's
   `nvidia-cuda-toolkit`. Without `nvcc` the build makes no CUDA kernels, and Ares runs every
   GPU through Vulkan.
 - **Ubuntu 24.04** ships a `glslc` that is too old for the shaders. Take LunarG's:
