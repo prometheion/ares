@@ -257,14 +257,17 @@ impl Cache {
         });
         let found = found.count();
         let ssd = self.ssd.as_ref().expect("checked above");
+        let (all, missing) = match wanted.len() {
+            all if found == all => (all, "only what later turns replaced is not written"),
+            all => (all, "the others are computed again"),
+        };
         ssd.tell(
-            true,
+            found < all,
             format!(
                 "the prompt cache's drive did not take everything in the {} s a stop gives it: \
-                 {found} of the {} checkpoints that conversations go on from are there \
-                 with their pages, the newest first; the others are computed again",
+                 {found} of the {all} checkpoints that conversations go on from are there with \
+                 their pages, the newest first; {missing}",
                 ssd.stop_limit.as_secs(),
-                wanted.len()
             ),
         );
     }
