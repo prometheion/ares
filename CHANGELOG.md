@@ -55,6 +55,7 @@ the release's notes.
 - On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
 - A server that drafts with an MTP block no longer keeps short chains, and slower replies, for as long as it runs after a few unlucky drafts (#0)
+- With several requests at once a dense model's MTP block drafts each from its own hidden state (#0)
 
 ### Other
 
