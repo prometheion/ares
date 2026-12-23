@@ -242,38 +242,34 @@ issue with pauses of 41 and 24 s has gaps of the same shape. The log has a threa
 
 **On a slow drive.** The drive writes anything between 60 and 480 MB/s by its state, so the server's
 own writes were held at 70 MB/s with a cgroup limit (`systemd-run --user --scope -p
-IOWriteBandwidthMax=...`, measured with `dd`: 71.6 MB/s). In turn, both with `--cache`, shared
-machine (load 7 to 12 at the start of the second pair; 8 and 28 for the first, whose new code
-lacked the last fix, below):
+IOWriteBandwidthMax=...`, measured with `dd`: 71.6 MB/s). A B A B on the quiet machine (exclusive
+locks, load 2 to 4 at the start of each run), both with `--cache`, 2026-12-23, English, code and
+tools:
 
 | | turns a minute | tokens/s | first token, median (worst) | written while serving | waited | both cards idle | stop |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| New, 1 | 14.46 | 30.8 | 5.4 s (62.0 s) | 6.07 GB | 0 | 12 of 157 s | 104 s |
-| Before, 1 | 10.68 | 22.8 | 7.6 s (32.9 s) | 10.12 GB | 285 waits ran out | 47 of 213 s | 69 s |
-| New, 2 | 16.25 | 34.7 | 5.8 s (14.1 s) | 4.64 GB | 0 | 0 of 139 s | 94 s |
-| Before, 2 | 10.08 | 21.5 | 7.9 s (40.5 s) | 9.48 GB | 324 waits ran out | 50 of 226 s | 119 s |
+| New, 1 | 15.44 | 32.9 | 5.9 s (25.1 s) | 4.69 GB | 0 | 3 of 151 s | 59 s |
+| Before, 1 | 9.54 | 20.4 | 7.5 s (44.2 s) | 10.62 GB | 356 waits ran out | 57 of 241 s | 74 s |
+| New, 2 | 15.61 | 33.3 | 5.4 s (17.5 s) | 2.92 GB | 0.5 s | 3 of 143 s | not measured |
+| Before, 2 | 8.70 | 18.6 | 9.0 s (42.8 s) | 10.97 GB | 444 waits ran out | 68 of 263 s | not measured |
 
-The worst first token of the first new run was a bug of the change, fixed since: checkpoints that
-waited for the drive kept their places, a running conversation's new one was not taken, and its
-next turn replayed 7562 rows.
+The share of the prompt from the cache was 87.2 % in all four. The second new run dropped five
+checkpoints for the drive, the first none. An earlier state of the change kept the places of
+checkpoints that waited for the drive: a running conversation's new one was not taken, and its next
+turn replayed 7562 rows, 62 s to its first token.
 
-**On a quiet machine** (exclusive, load 2.4 to 4.0) the drive was fast that hour (236, 440 and 480
-MB/s), so this shows what a drive that keeps up costs, not the slow case. A B A B, then the code
-before once:
+**On a drive that keeps up.** The new code on the same machine right after, without the limit (the
+writer took 267 MB/s): 15.24 turns a minute, 32.5 tokens/s, 10.31 GB with 62 checkpoints written
+while serving, nothing waited and nothing dropped, and the drive never counted as behind. The day
+before, on the drive at 236 to 480 MB/s: 16.57 and 16.46 turns a minute with `--cache`, 15.92 and
+16.58 without, 15.88 with the code before (22 waits ran out, 10.95 GB). In the first of those the
+drive counted as behind though it kept up: when RAM fills, all it holds alone is due at once, and
+two seconds of lacking buffers were taken for a slow drive. It counts as behind now only when as
+much waits after half a minute as before.
 
-| | turns a minute | tokens/s | first token, median (worst) | share from the cache | written while serving | waited |
-| --- | --- | --- | --- | --- | --- | --- |
-| A `--cache` | 16.57 | 35.3 | 5.3 s (13.0 s) | 87.3 % | 4.03 GB | 0 |
-| B without | 15.92 | 34.0 | 6.6 s (14.2 s) | 87.3 % | 0 | 0 |
-| A `--cache` | 16.46 | 35.1 | 5.1 s (13.1 s) | 87.3 % | 10.62 GB | 0 |
-| B without | 16.58 | 35.4 | 5.4 s (13.5 s) | 87.3 % | 0 | 0 |
-| Before, `--cache` | 15.88 | 33.9 | 6.1 s (19.6 s) | 87.3 % | 10.95 GB | 22 waits ran out |
-
-In the first A the drive counted as behind though it kept up: when RAM fills, all it holds alone
-is due at once, and two seconds were too short for that. It has half a minute since; that and the
-fix of the places came after these five runs.
-
-**A second start.** Four conversations of nine turns (14.5K to 15.1K tokens) held at once, on a
-drive that fell behind once; the server stopped (94 s, 7.8 GB on the drive then, other work beside
-it) and started again. Each conversation's next turn took all but 23 tokens from the drive (15165
-of 15188, 14567 of 14590, 14775 of 14798, 15035 of 15058) and was answered in 1.5 to 1.7 s.
+**A second start.** Four conversations of nine turns (14.9K to 15.2K tokens) held at once with the
+writes at 70 MB/s; the drive fell behind once. The server stopped (78 s, 25 checkpoints and 532
+pages on the drive) and started again. Each conversation's next turn took its history from the drive
+and was answered in 1.9 to 2.1 s: all but 23 tokens where the turn kept the last reply (15170 of
+15193, 15145 of 15168), and all but 35 where the client had left that reply out (14876 of 14911,
+15192 of 15227), which resumes from the anchor of the last turn and not from its end.
