@@ -25,6 +25,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 - **Bugs:**
   - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
+  - #500: some loads of the 27B draft poorly for as long as the server runs;
   - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed (in work);
   - #455: the next turn of a drafted reply replays rows from the prompt cache (in work);
@@ -35,7 +36,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
   - #93: experts read ahead of their use, within the drive's budget.
 - **Speed:**
-  - several agents at once, the first part of #451: prompts are read faster while other replies are written. Replies keep their speed beside a prompt today, where llama.cpp and Strata nearly stop them, but over a whole run Ares gets only 15 to 20 % more done;
+  - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is next, where Strata may be ahead;
   - #161 and #245 for agent runs: a turn asked again resumes at its prompt's end (8 times slower than Strata today), and an idle conversation does not slow every later request;
   - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today; in work);
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
