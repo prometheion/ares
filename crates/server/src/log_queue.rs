@@ -8,7 +8,9 @@
 //!
 //! The queue holds a few megabytes. When its destination takes nothing for so
 //! long that it is full, lines are lost, and the log says how many as soon as it
-//! goes on. The process waits for the queue as it ends ([`flush`]).
+//! goes on. A line that a write fails for is lost and counted the same way. The
+//! process waits for the queue as it ends ([`flush`], [`flush_after_a_stop`]);
+//! what is still queued when it is killed or aborts is lost.
 
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -19,8 +21,13 @@ use tracing_subscriber::fmt::MakeWriter;
 /// The most bytes of lines that wait.
 const MOST: usize = 4 << 20;
 
-/// How long the end of the process waits for a destination that takes nothing.
+/// How long the end of the process waits for a destination that takes nothing,
+/// when it ends at once: after a signal that asks for that, or a panic.
 const AT_THE_END: Duration = Duration::from_secs(5);
+
+/// The same after an orderly stop. The prompt cache has just written all it held,
+/// and with the log on the same drive one line took 40 to 48 s then (#482).
+const AFTER_A_STOP: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Waiting {
@@ -45,6 +52,9 @@ impl Shared {
     /// The thread: takes all that waits and writes it, for ever.
     fn write_to(&self, mut to: impl Write) {
         let mut taken = Vec::new();
+        // Lines that are lost and not yet told: they are once a write succeeds, since the line
+        // that tells of them would be lost as well before that.
+        let mut untold = 0;
         loop {
             let mut waiting = self.waiting();
             waiting.writing = false;
@@ -54,13 +64,14 @@ impl Shared {
             }
             std::mem::swap(&mut waiting.bytes, &mut taken);
             waiting.writing = true;
-            let lost = std::mem::take(&mut waiting.lost);
+            untold += std::mem::take(&mut waiting.lost);
             drop(waiting);
-            // Nobody is left to tell of a log that cannot be written.
-            let _ = to.write_all(&taken).and_then(|()| to.flush());
+            let (failed, works) = write_lines(&mut to, &taken);
+            untold += failed;
             taken.clear();
-            if lost > 0 {
-                tracing::warn!("{lost} lines of the log were lost: its destination took none");
+            if works && untold > 0 {
+                tracing::warn!("{untold} lines of the log were lost: its destination took none");
+                untold = 0;
             }
         }
     }
@@ -71,6 +82,25 @@ impl Shared {
         let waited = self.changed.wait_timeout_while(self.waiting(), patience, busy);
         !waited.unwrap_or_else(|e| e.into_inner()).1.timed_out()
     }
+}
+
+/// Writes `lines` to `to`, all at once where it takes them. A write that fails costs the line it
+/// was at, as it did when each line was a write of its own. Returns the lines that were lost and
+/// whether the last write succeeded.
+fn write_lines(to: &mut impl Write, lines: &[u8]) -> (u64, bool) {
+    let (mut at, mut lost, mut works) = (0, 0, true);
+    while at < lines.len() {
+        match to.write(&lines[at..]) {
+            Ok(taken) if taken > 0 => (at, works) = (at + taken, true),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            _ => {
+                let end = lines[at..].iter().position(|byte| *byte == b'\n');
+                at = end.map_or(lines.len(), |end| at + end + 1);
+                (lost, works) = (lost + 1, false);
+            }
+        }
+    }
+    (lost, to.flush().is_ok() && works)
 }
 
 /// Where the subscriber writes its lines: into the queue.
@@ -130,6 +160,13 @@ pub fn flush() {
     }
 }
 
+/// [`flush`] after an orderly stop, which has the time to wait for a busy drive.
+pub fn flush_after_a_stop() {
+    if let Some(queue) = QUEUE.get() {
+        queue.0.flush(AFTER_A_STOP);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +223,34 @@ mod tests {
         let expected: String = (0..100).map(|i| format!("line {i}\n")).collect();
         assert_eq!(written, expected);
         assert_eq!(queue.0.waiting().lost, 0);
+    }
+
+    #[test]
+    fn a_write_that_fails_costs_its_line_and_is_counted() {
+        /// Takes ten bytes at a time, and fails at the writes named.
+        struct Fails(Vec<usize>, usize, Vec<u8>);
+        impl Write for Fails {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.1 += 1;
+                if self.0.contains(&self.1) {
+                    return Err(io::Error::other("no room"));
+                }
+                let taken = bytes.len().min(10);
+                self.2.extend_from_slice(&bytes[..taken]);
+                Ok(taken)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // Lines of ten bytes: the second is lost, and those after it come.
+        let lines: String = (0..5).map(|i| format!("the line{i}\n")).collect();
+        let mut to = Fails(vec![2], 0, Vec::new());
+        assert_eq!(write_lines(&mut to, lines.as_bytes()), (1, true));
+        assert_eq!(String::from_utf8(to.2).unwrap(), lines.replace("the line1\n", ""));
+        // Nothing goes any more: every line is counted, and nothing is told of it yet.
+        let mut to = Fails((1..10).collect(), 0, Vec::new());
+        assert_eq!(write_lines(&mut to, lines.as_bytes()), (5, false));
     }
 }

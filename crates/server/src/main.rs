@@ -130,8 +130,8 @@ async fn serve() -> ExitCode {
             1
         }
     };
-    // The engine has stopped in order, or never started; `exit_now` writes
-    // what waits of the log. What may still run are threads
+    // The engine has stopped in order, or never started; what waits of the
+    // log is written. What may still run are threads
     // that outlive an engine: the watch of the machine's memory, which can
     // hold a model's tier of experts for a moment and free it there, and a
     // device thread that did not stop in time. The handlers for the end of
@@ -139,6 +139,7 @@ async fn serve() -> ExitCode {
     // and the async runtime would wait for its blocking threads.
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    log_queue::flush_after_a_stop();
     exit_now(code)
 }
 
@@ -264,6 +265,7 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
     };
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    log_queue::flush_after_a_stop();
     exit_now(code)
 }
 
@@ -325,6 +327,7 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
     };
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    log_queue::flush_after_a_stop();
     exit_now(code)
 }
 
