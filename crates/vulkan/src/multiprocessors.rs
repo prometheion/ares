@@ -7,6 +7,7 @@
 //! is a fact and the same at every load. On other devices (Intel's) it is measured, once for the
 //! process, by how many large workgroups the device runs at once.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use crate::device::Device;
@@ -33,7 +34,7 @@ static MEASURED: Mutex<Vec<(Key, u32)>> = Mutex::new(Vec::new());
 
 impl Device {
     /// How many multiprocessors the device has: what its driver reports, or what was measured
-    /// (about 0.3 s, the first time in a process).
+    /// (under a second, the first time in a process).
     pub fn multiprocessors(&self) -> Result<Multiprocessors> {
         if let Some(count) = self.physical().multiprocessors {
             return Ok(Multiprocessors { count, measured: false });
@@ -75,35 +76,65 @@ fn measure(device: &Device) -> Result<u32> {
 }
 
 /// How often a launch must be as fast as one workgroup, and of how many tries.
-const FAST: u32 = 3;
-const TRIES: u32 = 40;
+const FAST: usize = 3;
+const TRIES: usize = 96;
+
+/// The rounds before a launch and after it whose launches of one workgroup it is compared with.
+const NEAR: usize = 16;
+
+/// How much longer than one workgroup's a launch is that needs a second turn: twice as long, and
+/// less where other work makes both longer.
+const LONGER: f32 = 1.4;
 
 /// The most workgroups, on a ladder up to `limit`, that a launch runs in the time of one, by
 /// `time` (the milliseconds of one launch of so many).
 ///
-/// Each launch is compared with launches of one workgroup right before and after it, never with
-/// one of another moment: a card that was idle runs at a fraction of its clocks for up to a
-/// second, and they rise at any point of the ladder. (Compared with the fastest launch of the
-/// whole ladder, an RTX 4070 whose clocks rose half way up had even one workgroup look slow, and
-/// was taken for a device of one multiprocessor: one item for each KV head, and the 27B at 9
-/// tokens a second after 16K tokens instead of 42, #490.) Other work on the card makes a launch
-/// longer and never shorter, so a few fast ones show that so many fit, however many were slow.
+/// Each launch is compared with the fastest launch of one workgroup of the [`NEAR`] rounds before
+/// it and after it. Both what it is compared with and how near that is matter:
+/// - **Never one of another moment.** A card that was idle runs at a fraction of its clocks for up
+///   to a second, and they rise at any point of the ladder. (Compared with the fastest launch of
+///   the whole ladder, an RTX 4070 whose clocks rose half way up had even one workgroup look slow,
+///   and was taken for a device of one multiprocessor: one item for each KV head, and the 27B at 9
+///   tokens a second after 16K tokens instead of 42, #490.) Clocks that rise near a launch only
+///   make it look slow, and another try is not near.
+/// - **Never one or two alone.** Other work on the card makes launches longer, those of one
+///   workgroup too, and a launch of two turns is as fast as one of those. Of some sixty at least
+///   one ran alone, as long as other work leaves any alone, so a few fast launches show that so
+///   many fit, however many were slow.
 fn most_at_once(limit: u32, time: &mut dyn FnMut(u32) -> Result<f32>) -> Result<u32> {
-    let single =
-        |time: &mut dyn FnMut(u32) -> Result<f32>| -> Result<f32> { Ok(time(1)?.min(time(1)?)) };
+    // The launches of one workgroup of the last rounds, two a round: what comes before the first
+    // launch of a number is what came after the last of the number before.
+    let mut ones = VecDeque::with_capacity(4 * NEAR + 2);
+    let single = |ones: &mut VecDeque<f32>, time: &mut dyn FnMut(u32) -> Result<f32>| {
+        for _ in 0..2 {
+            ones.push_back(time(1)?);
+        }
+        Ok(())
+    };
+    for _ in 0..NEAR {
+        single(&mut ones, time)?;
+    }
     let mut fits = |n: u32| -> Result<bool> {
-        let mut before = single(time)?;
+        // The launches that wait for the rounds after them.
+        let mut waiting = VecDeque::with_capacity(NEAR);
+        ones.drain(..ones.len() - 2 * NEAR);
         let mut fast = 0;
-        for _ in 0..TRIES {
-            let took = time(n)?;
-            let after = single(time)?;
-            if took <= 1.5 * before.min(after) {
+        for round in 0..TRIES + NEAR - 1 {
+            if round < TRIES {
+                waiting.push_back(time(n)?);
+            }
+            single(&mut ones, time)?;
+            if round + 1 < NEAR {
+                continue;
+            }
+            let base = ones.iter().copied().fold(f32::MAX, f32::min);
+            ones.drain(..2);
+            if waiting.pop_front().is_some_and(|took| took <= LONGER * base) {
                 fast += 1;
                 if fast == FAST {
                     return Ok(true);
                 }
             }
-            before = after;
         }
         Ok(false)
     };
@@ -127,14 +158,26 @@ fn most_at_once(limit: u32, time: &mut dyn FnMut(u32) -> Result<f32>) -> Result<
 mod tests {
     use super::*;
 
+    /// Other work on a device: the share of launches it makes longer, in percent, and whether
+    /// those come in runs of up to 40 or each by itself.
+    #[derive(Clone, Copy, Debug)]
+    struct Other {
+        percent: u64,
+        runs: bool,
+    }
+
     /// A device of `n` multiprocessors that was idle: its clocks rise tenfold in steps from the
-    /// launch `rise` on, and other work on it makes one launch in five up to three times as long.
-    fn device(n: u32, rise: u32, seed: u64) -> impl FnMut(u32) -> Result<f32> {
+    /// launch `rise` on, and `other` work makes launches longer by one or two turns.
+    fn device(n: u32, rise: u32, other: Other, seed: u64) -> impl FnMut(u32) -> Result<f32> {
         let (mut state, mut launches) = (seed * 2 + 1, 0u32);
-        move |groups| {
+        let mut random = move |below: u64| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
+            (state >> 11) % below
+        };
+        let (mut busy, mut alone) = (0, 0);
+        move |groups| {
             launches += 1;
             let clock = match launches.saturating_sub(rise) {
                 0 => 1.0,
@@ -142,21 +185,45 @@ mod tests {
                 21..=60 => 3.0,
                 _ => 10.0,
             };
-            let other = if state.is_multiple_of(5) { 1.0 + (state >> 8 & 1) as f32 } else { 0.0 };
-            Ok(0.5 / clock * (groups.div_ceil(n) as f32 + other))
+            if busy == 0 && alone == 0 {
+                if other.runs {
+                    busy = 1 + random(40);
+                    alone = busy * (100 - other.percent) / other.percent;
+                } else if random(100) < other.percent {
+                    busy = 1;
+                } else {
+                    alone = 1;
+                }
+            }
+            let mut turns = groups.div_ceil(n);
+            if busy > 0 {
+                busy -= 1;
+                turns += 1 + random(2) as u32;
+            } else {
+                alone -= 1;
+            }
+            Ok(0.5 / clock * turns as f32)
         }
     }
 
+    /// Also where other work makes four launches of five longer: what a launch is compared with
+    /// ran alone.
     #[test]
-    fn a_device_whose_clocks_rise_measures_the_same_every_time() {
-        for (n, wanted) in [(46, 46), (28, 27), (64, 64), (8, 8), (1, 1)] {
-            for seed in 0..500 {
-                let rise = seed as u32 * 7 % 600;
-                assert_eq!(
-                    most_at_once(1024, &mut device(n, rise, seed)).unwrap(),
-                    wanted,
-                    "{n} multiprocessors, clocks that rise at launch {rise}, seed {seed}"
-                );
+    fn a_device_whose_clocks_rise_beside_other_work_measures_the_same_every_time() {
+        let shares = [(0, false), (20, false), (35, false), (50, false), (65, false), (80, false)];
+        let runs = [(20, true), (50, true), (80, true)];
+        for (percent, runs) in shares.into_iter().chain(runs) {
+            let other = Other { percent, runs };
+            for (n, wanted) in [(46, 46), (28, 27), (64, 64), (8, 8), (1, 1)] {
+                for seed in 0..200 {
+                    let rise = seed as u32 * 17 % 2400;
+                    assert_eq!(
+                        most_at_once(1024, &mut device(n, rise, other, seed)).unwrap(),
+                        wanted,
+                        "{n} multiprocessors, clocks that rise at launch {rise}, {other:?}, seed \
+                         {seed}"
+                    );
+                }
             }
         }
     }
@@ -180,7 +247,10 @@ mod tests {
             let counts: Vec<u32> = (0..8)
                 .map(|i| {
                     std::thread::sleep(std::time::Duration::from_secs(i % 2 * 3));
-                    measure(&device).unwrap()
+                    let begun = std::time::Instant::now();
+                    let count = measure(&device).unwrap();
+                    println!("{count} after {:.2} s", begun.elapsed().as_secs_f64());
+                    count
                 })
                 .collect();
             let reported = device.physical().multiprocessors;
