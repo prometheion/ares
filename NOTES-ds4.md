@@ -454,3 +454,30 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Corregido comprobando ambas fronteras con `is_char_boundary`; test nuevo
   `a_closing_tag_with_multibyte_characters_is_never_cut_inside_one`; tests de
   `ares-grammar` (strings 6, calls 26) OK.
+
+
+## Análisis y optimización de kernels de atención DeepSeek (2026-12-23)
+
+- Medidos ambos caminos: `sparse_attn`/`merge`/`finish` (programado) y
+  `attn_exact`/`finish_exact`/`rope_table_f64` (runtime real). Herramientas:
+  CUDA events + copias instrumentadas con `clock64`, SASS/lineinfo con nvcc
+  (no hay `ncu` en la máquina) y dos pasadas.
+- Sparse (RTX 2080 Ti, release): `scores` 46-60% de ciclos, `stage_k`+`stage_v`
+  24-33%, `vaccum` 8-12%, `metadata` 6-9%; `attn_finish` 1.79 ms a T=64.
+  `sparse_attn` optimizado con softmax online por subchunk de 16 y un solo
+  stage K/V: 19-30% más rápido en ventana/comprimido (p.ej. q8 512 T=1
+  279->196 us, 2048 T=64 7309->5905 us, 8192 T=64 30937->23571 us); 38/38
+  tests `ares-cuda --test ds4`.
+- Exacto (runtime): `attn_exact` 154/239/322/773 us para 128/192/256/640
+  celdas; `finish_exact` out 8.8 us, kv 18.2 us, q_a_norm 8.4 us, cell
+  10.9 us; `rope_table_f64` 2.0 us. `attn_exact` 70% scores / 29% V.
+  Optimizado a warp-por-celda en scores (16 valores/lane, sin barrera por
+  celda, `cvt.f64.f16`), manteniendo acumulación f64 y bits idénticos
+  (`bitwise=true` en banco): 103/195/303/560 us (hasta 33% menos en bulk;
+  `deepseek41_gpu` rel_l2 0.0000 y picks iguales; 38 tests ds4 OK).
+- Upstream: el streaming SSD ya estaba en la base `10ca125`; los 17 commits
+  de `origin/main` (`0a58651`) no tocan el núcleo de cache/SSD/state, solo
+  pricing de prompts, APIs de expertos many-row, logs JSON y Vulkan/DFlash.
+  Merge directo viable con 5 conflictos + ajustes mecánicos (compilación OK en
+  copia, `merge-resolution.patch`); se decide mantener `ds4/port` separada
+  hasta cerrar optimización y mergear justo antes del PR.

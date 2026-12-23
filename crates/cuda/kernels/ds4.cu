@@ -2100,28 +2100,32 @@ ARES_KERNEL ares_ds4_finish_exact(float* x, uint32_t n_vec, uint32_t len, uint64
 }
 
 // Exact attention of one row of 64 query heads over the sliding window and the
-// selected compressed cells, all in double and cast once to f32.
+// selected compressed cells, all in double and cast once to f32. Scores are
+// computed one warp per cell (16 values per lane, coalesced across the warp)
+// and reduced once per cell; the value loop keeps the original per-column
+// accumulation order.
+static __device__ __forceinline__ double ares_ds4_half_to_double(const __half h) {
+    double d;
+    asm("cvt.f64.f16 %0, %1;" : "=d"(d) : "h"(__half_as_ushort(h)));
+    return d;
+}
+
 ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_t* win_pool,
                                 uint32_t pos, uint32_t win_cap, uint32_t win_rows,
                                 const uint8_t* comp_pool, const uint32_t* page_table,
                                 uint32_t table_base, uint32_t entry_bytes, uint32_t row_bytes,
                                 const uint32_t* cells, uint32_t n_cells, float* out) {
     extern __shared__ double scores[];
-    __shared__ double warp_sums[2][4];
-    __shared__ double sh_max;
+    __shared__ double warp_max[8];
+    __shared__ double warp_part[8];
     __shared__ double sh_den;
     const int head = blockIdx.x;
     if (head >= 64) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
     const double scale = 1.0 / sqrt(512.0);
-    double qv[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t d = tid + j * 128u;
-        qv[j] = static_cast<double>(q[static_cast<size_t>(head) * 512 + d]);
-    }
     const __half* (*unused_fn)(uint32_t) = nullptr;
     (void)unused_fn;
     auto cell_row = [&](uint32_t t) -> const __half* {
@@ -2140,45 +2144,54 @@ ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_
             static_cast<size_t>(cell % 128u) * row_bytes);
     };
     const uint32_t total = win_rows + n_cells;
-    if (tid == 0) sh_max = -INFINITY;
-    __syncthreads();
-    double max_s = -INFINITY;
-    for (uint32_t t = 0; t < total; ++t) {
-        const __half* row = cell_row(t);
-        double part = 0.0;
+    // The query values this lane needs when a warp scores a whole cell.
+    double qv[16];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t d = tid + j * 128u;
-            part += qv[j] * static_cast<double>(__half2float(row[d]));
+    for (int j = 0; j < 16; ++j) {
+        const uint32_t d = lane + 32u * static_cast<uint32_t>(j);
+        qv[j] = static_cast<double>(q[static_cast<size_t>(head) * 512 + d]);
+    }
+    double max_w = -INFINITY;
+    for (uint32_t t = warp; t < total; t += nwarps) {
+        const __half* row = cell_row(t);
+        double part0 = 0.0;
+        double part1 = 0.0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t d = lane + 32u * static_cast<uint32_t>(j);
+            const double x = ares_ds4_half_to_double(row[d]);
+            if (j & 1) {
+                part1 += qv[j] * x;
+            } else {
+                part0 += qv[j] * x;
+            }
         }
-        part = ares_ds4_warp_sum_d(part);
-        if (lane == 0u) warp_sums[t & 1u][warp] = part;
-        __syncthreads();
-        if (tid == 0u) {
-            const uint32_t par = t & 1u;
-            const double dot = warp_sums[par][0] + warp_sums[par][1] +
-                               warp_sums[par][2] + warp_sums[par][3];
-            const double s = dot * scale;
+        double part = ares_ds4_warp_sum_d(part0 + part1);
+        if (lane == 0u) {
+            const double s = part * scale;
             scores[t] = s;
-            if (s > max_s) max_s = s;
+            if (s > max_w) max_w = s;
         }
     }
-    const double sink = static_cast<double>(sinks[head]);
-    if (tid == 0u) sh_max = fmax(max_s, fmax(sink, -1e30));
+    if (lane == 0u) warp_max[warp] = max_w;
     __syncthreads();
-    const double m = sh_max;
+    double m = -INFINITY;
+    for (uint32_t w = 0; w < nwarps; ++w) m = fmax(m, warp_max[w]);
+    const double sink = static_cast<double>(sinks[head]);
+    m = fmax(m, fmax(sink, -1e30));
     double sum_p = 0.0;
-    for (uint32_t i = tid; i < total; i += 128u) {
+    for (uint32_t i = tid; i < total; i += blockDim.x) {
         const double p = exp(scores[i] - m);
         scores[i] = p;
         sum_p += p;
     }
     sum_p = ares_ds4_warp_sum_d(sum_p);
-    if (lane == 0u) warp_sums[0][warp] = sum_p;
+    if (lane == 0u) warp_part[warp] = sum_p;
     __syncthreads();
     if (tid == 0u) {
-        sh_den = exp(sink - m) + warp_sums[0][0] + warp_sums[0][1] +
-                 warp_sums[0][2] + warp_sums[0][3];
+        double den = exp(sink - m);
+        for (uint32_t w = 0; w < nwarps; ++w) den += warp_part[w];
+        sh_den = den;
     }
     __syncthreads();
     const double den = sh_den;
@@ -2188,13 +2201,13 @@ ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_
         const __half* row = cell_row(t);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint32_t d = tid + j * 128u;
-            acc[j] += p * static_cast<double>(__half2float(row[d]));
+            const uint32_t d = tid + 128u * static_cast<uint32_t>(j);
+            acc[j] += p * ares_ds4_half_to_double(row[d]);
         }
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const uint32_t d = tid + j * 128u;
+        const uint32_t d = tid + 128u * static_cast<uint32_t>(j);
         out[static_cast<size_t>(head) * 512 + d] = static_cast<float>(acc[j] / den);
     }
 }
