@@ -49,6 +49,7 @@ the release's notes.
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
 - Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
+- A thin or small image that came out over `--image-max-tokens` is cut to it, not refused (#504)
 - PDFs that take long to read no longer keep every other request and stream waiting (#502)
 - `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
 - Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
