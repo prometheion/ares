@@ -356,6 +356,23 @@ impl Extent {
     }
 }
 
+/// What the first of the models that are compared was asked in its time ([`speed_within`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Asked {
+    /// The largest extent that counts.
+    extent: Extent,
+    /// What it took, with the smaller ones before it.
+    pub took: Duration,
+}
+
+#[cfg(test)]
+impl Asked {
+    /// All of it, in `took`.
+    pub fn whole(took: Duration) -> Self {
+        Self { extent: Extent::WHOLE, took }
+    }
+}
+
 /// Why a request of a measurement has no answer.
 #[derive(Debug)]
 enum End {
@@ -391,43 +408,47 @@ pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>,
 
 /// Measures the speed of `loaded` in at most `time`, by the smallest extent first and each larger
 /// one while what the one before took says that it ends in time too: the last that ended counts.
-/// `extent` is where that was for the model this one is compared with, which goes through the same
+/// `set` is where that was for the model this one is compared with, which goes through the same
 /// extents then, so that both are measured in the same state; the first of them has none, and
 /// sets it. A model that does not end the smallest in its time is too slow.
 pub(super) fn speed_within(
     loaded: &Loaded,
-    extent: &mut Option<Extent>,
+    set: &mut Option<Asked>,
     time: Duration,
     stop: &AtomicBool,
 ) -> Result<Within, LoadError> {
     let mut measure = |asked: &Extent, until| measured(loaded, *asked, Some(until), stop);
-    within(extent, time, &mut measure)
+    within(set, time, &mut measure)
 }
 
 /// [`speed_within`], with an extent measured by `measure` until the time it is given.
 fn within(
-    extent: &mut Option<Extent>,
+    set: &mut Option<Asked>,
     time: Duration,
     measure: &mut dyn FnMut(&Extent, Instant) -> Result<Speed, End>,
 ) -> Result<Within, LoadError> {
     let questions = questions();
-    let until = Instant::now() + time;
-    let mut done: Option<(Extent, Speed, Duration)> = None;
+    let started = Instant::now();
+    let until = started + time;
+    // The last that ended, its time, and that of all up to it.
+    let mut done: Option<(Extent, Speed, Duration, Duration)> = None;
     for asked in &Extent::ALL {
         let begun = Instant::now();
-        let goes_on = match (&done, &*extent) {
+        let goes_on = match (&done, &*set) {
             (None, _) => true,
-            (Some((last, ..)), Some(set)) => last != set,
-            (Some((last, _, took)), None) => begun + asked.after(last, *took, &questions) <= until,
+            (Some((last, ..)), Some(set)) => *last != set.extent,
+            (Some((last, _, took, _)), None) => {
+                begun + asked.after(last, *took, &questions) <= until
+            }
         };
         if !goes_on {
             break;
         }
         match measure(asked, until) {
-            Ok(speed) => done = Some((*asked, speed, begun.elapsed())),
+            Ok(speed) => done = Some((*asked, speed, begun.elapsed(), started.elapsed())),
             // A larger one that did not end: the smaller counts, unless the other model was
             // measured by the larger.
-            Err(End::Late) if done.is_some() && extent.is_none() => break,
+            Err(End::Late) if done.is_some() && set.is_none() => break,
             Err(End::Late) => {
                 let why = format!("it did not end in its {:.0} s", time.as_secs_f64());
                 return Ok(Within::TooSlow(why));
@@ -436,8 +457,9 @@ fn within(
             Err(End::Failed(error)) => return Err(error),
         }
     }
-    let (last, speed, _) = done.expect("the smallest extent ended or the function returned");
-    *extent = Some(last);
+    let (extent, speed, _, took) =
+        done.expect("the smallest extent ended or the function returned");
+    set.get_or_insert(Asked { extent, took });
     Ok(Within::Speed(speed))
 }
 
@@ -704,7 +726,7 @@ mod tests {
             assert!(a.0 < b.0 && a.1 < b.1, "{a:?} {b:?}");
         }
         // A machine that needs `each` for a token of the smallest, in a time of 1 s.
-        let run = |extent: &mut Option<Extent>, each: f64| {
+        let run = |set: &mut Option<Asked>, each: f64| {
             let mut asked = Vec::new();
             let mut measure = |of: &Extent, until: Instant| {
                 asked.push(*of);
@@ -713,25 +735,29 @@ mod tests {
                 std::thread::sleep(takes.min(left));
                 if takes > left { Err(End::Late) } else { Ok(Speed::default()) }
             };
-            let found = within(extent, Duration::from_secs(1), &mut measure).unwrap();
+            let found = within(set, Duration::from_secs(1), &mut measure).unwrap();
             (matches!(found, Within::Speed(_)), asked)
         };
         // Fast: all of it. Slower: up to the middle one, as the whole would not end in time.
-        let mut extent = None;
-        assert_eq!(run(&mut extent, 1e-6), (true, vec![small, middle, whole]));
-        assert_eq!(extent, Some(whole));
-        let mut extent = None;
-        assert_eq!(run(&mut extent, 0.5e-3), (true, vec![small, middle]));
-        assert_eq!(extent, Some(middle));
+        let mut set = None;
+        assert_eq!(run(&mut set, 1e-6), (true, vec![small, middle, whole]));
+        assert_eq!(set.map(|set| set.extent), Some(whole));
+        let mut set = None;
+        assert_eq!(run(&mut set, 0.5e-3), (true, vec![small, middle]));
+        assert_eq!(set.map(|set| set.extent), Some(middle));
+        // What it took is the time of both.
+        let first = set;
+        let least = 0.5e-3 * f64::from(small.work(&questions).1 + middle.work(&questions).1);
+        assert!(first.unwrap().took.as_secs_f64() >= least, "{first:?}");
         // The model it is compared with is asked the same, also where it could do more.
-        assert_eq!(run(&mut extent, 1e-6), (true, vec![small, middle]));
-        assert_eq!(extent, Some(middle));
+        assert_eq!(run(&mut set, 1e-6), (true, vec![small, middle]));
+        assert_eq!(set, first, "the first one's, with its time");
         // One that does not end the same in its time is too slow, and so is one that does not
         // end the smallest.
-        assert_eq!(run(&mut extent, 2.5e-3), (false, vec![small, middle]));
-        let mut extent = None;
-        assert_eq!(run(&mut extent, 12e-3), (false, vec![small]));
-        assert_eq!(extent, None);
+        assert_eq!(run(&mut set, 2.5e-3), (false, vec![small, middle]));
+        let mut set = None;
+        assert_eq!(run(&mut set, 12e-3), (false, vec![small]));
+        assert_eq!(set, None);
     }
 
     #[test]

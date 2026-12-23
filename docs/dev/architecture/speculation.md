@@ -646,8 +646,10 @@ page-locked host memory between them otherwise.
   room, and beside the head again, and keeps the verdict beside the drafter's files for the
   setup. The drafter goes there where it is surely faster than both measurements beside the head
   (where it is not faster than the first there is no second); the later loads read the verdict.
-  The measurement takes at most five minutes (`away::LIMIT`) and one load more: the first of the
-  three has 60 s, the others 90 s each. The first goes from the smallest of three extents
+  The measurement takes at most five minutes (`away::LIMIT`) and one load more. Its two loads are set
+  aside first, by what the load before them took: of what they leave, the first of the three has
+  at most 60 s, the others 90 s each. Where a load takes so long that a measurement has no time
+  left, it is not begun, and the reason kept names the load. The first goes from the smallest of three extents
   (`acceptance::speed_within`, `Extent`: four answers of 32 tokens) to the largest (all the texts of
   the MTP block's verdict) as far as what the one before took says that the next ends in time, and
   the others go through the same. Where a load does not end in its time, the drafter stays beside
