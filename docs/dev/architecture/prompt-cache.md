@@ -238,7 +238,8 @@ drive's rate for up to a minute.
 
 - **The stop writes conversations whole** (`Cache::drain`, `cache/ssd/stop.rs`). The drive has two
   minutes for everything (`SsdConfig::stop_limit`); what the writer has not begun then is dropped,
-  and the log says how many conversations are there. The order is the same whether or not the drive
+  and the log says how many checkpoints that conversations go on from are there. The record the
+  writer is at and the last sync come on top (2 s and 51 s in two runs on a busy QLC drive). The order is the same whether or not the drive
   kept up before:
   1. for each request, the newest first, its last anchor and then its end, unless a later turn
      replaced them, each after the pages before it;

@@ -294,3 +294,23 @@ and all four next turns were computed anew (0 of 14.8K to 15.5K tokens from the 
 were written before the stop, which took 65 s. In the run before this one the stop had left the
 replaced checkpoints out, because the drive was called behind while serving; whether a restart
 found anything hung on that.
+
+**A second start with the new order of the stop** (conversations whole, the newest first, replaced
+checkpoints last; 2026-12-23, the same four conversations and limit, builds allowed beside):
+
+| | load | written while serving | stop | on the drive after it | found by the next turns |
+| --- | --- | --- | --- | --- | --- |
+| New, 1 | 18 | 9 checkpoints | 124 s | 529 pages, 27 checkpoints | 15186 of 15209, 14720 of 14752, 15257 of 15280, 14575 of 14610 |
+| `main`, 1 | 39 | 54 checkpoints | 91 s | 529 pages, 67 checkpoints | 15156 of 15179, 14722 of 14757, 15288 of 15311, 14578 of 14613 |
+| `main`, 2 | 8 | 37 checkpoints | 138 s | 59 pages, 66 checkpoints | nothing in all four |
+| New, 2 | 15 | 10 checkpoints | 171 s | 527 pages, 46 checkpoints | 15186 of 15209, 14720 of 14755, 15263 of 15286, 14577 of 14612 |
+| `main`, 3 | 11 | 46 checkpoints | 79 s | 529 pages, 58 checkpoints | 11631 of 15138, 14710 of 14745, 15263 of 15286, 13069 of 14613 |
+
+The new stop used up its two minutes both times: all 14 and all 9 checkpoints that a conversation
+goes on from were there with their pages, and only replaced ones were missing. It takes longer than
+`main`'s mostly does, because `main` writes more while it serves and the new code writes the
+replaced checkpoints too as long as there is time. In the second run the writer needed another 51 s
+after the two minutes for the record it was at and the last sync. `main`'s second stop shows that
+its order loses everything as well once about thirty checkpoints or more are left. A first version of the order
+had 2 of 13 after two minutes: each page of the devices that needed a buffer of RAM took it from a
+page the drive had, and the checkpoint on that page, 157 MB, went to the drive before its turn.
