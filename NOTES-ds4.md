@@ -356,3 +356,19 @@ claves en `/tmp/ds4-mapping-report.md`.
   rel_l2 0.0; servidor con caché de prompt reutiliza 4 tokens y mismo texto.
 - Verificado por el agente: `cargo test --workspace` 3429 OK, clippy workspace
   OK, `ares-cuda --test ds4` 37/37, `deepseek41_gpu` 3/3.
+
+
+## Fase 4b: modelo completo con tiers y Engram (2026-12-23)
+
+- Corregido el plan de contexto del servidor: reservaba `layout.expert_bytes`
+  entero (107 GiB) en VRAM; ahora reserva el suelo de expertos para elegir
+  páginas y asigna a slots VRAM solo lo que sobra tras densos/estado/páginas.
+- Carga real completa (5 shards, 233 GB): dense 6.15 GiB + slots VRAM 12.41 GiB
+  + RAM tier 31.66 GiB + caché Engram 256 MiB; 18.56 GiB VRAM, carga 15.3 s.
+- Petición `/v1/completions` `The capital of France is`, max_tokens 4: texto
+  `"The capital of France"` (coincide con `ds4_run` completo: ids
+  `[671,6102,294,8760]`, mismo texto). Prompt 3.42 s, decode 1.33 s (2.26 tok/s).
+- Segunda petición con mismo prefijo: 4 tokens de caché, mismo texto/hash.
+- Probado bajo cgroup `MemoryMax=46G` (RSS ~40 GiB); `--ram 32G`; sin congelar.
+- Pendiente: `--cache` SSD con prompt >=2048, 64 tokens en/de/código, varias
+  secuencias, mediciones Fase 5/6 y revisión del test existente de attention.

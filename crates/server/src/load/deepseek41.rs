@@ -448,8 +448,37 @@ impl Pipeline for DeepSeekLoad<'_> {
             ));
         }
         let parallel = asked.parallel;
-        let (context, longest, pages, why) =
-            plan_context(&config, &layout, &asked, one.room, one.device.largest_buffer())?;
+        let shapes: Vec<_> = layout.layers.iter().map(|layer| layer.expert_shape).collect();
+        let expert_floor = placement::Placement::vram_floor_bytes(&shapes, config.experts.used)
+            .ok_or_else(|| refuse("the DeepSeek-V4.1 expert slot floor overflows"))?;
+        let (context, longest, pages, why) = plan_context(
+            &config,
+            &layout,
+            &asked,
+            one.room,
+            one.device.largest_buffer(),
+            expert_floor,
+        )?;
+        let usable = one.room.saturating_sub(VRAM_HEADROOM);
+        let checkpoint_bytes = DeviceCheckpointLayout::new(&config, layout.kv_entry_bytes)
+            .map_err(|e| refuse(format!("the DeepSeek-V4.1 checkpoint layout: {e}")))?
+            .extent_bytes
+            .saturating_mul(parallel as u64)
+            .max(64);
+        let state_bytes = checkpoint_bytes
+            .saturating_add((parallel as u64).saturating_mul(4).max(16))
+            .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+        let page_bytes = u64::from(pages).saturating_mul(layout.page_bytes);
+        let committed = layout.dense_bytes.saturating_add(state_bytes).saturating_add(page_bytes);
+        let vram_available = usable.saturating_sub(committed);
+        if vram_available < expert_floor {
+            return Err(refuse(format!(
+                "the device has not enough VRAM for the {expert_floor} bytes of expert slots in \
+                 every layer beside the dense weights and {pages} pages ({} bytes)",
+                layout.dense_bytes.saturating_add(page_bytes),
+            )));
+        }
+        let vram_bytes = vram_available.min(layout.expert_bytes.max(expert_floor));
         tracing::info!(
             event = "load_plan",
             split = "single",
@@ -462,9 +491,16 @@ impl Pipeline for DeepSeekLoad<'_> {
             plan::format_name(asked.kv.0),
             plan::format_name(asked.kv.1),
         );
+        tracing::info!(
+            "plan: {} of expert slots in VRAM, {} dense, {} for page state, {pages} pages of \
+             sequence state for {parallel} sequence(s)",
+            Bytes(vram_bytes),
+            Bytes(layout.dense_bytes),
+            Bytes(state_bytes),
+        );
         log_context(options, context, &why, pages, longest, parallel);
         let BuiltDeepSeek { model, name, template } =
-            build_model(gguf, options, &asked, longest, prune, profile)?;
+            build_model(gguf, options, &asked, longest, prune, profile, Some(vram_bytes))?;
         debug_assert_eq!(devices.len(), 1, "one CUDA device");
         Ok(Built {
             load: DeepSeek41Placed {
@@ -492,6 +528,7 @@ fn plan_context(
     asked: &Asked,
     room: u64,
     largest_buffer: u64,
+    expert_vram: u64,
 ) -> Result<(u32, u32, u32, String), LoadError> {
     let checkpoint = DeviceCheckpointLayout::new(config, layout.kv_entry_bytes)
         .map_err(|e| refuse(format!("the DeepSeek-V4.1 checkpoint layout: {e}")))?;
@@ -500,7 +537,7 @@ fn plan_context(
     let store_control = store_vram_control_bytes(config.n_layer, config.experts.count);
     let fixed = layout
         .dense_bytes
-        .saturating_add(layout.expert_bytes)
+        .saturating_add(expert_vram)
         .saturating_add(state)
         .saturating_add(window_tables)
         .saturating_add(store_control);
@@ -550,6 +587,7 @@ struct BuiltDeepSeek {
 }
 
 /// Reads the tokenizer and chat template and builds the model for `asked` with `context` tokens.
+#[allow(clippy::too_many_arguments)]
 fn build_model(
     gguf: Gguf,
     options: &LoadOptions,
@@ -557,6 +595,7 @@ fn build_model(
     context: u32,
     prune: Option<PruneSetup>,
     profile: Option<ExpertProfile>,
+    vram_bytes: Option<u64>,
 ) -> Result<BuiltDeepSeek, LoadError> {
     let name = options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
     let tokenizer = Tokenizer::from_gguf(&gguf).map_err(model_error)?;
@@ -568,6 +607,7 @@ fn build_model(
         expert_prune: prune,
         profile,
         row_cache: options.row_cache.unwrap_or(DEFAULT_ROW_CACHE),
+        vram_bytes,
         ram_bytes: options.ram,
         cache_on_ssd: options.cache.is_some(),
         ..DeepSeek41Options::default()
@@ -1118,12 +1158,12 @@ mod tests {
         let layout = plan_layout(&config, &weights).unwrap();
         drop(weights);
         let (context, longest, pages, why) =
-            plan_context(&config, &layout, &asked, 1 << 40, u64::MAX).unwrap();
+            plan_context(&config, &layout, &asked, 1 << 40, u64::MAX, 0).unwrap();
         assert_eq!(context, 64);
         assert_eq!(longest, 64);
         assert_eq!(pages, plan::pool_pages(64, 2));
         assert_eq!(why, "as asked");
-        let error = plan_context(&config, &layout, &asked, 0, u64::MAX).unwrap_err();
+        let error = plan_context(&config, &layout, &asked, 0, u64::MAX, 0).unwrap_err();
         assert!(error.to_string().contains("--context 64"), "{error}");
         let options = LoadOptions {
             name: Some("synthetic".to_owned()),
@@ -1134,7 +1174,7 @@ mod tests {
             kv: Some(asked.kv),
             ..LoadOptions::new(path.clone())
         };
-        let built = build_model(gguf, &options, &asked, longest, None, None).unwrap();
+        let built = build_model(gguf, &options, &asked, longest, None, None, None).unwrap();
         assert_eq!(built.name, "synthetic");
         assert_eq!(built.model.card().context_length, 64);
         assert_eq!(built.model.max_rows(), 4);
@@ -1189,7 +1229,8 @@ mod tests {
             max_rows: 1,
             step_rows: 1,
         };
-        let built = build_model(gguf, &options, &asked, 64, None, Some(profile.clone())).unwrap();
+        let built =
+            build_model(gguf, &options, &asked, 64, None, Some(profile.clone()), None).unwrap();
         assert_eq!(built.model.placement().profile_key, key);
         assert_eq!(built.model.profile(), Some(&profile));
 
@@ -1204,7 +1245,7 @@ mod tests {
         std::fs::write(key.path(&dir.0), other_profile.to_bytes()).unwrap();
         assert_eq!(load_profile(&options, &key), None);
         let (_, gguf) = model_file("profile-ignored");
-        let built = build_model(gguf, &options, &asked, 64, None, None).unwrap();
+        let built = build_model(gguf, &options, &asked, 64, None, None, None).unwrap();
         assert!(built.model.profile().is_none());
         let _ = std::fs::remove_file(path);
     }
@@ -1227,7 +1268,7 @@ mod tests {
             step_rows: 1,
         };
         let options = LoadOptions::new(path.clone());
-        let error = match build_model(gguf, &options, &asked, 64, None, Some(profile)) {
+        let error = match build_model(gguf, &options, &asked, 64, None, Some(profile), None) {
             Ok(_) => panic!("a profile of another model file was accepted"),
             Err(error) => error.to_string(),
         };
