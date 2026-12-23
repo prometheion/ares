@@ -1083,3 +1083,65 @@ main from the same day (short English 86, code 127, tools 105) the fix is as fas
 The 35B (IQ3_XXS with its Q8_0 MTP block, K and V in q8, six loads of each build in turn, load 5 to
 14) drafts and decodes the same with both: 122 to 132 tok/s on English and 179 to 183 on tools in
 the undisturbed loads.
+
+## What drafts by default, chosen at the first load, measured (2026-12-23, #492)
+
+First loads without `--drafters` on the RTX 4070 and the RTX 3060, beside builds (load 6 to 37), with
+the drafters' files there already: the MTP block, the DFlash2 drafter, both and none, by the speed of
+whole answers (`load/drafters/survey.rs`). "First load" is the time until the server answers, with
+the sha256 of a download and the writing of the smaller files where it is named.
+
+| Model | Setup | Measured, tok/s | Drafts | First load | A later load |
+| --- | --- | --- | --- | ---: | ---: |
+| Muse Glimmer UD-Q4_K_XL | both cards | dflash 128.4; none 37.4 | dflash | 300 s, 99 s of it writing | 22 s |
+| Muse Glimmer UD-IQ2_XXS | the 4070, `--parallel 1` | dflash 156.1 with a context of 4096 tokens; none 36.3 with 190 464 | none | 65 s | 6 s |
+| Muse Glimmer UD-IQ2_XXS | the 4070, four sequences | dflash fits in no form | none | 5 s | |
+| 27B UD-Q4_K_S | both cards, 131 072 tokens | both 126.2; mtp 105.4; dflash 146.2; none far slower | dflash | 257 s, 529 s with the forms | 25 s |
+| 35B IQ3_XXS | both cards, `--ram 8G` | mtp 124.2, 151.2; none 100.7 | mtp | 211 s | 20 s |
+| Flash-Next IQ2_XS | both cards, `--ram 8G` | both 11.0; mtp 30.6; dflash 30.2; none 27.1 | in doubt | 444 s, the forms chosen before | 34 s |
+| 35B IQ3_XXS, a DFlash2 file named | the 4070, the 3060 free | on the 3060 121.5, 128.6; beside the head 127.4 | beside the head | 300 s, 40 s of it writing | 23 s |
+
+The forms: the 27B's block is right 2.15 times of three as it is, 1.94 in Q2 and 2.15 in Q4 (kept as it
+is, since 500 chains do not tell the first and the last apart), its DFlash2 drafter 2.37 in Q4 and
+2.33 in Q2; Muse Glimmer's 1.95 in Q4 and 1.83 in Q2; the 35B's block 2.04 as it is and 1.98 in Q2.
+
+**Named by hand**, in a quiet machine (`gpu.sh exclusive`, load 2 to 8), the first request of each kind
+after the load, 320 to 400 tokens, and a prompt of 12 000 tokens; Flash-Next's rows with an asterisk
+beside builds (load 19 to 21):
+
+| Model | `--drafters` | English | code | tool calls | prompt, tokens/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 27B, both cards | `mtp,dflash` | 88 | 115 | 128 | 1105 |
+| | `mtp` | 90 | 121 | 134 | 1180 |
+| | `dflash` (chosen) | 100 | 165 | 132 | 1133 |
+| | `none` | 42 | 42 | 41 | 1225 |
+| Muse Glimmer, both cards | `dflash` (chosen) | 73 | 72 | 97 | 1027 |
+| | `none` | 40 | 40 | 40 | 1112 |
+| Muse Glimmer, one card, one sequence | `dflash`, a context of 4096 | 53 | 59 | 72 | |
+| | `none` (chosen) | 36 | 36 | 36 | 1133 |
+| 35B, both cards | `mtp` (chosen) | 107 | 147 | 181 | 1450 |
+| | `none` | 108 | 109 | 105 | 1471 |
+| Flash-Next, `--ram 8G` | `mtp,dflash` | 24 | 29 | 18 | 229 |
+| | `mtp` | 28 | 30 | 26 | 636 |
+| | `mtp` * | 22 | 21 | 19 | 617 |
+| | `dflash` * | 16 | 18 | 14 | 274 |
+| | `none` * | 22 | 14 | 13 | 646 |
+
+What these runs changed in the way it is measured:
+
+- **A mixture warms up.** Flash-Next's lineups, one after the other in one first load, read prompts at
+  84, 217, 279 and 454 tokens/s, and in another the block wrote 21.6 tok/s at first and 30.6 when it
+  was measured again after the others. A lineup that lost to a later one is measured once more.
+- **A slow model** (Flash-Next writes 10 to 50 tok/s here) spent 144 s to count two drafters and had
+  15 s left for the first speed, which was given up. A count ends at its time now, and the least of a
+  speed measurement may take longer than its share.
+- **The cost rule compares means.** The 27B's `dflash` answered 12.4 % faster than its `mtp` (6.2 % at
+  the least, since texts gain differently) and read prompts 2.9 % slower. Held
+  against the least gain that stayed open at every start; four times the cost against the mean gain
+  is an answer.
+- **In doubt** between a drafter and none the drafter stands: Flash-Next's block gained 12.9 % in the
+  mean and was not surely faster, and by hand it is, on code and tool calls.
+
+Not seen by the measurement: its prompt has 2000 tokens at the most. Flash-Next reads a prompt of 12 000
+tokens at less than half the speed with a DFlash2 drafter (274 against 646), since such a prompt is not
+read layer by layer then; Muse Glimmer reads one 8 % slower.
