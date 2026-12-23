@@ -104,7 +104,7 @@ pub struct TransferCounters {
     pub ns: u64,
 }
 use ram::{Class, Entry, Held, Item, RamLevel};
-pub use ssd::{SsdConfig, SsdCounters, SsdLog};
+pub use ssd::{SsdConfig, SsdCounters, SsdGate, SsdLog};
 
 /// The pages RAM keeps room for at any time: when it is full, the coldest of
 /// what only it holds is written ahead, so that this many pages can come in

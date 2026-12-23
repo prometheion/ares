@@ -986,7 +986,7 @@ pub(super) fn chat(
 
 /// The text the synthetic model renders a conversation as, for a request of
 /// plain text that has the same tokens and no boundaries.
-fn rendered(messages: &[(ares_api::Role, String)]) -> String {
+pub(super) fn rendered(messages: &[(ares_api::Role, String)]) -> String {
     let mut text: String =
         messages.iter().map(|(role, content)| format!("{}: {content}\n", role.as_str())).collect();
     text.push_str("assistant: ");

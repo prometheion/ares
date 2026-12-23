@@ -1,0 +1,52 @@
+   Compiling ares-runtime v0.0.1 (/var/tmp/ares-wt/anchor/crates/runtime)
+error[E0432]: unresolved import `ares_api::LostState`
+  --> crates/runtime/src/cache/anchors.rs:57:5
+   |
+57 | use ares_api::LostState;
+   |     ^^^^^^^^^^---------
+   |               |
+   |               no `LostState` in the root
+
+error[E0432]: unresolved import `ares_api::LostState`
+ --> crates/runtime/src/cache/places.rs:4:5
+  |
+4 | use ares_api::LostState;
+  |     ^^^^^^^^^^---------
+  |               |
+  |               no `LostState` in the root
+
+error[E0422]: cannot find struct, variant or union type `Replay` in crate `ares_api`
+   --> crates/runtime/src/conductor/lifecycle.rs:347:31
+    |
+347 |                     ares_api::Replay { rows: a.replay_left, from: replay.start as u32, why, places }
+    |                               ^^^^^^ not found in `ares_api`
+
+error[E0425]: cannot find type `Replay` in crate `ares_api`
+  --> crates/runtime/src/conductor/progress.rs:46:41
+   |
+46 |     pub(super) replay: Option<ares_api::Replay>,
+   |                                         ^^^^^^ not found in `ares_api`
+
+error[E0599]: no method named `checkpoint_owner` found for struct `ares_state::PrefixIndex` in the current scope
+   --> crates/runtime/src/cache/anchors.rs:285:33
+    |
+285 |         let before = self.index.checkpoint_owner(hash);
+    |                                 ^^^^^^^^^^^^^^^^
+    |
+help: there is a method `checkpoint` with a similar name
+    |
+285 -         let before = self.index.checkpoint_owner(hash);
+285 +         let before = self.index.checkpoint(hash);
+    |
+
+error[E0560]: struct `ares_api::Progress` has no field named `replay`
+   --> crates/runtime/src/conductor/progress.rs:130:13
+    |
+130 |             replay: self.progress.replay,
+    |             ^^^^^^ `ares_api::Progress` does not have this field
+    |
+    = note: all struct fields are already assigned
+
+Some errors have detailed explanations: E0422, E0425, E0432, E0560, E0599.
+For more information about an error, try `rustc --explain E0422`.
+error: could not compile `ares-runtime` (lib) due to 6 previous errors
