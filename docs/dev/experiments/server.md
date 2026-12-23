@@ -168,3 +168,44 @@ pairs:
 
 Decode 40.468 against 40.462 tokens/s (-0.015 %), the prompt 7.096 against 7.108 s (+0.17 %):
 no difference.
+
+## Four agents on the 27B: prompt steps by a price of their own (2026-12-23)
+
+Qwen3.8-27B `UD-Q4_K_S` on the RTX 4070 and the RTX 3060 (tensor split 0.625 / 0.375, `--kv q5`,
+`--parallel 4`, `--ram 12G`, the MTP block with the draft vocabulary), `tools/agent-load.py` with
+four agents of ten turns (689,000 prompt tokens, 87 % from the cache, the longest 29,300). Main
+`898620c3` against the branch `1945d091`: a price table of its own for prompt steps, a size given up
+tried again, trees priced by the cells they read, a bound of 650 ms instead of 500. Exclusive on
+the machine, main, branch, branch, main, load 2.4 to 3.7:
+
+| | main | branch | branch | main |
+| --- | --- | --- | --- | --- |
+| turns a minute | 15.27 | 17.71 | 18.03 | 15.31 |
+| tokens written a second, all agents | 32.6 | 37.8 | 38.5 | 32.7 |
+| first token, median / worst | 6.60 / 18.0 s | 5.17 / 11.3 s | 5.04 / 10.9 s | 6.04 / 21.0 s |
+| a reply while another prompt waits | 18.8 tok/s | 18.5 | 18.9 | 19.0 |
+| longest gap in a stream | 0.50 s | 0.55 s | 0.56 s | 0.54 s |
+
+17 % more turns a minute for a longest gap of 0.55 s. Beside builds (load 4 to 18) four runs of the
+branch gave 17.1 to 18.3 turns a minute (17.6 on average) and two of main 15.5 and 15.7. The one
+run of the branch at a bound of 500 ms gave 17.36, longest gap 0.51 s: with prompts of up to 29,000
+cells a price that is right gives most of the gain, and the bound decides between about 20K and 50K
+cells.
+
+- With a line per step: the branch read every whole prompt step at 512 rows (1,110 to 1,117 rows a
+  second, the longest beside a reply 578 ms); main read 101 and 142 of its 270 to 290 at 256 rows
+  (790 to 797 rows a second).
+- Trees: 398 and 422 of about 2,000 rounds on main, 1 or 2 on the branch. For one request at 32K cells a round
+  with a tree took 57 to 60 ms and one with a chain 35 to 38. The branch's term reads 0.28 to 0.30 ms for 1,000
+  cells where a regression over the rounds says 0.17 to 0.20: rounds of several sequences take a
+  little more than at load for other reasons too. It errs towards chains.
+
+One request at 32K cells, six tasks (two each of English, code and tool calls) of 384 tokens, tokens a
+second over all: branch 82.3 and 81.3, main 76.5 (second run). At the start of a context (30 to
+1,850 tokens): branch 110.4 and 105.8, main 110.0, which is the spread of one task.
+
+**Open: a load whose drafts are poor.** Main's first server wrote the same tasks at 56.6 (32K) and
+75.3 tokens a second (start), and one of the branch's shared runs did the same: every request took
+fewer drafts a window for the same text (2.1 tokens against 4.9 to 5.7 for one task), from the
+load to the end of the server. Two of thirteen loads, on both builds, one of them with nothing beside.
+The kernels chosen, the VRAM taken and the chain's prices do not tell these loads from the others.
