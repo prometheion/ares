@@ -60,6 +60,9 @@ the release's notes.
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
 - A server that drafts with an MTP block no longer keeps short chains, and slower replies, for as long as it runs after a few unlucky drafts (#0)
 - With several requests at once a dense model's MTP block drafts each from its own hidden state (#0)
+- The RAM tier of experts gives slots to the prompt cache only as the cache fills; it gave nearly all of them for a few pages, and an agent's turns could run at half speed (#508)
+- The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
+- A log file on a busy drive no longer stops the requests that run (#512)
 
 ### Other
 

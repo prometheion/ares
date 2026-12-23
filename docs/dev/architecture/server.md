@@ -338,6 +338,15 @@ its rows, so requests that ran together each count all of them.
 - **Options.** `--log-text` adds the prompt and the reply, which the log otherwise never holds.
   `--log-format json` writes a JSON object per line. `--log-file` appends to a file instead of
   standard error. The level is `RUST_LOG`.
+- **The log never holds a request.** A line is queued where it is made, and a thread of its own
+  writes the queue (`log_queue.rs`, 4 MiB at most; what finds no room and
+  each line whose write fails is counted and named in the log). The process waits for the queue as
+  it ends: up to 60 s after an orderly stop, up to 5 s when it ends at once (a second signal, a
+  panic, a restart in place). What still waits then is lost, and so is everything queued when the
+  process is killed (SIGKILL) or the driver aborts it: next to nothing as a rule, and up to the
+  whole queue when the drive hangs. Until #482 the step loop wrote its lines
+  itself: with `--cache` and the log on one busy btrfs drive a line took 40 to 48 s, twice in a run
+  of four agents, and no request moved meanwhile.
 - **`/metrics`** has the engine's counters (prefix cache starts, cells taken, rows replayed,
   checkpoints saved, restored and dropped, pages copied and cached, RAM locked for checkpoints,
   priorities) and, per model, histograms of requests that ended with a reply

@@ -263,8 +263,8 @@ fn a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier() {
     let third = format!("{last}{}{}", fresh(last, 10), text_of(33, 40));
     let d = e.ask(&third, 10);
     assert_eq!(d.run.text, fresh(&third, 10));
-    assert!(d.report.cached_tokens >= 256, "{:?}", d.report);
     let s = snapshot(&e.rt);
+    assert!(d.report.cached_tokens >= 256, "{:?} {s}", d.report);
     assert!(s.counters.ssd.imports_cut <= 2, "no run was asked for again and again: {s}");
     e.consistent();
 }

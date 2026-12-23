@@ -9,6 +9,7 @@
 //! `ares_server::models`).
 
 mod cli;
+mod log_queue;
 mod restart;
 
 use std::io::IsTerminal;
@@ -116,6 +117,7 @@ async fn serve() -> ExitCode {
     log_panics();
     if let Err(error) = test_switches() {
         tracing::error!(event = "exit", code = 2, reason = %error, "{error}");
+        log_queue::flush();
         return ExitCode::from(2);
     }
 
@@ -128,8 +130,8 @@ async fn serve() -> ExitCode {
             1
         }
     };
-    // The engine has stopped in order, or never started, and the log is
-    // written (its writers do not buffer). What may still run are threads
+    // The engine has stopped in order, or never started; what waits of the
+    // log is written. What may still run are threads
     // that outlive an engine: the watch of the machine's memory, which can
     // hold a model's tier of experts for a moment and free it there, and a
     // device thread that did not stop in time. The handlers for the end of
@@ -137,6 +139,7 @@ async fn serve() -> ExitCode {
     // and the async runtime would wait for its blocking threads.
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    log_queue::flush_after_a_stop();
     exit_now(code)
 }
 
@@ -238,6 +241,7 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
     log_panics();
     if let Err(error) = test_switches() {
         tracing::error!("{error}");
+        log_queue::flush();
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
@@ -261,6 +265,7 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
     };
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    log_queue::flush_after_a_stop();
     exit_now(code)
 }
 
@@ -322,6 +327,7 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
     };
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    log_queue::flush_after_a_stop();
     exit_now(code)
 }
 
@@ -340,13 +346,15 @@ fn log_panics() {
             "panicked: {}",
             info.payload_as_str().unwrap_or("without a message"),
         );
+        log_queue::flush();
         default(info);
     }));
 }
 
 /// Where the log goes: standard error (stdout is for output a user asks for,
 /// like --help), or the file of `--log-file`; as text, with colors only on a
-/// terminal so that a log file or journal stays plain, or as JSON.
+/// terminal so that a log file or journal stays plain, or as JSON. A thread of
+/// its own writes it ([`log_queue`]).
 fn start_log(log: &cli::LogOptions) -> Result<(), String> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
@@ -360,15 +368,16 @@ fn start_log(log: &cli::LogOptions) -> Result<(), String> {
         ),
         None => None,
     };
-    match (file, log.json) {
-        (Some(file), true) => builder.json().with_writer(std::sync::Mutex::new(file)).init(),
-        (Some(file), false) => {
-            builder.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init();
-        }
-        (None, true) => builder.json().with_writer(std::io::stderr).init(),
-        (None, false) => {
-            builder.with_writer(std::io::stderr).with_ansi(std::io::stderr().is_terminal()).init()
-        }
+    let colors = file.is_none() && std::io::stderr().is_terminal();
+    let queue = match file {
+        Some(file) => log_queue::LogQueue::start(file),
+        None => log_queue::LogQueue::start(std::io::stderr()),
+    };
+    let queue = queue.map_err(|e| format!("cannot start the thread of the log: {e}"))?;
+    let builder = builder.with_writer(queue.of_the_process());
+    match log.json {
+        true => builder.json().init(),
+        false => builder.with_ansi(colors).init(),
     }
     Ok(())
 }
@@ -539,8 +548,10 @@ const RESTART_UNLOADS: std::time::Duration = std::time::Duration::from_secs(60);
 /// process (`atexit`), which tear its state down under those threads, and the
 /// driver may abort then: a SIGABRT and a core dump of all the RAM the process
 /// holds.
-/// `_exit` hands the process to the kernel, which frees everything.
+/// `_exit` hands the process to the kernel, which frees everything. The lines of
+/// the log that still wait are written first.
 fn exit_now(code: i32) -> ! {
+    log_queue::flush();
     // SAFETY: `_exit` ends the process without running anything of it; no
     // state of this program is touched.
     unsafe { libc::_exit(code) }

@@ -153,8 +153,9 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     assert_eq!(s.counters.ssd.pages_written, 0, "the devices hold the pages: {s}");
     e.consistent();
     drop(e);
-    // 13 full pages and the tail of the prompt's anchor.
-    assert_eq!(stored(&model, &dir.0).store_pages, 14);
+    // 13 full pages, the tail of the prompt's anchor, and the tail whose state went to the drive
+    // as its place was given up.
+    assert_eq!(stored(&model, &dir.0).store_pages, 15);
 
     // What was written is the right state: another engine resumes from it.
     let second = format!("{first}{}{}", b.run.text, text_of(2, 40));
