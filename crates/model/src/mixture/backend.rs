@@ -110,8 +110,8 @@ pub trait MixtureGpu: SlotMemory {
     fn identity(device: &Self::Device) -> (String, [u8; 16]);
 
     /// The multiprocessors (compute units) of `device`, of which CUDA's planner configuration
-    /// is made ([`MixtureGpu::frame_plan`]); 0 on Vulkan, whose planner is configured by a
-    /// measurement of the device.
+    /// is made ([`MixtureGpu::frame_plan`]); 0 on Vulkan, whose planner is configured by its own
+    /// kernels (`ares_vulkan::Device::multiprocessors`).
     fn multiprocessors(device: &Self::Device) -> u32;
 
     /// [`Model::open`](ares_runtime::Model::open) of `model` on a CUDA device.
@@ -267,15 +267,11 @@ impl MixtureGpu for Vulkan {
         attention: &ares_vulkan::AttentionKernels,
         _sized: ares_cuda::PlanConfig,
     ) -> ares_vulkan::PlanConfig {
-        kept_plan::keep(attention.device(), attention.plan_config())
+        attention.plan_config()
     }
 
     fn frame_plan(device: &ares_vulkan::Device) -> Result<ares_vulkan::PlanConfig, ModelError> {
-        if let Some(plan) = kept_plan::kept(device) {
-            return Ok(plan);
-        }
-        let attention = ares_vulkan::AttentionKernels::load(device)?;
-        Ok(kept_plan::keep(device, attention.plan_config()))
+        Ok(ares_vulkan::AttentionKernels::load(device)?.plan_config())
     }
 
     fn route_between(devices: &[ares_vulkan::Device]) -> Result<Route, ModelError> {
@@ -334,42 +330,6 @@ impl MixtureGpu for Vulkan {
 
     fn memory_limit(device: &ares_vulkan::Device) -> u64 {
         ares_gpu::Device::<Vulkan>::mem_info(device).map_or(0, |(_, total)| total)
-    }
-}
-
-/// The planner's configuration of each Vulkan device, kept for the process from its first
-/// measurement (`AttentionKernels::load` measures the workgroups the device runs at once,
-/// which may come out a step of its ladder apart from one load to the next): the placement,
-/// the runtime's declared sizes, the part's frame and its steps' plans then agree on the
-/// partial states, so a part never takes more than its placement counted.
-mod kept_plan {
-    use std::sync::{Mutex, PoisonError};
-
-    use ares_vulkan::{Device, PlanConfig};
-
-    type Key = (u32, [u8; 16]);
-
-    static KEPT: Mutex<Vec<(Key, PlanConfig)>> = Mutex::new(Vec::new());
-
-    fn key(device: &Device) -> Key {
-        (ares_gpu::Device::<ares_gpu::Vulkan>::ordinal(device), device.info().uuid)
-    }
-
-    /// The configuration kept for `device`, if one is.
-    pub(super) fn kept(device: &Device) -> Option<PlanConfig> {
-        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.iter().find(|(k, _)| *k == key(device)).map(|(_, plan)| *plan)
-    }
-
-    /// The configuration kept for `device`: the one kept before, or `measured`, kept now.
-    pub(super) fn keep(device: &Device, measured: PlanConfig) -> PlanConfig {
-        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = key(device);
-        if let Some((_, plan)) = kept.iter().find(|(k, _)| *k == key) {
-            return *plan;
-        }
-        kept.push((key, measured));
-        measured
     }
 }
 

@@ -956,7 +956,9 @@ fn shares_text(shares: &[f64]) -> String {
 }
 
 /// The plan's line of the context: `context` tokens (`why`) in `pages` pages
-/// for `parallel` sequences, of which a request holds at most `longest`.
+/// for `parallel` sequences, of which a request holds at most `longest`, or
+/// what `--max-request-context` allows where that is less, as the engine holds
+/// a request to it.
 fn log_context(
     options: &LoadOptions,
     context: u32,
@@ -965,12 +967,50 @@ fn log_context(
     longest: u32,
     parallel: u32,
 ) {
+    let longest = options.max_request_context.map_or(longest, |most| longest.min(most));
     tracing::info!(
+        event = "load_context",
+        context_tokens = context,
+        pages,
+        request_max_tokens = longest,
+        parallel,
         "plan: context of {context} tokens for all sequences together ({why}), {pages} pages; a \
          request holds at most {longest} tokens; {parallel} sequence{} at once ({})",
         if parallel == 1 { "" } else { "s" },
         if options.parallel.is_some() { "as asked" } else { "the default" },
     );
+}
+
+/// The lines `log` writes in the JSON log, as `--log-format json` writes them: each line's
+/// `fields` hold its figures beside the text.
+#[cfg(test)]
+pub(crate) fn json_lines(log: impl FnOnce()) -> Vec<serde_json::Value> {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, log);
+    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
 /// The longest sequence a model whose file gives the context `trained` is served with
@@ -1138,6 +1178,36 @@ mod tests {
         assert!(freed.lock().unwrap().is_none());
         drop(request);
         drop(tier);
+    }
+
+    /// A program that reads the JSON log takes the plan's context from fields, not from the
+    /// sentence (#310).
+    #[test]
+    fn the_plans_line_of_the_context_has_its_figures_as_fields() {
+        let options = LoadOptions::new("model.gguf");
+        let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "load_context");
+        assert_eq!(fields["context_tokens"], 262_144);
+        assert_eq!(fields["pages"], 1024);
+        assert_eq!(fields["request_max_tokens"], 131_072);
+        assert_eq!(fields["parallel"], 2);
+        // The text stays as it was.
+        let message = fields["message"].as_str().unwrap();
+        assert!(message.starts_with("plan: context of 262144 tokens"), "{message}");
+        // `--max-request-context` below what a sequence holds is the most a request holds, as the
+        // engine and `/v1/models` have it; one above it changes nothing.
+        for (bound, most) in [(100_000, 100_000), (200_000, 131_072)] {
+            let options =
+                LoadOptions { max_request_context: Some(bound), ..LoadOptions::new("model.gguf") };
+            let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+            let fields = &lines[0]["fields"];
+            assert_eq!(fields["request_max_tokens"], most);
+            let message = fields["message"].as_str().unwrap();
+            let said = format!("a request holds at most {most} tokens");
+            assert!(message.contains(&said), "{message}");
+        }
     }
 
     /// `--help-json` lists these names and the loader dispatches through the same table, so an

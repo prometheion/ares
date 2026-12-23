@@ -229,6 +229,7 @@ variable, the same in every crate:
 | `ARES_TEST_VULKAN_CHECK_MATRICES` | `1` checks the cooperative matrices against the host at load on every device, also where the driver is trusted (the check of #440 runs on the RTX cards); read by `ares` itself too | off |
 | `ARES_TEST_VULKAN_STEP` | read by `ares` itself: records the Vulkan steps without the levers named (`barriers`, `batches`, `independent`, `all`), to time each one | off |
 | `ARES_TEST_VULKAN_MAX_BUFFER` | read by `ares` itself: every Vulkan device makes no buffer larger than these bytes, as a driver with a small `maxBufferSize` says (AMD's RADV and Intel's ANV: `4294967292`), so the paths that cut buffers under it run on any card (#322) | the driver's |
+| `ARES_TEST_VULKAN_MULTIPROCESSORS` | read by `ares` itself: every Vulkan device cuts its attention for this many multiprocessors, as a smaller or a larger card does; `measured` measures them as on a device whose driver reports none (#490) | the driver's |
 | `ARES_TEST_VULKAN_HOST_PAGES` | read by `ares` itself: `allocated` gives every Vulkan device the driver's memory for what it reads from RAM (the tier of experts, K and V beyond VRAM), as AMD's drivers take it (#438); `imported` imports host pages even on AMD's drivers, as before #438 (the comparison, and the bench's `register` mode) | by the driver |
 | `ARES_TEST_SPREAD` | `tensor`: both devices on every layer in `qwen4exp_device` | split by layers |
 | `ARES_TEST_MIXER` | which of the two devices holds the streams under `ARES_TEST_SPREAD=tensor` | `0` |

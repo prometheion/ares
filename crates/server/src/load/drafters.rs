@@ -28,12 +28,13 @@
 //! (`<model>-mtp-<source>.<hash of the setup>.pays`, which names the setup); a load with another
 //! setup, or another build of Ares, measures once for it. Named, the block is used.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ares_core::units::Bytes;
 use ares_gguf::{Gguf, Writer};
@@ -1215,7 +1216,12 @@ fn device_of_dflash(
             );
             plan.options.draft_device = Some(DraftDevice::Own(device, None));
         }
-        Some(None) => {}
+        Some(None) => tracing::info!(
+            "drafter dflash: it stays beside the model's head, as the first load with these devices \
+             and options found ({}); --draft-device {} puts it on the device the model does not use",
+            away::verdict_path(&files, &setup, backend).display(),
+            backend.device_name(ordinal)
+        ),
         _ if mode == Mode::Decide => plan.weigh_device = Some((files, setup, (backend, ordinal))),
         _ => {}
     }
@@ -1251,6 +1257,14 @@ pub(super) fn load(
         let active = settled.iter().map(name_of).collect();
         return Ok(one(&options)?.with_drafting(Drafting { active, left_out }));
     }
+    // What the last load took: the measurement of the drafter's device sets as much aside.
+    let last = Cell::new(Duration::ZERO);
+    let one = &mut |options: &LoadOptions| {
+        let begun = Instant::now();
+        let loaded = one(options);
+        last.set(begun.elapsed());
+        loaded
+    };
     let drafts = !settled.is_empty() || !open.is_empty();
     let mut unloadable = Vec::new();
     let loaded = load_drafters(&options, &mut settled, open, stop, rooms, &mut unloadable, one)
@@ -1265,7 +1279,8 @@ pub(super) fn load(
                 if out.is_none() && settled.iter().any(|d| name_of(d) == Kind::Dflash.name()) =>
             {
                 let with = with(&options, settled.clone());
-                away::weigh(loaded, &with, device, &files, &setup, stop, one).map(|l| (l, out))
+                let place = away::Place { device, files: &files, setup: &setup, load: last.get() };
+                away::weigh(loaded, &with, &place, stop, one).map(|l| (l, out))
             }
             _ => Ok((loaded, out)),
         });

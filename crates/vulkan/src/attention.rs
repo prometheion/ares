@@ -80,7 +80,7 @@ use crate::error::{Error, Result};
 use crate::kernels::{grid_1d, parallel_map};
 use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Lazy, Module};
-use crate::stream::{Event, Stream};
+use crate::stream::Stream;
 use crate::weights::image;
 
 mod far;
@@ -272,7 +272,7 @@ struct Set {
     /// The largest shape the device's shared memory holds.
     max_shape: AttnShape,
     /// The workgroups a launch aims for: three for each of the device's multiprocessors.
-    resident: u32,
+    blocks: u32,
 }
 
 /// A plan on the device.
@@ -444,8 +444,7 @@ impl AttentionKernels {
     /// Refused where the kernels cannot run: a device without what the quantized weight kernels
     /// need (integer dot products, 8- and 16-bit buffer access, clustered subgroup operations,
     /// subgroups that are a multiple of 32 wide), without shuffles within a subgroup, or with
-    /// too little shared memory for the smallest kernel. The size of the device (how many large
-    /// workgroups it runs at once) is measured here (about 0.2 s): [`plan_config`](Self::plan_config).
+    /// too little shared memory for the smallest kernel.
     pub fn load(device: &Device) -> Result<Self> {
         if let Some(reason) = &device.physical().attention_unsupported {
             return Err(Error::Unsupported {
@@ -468,7 +467,7 @@ impl AttentionKernels {
                 ),
             })?;
         let lazy = |name: &str| -> Result<Arc<Lazy>> { Ok(Lazy::new(device, image(name)?)) };
-        let resident = 3 * resident_workgroups(device)?;
+        let blocks = 3 * device.multiprocessors()?.count;
         Ok(Self(Arc::new(Set {
             device: device.clone(),
             append: lazy("attn_append")?,
@@ -477,7 +476,7 @@ impl AttentionKernels {
             merge: lazy("attn_merge")?,
             items: Mutex::new(HashMap::new()),
             max_shape,
-            resident,
+            blocks,
         })))
     }
 
@@ -492,10 +491,10 @@ impl AttentionKernels {
     }
 
     /// The configuration of the planner for this device: three workgroups for each of its
-    /// multiprocessors (the size of the device is measured at load, see `resident_workgroups`) as
-    /// the number a decode step is cut into, and the vectors an item holds.
+    /// multiprocessors ([`Device::multiprocessors`]) as the number a decode step is cut into, and
+    /// the vectors an item holds.
     pub fn plan_config(&self) -> PlanConfig {
-        PlanConfig::new(self.0.resident, self.max_vectors())
+        PlanConfig::new(self.0.blocks, self.max_vectors())
     }
 
     /// Makes the pipelines the geometry needs now, on all cores: the attention kernels of
@@ -748,59 +747,4 @@ impl AttentionKernels {
         // their caller's guarantee.
         unsafe { function.launch(stream, grid, args) }
     }
-}
-
-/// How many of the largest workgroups (up to 1024 invocations) the device runs at once, measured:
-/// a kernel that spins on dependent arithmetic is launched with a growing number of workgroups;
-/// while they all fit, the launch takes as long as one, and past that it takes a second wave. A
-/// multiprocessor holds one or two such workgroups, whatever the registers and the shared memory
-/// of a kernel, so the number follows the count of multiprocessors (or compute units), which
-/// Vulkan does not report. The planner aims for three times that, as the CUDA planner does for
-/// each multiprocessor ([`PlanConfig::new`]).
-///
-/// The clocks of a card that was idle are low for the first moments, so the measurement starts
-/// after 100 ms of work, takes the best of seven launches at each number, and compares with the
-/// best time of the whole series; the number is the one before two in a row that take half as long
-/// again. (A first version spun with the shared memory of the attention kernel, to find how many of
-/// those sit on a multiprocessor next to its registers: the driver gave two or three per
-/// multiprocessor, 92 or 138 on the RTX 4070, in runs a minute apart, and the plan, and with it
-/// the speed of the kernels, followed by up to 45 %.)
-fn resident_workgroups(device: &Device) -> Result<u32> {
-    let size = device.physical().max_workgroup_size.min(1024) / 32 * 32;
-    let probe = Module::load(device, image("attn_probe")?)?.function_with("main", &[(0, size)])?;
-    let out = DeviceBuffer::new(device, 4 * 4096)?;
-    let stream = Stream::new(device)?;
-    let (start, stop) = (Event::timed(device)?, Event::timed(device)?);
-    let limit = device.physical().max_work_group_count[0].min(1024);
-    let time = |groups: u32| -> Result<f32> {
-        let mut best = f32::MAX;
-        for _ in 0..7 {
-            start.record(&stream)?;
-            // SAFETY: the kernel writes one float per workgroup into `out`, which holds 4096.
-            unsafe {
-                probe.launch(&stream, [groups, 1, 1], Args::new().ptr(out.ptr()).u32(8192))?;
-            }
-            stop.record(&stream)?;
-            stop.synchronize()?;
-            best = best.min(stop.elapsed_ms_since(&start)?);
-        }
-        Ok(best)
-    };
-    let warm = std::time::Instant::now();
-    while warm.elapsed() < std::time::Duration::from_millis(100) {
-        time(16)?;
-    }
-    let mut ladder = vec![1u32];
-    while ladder.last().is_some_and(|n| *n < limit) {
-        let n = *ladder.last().unwrap_or(&1);
-        ladder.push((n + (n / 8).max(1)).min(limit));
-    }
-    let times = ladder.iter().map(|n| time(*n)).collect::<Result<Vec<f32>>>()?;
-    let base = times.iter().copied().fold(f32::MAX, f32::min);
-    let slow = |i: usize| times[i] > 1.5 * base;
-    let first_slow = (0..times.len().saturating_sub(1)).find(|i| slow(*i) && slow(i + 1));
-    Ok(match first_slow {
-        Some(i) => ladder[i.saturating_sub(1)],
-        None => *ladder.last().unwrap_or(&1),
-    })
 }

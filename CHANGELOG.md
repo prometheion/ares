@@ -27,6 +27,7 @@ the release's notes.
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
+- The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 
@@ -51,6 +52,8 @@ the release's notes.
 - `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
 - Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
+- On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
+- The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
 
 ### Other
 
