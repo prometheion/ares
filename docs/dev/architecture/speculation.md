@@ -587,31 +587,32 @@ row's sequence.
   that does not continue them (a new sequence, one resumed from the prefix cache) starts it again,
   and a pass reads no cell before that.
 
-**Pass.** In the step that only drafts: the newest token's row and the mask token's row (decoded once
-at load) are uploaded with the pass's records. The matrices of a type with a device layout
-(the K-quants, Q8_0 and the others of [kernels.md](kernels.md#the-device-layout)) are rearranged
-into it at load, on a device with the kernels for it, and multiplied with f16 activations: on CUDA
-by the few-row kernels up to 16 rows (a window of a sequence, which reads the weights once) and
-above by the shapes with f32 sums, the same bits for a row in any batch; on Vulkan by the kernels
-of the device's table. The matrices of the other types (the BF16 ones of Muse Glimmer's
-convolutions), and all of them on a Vulkan device without cooperative matrices, stay as the file
-stores them, on the decode kernels with 8-bit activations up to 8 rows. The head is the model's. The
-best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`
-and `shaders/dflash_*.comp`. Vulkan finds the best 16, reads the attention's window and runs the
-selector in one stage each, so those two need no scratch there (`DflashKernels::top_scratch_bytes`,
-`attend_scratch_bytes`). On CUDA the best 16 are found in two stages: a block per chunk of 2048 columns of a row keeps its best 16
-(`ares_dflash_top_part`: each warp takes 256 columns in its lanes' registers), and a warp per row
-takes the best 16 of the chunks' candidates (`ares_dflash_top_merge`). Under the strict order of
-value, then column, the best 16 of a row are one list however the row is cut, so the result is exact
-(`the_top_is_the_exact_top_with_ties` in `crates/cuda/tests/dflash.rs`, against a sort on the host,
-with ties, infinities and chunk edges). The selector's scores of each position need only the
-candidates of the position before, so `ares_dflash_lattice` is a block for each position and sequence
-(it decodes the table rows it needs, and sums the rank in order), and `ares_dflash_walk` follows with a
-warp for each sequence, which walks the lattice position by position and stops after the window's
-drafts. The result is the single-kernel selector's bit for bit
-(`the_lattice_and_walk_are_the_select` in `crates/cuda/tests/dflash.rs`: the lattice, the tokens and
-the drafts; the shares to 1e-5, the device's `__expf`). The drafts go into the step record's token
-array and the step's list at the window's place.
+**Pass.** In the step that only drafts: the newest token's row and the mask token's row (decoded
+once at load) are uploaded with the pass's records. The matrices of a type with a device layout (the
+K-quants, Q8_0 and the others of [kernels.md](kernels.md#the-device-layout)) are rearranged into it
+at load, on a device with the kernels for it, and multiplied with f16 activations: on CUDA by the
+few-row kernels up to 16 rows (a window of a sequence, which reads the weights once) and above by
+the shapes with f32 sums, the same bits for a row in any batch; on Vulkan by the kernels of the
+device's table. The matrices of the other types (the BF16 ones of Muse Glimmer's convolutions), and
+all of them on a Vulkan device without cooperative matrices, stay as the file stores them, on the
+decode kernels with 8-bit activations up to 8 rows. The head is the model's. The best 16 per row,
+the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu` and
+`shaders/dflash_*.comp`. Vulkan runs each of the top, the attention over the window and the selector
+in one stage, so none of them needs a scratch there (`DflashKernels::top_scratch_bytes` and
+`attend_scratch_bytes` are 0). On CUDA the best 16 are found in two stages: a block per chunk of
+2048 columns of a row keeps its best 16 (`ares_dflash_top_part`: each warp takes 256 columns in its
+lanes' registers), and a warp per row takes the best 16 of the chunks' candidates
+(`ares_dflash_top_merge`). Under the strict order of value, then column, the best 16 of a row are
+one list however the row is cut, so the result is exact (`the_top_is_the_exact_top_with_ties` in
+`crates/cuda/tests/dflash.rs`, against a sort on the host, with ties, infinities and chunk edges).
+The selector's scores of each position need only the candidates of the position before, so
+`ares_dflash_lattice` is a block for each position and sequence (it decodes the table rows it needs,
+and sums the rank in order), and `ares_dflash_walk` follows with a warp for each sequence, which
+walks the lattice position by position and stops after the window's drafts. The result is the
+single-kernel selector's bit for bit (`the_lattice_and_walk_are_the_select` in
+`crates/cuda/tests/dflash.rs`: the lattice, the tokens and the drafts; the shares to 1e-5, the
+device's `__expf`). The drafts go into the step record's token array and the step's list at the
+window's place.
 
 **Only the positions a window takes.** The layers run the whole block, because the drafter's
 attention is not causal: every row of the block reads every other, so a row's hidden state depends on
@@ -635,20 +636,22 @@ than 9 positions gets the former where the block's 15 had the latter, and its sh
 chances) differ in the fourth digit (the test allows a percent). The pass costs what its windows
 take: the load's price of the drafter by drafts follows it.
 
-**Memory**, on the drafter's device, in its ledger before the pool is sized: the weights in the device layout
-where their type has one (the file's bytes, rows rounded up to 16) and as the kept file stores
-them otherwise; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
-sequence slot); the scratch (the pass of every slot at once, the head's logits for 7 rows per slot and the
-candidates of the top's chunks, 8 bytes each, 16 per chunk of 2048 columns of a row, the attention's
-partial results, 528 bytes a query and chunk of 256 cells: 2.4 MiB a slot on Muse Glimmer and 1.1 MiB on the
-27B drafter, the fusion of the widest step). The plan counts all of it; a start that cannot fit is refused by the
-ledger with what holds the device. The load measures for the drafter's own matrices what the
-model's load has not (the kernels of a type that has no table yet, the few-row launches of each
-shape; 258 ms for Muse Glimmer's 6 shapes and 288 ms for the 27B drafter's 10 on the RTX 4070,
-and 16 to 96 MiB of the device's memory for the probe matrix of a table, freed at once) and says so
-in the log: "device N: DFlash drafter: 40 matrices in the device layout, 6 shapes ...". The file form of a matrix that is being rearranged takes the arena's
-tail; one that lies too near the end gets a buffer of the file form's size (70 MiB for the 27B
-drafter's last Q6_K matrix) until it is placed.
+**Memory**, on the drafter's device, in its ledger before the pool is sized: the weights in the
+device layout where their type has one (the file's bytes, rows rounded up to 16) and as the kept
+file stores them otherwise; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42
+MiB per sequence slot); the scratch (the pass of every slot at once, the head's logits for 7 rows
+per slot and the candidates of the top's chunks, 8 bytes each, 16 per chunk of 2048 columns of a
+row, the attention's partial results, 528 bytes a query and chunk of 256 cells: 2.4 MiB a slot on
+Muse Glimmer and 1.1 MiB on the 27B drafter, the fusion of the widest step). The plan counts all of
+it; a start that cannot fit is refused by the ledger with what holds the device. The load measures
+for the drafter's own matrices what the model's load has not (the kernels of a type that has no
+table yet, so every type of a mixture's drafter, whose model keeps the file's layout, and the
+few-row launches of each shape; 258 ms for Muse Glimmer's 6 shapes and 288 ms for the 27B drafter's
+10 on the RTX 4070, and 16 to 96 MiB of the device's memory for the probe matrix of a table, freed
+at once) and says so in the log: "device N: DFlash drafter: 40 matrices in the device layout, 6
+shapes ...", under the drafter's own device when it has one. The file form of a matrix that is being
+rearranged takes the arena's tail; one that lies too near the end gets a buffer of the file form's
+size (70 MiB for the 27B drafter's last Q6_K matrix) until it is placed.
 
 **Several sequences at once.** A step's rows of every sequence go into their rings in one inject
 (each row at its slot), and a step that only drafts takes every window that asks for the drafter's

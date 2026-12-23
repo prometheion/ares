@@ -233,8 +233,12 @@ pub(crate) fn layouts_line(layouts: &LayoutReport) -> String {
 
 /// The log's line of what the DFlash drafter's load measured for its matrices in the device
 /// layout on one device, without its number: the types whose kernels it measured itself (the
-/// model's own are kept) and how many shapes the matrices have.
+/// model's own are kept), how many shapes the matrices have, and how long the measuring took
+/// (not the upload and the rearranging before it).
 pub(crate) fn dflash_layouts_line(load: &LayoutLoad) -> String {
+    if load.matrices == 0 {
+        return "DFlash drafter: all matrices in the file's layout".to_owned();
+    }
     let tables = if load.tables.is_empty() {
         "no kernel table of its own (the model's measured every type it has)".to_owned()
     } else {
@@ -244,7 +248,7 @@ pub(crate) fn dflash_layouts_line(load: &LayoutLoad) -> String {
         )
     };
     format!(
-        "DFlash drafter: {} matrices in the device layout, {} shapes; {tables}; {:.0} ms",
+        "DFlash drafter: {} matrices in the device layout, {} shapes; {tables}; measured in {:.0} ms",
         load.matrices,
         load.shapes,
         load.took.as_secs_f64() * 1000.0
@@ -451,13 +455,18 @@ mod tests {
         assert_eq!(
             dflash_layouts_line(&measured),
             "DFlash drafter: 40 matrices in the device layout, 7 shapes; kernels of the device \
-             layout measured: q6_K tile above (f32 sums, 0.500 ms); 63 ms"
+             layout measured: q6_K tile above (f32 sums, 0.500 ms); measured in 63 ms"
         );
         let kept = LayoutLoad { tables: Vec::new(), ..measured };
         assert_eq!(
             dflash_layouts_line(&kept),
             "DFlash drafter: 40 matrices in the device layout, 7 shapes; no kernel table of its \
-             own (the model's measured every type it has); 63 ms"
+             own (the model's measured every type it has); measured in 63 ms"
+        );
+        // A BF16 drafter, or a device without the layout's kernels: nothing was measured.
+        assert_eq!(
+            dflash_layouts_line(&LayoutLoad::default()),
+            "DFlash drafter: all matrices in the file's layout"
         );
     }
 

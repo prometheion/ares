@@ -5583,6 +5583,16 @@ where
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
+/// The model's reports have what the load of its made-up drafter measured, once: a mixture
+/// measures no table of the device layout itself, so the drafter's Q8_0 is its own.
+fn assert_drafter_layouts_reported<B: MixtureGpu>(model: &Qwen4Exp<B>) {
+    let loads: Vec<_> = model.reports().into_iter().filter_map(|r| r.dflash).collect();
+    let [load] = loads.as_slice() else { panic!("one part drives the drafter: {loads:?}") };
+    eprintln!("RES the drafter's layouts: {load:?}");
+    // No matrix takes the device layout on a Vulkan device without the kernels for it.
+    assert_eq!(load.tables.len(), usize::from(load.matrices > 0), "{load:?}");
+}
+
 /// The made-up DFlash drafter of the made-up model: its width, layers and tokens.
 fn small_dflash() -> Arc<ares_model::dflash::File> {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-dflash.gguf");
@@ -6174,6 +6184,7 @@ fn a_dflash_drafter_on_a_device_of_its_own_drafts_what_it_drafts_beside_the_head
             .zip(21..)
             .map(|(p, id)| ask_sampled(&runtime, id, p, 40, greedy.clone(), false).0)
             .collect();
+        assert_drafter_layouts_reported(&model);
         let report = model.away_report();
         runtime.shutdown();
         let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
@@ -6305,6 +6316,7 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
             .map(|(p, id)| ask_sampled(&runtime, id, p, 40, judged.clone(), false))
             .collect();
         assert_nothing_missed(&model, &format!("the texts with filled tiers, {place}"));
+        assert_drafter_layouts_reported(&model);
         let report = model.away_report();
         runtime.shutdown();
         let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);

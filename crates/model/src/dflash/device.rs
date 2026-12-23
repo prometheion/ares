@@ -455,6 +455,8 @@ impl<B: Gpu> Drafter<B> {
         mask_row: Vec<f32>,
     ) -> Result<Self, ModelError> {
         let device = ares_gpu::device_of(device);
+        // The limit of queries is that of CUDA's attention kernel. Vulkan's shader has none, but a
+        // drafter runs on both backends or on neither (the known ones have 32 and 64).
         if c.head_dim as u32 != DFLASH_HEAD_DIM
             || c.block as u32 > DFLASH_MAX_BLOCK
             || c.top_k as u32 > DFLASH_MAX_TOP_K
