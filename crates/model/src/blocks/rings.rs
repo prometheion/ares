@@ -324,6 +324,9 @@ impl Rings {
                 for tile in leaving.filter(|tile| (tile + 1) * TILE <= r.pos0) {
                     let page = self.converted(r.slot, tile);
                     let from = newest + (tile + 1) * TILE;
+                    if tile < self.first_live(from) {
+                        continue;
+                    }
                     self.ahead.push(Ahead { slot: r.slot, from, tile, page });
                     if tile >= done {
                         // Its own entry, or the step entry it moves from after the conversions.
