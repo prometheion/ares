@@ -579,3 +579,22 @@ claves en `/tmp/ds4-mapping-report.md`.
   nuevos de clasificación (`drafters` y servidor), `cargo check --workspace` con
   `ARES_CUDA_ARCHS=75`. No se ejecutó GPU ni servidor real (según instrucción); el camino DSpark GPU
   queda compilado y pendiente de validar contra la referencia CPU en tarjeta.
+
+
+## DSpark q2 integrado y primera ejecución real (2026-12-23)
+
+- Servidor CUDA con `--drafters .../DSpark-MRE-IQ2_XXS.gguf`: carga en 73.4 s,
+  plan con 3.92 GiB del drafter, slots de expertos del trunk reducidos a 6.43 GiB
+  (19.75 GB tomados de VRAM, 1.77 GiB libres con reserva automática).
+- Drafts-only, verificación y commit con rollback funcionan: 5 drafts por bloque,
+  `draft_n`/`draft_n_accepted` reportados por el servidor. Prueba EN: 4/16
+  aceptados, 3.63 tok/s, salida coherente; prueba DE: 8/8 aceptados, 7.55 tok/s
+  (el bucle q8 de DE es la precisión conocida del trunk por defecto, no del
+  drafter).
+- El camino funcional aún no acelera: la verificación corre las filas de la
+  ventana por la ruta row (una por una, con snapshots de estado) y cada pasada
+  DSpark de 5 borradores cuesta ~300 ms medidos en el warmup. Siguiente trabajo:
+  verificar ventanas en batch/layer-major y optimizar la pasada DSpark (o juzgar
+  la aceptación real del q2) antes de fijar DSpark como mejora de velocidad.
+- Anillo DSpark aún no está en checkpoints de caché de prefijo; la verificación
+  mantiene la salida exacta aunque los borradores restaurados se rechacen.
