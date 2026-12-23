@@ -567,6 +567,14 @@ fn context_management(fields: &Fields<'_>) -> Result<Option<Vec<Edit>>, ApiError
                 read.push(Edit::ClearThinking { keep });
             }
             "clear_tool_uses_20250919" => {
+                // Each edit that changes the prompt costs two counts of it: one of each kind
+                // keeps a body from asking for as many as it holds (#398).
+                if read.iter().any(|edit| matches!(edit, Edit::ClearToolUses(_))) {
+                    return Err(refuse(
+                        at.clone(),
+                        format!("{at}: clear_tool_uses_20250919 may be given once"),
+                    ));
+                }
                 let names = [
                     "type",
                     "trigger",

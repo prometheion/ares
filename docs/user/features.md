@@ -10,7 +10,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | | Qwen3.8 27B (`qwen35`, dense) | Flash-Next and Qwen4 35B-A3B (`qwen4exp`, mixtures of experts) |
 | --- | --- | --- |
 | Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
-| Weight types | all 28 GGUF types | all 28, in every tensor |
+| Weight types | all 28 GGUF types; the per-matrix scales of NVFP4 and FP8 files must be 1 ([models.md](models.md#weight-types)) | all 28, in every tensor; the same for those scales |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |

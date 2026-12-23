@@ -78,6 +78,23 @@ pub enum FileError {
         #[source]
         source: ares_quant::Error,
     },
+    /// A matrix of the file carries a scale of its own (`<matrix>.scale`, which llama.cpp's
+    /// converter writes beside the matrices of NVFP4 and FP8 files and multiplies into their
+    /// products) that is not 1. Ares applies no such scale, so every product of the matrix
+    /// would be off by it.
+    #[error(
+        "tensor '{name}' scales the matrix '{weight}' by {value}: Ares does not apply the \
+         per-matrix scales of NVFP4 and FP8 files, and a file whose scales are not 1 would \
+         compute with that matrix off by them"
+    )]
+    MatrixScale {
+        /// The name of the scale.
+        name: String,
+        /// The name of the matrix it scales.
+        weight: String,
+        /// Its first value other than 1.
+        value: f32,
+    },
     /// A tensor in the file that the architecture has no use for.
     #[error("tensor '{name}' is in the file but is not part of {of}")]
     UnexpectedTensor {
