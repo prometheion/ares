@@ -176,7 +176,10 @@ conversation that ended before, so the second turn replays it whole then. "At th
 anchor is taken: one that comes later has taken turns.
 
 The last row is what several agents pay at the floor: with `n` of them it takes `n + 1` places
-to keep them all (a place is 112.6 MiB on Flash-Next, 63.1 MiB on the 35B). The third row's last
+to keep them all (a place is 112.6 MiB on Flash-Next, 63.1 MiB on the 35B). For a model that keeps
+its K and V in RAM the places alone do not do it: where the tier of experts takes the rest of
+`--ram`, the K and V beyond VRAM of one conversation only stay
+([host-memory.md](host-memory.md)), and without `--cache` the others read their text anew. The third row's last
 case is the price of not replaying a long reply on every turn of an agent (1.2 s per 1000 tokens on
 Flash-Next, from its prompt speed): a third place would hold both.
 
