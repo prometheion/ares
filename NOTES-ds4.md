@@ -416,3 +416,30 @@ claves en `/tmp/ds4-mapping-report.md`.
   `NVW==1` mientras `ldmatrix.x2` direcciona 16 filas (lanes 16..31).
 - `AttnShape::smem_bytes` redondea el buffer de pesos a `pv >= 2`; el test pasa.
   Suite `ares-cuda --test attention`: 14/14 OK (265 s).
+
+
+## Fase 6: cierre y mediciones finales (2026-12-23)
+
+- Carga del modelo completo (233 GB, 5 shards): 12.9-22.4 s según caché de
+  página; VRAM 18.56-18.84 GiB (densos 6.15 + slots expertos 12.4-12.5);
+  tier RAM 31.66 GiB; caché Engram 256 MiB; RSS 36.9-38.4 GiB; `--ram 32G`,
+  cgroup de prueba 46 G, sin congelar.
+- Decode a contexto 128: inglés 64 tokens 2.939 tok/s (21.44 s), alemán 64
+  tokens 3.052 tok/s (20.64 s), código 14+EOS; prefill de 5-6 tokens ~2.9-3.4 s.
+- Prompt largo real (2237 tokens, `--cache` SSD): 2181 tokens fríos en 687.9 s
+  (3.171 tok/s); reanudación desde SSD: 2176 cacheados, 61 computados en 30.8 s
+  (1.983 tok/s), salida y hash idénticos.
+- Pruebas: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+  -- -D warnings`; `ares-cuda --test ds4` 37/37; `ares-cuda --test attention`
+  14/14; `ares-model --test deepseek41_gpu` 3/3; `ares-server --lib
+  load::deepseek41` 10/10; `ares-model --lib deepseek41::runtime` 53/53;
+  `check-doc-links` limpio. La suite host completa se pasó antes del último fix
+  de atención (3429 OK); tras él se repitieron los tests GPU y filtrados.
+- No medido: decode a 1K/32K/64K, prefill frío de 30K, `tools/agent-replay.py`
+  y sesión real de Claude Code: el camino exacto f64 rinde ~3 tok/s de decode y
+  ~3 tok/s de prefill en la 2080 Ti, por lo que 30K en frío llevaría horas; la
+  medición de 2237 tokens ya costó 11.5 min. No se hizo A/B alternante formal
+  de poda/perfil; `--expert-prune similar`/router no probados (falta tabla
+  `.near`); chat/DSML solo en tests unitarios; Vulkan fuera de alcance.
+- Estado final del worktree: commits en `ds4/port`; sin procesos de prueba ni
+  unidades systemd activas; GPU libre.
