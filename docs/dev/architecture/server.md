@@ -310,19 +310,25 @@ The same fields are the debug lines `request` and `request finished`.
 
 With `--log-format json` the figures are fields beside the text, and a line that says something a
 supervisor reads has an `event` field (under `fields`, where `tracing`'s JSON puts them):
-`load_plan` (split, devices), `device_loaded` (bytes of weights, state, K and V, taken and free,
-upload time), `load_phase` and `load_phase_done` (`phase`: `plan`, `devices`, `budget`, `start`,
-`warm-up`, `prices` or `log`; `ms` when it is done), `model_loaded` (`load_ms`,
-`since_start_ms`: the weights on the devices and the engine started, not yet the end of the
-load), `request_started` (`waited_ms`, prompt, cached and compute tokens), `request_finished`
-(`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts and the times),
-`request_drafts`, `request_counted` and `exit` (the last line of a server that stopped for a
-failure: `code`, `reason`). For a model that streams its experts, `request_finished` has the
-experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
-`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor
-gives each of its requests what the model's counts grew by (`Conductor::count_experts`, read
-through `Model::expert_counts`, which takes nothing from the model's books). A step's experts
-serve all of its rows, so requests that ran together each count all of them.
+`load_plan` (split, devices), `load_context` (tokens, pages, the most a request holds, sequences),
+`load_formats` (K, V and a mixture's indexer keys), `load_ram` (the limit and what it is taken by:
+step buffers, the embedding table, the image tower, the buffers in transit to SSD, and what is left
+and for what; beside these, the bytes of one checkpoint and the prompt cache's floor, which lies
+within what is left), `load_estimate` (a mixture's estimate per device: weights,
+state, K and V per 1000 tokens, step buffers, expert slots, the experts it owns, what a plan may
+take), `device_loaded` (bytes of weights and of the state of all sequences, a dense model's K and V,
+a mixture's expert slots, taken and free, upload time), `load_phase` and `load_phase_done` (`phase`:
+`plan`, `devices`, `budget`, `start`, `warm-up`, `prices` or `log`; `ms` when it is done),
+`model_loaded` (`load_ms`, `since_start_ms`: the weights on the devices and the engine started, not
+yet the end of the load), `request_started` (`waited_ms`, prompt, cached and compute tokens),
+`request_finished` (`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts
+and the times), `request_drafts`, `request_counted` and `exit` (the last line of a server that
+stopped for a failure: `code`, `reason`). For a model that streams its experts, `request_finished`
+has the experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
+`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor gives
+each of its requests what the model's counts grew by (`Conductor::count_experts`, read through
+`Model::expert_counts`, which takes nothing from the model's books). A step's experts serve all of
+its rows, so requests that ran together each count all of them.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an
