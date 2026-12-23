@@ -161,7 +161,9 @@ At the floor of two places that comes to:
 | Conversations that take turns | the last one's anchor and where it resumed | all of its text, for every other one |
 
 The last row is what several agents pay at the floor: with `n` of them it takes `n + 1` places
-to keep them all (a place is 112.6 MiB on Flash-Next, 63.1 MiB on the 35B).
+to keep them all (a place is 112.6 MiB on Flash-Next, 63.1 MiB on the 35B). And a long reply that
+comes back whole is replayed whole at the floor, 1.2 s per 1000 tokens on Flash-Next: the end state
+that would spare it has no third place.
 
 Until #491 only one place besides the roots was guarded (`Cache::anchor`). With two, a request's
 end state took the anchor's place and left an older checkpoint of the same prompt: the same text
