@@ -93,7 +93,7 @@ pub use exec::{
     TransferKind, TransitPart,
 };
 pub use gone::{DropLatch, DropWatch, Dropped};
-pub use gpu::{GpuConfig, GpuExecutor, executor_ram, required_ram};
+pub use gpu::{GpuConfig, GpuExecutor, executor_device_bytes, executor_ram, required_ram};
 pub use image::{ImageInput, ImageName, ImagePositions, ImageSpan, Spans, cell_name};
 pub use links::{Links, MAX_DEVICES};
 pub use model::{

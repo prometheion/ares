@@ -244,6 +244,70 @@ fn key_table_bytes(max_slots: u32, table_stride: u32) -> usize {
     (max_slots as usize * table_stride as usize * 4).max(16)
 }
 
+fn rope_frequency_bytes(config: &Config) -> u64 {
+    ((config.attention.rope_dim / 2) * 8).max(16) as u64
+}
+
+fn runtime_buffers_of(
+    config: &Config,
+    max_rows: u32,
+    max_slots: u32,
+    table_stride: u32,
+    checkpoint: &DeviceCheckpointLayout,
+    frame: &Frame,
+    selection: &SelectionLayout,
+) -> u64 {
+    let state_bytes = (checkpoint.extent_bytes * max_slots as u64).max(64);
+    let window_tables_bytes = (max_slots as u64 * 4).max(16);
+    let key_bytes = key_table_bytes(max_slots, table_stride) as u64;
+    let row_stage_bytes =
+        (max_rows as u64 * config.n_layer as u64 * LAYER_STAGE_BYTES as u64).max(64);
+    let embed_bytes = (max_rows as u64 * config.n_embd as u64 * 4).max(64);
+    let engram_row_bytes = config.engram.as_ref().map_or(0, |e| {
+        e.layers.len() as u64 * (e.cols() as u64 * engram::row_bytes(e).unwrap_or(0) as u64)
+    });
+    let engram_bytes = max_rows as u64 * engram_row_bytes;
+    let scalar_bytes = (max_rows as u64 * 4).max(16);
+    state_bytes
+        + window_tables_bytes
+        + key_bytes
+        + row_stage_bytes
+        + embed_bytes
+        + engram_bytes
+        + scalar_bytes * 2
+        + frame.bytes
+        + selection.device_bytes
+        + 2 * rope_frequency_bytes(config)
+}
+
+/// Device bytes the part reserves besides the dense weights, the state pages
+/// and the expert store's slots and tables: the per-slot state, the page and
+/// selection tables, the staging copies and the scratch of a row.
+pub fn runtime_buffers_bytes(
+    config: &Config,
+    layout: &LayoutPlan,
+    context: u32,
+    max_rows: u32,
+    max_slots: u32,
+) -> Result<u64, ModelError> {
+    let max_rows = max_rows.max(1);
+    let max_slots = max_slots.max(1);
+    let table_stride = context.div_ceil(ENTRY_CELLS).max(1);
+    let checkpoint = DeviceCheckpointLayout::new(config, layout.kv_entry_bytes)
+        .map_err(|e| ModelError::Invalid(format!("the sequence checkpoint layout: {e}")))?;
+    let frame = Frame::new(config, &layout.layers[0].expert_shape, max_rows)?;
+    let selection = select::selection_layout(config, context);
+    Ok(runtime_buffers_of(
+        config,
+        max_rows,
+        max_slots,
+        table_stride,
+        &checkpoint,
+        &frame,
+        &selection,
+    ))
+}
+
 impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeepSeek41Part")
@@ -486,16 +550,15 @@ impl<B: MixtureGpu> Part<B> {
         let engram_bytes = max_rows as u64 * engram_row_bytes;
         let scalar_bytes = (max_rows as u64 * 4).max(16);
         let route_logits_bytes = (config.experts.count as u64 * 4).max(16);
-        let total = state_bytes
-            + window_tables_bytes
-            + key_bytes as u64
-            + row_stage_bytes
-            + embed_bytes
-            + if engram_bytes > 0 { engram_bytes } else { 0 }
-            + scalar_bytes * 2
-            + frame.bytes
-            + selection.device_bytes
-            + route_logits_bytes;
+        let total = runtime_buffers_of(
+            config,
+            max_rows,
+            max_slots,
+            table_stride,
+            &checkpoint_layout,
+            &frame,
+            &selection,
+        );
         cx.ledger.reserve("DeepSeek-V4.1 runtime buffers", total)?;
 
         let device = cx.device;
@@ -565,7 +628,7 @@ impl<B: MixtureGpu> Part<B> {
             f64::from(s.beta_fast),
             f64::from(s.beta_slow),
         );
-        let freq_bytes = (freq_window.len() * 8).max(16) as u64;
+        let freq_bytes = rope_frequency_bytes(config);
         let rope_freq_window = B::DeviceBuffer::new(device, freq_bytes)?;
         rope_freq_window.write(0, &f64_bytes(&freq_window))?;
         let rope_freq_comp = B::DeviceBuffer::new(device, freq_bytes)?;

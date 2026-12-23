@@ -123,6 +123,28 @@ pub fn executor_ram(
         + devices as u64 * read_back_bytes(logit_rows, max_rows) as u64
 }
 
+/// The device memory an executor of one part with `B` reserves at start
+/// besides a model part and its state pages: the step record's device copy,
+/// its page tables, and the sampler's scratch and result buffers, for a part
+/// that holds the whole vocabulary.
+pub fn executor_device_bytes<B: Backend>(
+    max_rows: u32,
+    max_slots: u32,
+    table_stride: u32,
+    logit_rows: u32,
+    vocab: u32,
+    loras: u32,
+) -> u64 {
+    let record = record::max_bytes(max_rows, max_slots, logit_rows, vocab, loras) as u64;
+    let tables = u64::from(max_slots) * u64::from(table_stride) * 4;
+    let scratch = B::SamplerKernels::scratch_bytes(logit_rows);
+    let exchange = u64::from(B::SamplerKernels::exchange_values(logit_rows, 1)) * 4;
+    let out = u64::from(logit_rows) * SamplePick::BYTES as u64;
+    let logprob = u64::from(logit_rows) * LogprobOut::BYTES as u64;
+    let score = score_values(logit_rows) as u64 * 4;
+    record + tables + scratch + exchange + out + logprob + score
+}
+
 /// The most image rows one step takes: the stage holds that many. A step
 /// with more image rows is cut there by the conductor; the rows a prompt's
 /// kernels reach their rate at are far fewer.

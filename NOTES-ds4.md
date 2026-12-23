@@ -372,3 +372,37 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Probado bajo cgroup `MemoryMax=46G` (RSS ~40 GiB); `--ram 32G`; sin congelar.
 - Pendiente: `--cache` SSD con prompt >=2048, 64 tokens en/de/código, varias
   secuencias, mediciones Fase 5/6 y revisión del test existente de attention.
+
+
+## Fases 4b/d/e y 5: validación con modelo completo (2026-12-23)
+
+- Contabilidad VRAM corregida: el plan del servidor resta buffers del runtime
+  (`Part`) y del executor antes de los slots de expertos; añadido test
+  (`the_context_plan_counts_the_runtime_and_executor_buffers`).
+- Carga completa: 15-22 s, ~18.6 GiB VRAM (dense 6.15 + expertos 12.4-12.5),
+  tier RAM ~31.7 GiB, RSS ~37-40 GiB, caché Engram 256 MiB desde shard 5;
+  probado bajo cgroup `MemoryMax=46G` sin congelar.
+- Gate 4 paridad: inglés y alemán **64/64 tokens greedy idénticos** a
+  `ds4_run` (ids, texto, token_hash) a ~2.9-3.1 tok/s decode y ~3.4 s prefill;
+  código: 14 tokens emitidos + EOS idénticos (el modelo para en EOS en el 15).
+- Gate 4d: mismo prompt reutiliza 4/5 tokens (hash idéntico, prefill 1.69 s vs
+  3.41 s); prefijo común A/B: 10/12 tokens cacheados, salida idéntica a
+  referencia fría.
+- Gate 4e `--cache`: umbral real 2048 tokens. Prompt real de 2237 tokens:
+  cold 2181 tokens en 687.9 s (3.17 tok/s); al descargar escribe 18 páginas +
+  2 checkpoints (40.8 MiB). Tras reiniciar con el mismo `--cache`, log
+  `store holds 18 pages and 2 checkpoints in 40.8 MiB`, reanuda 2176 tokens
+  (61 a computar) y da el mismo texto/hash `a90130faa193a8ac`. Hueco conocido:
+  textos <128 tokens no tienen ancla de página y no reanudan de disco.
+- Varias secuencias: `--parallel 2 --context 256` solapa dos peticiones
+  (<2 ms de espera) con los mismos 16 tokens que aisladas; `--context 128`
+  encola la segunda porque el contexto es compartido.
+- Fase 5: perfil `data/expert-profile-ds4.bin` carga y mantiene salida idéntica
+  (rendimiento no concluyente en muestra única); `--expert-prune skip:6` carga
+  tras el fix de reservas VRAM y acelera en muestra única (3.93 vs 2.94 tok/s,
+  salida distinta avisada); `similar` sin tabla `.near`; capas tardías activas
+  en >2048 (3.17 tok/s prefill consistente con el cono).
+- Tests: server `load::deepseek41` 10/10, model `deepseek41` 71/71.
+- Limitaciones: sin A/B alternante formal ni decode a 32K (coste de horas);
+  `--expert-prune router` y `similar` sin probar; chat/DSML en modelo completo
+  sin probar; Vulkan fuera de alcance.

@@ -45,5 +45,5 @@ pub use load::{
     DeviceWeights, LayoutPlan, cache_geometry, key_slot_bytes, page_bytes, plan_layout,
 };
 pub use model::{DeepSeek41, DeepSeek41Options, OpenError};
-pub use part::Part;
+pub use part::{Part, runtime_buffers_bytes};
 pub use placement::Placement;

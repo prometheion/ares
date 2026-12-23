@@ -23,13 +23,14 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, GpuDevice};
 use ares_model::deepseek41::runtime::placement::{self, profile_key, store_vram_control_bytes};
-use ares_model::deepseek41::runtime::state::DeviceCheckpointLayout;
-use ares_model::deepseek41::runtime::{DeepSeek41, DeepSeek41Options, LayoutPlan, plan_layout};
+use ares_model::deepseek41::runtime::{
+    DeepSeek41, DeepSeek41Options, LayoutPlan, plan_layout, runtime_buffers_bytes,
+};
 use ares_model::deepseek41::{Config, Weights};
 use ares_model::mixture::PruneSetup;
 use ares_model::qwen4exp::device::Qwen4Gpu;
-use ares_runtime::Runtime;
 use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile, ProfileKey};
+use ares_runtime::{Runtime, executor_device_bytes};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{self, Held};
@@ -460,16 +461,20 @@ impl Pipeline for DeepSeekLoad<'_> {
             expert_floor,
         )?;
         let usable = one.room.saturating_sub(VRAM_HEADROOM);
-        let checkpoint_bytes = DeviceCheckpointLayout::new(&config, layout.kv_entry_bytes)
-            .map_err(|e| refuse(format!("the DeepSeek-V4.1 checkpoint layout: {e}")))?
-            .extent_bytes
-            .saturating_mul(parallel as u64)
-            .max(64);
-        let state_bytes = checkpoint_bytes
-            .saturating_add((parallel as u64).saturating_mul(4).max(16))
+        let table_stride = longest.div_ceil(plan::CELLS_PER_PAGE).max(1);
+        let buffers = runtime_buffers_bytes(&config, &layout, longest, asked.max_rows, parallel)
+            .map_err(model_error)?
+            .saturating_add(executor_device_bytes::<Cuda>(
+                asked.max_rows,
+                parallel,
+                table_stride,
+                parallel,
+                config.n_vocab as u32,
+                0,
+            ))
             .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
         let page_bytes = u64::from(pages).saturating_mul(layout.page_bytes);
-        let committed = layout.dense_bytes.saturating_add(state_bytes).saturating_add(page_bytes);
+        let committed = layout.dense_bytes.saturating_add(buffers).saturating_add(page_bytes);
         let vram_available = usable.saturating_sub(committed);
         if vram_available < expert_floor {
             return Err(refuse(format!(
@@ -492,11 +497,11 @@ impl Pipeline for DeepSeekLoad<'_> {
             plan::format_name(asked.kv.1),
         );
         tracing::info!(
-            "plan: {} of expert slots in VRAM, {} dense, {} for page state, {pages} pages of \
+            "plan: {} of expert slots in VRAM, {} dense, {} for buffers, {pages} pages of \
              sequence state for {parallel} sequence(s)",
             Bytes(vram_bytes),
             Bytes(layout.dense_bytes),
-            Bytes(state_bytes),
+            Bytes(buffers),
         );
         log_context(options, context, &why, pages, longest, parallel);
         let BuiltDeepSeek { model, name, template } =
@@ -530,17 +535,22 @@ fn plan_context(
     largest_buffer: u64,
     expert_vram: u64,
 ) -> Result<(u32, u32, u32, String), LoadError> {
-    let checkpoint = DeviceCheckpointLayout::new(config, layout.kv_entry_bytes)
-        .map_err(|e| refuse(format!("the DeepSeek-V4.1 checkpoint layout: {e}")))?;
-    let state = checkpoint.extent_bytes.saturating_mul(asked.parallel as u64).max(64);
-    let window_tables = (asked.parallel as u64).saturating_mul(4).max(16);
-    let store_control = store_vram_control_bytes(config.n_layer, config.experts.count);
-    let fixed = layout
-        .dense_bytes
-        .saturating_add(expert_vram)
-        .saturating_add(state)
-        .saturating_add(window_tables)
-        .saturating_add(store_control);
+    let model_context = u32::try_from(config.n_ctx).unwrap_or(u32::MAX);
+    let context_guess = asked.context.map_or(model_context, |c| c.min(model_context)).max(1);
+    let table_stride = context_guess.div_ceil(plan::CELLS_PER_PAGE).max(1);
+    let buffers =
+        runtime_buffers_bytes(config, layout, context_guess, asked.max_rows, asked.parallel)
+            .map_err(model_error)?
+            .saturating_add(executor_device_bytes::<Cuda>(
+                asked.max_rows,
+                asked.parallel,
+                table_stride,
+                asked.parallel,
+                config.n_vocab as u32,
+                0,
+            ))
+            .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+    let fixed = layout.dense_bytes.saturating_add(expert_vram).saturating_add(buffers);
     let room = Room {
         usable: room.saturating_sub(VRAM_HEADROOM),
         fixed,
@@ -549,7 +559,6 @@ fn plan_context(
         largest_buffer,
     };
     let fit = plan::pages_that_fit(std::slice::from_ref(&room), asked.parallel);
-    let model_context = u32::try_from(config.n_ctx).unwrap_or(u32::MAX);
     let plan = plan::ContextPlan::new(asked.context, model_context, fit, asked.parallel, None);
     if let Some(context) = asked.context {
         let wanted = plan::pool_pages(context, asked.parallel);
@@ -1181,6 +1190,41 @@ mod tests {
         assert_eq!(built.model.logit_rows(), 2);
         assert_eq!(built.model.layout().sources, layout.sources);
         assert!(built.model.profile().is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_context_plan_counts_the_runtime_and_executor_buffers() {
+        let (path, gguf) = model_file("buffers");
+        let config = Config::from_gguf(&gguf).unwrap();
+        let asked = Asked {
+            kv: (CacheFormat::F16, CacheFormat::F16),
+            parallel: 2,
+            context: Some(64),
+            max_rows: 8,
+            step_rows: 8,
+        };
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        drop(weights);
+        let table_stride = 64u32.div_ceil(plan::CELLS_PER_PAGE);
+        let buffers = runtime_buffers_bytes(&config, &layout, 64, asked.max_rows, asked.parallel)
+            .unwrap()
+            .saturating_add(executor_device_bytes::<Cuda>(
+                asked.max_rows,
+                asked.parallel,
+                table_stride,
+                asked.parallel,
+                config.n_vocab as u32,
+                0,
+            ))
+            .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+        let fixed = layout.dense_bytes.saturating_add(buffers);
+        let room = VRAM_HEADROOM.saturating_add(fixed);
+        let error = plan_context(&config, &layout, &asked, room, u64::MAX, 0).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("--context 64"), "{text}");
+        assert!(text.contains(&Bytes(fixed).to_string()), "{text}");
         let _ = std::fs::remove_file(path);
     }
 
