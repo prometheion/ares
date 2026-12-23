@@ -253,8 +253,8 @@ impl Books {
         (self.place_floor + self.pages_floor).min(self.cache_want)
     }
 
-    /// What the prompt cache holds now and may take next: as much as its floor (two checkpoint
-    /// places and its pages) more, at least a piece of the tier's; no more than it can use.
+    /// What the prompt cache holds now and may take next: as much as its floor (its checkpoint
+    /// places and pages) more, at least a piece of the tier's; no more than it can use.
     fn cache_takes(&self) -> u64 {
         let floor = self.cache_floor();
         let next = floor.max(PIECE as u64);
