@@ -41,10 +41,6 @@
 //!                  qkv, kv, alpha, beta_in
 //! ```
 //!
-//! A model with many recurrent layers commits them all in two launches
-//! ([`LayerKernels::commit_layers`]): the layers' addresses in a table on the device, the
-//! layer in the grid's third dimension.
-//!
 //! What a block keeps for the commit of deferred segments: `qkv` (`conv_dim` values per
 //! row), `kv` (`key_dim + value_dim`), `alpha` and `beta_in` (`n_v_heads` each): 18 528
 //! values per row for the 27B. Direct segments need none of it after their own launches, so
@@ -604,9 +600,6 @@ struct DeltaKernels {
     tree_f16: Function,
     commit_f32: Function,
     commit_f16: Function,
-    /// The commits of all recurrent layers in one launch ([`LayerKernels::commit_layers`]).
-    commit_layers_f32: Function,
-    commit_layers_f16: Function,
     prepare: Function,
     /// By stripe width ([`DELTA_CHUNK_STRIPES`]).
     chunk_f32: [Function; 3],
@@ -618,10 +611,6 @@ struct DeltaKernels {
     /// ([`chunks_by_default`]).
     chunks_by_default: bool,
 }
-
-/// The bytes of one layer's entry in the table of [`LayerKernels::commit_layers`]: eight
-/// addresses (`AresCommitLayer`).
-pub const COMMIT_LAYER_BYTES: u64 = 64;
 
 /// Rows of the matrix a block of the delta-rule kernels takes, and its threads (two lanes a
 /// row).
@@ -739,7 +728,6 @@ pub struct LayerKernels {
     merge_push2: Function,
     conv_window: Function,
     conv_commit: Function,
-    conv_commit_layers: Function,
     delta: DeltaKernels,
 }
 
@@ -754,8 +742,6 @@ impl LayerKernels {
             tree_f16: module.function("ares_delta_tree_f16_d128")?,
             commit_f32: module.function("ares_delta_commit_f32_d128")?,
             commit_f16: module.function("ares_delta_commit_f16_d128")?,
-            commit_layers_f32: module.function("ares_delta_commit_layers_f32_d128")?,
-            commit_layers_f16: module.function("ares_delta_commit_layers_f16_d128")?,
             prepare: module.function("ares_delta_chunk_prepare_d128")?,
             chunk_f32: [
                 module.function("ares_delta_chunk_f32_d128_v16")?,
@@ -799,7 +785,6 @@ impl LayerKernels {
             merge_push2: module.function("ares_merge_push2")?,
             conv_window: module.function("ares_conv_window")?,
             conv_commit: module.function("ares_conv_commit")?,
-            conv_commit_layers: module.function("ares_conv_commit_layers")?,
             delta,
         })
     }
@@ -1539,72 +1524,6 @@ impl LayerKernels {
                 state,
                 state_slot_stride,
             )
-        }
-    }
-
-    /// The deferred commit of `n_layers` recurrent layers of one shape in two launches, one for
-    /// the convolution windows and one for the delta-rule matrices, instead of
-    /// [`LayerKernels::commit`]'s two a layer: layer `i` is the `i`th entry of `table`, at
-    /// [`COMMIT_LAYER_BYTES`] bytes an entry, eight addresses as eight little-endian 64-bit
-    /// numbers in the order qkv, kv, alpha, beta_in, dt_bias, ssm_a, convolution windows,
-    /// delta-rule matrices (the arguments of the layer's [`LayerKernels::commit`], whose strides
-    /// are shared by all entries). Every layer's arithmetic is that of `commit`, bit for bit,
-    /// tree commits included: the kernels are the same bodies with the layer picked by the
-    /// grid.
-    ///
-    /// # Safety
-    ///
-    /// `table` holds `n_layers` entries that meet the contract of [`LayerKernels::commit`] for
-    /// `shape`, and nothing writes it until the launch has run.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn commit_layers(
-        &self,
-        stream: &Stream,
-        step: DevicePtr,
-        dims: StepDims,
-        shape: RecurrentShape,
-        format: StateFormat,
-        table: DevicePtr,
-        n_layers: u32,
-        conv_slot_stride: u64,
-        state_slot_stride: u64,
-    ) -> Result<()> {
-        shape.check()?;
-        check_align("commit table", table, 16)?;
-        if dims.n_segs == 0 || dims.max_seg_rows == 0 || n_layers == 0 {
-            return Ok(());
-        }
-        let args = Args::new()
-            .ptr(step)
-            .ptr(table)
-            .u64(conv_slot_stride)
-            .u32(shape.conv_dim())
-            .u32(shape.conv_kernel);
-        // SAFETY: the argument list matches ares_conv_commit_layers.
-        unsafe {
-            self.conv_commit_layers.launch(
-                stream,
-                [shape.conv_dim().div_ceil(128), dims.n_segs, n_layers],
-                [128, 1, 1],
-                0,
-                args,
-            )?;
-        }
-        let k = &self.delta;
-        let function = match format {
-            StateFormat::F32 => &k.commit_layers_f32,
-            StateFormat::F16 => &k.commit_layers_f16,
-        };
-        let args = Args::new()
-            .ptr(step)
-            .ptr(table)
-            .u64(state_slot_stride)
-            .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads);
-        let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
-        // SAFETY: the argument list matches ares_delta_commit_layers_*.
-        unsafe {
-            function.launch(stream, [blocks, dims.n_segs, n_layers], [DELTA_THREADS, 1, 1], 0, args)
         }
     }
 

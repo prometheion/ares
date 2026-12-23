@@ -171,9 +171,8 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
 //   which = 2: both
 // One thread per channel; the window is read completely before it is written,
 // so the update is in place.
-static __device__ __forceinline__ void ares_conv_commit_body(const AresStep* step, const float* qkv,
-                                                             float* conv_state, uint64_t slot_stride,
-                                                             uint32_t conv_dim, uint32_t kernel, uint32_t which) {
+ARES_KERNEL ares_conv_commit(const AresStep* step, const float* qkv, float* conv_state, uint64_t slot_stride,
+                             uint32_t conv_dim, uint32_t kernel, uint32_t which) {
     const AresSeg seg = ares_step_segs(step)[blockIdx.y];
     const bool direct = (seg.flags & ARES_SEG_DIRECT) != 0;
     if ((which == 0 && direct) || (which == 1 && !direct)) {
@@ -205,18 +204,4 @@ static __device__ __forceinline__ void ares_conv_commit_body(const AresStep* ste
             state[i] = at < kk ? kept : qkv[static_cast<size_t>(ares_commit_row(step, seg, at - kk)) * conv_dim + c];
         }
     }
-}
-
-ARES_KERNEL ares_conv_commit(const AresStep* step, const float* qkv, float* conv_state, uint64_t slot_stride,
-                             uint32_t conv_dim, uint32_t kernel, uint32_t which) {
-    ares_conv_commit_body(step, qkv, conv_state, slot_stride, conv_dim, kernel, which);
-}
-
-// The deferred commit of every recurrent layer of a device in one launch: grid (channel blocks, segments,
-// layers), layer z of the table `layers` (`AresCommitLayer`) with its kept raw inputs and its window. The
-// layers share the shape (`conv_dim`, `kernel`) and the slot stride; the arithmetic is the body above.
-ARES_KERNEL ares_conv_commit_layers(const AresStep* step, const AresCommitLayer* layers, uint64_t slot_stride,
-                                    uint32_t conv_dim, uint32_t kernel) {
-    const AresCommitLayer layer = layers[blockIdx.z];
-    ares_conv_commit_body(step, layer.qkv, layer.conv_state, slot_stride, conv_dim, kernel, 0);
 }

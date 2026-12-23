@@ -648,14 +648,6 @@ const DELTA_VARIANTS: [(&str, &str, u32); 6] = [
 /// (`layer_delta_tree_*.comp`), which are built in the default shape only.
 const DELTA_TREE_ROWS_PER_GROUP: u32 = 64;
 
-/// Rows of the matrix per workgroup of the commit of all layers in one launch
-/// (`layer_delta_commit_layers_*.comp`), which is built in the default shape only.
-const DELTA_LAYERS_ROWS_PER_GROUP: u32 = 64;
-
-/// The bytes of one layer's entry in the table of [`LayerKernels::commit_layers`]: eight
-/// addresses (`AresCommitLayer` in the CUDA layer kernels).
-pub const COMMIT_LAYER_BYTES: u64 = 64;
-
 /// The layer kernels on one device.
 #[derive(Clone, Debug)]
 pub struct LayerKernels {
@@ -676,10 +668,6 @@ pub struct LayerKernels {
     merge_wire: Arc<Lazy>,
     conv_window: Arc<Lazy>,
     conv_commit: Arc<Lazy>,
-    /// The commit of all layers in one launch ([`LayerKernels::commit_layers`]).
-    conv_commit_layers: Arc<Lazy>,
-    delta_commit_layers_f32: Arc<Lazy>,
-    delta_commit_layers_f16: Arc<Lazy>,
     delta: Vec<(&'static str, DeltaKernels)>,
     delta_selected: usize,
     /// The delta rule's window shaders that also walk the segments of draft trees
@@ -761,9 +749,6 @@ impl LayerKernels {
             merge_wire: lazy("layer_merge_wire")?,
             conv_window: lazy("layer_conv_window")?,
             conv_commit: lazy("layer_conv_commit")?,
-            conv_commit_layers: lazy("layer_conv_commit_layers")?,
-            delta_commit_layers_f32: lazy("layer_delta_commit_layers_f32")?,
-            delta_commit_layers_f16: lazy("layer_delta_commit_layers_f16")?,
             delta,
             delta_selected: 0,
             delta_tree_f32: lazy("layer_delta_tree_f32")?,
@@ -797,9 +782,6 @@ impl LayerKernels {
             &self.merge_wire,
             &self.conv_window,
             &self.conv_commit,
-            &self.conv_commit_layers,
-            &self.delta_commit_layers_f32,
-            &self.delta_commit_layers_f16,
             &d.window_f32,
             &d.window_f16,
             &d.commit_f32,
@@ -1213,11 +1195,6 @@ impl LayerKernels {
     /// the next, so that every row of a matrix is.
     fn check_state(format: StateFormat, state: DevicePtr, slot_stride: u64) -> Result<()> {
         check_align("delta rule state", state, 16)?;
-        Self::check_state_stride(format, slot_stride)
-    }
-
-    /// The slot stride of [`LayerKernels::check_state`] alone, for a table of states.
-    fn check_state_stride(format: StateFormat, slot_stride: u64) -> Result<()> {
         let unit = 16 / format.bytes();
         if !slot_stride.is_multiple_of(unit) {
             return Err(invalid(
@@ -1444,76 +1421,6 @@ impl LayerKernels {
                 state_slot_stride,
             )
         }
-    }
-
-    /// The deferred commit of `n_layers` recurrent layers of one shape in two launches, one for
-    /// the convolution windows and one for the delta-rule matrices, instead of
-    /// [`LayerKernels::commit`]'s two a layer: layer `i` is the `i`th entry of `table`, at
-    /// [`COMMIT_LAYER_BYTES`] bytes an entry, eight addresses as eight little-endian 64-bit
-    /// numbers in the order qkv, kv, alpha, beta_in, dt_bias, ssm_a, convolution windows,
-    /// delta-rule matrices (the arguments of the layer's [`LayerKernels::commit`], whose
-    /// strides are shared by all entries). Every layer's arithmetic is that of `commit`, bit
-    /// for bit, tree commits included: the shaders are the same bodies with the layer picked
-    /// by the grid. The delta rule runs in its default shape, whatever
-    /// [`LayerKernels::select_delta_variant`] chose.
-    ///
-    /// # Safety
-    ///
-    /// `table` holds `n_layers` entries that meet the contract of [`LayerKernels::commit`] for
-    /// `shape`, and nothing writes it until the launch has run.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn commit_layers(
-        &self,
-        stream: &Stream,
-        step: DevicePtr,
-        dims: StepDims,
-        shape: RecurrentShape,
-        format: StateFormat,
-        table: DevicePtr,
-        n_layers: u32,
-        conv_slot_stride: u64,
-        state_slot_stride: u64,
-    ) -> Result<()> {
-        shape.check()?;
-        check_align("commit table", table, 16)?;
-        Self::check_state_stride(format, state_slot_stride)?;
-        if dims.n_segs == 0 || dims.max_seg_rows == 0 || n_layers == 0 {
-            return Ok(());
-        }
-        let args = Args::new()
-            .ptr(step)
-            .ptr(table)
-            .u64(conv_slot_stride)
-            .u32(shape.conv_dim())
-            .u32(shape.conv_kernel);
-        let grid = [shape.conv_dim().div_ceil(128), dims.n_segs, n_layers];
-        // SAFETY: the argument list matches layer_conv_commit.comp with CONV_LAYERS.
-        unsafe {
-            self.launch_3d(
-                "convolution commit",
-                self.conv_commit_layers.get()?,
-                stream,
-                grid,
-                args,
-            )?;
-        }
-        let lazy = match format {
-            StateFormat::F32 => &self.delta_commit_layers_f32,
-            StateFormat::F16 => &self.delta_commit_layers_f16,
-        };
-        let args = Args::new()
-            .ptr(step)
-            .ptr(table)
-            .u64(state_slot_stride)
-            .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads);
-        let grid = [
-            shape.n_v_heads * (shape.head_dim / DELTA_LAYERS_ROWS_PER_GROUP),
-            dims.n_segs,
-            n_layers,
-        ];
-        // SAFETY: the argument list matches layer_delta.glsl with DELTA_LAYERS.
-        unsafe { self.launch_3d("delta commit", lazy.get()?, stream, grid, args) }
     }
 
     /// The gated norm of the recurrent block followed by the quantization of

@@ -152,9 +152,9 @@ pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };
 pub use layers::{
-    AttentionShape, COMMIT_LAYER_BYTES, CommitSet, EmbedRows, KeptRows, LayerKernels,
-    MAX_MERGE_WIDTH, MergeNorm, NormKind, OutputGate, RecurrentShape, RopeParams, Segment,
-    StateFormat, StepDims, StepRecord, Wire, partial_wire_bytes,
+    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
+    NormKind, OutputGate, RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord,
+    Wire, partial_wire_bytes,
 };
 pub use memory::{
     DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,

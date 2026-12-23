@@ -43,7 +43,7 @@ pub use experts::{ExpertKernels, ExpertRowKernels};
 pub use host::{FarTable, HostDevice, HostLock, HostPinned, driver_host_bytes_outside_rss};
 pub use indexer::IndexerKernels;
 pub use kernels::Kernels;
-pub use layers::{CommitLayer, LayerKernels};
+pub use layers::LayerKernels;
 pub use mesh::{Lane, Mesh};
 pub use mixer::{ExchangeKernels, MixerKernels};
 pub use ngram::NgramKernels;

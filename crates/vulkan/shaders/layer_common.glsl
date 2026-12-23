@@ -27,12 +27,9 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer LVec2 { vec2
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer LHalf4 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer LWord { uint v[]; };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer LU64RO { uint64_t v[]; };
-
 vec4 ldv4(uint64_t a) { return LVec4RO(a).v[0]; }
 float ldf(uint64_t a) { return FloatRefRO(a).v[0]; }
 uint ldu(uint64_t a) { return WordRef(a).v[0]; }
-uint64_t ldu64(uint64_t a) { return LU64RO(a).v[0]; }
 
 // Segment flag: all rows of the segment will be accepted.
 const uint SEG_DIRECT = 1u;

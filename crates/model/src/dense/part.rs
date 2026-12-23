@@ -62,7 +62,7 @@ use crate::blocks::graphs::{self, StepGraphs};
 use crate::blocks::indexer::{self, Indexer};
 use crate::blocks::invalid;
 use crate::blocks::kv;
-use crate::blocks::recurrent::{self, CommitEntry, Recurrent};
+use crate::blocks::recurrent::{self, Recurrent};
 use crate::blocks::slots::{Arena, Checkpoint, Extent, Places};
 use crate::blocks::step;
 
@@ -997,18 +997,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let state_label = format!("{name} recurrent state");
         let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
-        let mut rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, opts.trees)?;
-        rec.fill_commit_table(
-            w.blocks.iter().zip(&survey.recurrent_at).filter_map(|(block, at)| {
-                match (&block.mixer, at) {
-                    (MixerW::Recurrent(r), Some(layer)) => {
-                        Some(CommitEntry { layer, dt_bias: w.at(r.dt_bias), ssm_a: w.at(r.ssm_a) })
-                    }
-                    _ => None,
-                }
-            }),
-            state.ptr(),
-        )?;
+        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, opts.trees)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
@@ -1979,11 +1968,26 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if !std::mem::take(&mut self.has_deferred) {
             return Err(invalid("there is no draft window to commit"));
         }
-        // (A part without recurrent blocks keeps no inputs and has nothing to commit here.)
-        // SAFETY: the kept buffers hold the inputs of the last step's rows (it had at most
-        // `window_rows` rows), the state arena every slot the record names; all on this device.
-        unsafe {
-            self.rec.commit(&self.layers, stream, step, dims, self.state.slot_bytes())?;
+        for (block, at) in self.w.blocks.iter().zip(&self.recurrent_at) {
+            let (MixerW::Recurrent(r), Some(at)) = (&block.mixer, at) else { continue };
+            // (A part without recurrent blocks keeps no inputs and has
+            // nothing to commit here.)
+            // SAFETY: the kept buffers hold the inputs of the last step's
+            // rows (it had at most `window_rows` rows), the state arena every
+            // slot the record names; all on this device.
+            unsafe {
+                self.rec.commit(
+                    &self.layers,
+                    stream,
+                    step,
+                    dims,
+                    at,
+                    self.w.at(r.dt_bias),
+                    self.w.at(r.ssm_a),
+                    self.state.ptr(),
+                    self.state.slot_bytes(),
+                )?;
+            }
         }
         // SAFETY: nothing of the next step was enqueued yet: the kept keys, the plan and the
         // rotary rows are the last step's.

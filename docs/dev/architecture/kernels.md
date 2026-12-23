@@ -576,7 +576,6 @@ norm's gate.
 | `head_norm` | norms per head |
 | `conv_window`, `conv_commit` | causal convolution with its window of earlier rows |
 | `delta_window`, `delta_commit` | gated delta rule: a window that reads the state, a commit that writes the accepted prefix. A step with a draft-tree segment runs `delta_tree` in place of the window (the same rows, plus the tree walk): the walk costs registers (213 and 198 against 167 and 168 on sm_89), which would cost every other step blocks per SM |
-| `commit_layers` | the deferred commit of every recurrent layer of a device in two launches (`ares_conv_commit_layers`, `ares_delta_commit_layers_*`), the layer in the grid's third dimension, in place of two launches a layer: a table on the device holds each layer's eight addresses (kept inputs, `dt_bias`, `ssm_a`, window, matrices; 64 bytes a layer, `COMMIT_LAYER_BYTES`), written once when the part is built. The bodies are those of `conv_commit` and `delta_commit`, so every layer's bits are its own commit's, a draft tree's path commit included (`the_commit_of_all_layers_is_the_commit_of_each_layer`, CUDA and Vulkan). The layers of one shape go together, one launch pair per shape |
 | `gated_norm_quant`, `swiglu_quant` (and `_f16`) | gated output norm and SwiGLU fused with the quantization of the next product's activations |
 | `rope_table`, `attn_prep` | rotary table and the preparation of queries and keys |
 

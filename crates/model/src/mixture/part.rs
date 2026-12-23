@@ -102,7 +102,7 @@ use ares_gpu::Cuda;
 
 use crate::blocks::invalid;
 use crate::blocks::kv;
-use crate::blocks::recurrent::{self, CommitEntry, Recurrent};
+use crate::blocks::recurrent::{self, Recurrent};
 use crate::blocks::rows::{self, HostTable};
 use crate::blocks::slots::Arena;
 use crate::blocks::step;
@@ -1032,16 +1032,7 @@ impl<B: MixtureGpu> Part<B> {
             opts.max_slots,
         )?;
         let tables = B::DeviceBuffer::new(device, tables_bytes)?;
-        let mut rec = Recurrent::new(device, ledger, label, &f.rec, opts.trees)?;
-        rec.fill_commit_table(
-            w.layers.iter().zip(&f.recurrent).filter_map(|(layer, at)| match (&layer.core, at) {
-                (MixerW::Recurrent(r), Some(at)) => {
-                    Some(CommitEntry { layer: at, dt_bias: w.at(r.dt_bias), ssm_a: w.at(r.ssm_a) })
-                }
-                _ => None,
-            }),
-            state.ptr(),
-        )?;
+        let rec = Recurrent::new(device, ledger, label, &f.rec, opts.trees)?;
         let kept_raw =
             (f.raw_bytes > 0).then(|| B::DeviceBuffer::new(device, f.raw_bytes)).transpose()?;
         // The zeros stay zeros.
@@ -3763,9 +3754,6 @@ impl<B: MixtureGpu> Part<B> {
                 self.inbox_host.as_ptr().add(ib.commit as usize),
                 bytes.len(),
             )?;
-            // The recurrent layers' state is not what the other layers' commits touch: all of
-            // them go in one launch before those.
-            self.rec.commit(&self.layers, stream, step, dims, self.f.slot_bytes)?;
             for (i, layer) in self.w.layers.iter().enumerate() {
                 if let (Some(_), Some(shape), Some(history)) =
                     (&layer.ngram, self.f.ng, self.f.ngram_history)
@@ -3782,8 +3770,19 @@ impl<B: MixtureGpu> Part<B> {
                     )?;
                 }
                 match (&layer.core, self.f.recurrent[i], self.f.attention[i]) {
-                    // The recurrent layers were committed together before this loop.
-                    (MixerW::Recurrent(_), Some(_), _) => {}
+                    (MixerW::Recurrent(r), Some(at), _) => {
+                        self.rec.commit(
+                            &self.layers,
+                            stream,
+                            step,
+                            dims,
+                            &at,
+                            self.w.at(r.dt_bias),
+                            self.w.at(r.ssm_a),
+                            self.state.ptr(),
+                            self.f.slot_bytes,
+                        )?;
+                    }
                     (MixerW::Attention(_), _, Some(at)) => {
                         let plan =
                             self.plan.as_ref().ok_or_else(|| invalid("the step had no plan"))?;
