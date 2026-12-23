@@ -2389,3 +2389,161 @@ runs a row), and 100 % reach T taken from the blocks of the 64 runs with the hig
 Each of 128 dimensions takes the larger of its two products, so a run's bound lies far above the
 scores of its blocks, and above T: no run can be skipped, and a pre-pass would only add its reads
 (an eighth of the keys' bytes). Not built.
+
+## The routed experts' sums in fixed point, and the plan from start to start (2026-12-22, branch `fix/determinism`, #363)
+
+The 35B's greedy reply to the same prompt changed from request to request within one start
+(#362): the many-row expert kernels added each pick's output to its row with f32 `red.add`, in
+the order the blocks ran. The branch adds them in fixed point (`expertrows_down.cuh`, the
+architecture in [`kernels.md`](../architecture/kernels.md)); main is `d3b2d745`, the branch's base.
+
+**Within one start.** Swift's IQ3_XXS on both cards in a tensor split, `--ram 10G --drafters
+none --context 16384 --parallel 1`, every expert in a slot (17 960 slots for 10 240 experts), so
+the CPU computes no misses; a cold prompt of about 3 000 tokens of code (`cache_prompt` false),
+16 greedy tokens with their log-probs, three times after each of two loads in one server
+(unload and load between), 2026-12-22 01:29 to 01:32, load 1.8 when main's run began and 24.6
+when the branch's began:
+
+| | replies | token sequences | log-prob vectors (load 1, load 2) | first token's log-prob |
+| --- | --- | --- | --- | --- |
+| main | 6 | 2 | 3, 3 | -0.43 to -0.74 |
+| branch | 6 | 1 | 1, 1 | -0.797 (load 1), -0.671 (load 2) |
+
+On the branch the three replies of a load are the same bits. The two loads differ because the
+first made the RTX 3060 the mixer: the device whose read of a stream mixer measured fastest, in
+one round of 64 reads at a load average of 24 (the trial of the roles then took 12.1 ms a decode
+step against 9.4 ms with the RTX 4070 mixing). The mixer is now the fastest of nine rounds
+(`placement::READ_ROUNDS`).
+
+**With misses on the CPU.** Swift's Q6_K on both cards, `--ram 8G --drafters none --context
+16384`, so the CPU computes the misses beside the GPU; the same cold code prompt (`cache_prompt`
+false), two loads of three requests in one server from an empty cache directory, main `56c7f073`
+and the branch merged with it (`d5447290`) in turn, 14:08 to 14:12, load 6.4 to 15.9:
+
+| | token sequences | log-prob vectors (load 1, load 2) | first token's log-prob | log-probs move from |
+| --- | --- | --- | --- | --- |
+| main | 2 | 3, 3 | -0.66 to -1.26 | token 0, by up to 0.66 nats |
+| branch | 1 | 3, 2 | -0.754 in all six | token 1, by up to 0.14 nats |
+
+The prompt's pass gives the same bits; what still moves after it is likely the CPU's share of a
+decode step, which follows the timing (not isolated). The suite's
+`qwen4_35b_reads_its_table_from_another_file` (the whole quant against its first part with the
+table named, two loads, chat requests that may read a prompt from the prompt cache) still fails
+on the branch as on main: in two runs (13:18 and 13:40, load 6.7 to 26) its loads parted at
+tokens 8, 0, 3, 22 and 8, 0, 8, 0 of the four replies, the German first token 0.02 to 0.59 nats
+behind the other's.
+
+**What the sums cost.** A B A B under the exclusive lock, main `56c7f073` (A) against the
+branch merged with it (`d5447290`, B), IQ3_XXS on both cards, `--ram 10G --drafters none
+--context 65536 --parallel 1`, every expert in a slot, a fresh cache directory each run; per run
+a cold prompt of 3070 tokens twice (`cache_prompt` false), 128 greedy tokens twice in German,
+English and code, then `tools/agent-replay.py` with 16 turns (no side requests). 14:43 to 14:49,
+load 2.0 to 4.1:
+
+| run | cold prompt, tokens/s (1st, 2nd) | decode de / en / code, tokens/s (2nd request) | replay prompt time, 16 turns |
+| --- | --- | --- | --- |
+| 1 A | 884, 1728 | 103.2 / 106.8 / 107.2 | 19.07 s |
+| 2 B | 400, 1499 | 82.3 / 82.0 / 106.0 | 19.34 s |
+| 3 A | 884, 1757 | 102.9 / 103.3 / 107.1 | 19.23 s |
+| 4 B | 914, 1686 | 101.2 / 108.4 / 106.9 | 20.11 s |
+
+Run 2 was slow from its first request on, and its decode too, which the sums do not touch; run 4
+matches run 3 in decode. The prompt steps are where the sums work: the replay's prompt time is
+3 % longer on the branch (19.73 s against 19.15 s, each the mean of two runs), the second cold
+prompt 4 % slower in the undisturbed pair (1686 against 1757 tokens/s). Two rounds with one
+disturbed run do not settle a cost of that size; it is the number to weigh against the
+repeatable reply.
+
+**The cost again, at depth.** Two more A B A B under the exclusive lock, main `7ab10598` (A)
+against the branch at `aeaaeeae` (B), the same model and flags at `--context 131072`, every
+expert in a slot, a fresh cache directory each run; per run the cold prompt of 3070 tokens
+twice and 128 greedy tokens in German, English and code, and in the second hold
+`tools/agent-replay.py` with its 50 turns (a side request every 10; the last prompt 75 300 to
+75 800 tokens). 18:20 to 18:24, load 9.3 falling to 4.1 as the builds stopped, and 19:58 to
+20:12, load 5.6 to 2.0:
+
+| hold, run | cold prompt, 2nd, tokens/s | decode de / en / code, tokens/s | replay: new prompt tokens, prompt time, tokens/s |
+| --- | --- | --- | --- |
+| 1, 1 A | 1720 | 87.0 / 98.0 / 100.5 | |
+| 1, 2 B | 1613 | 77.5 / 91.9 / 95.7 | |
+| 1, 3 A | 1659 | 78.5 / 91.6 / 95.4 | |
+| 1, 4 B | 1601 | 54.3 / 72.0 / 76.5 | |
+| 2, 1 A | 1701 | 85.2 / 97.3 / 100.3 | 76 377, 73.2 s, 1044 |
+| 2, 2 B | 1663 | 85.2 / 97.0 / 101.3 | 76 258, 68.3 s, 1117 |
+| 2, 3 A | 996 (disturbed from its first request) | 50.7 / 67.5 / 72.0 | 75 811, 71.4 s, 1061 |
+| 2, 4 B | 1702 | 85.4 / 97.9 / 101.5 | 76 190, 60.9 s, 1251 |
+
+Over the undisturbed runs of the three holds (five a side) the cold prompt, read in one pass,
+ran at 1713 tokens/s on main and 1653 on the branch: **3.5 % slower**. The replay's turns at a
+depth of up to 75 000 tokens showed no cost: the branch's two runs were faster than main's, by
+less than the spread of one side between its rounds (1117 and 1251 tokens/s), since at that
+depth attention takes more of a step and the greedy replies, which differ in their last bits
+between the two, make the prompts differ too. Decode is unchanged. A model that loads took 7.2
+to 8.2 s on the branch and 7.7 to 9.9 s on main (the first load of a hold, with cold caches,
+11.6 s); its device phase took 3.75 to 3.81 s against main's 3.56 and 3.61 s. The
+branch's start log named the reads: `device 0 15.3 us, device 1 31.4 us; device 0 mixes, the
+fastest by 16.1 us`.
+
+**With misses on the CPU and passes on lent VRAM** (where `rows_sum_add` adds the CPU's sums):
+Swift's Q6_K on both cards, `--ram 8G --drafters none --context 131072 --parallel 1`, so the
+tiers do not hold every expert in VRAM, the CPU computes misses and a prompt read alone runs on
+VRAM the slots lend; per run the cold prompt of 3070 tokens twice, a cold prompt of 17 870
+tokens of this repository's source (one pass), 128 greedy tokens in German, English and code,
+and `tools/agent-replay.py` with 20 turns. A B A B under the exclusive lock, main `7ab10598`
+against the branch at `aeaaeeae`, 22:37 to 22:49, load 4.1 to 6.5:
+
+| run | cold prompt, tokens/s (1st, 2nd) | 17 870 tokens, tokens/s | decode de / en / code | replay: new prompt tokens, prompt time, tokens/s |
+| --- | --- | --- | --- | --- |
+| 1 A | 312, 724 | 1273 | 30.8 / 41.5 / 52.1 | 29 718, 64.8 s, 459 |
+| 2 B | 596, 865 | 1255 | 30.4 / 41.3 / 51.1 | 29 541, 64.7 s, 456 |
+| 3 A | 482, 769 | 1119 | 28.5 / 37.3 / 48.8 | 29 607, 65.5 s, 452 |
+| 4 B | 583, 864 | 1249 | 32.0 / 42.6 / 53.6 | 29 908, 71.8 s, 416 |
+
+Here the timings move between rounds by more than the 3.5 % of the setup above, and not one way:
+the cold prompt was faster on the branch (865 and 864 against 724 and 769 tokens/s), the pass of
+17 870 tokens within its spread (1252 against 1196 on average), the replay 4 % slower on average
+(436 against 456 tokens/s, with one round of each side alike). Which experts the CPU takes and
+where the slots lie differ from load to load (the RTX 4070 held 3360 or 3400 slots), and the
+CPU's share of a step costs more than the sums. So no cost of the sums shows here above the
+spread; none is shown to be absent either. Loads took 10.0 to 17.1 s on both.
+
+**What the sums take of VRAM.** 8 bytes a value, 16 KiB a row of the 35B. Each part keeps the
+sums of its widest step for good: 2, 4 and 8 MiB at steps of 128, 256 and 512 rows, which is
+all they take beside generation (steps of up to eight rows use none). A pass lends 16 KiB more a row from the
+expert slots while it runs and gives it back after: by the sizes of `PassSizes::chunk`, a row
+of a chunk takes about 60 KiB on the part that holds the streams (44 KiB before) and 28 KiB on
+a worker (12 KiB before). Loads of IQ3_XXS with `--drafters none --parallel 1`, main `7ab10598`
+against the branch at `aeaaeeae`, 2026-12-22 16:52 to 16:54, load 5.7 to 9.6 (the two cards from
+the A/B above):
+
+| setup | step buffers, main / branch | expert slots, main / branch | rows of a pass, main / branch |
+| --- | --- | --- | --- |
+| RTX 4070 alone, `--vram 6G --ram 10G --context 131072` | 211.4 / 215.4 MiB | 3000 / 2960 | 32768 / 32768 |
+| RTX 4070 alone, `--vram 4G --ram 10G --context 65536` | 117.3 / 119.3 MiB | 1240 / 1240 | 16181 / 13771 |
+| both cards, `--ram 10G --context 65536`, device 0 | 339.8 / 347.8 MiB | 7440 / 7440 | 32768 / 32768 |
+| the same, device 1 | 125.0 / 133.0 MiB | 10040 / 10000 | |
+
+A device's slots are counted for its 40 layers together, so a few MiB more of step buffers can
+cost one slot a layer where the room tips (40 slots, 44 MiB of experts). Where the slots lend
+little (4 GiB), a pass holds 15 % fewer rows, so a long prompt read alone takes more passes.
+
+**From start to start**, the same model and flags, each start with an empty cache directory (the
+warm-up learns its usage profile from its own text), four starts of the branch before the mixer's
+rounds and four after, in turn, 05:35 to 05:41, load 2.8 to 10.5: every start chose the RTX 4070
+to mix, the 16 tokens were the same in all eight, the log-probs the same bits in five (three of
+the first four differ, one in its first token: -0.386 against -0.671). The price of a step
+measured at each start, which decides how a prompt is cut, differed (64 rows 211 to 263 ms, 512
+rows 511 to 657 ms); it was not isolated further.
+
+**The plan of a model whose experts do not fit.** Q6_K on the RTX 4070 alone, `--ram 8G
+--context 131072 --drafters none`, the tier of experts holding 38 % of what it wants, six starts
+with empty cache directories, main and the branch in turn, 05:41 to 05:44, load 3.8 to 7.0:
+
+| | drive's rate | pages near | copies of far blocks (spare / cost a decode row) |
+| --- | --- | --- | --- |
+| main | 945 MiB/s, 1.21 GiB/s, 1.20 GiB/s (one round) | 25, 36, 36 | 715 to 772 us / 1168 to 1512 us |
+| branch | 1.29, 1.26, 1.33 GiB/s (fastest of three; slowest 1.15, 1.06, 1.11) | 38, 38, 40 | 768 to 773 us / 1071 to 1124 us |
+
+The rate the near pages are priced with spread by 31 % over main's three starts and by 6 % over
+the branch's; the near pages still move by two where the next page's gain and cost lie within
+1 us of each other (33.0 against 33.1 us), as the log says. The copies lost at every start.

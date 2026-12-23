@@ -127,6 +127,10 @@ pub(super) struct Scratch {
     pub(super) plan_rows: u64,
     pub(super) hidden_rows: u64,
     pub(super) experts_f16: u64,
+    /// The routed experts' sums of the rows of a wide step in fixed point
+    /// (`ares_gpu::ExpertShape::rows_sum_bytes`): every round and the CPU add to them, and
+    /// the layer's end adds them to `out` ([`wide`]).
+    pub(super) experts_sum: u64,
     /// The sums of the experts the CPU computed for rows of a wide step, f32, for steps
     /// of up to [`Options::cpu_rows`] rows ([`wide`]).
     pub(super) cpu_sums: u64,
@@ -807,6 +811,7 @@ impl Frame {
             s.plan_rows = take!(wide::plan_bytes(&expert_shape, whole));
             s.hidden_rows = take!(expert_shape.rows_hidden_bytes(whole));
             s.experts_f16 = take!(expert_shape.rows_activation_bytes(whole));
+            s.experts_sum = take!(expert_shape.rows_sum_bytes(whole));
             s.cpu_sums = take!(u64::from(opts.wide_cpu_rows()) * n * 4);
         }
         // A wide step on lent VRAM: every row of a prompt reads the cells of its

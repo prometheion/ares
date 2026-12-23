@@ -375,6 +375,14 @@ that row alone gives after the `k` rows before it were committed, bit for bit:
 - the weight kernels give a row the same product in any launch of a decode step;
 - the recurrent blocks carry their state from row to row as single steps store it;
 - attention plans every generated row as if it were the only row of its step ([Devices](devices.md)).
+  A node of a draft tree is the row alone at its depth: it reads the cells before the window and
+  its ancestors' cells (`kv::tree_row_cells`), and the planner cuts them into the pieces it cuts
+  the cells of a chain row at that position into (`Planner::tree_pieces`), with the tile a step
+  of its own would read converted. Which shape a step verifies, a tree, a chain or no drafts, is
+  chosen by measured prices and the acceptance a server has learnt so far, so it differs between
+  one request and the next; the reply cannot. Until 2026-12-21 the planner cut the rows of a
+  branch by the ranges they read, and the same greedy request gave other tokens asked plain and
+  streamed on the 27B (#457).
 
 | Test | What |
 | --- | --- |
