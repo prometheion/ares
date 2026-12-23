@@ -271,6 +271,10 @@ pub(crate) struct Physical {
     /// Nanoseconds per timestamp tick.
     pub(crate) timestamp_period: f32,
     pub(crate) max_work_group_count: [u32; 3],
+    /// The multiprocessors (NVIDIA) or compute units (AMD) the driver reports
+    /// ([`reported_multiprocessors`]); `None` where it reports none, and they are measured
+    /// (`multiprocessors::of`).
+    pub(crate) multiprocessors: Option<u32>,
     /// Whether `VK_EXT_memory_budget` is available (it is then enabled when
     /// the device is opened).
     pub(crate) memory_budget: bool,
@@ -593,10 +597,13 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     // The largest buffer (`maxBufferSize`, VK_KHR_maintenance4 or 1.3) and the largest
     // allocation (`maxMemoryAllocationSize`, 1.1) the driver promises (#257).
     let has_maintenance4 = has_extension(ash::khr::maintenance4::NAME);
-    // What tells the architecture of an AMD or an NVIDIA GPU (`gate::architecture`).
+    // What tells the architecture of an AMD or an NVIDIA GPU (`gate::architecture`), and how many
+    // multiprocessors it has.
     let has_core_properties = has_extension(ash::amd::shader_core_properties::NAME);
     let has_sm_builtins = has_extension(ash::nv::shader_sm_builtins::NAME);
+    let has_core_properties2 = has_extension(ash::amd::shader_core_properties2::NAME);
     let mut core_properties = vk::PhysicalDeviceShaderCorePropertiesAMD::default();
+    let mut core_properties2 = vk::PhysicalDeviceShaderCoreProperties2AMD::default();
     let mut sm_builtins = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
     let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
     let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
@@ -625,6 +632,9 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         }
         if has_core_properties {
             props2 = props2.push_next(&mut core_properties);
+        }
+        if has_core_properties2 {
+            props2 = props2.push_next(&mut core_properties2);
         }
         if has_sm_builtins {
             props2 = props2.push_next(&mut sm_builtins);
@@ -947,6 +957,18 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         timestamp_valid_bits: families.get(family_index).map_or(0, |f| f.timestamp_valid_bits),
         timestamp_period: props.limits.timestamp_period,
         max_work_group_count: props.limits.max_compute_work_group_count,
+        multiprocessors: test_multiprocessors(
+            std::env::var("ARES_TEST_VULKAN_MULTIPROCESSORS").ok().as_deref(),
+            reported_multiprocessors(
+                has_sm_builtins.then_some(sm_builtins.shader_sm_count),
+                has_core_properties2.then_some(core_properties2.active_compute_unit_count),
+                has_core_properties.then_some([
+                    core_properties.shader_engine_count,
+                    core_properties.shader_arrays_per_engine_count,
+                    core_properties.compute_units_per_shader_array,
+                ]),
+            ),
+        ),
         memory_budget,
         unusable,
         matrix_gate,
@@ -984,6 +1006,31 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         runs_32,
         full_subgroups,
     })
+}
+
+/// How many multiprocessors a device has, from what its driver reports of them:
+/// `shaderSMCount` (`VK_NV_shader_sm_builtins`), the compute units that are on
+/// (`VK_AMD_shader_core_properties2`), or without it the shader engines, their arrays and the units
+/// of an array (`VK_AMD_shader_core_properties`), which count units a card has switched off where
+/// its arrays differ. `None` where nothing is reported, or a zero.
+pub(crate) fn reported_multiprocessors(
+    sm_count: Option<u32>,
+    active_units: Option<u32>,
+    shader_arrays: Option<[u32; 3]>,
+) -> Option<u32> {
+    let product = shader_arrays.map(|n| n.into_iter().fold(1, u32::saturating_mul));
+    [sm_count, active_units, product].into_iter().flatten().find(|n| *n > 0)
+}
+
+/// A switch for tests (`ARES_TEST_VULKAN_MULTIPROCESSORS`): a number stands for what every
+/// device's driver reports, so that a card cuts its steps as a smaller or a larger one does, and
+/// `measured` for a driver that reports none; any other value counts as unset.
+fn test_multiprocessors(switch: Option<&str>, reported: Option<u32>) -> Option<u32> {
+    match switch.map(str::trim) {
+        Some("measured") => None,
+        Some(number) => number.parse().ok().filter(|n| *n > 0).or(reported),
+        None => reported,
+    }
 }
 
 /// The most bytes of one buffer the engine makes on a device: `maxBufferSize` where the driver
@@ -1069,6 +1116,27 @@ mod tests {
         assert_eq!(test_max_buffer(Some(" 1024\n")), 1024);
         for unset in [None, Some(""), Some("4G"), Some("0")] {
             assert_eq!(test_max_buffer(unset), u64::MAX, "{unset:?}");
+        }
+    }
+
+    #[test]
+    fn the_multiprocessors_are_what_the_driver_reports() {
+        // The RTX 4070, and an RX 9070 XT through RADV (4 engines of 2 arrays of 8 units).
+        assert_eq!(reported_multiprocessors(Some(46), None, None), Some(46));
+        assert_eq!(reported_multiprocessors(None, Some(64), Some([4, 2, 8])), Some(64));
+        // A card with units switched off: those that are on count.
+        assert_eq!(reported_multiprocessors(None, Some(56), Some([4, 2, 8])), Some(56));
+        assert_eq!(reported_multiprocessors(None, None, Some([4, 2, 8])), Some(64));
+        // Nothing, or a zero, is no report: the count is measured.
+        assert_eq!(reported_multiprocessors(None, None, None), None);
+        assert_eq!(reported_multiprocessors(Some(0), None, None), None);
+        assert_eq!(reported_multiprocessors(None, Some(0), Some([4, 2, 8])), Some(64));
+        // The test switch.
+        assert_eq!(test_multiprocessors(None, Some(46)), Some(46));
+        assert_eq!(test_multiprocessors(Some("41"), Some(46)), Some(41));
+        assert_eq!(test_multiprocessors(Some("measured"), Some(46)), None);
+        for unset in ["", "0", "x"] {
+            assert_eq!(test_multiprocessors(Some(unset), Some(46)), Some(46), "{unset:?}");
         }
     }
 

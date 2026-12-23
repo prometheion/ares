@@ -165,6 +165,9 @@ fn a_round_says_what_its_draft_rows_are_worth() {
     let model = model(repeating);
     let seen = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
     let watch = seen.clone();
+    // An engine that measured nothing at its start has no price for its first
+    // round, so that one says nothing.
+    let mut priced = false;
     let rt = runtime_with(&model, config(true, 4096), |e| {
         e.with_delay(Duration::from_micros(200)).with_observer(move |record| {
             if record.drafts_only() {
@@ -173,6 +176,9 @@ fn a_round_says_what_its_draft_rows_are_worth() {
             for i in 0..record.segments() {
                 let s = record.segment(i);
                 if s.direct {
+                    continue;
+                }
+                if !std::mem::replace(&mut priced, true) && record.row_worth(s.row0).is_none() {
                     continue;
                 }
                 let worth: Vec<f32> = (s.row0..s.row0 + s.n_rows)
@@ -1103,6 +1109,132 @@ fn a_short_prompt_next_to_a_drafting_sequence_is_read_whole_in_the_next_step() {
     end(rt, generating);
 }
 
+/// What a step costs on a device whose attention reads the cells before a
+/// window once for a chain and with every row of a tree, and those before the
+/// rows of a prompt with many rows at a time: 300 us for a pass over the
+/// weights, and for a round 20 us a row and 1 us for 50 cells, for a step of a
+/// prompt 300 us, 4 us a row and 1 us for 750 cells.
+fn deep_cost(record: &ares_runtime::RecordView<'_>) -> Duration {
+    let (mut us, mut prompt) = (300, false);
+    for i in 0..record.segments() {
+        let segment = record.segment(i);
+        let at = u64::from(record.row(segment.row0).position);
+        let rows = u64::from(segment.n_rows);
+        us += if segment.direct && rows > 1 {
+            prompt = true;
+            4 * rows + at * rows / 750
+        } else {
+            20 * rows + at * if record.tree(i) { rows } else { 1 } / 50
+        };
+    }
+    Duration::from_micros(us + if prompt { 300 } else { 0 })
+}
+
+/// A runtime on the device of [`deep_cost`], times `slow`, that reads prompts
+/// 128 rows a step where they take at most 2 ms, with a sequence deep in its
+/// context that generates in windows of drafts, `floor` tokens a second of it
+/// beside a prompt.
+fn deep_generating(
+    steps: &Steps,
+    floor: f64,
+    slow: impl Fn(u32) -> u32 + Send + 'static,
+) -> (Runtime, Handle) {
+    let checkpoint = 64;
+    let model = model(|c| {
+        repeating(c);
+        roomy(c);
+        c.max_rows = 128;
+        c.prefix_cache = Some(checkpoint);
+        c.attention_span = u32::MAX;
+    });
+    let observer = watch(steps);
+    let config = RuntimeConfig {
+        generation_floor: floor,
+        piece_ms: 2.0,
+        window_rows: 8,
+        warm_up: true,
+        cache_ram: 1000 * checkpoint,
+        checkpoint_prompt_interval: 2000,
+        ..config(true, 8192)
+    };
+    let rt = runtime_with(&model, config, |e| {
+        e.with_pool(8192, 16)
+            .with_record_cost(move |record| deep_cost(record) * slow(record.rows()))
+            .with_observer(observer)
+    });
+    let generating = start(&rt, request(&Rng(21).prompt(3000), None)).unwrap();
+    generating.wait_for_text(200);
+    (rt, generating)
+}
+
+/// The rows of the steps that read `prompt` beside the sequence that generates,
+/// without the last, which has what is left.
+fn pieces_of(rt: &Runtime, steps: &Steps, prompt: &str) -> Vec<u32> {
+    let before = steps.lock().unwrap().len();
+    start(rt, request(prompt, Some(1))).unwrap().finish();
+    let mut rows: Vec<u32> = steps.lock().unwrap()[before..]
+        .iter()
+        .filter(|s| s.prompt_rows > 0)
+        .map(|s| s.rows)
+        .collect();
+    rows.pop();
+    rows
+}
+
+#[test]
+fn what_a_cell_costs_the_rounds_does_not_halve_the_steps_of_a_prompt() {
+    // The turns of agents: 800 rows each on top of 2000 cells the cache has. 128
+    // of them take 1.8 ms at the most, below the bound of 2. The rounds of two
+    // sequences beside them, one deep in its context and one not, pay fifteen
+    // times as much for a cell: one price for both had the steps of the prompts
+    // halved, and nothing said again what 128 rows cost.
+    let steps: Steps = Arc::default();
+    let (rt, generating) = deep_generating(&steps, 1e6, |_| 1);
+    let shallow = start(&rt, request(&Rng(22).prompt(500), None)).unwrap();
+    let shared = Rng(30).prompt(2000);
+    pieces_of(&rt, &steps, &format!("{shared}{}", Rng(31).prompt(100)));
+    for turn in 0..8 {
+        // Rounds run between the turns.
+        generating.wait_for_text(400);
+        let rows = pieces_of(&rt, &steps, &format!("{shared}{}", Rng(32 + turn).prompt(800)));
+        assert!((6..=8).contains(&rows.len()), "turn {turn}: {rows:?}");
+        assert!(rows.iter().filter(|rows| **rows < 128).count() <= 1, "turn {turn}: {rows:?}");
+    }
+    rt.cancel(shallow.id);
+    shallow.finish();
+    end(rt, generating);
+}
+
+#[test]
+fn a_size_of_a_prompts_steps_that_was_given_up_is_tried_again_and_taken_back() {
+    // The machine does something else for a while: steps of 128 rows take
+    // five times what they cost, which is above the bound.
+    let busy = Arc::new(AtomicBool::new(false));
+    let steps: Steps = Arc::default();
+    let slow = busy.clone();
+    let (rt, generating) = deep_generating(&steps, 0.0, move |rows| {
+        if rows == 128 && slow.load(Ordering::Relaxed) { 5 } else { 1 }
+    });
+    assert!(pieces_of(&rt, &steps, &Rng(40).prompt(2000)).iter().all(|rows| *rows == 128));
+    busy.store(true, Ordering::Relaxed);
+    let given_up = pieces_of(&rt, &steps, &Rng(41).prompt(4000));
+    assert_eq!(given_up.last(), Some(&64), "{given_up:?}");
+    busy.store(false, Ordering::Relaxed);
+    // Nothing runs 128 rows any more that could say what they cost now. 256
+    // steps for prompts after the last of them (some ran while the machine was
+    // busy) their price is old, and they are tried at the price of 64; that
+    // step measures them, and they stay.
+    let mut rows = Vec::new();
+    for seed in 0..8 {
+        rows.extend(pieces_of(&rt, &steps, &Rng(50 + seed).prompt(3000)));
+    }
+    let back = rows.iter().position(|rows| *rows == 128).expect("128 rows are tried again");
+    assert!((150..=ares_sched::PRICE_OLD as usize + 1).contains(&back), "after {back} steps");
+    // (A step ends early where a checkpoint is due: 96 rows.)
+    assert!(rows[back..].iter().all(|rows| *rows > 64), "{:?}", &rows[back..]);
+    end(rt, generating);
+}
+
 #[test]
 fn a_floor_of_generation_that_is_no_rate_is_refused_at_start() {
     let model = model(|_| {});
@@ -1389,13 +1521,14 @@ fn windows_priced_out_on_a_cold_start_are_tried_again_and_chosen_when_they_pay()
     warm.store(true, Ordering::Relaxed);
     alone(&rt, "a long and easy text", Some(700));
     // For as long as the windows' prices are current nothing is drafted: a
-    // row that costs 9 ms is not worth a draft. After 256 steps they are old
-    // and tried at the price of the one row that runs, and from the first
-    // trial on the windows are measured warm and chosen: the whole launch,
-    // once the drafts have shown how good they are.
+    // row that costs 9 ms is not worth a draft. After 256 rounds (the step of
+    // the prompt before them is none) they are old and tried at the price of
+    // the one row that runs, and from the first trial on the windows are
+    // measured warm and chosen: the whole launch, once the drafts have shown how
+    // good they are.
     let seen: Vec<Seen> = steps.lock().unwrap()[warm_up..].to_vec();
     let first = seen.iter().position(|s| s.windows > 0).expect("a window");
-    assert_eq!(first, ares_sched::PRICE_OLD as usize + 1, "the first window");
+    assert_eq!(first, ares_sched::PRICE_OLD as usize + 2, "the first window");
     let rows: Vec<u32> = seen[first..].iter().map(|s| s.rows).collect();
     let full = rows.iter().position(|rows| *rows == 8).expect("a window of a whole launch");
     assert!(full <= 12, "{rows:?}");
