@@ -97,8 +97,9 @@ ares --models-preset ares.ini
 3. It fetches the files from Hugging Face, checked by sha256, into `~/.local/share/ares/models`
    or `--models-dir`. A line shows the quant and the part being fetched
    (`UD-IQ3_XXS, file 3 of 4`), and the drafter has a line of its own.
-4. It writes the model's MTP drafter in four and in two bits, and loads the model once to choose
-   between them and to see that it runs.
+4. It loads the model once to see that it runs. This first load writes the model's drafters in four
+   and in two bits and measures which of them draft ([models.md](models.md#what-drafts-by-default)),
+   for at most 8 minutes.
 5. It writes `ares.ini`, or `ares-2.ini` where that exists. It never changes an existing file.
 
 | Detail | |

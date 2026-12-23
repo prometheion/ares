@@ -30,6 +30,7 @@ the release's notes.
 - The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
+- Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#0)
 
 ### Performance
 

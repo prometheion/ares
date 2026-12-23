@@ -20,7 +20,12 @@ pub(crate) const ARCHITECTURE: &str = "ares-host";
 /// Starts the runtime of the host's model for `options`.
 pub(super) fn load(options: &LoadOptions, begun: Instant) -> Result<Loaded, LoadError> {
     let name = options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
-    let config = SyntheticConfig { name: name.clone(), ..SyntheticConfig::small(Split::Single, 1) };
+    let small = SyntheticConfig::small(Split::Single, 1);
+    let config = SyntheticConfig {
+        name: name.clone(),
+        context_length: options.context.unwrap_or(small.context_length),
+        ..small
+    };
     let model = SyntheticModel::new(config).map_err(|e| LoadError::Model(e.to_string()))?;
     let model = Arc::new(model);
     let slots = options.parallel.unwrap_or(4);
