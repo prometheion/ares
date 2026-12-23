@@ -558,6 +558,25 @@ mod tests {
     }
 
     #[test]
+    fn what_a_round_takes_beyond_its_cells_does_not_make_a_tree_dear() {
+        let mut table = PriceTable::new();
+        for rows in 1..=16 {
+            table.measured(rows, weights_ms(rows));
+        }
+        // One request at 4K cells whose windows are chains of eight rows, which
+        // take 1.5 ms more than at load beside their cells. A chain reads its
+        // cells once, 0.8 ms of them, so the 1.5 would be read as cells and
+        // counted eight times over in a tree.
+        for step in 0..20u64 {
+            let load = Load::window(4_000 + 5 * step, 8, true);
+            table.observe(load, round_ms(load) + 1.5);
+        }
+        let tree = Load::window(4_100, 8, false);
+        let (priced, takes) = (table.ms(tree).unwrap(), round_ms(tree) + 1.5);
+        assert!(priced > weights_ms(8) && priced <= takes, "{priced} for {takes}");
+    }
+
+    #[test]
     fn steps_that_wait_for_what_they_fetch_say_nothing_of_cells_against_the_load() {
         // Every step takes 20 ms more than at load, for experts.
         let mut table = PriceTable::with_estimate(Estimate::Mean);

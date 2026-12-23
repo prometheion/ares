@@ -90,8 +90,8 @@ The steps that run keep the table true ([below](#prices-that-stay-true)).
 
 **Rounds and steps for prompts have a table each** (`ares_sched::PriceTable`,
 `Conductor::prices` and `prompt_prices`). Both start from the load's measurement, and each step
-corrects its own. The drafts are chosen from the rounds' table, the size of a prompt's step and the
-share from the prompts'. A table has a term for the cells its rows read, and a cell costs a round
+corrects its own. The drafts are chosen from the rounds' table. The size of a prompt's step, the
+share and what computing a page of the prompt cache again costs come from the prompts'. A table has a term for the cells its rows read, and a cell costs a round
 about fifteen times what it costs a prompt's step, whose hundreds of rows read it together (27B on
 the two cards: 0.20 ms against 0.013 for 1,000 cells). One term over both followed whichever ran
 last, and had prompts read in steps too small.
@@ -108,8 +108,21 @@ last, and had prompts read in steps too small.
 **What a cell costs is what steps take beyond the load's price of their rows**, over the cells they
 read: one number, a line through zero (`ExcessFit`). Every step that reads cells tells it, also
 where all have the same rows at the same depth (one request that decodes). A step counts by the
-square of its cells, and hardly while its rows stand shallower than about 1,000 cells, where a busy
-machine's milliseconds would be read as dear cells. A model whose steps wait for what they fetch
+square of its cells, and hardly while it reads fewer than about 1,000 cells for each of its rows,
+where a busy machine's milliseconds would be read as dear cells. A chain reads its cells once for
+all of its rows, so one of eight rows counts by half at 8K cells, where a tree does at 1K. That is
+on purpose: a round takes a millisecond or more beyond the load's price whatever it reads. Replayed
+over two traces of the 27B with the term learnt from chains alone, trees between 8K and 16K cells
+were priced 3.2 and 5.9 ms above what they took, and 3.9 and 8.8 ms with the damping by how often
+the cells are read.
+
+The rows that ride along in a prompt's step count their cells with the prompt's, at the same price,
+although each reads them alone. With replies much deeper than the prompts (100K cells against 8K)
+the term comes out too high, and the next deep prompt can start in smaller steps until its own
+steps have corrected it. Taking the riders' cells out at the rounds' price changed nothing in six
+traces of agents up to 30K cells deep (the steps off by 9 to 14 ms on average, both ways).
+
+A model whose steps wait for what they fetch
 takes longer than at load for other reasons, so its term is fitted together with base and rows over
 the steps that ran (`ContextFit`). The prompts' table of such a model has no term for cells
 (`PriceTable::for_prompts`): it sees few steps, and a fit over the first few reads what one waited

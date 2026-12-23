@@ -190,8 +190,15 @@ impl ContextFit {
 
 /// The cells a row has to read before what a step took beyond the load's price
 /// is as much the cells' as the load's own error: a step counts for the cost of
-/// a cell in full where its rows stand much deeper, and hardly where they stand
-/// shallower.
+/// a cell in full where it reads many more cells than this for each of its rows,
+/// and hardly where it reads fewer.
+///
+/// The rows count, not the readings: a chain reads its cells once for all of its
+/// rows ([`Load::window`]), so one of eight rows is damped by half at 8K cells,
+/// where a tree is at 1K. A round takes a millisecond or more beyond the load's
+/// price whatever it reads, and a chain at 8K cells no more than two for them.
+/// Damped by the readings, chains alone had the term of the 27B's rounds, and
+/// with it the price of a tree, further above what the trees took.
 const SHALLOW: f64 = 1024.0;
 
 /// What a cell that the rows read costs, from what steps took beyond the
@@ -206,8 +213,9 @@ const SHALLOW: f64 = 1024.0;
 /// cells, so the steps deep in a context, whose price turns on the term, set
 /// it; at the start of a context, where a few milliseconds of a busy machine
 /// over a few cells would be read as a dear cell, a step says little
-/// ([`SHALLOW`]). It holds for a model whose steps do the same work as those of the load;
-/// one whose steps wait for what they fetch takes longer for other reasons.
+/// ([`SHALLOW`]). It holds for a model whose steps do the same work as those of
+/// the load; one whose steps wait for what they fetch takes longer for other
+/// reasons.
 #[derive(Clone, Debug)]
 pub(crate) struct ExcessFit {
     decay: f64,
