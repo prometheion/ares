@@ -1788,8 +1788,9 @@ fn attention_on_the_captured_rows_of_a_real_model_equals_the_reference() {
 }
 /// Sliding-window prompt rows at Muse Glimmer's geometry (head size 128, 16 query heads a KV
 /// head): a prompt tile reads the union of its rows' windows through the prompt kernel's
-/// sliding mask and equals the reference over each row's own newest 2048 cells, for both the
-/// integer prompt kernel (q8 K) and the f16 one (f16 K).
+/// sliding mask and equals the reference over each row's own newest 2048 cells, with every
+/// format: the integer prompt kernel (q8 to q4 K), the f16 one (f16 K), and with a tile mean
+/// both, for the converted tiles and the exact ones of one window.
 #[test]
 fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
     let Some(devices) = gpus() else { return };
@@ -1798,7 +1799,8 @@ fn sliding_prompt_rows_at_muses_heads_equal_the_reference() {
         let kernels = AttentionKernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
         let (hist, rows, window) = (3000usize, 80usize, 2048usize);
-        for (k, v) in [(KvFormat::Q8, KvFormat::Q8), (KvFormat::F16, KvFormat::F16)] {
+        let mixed = [(KvFormat::Q8, KvFormat::Q4), (KvFormat::Q5, KvFormat::F16)];
+        for (k, v) in KvFormat::ALL.map(|format| (format, format)).into_iter().chain(mixed) {
             let mut geo = test_geometry(k, v, 128);
             geo.kv_heads = 2;
             geo.kv_total = 2;

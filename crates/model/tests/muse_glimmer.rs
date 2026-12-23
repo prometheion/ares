@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use ares_cuda::CacheFormat;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
 
@@ -293,12 +294,22 @@ struct Run {
 }
 
 const VOCAB: usize = 32;
+
+const FORMATS: [CacheFormat; 6] = [
+    CacheFormat::F16,
+    CacheFormat::Q8,
+    CacheFormat::Q7,
+    CacheFormat::Q6,
+    CacheFormat::Q5,
+    CacheFormat::Q4,
+];
 const PROMPT: usize = 514;
 const DECODE: usize = 6;
 const CELLS: u32 = 1024;
 
-fn pipeline_options() -> ares_model::dense::Options {
+fn pipeline_options(format: CacheFormat) -> ares_model::dense::Options {
     ares_model::dense::Options {
+        kv: (format, format),
         max_rows: 128,
         logit_rows: 16,
         window_rows: 0,
@@ -343,8 +354,8 @@ fn compared_rows(rows: usize) -> Vec<u32> {
 
 /// The pipeline on one device of either backend (the sliding layers' rows are planned as
 /// sliding tiles on CUDA and as sparse rows on Vulkan) gives the reference's logits row by row
-/// through the prompt, the ring's wrap and the decode rows.
-fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
+/// through the prompt, the ring's wrap and the decode rows, with every format of K and V.
+fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run, format: CacheFormat) {
     use ares_cuda::Segment;
     use ares_model::dense::{DenseArchitecture, Harness};
     use ares_model::muse_glimmer::Architecture;
@@ -355,13 +366,15 @@ fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
         device,
         &c.shape(),
         &tensors,
-        &pipeline_options(),
+        &pipeline_options(format),
         1,
         CELLS,
     )
     .unwrap();
     assert!(harness.part().ringed_layers() > 0, "the sliding layers keep a ring");
-    assert_eq!(harness.part().ring_entries(), (3, 0));
+    if matches!(format, CacheFormat::F16 | CacheFormat::Q8) {
+        assert_eq!(harness.part().ring_entries(), (3, 0));
+    }
     let mut worst = 0.0f64;
     for &(first, rows) in &run.steps {
         let seg =
@@ -373,14 +386,14 @@ fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
             let error = rel_rms(&got[i * VOCAB..(i + 1) * VOCAB], want);
             assert!(
                 error < 5e-2,
-                "{}: row {row} of the step at {first}: {error:.2e}",
+                "{}, {format:?}: row {row} of the step at {first}: {error:.2e}",
                 <D::Gpu as ares_gpu::Gpu>::NAME
             );
             worst = worst.max(error);
         }
     }
     eprintln!(
-        "RES Muse pipeline on one {} device: logits within {worst:.2e} of the reference",
+        "RES Muse pipeline on one {} device, K and V as {format:?}: logits within {worst:.2e} of the reference",
         <D::Gpu as ares_gpu::Gpu>::NAME
     );
 }
@@ -390,10 +403,10 @@ fn the_dense_pipeline_matches_the_reference_on_one_device() {
     let dir = TempDir::new("pipeline");
     let run = pipeline_run(&dir);
     if let Some(device) = common::gpu::gpu() {
-        pipeline_on_one_device(device, &run);
+        FORMATS.into_iter().for_each(|format| pipeline_on_one_device(device, &run, format));
     }
     if let Some(device) = common::gpu::vulkan() {
-        pipeline_on_one_device(device, &run);
+        FORMATS.into_iter().for_each(|format| pipeline_on_one_device(device, &run, format));
     }
 }
 
@@ -414,47 +427,54 @@ fn the_dense_pipeline_matches_the_reference_under_a_tensor_split() {
     }
     let dir = TempDir::new("pipeline-split");
     let run = pipeline_run(&dir);
-    let model = Arc::new(
-        Dense::<Architecture>::new(
-            Gguf::open(&run.path).unwrap(),
-            common::model::byte_tokenizer(None),
-            "muse",
-            &Spread::Tensor(vec![0.5, 0.5]),
-            pipeline_options(),
-            CELLS,
-        )
-        .unwrap(),
-    );
-    let devices: Vec<Device> = (0..2).map(|i| Device::open(i, Wait::Block).unwrap()).collect();
-    let mut session = Session::start(model, devices, 1, CELLS, 256 << 20).unwrap();
-    let (tokens, steps, all) = (&run.tokens, &run.steps, &run.all);
-    let mut worst = 0.0f64;
-    for &(first, rows) in steps {
-        // The last row of a step of the prompt; every row of a short one.
-        let (which, n_wanted) = if rows <= 16 { (Wanted::All, rows) } else { (Wanted::Last, 1) };
-        let pairs: Vec<(u32, u32)> =
-            (0..n_wanted as u32).flat_map(|row| (0..VOCAB as u32).map(move |t| (row, t))).collect();
-        let part = Rows {
-            slot: 0,
-            position: first as u32,
-            tokens: &tokens[first..first + rows],
-            direct: true,
-            wanted: which,
-        };
-        let scored = session.step_scored(&[part], Scoring { top: 0, scores: &pairs }).unwrap();
-        let first_wanted = rows - n_wanted;
-        for row in 0..n_wanted {
-            let want = all.logits_of(first + first_wanted + row).unwrap();
-            let error = rel_rms(&scored.scores[row * VOCAB..(row + 1) * VOCAB], want);
-            assert!(
-                error < 5e-2,
-                "tensor split, row {} of the step at {first}: {error:.2e}",
-                first_wanted + row
-            );
-            worst = worst.max(error);
+    for format in FORMATS {
+        let model = Arc::new(
+            Dense::<Architecture>::new(
+                Gguf::open(&run.path).unwrap(),
+                common::model::byte_tokenizer(None),
+                "muse",
+                &Spread::Tensor(vec![0.5, 0.5]),
+                pipeline_options(format),
+                CELLS,
+            )
+            .unwrap(),
+        );
+        let devices: Vec<Device> = (0..2).map(|i| Device::open(i, Wait::Block).unwrap()).collect();
+        let mut session = Session::start(model, devices, 1, CELLS, 256 << 20).unwrap();
+        let (tokens, steps, all) = (&run.tokens, &run.steps, &run.all);
+        let mut worst = 0.0f64;
+        for &(first, rows) in steps {
+            // The last row of a step of the prompt; every row of a short one.
+            let (which, n_wanted) =
+                if rows <= 16 { (Wanted::All, rows) } else { (Wanted::Last, 1) };
+            let pairs: Vec<(u32, u32)> = (0..n_wanted as u32)
+                .flat_map(|row| (0..VOCAB as u32).map(move |t| (row, t)))
+                .collect();
+            let part = Rows {
+                slot: 0,
+                position: first as u32,
+                tokens: &tokens[first..first + rows],
+                direct: true,
+                wanted: which,
+            };
+            let scored = session.step_scored(&[part], Scoring { top: 0, scores: &pairs }).unwrap();
+            let first_wanted = rows - n_wanted;
+            for row in 0..n_wanted {
+                let want = all.logits_of(first + first_wanted + row).unwrap();
+                let error = rel_rms(&scored.scores[row * VOCAB..(row + 1) * VOCAB], want);
+                assert!(
+                    error < 5e-2,
+                    "tensor split, {format:?}, row {} of the step at {first}: {error:.2e}",
+                    first_wanted + row
+                );
+                worst = worst.max(error);
+            }
         }
+        eprintln!(
+            "RES Muse pipeline under a tensor split, K and V as {format:?}: logits within {worst:.2e} \
+         of the reference"
+        );
     }
-    eprintln!("RES Muse pipeline under a tensor split: logits within {worst:.2e} of the reference");
 }
 
 /// A model with sliding-window layers verifies chains only: the rows of a draft tree would read
