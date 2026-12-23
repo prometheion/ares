@@ -734,6 +734,9 @@ Muse Glimmer's drafter (a block of 16; Q4_K matrices and BF16 convolution projec
 the same way: the reference rounds the activations of a float matrix to f16 as the tile kernels
 read them, layer 0 is within 1e-3 and the hidden states after five layers 0.5 %
 (`ARES_TEST_DFLASH_GLIMMER`).
+On a Vulkan device without cooperative matrices everything stays in the file's layout and the
+reference rounds to 8 bits; where such a device has no int8 kernel for a prompt's rows, they are
+rounded to f16 on their way into the ring, and the test lets attention be 3 % apart there.
 
 ### On a device of its own
 

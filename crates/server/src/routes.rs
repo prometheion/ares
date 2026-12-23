@@ -5,6 +5,7 @@
 //! requests, and the JSON and SSE responses.
 
 use std::convert::Infallible;
+use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,7 @@ use axum::http::{HeaderName, HeaderValue, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
+use tokio::sync::Semaphore;
 
 use crate::Config;
 use crate::bridge::Stop;
@@ -368,6 +370,39 @@ pub(crate) async fn read_body(request: Request, config: &Config) -> Result<Vec<u
     tokio::time::timeout(timeout, read_whole(request, config.max_body_bytes))
         .await
         .unwrap_or_else(|_| Err(ApiError::too_slow(timeout)))
+}
+
+/// What `read` makes of a request's body, on a thread that may wait: a PDF waits for the
+/// process that reads it (`documents`, up to a minute for one that hangs) and pictures are
+/// decoded, and on a worker of the async runtime every other request and stream of that worker
+/// would wait with them.
+///
+/// Bodies wait for a turn, without a thread, where many come at once: a read keeps its thread,
+/// and the counts of prompts, the statistics and the loads of models need threads of the same
+/// pool. The bodies that may carry a PDF (`with_pdf`, [`crate::documents::may_have_pdf`]) have
+/// turns of their own, one a processor, so that PDFs that take long keep other PDFs waiting and
+/// not the rest, which have two a processor.
+pub(crate) async fn read_apart<T: Send + 'static>(
+    with_pdf: bool,
+    read: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    /// Far below the 512 threads of the pool, whatever the machine.
+    fn turns(a_processor: usize) -> Semaphore {
+        let processors = std::thread::available_parallelism().map_or(4, NonZero::get);
+        Semaphore::new((a_processor * processors).min(128))
+    }
+    static PDFS: LazyLock<Semaphore> = LazyLock::new(|| turns(1));
+    static OTHERS: LazyLock<Semaphore> = LazyLock::new(|| turns(2));
+    let turns = if with_pdf { &PDFS } else { &OTHERS };
+    let turn = turns.acquire().await.expect("nothing closes it");
+    // The turn ends with the read, which goes on when the client has gone.
+    let read = move || {
+        let _turn = turn;
+        read()
+    };
+    tokio::task::spawn_blocking(read)
+        .await
+        .unwrap_or_else(|e| Err(ApiError::internal(format!("the request's body was lost: {e}"))))
 }
 
 async fn read_whole(request: Request, limit: usize) -> Result<Vec<u8>, ApiError> {

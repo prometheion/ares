@@ -509,6 +509,18 @@ mod tests {
         pages.iter().filter(|page| **page & 1 == 1).count() * 4096
     }
 
+    /// Drops `released`, piece `index` of `region`, and waits until its memory is given back: at
+    /// once, or when a job another test of this process has on the gate ends
+    /// ([`ares_cuda::gate::retire`]).
+    fn give_back(region: &HostRegion, index: usize, released: Released) {
+        drop(released);
+        let begun = std::time::Instant::now();
+        while region.is_releasing(index) {
+            assert!(begun.elapsed().as_secs() < 60, "piece {index} was not given back");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn a_region_takes_memory_only_for_what_is_written_and_a_released_piece_gives_it_back() {
         const MIB: usize = 1 << 20;
@@ -533,8 +545,7 @@ mod tests {
         // Its lock is in the release until that is dropped: no second lock.
         assert!(region.is_releasing(1) && !region.is_locked(1));
         assert!(region.lock(1).is_err(), "a piece on its way back is not locked again");
-        drop(released);
-        assert!(!region.is_releasing(1));
+        give_back(&region, 1, released);
         assert_eq!(resident(whole.0, whole.1), 8 * MIB, "the piece went back to the system");
         assert!(region.release(1).is_none(), "not locked any more");
         // The piece reads as new memory when it is taken again.
@@ -582,9 +593,8 @@ mod tests {
         assert_eq!(region.bases[2], None);
         assert_eq!(live.bytes(), 16 * MIB, "not before it is dropped");
         assert!(region.lock(2).is_err(), "a piece on its way back is not locked again");
-        drop(released);
+        give_back(&region, 2, released);
         assert_eq!(live.bytes(), 8 * MIB);
-        assert!(!region.is_releasing(2));
         assert_eq!(region.at(16 * MIB + 77, 1), region.ptr().as_ptr().wrapping_add(16 * MIB + 77));
         // Locked again, it is memory of its own once more.
         region.lock(2).unwrap();

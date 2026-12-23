@@ -229,10 +229,10 @@ fn read_f32<B: Gpu>(buf: &B::DeviceBuffer, at: u64, n: usize) -> Vec<f32> {
 }
 
 /// The reference with its activations rounded where the device's weight kernels round them: for
-/// quantized matrices, which multiply 8-bit activations; float matrices (BF16) take them as they
-/// are.
-fn like_the_device(reference: Reference<'_>) -> Reference<'_> {
-    if reference.w.layers[0].q.ty().is_quantized() { reference.rounding() } else { reference }
+/// quantized matrices, which multiply f16 activations in the device layout and 8-bit ones in the
+/// file's; a drafter of float matrices (BF16) alone takes them as they are.
+fn like_the_device(reference: Reference<'_>, layout: WeightLayout) -> Reference<'_> {
+    if reference.w.layers[0].q.ty().is_quantized() { reference.rounding(layout) } else { reference }
 }
 
 /// One drafter on the device against the reference: a prompt of 50 rows, a
@@ -267,7 +267,10 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
     // The reference: the kept rows only, its activations rounded as the
     // device's weight kernels round them (the exact one differs from both by
     // that rounding, which grows over the five layers).
-    let reference = like_the_device(Reference::new(c.clone(), w.clone()));
+    let kernels = B::Kernels::load(device).unwrap();
+    let q = &w.layers[0].q;
+    let layout = kernels.layout_for(q.ty(), q.cols() as u32);
+    let reference = like_the_device(Reference::new(c.clone(), w.clone()), layout);
     let mut cells = Cells::default();
     let kept: Vec<f32> = tap_rows[..PROMPT + KEPT].concat();
     let positions: Vec<u32> = (0..(PROMPT + KEPT) as u32).collect();
@@ -276,7 +279,6 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
     let chain = lattice.chain();
 
     // The device: every row, the rejected ones included.
-    let kernels = B::Kernels::load(device).unwrap();
     let stream = B::Stream::new(device).unwrap();
     let mut ledger = Ledger::new("test", device.mem_info().unwrap().0);
     let setup = DrafterSetup {
@@ -342,7 +344,7 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
     // The pass after its first layer and after two: the conv, attention and
     // feed-forward parts on their own, before rounding differences grow.
     for layers in [1, 2] {
-        let mut part = like_the_device(Reference::new(c.clone(), w.clone()));
+        let mut part = like_the_device(Reference::new(c.clone(), w.clone()), layout);
         part.layers = layers;
         let want = part.pass(&cells, 0, position, newest, (&anchor, &mask), &head_of, None);
         drafter.run_layers(layers);
@@ -355,7 +357,21 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
         let norm: f32 = want.iter().map(|v| v * v).sum::<f32>().sqrt();
         println!("{}: after {layers} layers off by {:.5}", path.display(), err / norm);
         if layers == 1 {
-            layer_zero(&c, &w, &cells, position, (&anchor, &mask), &drafter, &kernels);
+            // How far what is attended may be apart. The device layout's weights are f16 with their
+            // scale and minimum rounded to f16 first (`S * code + C`), which the reference does not
+            // do: q, k and v measure 0.0006 to 0.00095 against it and keep their bounds, the
+            // softmax carries that error into the attention, which measures up to 0.0033 (the 35B
+            // drafter). In the file's layout the prompt's rows went into the ring through the
+            // type's tile kernel: where that rounds the activations to f16 and not to int8 as the
+            // reference does, what is attended is as far apart as a layer may be.
+            let ty = q.ty();
+            let alike = !ty.is_quantized() || kernels.has_prefill_path(ty, PrefillPath::Int8);
+            let most = match layout {
+                WeightLayout::Device => (4e-3, 1e-2),
+                WeightLayout::File if alike => (2e-3, 1e-2),
+                WeightLayout::File => (0.03, 0.03),
+            };
+            layer_zero(&c, &w, &cells, position, (&anchor, &mask), &drafter, layout, most);
         }
         // A difference of one unit in a rounded activation where the inputs
         // differ by the order of sums grows through the products of a layer.
@@ -576,7 +592,9 @@ fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
 
 /// The first layer of a pass step by step on the CPU (the reference's own
 /// functions, activations rounded), against the device's buffers after a
-/// pass of one layer: where a difference starts.
+/// pass of one layer: where a difference starts. `most` is how far the attention's output and
+/// the feed-forward part's input, which read the ring, may be apart.
+#[allow(clippy::too_many_arguments)]
 fn layer_zero<B: Gpu>(
     c: &Config,
     w: &Weights<'_>,
@@ -584,14 +602,15 @@ fn layer_zero<B: Gpu>(
     position: u32,
     rows: (&[f32], &[f32]),
     drafter: &Drafter<B>,
-    kernels: &B::Kernels,
+    layout: WeightLayout,
+    most: (f32, f32),
 ) {
     use ares_model::dflash::reference::{conv, product, product_like_device, rms_norm, rope};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
     let lw = &w.layers[0];
     let rounds = w.layers[0].q.ty().is_quantized();
     let mul = |m, x: &[f32]| {
-        if rounds { product_like_device(m, x) } else { product(m, x) }
+        if rounds { product_like_device(m, layout, x) } else { product(m, x) }
     };
     let mut x = rows.0.to_vec();
     for _ in 1..b {
@@ -661,17 +680,11 @@ fn layer_zero<B: Gpu>(
             }
         }
     }
-    // The device layout's weights are f16 with their scale and minimum rounded to f16 first
-    // (`S * code + C`), which the reference does not do: q, k and v measure 0.0006 to 0.00095
-    // against it and keep their bounds above. The softmax carries that error into the
-    // attention, which measures up to 0.0033 (the 35B drafter) against the 0.002 the file's
-    // layout kept: only `o` takes the room.
-    let layout = kernels.layout_for(lw.q.ty(), c.n_embd as u32);
-    report("o", &o, if layout == WeightLayout::Device { 4e-3 } else { 2e-3 });
+    report("o", &o, most.0);
     let attn = mul(&lw.out, &o);
     let a = conv(c, &attn, &dynamic, &base, 1);
     let ffn_in: Vec<f32> = a.iter().zip(&x).map(|(a, x)| a + x).collect();
-    report("ffn_in", &ffn_in, 1e-2);
+    report("ffn_in", &ffn_in, most.1);
     let _ = d;
 }
 
