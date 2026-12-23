@@ -282,3 +282,29 @@ hangs on main after the weighing line and passed in 1.14 s on the branch; the ex
 test passed in 0.67 s and `ares-runtime --test gpu` passed all 13 tests in 14.5 s. The host tests
 for #357 and #260 fail before their fixes: the paused probe test reports the overrun notes, and
 without `adopt` the page depth is 1 instead of 3 and the checkpoint saves 0 rows instead of 4.
+
+## Which checkpoints the prompt cache keeps: made-up histories, 2026-12-23 (#491)
+
+`crates/runtime/tests/cache/histories.rs` on the testing executor (no GPU; pages of 16 cells, a
+checkpoint every 128, contexts of 4096), seeds 0 to 11 999, each played on both ways of reading a
+prompt: main at 991ecc4a against the branch of #491. Rows replayed, over the plays both builds ended;
+the counts do not depend on the load of the machine, but for when a drive has written and read.
+
+| Kind of history | No drive, floor of two places: main | branch | No drive, more room: main | branch | With a drive: main | branch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One conversation, replies sent back whole | 91 201 | 88 954 (-2 %) | 101 838 | 102 888 (+1 %) | 45 150 | 9 168 (-80 %) |
+| One conversation, replies trimmed or changed | 1 135 507 | 419 563 (-63 %) | 624 600 | 388 696 (-38 %) | 78 887 | 56 220 (-29 %) |
+| Another last message | 726 621 | 605 757 (-17 %) | 417 863 | 386 979 (-7 %) | 85 557 | 98 228 (+15 %) |
+| Conversations that take turns | 2 450 883 | 2 451 018 (0 %) | 1 270 989 | 1 088 791 (-14 %) | 86 269 | 103 477 (+20 %) |
+| Conversations side by side | 11 533 145 | 8 684 225 (-25 %) | 5 935 637 | 4 863 644 (-18 %) | 267 881 | 304 148 (+14 %) |
+| One system prompt | 2 739 132 | 2 674 471 (-2 %) | 1 673 358 | 1 461 620 (-13 %) | 118 315 | 158 612 (+34 %) |
+| Cancelled requests | 1 788 444 | 1 749 344 (-2 %) | 1 145 047 | 1 065 593 (-7 %) | 118 976 | 123 980 (+4 %) |
+| All of it | 3 230 497 | 2 763 476 (-14 %) | 1 668 141 | 1 451 517 (-13 %) | 140 806 | 164 031 (+16 %) |
+| Sum | 23 695 430 | 19 436 808 (-18 %) | 12 837 473 | 10 809 728 (-16 %) | 941 841 | 1 017 864 (+8 %) |
+
+- With a drive the branch read 45 906 runs and checkpoints back where main read 77 152 (-41 %), and
+  wrote 340 028 checkpoints where main wrote 373 693 (-9 %).
+- 337 of main's 24 000 plays did not end or ended a reply too soon, all with a drive; none of the
+  branch's.
+- The shares were chosen on seeds below 4000. On 8000 to 11 999 alone the sums are -19 %, -15 % and
+  +11 %.

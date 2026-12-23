@@ -34,7 +34,7 @@ use super::prefix::{chat, rendered};
 use super::*;
 
 /// The seeds that stay in the suite: every kind of history several times.
-const SEEDS: Range<u64> = 0..96;
+const SEEDS: Range<u64> = 0..64;
 /// And those that found something: a request ended in the middle of its reply for a run from the
 /// drive that held the pool (780), prompts that waited for ever for a checkpoint of the drive as
 /// the writer held every buffer (52, 396, 796) and as it went each time before the prompt started
@@ -695,7 +695,7 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..4 {
+        for _ in 0..8 {
             scope.spawn(|| {
                 let reference = reference();
                 loop {

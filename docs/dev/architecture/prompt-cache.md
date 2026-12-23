@@ -447,7 +447,10 @@ system prompt, cancel, and the engine starts anew over its drive. Each history i
 of reading a prompt (wide steps that save inside their rows, steps cut at the checkpoints), and every
 request must end, say what an engine without a cache says, and replay no more than it matched.
 
-A fixed set of seeds is in the suite. More, with a line for each history that says what it replayed,
+A fixed set of seeds is in the suite, among them those that found something. What 12 000 seeds
+replayed against main is in
+[`host-memory.md`](../experiments/host-memory.md#which-checkpoints-the-prompt-cache-keeps-made-up-histories-2026-12-23-491).
+More, with a line for each history that says what it replayed,
 computed and read from the drive, to compare two builds of the cache:
 
 ```sh
