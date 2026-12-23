@@ -26,7 +26,8 @@ kernels of its non-matrix parts are in [vulkan.md, "Tower kernels"](vulkan.md#to
 **Pixels** (`image`), each operation as llama.cpp's `mtmd` does it:
 
 1. The size rule: both sides to the nearest multiple of 32 pixels (ties to the even multiple),
-   then scaled into the limits of 8 and 4096 rows by default.
+   then scaled into the limits of 8 and 4096 rows by default. An image that is still over the
+   limit has its longer side cut to it (llama.cpp keeps the size; the scratch holds the limit).
 2. A bicubic resize in the 22-bit fixed point of Pillow's resampling (`image::resize`, which
    takes Pillow's Lanczos filter of three lobes as well, for Muse Glimmer's projector).
 3. `(value / 255 - mean) / std`.

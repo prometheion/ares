@@ -1046,7 +1046,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 c, device, ledger, &w, opts, mtp_setup, mtp_sizes, mtp_growth, table,
             )?,
         };
-        let dflash = dflash::open(c, weights, placement, opts, index, device, ledger, max_slots)?;
+        let dflash =
+            dflash::open(c, weights, placement, opts, index, device, kernels, ledger, max_slots)?;
         let streams = streams_of(c, &w, dflash.is_some(), device)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
@@ -1200,6 +1201,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// took.
     pub fn layouts(&self) -> &LayoutReport {
         &self.w.layouts
+    }
+
+    /// What the DFlash drafter's load measured for the device layout, on the device that
+    /// holds the drafter.
+    pub fn dflash_layouts(&self) -> Option<crate::dflash::LayoutLoad> {
+        self.dflash.get().map(|d| d.layouts().clone())
     }
 
     /// Whether the fused reads of the stream mixers take one launch or two on this device, per

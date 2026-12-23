@@ -283,6 +283,8 @@ fn dflash_run<B: Gpu>(device: &B::Device) -> Outputs {
         let seq_bytes: Vec<u8> = seqs.iter().flat_map(|s| s.to_bytes()).collect();
         let seqs_b = s.put(&seq_bytes);
         let out_b = s.put(&vec![0u8; (n * block * heads * dim) as usize * 4]);
+        let scratch = B::DflashKernels::attend_scratch_bytes(n, heads, block, window);
+        let scratch_b = s.put(&vec![0u8; scratch as usize]);
         let ring = Ring { ptr: s.at(ring_b), layers, cells, kv };
         unsafe {
             kernels
@@ -294,6 +296,7 @@ fn dflash_run<B: Gpu>(device: &B::Device) -> Outputs {
                     &ring,
                     s.at(out_b),
                     s.at(seqs_b),
+                    s.at(scratch_b),
                     1,
                     window,
                     block,
@@ -330,9 +333,21 @@ fn dflash_run<B: Gpu>(device: &B::Device) -> Outputs {
         let logits_b = s.put(&floats(&logits));
         let cols_b = s.put(&vec![0u8; (rows * k) as usize * 4]);
         let vals_b = s.put(&vec![0u8; (rows * k) as usize * 4]);
+        let scratch = B::DflashKernels::top_scratch_bytes(rows, n_cols, k);
+        let scratch_b = s.put(&vec![0u8; scratch as usize]);
         unsafe {
             kernels
-                .top(&s.stream, s.at(logits_b), n_cols, stride, k, s.at(cols_b), s.at(vals_b), rows)
+                .top(
+                    &s.stream,
+                    s.at(logits_b),
+                    n_cols,
+                    stride,
+                    k,
+                    s.at(cols_b),
+                    s.at(vals_b),
+                    s.at(scratch_b),
+                    rows,
+                )
                 .unwrap();
         }
         out.exact_words.push(("top cols", s.read_words(cols_b, (rows * k) as usize)));

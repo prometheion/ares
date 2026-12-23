@@ -12,7 +12,7 @@ the release's notes.
 
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
 - Qwen4-35B-A3B, dense Qwen4 and Muse Glimmer 1.5 30B text (#188, #263, #271, #431)
-- Every other GPU through Vulkan: dense models, mixtures, K and V in RAM, images (#121, #293, #317, #459)
+- AMD GPUs through Vulkan: dense models, mixtures, K and V in RAM, images; Intel and integrated GPUs are not supported yet (#121, #293, #317, #459)
 - CUDA on Blackwell (12.0), and on Turing (7.5) untested (#156, #295)
 - Experts in VRAM, RAM and on the SSD, placed by value per byte, one pool for several models (#303, #316)
 - K and V in RAM for long contexts on mixtures and dense Qwen4 (#201, #347)
@@ -40,6 +40,7 @@ the release's notes.
 - Conversations past the context cut after a few counts (#463)
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
+- The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 
 ### Bug fixes
 
@@ -49,6 +50,8 @@ the release's notes.
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
 - Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
+- A thin or small image that came out over `--image-max-tokens` is cut to it, not refused (#504)
+- PDFs that take long to read no longer keep every other request and stream waiting (#502)
 - `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
 - Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
@@ -62,3 +65,5 @@ the release's notes.
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - Branches from 0.1.0 on: `main` takes the fixes, `dev/0.2` everything else (#497)
 - CI builds every kernel and shader on a machine that is not the author's (#3)
+- A test resumes Muse Glimmer from the prompt cache past its attention window (#505)
+- Tests no longer depend on the build folder, on each other or on where a reply ends (#503)

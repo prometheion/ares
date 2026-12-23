@@ -24,11 +24,14 @@ use self::reply::{Call, Choice, Head};
 use self::request::{Endpoint, Parsed};
 use crate::bridge::Timings;
 use crate::chat_body::Purpose;
+use crate::documents::may_have_pdf;
 use crate::error::ApiError;
 use crate::generate::{End, Generation, Step, count_prompt, prepare};
 use crate::reasoning::Split;
 use crate::replay;
-use crate::routes::{App, json_response, next_request_id, read_body, sse_response, with_limit};
+use crate::routes::{
+    App, json_response, next_request_id, read_apart, read_body, sse_response, with_limit,
+};
 use crate::sorter::Piece;
 use crate::tools;
 
@@ -121,7 +124,10 @@ pub(crate) async fn chat_input_tokens(State(app): State<App>, request: Request) 
 
 async fn try_chat_input_tokens(app: App, request: Request) -> Result<Response, ApiError> {
     let body = read_body(request, &app.config).await?;
-    let mut parsed = request::parse(Endpoint::Chat, &body, next_request_id())?;
+    let id = next_request_id();
+    let with_pdf = may_have_pdf(&body);
+    let read = move || request::parse(Endpoint::Chat, &body, id);
+    let mut parsed = read_apart(with_pdf, read).await?;
     let (_, lease) = prepare(&app, &mut parsed, None, "chat", Purpose::Count).await?;
     let tokens = count_prompt(&lease, parsed.request).await?;
     Ok(json_response(reply::input_tokens(tokens)))
@@ -146,32 +152,55 @@ async fn try_completion(
         if endpoint == Endpoint::Chat { replay::conversation_of(&request)? } else { None };
     let body = read_body(request, &app.config).await?;
     let id = next_request_id();
-    let mut parsed = request::parse(endpoint, &body, id)?;
-    // What was read from the body is in `parsed`: the body is not kept while the reply runs.
-    drop(body);
-    parsed.take_priority(priority.as_ref())?;
-    let keeping = conversation
-        .filter(|_| parsed.stream)
-        .and_then(|conversation| replay::Keeping::start(&app, &conversation));
-    let Some(keeping) = keeping else {
-        return respond(&app, parsed, endpoint, id).await;
+    // What was read from the body is in the request: the body is not kept while the reply runs.
+    let read = async move {
+        let with_pdf = may_have_pdf(&body);
+        let mut parsed = read_apart(with_pdf, move || request::parse(endpoint, &body, id)).await?;
+        parsed.take_priority(priority.as_ref())?;
+        Ok::<_, ApiError>(parsed)
     };
-    // The request is run by a task of its own, so that it goes on when the
-    // connection of the client ends, in its model's load or its prompt, as
-    // well as in its reply: the page that is reloaded finds its stream.
+    let Some(conversation) = conversation else {
+        return respond(&app, read.await?, endpoint, id).await;
+    };
+    // The request is read and run by a task of its own, so that it goes on when
+    // the connection of the client ends, while its body is read, in its model's
+    // load or its prompt, as well as in its reply. The page that is reloaded
+    // finds its stream once the body is read, when the session begins. A
+    // request that is not kept (it is not streamed, or there is no session for
+    // it) comes back and ends with its client.
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let kept = app.clone();
     tokio::spawn(async move {
-        let outcome = match respond(&app, parsed, endpoint, id).await {
-            Ok(response) => Ok(keeping.keep(response)),
-            Err(error) => {
-                keeping.abandon();
-                Err(error)
+        let outcome = async {
+            let parsed = read.await?;
+            let keeping =
+                parsed.stream.then(|| replay::Keeping::start(&kept, &conversation)).flatten();
+            let Some(keeping) = keeping else { return Ok(Ran::NotKept(Box::new(parsed))) };
+            match respond(&kept, parsed, endpoint, id).await {
+                Ok(response) => Ok(Ran::Kept(keeping.keep(response))),
+                Err(error) => {
+                    keeping.abandon();
+                    Err(error)
+                }
             }
         };
         // The client may be gone.
-        let _ = sender.send(outcome);
+        let _ = sender.send(outcome.await);
     });
-    receiver.await.unwrap_or_else(|_| Err(ApiError::internal("the request was lost")))
+    match receiver.await {
+        Ok(Ok(Ran::Kept(response))) => Ok(response),
+        Ok(Ok(Ran::NotKept(parsed))) => respond(&app, *parsed, endpoint, id).await,
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ApiError::internal("the request was lost")),
+    }
+}
+
+/// What the task of a request that names its conversation did ([`try_completion`]).
+enum Ran {
+    /// Its stream is kept in a session, which this response reads.
+    Kept(Response),
+    /// It read the request, which is not one to keep.
+    NotKept(Box<Parsed>),
 }
 
 async fn respond(

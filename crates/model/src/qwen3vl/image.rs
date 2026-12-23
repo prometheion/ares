@@ -33,9 +33,13 @@ impl Default for Limits {
 /// one (a tie goes to the even multiple) and at least one. A result with more
 /// pixels than `max_rows` rows cover is replaced by the image scaled down by
 /// the square root of the excess, each side rounded down; one with fewer than
-/// `min_rows` rows by the image scaled up, each side rounded up. The aspect
-/// ratio is kept only as far as the rounding allows. An image becomes
-/// `(width / align) * (height / align)` rows.
+/// `min_rows` rows by the image scaled up, each side rounded up. Where that is
+/// still more than `max_rows` rows (a thin strip, whose short side is held at one
+/// multiple, or a small image enlarged under a small limit), the longer side is
+/// cut to the limit: llama.cpp keeps the size, and the tower's scratch holds
+/// `max_rows` rows. The aspect ratio is kept only as far as the rounding allows.
+/// An image becomes `(width / align) * (height / align)` rows, never more than
+/// `max_rows`.
 pub fn target_size(
     config: &Config,
     limits: Limits,
@@ -68,6 +72,11 @@ pub fn target_size(
         let beta = (min_pixels as f32 / (h as f32 * w as f32)).sqrt();
         h_bar = ceil(h as f32 * beta);
         w_bar = ceil(w as f32 * beta);
+    }
+    if h_bar * w_bar > max_pixels {
+        let short = h_bar.min(w_bar);
+        let long = (max_pixels / short / i64::from(f)).max(1) * i64::from(f);
+        (h_bar, w_bar) = if h_bar >= w_bar { (long, short) } else { (short, long) };
     }
     Ok((w_bar as usize, h_bar as usize))
 }
