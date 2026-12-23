@@ -17,8 +17,10 @@
 //! ARES_TEST_HISTORIES=0..4000 cargo test -p ares-runtime --test cache histories -- --nocapture
 //! ```
 //!
-//! prints a line for each history (`H`) and how it was played. One seed alone also prints its
-//! script and what each request came to.
+//! prints a line for each history (`H`): its case, whether it was read in wide steps, its
+//! requests, the rows it replayed and computed, the runs that came back from the drive, the
+//! checkpoints written to it, and the milliseconds it took. One seed alone also prints its script
+//! and what each request came to.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -482,8 +484,18 @@ struct Cost {
     requests: u64,
     replayed: u64,
     computed: u64,
-    /// Runs that came back from the drive.
+    /// Runs that came back from the drive, and checkpoints written to it while an engine ran.
     imports: u64,
+    written: u64,
+}
+
+impl Cost {
+    /// Counts what the level on SSD of an engine has done, once nothing is left to write.
+    fn drive(&mut self, e: &Rig) {
+        let s = e.written();
+        self.imports += s.counters.ssd.imports;
+        self.written += s.counters.ssd.states_written;
+    }
 }
 
 fn engine_of(
@@ -624,7 +636,7 @@ fn play(case: &Case, script: &Script, inside: bool, says: bool) -> Cost {
             }
             What::Allow(bytes) => ram.want_experts(wanted(*bytes), 0),
             What::Restart => {
-                cost.imports += e.snapshot().counters.ssd.imports;
+                cost.drive(&e);
                 e.consistent();
                 drop(e);
                 e = engine_of(case, inside, &ram, &stage, &slow, &dir.0);
@@ -633,9 +645,9 @@ fn play(case: &Case, script: &Script, inside: bool, says: bool) -> Cost {
     }
     stage.goes_on();
     end(&e, &mut running, &mut cost, says);
-    cost.imports += e.snapshot().counters.ssd.imports;
-    // What the engine writes as it ends need not take long.
+    // What is still to be written need not take long.
     slow.store(false, Ordering::SeqCst);
+    cost.drive(&e);
     e.consistent();
     cost
 }
@@ -711,7 +723,7 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
                         }));
                         match played {
                             Ok((c, took)) if by_hand => println!(
-                                "H {seed} {:?} {} {:?} {:?} {} {} {inside} {} {} {} {} {}",
+                                "H {seed} {:?} {} {:?} {:?} {} {} {inside} {} {} {} {} {} {}",
                                 case.kind,
                                 case.slots,
                                 case.room,
@@ -722,6 +734,7 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
                                 c.replayed,
                                 c.computed,
                                 c.imports,
+                                c.written,
                                 took.as_millis()
                             ),
                             Ok(_) => {}

@@ -86,7 +86,7 @@ impl Conductor {
             _ => 2,
         });
         for (slot, position, owner, incoming) in due {
-            let (place, dropped) = cache.reserve(incoming, owner);
+            let (place, dropped) = cache.reserve(incoming, owner, position);
             self.stats.counters.checkpoints_dropped += u64::from(dropped);
             if let Some(place) = place {
                 self.inner.push(crate::InnerSave { slot, place, position: position as u32 });

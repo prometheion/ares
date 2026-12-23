@@ -2,13 +2,19 @@
 
 use ares_state::Priority;
 
+use super::anchors::{For, Newcomer};
 use super::*;
 
 impl Cache {
-    /// [`Cache::save_as`] of a root or of a plain checkpoint.
+    /// [`Cache::save_as`] of a root or of a reply's checkpoint.
     fn save(&mut self, slot: u32, hash: ChainHash, owner: Owner, root: bool) -> Saved {
-        let incoming = if root { Incoming::Root } else { Incoming::Plain };
+        let incoming = if root { Incoming::Root } else { Incoming::Reply };
         self.save_as(slot, hash, owner, root, incoming)
+    }
+
+    /// The checkpoint that goes first goes, as for memory that is taken from the cache.
+    fn give_up_checkpoint(&mut self) -> bool {
+        self.give_up_first(For::Floor)
     }
 }
 
@@ -32,11 +38,16 @@ fn cache(places: u64) -> Cache {
 
 /// Three pages of one sequence in the index, which has let go of them.
 fn three_pages(cache: &mut Cache, pool: &mut PagePool) -> Vec<ChainHash> {
-    let tokens: Vec<u64> = (0..12).collect();
+    pages(cache, pool, 3)
+}
+
+fn pages(cache: &mut Cache, pool: &mut PagePool, pages: u32) -> Vec<ChainHash> {
+    let cells = u64::from(pages * PER_PAGE);
+    let tokens: Vec<u64> = (0..cells).collect();
     let mut chain = cache.chain(&tokens);
     let mut seq = Sequence::new();
-    seq.append(pool, 12).unwrap();
-    cache.index.publish(pool, &mut seq, &mut chain, &tokens, 12, Priority::NORMAL);
+    seq.append(pool, cells).unwrap();
+    cache.index.publish(pool, &mut seq, &mut chain, &tokens, cells, Priority::NORMAL);
     seq.release(pool);
     chain.hashes().to_vec()
 }
@@ -112,22 +123,28 @@ fn a_root_keeps_its_place_while_the_other_checkpoints_take_turns() {
 
 #[test]
 fn with_one_place_an_end_state_does_not_push_out_its_own_anchor() {
-    let mut pool = PagePool::new(8, PER_PAGE);
+    let mut pool = PagePool::new(16, PER_PAGE);
     let mut cache = cache(1);
-    let hashes = three_pages(&mut cache, &mut pool);
-    assert!(cache.save(0, hashes[1], Owner(1), false).taken);
-    assert!(!cache.save_end(0, hashes[2], Owner(1)).taken);
-    assert!(cache.index.checkpoint(hashes[1]).is_some());
-    // Another request's end state takes the place as before.
-    let other = cache.save_end(1, hashes[2], Owner(2));
+    let hashes = pages(&mut cache, &mut pool, 5);
+    cache.turn_starts(Owner(1), 16, &[]);
+    assert!(cache.save_as(0, hashes[3], Owner(1), false, Incoming::Anchor).taken);
+    cache.turn_ended(Owner(1), true);
+    // It spares 4 rows, the anchor all 16.
+    assert!(!cache.save_end(0, hashes[4], Owner(1)).taken);
+    assert!(cache.index.checkpoint(hashes[3]).is_some());
+    // The end state of the next request, which has no anchor, takes the place.
+    let other = cache.save_end(1, hashes[4], Owner(2));
     assert_eq!((other.taken, other.dropped), (true, 1));
-    // With room for two the ranking decides as for any checkpoint.
+    // With room for two one before the anchor goes, and the anchor stays.
     let mut roomy = super::tests::cache(2);
-    let hashes = three_pages(&mut roomy, &mut pool);
-    assert!(roomy.save(0, hashes[0], Owner(1), false).taken);
+    let hashes = pages(&mut roomy, &mut pool, 5);
+    roomy.turn_starts(Owner(1), 16, &[]);
     assert!(roomy.save(0, hashes[1], Owner(1), false).taken);
-    let end = roomy.save_end(0, hashes[2], Owner(1));
+    assert!(roomy.save_as(0, hashes[3], Owner(1), false, Incoming::Anchor).taken);
+    roomy.turn_ended(Owner(1), true);
+    let end = roomy.save_end(0, hashes[4], Owner(1));
     assert_eq!((end.taken, end.dropped), (true, 1));
+    assert!(roomy.index.checkpoint(hashes[3]).is_some());
 }
 
 #[test]
@@ -139,23 +156,22 @@ fn with_one_place_and_a_drive_an_end_state_takes_the_place_from_an_anchor_writte
     // (review 1 of #90).
     let mut f = Following::with("end-anchor", true, STATE);
     let mut devices = Devices::default();
-    let hashes = f.hashes.clone();
+    let hashes = f.ended(0, 5);
+    f.cache.turn_starts(Owner(1), 16, &[]);
     assert_eq!(f.cache.policy_now().capacity(), 1);
-    assert!(f.cache.save(0, hashes[1], Owner(1), false).taken);
-    // Before the anchor's copy has run there is nothing to write: it stays.
-    f.pumped(&mut devices);
-    assert!(!f.cache.save_end(0, hashes[2], Owner(1)).taken);
+    assert!(f.cache.save_as(0, hashes[3], Owner(1), false, Incoming::Anchor).taken);
     let (copies, _) = written(&mut f.cache);
     assert_eq!(copies.len(), 1);
     // Copied: it goes to the drive ahead and stays in its place.
     let asked = f.pumped(&mut devices);
     assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "{asked:?}");
     assert_eq!(f.written().states_written, 1);
-    assert!(f.cache.index.checkpoint(hashes[1]).is_some());
+    assert!(f.cache.index.checkpoint(hashes[3]).is_some());
     // Then the end state takes the place, and nothing more is written.
-    let end = f.cache.save_end(0, hashes[2], Owner(1));
+    f.cache.turn_ended(Owner(1), true);
+    let end = f.cache.save_end(0, hashes[4], Owner(1));
     assert_eq!((end.taken, end.dropped), (true, 1));
-    assert_eq!(f.cache.index.checkpoint(hashes[1]), None);
+    assert_eq!(f.cache.index.checkpoint(hashes[3]), None);
     assert!(f.cache.states_out.is_empty());
 }
 
@@ -164,19 +180,22 @@ fn with_one_place_besides_the_roots_an_end_state_does_not_push_out_its_own_ancho
     // The agent suite: the roots of the system prompt keep their places,
     // and the one left over held the end state of a prompt instead of its
     // anchor, so the same prompt asked again replayed from the roots.
-    let mut pool = PagePool::new(8, PER_PAGE);
+    let mut pool = PagePool::new(16, PER_PAGE);
     let mut cache = cache(2);
-    let hashes = three_pages(&mut cache, &mut pool);
-    assert!(cache.save(0, hashes[0], Owner(1), true).taken);
-    assert!(cache.save(0, hashes[1], Owner(1), false).taken);
-    assert!(!cache.save_end(0, hashes[2], Owner(1)).taken);
-    assert!(cache.index.is_root(hashes[0]));
-    assert!(cache.index.checkpoint(hashes[1]).is_some());
-    // Another request's end state takes the place as before; the root stays.
-    let other = cache.save_end(1, hashes[2], Owner(2));
+    let hashes = pages(&mut cache, &mut pool, 11);
+    cache.turn_starts(Owner(1), 40, &[]);
+    assert!(cache.save(0, hashes[4], Owner(1), true).taken);
+    assert!(cache.save_as(0, hashes[9], Owner(1), false, Incoming::Anchor).taken);
+    cache.turn_ended(Owner(1), true);
+    assert!(!cache.save_end(0, hashes[10], Owner(1)).taken);
+    assert!(cache.index.is_root(hashes[4]));
+    assert!(cache.index.checkpoint(hashes[9]).is_some());
+    // The end state of the next request takes the place; the root stays.
+    cache.turn_starts(Owner(2), 44, &[]);
+    let other = cache.save_end(1, hashes[10], Owner(2));
     assert_eq!((other.taken, other.dropped), (true, 1));
-    assert!(cache.index.checkpoint(hashes[0]).is_some());
-    assert_eq!(cache.index.checkpoint(hashes[1]), None);
+    assert!(cache.index.checkpoint(hashes[4]).is_some());
+    assert_eq!(cache.index.checkpoint(hashes[9]), None);
 }
 
 #[test]
@@ -233,7 +252,7 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     cache.restore(0, CheckpointId(0), Owner(1));
     assert_eq!(
-        cache.reserve(Incoming::Anchor, Owner(1)),
+        cache.reserve(Incoming::Anchor, Owner(1), 0),
         (None, 1),
         "the only place is still read"
     );
@@ -249,7 +268,7 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     // When the restore is cancelled instead, its save has nothing to save.
     assert!(cache.save(1, hashes[1], Owner(2), false).taken);
     cache.restore(3, CheckpointId(0), Owner(1));
-    assert_eq!(cache.reserve(Incoming::Anchor, Owner(1)), (None, 1));
+    assert_eq!(cache.reserve(Incoming::Anchor, Owner(1), 0), (None, 1));
     assert!(cache.cancel_restore(3));
     let (copies, _) = written(&mut cache);
     assert!(copies.is_empty(), "{copies:?}");
@@ -270,7 +289,7 @@ fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
     let place = id.0 as u32;
     f.cache.restore(0, id, Owner(1));
     assert_eq!(
-        f.cache.reserve(Incoming::Anchor, Owner(1)),
+        f.cache.reserve(Incoming::Anchor, Owner(1), 0),
         (Some(place), 1),
         "the place the restore reads"
     );
@@ -672,8 +691,8 @@ fn an_end_state_the_index_gives_up_is_not_written() {
     // The index gives both up: the anchor goes to the drive, where a turn
     // asked again finds it; the end state, which the next turn passes or
     // parts before, does not.
-    assert!(f.cache.give_up_index_checkpoint(false));
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
+    assert!(f.cache.give_up_checkpoint());
     f.cache.settle_leaving(&mut f.pool, &mut devices);
     assert_eq!(f.written().states_written, 1);
     let ssd = f.cache.ssd.as_ref().unwrap();
@@ -750,7 +769,7 @@ fn a_short_text_s_checkpoint_is_written_once_a_prompt_long_enough_shares_it() {
     written(&mut f.cache);
     let asked = f.pumped(&mut devices);
     assert!(of(&asked, TransferKind::StateOut).is_empty(), "{asked:?}");
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     let asked = f.pumped(&mut devices);
     assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "into a buffer: {asked:?}");
     let counters = f.written();
@@ -776,7 +795,7 @@ fn while_a_prompt_waits_the_writer_holds_checkpoints_back() {
     assert!(f.cache.save(0, f.hashes[2], Owner(1), false).taken);
     written(&mut f.cache);
     f.cache.hold_writes(true);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     let asked = f.pumped(&mut devices);
     assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "copied out of its place at once");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -794,13 +813,13 @@ fn while_a_prompt_waits_the_writer_holds_checkpoints_back() {
         let hash = f.text(slot + 1)[2];
         assert!(f.cache.save(slot, hash, Owner(2 + u64::from(slot)), false).taken);
         written(&mut f.cache);
-        assert!(f.cache.give_up_index_checkpoint(false));
+        assert!(f.cache.give_up_checkpoint());
         f.pumped(&mut devices);
     }
     let last = f.text(3)[2];
     assert!(f.cache.save(0, last, Owner(5), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     f.pumped(&mut devices);
     // Two went for want of buffers. The other two went with them when the last found no buffer
     // (`Cache::state_room` ends the hold); where the writer had given one back, they wait on.
@@ -826,7 +845,7 @@ fn a_checkpoint_comes_back_from_the_buffer_it_was_written_from() {
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     f.pumped(&mut devices);
     assert_eq!(f.written().states_written, 1);
     let tokens: Vec<u64> = (0..13).collect();
@@ -849,13 +868,13 @@ fn a_checkpoint_comes_back_from_the_buffer_it_was_written_from() {
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     f.pumped(&mut devices);
     f.written();
     let other = f.text(1)[2];
     assert!(f.cache.save(0, other, Owner(2), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     f.pumped(&mut devices);
     assert_eq!(f.written().states_written, 2);
     let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
@@ -883,7 +902,7 @@ fn a_checkpoint_that_leaves_as_the_hold_ends_is_written_after_those_held_back() 
     assert!(f.cache.save(0, first, Owner(1), false).taken);
     written(&mut f.cache);
     f.cache.hold_writes(true);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     f.pumped(&mut devices);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while f.cache.ssd_counters().states_held == 0 {
@@ -893,7 +912,7 @@ fn a_checkpoint_that_leaves_as_the_hold_ends_is_written_after_those_held_back() 
     let hashes = f.text(1);
     assert!(f.cache.save(0, hashes[2], Owner(2), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     // The hold ends, and the second goes to the writer at once.
     f.cache.hold_writes(false);
     f.pumped(&mut devices);
@@ -1444,8 +1463,11 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
     let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
-    let place =
-        f.cache.reserve(Incoming::Plain, Owner(1)).0.expect("a place for a save inside the step");
+    let place = f
+        .cache
+        .reserve(Incoming::Plain, Owner(1), 0)
+        .0
+        .expect("a place for a save inside the step");
     let mut inner = vec![crate::InnerSave { slot: 1, place, position: 5 }];
     assert_eq!(f.cache.pending_locks(), 2 * STATE);
     assert_eq!(f.cache.fit_saves(&mut inner), 0, "room enough");
@@ -1773,7 +1795,7 @@ fn a_prompt_waits_for_a_checkpoint_on_its_way_to_the_drive() {
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     assert_eq!(f.cache.states_out.len(), 1);
     let tokens: Vec<u64> = (0..13).collect();
     let chain = f.cache.chain(&tokens);
@@ -1791,7 +1813,7 @@ fn a_checkpoint_that_came_back_alone_and_went_again_is_not_asked_for_by_the_next
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
     written(&mut f.cache);
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     f.pumped(&mut devices);
     assert_eq!(f.written().states_written, 1);
 
@@ -1808,12 +1830,13 @@ fn a_checkpoint_that_came_back_alone_and_went_again_is_not_asked_for_by_the_next
     }
     assert!(f.cache.index.checkpoint(hashes[2]).is_some(), "it hangs on its page");
     // It is the waiting prompt's until that has looked (#491).
-    assert!(!f.cache.give_up_index_checkpoint(false));
+    let other = Newcomer { what: Incoming::Reply, by: Owner(9), at: 1 << 20 };
+    assert!(!f.cache.give_up_first(For::New(other)));
     f.cache.all_looked();
     // The index gives it up again before the prompt looks: the prompt goes on
     // with what the cache has, and the drive does not read it again and
     // again (the #104 kind of loop). A later look asks the drive again.
-    assert!(f.cache.give_up_index_checkpoint(false));
+    assert!(f.cache.give_up_checkpoint());
     let again = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
     assert!(again.found.computing.is_none(), "asked for again at once");
     assert_eq!(f.cache.ssd_counters().imports, 1);

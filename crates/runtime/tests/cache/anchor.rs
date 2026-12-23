@@ -93,7 +93,11 @@ fn the_same_text_with_another_question_resumes_near_its_end_at_every_length() {
             let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
             assert!(cached + PAGE > len as u32, "inside {inside}, {len} tokens: {cached} found");
             let anchor = (len as u32 + 11) / PAGE * PAGE;
-            let most = if inside && anchor <= len as u32 { PAGE } else { 2 * SPACING + PAGE };
+            // The state at the end takes the place of the one before the last rows where that
+            // spares less than 16 times what it spares itself: a text of a few spacings.
+            let end = 16 * (len as u32 + 22 - anchor);
+            let most =
+                if inside && anchor <= len as u32 { PAGE } else { (2 * SPACING + PAGE).max(end) };
             assert!(replayed <= most, "inside {inside}, {len} tokens: {replayed} replayed");
             assert_eq!(got.run.text, fresh_run(long(inside), &other, 10).text, "{len} tokens");
             e.consistent();
@@ -127,7 +131,8 @@ fn every_turn_after_a_reply_sent_back_otherwise_resumes_at_the_last_prompt_s_end
                 let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
                 let case = format!("inside {inside}, replies of {reply}, turn {turn}");
                 assert!(cached + PAGE >= before, "{case}: {cached} of {before} found");
-                assert!(replayed <= PAGE, "{case}: {replayed} replayed");
+                // A long reply's checkpoints outlast an anchor that spares half as much.
+                assert!(replayed <= PAGE.max(2 * reply), "{case}: {replayed} replayed");
                 assert_eq!(got.run.text, fresh_run(long(inside), &text, reply).text, "{case}");
             }
             e.consistent();
@@ -196,7 +201,7 @@ fn a_replay_of_a_whole_prompt_takes_the_steps_of_reading_it_and_says_why() {
     let steps = |e: &Rig| e.snapshot().counters.steps;
     e.ask(&text, 1);
     let anew = steps(&e);
-    for i in 0..2 {
+    for i in 0..8 {
         e.ask(&text_of(70 + i, 700), 10);
     }
     let before = steps(&e);
@@ -407,7 +412,7 @@ fn a_long_reply_that_comes_back_whole_is_not_replayed_and_the_anchor_stays() {
                 assert!(got.report.replayed_rows <= REPLY, "{case}: {:?}", got.report);
                 if turn == 3 {
                     let again = e.ask(&text, 1).report;
-                    assert!(again.replayed_rows <= PAGE, "{case}, again: {again:?}");
+                    assert!(again.replayed_rows <= REPLY + PAGE, "{case}, again: {again:?}");
                     assert!(again.cached_tokens + PAGE >= again.prompt_tokens, "{case}: {again:?}");
                 }
                 text = format!("{text}{}{}", got.run.text, text_of(80 + turn, 40));

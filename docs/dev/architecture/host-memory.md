@@ -49,7 +49,7 @@ profile uses `panic = "abort"`, so a release build ends the process with that me
 - It stops at its floor. The floor keeps no far pages (#200): a conversation whose far pages
   went reads its history again, or from the drive with `--cache`. What that costs is in
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
-- Of its checkpoints, the one used last goes last (`give_up_index_checkpoint`).
+- Of its checkpoints, the one used last goes last (`Cache::next_to_go`).
 
 **The conversation kept above the tier** (#246, the owner, 2026-12-09; chosen by #332). The far
 K and V of one conversation outrank the tier of experts: its next turn finds its history in the
