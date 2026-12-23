@@ -344,8 +344,15 @@ fn a_request_that_waits_keeps_the_checkpoint_it_is_to_resume_from() {
             .map(|other| start(&e.rt, other).unwrap())
             .collect();
         others.iter().for_each(|other| drop(other.wait_for_text(1)));
+        // Both are in line before the first of them starts.
+        gate.1.store(0, Ordering::SeqCst);
+        gate.0.store(1, Ordering::SeqCst);
+        while gate.1.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
         let asks: Vec<Handle> =
             texts.iter().map(|text| start(&e.rt, request(text, Some(20))).unwrap()).collect();
+        gate.0.store(0, Ordering::SeqCst);
         let ids: Vec<_> = asks.iter().map(|ask| ask.id).collect();
         asks.into_iter().for_each(|ask| drop(ask.finish()));
         let s = snapshot(&e.rt);
