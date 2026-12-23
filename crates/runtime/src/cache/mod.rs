@@ -88,6 +88,7 @@ pub const FLOOR_PLACES: u32 = 2;
 mod moves;
 mod places;
 mod ram;
+mod spared;
 mod ssd;
 
 pub use ram::RamCounters;
@@ -181,12 +182,11 @@ struct StateOut {
     /// Its text is not worth writing yet: it waits in a spare buffer,
     /// unwritten, for a prompt that makes it so ([`Cache::index_state_out`]).
     park: bool,
-    /// Later requests have left it behind: a conversation that goes on resumes
-    /// from a deeper one. It is no root and no text branches there. It is
-    /// written while the drive keeps up, and the first to be spared when it
-    /// does not ([`Cache::state_room`]).
-    followed: bool,
 }
+
+/// The name, parent and number of a checkpoint that was due on the drive and that a prompt
+/// took back from the writer: its buffer goes to the writer again ([`Cache::let_go`]).
+type Unwritten = (ChainHash, ChainHash, u32);
 
 /// What one transfer of a batch is for.
 enum Note {
@@ -223,6 +223,8 @@ enum Note {
     /// of the index, into the transfer's place.
     StateAlone {
         job: u64,
+        /// It was taken back from the writer: it goes there again.
+        unwritten: Option<Unwritten>,
     },
 }
 
@@ -409,6 +411,10 @@ pub(crate) struct Cache {
     /// ([`Cache::save_end`]): not written when the index gives them up.
     ends: HashSet<ChainHash>,
     cursors: HashMap<Owner, usize>,
+    /// Who took each checkpoint, and what goes on from what, for what a drive
+    /// that does not keep up is spared ([`spared`]).
+    taken_by: spared::TakenBy,
+    follows: spared::Follows,
     /// The next owner of a run brought back from RAM.
     next_import: u64,
     /// The engine ends: what is due on the drive waits for the writer as
@@ -532,6 +538,8 @@ impl Cache {
             worth: HashSet::new(),
             ends: HashSet::new(),
             cursors: HashMap::new(),
+            taken_by: spared::TakenBy::default(),
+            follows: spared::Follows::default(),
             next_import: 0,
             draining: false,
             page_floor: 0,

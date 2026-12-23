@@ -139,7 +139,7 @@ impl Cache {
 
     /// [`Cache::give_up_free`] for the place of a new checkpoint, or else a
     /// checkpoint in RAM that waits for the drive though its conversation
-    /// resumes from a deeper one ([`RamLevel::least_checkpoint`]): the state a
+    /// resumes from a deeper one ([`Cache::least_in_ram`]): the state a
     /// running conversation goes on from outranks it. While the drive is behind
     /// such ones stay in their places, and a new checkpoint that found none was
     /// not taken: the next turn replayed 7562 rows, 62 s on the 27B (#482).
@@ -147,10 +147,18 @@ impl Cache {
         if self.give_up_free(dropped) {
             return true;
         }
-        let least = self.ssd.is_some().then(|| self.in_ram.as_ref()?.least_checkpoint()).flatten();
-        let went = least.map_or(0, |hash| self.ram_give_up(Item::Checkpoint, hash));
+        let went = self.least_in_ram().map_or(0, |hash| self.ram_give_up(Item::Checkpoint, hash));
         *dropped += went;
         went > 0
+    }
+
+    /// With a level on SSD, the checkpoint in RAM that costs least: the one used
+    /// longest ago of those that go without a write, or else of those a drive
+    /// that does not keep up is spared ([`Cache::spared`]).
+    fn least_in_ram(&mut self) -> Option<ChainHash> {
+        self.ssd.as_ref()?;
+        let held = self.in_ram.as_ref()?.checkpoints_in_order();
+        held.into_iter().find(|(free, hash)| *free || self.spared(*hash)).map(|(_, hash)| hash)
     }
 
     /// The least a place that is free or never used adds to what the cache
@@ -316,12 +324,10 @@ impl Cache {
 
     /// Gives up the checkpoint that goes first of those that hang on pages
     /// in RAM; with a level on SSD the end of a conversation that the drive
-    /// lacks goes after those it has and those that a deeper one follows.
-    /// `false` when there is none.
+    /// lacks goes last ([`Cache::least_in_ram`]). `false` when there is none.
     pub(super) fn give_up_ram_checkpoint(&mut self) -> bool {
-        let Some(ram) = &self.in_ram else { return false };
-        let least = self.ssd.is_some().then(|| ram.least_checkpoint()).flatten();
-        let Some(hash) = least.or_else(|| ram.first_checkpoint()) else { return false };
+        let first = |cache: &Self| cache.in_ram.as_ref().and_then(RamLevel::first_checkpoint);
+        let Some(hash) = self.least_in_ram().or_else(|| first(self)) else { return false };
         self.ram_give_up(Item::Checkpoint, hash) > 0
     }
 
@@ -367,7 +373,7 @@ impl Cache {
         if left_behind && !first.aged {
             return false;
         }
-        let out = self.index_state_out(first.checkpoint.0 as u32, first.hash, first.aged);
+        let out = self.index_state_out(first.checkpoint.0 as u32, first.hash);
         let Ok(Some(id)) = self.index.set_checkpoint(first.hash, None) else { return false };
         self.give_up(id.0 as u32, out);
         true
@@ -415,8 +421,7 @@ impl Cache {
     ) -> Option<StateOut> {
         let ssd = self.ssd.as_ref()?;
         let due = !ssd.has_or_queued(Kind::State, hash);
-        let (keep, park, followed) = (false, false, false);
-        due.then_some(StateOut { place, hash, parent, depth, keep, park, followed })
+        due.then_some(StateOut { place, hash, parent, depth, keep: false, park: false })
     }
 
     /// The checkpoint in `place`, at the end of page or tail `hash`, is
@@ -468,14 +473,7 @@ impl Cache {
     /// phases of 50 to 70 s in which it read the experts at a fifth to two
     /// fifths of its rate, and cold prompts late in a session took 30 to 42 s
     /// against main's 22.
-    ///
-    /// `followed`: later requests have left it behind ([`StateOut::followed`]).
-    pub(super) fn index_state_out(
-        &mut self,
-        place: u32,
-        hash: ChainHash,
-        followed: bool,
-    ) -> Option<StateOut> {
+    pub(super) fn index_state_out(&mut self, place: u32, hash: ChainHash) -> Option<StateOut> {
         if self.ends.remove(&hash) {
             return None;
         }
@@ -485,27 +483,26 @@ impl Cache {
         };
         let mut out = self.unless_stored(place, hash, parent, depth)?;
         out.park = !self.text_worth(hash, parent, depth);
-        out.followed = followed;
         Some(out)
     }
 
     /// The checkpoint that waits in a buffer unwritten ([`ssd::Ssd::park`]) goes
     /// to the drive once its text is worth writing: a prompt long enough
-    /// shares it ([`Cache::probe`]).
+    /// shares it ([`Cache::probe`]). One that was taken back from the writer and
+    /// that no prompt took goes there again.
     pub(super) fn write_parked(&mut self) {
-        let Some((hash, parent, depth)) = self.ssd.as_ref().and_then(|ssd| ssd.parked()) else {
-            return;
-        };
-        if !self.text_worth(hash, parent, depth) {
+        let Some(parked) = self.ssd.as_ref().and_then(|ssd| ssd.parked()) else { return };
+        let (hash, parent, depth) = (parked.hash, parked.parent, parked.depth);
+        if !parked.due && !self.text_worth(hash, parent, depth) {
             return;
         }
         let ssd = self.ssd.as_mut().expect("checked above");
-        let Some(parts) = ssd.take_parked() else { return };
+        let Some(parked) = ssd.parked.take() else { return };
         if ssd.has_or_queued(Kind::State, hash) {
-            ssd.free_states.push(parts);
+            ssd.free_states.push(parked.parts);
             return;
         }
-        ssd.write(Kind::State, hash, parent, depth, parts, false);
+        ssd.write(Kind::State, hash, parent, depth, parked.parts);
     }
 
     pub(super) fn state_out_of(
@@ -515,9 +512,7 @@ impl Cache {
         parent: ChainHash,
         depth: u32,
     ) -> Option<StateOut> {
-        let due = held.worth && !held.stored;
-        let out = due.then(|| self.unless_stored(held.place, hash, parent, depth))??;
-        Some(StateOut { followed: held.followed, ..out })
+        (held.worth && !held.stored).then(|| self.unless_stored(held.place, hash, parent, depth))?
     }
 
     /// The checkpoint in `place` is given up: `out` says it goes to the
@@ -560,8 +555,8 @@ impl Cache {
     /// place on the same page.
     pub(crate) fn release(&mut self, id: CheckpointId) {
         let place = id.0 as u32;
-        let hash = self.placed.get(&place).copied();
-        let out = hash.and_then(|hash| self.index_state_out(place, hash, true));
+        let out =
+            self.placed.get(&place).copied().and_then(|hash| self.index_state_out(place, hash));
         self.give_up(place, out);
     }
 
@@ -617,6 +612,7 @@ impl Cache {
         root: bool,
     ) -> Saved {
         self.newest_by(owner);
+        self.taken(hash, owner, root);
         self.reserved.retain(|p| *p != place);
         if self.index.checkpoint(hash).is_some() {
             if root {
@@ -651,6 +647,7 @@ impl Cache {
         if !self.recurrent || self.capacity == 0 {
             return Saved::default();
         }
+        self.taken(hash, owner, root);
         if self.index.checkpoint(hash).is_some() {
             // A root of this prompt that another text keeps as a plain one.
             if root {
@@ -739,6 +736,7 @@ impl Cache {
     /// replayed every row from the root (review 1 of #90: 6272 rows, 26 to
     /// 35 s to the first token against main's 7 to 12).
     pub(crate) fn save_end(&mut self, slot: u32, hash: ChainHash, owner: Owner) -> Saved {
+        self.own_anchor(owner);
         if let Some(only) = self.anchor()
             && only.by == Some(owner)
             && !only.aged
@@ -748,6 +746,7 @@ impl Cache {
         }
         let saved = self.save(slot, hash, owner, false);
         if saved.taken {
+            self.taken_at_end(hash);
             let index = &self.index;
             self.ends.retain(|end| index.checkpoint(*end).is_some());
             self.ends.insert(hash);
@@ -799,8 +798,7 @@ impl Cache {
         if !self.text_worth(only.hash, parent, depth) {
             return;
         }
-        let (hash, keep, park, followed) = (only.hash, true, false, false);
-        let out = StateOut { place, hash, parent, depth, keep, park, followed };
+        let out = StateOut { place, hash: only.hash, parent, depth, keep: true, park: false };
         self.ssd.as_mut().expect("checked above").queue(Kind::State, only.hash);
         self.states_out.push(out);
     }
@@ -826,8 +824,9 @@ impl Cache {
     /// ([`super::FLOOR_PLACES`]).
     pub(crate) fn restore(&mut self, slot: u32, id: CheckpointId, owner: Owner) {
         let place = id.0 as u32;
-        if let Some(hash) = self.placed.get(&place) {
-            self.resumed = Some((owner, *hash));
+        if let Some(hash) = self.placed.get(&place).copied() {
+            self.resumed = Some((owner, hash));
+            self.taken_up(hash, owner);
         }
         self.restores.push(StateCopy { kind: StateCopyKind::Restore, slot, place });
     }

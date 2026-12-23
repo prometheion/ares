@@ -68,9 +68,6 @@ pub(super) struct Held {
     pub stored: bool,
     /// It lies at a root: the end of a system prompt or a tool list.
     pub root: bool,
-    /// Its conversation went on and resumes from a deeper one: a drive that
-    /// does not keep up is spared it ([`super::StateOut::followed`]).
-    pub followed: bool,
 }
 
 impl Held {
@@ -197,6 +194,7 @@ pub(super) struct RamLevel {
     /// goes.
     writes: bool,
     clock: u64,
+    version: u64,
     checkpoints: u64,
     pub counters: RamCounters,
 }
@@ -229,6 +227,7 @@ impl RamLevel {
             books,
             writes,
             clock: 0,
+            version: 0,
             checkpoints: 0,
             counters: RamCounters { enabled: true, ..RamCounters::default() },
         }
@@ -271,13 +270,14 @@ impl RamLevel {
         self.entries.get(&hash).is_some_and(|entry| entry.parts.is_some())
     }
 
-    /// The pages and tails here by what they follow.
-    pub fn children(&self) -> HashMap<ChainHash, Vec<ChainHash>> {
-        let mut children: HashMap<ChainHash, Vec<ChainHash>> = HashMap::new();
-        for (hash, entry) in &self.entries {
-            children.entry(entry.parent).or_default().push(*hash);
-        }
-        children
+    /// Every page and tail here with what it follows, in no order.
+    pub fn each_name(&self) -> impl Iterator<Item = (ChainHash, ChainHash)> + '_ {
+        self.entries.iter().map(|(hash, entry)| (*hash, entry.parent))
+    }
+
+    /// Changes whenever a page or tail comes or goes.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// The tails under `prior` whose bytes are here.
@@ -325,16 +325,19 @@ impl RamLevel {
         self.checkpoint_order.first().map(|key| key.3)
     }
 
-    /// The checkpoint that costs least of those the drive has or was given, or
-    /// is spared when it does not keep up ([`Held::followed`]): also one whose
-    /// page is away, which the order leaves out. On a drive that stands still
-    /// every page that was given to the writer is.
-    pub fn least_checkpoint(&self) -> Option<ChainHash> {
-        let held = self.entries.iter().filter_map(|(hash, entry)| {
-            let held = entry.checkpoint.filter(|held| held.stored || held.followed)?;
-            Some((!held.stored, entry.stamp, *hash))
-        });
-        held.min().map(|(.., hash)| hash)
+    /// The checkpoints here, those that go without a write first and then by
+    /// their use, each with whether it goes so: also those whose page is away,
+    /// which the order leaves out. On a drive that stands still every page that
+    /// was given to the writer is.
+    pub fn checkpoints_in_order(&self) -> Vec<(bool, ChainHash)> {
+        let mut held: Vec<(bool, u64, ChainHash)> = (self.entries.iter())
+            .filter_map(|(hash, entry)| {
+                let class = entry.checkpoint?.class(self.writes);
+                Some((class == Class::Dirty, entry.stamp, *hash))
+            })
+            .collect();
+        held.sort_unstable();
+        held.into_iter().map(|(dirty, _, hash)| (!dirty, hash)).collect()
     }
 
     /// What goes next of `class` and above, in the order.
@@ -407,6 +410,7 @@ impl RamLevel {
             self.recycle(parts);
             return;
         }
+        self.version += 1;
         self.clock += 1;
         entry.stamp = self.clock;
         entry.parts = Some(parts);
@@ -468,6 +472,7 @@ impl RamLevel {
     pub fn remove(&mut self, hash: ChainHash) -> Option<Entry> {
         self.unorder(hash);
         let entry = self.entries.remove(&hash)?;
+        self.version += 1;
         self.checkpoints -= u64::from(entry.checkpoint.is_some());
         self.away -= u64::from(entry.parts.is_none());
         self.counters.pages -= 1;
@@ -605,14 +610,8 @@ mod tests {
         let mut level = level(true);
         page(&mut level, 1, |e| {
             e.stored = true;
-            e.checkpoint = Some(Held {
-                place: 7,
-                worth: true,
-                at_stop: true,
-                stored: false,
-                root: false,
-                followed: false,
-            });
+            e.checkpoint =
+                Some(Held { place: 7, worth: true, at_stop: true, stored: false, root: false });
         });
         assert_eq!(level.checkpoints(), 1);
         // The page goes for nothing; its checkpoint must be written.

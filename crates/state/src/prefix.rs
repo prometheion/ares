@@ -285,10 +285,9 @@ pub struct Evicted {
     pub depth: u32,
     /// A tail's tokens; `None` for a full page.
     pub tail: Option<Vec<u64>>,
-    /// The index holds a checkpoint deeper in a text that goes on from a tail:
-    /// its conversation resumes there. `false` for a page, which goes only once
-    /// the index holds nothing after it.
-    pub followed: bool,
+    /// The pages of the index that begin with a tail's tokens: the texts that
+    /// went on past it. Empty for a page.
+    pub extended_by: Vec<ChainHash>,
 }
 
 /// A cached page as [`PrefixIndex::cached_pages`] lists it.
@@ -496,6 +495,22 @@ impl PrefixIndex {
     /// Every tail the index holds, by its name and its page, in no order.
     pub fn each_tail(&self) -> impl Iterator<Item = (ChainHash, PageId)> + '_ {
         self.tails.values().flatten().map(|tail| (tail.hash, tail.page))
+    }
+
+    /// Every page and tail the index holds with what it follows (the page
+    /// before it, or the root), in no order.
+    pub fn each_name(&self) -> impl Iterator<Item = (ChainHash, ChainHash)> + '_ {
+        let pages = self.entries.iter().map(|(hash, entry)| (*hash, entry.parent));
+        pages.chain(self.tail_prior.iter().map(|(hash, prior)| (*hash, *prior)))
+    }
+
+    /// The text of the tail `hash`: the page it hangs under (or the root), its
+    /// tokens, and the pages of the index that begin with them. `None` for a
+    /// page and for a tail the index does not hold.
+    pub fn tail_text(&self, hash: ChainHash) -> Option<(ChainHash, &[u64], &[ChainHash])> {
+        let prior = *self.tail_prior.get(&hash)?;
+        let tail = self.tails.get(&prior)?.iter().find(|tail| tail.hash == hash)?;
+        Some((prior, &tail.tokens, &tail.extended_by))
     }
 
     /// Every tail the index holds that carries the state at its end, the
@@ -1063,7 +1078,6 @@ impl PrefixIndex {
         pool.release(tail.page);
         self.detach(prior);
         self.checkpoints -= usize::from(tail.checkpoint.is_some());
-        let followed = tail.checkpoint.is_some() && self.resumes_beyond(prior, &tail);
         Evicted {
             page: tail.page,
             checkpoint: tail.checkpoint,
@@ -1073,7 +1087,7 @@ impl PrefixIndex {
             parent: prior,
             depth: self.entries.get(&prior).map_or(0, |entry| entry.depth),
             tail: Some(tail.tokens),
-            followed,
+            extended_by: tail.extended_by,
         }
     }
 
@@ -1226,15 +1240,8 @@ impl PrefixIndex {
             parent: entry.parent,
             depth: entry.depth,
             tail: None,
-            followed: false,
+            extended_by: Vec::new(),
         })
-    }
-
-    /// Whether the index holds a page after the page `hash`: the text goes on
-    /// there, or another that starts with it.
-    pub fn page_follows(&self, hash: ChainHash) -> bool {
-        let tails = self.tails.get(&hash).map_or(0, Vec::len);
-        self.entries.get(&hash).is_some_and(|entry| entry.children as usize > tails)
     }
 
     /// The page of the tail `hash`, when the index holds it.
@@ -1879,7 +1886,7 @@ mod tests {
                 parent: root,
                 depth: 0,
                 tail: Some(vec![1, 100]),
-                followed: false,
+                extended_by: Vec::new(),
             })
         );
         seq.release(&mut pool);

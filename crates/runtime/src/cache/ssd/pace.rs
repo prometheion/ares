@@ -14,12 +14,13 @@ const SHARE: u32 = 100;
 const CALM: Duration = Duration::from_secs(30);
 const CALM_MOST: Duration = Duration::from_secs(480);
 
-/// How long what RAM writes ahead may lack buffers without a break before the
-/// drive is behind too. When RAM fills up, everything only it holds is due at
-/// once: gigabytes, which a drive that keeps up with the engine takes within
-/// this, while nothing waits for them. (With two seconds a drive that wrote 235
-/// MB/s, over three times what four agents gave it, counted as behind.)
-const LACKS: Duration = Duration::from_secs(30);
+/// Over how long what RAM writes ahead is compared while it lacks buffers
+/// without a break: a drive that has as much before it afterwards as at the
+/// start took less than the engine gave it, and is behind. The time alone says
+/// nothing: when RAM fills up, everything only it holds is due at once, as many
+/// gigabytes as RAM was given, and a drive that keeps up works through them for
+/// as long as it takes, while nothing waits for them.
+const COMPARED: Duration = Duration::from_secs(30);
 
 /// See the module's documentation. The time comes from the caller.
 #[derive(Debug)]
@@ -35,8 +36,9 @@ pub(super) struct Pace {
     /// last did.
     calm: Duration,
     kept_up: Option<Instant>,
-    /// Since when what is written ahead lacks buffers.
-    lacks: Option<Instant>,
+    /// While what is written ahead lacks buffers: when it was last compared, and
+    /// the bytes that waited for the drive then.
+    lacks: Option<(Instant, u64)>,
 }
 
 impl Pace {
@@ -71,21 +73,22 @@ impl Pace {
         !again
     }
 
-    /// What RAM writes ahead lacks buffers now (`lacks`), or has them. Nothing
-    /// waits for it, but a drive that never catches up is behind: it would write
-    /// at its full rate for ever, most of it for nothing. `true` when that is
-    /// news for the log.
-    pub fn ahead(&mut self, lacks: bool, now: Instant) -> bool {
-        if !lacks {
+    /// What RAM writes ahead lacks buffers now, with so many bytes `waiting` for
+    /// the drive, or has them (`None`). Nothing waits for it, but a drive that
+    /// takes less than comes ([`COMPARED`]) is behind: it would write at its full
+    /// rate for ever, most of it for nothing. `true` when that is news for the
+    /// log.
+    pub fn ahead(&mut self, waiting: Option<u64>, now: Instant) -> bool {
+        let Some(waiting) = waiting else {
             self.lacks = None;
             return false;
-        }
-        let since = *self.lacks.get_or_insert(now);
-        if now.saturating_duration_since(since) < LACKS {
+        };
+        let (since, before) = *self.lacks.get_or_insert((now, waiting));
+        if now.saturating_duration_since(since) < COMPARED {
             return false;
         }
-        self.lacks = None;
-        self.short(now)
+        self.lacks = Some((now, waiting));
+        waiting >= before && self.short(now)
     }
 
     /// Whether the drive is behind or was within [`CALM_MOST`].
@@ -155,20 +158,30 @@ mod tests {
     }
 
     #[test]
-    fn a_drive_that_takes_a_burst_in_time_is_not_behind_and_one_that_never_catches_up_is() {
+    fn a_drive_that_works_a_burst_off_is_not_behind_however_long_it_takes() {
+        const GB: u64 = 1 << 30;
         let start = Instant::now();
         let mut pace = Pace::new(ms(500), start);
-        // Bursts that are through within half a minute each.
-        for burst in 0..10 {
-            let at = start + ms(burst * 30_000);
-            assert!(!pace.ahead(true, at));
-            assert!(!pace.ahead(true, at + ms(29_000)));
-            assert!(!pace.ahead(false, at + ms(29_500)));
+        // RAM fills up with 60 GB that only it holds: a drive that takes 236 MB/s of them while
+        // the engine makes 100 MB/s anew lacks buffers for over seven minutes.
+        let mut waiting = 60 * GB;
+        for second in 0..440 {
+            assert!(!pace.ahead(Some(waiting), start + ms(second * 1000)), "{second}");
+            assert!(!pace.behind(start + ms(second * 1000)));
+            waiting -= 136 * (1 << 20);
         }
-        assert!(!pace.behind(start + ms(300_000)));
-        // Buffers lack all the time.
-        assert!(!pace.ahead(true, start + ms(400_000)));
-        assert!(pace.ahead(true, start + ms(430_000)));
-        assert!(pace.behind(start + ms(430_000)));
+        assert!(!pace.ahead(None, start + ms(440_000)));
+        // One that takes no more than comes is behind after the first comparison.
+        let start = start + ms(500_000);
+        assert!(!pace.ahead(Some(3 * GB), start));
+        assert!(!pace.ahead(Some(2 * GB), start + ms(15_000)));
+        assert!(pace.ahead(Some(3 * GB), start + ms(30_000)));
+        assert!(pace.behind(start + ms(30_000)));
+        // Buffers that were there in between begin it anew.
+        let start = start + ms(3_600_000);
+        assert!(!pace.ahead(Some(GB), start));
+        assert!(!pace.ahead(None, start + ms(20_000)));
+        assert!(!pace.ahead(Some(GB), start + ms(31_000)));
+        assert!(!pace.behind(start + ms(31_000)));
     }
 }

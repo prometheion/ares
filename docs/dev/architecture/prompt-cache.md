@@ -175,26 +175,39 @@ checkpoint is being written at that moment. All of them share one budget over ti
 one part in a hundred of the time that passes. What stays where it is waits for nothing: RAM
 writes checkpoints ahead only as many as buffers are spare, and looks again at the next pump.
 
-When something lacks room and the budget is spent, or what RAM writes ahead lacks buffers for
-half a minute without a break, the drive is **behind**, until nothing has lacked room for 30 s (twice as long each time it falls behind anew, up to 8 minutes). While it
-is behind:
+The drive is **behind** when something finds every buffer of its kind with the writer and the
+budget is spent, or when RAM's write-ahead lacks buffers for 30 s without a break and as many
+bytes wait for the drive afterwards as before. The time alone says nothing: a full RAM level is
+due at once, however large it is, and a drive that keeps up works it off. Buffers that reads hold
+say nothing about the drive either. It keeps up again once nothing has lacked room for 30 s
+(twice as long each time it falls behind anew, up to 8 minutes). While it is behind:
 
 | What | Goes to the drive |
 | --- | --- |
-| A checkpoint that later requests left behind, or whose conversation resumes from one deeper checkpoint (`StateOut::followed`) | no: it is not even copied out of its place |
-| The end of a conversation, a root, a start that several texts share | yes; without a free buffer it takes that of a followed one that waits with the writer |
-| A page | the start of a text before its end: a page takes the buffer of a waiting page with a higher number, or of the coldest page in RAM, since a text is found from its first page on. The checkpoint of a page given up so is spared too. |
+| A checkpoint the drive is spared (`Cache::spared`, below) | no: it is not even copied out of its place |
+| The end of a conversation and its last anchor, a root, a start that several texts share | yes; without a free buffer it takes that of a waiting one that still has its place (written ahead only) or that the drive is spared |
+| A page | the start of a text before its end: a page takes the buffer of a waiting page with a higher number, or of the coldest page in RAM, since a text is found from its first page on |
 | What a prompt wants back | it takes a buffer the writer has not begun |
 
-The places are the running conversations' first. A followed checkpoint that waits in RAM for the
-drive gives its place to a new one when nothing goes for free (`Cache::give_up_for_a_place`,
-`RamLevel::least_checkpoint`), also while its page is with the writer. When it kept the place, the
+**What the drive is spared** (`cache/spared.rs`): a checkpoint whose conversation resumes from a
+deeper one of a **later** request, or whose own page is lost. A request's own end does not count
+against its anchor: the next turn often parts inside the reply, and then the anchor is all it has.
+So the cache remembers which request took each checkpoint. It is judged when something is about to
+be given up, not once as a checkpoint leaves the devices: when the deeper one or a page before it
+is lost afterwards, the checkpoint is the deepest its conversation has and is written.
+
+The places are the running conversations' first. A checkpoint the drive is spared that waits in RAM
+gives its place to a new one when nothing goes for free (`Cache::give_up_for_a_place`),
+also while its page is with the writer. When it kept the place, the
 new one was not taken, and a next turn replayed 7562 rows (62 s on the 27B).
 
-A drive that keeps up gets what it always got: followed checkpoints too, for a turn asked again.
-What was not written and is still in RAM or on the devices when the engine ends is written
-then, so a restart finds the conversations; only the followed checkpoints that gathered in RAM
-are left out when the drive was behind in the last 8 minutes, or the stop would wait for
+The memory is the running requests' first too. When one needs it and RAM's pages are all with the
+writer, those it has not begun are taken back unwritten (`Cache::give_way`).
+
+A drive that keeps up gets what it always got: the checkpoints it could be spared too, for a turn
+asked again. What was not written and is still in RAM or on the devices when the engine ends is
+written then, so a restart finds the conversations; only the spared checkpoints that gathered in
+RAM are left out when the drive was behind in the last 8 minutes, or the stop would wait for
 gigabytes of them.
 
 The log says once when the drive falls behind. `/metrics` has the time the steps waited
@@ -264,7 +277,8 @@ devices found nothing on the drive.)
 1. **What is with the writer.** A prompt page that RAM has handed the writer is in neither level.
    The probe takes it back, and RAM brings it to the devices (`Cache::await_transit`); it is
    written when it leaves RAM again. A checkpoint on its way out comes back the same way, from
-   the buffer it waits in (`Cache::await_states`). Only for the record the writer has begun does
+   the buffer it waits in (`Cache::await_states`), and its buffer goes to the writer again once it
+   hangs in the index, or when that fails or the engine ends (`Cache::let_go`). Only for the record the writer has begun does
    the probe wait, within the step loop's budget.
 2. **Where the run ends.** With recurrent state, at its deepest checkpoint in the store; pages
    behind it would be replayed row by row, as slow as computing them. No checkpoint, nothing

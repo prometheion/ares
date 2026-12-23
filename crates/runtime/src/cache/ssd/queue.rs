@@ -20,9 +20,6 @@ pub(super) struct WriteJob {
     pub parent: ChainHash,
     pub depth: u32,
     pub parts: Vec<TransitPart>,
-    /// A checkpoint that a deeper one of the same conversation follows
-    /// ([`super::super::StateOut::followed`]).
-    pub followed: bool,
 }
 
 /// What the writer does next.
@@ -153,16 +150,11 @@ impl WriteQueue {
         waiting.jobs.remove(at)
     }
 
-    /// Takes back the oldest checkpoint that a deeper one of its conversation
-    /// follows, or with `any` the oldest of all when there is none.
-    pub fn take_back_state(&self, any: bool) -> Option<WriteJob> {
-        let mut waiting = self.waiting();
-        let states = || waiting.jobs.iter().enumerate().filter(|(_, job)| job.kind == Kind::State);
-        let at = states()
-            .find(|(_, job)| job.followed)
-            .or_else(|| states().next().filter(|_| any))
-            .map(|(at, _)| at)?;
-        waiting.jobs.remove(at)
+    /// The checkpoints the writer has not begun, the oldest first.
+    pub fn states(&self) -> Vec<ChainHash> {
+        let waiting = self.waiting();
+        let states = waiting.jobs.iter().filter(|job| job.kind == Kind::State);
+        states.map(|job| job.hash).collect()
     }
 
     /// Takes back the page that lies deepest in its text, when that is deeper
@@ -179,9 +171,9 @@ impl WriteQueue {
 mod tests {
     use super::*;
 
-    fn job(kind: Kind, i: u8, depth: u32, followed: bool) -> WriteJob {
+    fn job(kind: Kind, i: u8, depth: u32) -> WriteJob {
         let (hash, parent) = (ChainHash::root(&[i]), ChainHash::root(&[0]));
-        WriteJob { kind, hash, parent, depth, parts: Vec::new(), followed }
+        WriteJob { kind, hash, parent, depth, parts: Vec::new() }
     }
 
     fn next(queue: &WriteQueue) -> Option<ChainHash> {
@@ -196,43 +188,43 @@ mod tests {
         let queue = WriteQueue::default();
         queue.hold(true);
         for (kind, i) in [(Kind::State, 1), (Kind::State, 2), (Kind::Page, 3)] {
-            assert!(queue.push(job(kind, i, 1, false)).is_ok());
+            assert!(queue.push(job(kind, i, 1)).is_ok());
         }
         assert_eq!(next(&queue), Some(ChainHash::root(&[3])));
         assert_eq!(next(&queue), None, "a buffer is free: the checkpoints wait");
-        assert!(queue.push(job(Kind::State, 4, 1, false)).is_ok());
+        assert!(queue.push(job(Kind::State, 4, 1)).is_ok());
         assert_eq!(next(&queue), Some(ChainHash::root(&[1])), "none is free: the oldest goes");
         assert_eq!(next(&queue), None);
         assert_eq!(queue.held(), 3);
         // The prompts are done: in the order they came.
         queue.hold(false);
-        assert!(queue.push(job(Kind::Page, 5, 1, false)).is_ok());
+        assert!(queue.push(job(Kind::Page, 5, 1)).is_ok());
         let rest: Vec<_> = std::iter::from_fn(|| next(&queue)).collect();
         assert_eq!(rest, [2, 4, 5].map(|i| ChainHash::root(&[i])));
         // The level closes: what is held back is written first.
         queue.hold(true);
-        assert!(queue.push(job(Kind::State, 6, 1, false)).is_ok());
+        assert!(queue.push(job(Kind::State, 6, 1)).is_ok());
         queue.close();
         assert_eq!(next(&queue), Some(ChainHash::root(&[6])));
         assert!(matches!(queue.next(None), Next::Closed));
-        assert!(queue.push(job(Kind::State, 7, 1, false)).is_err());
+        assert!(queue.push(job(Kind::State, 7, 1)).is_err());
     }
 
     #[test]
-    fn what_is_worth_least_is_taken_back_first() {
+    fn what_the_writer_has_not_begun_is_taken_back() {
         let queue = WriteQueue::default();
-        for (i, depth, followed) in [(1, 9, false), (2, 5, true), (3, 7, true)] {
-            assert!(queue.push(job(Kind::State, i, depth, followed)).is_ok());
+        for (i, depth) in [(1, 9), (2, 5)] {
+            assert!(queue.push(job(Kind::State, i, depth)).is_ok());
         }
         for (i, depth) in [(4, 30), (5, 40), (6, 20)] {
-            assert!(queue.push(job(Kind::Page, i, depth, false)).is_ok());
+            assert!(queue.push(job(Kind::Page, i, depth)).is_ok());
         }
         let hash = |job: Option<WriteJob>| job.map(|job| job.hash);
         let named = |i: u8| Some(ChainHash::root(&[i]));
-        assert_eq!(hash(queue.take_back_state(false)), named(2));
-        assert_eq!(hash(queue.take_back_state(true)), named(3));
-        assert_eq!(hash(queue.take_back_state(false)), None, "the end of a conversation stays");
-        assert_eq!(hash(queue.take_back_state(true)), named(1));
+        assert_eq!(queue.states(), [1, 2].map(|i| ChainHash::root(&[i])));
+        assert_eq!(hash(queue.take_back(Kind::State, ChainHash::root(&[1]))), named(1));
+        assert_eq!(hash(queue.take_back(Kind::State, ChainHash::root(&[4]))), None, "a page");
+        assert_eq!(hash(queue.take_back(Kind::State, ChainHash::root(&[2]))), named(2));
         assert_eq!(hash(queue.take_back_page(35)), named(5));
         assert_eq!(hash(queue.take_back_page(35)), None);
         assert_eq!(hash(queue.take_back(Kind::Page, ChainHash::root(&[6]))), named(6));
