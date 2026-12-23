@@ -93,6 +93,7 @@ It is the data directory, not the cache directory: 80 GB a user asked for should
 | Ranges | the first is 64 MiB, the next as much as the rate so far brings in 60 s (16 MiB to 4 GiB), each with a new `resolve`, since the signed URL expires. A cut range keeps what came. |
 | Outages | While nothing of a file is there, five failures in a row end it, so a machine without the network is told within seconds. Once a byte of it came, or its part was there at the start, or another file of the same download came, it tries for 30 minutes without a new byte, waiting 1 s doubling to 60 s (`Pace`; the log says the numbers). A byte is new when the part was never that long. A wrong certificate then counts as an outage too (a portal in place of the host); a status such as 404, a redirect elsewhere and another file under the name still end it at once. |
 | Optional files | `Hub::optional` (a drafter) waits so only once a byte came in this fetch, not for an earlier start's part alone: without the network the model loads without its drafter. |
+| Files nobody asked for | `Hub::unasked` (a drafter by default, `FETCH_LIMIT` 5 minutes): one try, 5 s to connect, 10 s for an answer, 15 s for a connection that broke. After a twentieth of the limit the rate decides: a download that would end behind the limit is given up (`FetchError::TooSlow`) and its part stays. The failure is remembered (`UNFETCHED`), so the process does not try again. `ares setup`, whose user watches the download, waits as for a named one (`DeviceLoader::patient`). |
 | Own thread | A request runs on a thread of its own that hands over what comes, so a stop ends a hanging wait, connect or read within 50 ms. Whatever ends a download, `Progress::Kept` says how much stays and where. |
 | Links and space | A file whose bytes are ready under another name is hard-linked; free space for everything else is checked before the first byte, with 1 GiB to spare. |
 
@@ -280,7 +281,7 @@ chosen of are loaded together, so one load tells of both; where they do not fit 
 | Left rows | a window row the model left (an expert on the drive) tests no draft: with Flash-Next and little RAM the second and third drafts are tested by fewer chains; the log says how many |
 | Too few | fewer than 100 chains say nothing: the baseline is kept, so it is not tried at every start |
 | Undecided | a baseline that does not load (too large for the cards), a candidate that does not load, and a failed measurement leave it undecided; the model is served with what loaded |
-| Late | no time for another form: the baseline stays, held for the setup and tried again at the first load of a server's start, twice in all (`TRIES`) |
+| Late | no time for another form, or none to count in after a long load: the baseline stays, held for the setup and tried again at the first load of a server's start, twice in all (`TRIES`) |
 | Held | where the cause is the drafter's own (`Blame`), it is kept with the reason in a `.held` file of the setup (devices, limits, context and drafting options), so the next load with that setup takes it without measuring. Another setup decides for itself (a drafter that did not fit at 262,144 tokens may at 131,072), and nothing is removed. What is held for a setup goes before what was chosen. |
 | Stop | no result: nothing is written, the next load measures |
 
@@ -314,10 +315,18 @@ chosen of are loaded together, so one load tells of both; where they do not fit 
   experts in the file cache from load to load (Flash-Next read prompts at 84, 217, 279 and 454
   tokens/s in four lineups one after the other), so one that lost to a lineup measured after it is
   measured once more, and only that counts. What stays open is kept with the
-  verdict and measured again, alone, at the first load of a server's start, twice in all.
+  verdict and measured again, alone, at the first load of a server's start, twice in all. What did
+  not load is tried at every start: it says so at once, before anything is measured.
+- **No room beside another model.** Where nobody named the drafters, a lineup that `NoRoom` refuses is
+  out like one that does not load, and no other model is unloaded for it; only where the model alone
+  has no room is that passed on. The first load without another model tries it again in the same
+  process (`BESIDE`), and so it does what left too short a context beside another model.
 - **Kept** (`KeptLineup`, `Choosing`) in `<model>.<hash of the setup>.lineup`: the lineup, the setup,
   what is open, the tries and the numbers. The setup names the build, the way of weighing (`WEIGH`),
-  the devices, limits and formats, the sources of the drafters that could be had, and the free device.
+  the devices with their backend, names and memory (`hardware`), limits and formats, the sources of
+  the drafters that could be had, and the free device. Its `ram` is what the operator named
+  (`Site::named_ram`), not what other models leave, and is in it only for a mixture or K and V in RAM.
+  Where the file cannot be written the process remembers it (`UNWRITTEN`).
   A drafter the verdict leaves out is neither fetched nor written again with that setup, and `/props`
   lists it under `drafters.left_out` with the file.
 - **Fits** (`fit`). A lineup whose load fails is loaded with the next smaller form of the drafter that
@@ -325,11 +334,15 @@ chosen of are loaded together, so one load tells of both; where they do not fit 
   from the source or, for a download that is gone, from the largest file written of it. What fits so
   is held for the setup. A lineup no form of which loads is out, and stays open for the next start.
   Where none but the model alone loads, the verdict is kept only once that did.
+- **What was chosen does not load** (`fit_any`, `Asks::fallbacks`), or its file is gone: the default
+  lineup drafts, then none. Where that is the drafter's own fault, the verdict becomes what loaded,
+  with what did not left open (`Plan::hold_fallback`). Of two drafters that were named and do not fit
+  together the one that fits drafts.
 
 - **A drafter never stops a model being served.** A load that fails with its drafters, for any
   reason, is loaded again without them, with the error in the log (`load`). A load that fails
   without them fails (the trunk is at fault; nothing of the drafter is written); a lack of room
-  beside another model is made room for. Where no form of a drafter loaded and the model then
+  beside another model is made room for, for a drafter only where it was named. Where no form of a drafter loaded and the model then
   loads without it, `none` is held for the setup where the failure is the drafter's own, and later
   loads with it leave the drafter out and say so. A baseline that loaded and was measured and then
   does not load again writes nothing.
@@ -367,6 +380,7 @@ that stays, where it was the last. What it took is in
 
 | Case | What happens |
 | --- | --- |
+| No models directory (neither `HOME` nor `XDG_DATA_HOME`) | a drafter that was named is refused; by default the model loads without an official one, and with the block of its file as it is |
 | No network, a wrong checksum, a source with another file | the model loads without that drafter, with the reason and the place for the file in the log; `--window` and `--draft-vocab` are left out of that load when nothing drafts |
 | Too little disk | for a drafter that was named refused with the numbers (the download, and as much again for what is written of it); by default the load goes on without it |
 | A block that is there but cannot be written smaller (no directory, no room) | used as it is |

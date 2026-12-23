@@ -263,23 +263,32 @@ them, as a server would, and compares the speed of whole answers, prompts and sh
 **How long it takes.** All that a first load measures, the forms of the drafters
 ([below](#the-first-load-with-a-drafter)) included, has one limit: 8 minutes beside the load
 itself. One line of the log says what is measured, the limit and how to skip it. Later loads
-measure nothing.
+take the answer; only what it left open is measured again (below).
 
-**What is kept.** The answer holds for a setup: the devices, `--vram`, `--ram`, the split, the
-context, the sequences, and K and V. Another setup, or another version of Ares, measures for
-itself. It lies in `drafters` of the models directory, in a file `<model>.<hash>.lineup` that
+**What is kept.** The answer holds for a setup: the cards (backend, name and memory), `--vram`,
+the split, the context, the sequences, K and V, and for a model that keeps experts or K and V in
+RAM the `--ram` you name, for the model or the server. What other loaded models leave of it does
+not count. Another setup, another card, or another version of Ares, measures for itself. It lies in `drafters` of the models directory, in a file `<model>.<hash>.lineup` that
 names the setup and the numbers. Delete it to measure again.
 
 <details><summary>When the answer is not sure</summary>
 
 - While two are too close to tell apart and time is left, both are loaded and measured again.
-- What is still open then, did not fit, or was not measured for want of time is named in the log and
-  the file. The first load after the next start of the server measures those again, twice in all.
+- What is still open then, or was not measured for want of time, is named in the log and the file.
+  The first load after the next start of the server measures those again, twice in all.
   Until then the best so far drafts, and in doubt between a drafter and none the drafter.
 - A model too slow to be measured in the time keeps its MTP block, or the only drafter it has.
 - A drafter that cannot be had (no network) takes no part, and joins once it is there.
+- What did not load is out, and the first load after every start of the server tries it again. If
+  the drafter that was chosen does not load later on, or its file is gone, the model drafts with
+  its MTP block where it has one, and else with none.
+- In a models directory that cannot be written to, the answer holds until the server stops.
 
 </details>
+
+**Beside other models.** For a drafter you did not name, Ares unloads no other model. One that has
+no room beside them is left out of that load, down to none; the first load of the model alone
+tries it. A drafter you name has its room made.
 
 ### What is fetched
 
@@ -382,6 +391,10 @@ never changed or deleted.
 **Without the network**, or with a wrong checksum, the model loads without that drafter and the
 log says so. It names the place to put the file by hand:
 `<models-dir>/drafters/download/<repository>/<file>`. Ares deletes it there like a download.
+- A drafter you did not name hardly holds up the model: Ares tries once, for some seconds, and
+  gives the download up as soon as its rate says that it would take more than 5 minutes. It tries
+  again at the next start of the server. `--drafters dflash` (or `mtp`) fetches it however long
+  that takes, and `ares setup` does too; `--drafters mtp` or `none` skips it.
 - A download that was cut goes on at the next start.
 - Too little disk space for a drafter you named is refused with the numbers; `--drafters none`
   loads without. For one that nobody named the load goes on without it.

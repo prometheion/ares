@@ -47,6 +47,9 @@ struct Machine {
     /// The load whose failure is another program's, and the one with no room beside a model.
     others_at: usize,
     no_room_at: usize,
+    /// The room beside another model, and what the model takes of it without drafters.
+    beside: u64,
+    trunk: u64,
     loads: usize,
     measured: BTreeMap<String, usize>,
     loaded: Option<(Lineup, Forms)>,
@@ -79,6 +82,8 @@ impl Machine {
             stop_after: usize::MAX,
             others_at: usize::MAX,
             no_room_at: usize::MAX,
+            beside: u64::MAX,
+            trunk: 0,
             loads: 0,
             measured: BTreeMap::new(),
             loaded: None,
@@ -119,7 +124,8 @@ impl Bench for Machine {
     fn load(&mut self, lineup: Lineup, forms: Forms) -> Result<u32, LoadError> {
         self.loads += 1;
         self.loaded = None;
-        if self.loads == self.no_room_at {
+        let needs = self.trunk + self.needs(lineup, forms);
+        if self.loads == self.no_room_at || needs > self.beside {
             return Err(LoadError::NoRoom("beside the other".into()));
         }
         if self.needs(lineup, forms) > self.room || self.loads == self.others_at {
@@ -244,12 +250,18 @@ impl Bench for Machine {
 const FORMS: Forms = Forms { mtp: FILE, dflash: Q4 };
 
 fn asks(lineups: &[Lineup], default: Lineup) -> Asks {
-    Asks { lineups: lineups.to_vec(), default, open: Vec::new(), forms: FORMS }
+    let (lineups, open, fallbacks) = (lineups.to_vec(), Vec::new(), Vec::new());
+    Asks { lineups, default, open, forms: FORMS, fallbacks, yields: false, beside: false }
+}
+
+/// [`asks`] of a load that names no drafters.
+fn unnamed(lineups: &[Lineup], default: Lineup) -> Asks {
+    Asks { fallbacks: vec![default, NONE], yields: true, ..asks(lineups, default) }
 }
 
 /// What a dense model with both drafters compares.
 fn dense() -> Asks {
-    asks(&[BOTH, MTP, NONE, DFLASH], MTP)
+    unnamed(&[BOTH, MTP, NONE, DFLASH], MTP)
 }
 
 fn run(asks: &Asks, machine: &mut Machine) -> Found {
@@ -414,6 +426,14 @@ fn a_drafter_that_leaves_no_useful_context_does_not_draft() {
         let says = format!("dflash leaves a context of {with} tokens where none leaves {without}");
         assert_eq!(machine.verdict().said.contains(&says), lineup == NONE);
     }
+    // Beside another model that is left open: alone there may be room for both.
+    let mut machine = Machine::new(&[(DFLASH, 80.0), (NONE, 40.0)]);
+    machine.contexts = vec![(DFLASH, 20_000), (NONE, 80_000)];
+    let beside = Asks { beside: true, ..only.clone() };
+    assert_eq!(run(&beside, &mut machine).lineup, NONE);
+    let verdict = machine.verdict();
+    assert_eq!((&verdict.open[..], verdict.no_room), (&[DFLASH][..], true));
+    assert_eq!(verdict.unloaded, []);
     // A dense model is measured without drafts on the load with its drafter, but where that leaves
     // no useful context: the model is loaded alone to say what context it has.
     let mut machine = Machine::new(&[(DFLASH, 105.0), (NONE, 35.0)]);
@@ -511,6 +531,99 @@ fn a_drafter_that_does_not_fit_is_loaded_smaller_and_one_that_never_fits_is_out(
     assert_eq!(machine.loads, 4, "every form, no more than once");
 }
 
+/// Beside another model a lineup nobody named that has no room is out, and the others are compared;
+/// where the model alone has none either, that is passed on.
+#[test]
+fn a_lineup_with_no_room_beside_a_model_is_out_of_the_comparison() {
+    let rates = [(BOTH, 110.0), (MTP, 85.0), (DFLASH, 75.0), (NONE, 40.0)];
+    let mut machine = Machine::new(&rates);
+    machine.beside = 5;
+    assert_eq!(run(&dense(), &mut machine).lineup, MTP);
+    let verdict = machine.verdict();
+    assert_eq!((&verdict.open, &verdict.unloaded), (&vec![BOTH, DFLASH], &vec![BOTH, DFLASH]));
+    assert!(verdict.no_room && verdict.said.contains("no room beside the other models"));
+    assert_eq!(machine.speeds(), ["mtp", "none"]);
+    // Muse Glimmer: its one drafter has no room, and the model has.
+    let mut machine = Machine::new(&rates);
+    machine.beside = 5;
+    assert_eq!(run(&unnamed(&[DFLASH, NONE], DFLASH), &mut machine).lineup, NONE);
+    assert_eq!((machine.speeds().len(), machine.verdict().no_room), (0, true));
+    // While the forms are chosen too.
+    let mut machine = Machine::new(&rates);
+    machine.beside = 5;
+    let mut open = dense();
+    open.open = vec![(Kind::Mtp, vec![FILE, Q2, Q4]), (Kind::Dflash, vec![Q4, Q2])];
+    assert_eq!(run(&open, &mut machine).lineup, MTP);
+    let chosen: Vec<Kind> = machine.chosen.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(chosen, [Kind::Mtp], "nothing is said of the other");
+    let mut machine = Machine::new(&rates);
+    (machine.beside, machine.trunk) = (5, 6);
+    let failed = survey(&dense(), &mut machine).unwrap_err();
+    assert!(matches!(failed, Failed::Load(LoadError::NoRoom(_))), "{failed:?}");
+    assert_eq!(machine.verdict, None);
+}
+
+/// A lineup that was chosen before and does not load gives way to the default and then to none, and
+/// says so; its own failure on a device of its own says nothing of it.
+#[test]
+fn what_was_chosen_gives_way_to_its_fallbacks() {
+    let kept = Asks { fallbacks: vec![MTP, NONE], ..unnamed(&[BOTH], BOTH) };
+    for (room, lineup, gave) in [(100, BOTH, 0), (4, MTP, 1), (0, NONE, 2)] {
+        let mut machine = Machine::new(&[]);
+        machine.room = room;
+        let found = run(&kept, &mut machine);
+        assert_eq!((found.lineup, found.gave_way.len()), (lineup, gave));
+        assert!(found.gave_way.iter().all(|gave| gave.blame == Some(Blame::Drafter)));
+    }
+    let mut machine = Machine::new(&[]);
+    machine.beside = 4;
+    let found = run(&kept, &mut machine);
+    assert_eq!((found.lineup, &found.gave_way[0].blame), (MTP, &None));
+    // Its form was still to be chosen.
+    let mut open = kept.clone();
+    open.open = vec![(Kind::Dflash, vec![Q4, Q2])];
+    let mut machine = Machine::new(&[]);
+    machine.room = 4;
+    let found = run(&open, &mut machine);
+    assert_eq!((found.lineup, found.gave_way.len(), machine.chosen.len()), (MTP, 1, 0));
+}
+
+/// A load that takes all of the time leaves none to count in, which says nothing of the drafter: its
+/// form is late, not "nothing was drafted".
+#[test]
+fn a_load_that_takes_all_of_the_time_leaves_the_form_late() {
+    let mut asks = dense();
+    asks.open = vec![(Kind::Mtp, vec![FILE, Q2, Q4]), (Kind::Dflash, vec![Q4, Q2])];
+    for load in [76.0, 80.0, 100.0] {
+        let mut machine = Machine::new(&[(BOTH, 96.0), (MTP, 90.0), (DFLASH, 88.0), (NONE, 40.0)]);
+        machine.load = load;
+        run(&asks, &mut machine);
+        assert_eq!(machine.chosen.len(), 2);
+        for (kind, chosen) in &machine.chosen {
+            let How::Late(why) = &chosen.how else { panic!("{load}, {kind:?}: {chosen:?}") };
+            assert!(why.contains(&format!("a load takes {load:.0} s")), "{why}");
+        }
+        assert!(!machine.done.iter().any(|done| done.starts_with("count")));
+    }
+    // Nothing drafted in a short time says as little.
+    let mut machine = Machine::new(&[(BOTH, 96.0), (MTP, 90.0), (DFLASH, 88.0), (NONE, 40.0)]);
+    (machine.load, machine.chains) = (40.0, 0);
+    run(&asks, &mut machine);
+    assert!(matches!(machine.chosen[0].1.how, How::Late(_)), "{:?}", machine.chosen);
+}
+
+/// While the form of one drafter is chosen the other stays in the smaller form it was loaded in.
+#[test]
+fn another_form_is_loaded_beside_what_fits() {
+    let mut asks = dense();
+    asks.open = vec![(Kind::Mtp, vec![FILE, Q2, Q4])];
+    let mut machine = Machine::new(&[(BOTH, 110.0), (MTP, 85.0), (DFLASH, 75.0), (NONE, 40.0)]);
+    machine.room = 10;
+    run(&asks, &mut machine);
+    assert_eq!(machine.loads()[..2], ["mtp file, dflash q2", "mtp q2, dflash q2"]);
+    assert_eq!(machine.chosen[0].1.how, How::Decided);
+}
+
 /// A drafter whose first form does not fit is taken in the one that does, without a comparison.
 #[test]
 fn a_form_that_fits_alone_is_not_compared() {
@@ -521,7 +634,13 @@ fn a_form_that_fits_alone_is_not_compared() {
     let found = run(&asks, &mut machine);
     assert_eq!(
         found,
-        Found { lineup: MTP, forms: Forms { mtp: Q4, ..FORMS }, shrunk: None, undecided: None }
+        Found {
+            lineup: MTP,
+            forms: Forms { mtp: Q4, ..FORMS },
+            shrunk: None,
+            gave_way: Vec::new(),
+            undecided: None
+        }
     );
     let [(Kind::Mtp, chosen)] = machine.chosen.as_slice() else { panic!("{:?}", machine.chosen) };
     let How::Undecided(why, Blame::Drafter) = &chosen.how else { panic!("{chosen:?}") };
@@ -658,9 +777,10 @@ fn a_model_too_slow_to_measure_keeps_the_default() {
 }
 
 /// A stop ends it with what is loaded, and nothing is decided; a lack of room beside another model
-/// is passed on.
+/// is passed on where the drafters were named.
 #[test]
 fn a_stop_and_a_lack_of_room_decide_nothing() {
+    let named = asks(&dense().lineups, MTP);
     let rates = [(BOTH, 110.0), (MTP, 85.0), (DFLASH, 75.0), (NONE, 40.0)];
     for stop_after in 1..=3 {
         let mut machine = Machine::new(&rates);
@@ -678,7 +798,7 @@ fn a_stop_and_a_lack_of_room_decide_nothing() {
     for no_room_at in 1..=4 {
         let mut machine = Machine::new(&rates);
         machine.no_room_at = no_room_at;
-        let failed = survey(&dense(), &mut machine).unwrap_err();
+        let failed = survey(&named, &mut machine).unwrap_err();
         assert!(matches!(failed, Failed::Load(LoadError::NoRoom(_))), "{failed:?}");
         // The last of them loads what was decided, which stays.
         assert_eq!(machine.verdict.is_some(), no_room_at == 4);

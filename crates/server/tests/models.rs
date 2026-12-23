@@ -234,7 +234,7 @@ impl Loader for Loads {
         Ok(Box::new(Running { machine: machine.clone(), id, engine, taken, ram, drafting }))
     }
 
-    fn fetches(&self, preset: &Preset) -> Option<String> {
+    fn fetches(&self, preset: &Preset, _: Option<u64>) -> Option<String> {
         let absent = self.0.absent.lock().unwrap().contains_key(&preset.id);
         absent.then(|| format!("the files of {}", preset.id))
     }
@@ -555,7 +555,7 @@ context = 1
     drop(w.models.acquire("a").await.unwrap());
     assert_eq!(
         w.machine.site("a"),
-        Site { beside: false, ram: Some(6), ram_is_rest: false, shared: None }
+        Site { beside: false, ram: Some(6), named_ram: Some(6), ram_is_rest: false, shared: None }
     );
     // The device has room for both; the server's RAM has not.
     drop(w.models.acquire("b").await.unwrap());
@@ -564,7 +564,13 @@ context = 1
     drop(w.models.acquire("c").await.unwrap());
     assert_eq!(
         w.machine.site("c"),
-        Site { beside: true, ram: Some(4), ram_is_rest: true, shared: Some(4) }
+        Site {
+            beside: true,
+            ram: Some(4),
+            named_ram: Some(10),
+            ram_is_rest: true,
+            shared: Some(4)
+        }
     );
     assert!(w.is("b", "loaded") && w.is("c", "loaded"));
 }
@@ -589,7 +595,13 @@ ram = 12
     drop(w.models.acquire("a").await.unwrap());
     assert_eq!(
         w.machine.site("a"),
-        Site { beside: false, ram: Some(24), ram_is_rest: false, shared: Some(24) }
+        Site {
+            beside: false,
+            ram: Some(24),
+            named_ram: Some(24),
+            ram_is_rest: false,
+            shared: Some(24)
+        }
     );
     drop(w.models.acquire("b").await.unwrap());
     assert!(w.is("a", "loaded") && w.is("b", "loaded"));
@@ -629,12 +641,24 @@ ram = 9
     drop(w.models.acquire("a").await.unwrap());
     assert_eq!(
         w.machine.site("a"),
-        Site { beside: false, ram: Some(10), ram_is_rest: false, shared: Some(10) }
+        Site {
+            beside: false,
+            ram: Some(10),
+            named_ram: Some(10),
+            ram_is_rest: false,
+            shared: Some(10)
+        }
     );
     drop(w.models.acquire("b").await.unwrap());
     assert_eq!(
         w.machine.site("b"),
-        Site { beside: true, ram: Some(9), ram_is_rest: true, shared: Some(10) }
+        Site {
+            beside: true,
+            ram: Some(9),
+            named_ram: Some(10),
+            ram_is_rest: true,
+            shared: Some(10)
+        }
     );
     assert_eq!(w.machine.log(), ["load a", "load b"]);
     assert!(w.is("a", "loaded") && w.is("b", "loaded"));
@@ -668,15 +692,15 @@ context = 1
     }
     assert_eq!(
         w.machine.site("a"),
-        Site { beside: false, ram: None, ram_is_rest: false, shared: None }
+        Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None }
     );
     assert_eq!(
         w.machine.site("b"),
-        Site { beside: true, ram: Some(6), ram_is_rest: false, shared: None }
+        Site { beside: true, ram: Some(6), named_ram: Some(6), ram_is_rest: false, shared: None }
     );
     assert_eq!(
         w.machine.site("c"),
-        Site { beside: true, ram: None, ram_is_rest: false, shared: None }
+        Site { beside: true, ram: None, named_ram: None, ram_is_rest: false, shared: None }
     );
     assert_eq!(w.machine.log(), ["load a", "load b", "load c"]);
 }
@@ -940,7 +964,7 @@ load-on-startup = true
     models.wait_loaded("only").await.unwrap();
     assert_eq!(
         machine.site("only"),
-        Site { beside: false, ram: None, ram_is_rest: false, shared: None }
+        Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None }
     );
     clock.advance(1_000_000);
     drop(models.acquire("only").await.unwrap());

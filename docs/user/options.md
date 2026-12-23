@@ -81,7 +81,9 @@ GGUF files of the model. Files that are not in the models directory are fetched 
   <details><summary>Drafters</summary>
 
   A drafter waits out an outage only once a byte of it came since the start. A part of it from an
-  earlier start alone does not hold the model back when the network is gone.
+  earlier start alone does not hold the model back when the network is gone. A drafter that
+  `--drafters` does not name is tried once per start of the server, and for 5 minutes at the most
+  ([models.md](models.md#the-first-load-with-a-drafter)).
 
   </details>
 

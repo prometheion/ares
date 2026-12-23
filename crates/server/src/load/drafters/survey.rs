@@ -18,6 +18,10 @@
 //! **The time**: all of it has [`LIMIT`] after the first load, which is a load's own. The load of
 //! what was chosen is set aside first, and nothing is begun that would not end in time.
 //!
+//! **What does not load** is out of the comparison, and where nobody named the drafters so is what
+//! has no room beside the other models of the server: none of them is unloaded to try it. Where what
+//! was chosen does not load, its fallbacks are loaded in its place ([`Survey::fit_any`]).
+//!
 //! What loads and measures is a [`Bench`], so that a test decides over made-up speeds.
 
 use std::time::{Duration, Instant};
@@ -40,6 +44,9 @@ const FORMS_PART: u32 = 2;
 
 /// The loads and counts there is time for where the first form is counted: three forms at the most.
 const COUNTS: u32 = 3;
+
+/// The least time in which a count may say something.
+const COUNT_LEAST: Duration = Duration::from_secs(5);
 
 /// The time of the first measurement of a lineup, at the least and at the most; a slow model may
 /// have up to [`FIRST_LONGEST`] for the least that is asked.
@@ -201,6 +208,13 @@ pub(super) struct Asks {
     pub open: Vec<(Kind, Vec<Choice>)>,
     /// The forms chosen before, and the first of the open ones.
     pub forms: Forms,
+    /// What is loaded, one after the other, where the lineup that is to draft does not load.
+    pub fallbacks: Vec<Lineup>,
+    /// Nobody named the drafters: one that has no room beside the other models gives way to a
+    /// lineup with less, and no other model is unloaded for it.
+    pub yields: bool,
+    /// Other models of the server are loaded, which take room that a lineup may have alone.
+    pub beside: bool,
 }
 
 impl Asks {
@@ -237,8 +251,48 @@ pub(super) struct Verdict {
     pub lineup: Lineup,
     /// The lineups it was not told apart from.
     pub open: Vec<Lineup>,
+    /// Those of the open ones that did not load.
+    pub unloaded: Vec<Lineup>,
+    /// One of them had no room beside the other models, or none for a useful context.
+    pub no_room: bool,
     /// The numbers, in words.
     pub said: String,
+}
+
+/// A lineup that was to draft and did not load.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GaveWay {
+    pub lineup: Lineup,
+    pub why: String,
+    /// Whose that is; `None`: it had no room beside the other models.
+    pub blame: Option<Blame>,
+}
+
+/// Why a lineup is out of the comparison.
+#[derive(Clone, Debug)]
+enum Out {
+    /// No form of it loaded.
+    Unloaded(String),
+    /// It had no room beside the other models.
+    NoRoom(String),
+    /// Its measurement did not end; whether that holds for the next one too.
+    Slow(String, bool),
+}
+
+impl Out {
+    fn why(&self) -> &str {
+        match self {
+            Out::Unloaded(why) | Out::NoRoom(why) | Out::Slow(why, _) => why,
+        }
+    }
+
+    fn for_good(&self) -> bool {
+        matches!(self, Out::Slow(_, true))
+    }
+
+    fn loaded(&self) -> bool {
+        matches!(self, Out::Slow(..))
+    }
 }
 
 /// What loads and measures for a survey.
@@ -296,6 +350,8 @@ pub(super) struct Found {
     /// Where a drafter was loaded in a smaller form than the one chosen: why, and whose the failure
     /// of the chosen one is.
     pub shrunk: Option<(String, Blame)>,
+    /// The lineups that were to draft before it and did not load.
+    pub gave_way: Vec<GaveWay>,
     /// Why which lineup drafts was not decided, where the measurement ended before it was.
     pub undecided: Option<String>,
 }
@@ -305,8 +361,8 @@ pub(super) struct Found {
 pub(super) enum Failed {
     /// No form of the drafters of this lineup loads, by the first of its loads.
     NoForm(Lineup, LoadError, Blame),
-    /// A load failed for another reason: a lack of room beside another model, a stop, the model
-    /// itself.
+    /// A load failed for another reason: a lack of room beside another model where nothing may give
+    /// way, a stop, the model itself.
     Load(LoadError),
 }
 
@@ -326,8 +382,7 @@ struct Run {
     /// How often it was measured, with what was measured too early to count.
     looks: usize,
     context: u32,
-    /// Why it is out of the comparison, and whether that holds for the next one too.
-    out: Option<(String, bool)>,
+    out: Option<Out>,
 }
 
 /// The state of a survey.
@@ -344,6 +399,7 @@ struct Survey<'a, B> {
     /// What the last load took.
     load: Duration,
     runs: Vec<Run>,
+    gave_way: Vec<GaveWay>,
     stopped: bool,
     /// Why the comparison ended without a verdict.
     undecided: Option<String>,
@@ -368,6 +424,7 @@ pub(super) fn survey<B: Bench>(asks: &Asks, bench: &mut B) -> Result<Found, Fail
         begun: None,
         load: Duration::ZERO,
         runs: runs.collect(),
+        gave_way: Vec::new(),
         stopped: false,
         undecided: None,
     };
@@ -385,18 +442,7 @@ pub(super) fn survey<B: Bench>(asks: &Asks, bench: &mut B) -> Result<Found, Fail
     }
     // A stop leaves the model as it is loaded: nothing is loaded any more.
     if !(survey.stopped && survey.loaded.is_some()) {
-        match survey.fit(lineup) {
-            // The device may have lost room to another program since it was measured: what failed
-            // there says nothing of the drafter beside the head.
-            Err(Failed::NoForm(_, error, _)) if lineup.own().is_some() => {
-                tracing::warn!(
-                    "drafters: the load with {lineup} failed, so the DFlash drafter is loaded \
-                     beside the model's head: {error}"
-                );
-                survey.fit(lineup.beside())?;
-            }
-            fitted => fitted?,
-        }
+        survey.fit_any(lineup)?;
     }
     if let Some(verdict) = verdict.as_ref().filter(|_| !measured) {
         survey.bench.decided(verdict);
@@ -408,7 +454,8 @@ pub(super) fn survey<B: Bench>(asks: &Asks, bench: &mut B) -> Result<Found, Fail
         .filter(|_| !forms.same(survey.forms, lineup))
         .map(|(_, _, why, blame)| (why.clone(), blame.clone()));
     let stopped = survey.stopped.then(|| "a stop ended the load".to_owned());
-    Ok(Found { lineup, forms, shrunk, undecided: survey.undecided.or(stopped) })
+    let Survey { gave_way, undecided, .. } = survey;
+    Ok(Found { lineup, forms, shrunk, gave_way, undecided: undecided.or(stopped) })
 }
 
 impl<B: Bench> Survey<'_, B> {
@@ -472,6 +519,46 @@ impl<B: Bench> Survey<'_, B> {
         Ok(())
     }
 
+    /// Loads `lineup`, or what stands in for it where it does not load: the DFlash drafter beside
+    /// the head in place of the one on a device of its own (the device may have lost room to
+    /// another program since it was measured, which says nothing of the drafter beside the head),
+    /// and then the fallbacks of what was asked.
+    fn fit_any(&mut self, lineup: Lineup) -> Result<(), Failed> {
+        let mut chain = vec![lineup];
+        for next in std::iter::once(lineup.beside()).chain(self.asks.fallbacks.iter().copied()) {
+            let run = self.runs.iter().find(|run| run.lineup == next);
+            let failed = next != Lineup::NONE && run.is_some_and(|run| run.out.is_some());
+            if !chain.contains(&next) && !failed {
+                chain.push(next);
+            }
+        }
+        chain.retain(|next| !self.gave_way.iter().any(|gave| gave.lineup == *next));
+        for (at, next) in chain.iter().enumerate() {
+            let Some(after) = chain.get(at + 1) else { return self.fit(*next) };
+            let (why, blame) = match self.fit(*next) {
+                Err(Failed::NoForm(_, error, blame)) => (error.to_string(), Some(blame)),
+                Err(Failed::Load(LoadError::NoRoom(why))) if self.asks.yields => (why, None),
+                fitted => return fitted,
+            };
+            tracing::warn!(
+                "drafters: the load with {next} failed, so the model is loaded with {after}: {why}"
+            );
+            if next.own().is_none() {
+                self.gave_way.push(GaveWay { lineup: *next, why, blame });
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes `lineup` out of the comparison, since it had no room beside the other models: nobody
+    /// named it, so none of them is unloaded for it.
+    fn no_room(&mut self, lineup: Lineup, why: &str) {
+        tracing::info!("drafters {lineup}: no room beside the other models: {why}");
+        if let Some(run) = self.runs.iter_mut().find(|run| run.lineup == lineup) {
+            run.out = Some(Out::NoRoom(format!("it had no room beside the other models: {why}")));
+        }
+    }
+
     /// Takes `lineup` out of the comparison, since no form of it loads. It is tried again at a later
     /// start: what held it may have been the machine's, and a plan that refuses it takes no time.
     fn unloadable(&mut self, lineup: Lineup, error: &LoadError, blame: &Blame) {
@@ -482,7 +569,7 @@ impl<B: Bench> Survey<'_, B> {
             }
         };
         if let Some(run) = self.runs.iter_mut().find(|run| run.lineup == lineup) {
-            run.out = Some((why, false));
+            run.out = Some(Out::Unloaded(why));
         }
     }
 
@@ -515,6 +602,24 @@ impl<B: Bench> Survey<'_, B> {
                 self.unloadable(lineup, &error, &blame);
                 return Ok(false);
             }
+            Err(Failed::Load(LoadError::NoRoom(why)))
+                if self.asks.yields && self.asks.lineups.len() > 1 =>
+            {
+                self.no_room(lineup, &why);
+                return Ok(false);
+            }
+            // Nothing is compared: what stands in for it is loaded at the end.
+            Err(Failed::NoForm(_, error, blame)) if !self.asks.fallbacks.is_empty() => {
+                let (why, blame) = (error.to_string(), Some(blame));
+                self.gave_way.push(GaveWay { lineup, why, blame });
+                return Ok(false);
+            }
+            Err(Failed::Load(LoadError::NoRoom(why)))
+                if self.asks.yields && !self.asks.fallbacks.is_empty() =>
+            {
+                self.gave_way.push(GaveWay { lineup, why, blame: None });
+                return Ok(false);
+            }
             Err(failed) => return Err(failed),
         }
         let limit = if self.asks.lineups.len() > 1 { LIMIT / FORMS_PART } else { LIMIT };
@@ -537,6 +642,19 @@ impl<B: Bench> Survey<'_, B> {
         }
         // A model so slow that another form could not be counted after it is not counted for long.
         let mut each = (limit / COUNTS).saturating_sub(self.load) / open.len().max(1) as u32;
+        // Where the load took all of it, a count would say nothing, and nothing of the drafter.
+        if each < COUNT_LEAST {
+            let why = format!(
+                "a load takes {:.0} s, which leaves {:.0} s to count its drafts",
+                self.load.as_secs_f64(),
+                each.as_secs_f64()
+            );
+            for Open { kind, candidates, measured, .. } in open {
+                let how = How::Late(why.clone());
+                self.end(kind, Chosen { form: candidates[0], measured, how });
+            }
+            return Ok(true);
+        }
         while !open.is_empty() {
             let begun = self.bench.now();
             let mut left = Vec::new();
@@ -567,17 +685,23 @@ impl<B: Bench> Survey<'_, B> {
                 }
                 break;
             }
-            let mut forms = self.forms;
+            // The others stay as they were loaded, smaller where they did not fit as chosen.
+            let mut forms = self.forms_of(lineup);
             for drafter in &open {
                 forms.set(drafter.kind, drafter.candidates[drafter.at]);
             }
             match self.load(lineup, forms) {
                 Ok(()) => {}
-                Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why).into()),
+                Err(LoadError::NoRoom(why)) if !self.asks.yields => {
+                    return Err(LoadError::NoRoom(why).into());
+                }
                 Err(error) if self.bench.stopped() => return Err(error.into()),
                 Err(error) => {
                     // Not expected of a smaller one.
-                    let blame = self.bench.blame();
+                    let blame = match &error {
+                        LoadError::NoRoom(_) => Blame::Other("beside the other models".to_owned()),
+                        _ => self.bench.blame(),
+                    };
                     for drafter in open {
                         let Open { kind, candidates, at, measured } = drafter;
                         let why = format!("{} does not load: {error}", candidates[at].title());
@@ -625,6 +749,9 @@ impl<B: Bench> Survey<'_, B> {
         let base = drafter.measured[0].1;
         let ended = if drafter.at > 0 {
             found.is_as_good_as(&base).then_some((form, How::Decided))
+        } else if base.tested[0] == 0 && time < COUNT_LIMIT {
+            let why = format!("nothing was drafted in the {:.0} s there were", time.as_secs_f64());
+            Some((form, How::Late(why)))
         } else if base.tested[0] == 0 {
             // The drafter as the model is loaded with it on these devices: the same at every load.
             let why = "nothing was drafted with it as the model is loaded".to_owned();
@@ -676,6 +803,10 @@ impl<B: Bench> Survey<'_, B> {
                         self.unloadable(lineup, &error, &blame);
                         continue;
                     }
+                    Err(Failed::Load(LoadError::NoRoom(why))) if self.asks.yields => {
+                        self.no_room(lineup, &why);
+                        continue;
+                    }
                     // The model alone does not load where it did with drafters: something of the
                     // moment, which leaves the others to compare.
                     Err(Failed::Load(error))
@@ -724,7 +855,7 @@ impl<B: Bench> Survey<'_, B> {
                         let sure = time.most >= first.took.mul_f64(1.5);
                         let took = first.took.as_secs_f64();
                         let why = format!("{why}, where the first took {took:.0} s");
-                        self.runs[at].out = Some((why, sure));
+                        self.runs[at].out = Some(Out::Slow(why, sure));
                     }
                 },
                 Ok(Within::Stopped) => {
@@ -868,8 +999,8 @@ impl<B: Bench> Survey<'_, B> {
             if *at == best {
                 return false;
             }
-            if let Some((_, for_good)) = run.out {
-                return !for_good;
+            if let Some(out) = &run.out {
+                return !out.for_good();
             }
             if run.speeds.is_empty() {
                 // Slower on a device of its own than what drafts, the DFlash drafter is hardly
@@ -947,7 +1078,7 @@ impl<B: Bench> Survey<'_, B> {
             (_, Some(_)) => Vec::new(),
             (Some(best), None) => self.not_told_apart(best),
             (None, None) => (0..self.runs.len())
-                .filter(|at| self.runs[*at].out.as_ref().is_some_and(|(_, good)| !good))
+                .filter(|at| self.runs[*at].out.as_ref().is_some_and(|out| !out.for_good()))
                 .collect(),
         };
         // In doubt between a drafter and none the drafter drafts until they are told apart, the
@@ -960,11 +1091,23 @@ impl<B: Bench> Survey<'_, B> {
             open.push(none);
             (best, lineup) = (Some(drafts), self.runs[drafts].lineup);
         }
+        // What leaves too short a context beside another model may not alone.
+        let short = |at: &usize| {
+            let run = &self.runs[*at];
+            let than = best.map(|best| &self.runs[best]);
+            !open.contains(at)
+                && run.out.is_none()
+                && !run.speeds.is_empty()
+                && than.is_some_and(|than| short_of_context(run, than))
+        };
+        let short: Vec<usize> =
+            (0..self.runs.len()).filter(|at| asks.beside && short(at)).collect();
+        open.extend(&short);
         let mut said: Vec<String> = Vec::new();
         said.extend(gave_up);
         for run in &self.runs {
             said.push(match (&run.out, run.speeds.is_empty()) {
-                (Some((why, _)), _) => format!("{}: {why}", run.lineup),
+                (Some(out), _) => format!("{}: {}", run.lineup, out.why()),
                 (None, true) => format!("{} was not measured", run.lineup),
                 (None, false) => {
                     let looks = match run.speeds.len() {
@@ -993,9 +1136,14 @@ impl<B: Bench> Survey<'_, B> {
                 }
             }
         }
-        let open = open.into_iter().map(|at| self.runs[at].lineup).collect();
+        let out_of = |at: &&usize| self.runs[**at].out.as_ref();
+        let unloaded = open.iter().filter(|at| out_of(at).is_some_and(|out| !out.loaded()));
+        let unloaded = unloaded.map(|at| self.runs[*at].lineup).collect();
+        let no_room =
+            !short.is_empty() || open.iter().any(|at| matches!(out_of(&at), Some(Out::NoRoom(_))));
+        let open = open.iter().map(|at| self.runs[*at].lineup).collect();
         let said = format!("{}; measured in {took:.0} s", said.join("; "));
-        Verdict { lineup, open, said }
+        Verdict { lineup, open, unloaded, no_room, said }
     }
 }
 
