@@ -160,6 +160,38 @@ alternating runs on the server before a claim of speed is made for Flash-Next. T
 switch for chains now; build `bf7cc238` for its `--draft-trees off`, or use `qwen35_run
 --no-trees` on a model it can load.
 
+## A branch of a tree cut as the row alone: plain and streamed agree again (2026-12-22, #457)
+
+Since the trees, `real_drafts` failed on main: the same greedy request asked plain and then
+streamed gave other tokens on the 27B (IQ2_XXS with its MTP block, one card; the glimmer-trees
+lane's runs of 2026-12-21: hashes `3e1844f7` against `e5def52f` for the English question at
+160 tokens, `c40d1a3b` against `9837ffac` for the Rust question at 300). Which shape a step
+verifies (a tree, a chain, no drafts) is chosen from measured prices and the acceptance the
+server has learnt, so two requests verify other shapes; the reply must not depend on it.
+
+The cause was the attention planner: a node of a branch, whose ancestors' cells are not the cells
+before its own, was cut into pieces by the ranges it reads, while the row alone at the position of
+its depth is cut by its cells, and the pieces' partial states merge in rounded sums. Both
+planners now cut a tree row as the row alone (`Planner::tree_pieces`); the planner test of a
+branch fails with the old cut ("swap None": other pieces).
+
+Branch `fix/determinism` at `8a43d353` (debug test build), CUDA, 2026-12-22 02:00 to 02:08,
+load 1.4 to 5.4: `real_drafts` 5 of 5 (436 s), among them
+`the_reply_with_drafts_is_the_reply_without` (one card, then both cards in a tensor split,
+greedy and sampled, three questions) and the DFlash test on both cards.
+
+A probe that asks each of the three questions three times plain and three times streamed on one
+server (one card, 300 tokens) gave one hash per question on main and on the branch alike: after
+the first request the n-gram drafter knows the reply, the steps verify long chains that are
+accepted whole (129 to 130 drafts proposed and accepted against 92 accepted of 129 at the first
+request), and the shapes of the failing requests do not come up. The suite is the check.
+
+A first load of the suite's servers on an empty data directory measures the MTP block as it is,
+in Q4 and in Q2 to choose what is kept (97 s for the IQ2_XXS file, 173 s for Q4_K_S on two
+cards, on the loaded machine), and logs nothing for longer than the suite's minute per line: the
+suite fails at the load. A start of each server once with the suite's data directory, without
+the limit, keeps the choice for the suite's loads.
+
 ## A tree across the position where a tile leaves the exact cells (2026-12-22, #469)
 
 With K or V in `q7` to `q4`, a node of a tree past that position read the tile from the exact pool

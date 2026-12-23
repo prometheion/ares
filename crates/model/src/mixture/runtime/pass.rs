@@ -1786,6 +1786,7 @@ mod tests {
                     xf16: ares_gpu::DevicePtr::NULL,
                     record: ares_gpu::DevicePtr::NULL,
                     plan: ares_gpu::DevicePtr::NULL,
+                    sum: ares_gpu::DevicePtr::NULL,
                 };
                 first += rows;
                 chunk

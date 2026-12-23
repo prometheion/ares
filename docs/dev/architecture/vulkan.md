@@ -804,7 +804,8 @@ session run on Vulkan devices with the kernels above.
 - **Prompts** run as on CUDA: wide steps, steps on lent VRAM and passes layer by layer
   ([flash-next-prompts.md](flash-next-prompts.md)) on the
   [many-row expert kernels](#the-many-row-expert-kernels). A device that cannot run those
-  (`MixtureGpu::no_expert_rows`: no `shaderFloat16`, or under 39 424 bytes of shared memory) reads
+  (`MixtureGpu::no_expert_rows`: no `shaderFloat16` or `shaderBufferInt64Atomics`, or under 39 424
+  bytes of shared memory) reads
   a prompt through the decode kernels eight rows a step, and the load's log says why;
   `--ubatch-size` or `--batch-size` above eight is refused there by name.
 - **One queue** serves a device's streams: the misses a round waits for go up between the
@@ -948,15 +949,15 @@ its plan byte for byte (`RowsPlan` reads both backends').
   signed byte) lies behind the values: CUDA keeps an f32 per 64, in as many bytes. The down kernel
   brings a pair's blocks to its largest exponent as it loads them, since a cooperative matrix takes
   no factor per column.
-- **The sum into a row** is the atomic addition of f32 (`shaderBufferFloat32AtomicAdd`: NVIDIA, RADV
-  from GFX11 on) in the matrices' kernels, and a loop of compare and swap in the tiles', which run on
-  devices without it. A row's sum can differ in its last bit from run to run, as on CUDA.
+- **The sum into a row** is fixed point in 64-bit integers, in CUDA's units (`expert_rows_sum.glsl`,
+  `expert_rows_sum.comp`; [kernels.md](kernels.md)), added atomically: the same bits in any order.
+  It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.
 - **The f16 activations** are this backend's dense rows; `Kernels::f16_activation_sections` tells
   the pass where the rows of a micro-batch go in its chunk.
 - Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path, a kernel for items of 8 pairs.
 - **Tests** (`tests/expert_rows.rs`, CUDA's twins with the same bounds): the plan, every type in both
   roles and at real widths against the exact layer, missing experts, a row alone and in a batch, rows
-  of any magnitude; `ARES_TEST_VULKAN_PLAIN=1` runs them on the tiles. Through the traits against
+  of any magnitude, a row's sum in any order of its adds; `ARES_TEST_VULKAN_PLAIN=1` runs them on the tiles. Through the traits against
   CUDA: `crates/gpu/tests/mixture_traits.rs`; in the pipeline: the `_on_vulkan` twins of
   `qwen4exp_device` and `qwen4exp_runtime`.
 

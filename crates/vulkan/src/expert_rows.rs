@@ -10,8 +10,10 @@
 //! 2. [`ExpertRowKernels::rows_gate_up`] computes `silu(gate x) * (up x)` of every pair as f16
 //!    into the hidden buffer.
 //! 3. [`ExpertRowKernels::rows_down`] multiplies the hidden values by down, scales by the router
-//!    weights and adds to the rows atomically: the order in which a row's experts are added
-//!    depends on the schedule, so a sum can differ in its last bit from run to run, as on CUDA.
+//!    weights and adds to the rows' sums atomically, in fixed point ([`ExpertShape::rows_sum_bytes`],
+//!    the units of `ares_cuda`'s): integers add up to the same bits in any order.
+//! 4. [`ExpertRowKernels::rows_sum_fold`] adds the rows' sums, rounded once to f32, to their
+//!    outputs; [`ExpertRowKernels::rows_sum_add`] adds f32 sums computed elsewhere to them.
 //!
 //! Stages 2 and 3 are `shaders/expert_rows_head.glsl` and `expert_rows_core.glsl` over the
 //! decoders of the dense tile kernels (`mmd_<type>.glsl`), so every weight type has them. They
@@ -40,6 +42,7 @@ use crate::stream::Stream;
 use crate::weights::{check_alignment, image};
 
 static PLAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_rows_plan.spv"));
+static SUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_rows_sum.spv"));
 
 /// The sizes of an item the plan may be cut for: `ares_cuda::ROWS_TILES`.
 pub const ROWS_TILES: [u32; 4] = [8, 16, 32, 64];
@@ -272,6 +275,19 @@ impl ExpertShape {
         (2 * u64::from(self.n_ff) * self.row_pairs(n_rows)).next_multiple_of(16)
     }
 
+    /// Bytes of the fixed-point sums of the routed experts of `n_rows` rows that
+    /// [`ExpertRowKernels::rows_down`] adds to: 8 bytes a value, `n_embd` values a row.
+    pub fn rows_sum_bytes(&self, n_rows: u32) -> u64 {
+        8 * u64::from(self.n_embd) * u64::from(n_rows)
+    }
+
+    /// Where the f32 factors of the rows lie in their activations
+    /// ([`ExpertShape::rows_activation_bytes`]), one a row: the power of two each was divided by.
+    /// They set the fixed point of the rows' sums.
+    pub fn rows_activation_scales_offset(&self, n_rows: u32) -> u64 {
+        self.rows_activation_bytes(n_rows) - 4 * u64::from(n_rows)
+    }
+
     /// Bytes of the activations of `n_rows` rows as the many-row kernels read them: those of
     /// [`PrefillPath::F16`].
     pub fn rows_activation_bytes(&self, n_rows: u32) -> u64 {
@@ -298,6 +314,7 @@ pub struct ExpertRowKernels {
     kernels: Kernels,
     family: PrefillKernels,
     plan: Function,
+    sum: Function,
     typed: Vec<Typed>,
 }
 
@@ -308,6 +325,11 @@ fn unsupported(physical: &Physical) -> Option<String> {
     }
     if !physical.shader_float16 {
         return Some("it lacks shaderFloat16, in which they hold weights and activations".into());
+    }
+    if !physical.atomic_int64 {
+        return Some(
+            "it lacks shaderBufferInt64Atomics, with which they add the experts of a row".into(),
+        );
     }
     if physical.max_shared_memory < SHARED_BYTES {
         return Some(format!(
@@ -326,7 +348,8 @@ fn unsupported(physical: &Physical) -> Option<String> {
 
 impl ExpertRowKernels {
     /// Why `device` cannot run these kernels, if it cannot: they need the quantized weight
-    /// kernels' features, f16 arithmetic, 39424 bytes of shared memory and a workgroup of 1024.
+    /// kernels' features, f16 arithmetic, 64-bit atomics, 39424 bytes of shared memory and a
+    /// workgroup of 1024.
     pub fn unsupported(device: &Device) -> Option<String> {
         unsupported(device.physical())
     }
@@ -346,16 +369,8 @@ impl ExpertRowKernels {
         let family = kernels
             .prefill_family()
             .filter(|_| kernels.has_prefill_path(PrefillPath::F16))
-            .ok_or_else(|| refuse("the device has no f16 prefill kernels".into()))?;
-        // The cooperative matrices' kernels add the experts with the atomic addition of f32,
-        // which every device with such matrices known has; one without it takes the tiles, which
-        // compare and swap.
-        let family = match family.kernels {
-            PrefillKernels::Cooperative if device.physical().atomic_f32_add => {
-                PrefillKernels::Cooperative
-            }
-            _ => PrefillKernels::Tiles,
-        };
+            .ok_or_else(|| refuse("the device has no f16 prefill kernels".into()))?
+            .kernels;
         let sizes = |role: &str, name: &str| -> Result<Sizes> {
             let (letter, pairs): (_, &[u32]) = match family {
                 PrefillKernels::Cooperative => ("m", &MATRIX_PAIRS),
@@ -386,6 +401,7 @@ impl ExpertRowKernels {
             kernels: kernels.clone(),
             family,
             plan: Module::load(device, PLAN)?.function("main")?,
+            sum: Module::load(device, SUM)?.function("main")?,
             typed,
         })
     }
@@ -545,12 +561,11 @@ impl ExpertRowKernels {
         let geometry = || Error::invalid("expert shape", "sizes overflow");
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
-        let scales = shape.rows_activation_bytes(n_rows) - 4 * u64::from(n_rows);
         let args = Args::new()
             .ptr(addresses)
             .ptr(plan)
             .ptr(act)
-            .ptr(act.offset(scales))
+            .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
             .ptr(hidden)
             .ptr(hidden.offset(shape.rows_exponents_offset(n_rows)))
             .ptr(self.kernels.quantized()?.tables())
@@ -576,13 +591,14 @@ impl ExpertRowKernels {
 
     /// Multiplies the hidden values of every pair of the plan whose expert has an address by the
     /// expert's down matrix and the pair's router weight and adds the product to the pair's row of
-    /// `out` (`ares_cuda::ExpertRowKernels::rows_down`).
+    /// `sum`, the rows' fixed-point sums (`ares_cuda::ExpertRowKernels::rows_down`). `act` are the
+    /// activations gate and up took: the factors of the rows are read of them.
     ///
     /// # Safety
     ///
     /// Those of [`ExpertRowKernels::rows_gate_up`], and: `hidden` must hold what that wrote for
-    /// this plan and these `addresses` (or a table with the same experts present); `out` `n_rows *
-    /// n_embd` f32, 4-byte aligned, overlapping nothing else named.
+    /// this plan and these `addresses` (or a table with the same experts present); `sum`
+    /// [`ExpertShape::rows_sum_bytes`] bytes, 8-byte aligned, overlapping nothing else named.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rows_down(
         &self,
@@ -592,14 +608,16 @@ impl ExpertRowKernels {
         tile: u32,
         addresses: DevicePtr,
         plan: DevicePtr,
+        act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         let pairs = Self::check_call(shape, n_rows, tile)?;
         check_alignment("expert addresses", addresses, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("hidden values", hidden, 16)?;
-        check_alignment("expert output", out, 4)?;
+        check_alignment("activations", act, 16)?;
+        check_alignment("experts' sums", sum, 8)?;
         let geometry = || Error::invalid("expert shape", "sizes overflow");
         let down_offset =
             u32::try_from(shape.down_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
@@ -608,8 +626,8 @@ impl ExpertRowKernels {
             .ptr(plan)
             .ptr(hidden)
             .ptr(hidden.offset(shape.rows_exponents_offset(n_rows)))
-            .ptr(out)
-            .ptr(DevicePtr::NULL)
+            .ptr(sum)
+            .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
             .ptr(self.kernels.quantized()?.tables())
             .u32(down_offset)
             .u32(shape.n_ff)
@@ -639,13 +657,85 @@ impl ExpertRowKernels {
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller's guarantees are those of the functions called.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
-            self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
+            self.rows_down(stream, shape, n_rows, tile, addresses, plan, act, hidden, sum)
         }
+    }
+
+    /// Adds the f32 values of `n_rows` rows at `x` to their fixed-point sums at `sum`
+    /// (`ares_cuda::ExpertRowKernels::rows_sum_add`): sums of experts computed elsewhere, such as
+    /// the CPU's. `factors` are the rows' factors, as their activations hold them
+    /// ([`ExpertShape::rows_activation_scales_offset`]).
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `sum` must address `n_rows *
+    /// n_embd` sums (8 bytes each, 8-byte aligned), `x` as many f32 values and `factors` `n_rows`
+    /// f32 values, `sum` overlapping neither.
+    pub unsafe fn rows_sum_add(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantees.
+        unsafe { self.launch_sum(stream, shape, n_rows, factors, sum, x, 0) }
+    }
+
+    /// Adds the fixed-point sums of `n_rows` rows at `sum`, each rounded once to f32, to their f32
+    /// values at `out` (`ares_cuda::ExpertRowKernels::rows_sum_fold`), once every
+    /// [`ExpertRowKernels::rows_down`] and [`ExpertRowKernels::rows_sum_add`] of the layer has
+    /// added to them.
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertRowKernels::rows_sum_add`], with `out` for `x`.
+    pub unsafe fn rows_sum_fold(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        out: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantees.
+        unsafe { self.launch_sum(stream, shape, n_rows, factors, sum, out, 1) }
+    }
+
+    /// A launch of `shaders/expert_rows_sum.comp`.
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertRowKernels::rows_sum_add`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_sum(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+        mode: u32,
+    ) -> Result<()> {
+        let values = n_rows.checked_mul(shape.n_embd).ok_or_else(|| {
+            Error::invalid("experts' sums", format!("{n_rows} rows of {} values", shape.n_embd))
+        })?;
+        if values == 0 {
+            return Ok(());
+        }
+        check_alignment("experts' sums", sum, 8)?;
+        let args = Args::new().ptr(sum).ptr(x).ptr(factors).u32(shape.n_embd).u32(values).u32(mode);
+        // SAFETY: the argument list matches expert_rows_sum.comp; the ranges are the caller's.
+        unsafe { self.sum.launch(stream, self.grid(values.div_ceil(256)), args) }
     }
 }
 

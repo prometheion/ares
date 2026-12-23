@@ -336,25 +336,51 @@ fn read_test(file: &Path, amount: Amount) -> std::io::Result<(bool, Rate, Rate)>
     }
     let sequential = rate(read, SEQUENTIAL_BLOCK, 1, begun.elapsed().as_secs_f64());
 
-    let random = random_reads(&opened, usable, amount.random)?;
+    let random = random_reads(&opened, usable, amount.random, 0)?;
     Ok((direct, sequential, random))
 }
 
 /// The rate at which `file` reads `bytes` at random places spread over it, from several threads
 /// (as the self-check's test at random places), and whether the reads went past the page cache:
-/// what a load takes as the price of an expert read from the drive (`ares_runtime::worth::ExpertPrices::drive`).
-pub(crate) fn random_rate(file: &Path, bytes: u64) -> std::io::Result<(bool, Rate)> {
+/// what a load takes as the price of an expert read from the drive
+/// (`ares_runtime::worth::ExpertPrices::drive`). The fastest of `rounds` rounds counts, each at
+/// other places, and the slowest round's rate comes beside it: other work on the drive (a
+/// build that writes, another reader) makes a round slower, never faster. One round measured
+/// 0.79 to 1.17 GiB/s from start to start on one machine, and the plan of the near pages of K
+/// and V followed it (#363).
+pub(crate) fn random_rate(file: &Path, bytes: u64, rounds: u32) -> std::io::Result<RandomRate> {
     let (direct, opened) = open(file)?;
     let usable = opened.metadata()?.len() / ALIGN as u64 * ALIGN as u64;
     if usable < RANDOM_BLOCK as u64 {
         return Err(std::io::Error::other("the file is smaller than one read"));
     }
-    Ok((direct, random_reads(&opened, usable, bytes)?))
+    let mut fastest = random_reads(&opened, usable, bytes, 0)?;
+    let mut slowest = fastest.bytes_per_second;
+    for round in 1..rounds {
+        let rate = random_reads(&opened, usable, bytes, round)?;
+        slowest = slowest.min(rate.bytes_per_second);
+        if rate.bytes_per_second > fastest.bytes_per_second {
+            fastest = rate;
+        }
+    }
+    Ok(RandomRate { direct, fastest, slowest, rounds: rounds.max(1) })
+}
+
+/// What [`random_rate`] measured.
+#[derive(Debug, Clone)]
+pub(crate) struct RandomRate {
+    /// Whether the reads went past the page cache.
+    pub direct: bool,
+    /// The fastest round, which counts.
+    pub fastest: Rate,
+    /// The bytes a second of the slowest round.
+    pub slowest: f64,
+    pub rounds: u32,
 }
 
 /// Reads `amount` bytes of the first `usable` of `opened` at random places, from
-/// [`RANDOM_THREADS`] threads at once.
-fn random_reads(opened: &File, usable: u64, amount: u64) -> std::io::Result<Rate> {
+/// [`RANDOM_THREADS`] threads at once; `round` draws other places than the rounds before.
+fn random_reads(opened: &File, usable: u64, amount: u64, round: u32) -> std::io::Result<Rate> {
     let blocks = usable / RANDOM_BLOCK as u64;
     let per_thread = amount.div_ceil(u64::from(RANDOM_THREADS) * RANDOM_BLOCK as u64);
     let begun = Instant::now();
@@ -363,7 +389,10 @@ fn random_reads(opened: &File, usable: u64, amount: u64) -> std::io::Result<Rate
             .map(|thread| {
                 scope.spawn(move || -> std::io::Result<u64> {
                     let mut buffer = Aligned::new(RANDOM_BLOCK);
-                    let mut draw = 0x2545_f491_4f6c_dd1d_u64 ^ (u64::from(thread) << 32) | 1;
+                    let mut draw = 0x2545_f491_4f6c_dd1d_u64
+                        ^ (u64::from(thread) << 32)
+                        ^ (u64::from(round) << 48)
+                        | 1;
                     let mut read = 0;
                     for _ in 0..per_thread {
                         draw ^= draw << 13;
@@ -456,5 +485,21 @@ mod tests {
         let random = drive.random.unwrap();
         assert_eq!(random.bytes, 4 << 20);
         assert!(random.bytes_per_second > 0.0);
+    }
+
+    #[test]
+    fn the_drive_rate_of_a_load_is_the_fastest_of_its_rounds() {
+        let dir = std::env::temp_dir().join(format!("ares-drive-rounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.bin");
+        std::fs::write(&file, vec![7u8; 8 << 20]).unwrap();
+        // One read of 1 MiB from each of the four threads a round.
+        let rate = random_rate(&file, 4 << 20, 3);
+        let one = random_rate(&file, 4 << 20, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (rate, one) = (rate.unwrap(), one.unwrap());
+        assert_eq!((rate.rounds, rate.fastest.bytes), (3, 4 << 20));
+        assert!(rate.fastest.bytes_per_second >= rate.slowest && rate.slowest > 0.0, "{rate:?}");
+        assert_eq!((one.rounds, one.slowest), (1, one.fastest.bytes_per_second));
     }
 }

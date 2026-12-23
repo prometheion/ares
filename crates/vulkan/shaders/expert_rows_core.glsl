@@ -222,28 +222,6 @@ void setup_exponents() {
     }
 }
 
-void add_out(uint64_t at, float v) {
-#if ER_COOP
-    atomicAdd(FloatRef(at).v[0], v, gl_ScopeQueueFamily, gl_StorageSemanticsNone,
-              gl_SemanticsRelaxed);
-#else
-    // A device without cooperative matrices may lack the atomic addition of f32
-    // (`shaderBufferFloat32AtomicAdd`: AMD's before RDNA3, Intel's before Arc).
-    PlanWords cell = PlanWords(at);
-    uint seen = cell.v[0];
-    for (;;) {
-        const uint before = atomicCompSwap(
-            cell.v[0], seen, floatBitsToUint(uintBitsToFloat(seen) + v), gl_ScopeQueueFamily,
-            gl_StorageSemanticsNone, gl_SemanticsRelaxed, gl_StorageSemanticsNone,
-            gl_SemanticsRelaxed);
-        if (before == seen) {
-            break;
-        }
-        seen = before;
-    }
-#endif
-}
-
 void epilogue(uint weight_tile, PlanAt l) {
     // Consecutive invocations add to consecutive values of one row.
     const uint r = tid & 63u;
@@ -253,7 +231,9 @@ void epilogue(uint weight_tile, PlanAt l) {
             const uint pos = item_first + n;
             const float weight = uintBitsToFloat(plan_word(l.weight, pos));
             const float v = ldexp(staged_sum(n, r), row_exponent[n]) * weight;
-            add_out(pc.output_ + 4 * (uint64_t(pair_row[n]) * pc.n_out + weight_tile * MT + r), v);
+            const int shift = sum_shift(ldf1(pc.beside + 4 * uint64_t(pair_row[n])));
+            sum_add(pc.output_ + 8 * (uint64_t(pair_row[n]) * pc.n_out + weight_tile * MT + r),
+                    ldexp(v, shift));
         }
     }
 }
@@ -292,7 +272,7 @@ void epilogue(uint weight_tile, PlanAt l) {
     const uint64_t at = pc.output_ + 2 * (uint64_t(pos) * pc.n_out + block * HIDDEN_BLOCK);
     OutVec4(at).v[0] = packed[0];
     OutVec4(at + 16).v[0] = packed[1];
-    OutByte(pc.exponents + uint64_t(pos) * (pc.n_out / HIDDEN_BLOCK) + block).v[0] = int8_t(e);
+    OutByte(pc.beside + uint64_t(pos) * (pc.n_out / HIDDEN_BLOCK) + block).v[0] = int8_t(e);
 }
 
 #endif

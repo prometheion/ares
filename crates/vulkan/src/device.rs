@@ -350,7 +350,8 @@ impl Device {
             .storage_buffer8_bit_access(quantized)
             // Cooperative matrices are used under the Vulkan memory model, with f16 operands.
             .vulkan_memory_model(quantized || cooperative)
-            .shader_float16(float16_enabled(physical));
+            .shader_float16(float16_enabled(physical))
+            .shader_buffer_int64_atomics(physical.atomic_int64);
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
             .shader_integer_dot_product(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -382,12 +383,6 @@ impl Device {
         if physical.device_fault {
             extensions.push(ash::ext::device_fault::NAME.as_ptr());
             features = features.push_next(&mut fault_features);
-        }
-        let mut atomic_features = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
-            .shader_buffer_float32_atomic_add(true);
-        if physical.atomic_f32_add {
-            extensions.push(ash::ext::shader_atomic_float::NAME.as_ptr());
-            features = features.push_next(&mut atomic_features);
         }
         // A subgroup width of the engine's own, where the kernels need one required
         // (`Physical::required_subgroup`) or the tile kernels need 32 (`Physical::runs_32`).

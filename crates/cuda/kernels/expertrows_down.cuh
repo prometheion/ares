@@ -1,7 +1,7 @@
 // Down of the items of a plan on the tensor cores, with the router weights and the sum
-// into the rows' outputs:
+// into the rows' sums of the routed experts:
 //
-//   out[row] += sum over the row's picks of weight * (down_e hidden[pair])
+//   sum[row] += sum over the row's picks of weight * (down_e hidden[pair])
 //
 // A thread block takes an item and 64 of the n_embd output values, a warp 16 of them
 // (rows g and g + 8 of its slab). The weights are the A operand again, Q2_0 decoded in
@@ -24,16 +24,42 @@
 // for); expertrows_mm.cuh makes one of any item decoder of the dense tile kernels.
 //
 // The experts' outputs are added to the rows with `red.add` of weight * value into the row
-// of `out` (`atomic` 1): the order in which a row's experts are added depends on the
-// schedule, so the sum can differ in its last bit from run to run. The kernel keeps the
-// branch of the ordered sum the engine had (`atomic` 0: the value into
-// `scratch[pair][n_embd]`), which the host never takes since 2026-11-24: without it nvcc
-// lays out the kernel of 16 pairs of ErQ20 in 64 registers instead of 70, and that kernel
-// was 5 % slower (examples/expert_types_bench, Q2_0 down at 64 rows on an RTX 4070). To go
-// in the pass over all kernels, with a measured layout.
+// of `sum` (`atomic` 1), in fixed point: 64-bit integers in units of a row's own size
+// (ares_er_sum_shift). Integers add up to the same bits in any order, so the sum of a row's
+// picks does not depend on the schedule, on which round of a layer (`mixture/misses.rs`)
+// computed which expert, or on when the CPU's sums came (ares_er_sum_add); the row's sum is
+// rounded to f32 once and added to the layer's output at the end of the layer
+// (ares_er_sum_fold). With f32 `red.add` the sum differed in its last bits from run to run,
+// and the 35B carried that over a prompt of a few thousand rows to another first token
+// (#362). The kernel keeps the branch of the ordered sum the engine had
+// (`atomic` 0: the value, in the units of its row's sum, into `scratch[pair][n_embd]`), which
+// the host never takes since
+// 2026-11-24: without it nvcc lays out the kernel of 16 pairs of ErQ20 in 64 registers
+// instead of 70, and that kernel was 5 % slower (examples/expert_types_bench, Q2_0 down at
+// 64 rows on an RTX 4070). To go in the pass over all kernels, with a measured layout.
 #pragma once
 
 #include "expertrows_gate_up.cuh"
+
+// The fixed point of a row's sum: a unit of the integer is 4^e / 2^ARES_ER_SUM_BITS of
+// value, where 2^e is the power of two the row's activations were divided by (their largest
+// magnitude lies in [2^(e - 1), 2^e), `layer_act_f16.cuh`). The experts' output grows as the
+// square of their input (gate times up), so a row's sum holds up to 2^31 times 4^e in
+// magnitude, to 4^e / 2^32, whatever the size of the row: far more than f32 keeps of a
+// product of f16 values, and far more than an expert's output reaches (a few times 4^e).
+#define ARES_ER_SUM_BITS 32
+
+// The power of two a value of a row whose activations were divided by `factor` is multiplied
+// by to be in the units of its sum (e kept within what f32 holds of 2^(32 - 2 e)).
+static __device__ __forceinline__ int ares_er_sum_shift(float factor) {
+    const int e = max(-47, min(79, ilogbf(factor)));
+    return ARES_ER_SUM_BITS - 2 * e;
+}
+
+// `v`, in the units of its row's sum already, rounded to the nearest unit.
+static __device__ __forceinline__ unsigned long long ares_er_fixed(float v) {
+    return static_cast<unsigned long long>(__float2ll_rn(v));
+}
 
 // Q2_0: 64 values in 18 bytes: f16 d, 16 bytes of 2-bit codes, value j in byte j / 4 at
 // shift 2 (j % 4); value = d * (code - 1).
@@ -70,8 +96,8 @@ struct ErQ20 {
 template <class D, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_down(
     const uint64_t* __restrict__ expert_addr, uint32_t down_offset, uint8_t* plan_bytes, const __half* __restrict__ hidden,
-    const float* __restrict__ hscale, float* __restrict__ out, float* __restrict__ scratch, uint32_t n_ff, uint32_t n_embd,
-    uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {
+    const float* __restrict__ hscale, const float* __restrict__ factors, unsigned long long* __restrict__ sum,
+    float* __restrict__ scratch, uint32_t n_ff, uint32_t n_embd, uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 128;
     extern __shared__ __align__(16) uint8_t dyn_smem[];
@@ -103,9 +129,12 @@ static __device__ __forceinline__ void ares_er_down(
     const uint32_t nb_act = (count + 7) >> 3;
     const uint32_t n_blocks = n_ff >> 6;
 
+    // A pair's weight carries the power of two of its row's fixed point (ares_er_sum_shift),
+    // so its products come out in the units of the row's sum.
     for (uint32_t i = threadIdx.x; i < NMAX; i += ARES_ER_THREADS) {
-        rows_sm[i] = i < count ? plan.pair_row()[item.first + i] : 0;
-        weight_sm[i] = i < count ? plan.pair_weight()[item.first + i] : 0.0f;
+        const uint32_t row = i < count ? plan.pair_row()[item.first + i] : 0;
+        rows_sm[i] = row;
+        weight_sm[i] = i < count ? ldexpf(plan.pair_weight()[item.first + i], ares_er_sum_shift(factors[row])) : 0.0f;
     }
     if (D::TABLE_BYTES > 0) {
         D::init(tab);
@@ -222,9 +251,9 @@ static __device__ __forceinline__ void ares_er_down(
                     const float w = weight_sm[col];
                     const float va = acc[nb][e] * w, vb = acc[nb][2 + e] * w;
                     if (atomic != 0) {
-                        float* dst = out + static_cast<size_t>(rows_sm[col]) * n_embd + row0 + g;
-                        atomicAdd(dst, va);
-                        atomicAdd(dst + 8, vb);
+                        unsigned long long* dst = sum + static_cast<size_t>(rows_sm[col]) * n_embd + row0 + g;
+                        atomicAdd(dst, ares_er_fixed(va));
+                        atomicAdd(dst + 8, ares_er_fixed(vb));
                     } else {
                         float* dst = scratch + static_cast<size_t>(item.first + col) * n_embd + row0 + g;
                         dst[0] = va;
@@ -244,10 +273,10 @@ static __device__ __forceinline__ void ares_er_down(
 #define ARES_ER_DOWN_KERNEL(NAME, D, NB, STAGES)                                                               \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                        \
         const uint64_t* expert_addr, uint32_t down_offset, uint8_t* plan, const __half* hidden, const float* hscale, \
-        float* out, float* scratch, uint32_t n_ff, uint32_t n_embd, uint32_t n_experts, uint32_t n_pairs,     \
-        uint32_t atomic) {                                                                                     \
-        ares_er_down<D, NB, STAGES>(expert_addr, down_offset, plan, hidden, hscale, out, scratch, n_ff, n_embd, \
-                                    n_experts, n_pairs, atomic);                                               \
+        const float* factors, unsigned long long* sum, float* scratch, uint32_t n_ff, uint32_t n_embd,        \
+        uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {                                               \
+        ares_er_down<D, NB, STAGES>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, n_ff, \
+                                    n_embd, n_experts, n_pairs, atomic);                                       \
     }
 
 // The down kernels of a type by tile, with 4 stages each.

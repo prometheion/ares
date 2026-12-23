@@ -24,8 +24,26 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // The server's image started again to read one PDF of a request (`documents`): nothing of
+    // the server runs in it.
+    if let Some(budget) = std::env::var_os(ares_server::PDF_READER) {
+        return ares_server::serve_pdf_reader(&budget.to_string_lossy());
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(serve()),
+        Err(error) => {
+            eprintln!("error: the async runtime cannot start: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn serve() -> ExitCode {
+    // The PDFs of requests are read by this image started again (`/proc/self/exe`, the file
+    // this process runs even when a newer binary took its name).
+    ares_server::read_pdfs_with(std::path::PathBuf::from("/proc/self/exe"));
     // Only the variables of Ares' own options are read (`ARES_CONTEXT`), never
     // a name without the prefix, but `HOME` for a `~` in `--self-check-models`.
     let environment = |name: &str| std::env::var_os(name);

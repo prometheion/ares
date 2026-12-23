@@ -10,7 +10,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "dev/**"]
   pull_request:
 
 # A check on a public repository needs no more, and a pull request from a fork

@@ -431,6 +431,8 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
     let plan = s.zeros(plan_bytes);
     let hidden = s.zeros(shape.rows_hidden_bytes(rows));
     let out = s.zeros(u64::from(rows * n) * 4);
+    let sum = s.zeros(shape.rows_sum_bytes(rows));
+    let cpu = s.put(&floats(&rng.floats((3 * n) as usize)));
     unsafe {
         experts.plan_rows(&s.stream, &shape, rows, tile, s.at(record), s.at(plan), 5).unwrap();
         experts
@@ -443,9 +445,14 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
                 s.at(plan),
                 s.at(act),
                 s.at(hidden),
-                s.at(out),
+                s.at(sum),
             )
             .unwrap();
+        // Sums of the CPU for rows 5 to 7, then every row's sum into its output.
+        let at = s.at(act).offset(factors);
+        let to = s.at(sum).offset(8 * 5 * u64::from(n));
+        experts.rows_sum_add(&s.stream, &shape, 3, at.offset(4 * 5), to, s.at(cpu)).unwrap();
+        experts.rows_sum_fold(&s.stream, &shape, rows, at, s.at(out), s.at(sum)).unwrap();
     }
     let bytes = s.read(plan, plan_bytes as usize);
     let read = ares_gpu::RowsPlan::parse(&bytes, &shape, rows, tile).unwrap();

@@ -53,6 +53,7 @@ fn the_shapes_of_both_backends_agree() {
                 assert_eq!(c.rows_plan_bytes(rows, tile), v.rows_plan_bytes(rows, tile));
             }
             assert_eq!(c.rows_hidden_bytes(rows), v.rows_hidden_bytes(rows));
+            assert_eq!(c.rows_sum_bytes(rows), v.rows_sum_bytes(rows));
             // The pipeline sizes the activations with CUDA's shape: Vulkan's dense rows fit.
             assert!(c.rows_activation_bytes(rows) >= v.rows_activation_bytes(rows));
         }

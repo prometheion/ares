@@ -4,7 +4,8 @@
 // `kernels/expertrows_gate_up.cuh` and `expertrows_down.cuh`.
 //
 //   gate_up (ER_DOWN 0)   hidden[pair] = silu(gate_e x) * (up_e x)
-//   down    (ER_DOWN 1)   out[row] += weight * (down_e hidden[pair])
+//   down    (ER_DOWN 1)   sum[row] += weight * (down_e hidden[pair]), in fixed point
+//                         (expert_rows_sum.glsl)
 //
 // for the pairs of the items of a plan (expert_rows_plan.glsl): an expert's weights are read once
 // for up to `ER_NT` of the pairs that picked it. A workgroup takes one item and 64 rows of
@@ -19,7 +20,7 @@
 //   (convert_act_f16.comp): `input` the rows, `scales` the factors.
 // - The hidden values of a pair are `n_ff` f16 at its sorted position, in the order of the matrix
 //   rows, each block of 16 divided by a power of two so that nothing overflows an f16. The
-//   exponents are signed bytes behind the values (`exponents`), `n_ff / 16` a pair. down brings
+//   exponents are signed bytes behind the values, `n_ff / 16` a pair. down brings
 //   the blocks of a pair to its largest exponent as it loads them.
 // - An expert without an address is not read: its pairs are counted in the plan's header and the
 //   expert is flagged (gate_up), and add nothing.
@@ -35,9 +36,9 @@
 #extension GL_KHR_memory_scope_semantics : require
 #if ER_COOP
 #extension GL_KHR_cooperative_matrix : require
-#if ER_DOWN
-#extension GL_EXT_shader_atomic_float : require
 #endif
+#if ER_DOWN
+#include "expert_rows_sum.glsl"
 #endif
 
 layout(local_size_x = 128) in;
@@ -47,8 +48,8 @@ layout(push_constant, std430) uniform Push {
     uint64_t plan;
     uint64_t input_;     // gate_up: the activations; down: the hidden values
     uint64_t scales;     // gate_up: the factor of each activation row; down: the exponents
-    uint64_t output_;    // gate_up: the hidden values; down: the rows' outputs
-    uint64_t exponents;  // gate_up: the exponents of the hidden values
+    uint64_t output_;    // gate_up: the hidden values; down: the rows' sums
+    uint64_t beside;     // gate_up: the exponents of the hidden values; down: the factors of the rows
     uint64_t tables;
     uint matrix;         // gate_up: where up begins in a slot; down: where down begins
     uint n_in;           // the length of a weight row

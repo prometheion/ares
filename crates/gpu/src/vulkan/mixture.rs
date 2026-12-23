@@ -489,8 +489,9 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
         tile: u32,
         addresses: DevicePtr,
         plan: DevicePtr,
+        act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         let shape = vk_expert_shape(shape);
         // SAFETY: as above.
@@ -503,8 +504,57 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
                 tile,
                 vk(addresses),
                 vk(plan),
+                vk(act),
                 vk(hidden),
+                vk(sum),
+            )
+        }?)
+    }
+
+    unsafe fn rows_sum_add(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+    ) -> Result<()> {
+        let shape = vk_expert_shape(shape);
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::rows_sum_add(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                vk(factors),
+                vk(sum),
+                vk(x),
+            )
+        }?)
+    }
+
+    unsafe fn rows_sum_fold(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        out: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        let shape = vk_expert_shape(shape);
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::rows_sum_fold(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                vk(factors),
                 vk(out),
+                vk(sum),
             )
         }?)
     }

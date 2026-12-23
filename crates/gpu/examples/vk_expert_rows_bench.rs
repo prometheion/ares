@@ -134,7 +134,7 @@ fn times<B: Gpu>(
         let tile = tile.unwrap_or_else(|| B::ExpertRowKernels::tile_for(shape, n));
         let plan = B::DeviceBuffer::new(device, shape.rows_plan_bytes(n, tile))?;
         let hidden = B::DeviceBuffer::new(device, shape.rows_hidden_bytes(n))?;
-        let sums = buffer(&vec![0u8; 4 * (n * shape.n_embd) as usize])?;
+        let sums = buffer(&vec![0u8; shape.rows_sum_bytes(n) as usize])?;
         unsafe {
             kernels.prepare_prefill_activations(
                 &stream,
@@ -165,6 +165,7 @@ fn times<B: Gpu>(
                     tile,
                     table.ptr(),
                     plan.ptr(),
+                    act.ptr(),
                     hidden.ptr(),
                     sums.ptr(),
                 ),
