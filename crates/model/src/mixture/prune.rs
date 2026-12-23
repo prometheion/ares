@@ -94,45 +94,6 @@ impl<B: MixtureGpu> PruneMask<B> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes what the tiers of `store` hold for layers `0..n_layers` (one
-    /// store layer per model layer, as the scaled runtime has) into the
-    /// buffer that is not current and makes it current. With `paused`, every
-    /// expert counts as held and the step prunes nothing.
-    pub(crate) fn build_layers(
-        &self,
-        store: &ExpertStore<Slots<B>>,
-        n_layers: usize,
-        paused: bool,
-    ) {
-        let mut inner = self.lock();
-        let next = 1 - inner.current;
-        let n = self.n_experts;
-        let len = self.n_layers * n;
-        // SAFETY: the buffer is `len` bytes; the copies of the step before the
-        // last, which read it, are done (see the type).
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(inner.buffers[next].as_mut_ptr(), len) };
-        bytes.fill(u8::from(paused));
-        if !paused {
-            for (layer, out) in bytes.chunks_exact_mut(n).enumerate().take(n_layers) {
-                store.mark_present(layer, out);
-            }
-        }
-        inner.current = next;
-    }
-
-    /// Copies the current mask bytes into `out` (one byte per expert of every
-    /// layer, layer after layer), for a host that applies the pruning itself.
-    pub(crate) fn copy_current(&self, out: &mut [u8]) {
-        let inner = self.lock();
-        let len = out.len().min(self.n_layers * self.n_experts);
-        // SAFETY: the buffer holds `n_layers * n_experts` bytes and is not
-        // changed while it is current until two `build` calls later.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(inner.buffers[inner.current].as_ptr(), len) };
-        out[..len].copy_from_slice(bytes);
-    }
-
     /// Writes what the tiers of `store` hold into the buffer that is not
     /// current and makes it current. Call it when a step begins, before any
     /// part enqueues the step.

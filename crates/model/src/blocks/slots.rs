@@ -886,6 +886,7 @@ pub(crate) fn prefix_cache(parts: &[Declared], tails_per_slot: Option<u32>) -> P
         checkpoint_bytes: parts.iter().map(|p| p.checkpoint).collect(),
         tails_per_slot,
         chunk_bytes: CHUNK_BYTES as u64,
+        replay_needs_checkpoint: false,
     }
 }
 

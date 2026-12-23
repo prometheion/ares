@@ -42,16 +42,22 @@
 //!
 //! **Memory.** Reads are grouped by file block and deduplicated by
 //! [`RowTable`] inside [`RowReader`]; [`RowCache`] keeps recently used rows in
-//! a fixed budget. [`RowReader`] also bounds the read buffers held at the
-//! reader and reuses aligned buffers from a pool. The feed holds the rows of
-//! the current step and up to `AHEAD_KEPT` read-ahead steps, plus a staged
-//! copy for [`EngramFeed::rows`]; [`most_bytes`] counts all of that for a
-//! step of a given size. `RowReader` does not page-lock host memory; the
-//! staging copy is ordinary memory for the caller to upload to the device.
-//! Allocation of the staging and state vectors goes through
-//! `try_reserve_exact`, and every failure names what could not be allocated.
-//! I/O and table layout failures are reported with the [`RowReader`] /
-//! [`RowTable`] error that caused them.
+//! a fixed budget. [`EngramFeed::ask_rows`] and
+//! [`EngramFeed::prefetch_rows`] deduplicate the requested rows across all
+//! tokens of a batch and sort them by table row (which is file offset order
+//! for the fixed-width table), so a repeated row is read once and the drive
+//! sees one offset-ordered list. The temporary dedup plan holds
+//! `BATCH_PLAN_OVERHEAD` bytes per requested row until the read starts; the
+//! request-to-unique map stays for [`EngramFeed::rows`]. [`RowReader`] also
+//! bounds the read buffers held at the reader and reuses aligned buffers from
+//! a pool. The feed holds the rows of the current step and up to `AHEAD_KEPT`
+//! read-ahead steps, plus a staged copy for [`EngramFeed::rows`];
+//! [`most_bytes`] counts all of that for a step of a given size. `RowReader`
+//! does not page-lock host memory; the staging copy is ordinary memory for
+//! the caller to upload to the device. Allocation of the staging and state
+//! vectors goes through `try_reserve_exact`, and every failure names what
+//! could not be allocated. I/O and table layout failures are reported with
+//! the [`RowReader`] / [`RowTable`] error that caused them.
 
 use std::collections::TryReserveError;
 use std::sync::{Arc, Mutex};
@@ -76,6 +82,24 @@ pub const MAX_DEQUANT_ROWS: usize = 65_535;
 
 /// The most read-ahead steps the feed keeps at once.
 const AHEAD_KEPT: usize = 2;
+
+/// Host bytes the deduplicated batch plan holds per requested row while it
+/// sorts the requested ids, deduplicates them and builds the map back to the
+/// request order: 8 bytes per requested id, 4 per sort entry, 8 per unique id
+/// and 4 per map entry.
+const BATCH_PLAN_OVERHEAD: usize = 8 + 4 + 8 + 4;
+
+/// One token's Engram request in a batch: its sequence slot, its cell
+/// position and its raw vocabulary token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowRequest {
+    /// The sequence slot the token belongs to.
+    pub slot: u32,
+    /// The cell position of the token in that sequence.
+    pub position: u32,
+    /// The raw vocabulary token.
+    pub token: u32,
+}
 
 /// Why an Engram row, read, hash or feed operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -568,6 +592,37 @@ fn map_tokens(e: &Engram, tokens: &[u32]) -> Result<Vec<u32>> {
     Ok(out)
 }
 
+/// Deduplicates `rows` and sorts them by table row (file offset order for
+/// the fixed-width table), returning the unique rows and the map from every
+/// requested row index to its unique row index.
+fn unique_sorted_rows(rows: &[u64]) -> Result<(Vec<u64>, Vec<u32>)> {
+    let n = rows.len();
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let n32 = u32::try_from(n)
+        .map_err(|_| EngramError::Overflow { what: "Engram requested row count" })?;
+    let mut order = Vec::new();
+    reserve(&mut order, n, "Engram row order")?;
+    order.extend(0..n32);
+    order.sort_unstable_by_key(|&i| rows[i as usize]);
+    let mut unique = Vec::new();
+    reserve(&mut unique, n, "Engram unique rows")?;
+    let mut map = Vec::new();
+    reserve(&mut map, n, "Engram row map")?;
+    map.resize(n, 0);
+    let mut last: Option<u64> = None;
+    for &i in &order {
+        let row = rows[i as usize];
+        if last != Some(row) {
+            unique.push(row);
+            last = Some(row);
+        }
+        map[i as usize] = (unique.len() - 1) as u32;
+    }
+    Ok((unique, map))
+}
+
 /// The bytes a checkpoint keeps of what the feed knows of a sequence, for a
 /// model with the Engram block `engram`: 8 bytes of position and count plus
 /// the last `ngram_size - 1` mapped tokens.
@@ -578,7 +633,8 @@ pub fn saved_bytes(engram: Option<&Engram>) -> u64 {
 /// The most bytes the feed of a model with the Engram block `engram` holds
 /// with a cache of `cache_bytes` bytes, for a step of at most `tokens`
 /// tokens: the row reader's buffers, cache and gathers ([`RowReader::most_bytes`]),
-/// the row ids kept for read-ahead and the staged output copy of that step.
+/// the row ids kept for read-ahead, the deduplicated batch plan and the
+/// staged output copy of that step.
 pub fn most_bytes(engram: Option<&Engram>, cache_bytes: usize, tokens: u32) -> u64 {
     let Some(e) = engram else { return 0 };
     let row_bytes = row_bytes(e).unwrap_or(0);
@@ -590,7 +646,8 @@ pub fn most_bytes(engram: Option<&Engram>, cache_bytes: usize, tokens: u32) -> u
     let reader = RowReader::most_bytes(row_bytes, cache_bytes, gathers, rows_usize);
     let ids = (gathers as u64).saturating_mul(rows).saturating_mul(8);
     let staged = rows.saturating_mul(row_bytes as u64);
-    reader.saturating_add(ids).saturating_add(staged)
+    let plan = rows.saturating_mul(BATCH_PLAN_OVERHEAD as u64);
+    reader.saturating_add(ids).saturating_add(staged).saturating_add(plan)
 }
 
 /// The staged rows of one step, in the layout the Engram kernels read.
@@ -763,6 +820,24 @@ impl Batch {
 struct Ahead {
     rows: Vec<u64>,
     gather: Batch,
+}
+
+/// The layout of a batch asked with [`EngramFeed::ask_rows`]: the requested
+/// table rows of every token are mapped to the unique rows read by the
+/// gather(s) in sorted table order.
+#[derive(Debug)]
+struct UniqueBatch {
+    /// For each requested table row in `[request][layer][column]` order, the
+    /// index of its row in the unique sorted gather.
+    map: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct RequestCursor {
+    /// The next cell position the sequence must request.
+    position: u64,
+    /// Recent mapped tokens up to that position.
+    recent: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -951,6 +1026,7 @@ pub struct EngramFeed {
     store: Option<Store>,
     gather: Batch,
     rest: Batch,
+    batch: Option<UniqueBatch>,
     ahead: Vec<Ahead>,
     stale: Vec<Batch>,
     hint: Option<Hint>,
@@ -1164,6 +1240,7 @@ impl EngramFeed {
             store,
             gather: Batch::new(),
             rest: Batch::new(),
+            batch: None,
             ahead: Vec::new(),
             stale: Vec::new(),
             hint: None,
@@ -1527,11 +1604,186 @@ impl EngramFeed {
         Ok((out, total_tokens))
     }
 
+    /// The rows a batch of explicit token requests needs, in request order
+    /// `[request][layer][column]`. Each request names its slot, cell and raw
+    /// token; the first request of a slot must be at the sequence's current
+    /// cell and later requests of that slot must follow it without a gap.
+    /// The windows of different slots advance independently, so requests of
+    /// different slots may interleave.
+    fn request_rows(&self, requests: &[RowRequest]) -> Result<(Vec<u64>, usize)> {
+        let Some(e) = &self.engram else {
+            for request in requests {
+                self.sequence(request.slot)?;
+            }
+            return Ok((Vec::new(), requests.len()));
+        };
+        let tokens = requests.len();
+        let cols = (e.ngram_size.saturating_sub(1))
+            .checked_mul(e.heads_per_ngram)
+            .ok_or(EngramError::Overflow { what: "Engram column count" })?;
+        let rows_per_token = e
+            .layers
+            .len()
+            .checked_mul(cols)
+            .ok_or(EngramError::Overflow { what: "Engram rows per token" })?;
+        let total_rows = tokens
+            .checked_mul(rows_per_token)
+            .ok_or(EngramError::Overflow { what: "Engram row count" })?;
+        let mut out = Vec::new();
+        reserve(&mut out, total_rows, "Engram requested rows")?;
+        let keep = e.ngram_size.saturating_sub(1);
+        let mut cursors: Vec<Option<RequestCursor>> =
+            (0..self.sequences.len()).map(|_| None).collect();
+        for request in requests {
+            let slot = request.slot as usize;
+            if slot >= self.sequences.len() {
+                return Err(EngramError::Slot { slot: request.slot, slots: self.sequences.len() });
+            }
+            let cursor = if let Some(cursor) = cursors[slot].as_mut() {
+                cursor
+            } else {
+                let sequence = &self.sequences[slot];
+                let mut recent = Vec::new();
+                reserve(
+                    &mut recent,
+                    sequence.recent.len().max(keep).saturating_add(1),
+                    "Engram recent window",
+                )?;
+                recent.extend_from_slice(&sequence.recent);
+                cursors[slot] =
+                    Some(RequestCursor { position: u64::from(sequence.position), recent });
+                cursors[slot].as_mut().expect("cursor was just set")
+            };
+            if u64::from(request.position) != cursor.position {
+                return Err(EngramError::State(format!(
+                    "the row of slot {} is at cell {} and its sequence is at cell {}",
+                    request.slot, request.position, cursor.position
+                )));
+            }
+            let current = map_token(e, request.token)?;
+            let pos = usize::try_from(request.position)
+                .map_err(|_| EngramError::Overflow { what: "Engram sequence position" })?;
+            for layer_index in 0..e.layers.len() {
+                hash_rows_into(e, layer_index, pos, current, &cursor.recent, &mut out)?;
+            }
+            cursor.recent.push(current);
+            let surplus = cursor.recent.len().saturating_sub(keep);
+            if surplus > 0 {
+                cursor.recent.drain(..surplus);
+            }
+            cursor.position = u64::from(request.position) + 1;
+        }
+        Ok((out, tokens))
+    }
+
+    /// Asks for the rows a batch of explicit token requests needs, unless
+    /// they were asked for already by read-ahead. The requests are hashed in
+    /// order, their table rows are deduplicated and sorted by table row (file
+    /// offset) before the read starts, and [`EngramFeed::rows`] gives the
+    /// staged bytes in request order. The sequence state is not advanced;
+    /// the caller commits it with [`EngramFeed::advance`].
+    pub fn ask_rows(&mut self, requests: &[RowRequest]) -> Result<()> {
+        let (table_rows, tokens) = self.request_rows(requests)?;
+        let (unique, map) = unique_sorted_rows(&table_rows)?;
+        drop(table_rows);
+        self.asked_tokens = tokens;
+        let last = std::mem::replace(&mut self.rest, Batch::new());
+        self.retire(last);
+        if unique.is_empty() {
+            let last = std::mem::replace(&mut self.gather, Batch::new());
+            self.retire(last);
+            self.asked_rows = 0;
+            self.batch = None;
+            return Ok(());
+        }
+        let length = unique.len();
+        let longer = self.ahead.iter().position(|ahead| ahead.rows.starts_with(&unique));
+        let shorter = self
+            .ahead
+            .iter()
+            .enumerate()
+            .filter(|(_, ahead)| !ahead.rows.is_empty() && unique.starts_with(&ahead.rows))
+            .max_by_key(|(_, ahead)| ahead.rows.len())
+            .map(|(at, _)| at);
+        let mut asked = length;
+        let left: &[u64];
+        match longer.or(shorter) {
+            Some(at) => {
+                let ahead = self.ahead.remove(at);
+                asked = asked.min(ahead.rows.len());
+                let last = std::mem::replace(&mut self.gather, ahead.gather);
+                self.retire(last);
+                left = &unique[asked..];
+            }
+            None => {
+                let last = std::mem::replace(&mut self.gather, Batch::new());
+                self.retire(last);
+                asked = 0;
+                left = &unique[..];
+            }
+        }
+        let batch = UniqueBatch { map };
+        if left.is_empty() {
+            self.asked_rows = asked;
+            self.batch = Some(batch);
+            return Ok(());
+        }
+        let key = self.next_key(left.len())?;
+        let Some(store) = &mut self.store else {
+            self.asked_rows = 0;
+            self.batch = None;
+            return Ok(());
+        };
+        self.reads += 1;
+        let into = if asked == 0 {
+            self.asked_rows = left.len();
+            &mut self.gather
+        } else {
+            self.asked_rows = asked;
+            &mut self.rest
+        };
+        if let Err(error) = store.start(into, left, key, Class::Demand) {
+            self.asked_rows = 0;
+            self.batch = None;
+            return Err(error);
+        }
+        self.batch = Some(batch);
+        Ok(())
+    }
+
+    /// Prefetches the unique rows a batch of explicit token requests needs,
+    /// sorted by table row, into the read-ahead slots and the row cache. The
+    /// prefetch is capped to the rows the configured `row_cache` budget can
+    /// hold: with no cache budget it reads nothing, and a smaller cache
+    /// prefetches the lowest-offset prefix, which [`EngramFeed::ask_rows`]
+    /// reuses before reading the rest. Rows already in the cache are skipped
+    /// by [`RowReader`], and the read-ahead gathers are bounded by
+    /// `AHEAD_KEPT` and counted by [`most_bytes`]. Returns the number of rows
+    /// prefetched.
+    pub fn prefetch_rows(&mut self, requests: &[RowRequest]) -> Result<usize> {
+        let (table_rows, _) = self.request_rows(requests)?;
+        if table_rows.is_empty() || self.store.is_none() {
+            return Ok(0);
+        }
+        let capacity = self.cache_capacity();
+        if capacity == 0 {
+            return Ok(0);
+        }
+        let (mut unique, _) = unique_sorted_rows(&table_rows)?;
+        if unique.len() > capacity {
+            unique.truncate(capacity);
+        }
+        let rows = unique.len();
+        self.read_ahead(unique)?;
+        Ok(rows)
+    }
+
     /// Asks for the rows a step with `parts` (slot and tokens) needs, unless
     /// they were asked for already by read-ahead.
     pub fn ask(&mut self, parts: &[(u32, &[u32])]) -> Result<()> {
         let (table_rows, tokens) = self.table_rows(parts)?;
         self.asked_tokens = tokens;
+        self.batch = None;
         let last = std::mem::replace(&mut self.rest, Batch::new());
         self.retire(last);
         if table_rows.is_empty() {
@@ -1639,7 +1891,7 @@ impl EngramFeed {
         if rows.is_empty() || self.store.is_none() {
             return Ok(());
         }
-        if self.ahead.iter().any(|ahead| ahead.rows == rows) {
+        if self.ahead.iter().any(|ahead| ahead.rows == rows || ahead.rows.starts_with(&rows)) {
             return Ok(());
         }
         let key = self.next_key(rows.len())?;
@@ -1754,6 +2006,79 @@ impl EngramFeed {
         let layers = e.layers.len();
         let cols = e.cols();
         let tokens = self.asked_tokens;
+        if let Some(batch) = &self.batch {
+            let rows_per_token = layers
+                .checked_mul(cols)
+                .ok_or(EngramError::Overflow { what: "Engram rows per token" })?;
+            let expected_rows = tokens
+                .checked_mul(rows_per_token)
+                .ok_or(EngramError::Overflow { what: "Engram row count" })?;
+            if batch.map.len() != expected_rows {
+                return Err(EngramError::State(format!(
+                    "the Engram batch map has {} entries for {tokens} tokens of {layers} layers and {cols} columns; expected {expected_rows}",
+                    batch.map.len()
+                )));
+            }
+            let gather_bytes = store.rows(&self.gather);
+            let rest_bytes = store.rows(&self.rest);
+            let gather_len = self
+                .gather
+                .n_rows
+                .checked_mul(row_bytes)
+                .ok_or(EngramError::Overflow { what: "Engram gathered bytes" })?;
+            let rest_len = self
+                .rest
+                .n_rows
+                .checked_mul(row_bytes)
+                .ok_or(EngramError::Overflow { what: "Engram gathered bytes" })?;
+            if gather_bytes.len() != gather_len || rest_bytes.len() != rest_len {
+                return Err(EngramError::State(format!(
+                    "the Engram gather holds {} and {} bytes; its row counts need {gather_len} and {rest_len}",
+                    gather_bytes.len(),
+                    rest_bytes.len()
+                )));
+            }
+            if self.asked_rows > self.gather.n_rows {
+                return Err(EngramError::State(format!(
+                    "the step takes {} rows of an Engram gather of {} rows",
+                    self.asked_rows, self.gather.n_rows
+                )));
+            }
+            let unique_rows = self
+                .asked_rows
+                .checked_add(self.rest.n_rows)
+                .ok_or(EngramError::Overflow { what: "Engram staged row count" })?;
+            for &index in &batch.map {
+                if index as usize >= unique_rows {
+                    return Err(EngramError::State(format!(
+                        "the Engram batch maps to row {index}, outside the {unique_rows} gathered rows"
+                    )));
+                }
+            }
+            let expected_bytes = expected_rows
+                .checked_mul(row_bytes)
+                .ok_or(EngramError::Overflow { what: "Engram staged bytes" })?;
+            let mut data = Vec::new();
+            reserve(&mut data, expected_bytes, "Engram staged rows")?;
+            data.resize(expected_bytes, 0);
+            for token in 0..tokens {
+                for layer in 0..layers {
+                    for column in 0..cols {
+                        let request_row = (token * layers + layer) * cols + column;
+                        let unique = batch.map[request_row] as usize;
+                        let source = if unique < self.asked_rows {
+                            &gather_bytes[unique * row_bytes..(unique + 1) * row_bytes]
+                        } else {
+                            let at = unique - self.asked_rows;
+                            &rest_bytes[at * row_bytes..(at + 1) * row_bytes]
+                        };
+                        let destination = ((layer * tokens + token) * cols + column) * row_bytes;
+                        data[destination..destination + row_bytes].copy_from_slice(source);
+                    }
+                }
+            }
+            return Ok(StagedRows { data, tokens, layers, cols, row_bytes });
+        }
         let rows_per_token = layers
             .checked_mul(cols)
             .ok_or(EngramError::Overflow { what: "Engram rows per token" })?;
@@ -2314,6 +2639,147 @@ mod tests {
         let _ = uncached.rows().unwrap();
         assert_eq!(memory_reads(&uncached), 2 * total);
         assert_eq!(uncached.cache_stats(), CacheStats::default());
+    }
+
+    #[test]
+    fn batch_ask_deduplicates_sorts_and_stages_every_request() {
+        let rows = [9u64, 2, 9, 5, 2];
+        let (unique, map) = unique_sorted_rows(&rows).unwrap();
+        assert_eq!(unique, vec![2, 5, 9]);
+        assert_eq!(map, vec![2, 0, 2, 1, 0]);
+
+        let e = synthetic_engram();
+        let table = synthetic_table(1200, 18);
+        let mut feed = test_feed(&e, 64, table.clone(), 0, 2);
+        feed.begin_sequence(0, 0).unwrap();
+        feed.begin_sequence(1, 0).unwrap();
+        let requests = [
+            RowRequest { slot: 0, position: 0, token: 3 },
+            RowRequest { slot: 1, position: 0, token: 3 },
+            RowRequest { slot: 0, position: 1, token: 5 },
+        ];
+        let mapped3 = e.token_map[3];
+        let expected: Vec<(usize, u32, Vec<u32>)> =
+            vec![(0, 3, Vec::new()), (0, 3, Vec::new()), (1, 5, vec![mapped3])];
+        let mut unique_rows = std::collections::BTreeSet::new();
+        for &(pos, token, ref recent) in &expected {
+            for layer in 0..e.layers.len() {
+                unique_rows.extend(expected_rows(&e, layer, pos, token, recent));
+            }
+        }
+        let unique_count = unique_rows.len() as u64;
+        assert!(unique_count < (requests.len() * e.layers.len() * e.cols()) as u64);
+
+        feed.ask_rows(&requests).unwrap();
+        assert_eq!(memory_reads(&feed), unique_count);
+        let staged = feed.rows().unwrap();
+        assert_eq!(staged.tokens(), requests.len());
+        assert_eq!(staged.layers(), e.layers.len());
+        assert_eq!(staged.cols(), e.cols());
+        assert_eq!(staged.row_bytes(), 18);
+        for (request_index, &(pos, token, ref recent)) in expected.iter().enumerate() {
+            for layer in 0..e.layers.len() {
+                for (column, row) in
+                    expected_rows(&e, layer, pos, token, recent).into_iter().enumerate()
+                {
+                    let start = row as usize * 18;
+                    assert_eq!(
+                        staged.row(layer, request_index, column).unwrap(),
+                        &table[start..start + 18],
+                        "request {request_index} layer {layer} column {column}"
+                    );
+                }
+            }
+        }
+        feed.advance(0, &[3, 5]).unwrap();
+        feed.advance(1, &[3]).unwrap();
+        assert_eq!(feed.position(0), 2);
+        assert_eq!(feed.position(1), 1);
+    }
+
+    #[test]
+    fn batch_ask_prefetch_warms_cache_and_rejects_position_gaps() {
+        let e = synthetic_engram();
+        let table = synthetic_table(1200, 18);
+        let tokens = [3u32, 5, 8, 3, 5, 8];
+        let requests: Vec<RowRequest> = tokens
+            .iter()
+            .enumerate()
+            .map(|(pos, &token)| RowRequest { slot: 0, position: pos as u32, token })
+            .collect();
+        let mut unique_rows = std::collections::BTreeSet::new();
+        let mut recent = Vec::new();
+        for (pos, &token) in tokens.iter().enumerate() {
+            for layer in 0..e.layers.len() {
+                unique_rows.extend(expected_rows(&e, layer, pos, token, &recent));
+            }
+            recent.push(e.token_map[token as usize]);
+            if recent.len() > 3 {
+                recent.remove(0);
+            }
+        }
+        let unique_count = unique_rows.len() as u64;
+        let cache_bytes = unique_rows.len() * (18 + 25) + 1024;
+        let mut feed = test_feed(&e, 64, table.clone(), cache_bytes, 1);
+        feed.begin_sequence(0, 0).unwrap();
+        let reads_before = feed.reads;
+        let prefetched = feed.prefetch_rows(&requests).unwrap();
+        assert_eq!(prefetched as u64, unique_count);
+        assert_eq!(feed.reads, reads_before + 1);
+        assert_eq!(memory_reads(&feed), unique_count);
+
+        feed.ask_rows(&requests).unwrap();
+        assert_eq!(feed.reads, reads_before + 1, "the exact prefetch is reused");
+        assert_eq!(memory_reads(&feed), unique_count);
+        let staged = feed.rows().unwrap();
+        assert_eq!(staged.tokens(), tokens.len());
+        let mut recent = Vec::new();
+        for (pos, &token) in tokens.iter().enumerate() {
+            for layer in 0..e.layers.len() {
+                for (column, row) in
+                    expected_rows(&e, layer, pos, token, &recent).into_iter().enumerate()
+                {
+                    let start = row as usize * 18;
+                    assert_eq!(
+                        staged.row(layer, pos, column).unwrap(),
+                        &table[start..start + 18],
+                        "token {pos} layer {layer} column {column}"
+                    );
+                }
+            }
+            recent.push(e.token_map[token as usize]);
+            if recent.len() > 3 {
+                recent.remove(0);
+            }
+        }
+        feed.advance(0, &tokens).unwrap();
+        assert_eq!(feed.position(0), tokens.len() as u32);
+
+        feed.restart(0).unwrap();
+        let hits_before = feed.cache_stats().hits;
+        let reads = memory_reads(&feed);
+        feed.ask_rows(&requests).unwrap();
+        let _ = feed.rows().unwrap();
+        assert_eq!(memory_reads(&feed), reads, "the second step reads from the cache");
+        assert_eq!(feed.cache_stats().hits, hits_before + unique_count);
+
+        let error = feed.ask_rows(&[RowRequest { slot: 0, position: 1, token: 3 }]).unwrap_err();
+        assert!(matches!(error, EngramError::State(_)));
+
+        let mut limited = test_feed(&e, 64, table, 18 + 25, 1);
+        limited.begin_sequence(0, 0).unwrap();
+        assert_eq!(limited.cache_capacity(), 1);
+        assert_eq!(limited.prefetch_rows(&requests).unwrap(), 1);
+        assert_eq!(memory_reads(&limited), 1);
+        limited.ask_rows(&requests).unwrap();
+        let staged = limited.rows().unwrap();
+        assert_eq!(staged.tokens(), tokens.len());
+        assert_eq!(memory_reads(&limited), unique_count);
+
+        let mut uncached = test_feed(&e, 64, synthetic_table(1200, 18), 0, 1);
+        uncached.begin_sequence(0, 0).unwrap();
+        assert_eq!(uncached.prefetch_rows(&requests).unwrap(), 0);
+        assert_eq!(memory_reads(&uncached), 0);
     }
 
     #[test]

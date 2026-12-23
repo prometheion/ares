@@ -2565,6 +2565,36 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         }?)
     }
 
+    unsafe fn pick_rows_into_sqrt_softplus(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        row0: u32,
+        record_rows: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of
+        // `ares_cuda::ExpertKernels::pick_rows_into_sqrt_softplus`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::pick_rows_into_sqrt_softplus(
+                self,
+                stream,
+                shape,
+                logits,
+                bias,
+                record,
+                n_rows,
+                row0,
+                record_rows,
+                route_scale,
+            )
+        }?)
+    }
+
     unsafe fn experts(
         &self,
         stream: &Stream,
@@ -3664,6 +3694,8 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         }?)
     }
 
+    /// Forwards to `ares_cuda::DeepSeek41Kernels::matvec_precise`, with the
+    /// `1..=MAX_PRECISE_BATCH` rows and prepared-activation layout of its contract.
     unsafe fn matvec_precise(
         &self,
         stream: &Stream,
@@ -3791,6 +3823,26 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         // SAFETY: the caller keeps the contract of the CUDA method.
         Ok(unsafe {
             ares_cuda::DeepSeek41Kernels::weighted_add_f32(self, stream, out, x, n, weight)
+        }?)
+    }
+
+    unsafe fn copy_strided(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        rows: u32,
+        src_stride: u32,
+        src_at: u32,
+        width: u32,
+        dst_stride: u32,
+        dst_at: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::copy_strided(
+                self, stream, src, dst, rows, src_stride, src_at, width, dst_stride, dst_at,
+            )
         }?)
     }
 }

@@ -266,6 +266,11 @@ pub struct PrefixCache {
     /// ([`PinnedRam::place_chunks`](crate::PinnedRam::place_chunks)). 0
     /// where every place is locked alone.
     pub chunk_bytes: u64,
+    /// Whether a cached prefix may only be resumed when the checkpoint is at
+    /// the end of the cached cells, with no replayed rows: a model whose row
+    /// and prompt arithmetic can differ too much to rebuild another path's
+    /// pages. Without such a checkpoint the prompt is computed fresh.
+    pub replay_needs_checkpoint: bool,
 }
 
 impl PrefixCache {
@@ -805,6 +810,15 @@ pub trait Model: Send + Sync + 'static {
     /// holds next to generation. The default does not pause.
     fn pauses_wide_steps(&self) -> bool {
         false
+    }
+
+    /// The most rows a wide step of one prompt takes while `generating`
+    /// sequences run beside it, out of `max_rows`: a pass that borrows its
+    /// scratch from the expert slots keeps half so the slots retain the room
+    /// the rounds between passes use. A model whose wide scratch is kept for
+    /// good keeps the full width.
+    fn wide_step_rows(&self, max_rows: u32, generating: u32) -> u32 {
+        if generating > 0 { max_rows / 2 } else { max_rows }
     }
 
     /// Whether a step of one prompt wider than [`Model::own_rows`] reads weights from the

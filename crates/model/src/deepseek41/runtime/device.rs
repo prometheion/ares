@@ -36,7 +36,8 @@ impl<B: MixtureGpu> DeviceModel<B> for DeepSeek41Device<B> {
     }
 
     fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
-        self.part.enqueue(step)
+        let r = self.part.enqueue(step);
+        r
     }
 
     fn transfer(

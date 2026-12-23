@@ -11,12 +11,19 @@ impl Conductor {
     /// measure what a step costs ([`Conductor::measure`]).
     pub(crate) fn warm_up(&mut self) -> Result<(), ExecError> {
         let Some(pages) = self.probe_pages(1) else { return Ok(()) };
+        // Every probe before the first request runs made-up text (token 0 at every position):
+        // the model must not learn from it, nor let its expert store follow those picks.
+        self.model.measuring(true);
         let first = (0..3).try_for_each(|_| self.probe(1, Probe::Prompt, &pages).map(|_| ()));
         pages.release(&mut self.pool);
-        first?;
+        if let Err(error) = first {
+            self.model.measuring(false);
+            return Err(error);
+        }
         if self.config.warm_up_prices {
             self.measure()?;
         } else {
+            self.model.measuring(false);
             self.stats.reset();
         }
         Ok(())

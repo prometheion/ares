@@ -1350,6 +1350,14 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.demand(layer, picks)
     }
 
+    /// Records the picks of a layer of a wide step whose misses the caller
+    /// brings through transit: the picks are protected until [`Self::finished`]
+    /// or the end of the step, the layer's guesses are forgotten and its heat
+    /// learns them, but no demand is issued into VRAM.
+    pub fn route(&mut self, layer: usize, picks: &[u32]) {
+        self.open_layer(layer, picks);
+    }
+
     /// The route record of `layer` has arrived with `picks`: the layers
     /// before it have passed, the heat learns the picks, the guesses and
     /// what was read ahead for the layer are done with, and the tiers keep

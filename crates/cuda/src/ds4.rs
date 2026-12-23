@@ -23,6 +23,10 @@ const HC_PRE_THREADS: u32 = 1024;
 /// (`ARES_SWIGLU_F16_RESIDENT` in `kernels/layer_act_f16_layout.cuh`).
 const SWIGLU_F16_RESIDENT: u32 = 6;
 
+/// The most activation rows [`DeepSeek41Kernels::matvec_precise`] takes in one
+/// launch. The prepared activations hold `n_in * n_batch` values in a u32.
+pub const MAX_PRECISE_BATCH: u32 = 1024;
+
 /// The DeepSeek-V4.1 kernels on one device.
 #[derive(Clone, Debug)]
 pub struct DeepSeek41Kernels {
@@ -52,15 +56,33 @@ pub struct DeepSeek41Kernels {
     engram_dequant: Function,
     engram_gate: Function,
     mv_precise: Vec<Option<Function>>,
+    mv_precise_batch: Vec<Option<Function>>,
+    mv_precise_batch_shared: u32,
     rope_table_f64: Function,
     finish_exact: Function,
     attn_exact: Function,
     weighted_add: Function,
+    copy_strided: Function,
 }
 
 impl DeepSeek41Kernels {
     pub fn load(device: &Device) -> Result<Self> {
         let module = Module::load(device, IMAGE)?;
+        let max_shared = device.info().max_shared_per_block_optin;
+        let mut mv_precise_batch_shared = u32::MAX;
+        let mut mv_precise_batch = Vec::with_capacity(types::TYPES.len());
+        for t in types::TYPES.iter() {
+            let function =
+                module.function(&format!("ares_ds4_mv_precise_batch_{}", t.ty.name()))?;
+            let limit = max_shared.saturating_sub(function.resources()?.1);
+            function.allow_dynamic_shared(limit)?;
+            mv_precise_batch_shared = mv_precise_batch_shared.min(limit);
+            mv_precise_batch.push(Some(function));
+        }
+        let mv_precise = types::TYPES
+            .iter()
+            .map(|t| module.function(&format!("ares_ds4_mv_precise_{}", t.ty.name())).map(Some))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             embed_streams: module.function("ares_ds4_embed_streams")?,
             init_pre: module.function("ares_ds4_init_pre")?,
@@ -87,14 +109,14 @@ impl DeepSeek41Kernels {
             swiglu_clamp_f16: module.function("ares_ds4_swiglu_clamp_f16")?,
             engram_dequant: module.function("ares_ds4_engram_dequant")?,
             engram_gate: module.function("ares_ds4_engram_gate")?,
-            mv_precise: types::TYPES
-                .iter()
-                .map(|t| module.function(&format!("ares_ds4_mv_precise_{}", t.ty.name())).map(Some))
-                .collect::<Result<Vec<_>>>()?,
+            mv_precise,
+            mv_precise_batch,
+            mv_precise_batch_shared,
             rope_table_f64: module.function("ares_ds4_rope_table_f64")?,
             finish_exact: module.function("ares_ds4_finish_exact")?,
             attn_exact: module.function("ares_ds4_attn_exact")?,
             weighted_add: module.function("ares_ds4_weighted_add_f32")?,
+            copy_strided: module.function("ares_ds4_copy_strided")?,
         })
     }
 
@@ -215,7 +237,7 @@ impl DeepSeek41Kernels {
     ///
     /// # Safety
     ///
-    /// `h` holds `rows * hc * dim` f32 values, `mix` `rows * 32`, `weight`
+    /// `h` holds `rows * hc * dim` f32 values, `mix` `rows * 8`, `weight`
     /// `dim` or null, and `x` `rows * dim`; `dim` is at most `8 * 1024`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn hc_pre_norm(
@@ -1610,14 +1632,38 @@ impl DeepSeek41Kernels {
 }
 
 impl DeepSeek41Kernels {
-    /// `y = W x` for one activation row with the products accumulated in f64 from
-    /// the weights and activations as f32.
+    /// `y[b * n_out + row] = W[row] . x[b]` for `n_batch` activation rows, with
+    /// the products accumulated in f64 from the weights and activations as f32
+    /// and written as f32.
+    ///
+    /// `w` is the matrix as GGUF stores it: `n_out` rows of `n_in` values in
+    /// whole blocks of `ty`. `q` is the prepared activations of `n_batch` rows
+    /// of `n_in` values in the layout of
+    /// [`Kernels::quantize_activations`](crate::Kernels::quantize_activations):
+    /// `n_batch * n_in` int8 codes, then the `(d, s)` pairs, then from
+    /// `ares_act_x_offset(n_batch * n_in)` the f32 copy `x`, row `b` at
+    /// `x + b * n_in`. `y` holds `n_batch` rows of `n_out` f32 values, row `b`
+    /// at `y + b * n_out`.
+    ///
+    /// `n_batch` is 1 to [`MAX_PRECISE_BATCH`], and `n_in * n_batch` must fit
+    /// in 32 bits (the prepared layout's value count). `n_batch == 1` keeps the
+    /// one-row kernel (one warp per output row, eight rows per block). A larger
+    /// batch runs the batch kernel: one block per output row, the row's weights
+    /// decoded once into `n_in * 4` bytes of shared memory and reused for every
+    /// batch row. Each row's lane sum and warp tree are those of the one-row
+    /// kernel, so `y[b * n_out + row]` is bit for bit what a one-row launch
+    /// writes for row `b`.
     ///
     /// # Safety
     ///
     /// On the stream's device and alive until the launch has run: `w` holds the
-    /// matrix as GGUF stores it, `q` the prepared activations of `n_in` values
-    /// (16-byte aligned), and `y` `n_out` f32 values (4-byte aligned).
+    /// matrix as GGUF stores it, `q` holds the prepared activations above
+    /// (16-byte aligned), and `y` holds `n_batch * n_out` f32 values (4-byte
+    /// aligned); the ranges do not overlap.
+    ///
+    /// The batch kernel needs `n_in * 4` bytes of shared memory within the
+    /// device's opt-in limit; a width that does not fit is refused with an
+    /// error.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn matvec_precise(
         &self,
@@ -1633,10 +1679,12 @@ impl DeepSeek41Kernels {
         let Some(index) = types::index(ty) else {
             return Err(invalid("precise matvec", format!("{ty} is not a weight type")));
         };
-        if n_batch != 1 {
+        if n_batch == 0 || n_batch > MAX_PRECISE_BATCH {
             return Err(invalid(
                 "precise matvec",
-                format!("{n_batch} activation rows; the precise kernel takes one"),
+                format!(
+                    "{n_batch} activation rows; the precise kernel takes 1 to {MAX_PRECISE_BATCH}"
+                ),
             ));
         }
         let block_values = ty.block_values();
@@ -1644,6 +1692,12 @@ impl DeepSeek41Kernels {
             return Err(invalid(
                 "precise matvec",
                 format!("{n_in} columns are not a whole number of {ty} blocks of {block_values}"),
+            ));
+        }
+        if n_in.checked_mul(n_batch).is_none() {
+            return Err(invalid(
+                "precise matvec",
+                format!("{n_in} columns times {n_batch} rows overflow 32 bits"),
             ));
         }
         let align = match ty {
@@ -1657,13 +1711,32 @@ impl DeepSeek41Kernels {
         if n_out == 0 {
             return Ok(());
         }
-        let function = self.mv_precise[index]
-            .as_ref()
-            .ok_or_else(|| invalid("precise matvec", format!("no kernel for {ty}")))?;
         let args = Args::new().ptr(w).ptr(q).ptr(y).u32(n_in).u32(n_out).u32(n_batch);
-        let grid = [n_out.div_ceil(8), 1, 1];
+        if n_batch == 1 {
+            let function = self.mv_precise[index]
+                .as_ref()
+                .ok_or_else(|| invalid("precise matvec", format!("no kernel for {ty}")))?;
+            let grid = [n_out.div_ceil(8), 1, 1];
+            // SAFETY: the caller's guarantees and the argument list of the kernel.
+            return unsafe { function.launch(stream, grid, [256, 1, 1], 0, args) };
+        }
+        let shared = u64::from(n_in) * 4;
+        if shared > u64::from(self.mv_precise_batch_shared) {
+            return Err(invalid(
+                "precise matvec",
+                format!(
+                    "{n_in} columns need {shared} bytes of shared memory for the batch kernel, \
+                     and the device allows {}",
+                    self.mv_precise_batch_shared
+                ),
+            ));
+        }
+        let function = self.mv_precise_batch[index]
+            .as_ref()
+            .ok_or_else(|| invalid("precise matvec", format!("no batch kernel for {ty}")))?;
+        let grid = [n_out, 1, 1];
         // SAFETY: the caller's guarantees and the argument list of the kernel.
-        unsafe { function.launch(stream, grid, [256, 1, 1], 0, args) }
+        unsafe { function.launch(stream, grid, [256, 1, 1], shared as u32, args) }
     }
 
     /// Builds the rotary table of `rows` positions as `double2` pairs from the
@@ -1864,6 +1937,48 @@ impl DeepSeek41Kernels {
             .ptr(out);
         // SAFETY: the caller's guarantees and the argument list of the kernel.
         unsafe { self.attn_exact.launch(stream, [64, 1, 1], [128, 1, 1], shared as u32, args) }
+    }
+
+    /// Copies columns between two row-major f32 arrays:
+    /// `dst[r * dst_stride + dst_at + c] = src[r * src_stride + src_at + c]`
+    /// for `r < rows` and `c < width`.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `src` and
+    /// `dst` address `rows * src_stride` and `rows * dst_stride` f32 values,
+    /// the selected columns lie in their rows, and `dst` overlaps `src` only
+    /// at the same row and column (a plain in-place copy).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn copy_strided(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        rows: u32,
+        src_stride: u32,
+        src_at: u32,
+        width: u32,
+        dst_stride: u32,
+        dst_at: u32,
+    ) -> Result<()> {
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        let total = u64::from(rows) * u64::from(width);
+        let blocks = u32::try_from(total.div_ceil(256))
+            .map_err(|_| crate::error::invalid("copy strided", "grid overflows".into()))?;
+        let args = Args::new()
+            .ptr(src)
+            .ptr(dst)
+            .u32(rows)
+            .u32(src_stride)
+            .u32(src_at)
+            .u32(width)
+            .u32(dst_stride)
+            .u32(dst_at);
+        // SAFETY: the argument list matches ares_ds4_copy_strided.
+        unsafe { self.copy_strided.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
     }
 
     /// `out[i] = (float)((double)out[i] + (double)weight * (double)x[i])`.

@@ -29,8 +29,9 @@ use std::path::Path;
 use ares_core::Ledger;
 use ares_cuda::{Device, DeviceBuffer, DevicePtr, Kernels, PinnedBuffer, Stream};
 use ares_gguf::{Gguf, GgufBuilder};
-use ares_gpu::{ENTRY_CELLS, MAX_BATCH};
+use ares_gpu::ENTRY_CELLS;
 use ares_model::deepseek41::runtime::{DeepSeek41, DeepSeek41Options, OpenError, page_bytes};
+use ares_model::deepseek41::runtime::{PREFILL_CHUNK_ROWS, PREFILL_MAX_ROWS};
 use ares_model::deepseek41::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{
     DeviceContext, DeviceModel, Links, Model, PinnedRam, RecordView, RecordWriter, Row,
@@ -334,8 +335,8 @@ fn the_runtime_model_loads_and_refuses_bad_options_without_a_device() {
     assert_eq!(config.n_vocab, 256);
     assert_eq!(model.vocab(), 256);
     assert_eq!(model.devices(), 1);
-    assert_eq!(model.max_rows(), MAX_BATCH);
-    assert_eq!(model.logit_rows(), MAX_BATCH);
+    assert_eq!(model.max_rows(), PREFILL_CHUNK_ROWS);
+    assert_eq!(model.logit_rows(), PREFILL_CHUNK_ROWS);
     assert_eq!(model.draft_rows(), 0);
     let cache = model.prefix_cache().expect("the runtime declares its sequence checkpoints");
     assert!(cache.checkpoint_bytes.iter().all(|&bytes| bytes > 0));
@@ -355,7 +356,7 @@ fn the_runtime_model_loads_and_refuses_bad_options_without_a_device() {
     let err = open_model(&path, bad_rows, 128).unwrap_err();
     assert!(matches!(err, OpenError::Choice(_)), "{err}");
 
-    let too_many = DeepSeek41Options { max_rows: MAX_BATCH + 1, ..Default::default() };
+    let too_many = DeepSeek41Options { max_rows: PREFILL_MAX_ROWS + 1, ..Default::default() };
     let err = open_model(&path, too_many, 128).unwrap_err();
     assert!(matches!(err, OpenError::Choice(_)), "{err}");
 

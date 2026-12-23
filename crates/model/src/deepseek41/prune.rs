@@ -314,10 +314,12 @@ pub(crate) fn prune_row(
     Ok(PrunedRow { computed, picks, touched: touched_count, stood_in })
 }
 
+#[cfg(test)]
 fn put_u32(buf: &mut [u8], at: usize, value: u32) {
     buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(test)]
 fn put_f32(buf: &mut [u8], at: usize, value: f32) {
     buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -329,6 +331,7 @@ fn word(buf: &[u8], at: usize) -> u32 {
 /// Rewrites the groups and the header counts of a one-row route record,
 /// keeping the router's `ids` and `weights` arrays untouched. `groups` must
 /// be sorted by expert, without repeats, and no longer than `top_k`.
+#[cfg(test)]
 pub(crate) fn rewrite_record_groups(
     record: &mut [u8],
     top_k: u32,
@@ -384,6 +387,7 @@ pub(crate) fn rewrite_record_groups(
 /// The groups of computed experts of one row, sorted by expert, from the
 /// per-rank results of [`prune_row`]. Duplicate computed experts are
 /// rejected.
+#[cfg(test)]
 pub(crate) fn groups_of_row(row: &PrunedRow) -> Result<Vec<(u32, f32)>, String> {
     let mut groups: Vec<(u32, f32)> = row.computed.iter().flatten().copied().collect();
     groups.sort_by_key(|&(expert, _)| expert);
@@ -1330,7 +1334,12 @@ mod tests {
             NearOptions { count: 2, candidates: 4, rows: 2, threads: 1, layers: 0..config.n_layer };
         let table = compute_near(&config, &weights, &cal, key, &dir, &options, |_| {}).unwrap();
         assert_eq!(table.count(), 2);
-        assert!(ExpertNeighbours::path(&key, &dir).exists());
+        let path = ExpertNeighbours::path(&key, &dir);
+        assert!(path.exists());
+        let read = ExpertNeighbours::read(&dir, &key).unwrap().expect("the table is there");
+        assert_eq!(read, table);
+        let setup = setup(&config, Prune::new(PruneRule::Similar, 0), Some(read));
+        validate_setup(&config, &setup).unwrap();
         for layer in 0..config.n_layer {
             for expert in 0..config.experts.count {
                 for near in table.of(layer, expert) {

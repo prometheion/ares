@@ -220,6 +220,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.pauses_wide_steps()
     }
 
+    fn wide_step_rows(&self, max_rows: u32, generating: u32) -> u32 {
+        self.inner.wide_step_rows(max_rows, generating)
+    }
+
     fn passes_read_the_drive(&self) -> bool {
         self.inner.passes_read_the_drive()
     }

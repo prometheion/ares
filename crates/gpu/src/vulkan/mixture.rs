@@ -386,6 +386,21 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         }?)
     }
 
+    unsafe fn pick_rows_into_sqrt_softplus(
+        &self,
+        _stream: &Stream,
+        _shape: &ExpertShape,
+        _logits: DevicePtr,
+        _bias: DevicePtr,
+        _record: DevicePtr,
+        _n_rows: u32,
+        _row0: u32,
+        _record_rows: u32,
+        _route_scale: f32,
+    ) -> Result<()> {
+        Err(unsupported(self.device(), "the DeepSeek-V4.1 router's picks are not built on Vulkan"))
+    }
+
     unsafe fn experts(
         &self,
         stream: &Stream,

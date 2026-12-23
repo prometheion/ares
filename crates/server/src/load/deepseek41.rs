@@ -18,13 +18,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use ares_core::units::Bytes;
+use ares_core::units::{Bytes, MIB};
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, GpuDevice};
 use ares_model::deepseek41::runtime::placement::{self, profile_key, store_vram_control_bytes};
 use ares_model::deepseek41::runtime::{
-    DeepSeek41, DeepSeek41Options, LayoutPlan, plan_layout, runtime_buffers_bytes,
+    DeepSeek41, DeepSeek41Options, LayoutPlan, PREFILL_CHUNK_ROWS, plan_layout,
+    runtime_buffers_bytes_with_logits,
 };
 use ares_model::deepseek41::{Config, Weights};
 use ares_model::mixture::PruneSetup;
@@ -49,9 +50,14 @@ use crate::plan::{
     SplitKind,
 };
 
-/// The most rows of a step: one for each sequence. The model's many-row expert kernels are not
-/// part of its first runtime, so every step takes at most this many rows.
-const MAX_ROWS: u32 = ares_cuda::MAX_BATCH;
+/// The most rows of a step: the layer-major prefill chunk (1024 rows by default), which the
+/// many-row expert kernels and the batched dense and attention path take.
+const MAX_ROWS: u32 = PREFILL_CHUNK_ROWS;
+
+/// VRAM kept out of the expert-slot budget for the CUDA context and the kernels'
+/// modules, which are loaded after the plan is made and take memory from what the
+/// driver reports free.
+const CUDA_MODULES_MARGIN: u64 = 128 * MIB;
 
 /// The cap on the Engram row cache when the operator names no `--row-cache`: enough to hold the
 /// distinct rows of a long context with margin, and still a fraction of `--ram` once the
@@ -183,13 +189,13 @@ impl Asked {
         if let Some(rows) = options.batch.filter(|rows| *rows > MAX_ROWS) {
             return Err(refuse(format!(
                 "--batch-size {rows}: a deepseek41 step takes at most {MAX_ROWS} rows in this \
-                 build (its many-row expert kernels are not built yet)"
+                 build (the layer-major prefill chunk)"
             )));
         }
         if let Some(rows) = options.ubatch.filter(|rows| *rows > MAX_ROWS) {
             return Err(refuse(format!(
                 "--ubatch-size {rows}: a deepseek41 step in the memory it keeps takes at most \
-                 {MAX_ROWS} rows in this build (its many-row expert kernels are not built yet)"
+                 {MAX_ROWS} rows in this build (the layer-major prefill chunk)"
             )));
         }
         if options.batch == Some(0) {
@@ -198,13 +204,10 @@ impl Asked {
         if options.ubatch == Some(0) {
             return Err(refuse("--ubatch-size must be at least 1"));
         }
-        let max_rows = options.ubatch.unwrap_or(MAX_ROWS);
-        if let Some(rows) = options.batch.filter(|rows| *rows > max_rows) {
-            return Err(refuse(format!(
-                "--batch-size {rows}: a deepseek41 step is at most its {max_rows} rows \
-                 (--ubatch-size) in this build"
-            )));
-        }
+        // A prompt step can be as wide as either the physical batch or the logical
+        // one: `--batch-size` above `--ubatch-size` asks for the wider chunk, whose
+        // dense and attention work the layer-major path splits into sub-batches.
+        let max_rows = options.ubatch.unwrap_or(MAX_ROWS).max(options.batch.unwrap_or(0));
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel == 0 {
             return Err(refuse("--parallel must be at least 1"));
@@ -452,27 +455,35 @@ impl Pipeline for DeepSeekLoad<'_> {
         let shapes: Vec<_> = layout.layers.iter().map(|layer| layer.expert_shape).collect();
         let expert_floor = placement::Placement::vram_floor_bytes(&shapes, config.experts.used)
             .ok_or_else(|| refuse("the DeepSeek-V4.1 expert slot floor overflows"))?;
+        let plan_room = one.room.saturating_sub(CUDA_MODULES_MARGIN);
         let (context, longest, pages, why) = plan_context(
             &config,
             &layout,
             &asked,
-            one.room,
+            plan_room,
             one.device.largest_buffer(),
             expert_floor,
         )?;
-        let usable = one.room.saturating_sub(VRAM_HEADROOM);
+        let usable = plan_room.saturating_sub(VRAM_HEADROOM);
         let table_stride = longest.div_ceil(plan::CELLS_PER_PAGE).max(1);
-        let buffers = runtime_buffers_bytes(&config, &layout, longest, asked.max_rows, parallel)
-            .map_err(model_error)?
-            .saturating_add(executor_device_bytes::<Cuda>(
-                asked.max_rows,
-                parallel,
-                table_stride,
-                parallel,
-                config.n_vocab as u32,
-                0,
-            ))
-            .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+        let buffers = runtime_buffers_bytes_with_logits(
+            &config,
+            &layout,
+            longest,
+            asked.max_rows,
+            parallel,
+            parallel,
+        )
+        .map_err(model_error)?
+        .saturating_add(executor_device_bytes::<Cuda>(
+            asked.max_rows,
+            parallel,
+            table_stride,
+            parallel,
+            config.n_vocab as u32,
+            0,
+        ))
+        .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
         let page_bytes = u64::from(pages).saturating_mul(layout.page_bytes);
         let committed = layout.dense_bytes.saturating_add(buffers).saturating_add(page_bytes);
         let vram_available = usable.saturating_sub(committed);
@@ -484,18 +495,8 @@ impl Pipeline for DeepSeekLoad<'_> {
             )));
         }
         let vram_bytes = vram_available.min(layout.expert_bytes.max(expert_floor));
-        tracing::info!(
-            event = "load_plan",
-            split = "single",
-            devices = %devices::ordinals(&held),
-            "plan: everything on device {} (one CUDA device)",
-            one.device.ordinal(),
-        );
-        tracing::info!(
-            "plan: K in {}, V in {}; K, V and the indexer's keys of every page lie in VRAM",
-            plan::format_name(asked.kv.0),
-            plan::format_name(asked.kv.1),
-        );
+        log_plan(one.device.ordinal(), &held, pages, parallel, vram_bytes);
+        log_formats(asked.kv);
         tracing::info!(
             "plan: {} of expert slots in VRAM, {} dense, {} for buffers, {pages} pages of \
              sequence state for {parallel} sequence(s)",
@@ -503,6 +504,16 @@ impl Pipeline for DeepSeekLoad<'_> {
             Bytes(layout.dense_bytes),
             Bytes(buffers),
         );
+        let estimate = Estimate {
+            weights: layout.dense_bytes,
+            state: page_bytes,
+            kv_per_1000: layout.page_bytes.saturating_mul(1000) / u64::from(plan::CELLS_PER_PAGE),
+            step: buffers,
+            slots: vram_bytes,
+            experts: layout.expert_bytes,
+            room: usable,
+        };
+        log_estimate(one.device.ordinal(), &estimate);
         log_context(options, context, &why, pages, longest, parallel);
         let BuiltDeepSeek { model, name, template } =
             build_model(gguf, options, &asked, longest, prune, profile, Some(vram_bytes))?;
@@ -517,12 +528,133 @@ impl Pipeline for DeepSeekLoad<'_> {
                 pages,
                 step_rows: asked.step_rows,
                 held,
+                start_began: None,
+                upload: None,
             },
             model,
             template,
             devices,
         })
     }
+}
+
+/// The plan's line of the split: one CUDA device holds everything.
+fn log_plan(device: u32, held: &[Held], pages: u32, parallel: u32, vram_bytes: u64) {
+    tracing::info!(
+        event = "load_plan",
+        split = "single",
+        devices = %devices::ordinals(held),
+        device,
+        pages,
+        parallel,
+        vram_bytes,
+        "plan: everything on device {device} (one CUDA device)",
+    );
+}
+
+/// The plan's line of the formats of K and V.
+fn log_formats(kv: (CacheFormat, CacheFormat)) {
+    tracing::info!(
+        event = "load_formats",
+        k_format = plan::format_name(kv.0),
+        v_format = plan::format_name(kv.1),
+        indexer_key_format = plan::key_format_name(plan::SERVED_KEYS),
+        "plan: K in {}, V in {}; K, V and the indexer's keys of every page lie in VRAM",
+        plan::format_name(kv.0),
+        plan::format_name(kv.1),
+    );
+}
+
+/// What one device takes in the plan's estimate, and the room a plan may use
+/// there, for the `load_estimate` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Estimate {
+    weights: u64,
+    state: u64,
+    kv_per_1000: u64,
+    step: u64,
+    slots: u64,
+    experts: u64,
+    room: u64,
+}
+
+impl Estimate {
+    fn slot_share(&self) -> f64 {
+        if self.experts == 0 { 0.0 } else { 100.0 * self.slots as f64 / self.experts as f64 }
+    }
+}
+
+fn log_estimate(device: u32, estimate: &Estimate) {
+    tracing::info!(
+        event = "load_estimate",
+        device,
+        weight_bytes = estimate.weights,
+        state_bytes = estimate.state,
+        kv_bytes_per_1000_tokens = estimate.kv_per_1000,
+        step_bytes = estimate.step,
+        expert_slot_bytes = estimate.slots,
+        expert_bytes = estimate.experts,
+        room_bytes = estimate.room,
+        "estimate, device {device}: dense weights {}, sequence state {}, compressed K/V and \
+         indexer keys {} per 1000 tokens, step buffers {}; room for expert slots {}, {:.1} % of \
+         the {} of experts; of the {} a plan may take",
+        Bytes(estimate.weights),
+        Bytes(estimate.state),
+        Bytes(estimate.kv_per_1000),
+        Bytes(estimate.step),
+        Bytes(estimate.slots),
+        estimate.slot_share(),
+        Bytes(estimate.experts),
+        Bytes(estimate.room),
+    );
+}
+
+/// The line of what device `device` took: its dense weights, the routed
+/// expert slots and the sequence state in VRAM, the RAM tier and the Engram
+/// row cache.
+#[allow(clippy::too_many_arguments)]
+fn log_device_loaded(
+    device: u32,
+    name: &str,
+    layout: &LayoutPlan,
+    placement: &placement::Placement,
+    context: u32,
+    pages: u32,
+    taken: Option<u64>,
+    free: Option<u64>,
+    upload_ms: Option<u64>,
+) {
+    tracing::info!(
+        event = "device_loaded",
+        device,
+        weight_bytes = layout.dense_bytes,
+        upload_ms = upload_ms.unwrap_or(0),
+        expert_slot_bytes = placement.vram_bytes,
+        expert_bytes = layout.expert_bytes,
+        ram_tier_bytes = placement.ram_tier_bytes,
+        row_cache_bytes = placement.row_cache as u64,
+        state_bytes = layout.page_bytes.saturating_mul(u64::from(pages)),
+        kv_bytes_per_1000_tokens =
+            layout.page_bytes.saturating_mul(1000) / u64::from(plan::CELLS_PER_PAGE),
+        taken_bytes = taken.unwrap_or(0),
+        free_bytes = free.unwrap_or(0),
+        "device {device} ({name}): dense weights {}, routed expert slots {} in VRAM with a {} \
+         RAM tier and a {} Engram row cache, {} per page of compressed K/V and indexer keys; {} \
+         tokens of context in {} pages{}",
+        Bytes(layout.dense_bytes),
+        Bytes(placement.vram_bytes),
+        Bytes(placement.ram_tier_bytes),
+        Bytes(placement.row_cache as u64),
+        Bytes(layout.page_bytes),
+        context,
+        pages,
+        match (taken, free) {
+            (Some(taken), Some(free)) => {
+                format!("; {} taken, {} free", Bytes(taken), Bytes(free))
+            }
+            _ => String::new(),
+        },
+    );
 }
 
 /// What a synthetic or real file's plan needs to place the sequence state in VRAM: the tokens of
@@ -538,18 +670,24 @@ fn plan_context(
     let model_context = u32::try_from(config.n_ctx).unwrap_or(u32::MAX);
     let context_guess = asked.context.map_or(model_context, |c| c.min(model_context)).max(1);
     let table_stride = context_guess.div_ceil(plan::CELLS_PER_PAGE).max(1);
-    let buffers =
-        runtime_buffers_bytes(config, layout, context_guess, asked.max_rows, asked.parallel)
-            .map_err(model_error)?
-            .saturating_add(executor_device_bytes::<Cuda>(
-                asked.max_rows,
-                asked.parallel,
-                table_stride,
-                asked.parallel,
-                config.n_vocab as u32,
-                0,
-            ))
-            .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+    let buffers = runtime_buffers_bytes_with_logits(
+        config,
+        layout,
+        context_guess,
+        asked.max_rows,
+        asked.parallel,
+        asked.parallel,
+    )
+    .map_err(model_error)?
+    .saturating_add(executor_device_bytes::<Cuda>(
+        asked.max_rows,
+        asked.parallel,
+        table_stride,
+        asked.parallel,
+        config.n_vocab as u32,
+        0,
+    ))
+    .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
     let fixed = layout.dense_bytes.saturating_add(expert_vram).saturating_add(buffers);
     let room = Room {
         usable: room.saturating_sub(VRAM_HEADROOM),
@@ -621,9 +759,12 @@ fn build_model(
         cache_on_ssd: options.cache.is_some(),
         ..DeepSeek41Options::default()
     };
-    let model = DeepSeek41::<Cuda>::new(gguf, tokenizer, name.clone(), opts, context)
-        .map_err(model_error)?
-        .with_chat_options(chat);
+    let mut model = DeepSeek41::<Cuda>::new(gguf, tokenizer, name.clone(), opts, context)
+        .map_err(model_error)?;
+    if let Some(dir) = profile_dir(options) {
+        model = model.with_usage_profile(&dir, Arc::new(|line| tracing::warn!("{line}")));
+    }
+    let model = model.with_chat_options(chat);
     Ok(BuiltDeepSeek { model: Arc::new(model), name, template })
 }
 
@@ -637,6 +778,8 @@ struct DeepSeek41Placed<'a> {
     pages: u32,
     step_rows: u32,
     held: Vec<Held>,
+    start_began: Option<Instant>,
+    upload: Option<std::time::Duration>,
 }
 
 impl Placed for DeepSeek41Placed<'_> {
@@ -654,10 +797,12 @@ impl Placed for DeepSeek41Placed<'_> {
             context: self.context,
             prices_later: false,
         };
+        self.start_began = Some(Instant::now());
         Ok((budget, engine))
     }
 
     fn started(&mut self, _model: &Arc<DeepSeek41<Cuda>>) {
+        self.upload = self.start_began.take().map(|began| began.elapsed());
         super::devices::log_pipelines(&self.held);
     }
 
@@ -680,23 +825,16 @@ impl Placed for DeepSeek41Placed<'_> {
             Err(_) => (None, None),
         };
         let placement = model.placement();
-        tracing::info!(
-            "device {device} ({name}): dense weights {}, routed expert slots {} in VRAM with a \
-             {} RAM tier and a {} Engram row cache, {} per page of compressed K/V and indexer \
-             keys; {} tokens of context in {} pages{}",
-            Bytes(layout.dense_bytes),
-            Bytes(placement.vram_bytes),
-            Bytes(placement.ram_tier_bytes),
-            Bytes(placement.row_cache as u64),
-            Bytes(layout.page_bytes),
+        log_device_loaded(
+            device,
+            &name,
+            layout,
+            placement,
             self.context,
             self.pages,
-            match (taken, free) {
-                (Some(taken), Some(free)) => {
-                    format!("; {} taken, {} free", Bytes(taken), Bytes(free))
-                }
-                _ => String::new(),
-            },
+            taken,
+            free,
+            self.upload.map(|time| u64::try_from(time.as_millis()).unwrap_or(u64::MAX)),
         );
         log_row_cache_opened(model);
         log_all_in_vram(self.context);
@@ -1208,17 +1346,24 @@ mod tests {
         let layout = plan_layout(&config, &weights).unwrap();
         drop(weights);
         let table_stride = 64u32.div_ceil(plan::CELLS_PER_PAGE);
-        let buffers = runtime_buffers_bytes(&config, &layout, 64, asked.max_rows, asked.parallel)
-            .unwrap()
-            .saturating_add(executor_device_bytes::<Cuda>(
-                asked.max_rows,
-                asked.parallel,
-                table_stride,
-                asked.parallel,
-                config.n_vocab as u32,
-                0,
-            ))
-            .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+        let buffers = runtime_buffers_bytes_with_logits(
+            &config,
+            &layout,
+            64,
+            asked.max_rows,
+            asked.parallel,
+            asked.parallel,
+        )
+        .unwrap()
+        .saturating_add(executor_device_bytes::<Cuda>(
+            asked.max_rows,
+            asked.parallel,
+            table_stride,
+            asked.parallel,
+            config.n_vocab as u32,
+            0,
+        ))
+        .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
         let fixed = layout.dense_bytes.saturating_add(buffers);
         let room = VRAM_HEADROOM.saturating_add(fixed);
         let error = plan_context(&config, &layout, &asked, room, u64::MAX, 0).unwrap_err();
@@ -1277,6 +1422,17 @@ mod tests {
             build_model(gguf, &options, &asked, 64, None, Some(profile.clone()), None).unwrap();
         assert_eq!(built.model.placement().profile_key, key);
         assert_eq!(built.model.profile(), Some(&profile));
+        assert_eq!(built.model.expert_profile(), profile);
+
+        // The server's --ram is passed through without a 32 GiB cap, and the usage
+        // profile's directory is kept for the updates while serving.
+        let options50 = LoadOptions { ram: Some(50 << 30), ..options.clone() };
+        let gguf50 = Gguf::open(&path).unwrap();
+        let built50 =
+            build_model(gguf50, &options50, &asked, 64, None, Some(profile.clone()), None).unwrap();
+        assert_eq!(built50.model.placement().ram_limit, Some(50 << 30));
+        assert_eq!(built50.model.expert_profile(), profile);
+        assert_eq!(built50.model.save_profile(), None);
 
         // A profile of another model left under this model's file name is ignored, and a build
         // without it still starts with no profile.
@@ -1317,6 +1473,90 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(error.contains("another deepseek41 model file or shape"), "{error}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_plan_estimate_and_device_lines_carry_their_figures_as_fields() {
+        let (path, gguf) = model_file("json-events");
+        let asked = Asked {
+            kv: (CacheFormat::F16, CacheFormat::F16),
+            parallel: 2,
+            context: Some(64),
+            max_rows: 2,
+            step_rows: 2,
+        };
+        let options = LoadOptions {
+            name: Some("synthetic".to_owned()),
+            context: asked.context,
+            parallel: Some(asked.parallel),
+            batch: Some(asked.step_rows),
+            ubatch: Some(asked.max_rows),
+            kv: Some(asked.kv),
+            ..LoadOptions::new(path.clone())
+        };
+        let built = build_model(gguf, &options, &asked, 64, None, None, None).unwrap();
+        let estimate = Estimate {
+            weights: 2 << 30,
+            state: 64 << 20,
+            kv_per_1000: 7 << 20,
+            step: 128 << 20,
+            slots: 8 << 30,
+            experts: 32 << 30,
+            room: 13 << 30,
+        };
+        let lines = crate::load::json_lines(|| {
+            log_plan(0, &[], 4, 2, 8 << 30);
+            log_formats(asked.kv);
+            log_estimate(0, &estimate);
+            log_device_loaded(
+                0,
+                "synthetic",
+                built.model.layout(),
+                built.model.placement(),
+                64,
+                4,
+                Some(13_000 << 20),
+                Some(1_200 << 20),
+                Some(988),
+            );
+        });
+        let find = |event: &str| {
+            lines
+                .iter()
+                .map(|line| &line["fields"])
+                .find(|fields| fields["event"] == event)
+                .unwrap_or_else(|| panic!("no {event} in {lines:?}"))
+        };
+        let plan = find("load_plan");
+        assert_eq!(plan["split"], "single");
+        assert_eq!(plan["device"], 0);
+        assert_eq!(plan["pages"], 4);
+        assert_eq!(plan["parallel"], 2);
+        assert_eq!(plan["vram_bytes"], 8u64 << 30);
+        let formats = find("load_formats");
+        assert_eq!(formats["k_format"], "f16");
+        assert_eq!(formats["v_format"], "f16");
+        assert_eq!(formats["indexer_key_format"], "f16");
+        let estimate = find("load_estimate");
+        assert_eq!(estimate["device"], 0);
+        assert_eq!(estimate["weight_bytes"], 2u64 << 30);
+        assert_eq!(estimate["state_bytes"], 64u64 << 20);
+        assert_eq!(estimate["kv_bytes_per_1000_tokens"], 7u64 << 20);
+        assert_eq!(estimate["step_bytes"], 128u64 << 20);
+        assert_eq!(estimate["expert_slot_bytes"], 8u64 << 30);
+        assert_eq!(estimate["expert_bytes"], 32u64 << 30);
+        assert_eq!(estimate["room_bytes"], 13u64 << 30);
+        let device = find("device_loaded");
+        assert_eq!(device["device"], 0);
+        assert_eq!(device["weight_bytes"], built.model.layout().dense_bytes);
+        assert_eq!(device["upload_ms"], 988);
+        assert_eq!(device["expert_slot_bytes"], built.model.placement().vram_bytes);
+        assert_eq!(device["expert_bytes"], built.model.layout().expert_bytes);
+        assert_eq!(device["state_bytes"], built.model.layout().page_bytes * 4);
+        assert_eq!(device["taken_bytes"], 13_000u64 << 20);
+        assert_eq!(device["free_bytes"], 1_200u64 << 20);
+        assert!(device["message"].as_str().unwrap().contains("dense weights"), "{device:?}");
         let _ = std::fs::remove_file(path);
     }
 }

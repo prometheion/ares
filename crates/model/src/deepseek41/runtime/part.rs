@@ -5,10 +5,15 @@
 //! row.
 //!
 //! The minimal runtime runs one row after another on the stream of a single
-//! device. Each row is one expert store step: its router record is read back
-//! synchronously, the store brings the picked experts into VRAM slots (from
-//! the RAM tier or the file), and the expert kernel then reads them through
-//! the layer's slot table. The compressed K/V and indexer keys of the pages
+//! device. The rows of a step share one expert store step: each row's router
+//! record is read back synchronously and the store brings the picked experts
+//! into VRAM slots (from the RAM tier or the file); an expert several rows
+//! pick stays in its slot and is a hit for the later rows. A prompt chunk read
+//! layer by layer uses [`Part::moe_routed_rows`] instead: the picks of all
+//! its rows are grouped once by expert for the many-row kernels, a resident
+//! expert is read in place, and a cold one is read once through staging and
+//! the store's VRAM transit slots while the resident rounds compute. The
+//! compressed K/V and indexer keys of the pages
 //! live in the runtime's page buffer, and the sliding-window K/V lives in a
 //! converted-entry slot of its own per sequence slot and layer. A checkpoint
 //! copies the device slot extent (every layer's converted window entry and
@@ -18,18 +23,22 @@
 //! inputs and Engram feed. Every row runs the indexer's
 //! scores, candidate mask and top-k selection per source layer and reuses the
 //! last selection on the layers that have no indexer source of their own; the
-//! selected cells become the compressed attention ranges.
+//! selected cells become the compressed attention ranges. The Engram rows of
+//! every non-skipped row of a step are asked in one batch at the start of the
+//! step, deduplicated and sorted by table offset, and staged before the rows
+//! run; the staging stays `max_rows * engram_row_bytes`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
-    CacheGeometry, Device as _, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, PinnedBuffer as _,
-    RouteRecord, Stream as _,
+    CacheGeometry, Device as _, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Event as _,
+    ExpertRowKernels as _, ExpertShape, PinnedBuffer as _, PrefillPath, Stream as _,
 };
 use ares_runtime::expert_store::{
     ExpertStore, FillOrder, FillPace, HostRegion, Slots, StoreConfig, StoreError, StorePlan,
+    StoreStats,
 };
 use ares_runtime::{
     DeviceContext, DeviceTransfer, Logits, ModelError, SequenceFault, StepContext, TransferKind,
@@ -41,8 +50,10 @@ use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{self, Checkpoint, Copies, Extent, Places};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::runtime::engram::{self, EngramCache, EngramFeed, RowCacheReport};
+use crate::deepseek41::runtime::experts::BatchPicks;
 use crate::deepseek41::runtime::frame::{
     Frame, LAYER_ITEMS_OFF, LAYER_RANGES_OFF, LAYER_ROW_IDS_OFF, LAYER_ROW_OFF, LAYER_STAGE_BYTES,
+    PREFILL_ADDRESS_TABLES, PrefillFrame,
 };
 use crate::deepseek41::runtime::late::{self, LateSkip, LayerWork};
 use crate::deepseek41::runtime::load::{
@@ -54,16 +65,55 @@ use crate::deepseek41::runtime::select::{
     self, ATTN_ITEM_BYTES, AttnItemFields, ITEM_CONVERTED, SelectionLayout,
 };
 use crate::deepseek41::runtime::state::{DeviceCheckpointLayout, SlotHostState};
+use crate::deepseek41::runtime::usage::Usage;
 use crate::deepseek41::weights::Weights;
-use crate::mixture::{MixtureGpu, PruneMask, PruneSetup, PruneStats};
+use crate::mixture::{MixtureGpu, PruneSetup, PruneStats};
 use ares_gpu::DeepSeek41Kernels as _;
 use ares_gpu::ExpertKernels as _;
 use ares_gpu::Kernels as _;
+
+/// `ARES_DS4_EXACT=1` makes every dense and expert product use the reference's
+/// double-precision kernel (one value at a time, 1/32 of the card's f32 rate on
+/// Turing and Ampere gaming cards); `ARES_DS4_EXACT=2` uses the f32 exact
+/// kernel, closer to the reference than the int8 decode kernel while several
+/// times faster than double. Without it the products run on the engine's
+/// decode kernels: integer dot products over activations quantized to 8 bits,
+/// the arithmetic of llama.cpp's `mul_mat_vec_q`, at the speed of the weights'
+/// bandwidth. The router and output head always keep the exact kernel.
+fn exact_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("ARES_DS4_EXACT").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
 
 /// How long one layer waits for the store to bring a miss into a VRAM slot
 /// before the step fails: a drive that does not answer must not hang the
 /// engine.
 const STORE_WAIT: Duration = Duration::from_secs(120);
+
+/// How many address tables of a batch layer are alive at once: the round the
+/// kernels run and the one the host fills next.
+const BATCH_TABLES: usize = PREFILL_ADDRESS_TABLES;
+
+/// The first and largest pause while a step waits for the store without
+/// spinning: a miss that is in RAM or on the drive takes far longer than a
+/// few dozen microseconds, and a short first wait keeps a fast upload quick.
+const WAIT_FIRST: Duration = Duration::from_micros(50);
+const WAIT_MOST: Duration = Duration::from_millis(2);
+
+fn next_wait(wait: Duration) -> Duration {
+    let doubled = wait.saturating_mul(2);
+    if doubled > WAIT_MOST { WAIT_MOST } else { doubled }
+}
+
+fn sleep_for(wait: Duration) {
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
 
 /// How long the fill from the starting profile may stand still before the
 /// rest is left for the steps (a drive that does not answer must not keep the
@@ -72,6 +122,67 @@ const FILL_STALL: Duration = Duration::from_secs(60);
 
 fn store_error(error: StoreError) -> ModelError {
     ModelError::Invalid(format!("DeepSeek-V4.1 expert store: {error}"))
+}
+
+/// Waits, without spinning, until every expert of `experts` is usable in a
+/// VRAM slot of `layer`, serving the store while it waits.
+fn batch_wait_store<B: MixtureGpu>(
+    store: &mut ExpertStore<Slots<B>>,
+    layer: usize,
+    experts: &[u32],
+    failed: u64,
+    deadline: Instant,
+) -> Result<(), ModelError> {
+    let mut wait = WAIT_FIRST;
+    loop {
+        store.poll().map_err(store_error)?;
+        if experts.iter().all(|&expert| store.in_vram(layer, expert)) {
+            return Ok(());
+        }
+        if store.stats().failed_reads > failed {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: reading the experts of layer {layer} failed"
+            )));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: timed out waiting for experts {experts:?} of layer \
+                 {layer}"
+            )));
+        }
+        sleep_for(wait.min(deadline.saturating_duration_since(now)));
+        wait = next_wait(wait);
+    }
+}
+
+/// Retires the round of address-table slot `slot` if its kernels have ended:
+/// takes its experts out of `active` and gives them back to the store (from
+/// transit, or unprotected in their slots), freeing its table and transit
+/// slots for the next round. Returns whether a round was retired.
+fn retire_batch_slot<B: MixtureGpu>(
+    store: &mut ExpertStore<Slots<B>>,
+    events: &[B::Event],
+    layer: usize,
+    slot: usize,
+    active: &mut [Option<Vec<u32>>; BATCH_TABLES],
+    transit: bool,
+) -> Result<bool, ModelError> {
+    if active[slot].is_none() {
+        return Ok(false);
+    }
+    if !events[slot].is_done()? {
+        return Ok(false);
+    }
+    let experts = active[slot].take().expect("checked above");
+    if !experts.is_empty() {
+        if transit {
+            store.transit_release(layer, &experts).map_err(store_error)?;
+        } else {
+            store.finished(layer, &experts);
+        }
+    }
+    Ok(true)
 }
 
 /// Fills the store's VRAM slots first and then its RAM tier from the heat,
@@ -100,6 +211,8 @@ fn fill_from_heat<B: MixtureGpu>(
     Ok(())
 }
 
+/// Temporary residual trace for comparing the row path with the batch path.
+
 /// What one row of the step carries on the host while `Part::enqueue` plans
 /// and launches it.
 struct RowMeta {
@@ -115,6 +228,24 @@ struct RowMeta {
     skip: bool,
 }
 
+/// One contiguous run of non-skipped rows of a slot in an Engram batch.
+struct EngramRun {
+    slot: u32,
+    tokens: Vec<u32>,
+    /// The next cell position the run expects.
+    next_position: u64,
+}
+
+/// The Engram reads of one batch of rows: every non-skipped token is asked at
+/// the start of the step, the rows are read deduplicated and sorted by table
+/// row, and the staged bytes are copied back to each row's staging slot.
+struct EngramBatch {
+    requests: Vec<engram::RowRequest>,
+    rows: Vec<usize>,
+    runs: Vec<EngramRun>,
+    total_rows: usize,
+}
+
 /// The indexer selection of the current row: the source layer's chosen cells
 /// and whether the candidate layer has already written the row's mask.
 #[derive(Clone, Copy, Debug, Default)]
@@ -126,11 +257,36 @@ struct Selected {
 
 /// The host-side pruning of one part: the dial and table, the mask the
 /// store writes at the start of every step, and the counters.
-struct PruneRuntime<B: MixtureGpu> {
+struct PruneRuntime {
     setup: PruneSetup,
-    mask: Arc<PruneMask<B>>,
     mask_bytes: Vec<u8>,
     stats: PruneStats,
+}
+
+/// The buffers of the layer-major prefill path: one device arena laid out by
+/// [`PrefillFrame`] and the page-locked staging of the batched metadata.
+struct PrefillRuntime<B: MixtureGpu> {
+    frame: PrefillFrame,
+    scratch: B::DeviceBuffer,
+    record_stage: B::PinnedBuffer,
+    n_cells_stage: B::PinnedBuffer,
+    n_blocks_stage: B::PinnedBuffer,
+    select_counts_stage: B::PinnedBuffer,
+    select_cells_stage: B::PinnedBuffer,
+    addresses_stage: B::PinnedBuffer,
+    items_stage: B::PinnedBuffer,
+    ranges_stage: B::PinnedBuffer,
+    rows_stage: B::PinnedBuffer,
+    row_ids_stage: B::PinnedBuffer,
+}
+
+impl<B: MixtureGpu> std::fmt::Debug for PrefillRuntime<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefillRuntime")
+            .field("sub_rows", &self.frame.sub_rows)
+            .field("bytes", &self.frame.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One device's part of a `deepseek41` model.
@@ -140,6 +296,7 @@ pub struct Part<B: MixtureGpu> {
     pub context: u32,
     pub max_rows: u32,
     pub max_slots: u32,
+    logit_rows: u32,
     pub table_stride: u32,
     pub pages: u32,
     pub page_bytes: u64,
@@ -152,10 +309,16 @@ pub struct Part<B: MixtureGpu> {
     places: Places<B>,
     weights: DeviceWeights<B>,
     store: ExpertStore<Slots<B>>,
-    prune: Option<PruneRuntime<B>>,
+    route_prior: f32,
+    usage: Usage,
+    prune: Option<PruneRuntime>,
     frame: Frame,
     ds4: B::DeepSeek41Kernels,
     experts: B::ExpertKernels,
+    row_experts: B::ExpertRowKernels,
+    prefill: Option<PrefillRuntime<B>>,
+    batch_events: Vec<B::Event>,
+    batch_step_open: bool,
     rope_freq_window: B::DeviceBuffer,
     rope_freq_comp: B::DeviceBuffer,
     router_bias_host: Vec<Vec<f32>>,
@@ -248,6 +411,7 @@ fn rope_frequency_bytes(config: &Config) -> u64 {
     ((config.attention.rope_dim / 2) * 8).max(16) as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn runtime_buffers_of(
     config: &Config,
     max_rows: u32,
@@ -255,6 +419,7 @@ fn runtime_buffers_of(
     table_stride: u32,
     checkpoint: &DeviceCheckpointLayout,
     frame: &Frame,
+    prefill_bytes: u64,
     selection: &SelectionLayout,
 ) -> u64 {
     let state_bytes = (checkpoint.extent_bytes * max_slots as u64).max(64);
@@ -276,6 +441,7 @@ fn runtime_buffers_of(
         + engram_bytes
         + scalar_bytes * 2
         + frame.bytes
+        + prefill_bytes
         + selection.device_bytes
         + 2 * rope_frequency_bytes(config)
 }
@@ -290,12 +456,32 @@ pub fn runtime_buffers_bytes(
     max_rows: u32,
     max_slots: u32,
 ) -> Result<u64, ModelError> {
+    runtime_buffers_bytes_with_logits(config, layout, context, max_rows, max_slots, max_rows)
+}
+
+/// [`runtime_buffers_bytes`] with the most wanted rows (`logit_rows`) the
+/// model's logits buffer is sized for.
+pub fn runtime_buffers_bytes_with_logits(
+    config: &Config,
+    layout: &LayoutPlan,
+    context: u32,
+    max_rows: u32,
+    max_slots: u32,
+    logit_rows: u32,
+) -> Result<u64, ModelError> {
     let max_rows = max_rows.max(1);
     let max_slots = max_slots.max(1);
+    let logit_rows = logit_rows.max(1).min(max_rows);
     let table_stride = context.div_ceil(ENTRY_CELLS).max(1);
     let checkpoint = DeviceCheckpointLayout::new(config, layout.kv_entry_bytes)
         .map_err(|e| ModelError::Invalid(format!("the sequence checkpoint layout: {e}")))?;
-    let frame = Frame::new(config, &layout.layers[0].expert_shape, max_rows)?;
+    let shape = &layout.layers[0].expert_shape;
+    let frame = Frame::new_for(config, shape, max_rows, logit_rows)?;
+    let prefill_bytes = if max_rows > 1 {
+        PrefillFrame::new(config, shape, max_rows, max_slots, context)?.bytes
+    } else {
+        0
+    };
     let selection = select::selection_layout(config, context);
     Ok(runtime_buffers_of(
         config,
@@ -304,6 +490,7 @@ pub fn runtime_buffers_bytes(
         table_stride,
         &checkpoint,
         &frame,
+        prefill_bytes,
         &selection,
     ))
 }
@@ -331,6 +518,7 @@ impl<B: MixtureGpu> Part<B> {
         layout: &LayoutPlan,
         placement: &Placement,
         opts: &DeepSeek41Options,
+        usage: &Usage,
         context: u32,
         rows: &Arc<HostTable>,
         row_cache_report: &Arc<RowCacheReport>,
@@ -402,6 +590,8 @@ impl<B: MixtureGpu> Part<B> {
         }
         let max_rows = cx.max_rows.max(opts.max_rows).max(1);
         let max_slots = cx.max_slots.max(opts.max_slots.max(1));
+        let logit_rows =
+            if opts.logit_rows == 0 { max_rows } else { opts.logit_rows.min(max_rows).max(1) };
         let table_stride = cx.table_stride.max(1);
         let pages = cx.pages;
         let geo = cache_geometry(config);
@@ -410,7 +600,15 @@ impl<B: MixtureGpu> Part<B> {
             .map_err(|e| bad(format!("the sequence checkpoint layout: {e}")))?;
         let checkpoint_bytes = checkpoint_layout.total_bytes;
         let late = LateSkip::for_config(config);
-        let frame = Frame::new(config, &layout.layers[0].expert_shape, max_rows)?;
+        let frame = Frame::new_for(config, &layout.layers[0].expert_shape, max_rows, logit_rows)?;
+        let prefill_frame = (max_rows > 1).then(|| {
+            PrefillFrame::new(config, &layout.layers[0].expert_shape, max_rows, max_slots, context)
+        });
+        let prefill_frame = match prefill_frame {
+            Some(frame) => Some(frame.map_err(|e| bad(format!("prefill scratch: {e}")))?),
+            None => None,
+        };
+        let prefill_bytes = prefill_frame.as_ref().map_or(0, |frame| frame.bytes);
         let selection = select::selection_layout(config, context);
 
         for layer in &layout.layers {
@@ -493,16 +691,22 @@ impl<B: MixtureGpu> Part<B> {
                 store.set_heat(layer, profile.layer(layer));
             }
             fill_from_heat(&mut store, config.n_layer).map_err(store_error)?;
+            // The profile chose what the tiers start with; from here the
+            // serving text decides what stays in VRAM, so beginning from its
+            // heat and letting the routes of this run warm the slots adapts
+            // to the prompts actually served instead of holding the profile's
+            // cold members forever.
+            let zeros = vec![0.0f32; config.experts.count];
+            for layer in 0..config.n_layer {
+                store.set_heat(layer, &zeros);
+            }
         }
         let prune = match &opts.expert_prune {
             Some(setup) => {
                 crate::deepseek41::prune::validate_setup(config, setup)
                     .map_err(|e| bad(format!("expert pruning: {e}")))?;
-                let mask =
-                    Arc::new(PruneMask::<B>::new(cx.device, config.n_layer, config.experts.count)?);
                 Some(PruneRuntime {
                     setup: setup.clone(),
-                    mask,
                     mask_bytes: vec![0; config.n_layer * config.experts.count],
                     stats: PruneStats::default(),
                 })
@@ -557,6 +761,7 @@ impl<B: MixtureGpu> Part<B> {
             table_stride,
             &checkpoint_layout,
             &frame,
+            prefill_bytes,
             &selection,
         );
         cx.ledger.reserve("DeepSeek-V4.1 runtime buffers", total)?;
@@ -636,6 +841,84 @@ impl<B: MixtureGpu> Part<B> {
         let route_logits_stage = B::PinnedBuffer::new(device, route_logits_bytes as usize)?;
         let ds4 = <B::DeepSeek41Kernels as ares_gpu::DeepSeek41Kernels<B>>::load(device)?;
         let experts = <B::ExpertKernels as ares_gpu::ExpertKernels<B>>::load(device)?;
+        let row_experts = <B::ExpertRowKernels as ares_gpu::ExpertRowKernels<B>>::load(device)?;
+        let prefill = match prefill_frame {
+            Some(frame) => {
+                let scratch = B::DeviceBuffer::new(device, frame.bytes)?;
+                let record_stage = B::PinnedBuffer::new(device, frame.record_bytes as usize)?;
+                let n_cells_stage = B::PinnedBuffer::new(device, (max_rows as usize * 4).max(16))?;
+                let n_blocks_stage = B::PinnedBuffer::new(device, (max_rows as usize * 4).max(16))?;
+                let select_counts_stage =
+                    B::PinnedBuffer::new(device, (frame.sub_rows as usize * 4).max(16))?;
+                let select_cells_stage = B::PinnedBuffer::new(
+                    device,
+                    (frame.sub_rows as usize * selection.cell_stride as usize * 4).max(16),
+                )?;
+                let addresses_stage = B::PinnedBuffer::new(
+                    device,
+                    (frame.addresses_stride as usize * BATCH_TABLES).max(16),
+                )?;
+                let items_stage =
+                    B::PinnedBuffer::new(device, (frame.sub_rows as usize * 2 * 48).max(16))?;
+                let ranges_stage = B::PinnedBuffer::new(
+                    device,
+                    (frame.sub_rows as usize
+                        * (1 + selection.cell_stride as usize)
+                        * select::RANGE_BYTES)
+                        .max(16),
+                )?;
+                let rows_stage =
+                    B::PinnedBuffer::new(device, (frame.sub_rows as usize * 16).max(16))?;
+                let row_ids_stage =
+                    B::PinnedBuffer::new(device, (frame.sub_rows as usize * 2 * 4).max(16))?;
+                // The fixed window table entries: tile t of the scratch window
+                // pool is `CONVERTED | tile` for the store and
+                // `CONVERTED | FAR | tile` for sparse attention (far_pool is
+                // the scratch pool).
+                let mut table_stage =
+                    B::PinnedBuffer::new(device, (2 * frame.window_tiles as usize * 4).max(16))?;
+                {
+                    let bytes = &mut table_stage[..];
+                    for t in 0..frame.window_tiles {
+                        let far = PAGE_ENTRY | ares_cuda::FAR_ENTRY | t;
+                        let store = PAGE_ENTRY | t;
+                        let at = t as usize * 4;
+                        bytes[at..at + 4].copy_from_slice(&far.to_le_bytes());
+                        let at2 = (frame.window_tiles as usize + t as usize) * 4;
+                        bytes[at2..at2 + 4].copy_from_slice(&store.to_le_bytes());
+                    }
+                }
+                let tables_at = frame.attn_tables + u64::from(frame.win_far_table_base) * 4;
+                // SAFETY: the pinned table holds the fixed entries; the tables
+                // scratch has the two window regions after the per-slot page
+                // tables.
+                unsafe {
+                    cx.stream.copy_from_host(
+                        scratch.ptr().offset(tables_at),
+                        table_stage.as_ptr(),
+                        2 * frame.window_tiles as usize * 4,
+                    )?;
+                    cx.stream.synchronize()?;
+                }
+                Some(PrefillRuntime {
+                    frame,
+                    scratch,
+                    record_stage,
+                    n_cells_stage,
+                    n_blocks_stage,
+                    select_counts_stage,
+                    select_cells_stage,
+                    addresses_stage,
+                    items_stage,
+                    ranges_stage,
+                    rows_stage,
+                    row_ids_stage,
+                })
+            }
+            None => None,
+        };
+        let batch_events =
+            (0..BATCH_TABLES).map(|_| B::Event::new(device)).collect::<Result<Vec<_>, _>>()?;
         let cache = EngramCache {
             budget: placement.row_cache,
             limit: placement.row_cache_requested,
@@ -660,12 +943,18 @@ impl<B: MixtureGpu> Part<B> {
         };
         let places = Places::new(cx.device, cx.ram, checkpoint.bytes(), cx.checkpoints, false)?;
         let slots = vec![SlotHostState::new(config); max_slots as usize];
+        let route_prior = std::env::var("ARES_DS4_ROUTE_PRIOR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0f32)
+            .max(0.0);
         Ok(Self {
             config: config.clone(),
             late,
             context,
             max_rows,
             max_slots,
+            logit_rows,
             table_stride,
             pages,
             page_bytes,
@@ -678,10 +967,16 @@ impl<B: MixtureGpu> Part<B> {
             places,
             weights,
             store,
+            route_prior,
+            usage: usage.clone(),
             prune,
             frame,
             ds4,
             experts,
+            row_experts,
+            prefill,
+            batch_events,
+            batch_step_open: false,
             rope_freq_window,
             rope_freq_comp,
             router_bias_host,
@@ -731,6 +1026,16 @@ impl<B: MixtureGpu> Part<B> {
     /// The layout of this part's checkpoint bytes.
     pub fn checkpoint_layout(&self) -> &DeviceCheckpointLayout {
         &self.checkpoint_layout
+    }
+
+    /// The usage profile of this part's model as it is now.
+    pub fn usage(&self) -> &Usage {
+        &self.usage
+    }
+
+    /// Writes the usage profile if it has changes since the last write.
+    pub fn save_profile(&self) -> Option<Result<std::path::PathBuf, String>> {
+        self.usage.save_now()
     }
 
     /// The faults found in the step enqueued last, including the checkpoint
@@ -793,6 +1098,66 @@ impl<B: MixtureGpu> Part<B> {
         self.matvec_raw(step, mat.ty, self.mat(mat), mat.n_in, mat.n_out, x, y)
     }
 
+    fn matvec_exact(
+        &self,
+        step: &StepContext<'_, B>,
+        mat: &MatInfo,
+        x: DevicePtr,
+        y: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let act = self.at(self.frame.act);
+        // SAFETY: `x` is one row of `mat.n_in` values and `act` has room for
+        // its prepared form; both kernels run on the step's stream.
+        unsafe {
+            step.kernels.quantize_activations(step.stream, x, act, mat.n_in, 1)?;
+            self.ds4.matvec_precise(
+                step.stream,
+                mat.ty,
+                self.mat(mat),
+                act,
+                y,
+                mat.n_in,
+                mat.n_out,
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `y = W x` for activations already prepared in `act`
+    /// (`quantize_activations`, or a kernel that writes that layout).
+    ///
+    /// # Safety
+    ///
+    /// As the kernels it launches: `w` addresses `n_out` rows of `n_in` values of
+    /// `ty`, `act` holds the prepared row, `y` has room for `n_out` values.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn product_of_prepared(
+        &self,
+        step: &StepContext<'_, B>,
+        ty: GgmlType,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's guarantees; both kernels read the prepared row
+        // and write `y` on the step's stream.
+        unsafe {
+            if exact_mode() == 1 {
+                self.ds4.matvec_precise(step.stream, ty, w, act, y, n_in, n_out, 1)?;
+            } else if exact_mode() == 2
+                || !<B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(ty)
+            {
+                step.kernels.matvec_exact(step.stream, ty, w, act, y, n_in, n_out, 1)?;
+            } else {
+                step.kernels.matvec(step.stream, ty, w, act, y, n_in, n_out, 1)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn matvec_raw(
         &self,
@@ -810,7 +1175,7 @@ impl<B: MixtureGpu> Part<B> {
         // before the product reads it on the same stream.
         unsafe {
             step.kernels.quantize_activations(step.stream, x, act, n_in, 1)?;
-            self.ds4.matvec_precise(step.stream, ty, w, act, y, n_in, n_out, 1)?;
+            self.product_of_prepared(step, ty, w, act, y, n_in, n_out)?;
         }
         Ok(())
     }
@@ -864,6 +1229,10 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Enqueues one step of up to `max_rows` rows on the stream.
     pub fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
+        // The warm-up and the steps that measure what a step costs run token 0 at every
+        // position: their routes must not teach the store's heat or move the profile's
+        // hottest experts out of VRAM.
+        self.store.learn(!self.usage.is_measuring());
         let record = &step.record;
         self.faults.clear();
         let rows = record.rows() as usize;
@@ -1046,87 +1415,21 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
 
-        // Stage the Engram rows of every non-skipped row (the feed advances as
-        // the tokens are asked, in the row order of the step).
-        if self.config.engram.is_some() {
-            let row_bytes = self.engram_row_bytes as usize;
-            for (r, meta) in metas.iter_mut().enumerate() {
-                if meta.skip {
-                    continue;
-                }
-                let slot = meta.slot;
-                if let Some(fault) = self
-                    .engram
-                    .begin_sequence(slot, meta.pos)
-                    .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?
-                {
-                    SequenceFault::add_to(&mut self.faults, fault);
-                    meta.skip = true;
-                    continue;
-                }
+        // Ask for the Engram rows of every non-skipped row of the step in one
+        // batch at the start, so the reads of the whole chunk are deduplicated
+        // and sorted by offset while the attention staging runs.
+        let mut engram_cursor = 0usize;
+        let mut engram_batch = if self.config.engram.is_some() {
+            let batch = self.start_engram_batch(&mut metas, &mut engram_cursor)?;
+            if let Some(active) = &batch {
                 self.engram
-                    .ask(&[(slot, &[meta.token])])
-                    .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
-                while !self.engram.is_done() {
-                    self.engram.poll();
-                    std::thread::yield_now();
-                }
-                let staged = self
-                    .engram
-                    .rows()
-                    .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
-                let layers = self.config.engram.as_ref().map_or(0, |e| e.layers.len());
-                let layer_bytes = (self.engram_row_bytes as usize) / layers.max(1);
-                for layer_index in 0..layers {
-                    let bytes = staged
-                        .layer(layer_index)
-                        .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
-                    if bytes.len() != layer_bytes {
-                        return Err(ModelError::Invalid(format!(
-                            "Engram layer {layer_index} staged {} bytes, expected {layer_bytes}",
-                            bytes.len()
-                        )));
-                    }
-                    let at = r * row_bytes + layer_index * layer_bytes;
-                    self.engram_stage
-                        .as_mut()
-                        .expect("Engram staging exists when Engram is configured")
-                        [at..at + layer_bytes]
-                        .copy_from_slice(bytes);
-                }
-                self.engram
-                    .advance(slot, &[meta.token])
+                    .ask_rows(&active.requests)
                     .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
             }
-        }
-
-        // Advance the host state that checkpoints carry over every row that
-        // runs, replay rows included: the window tokens and the recent Engram
-        // ids.
-        for meta in metas.iter_mut().filter(|meta| !meta.skip) {
-            let slot = meta.slot as usize;
-            if meta.pos == 0 {
-                self.slots[slot].reset();
-            }
-            if self.slots[slot].position() != meta.pos as usize {
-                let expected = self.slots[slot].position();
-                SequenceFault::add_to(
-                    &mut self.faults,
-                    SequenceFault::new(
-                        meta.slot,
-                        format!(
-                            "the row starts at cell {} and the slot's sequence expects {expected}",
-                            meta.pos
-                        ),
-                    ),
-                );
-                meta.skip = true;
-                continue;
-            }
-            self.slots[slot]
-                .push_token(&self.config, meta.token)
-                .map_err(|e| ModelError::Invalid(format!("sequence host state: {e}")))?;
-        }
+            batch
+        } else {
+            None
+        };
 
         // Stage the static attention descriptions: the window item with its
         // range, the AttnRow and its row-id. The compressed item and the
@@ -1180,6 +1483,47 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
 
+        // Collect each Engram batch and advance the feed's sequence windows.
+        if self.config.engram.is_some() {
+            while let Some(active) = engram_batch.take() {
+                self.finish_engram_batch(active)?;
+                engram_batch = self.start_engram_batch(&mut metas, &mut engram_cursor)?;
+                if let Some(next) = &engram_batch {
+                    self.engram
+                        .ask_rows(&next.requests)
+                        .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
+                }
+            }
+        }
+
+        // Advance the host state that checkpoints carry over every row that
+        // runs, replay rows included: the window tokens and the recent Engram
+        // ids.
+        for meta in metas.iter_mut().filter(|meta| !meta.skip) {
+            let slot = meta.slot as usize;
+            if meta.pos == 0 {
+                self.slots[slot].reset();
+            }
+            if self.slots[slot].position() != meta.pos as usize {
+                let expected = self.slots[slot].position();
+                SequenceFault::add_to(
+                    &mut self.faults,
+                    SequenceFault::new(
+                        meta.slot,
+                        format!(
+                            "the row starts at cell {} and the slot's sequence expects {expected}",
+                            meta.pos
+                        ),
+                    ),
+                );
+                meta.skip = true;
+                continue;
+            }
+            self.slots[slot]
+                .push_token(&self.config, meta.token)
+                .map_err(|e| ModelError::Invalid(format!("sequence host state: {e}")))?;
+        }
+
         // Upload the staged inputs once, before any row's kernels.
         let embed_bytes = (rows * n as usize * 4) as u64;
         let stage_bytes = (rows * n_layer * LAYER_STAGE_BYTES) as u64;
@@ -1218,30 +1562,68 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
 
-        // Run each row's layers in order on the stream. One row is one expert
-        // store step in the minimal runtime: its route record is read and its
-        // misses resolved synchronously before each layer's expert kernel.
         let mut any_wanted = false;
-        for (r, meta) in metas.iter().enumerate() {
-            if meta.skip {
-                continue;
-            }
+        for meta in &metas {
             if meta.wanted.is_some() {
                 any_wanted = true;
             }
-            self.store.begin_step().map_err(store_error)?;
-            self.store.device_mut(0).fence(step.stream).map_err(store_error)?;
-            self.prepare_prune();
-            let result = self.enqueue_row(step, r, meta, &metas);
-            if result.is_ok() {
-                step.stream.synchronize()?;
-                self.store.end_step().map_err(store_error)?;
-            } else {
-                let _ = step.stream.synchronize();
-                let _ = self.store.end_step();
-            }
-            result?;
         }
+        let batch = rows > 1
+            && self.prefill.is_some()
+            && replay_rows.is_empty()
+            && self.prune.is_none()
+            && self.route_prior == 0.0
+            && metas.iter().all(|meta| !meta.skip)
+            && metas.windows(2).all(|pair| {
+                pair[0].slot == pair[1].slot && pair[1].pos == pair[0].pos.wrapping_add(1)
+            })
+            && self.layout.layers.iter().all(|layer| layer.expert_shape.check_rows().is_ok())
+            && self.prefill_work_is_suffix(&metas);
+        self.begin_expert_batch(step.stream)?;
+        let mut result: Result<(), ModelError> = Ok(());
+        if batch {
+            if let Err(error) = self.enqueue_prefill_chunk(step, &metas) {
+                result = Err(error);
+            }
+        } else {
+            // Run each row's layers in order on the stream. All rows of the
+            // step share one expert store step: each row's route record is
+            // read and its misses resolved before its layers' expert kernels,
+            // and the stream is synchronized once before the store ends the
+            // step. `moe` releases each layer's picks after launching its
+            // kernels so the next row can bring other experts into the same
+            // slots.
+            for (r, meta) in metas.iter().enumerate() {
+                if meta.skip {
+                    continue;
+                }
+                self.store.device_mut(0).fence(step.stream).map_err(store_error)?;
+                self.prepare_prune();
+                if let Err(error) = self.enqueue_row(step, r, meta, &metas) {
+                    let _ = step.stream.synchronize();
+                    result = Err(error);
+                    break;
+                }
+                self.usage.end_row();
+            }
+        }
+        if result.is_ok() {
+            if let Err(error) = step.stream.synchronize() {
+                result = Err(error.into());
+            } else if batch {
+                self.usage.end_rows(rows as u64);
+            }
+        } else {
+            let _ = step.stream.synchronize();
+        }
+        let ended = self.end_expert_batch();
+        if result.is_ok() {
+            result = ended;
+        } else {
+            let _ = ended;
+        }
+        self.usage.save_if_due();
+        result?;
         if !any_wanted {
             return Ok(None);
         }
@@ -1253,13 +1635,139 @@ impl<B: MixtureGpu> Part<B> {
     fn prepare_prune(&mut self) {
         let Self { prune, store, config, .. } = self;
         let Some(prune) = prune else { return };
-        prune.mask.build_layers(store, config.n_layer, false);
-        prune.mask.copy_current(&mut prune.mask_bytes);
+        // One byte per expert: 1 for an expert VRAM or the RAM tier holds,
+        // or has on its way; a pick of an expert the file alone holds may be
+        // pruned.
+        for (layer, out) in
+            prune.mask_bytes.chunks_exact_mut(config.experts.count).take(config.n_layer).enumerate()
+        {
+            out.fill(0);
+            store.mark_present(layer, out);
+        }
     }
 
     /// What the routers pruned since the last call.
     pub fn take_prune_stats(&mut self) -> PruneStats {
         self.prune.as_mut().map(|p| std::mem::take(&mut p.stats)).unwrap_or_default()
+    }
+
+    /// Builds the next Engram batch starting at `cursor`: every non-skipped
+    /// row of one slot that continues its run is added to the batch, a row
+    /// whose sequence position disagrees faults and is skipped, and a slot
+    /// whose positions are no longer contiguous closes the batch so its
+    /// sequence advances before the next run starts.
+    fn start_engram_batch(
+        &mut self,
+        metas: &mut [RowMeta],
+        cursor: &mut usize,
+    ) -> Result<Option<EngramBatch>, ModelError> {
+        let mut requests = Vec::new();
+        let mut rows = Vec::new();
+        let mut runs: Vec<EngramRun> = Vec::new();
+        let mut open: Vec<Option<usize>> = vec![None; self.max_slots as usize];
+        while *cursor < metas.len() {
+            let r = *cursor;
+            if metas[r].skip {
+                *cursor += 1;
+                continue;
+            }
+            let slot = metas[r].slot;
+            let pos = metas[r].pos;
+            if let Some(run_index) = open[slot as usize] {
+                let run = &mut runs[run_index];
+                if u64::from(pos) != run.next_position {
+                    break;
+                }
+                requests.push(engram::RowRequest { slot, position: pos, token: metas[r].token });
+                rows.push(r);
+                run.tokens.push(metas[r].token);
+                run.next_position += 1;
+                *cursor += 1;
+                continue;
+            }
+            if let Some(fault) = self
+                .engram
+                .begin_sequence(slot, pos)
+                .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?
+            {
+                SequenceFault::add_to(&mut self.faults, fault);
+                metas[r].skip = true;
+                *cursor += 1;
+                continue;
+            }
+            let run_index = runs.len();
+            runs.push(EngramRun {
+                slot,
+                tokens: vec![metas[r].token],
+                next_position: u64::from(pos) + 1,
+            });
+            open[slot as usize] = Some(run_index);
+            requests.push(engram::RowRequest { slot, position: pos, token: metas[r].token });
+            rows.push(r);
+            *cursor += 1;
+        }
+        if requests.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(EngramBatch { requests, rows, runs, total_rows: metas.len() }))
+    }
+
+    /// Waits for the current Engram batch, copies its staged rows into the
+    /// pinned staging at each row's slot, and advances the feed's sequence
+    /// windows with the batch's tokens.
+    fn finish_engram_batch(&mut self, batch: EngramBatch) -> Result<(), ModelError> {
+        while !self.engram.is_done() {
+            self.engram.poll();
+            std::thread::yield_now();
+        }
+        let staged =
+            self.engram.rows().map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
+        let e = self.config.engram.as_ref().expect("Engram batch with configuration");
+        let layers = e.layers.len();
+        let layer_bytes = e
+            .cols()
+            .checked_mul(
+                engram::row_bytes(e)
+                    .map_err(|x| ModelError::Invalid(format!("Engram row size: {x}")))?,
+            )
+            .ok_or_else(|| ModelError::Invalid("Engram layer bytes overflow".into()))?;
+        if staged.tokens() != batch.rows.len() {
+            return Err(ModelError::Invalid(format!(
+                "Engram staged {} tokens for a batch of {} rows",
+                staged.tokens(),
+                batch.rows.len()
+            )));
+        }
+        for layer_index in 0..layers {
+            let layer = staged
+                .layer(layer_index)
+                .map_err(|x| ModelError::Invalid(format!("Engram feed: {x}")))?;
+            let expected =
+                batch.rows.len().checked_mul(layer_bytes).ok_or_else(|| {
+                    ModelError::Invalid("Engram staged layer bytes overflow".into())
+                })?;
+            if layer.len() != expected {
+                return Err(ModelError::Invalid(format!(
+                    "Engram layer {layer_index} staged {} bytes, expected {expected}",
+                    layer.len()
+                )));
+            }
+            for (token_index, &r) in batch.rows.iter().enumerate() {
+                let source = token_index * layer_bytes;
+                let at = (layer_index * batch.total_rows + r) * layer_bytes;
+                self.engram_stage
+                    .as_mut()
+                    .expect("Engram staging exists when Engram is configured")
+                    [at..at + layer_bytes]
+                    .copy_from_slice(&layer[source..source + layer_bytes]);
+            }
+        }
+        for run in batch.runs {
+            self.engram
+                .advance(run.slot, &run.tokens)
+                .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
+        }
+        Ok(())
     }
 
     /// The forward pass of one row through every layer.
@@ -1320,8 +1828,10 @@ impl<B: MixtureGpu> Part<B> {
                 let row_bytes = engram::row_bytes(e)
                     .map_err(|x| ModelError::Invalid(format!("Engram row size: {x}")))?;
                 let cols = e.cols();
-                let layer_at = r as u64 * self.engram_row_bytes
-                    + ef.layer_index as u64 * (cols * row_bytes) as u64;
+                let layers = e.layers.len().max(1);
+                let layer_bytes = self.engram_row_bytes / layers as u64;
+                let layer_at = ef.layer_index as u64 * _metas.len() as u64 * layer_bytes
+                    + r as u64 * layer_bytes;
                 let staged =
                     self.engram_dev.as_ref().expect("Engram staging").ptr().offset(layer_at);
                 let rows_out = self.at(self.frame.engram_rows);
@@ -1500,7 +2010,7 @@ impl<B: MixtureGpu> Part<B> {
             let logits = self
                 .at(self.frame.logits)
                 .offset(u64::from(ordinal) * u64::from(self.config.n_vocab as u32) * 4);
-            self.matvec(step, &self.layout.output, final_x, logits)?;
+            self.matvec_exact(step, &self.layout.output, final_x, logits)?;
         }
         Ok(())
     }
@@ -1618,6 +2128,7 @@ impl<B: MixtureGpu> Part<B> {
                     0,
                 )?;
             }
+
             let window_cap = sliding_window as u32;
             let ring = pos % window_cap;
             // Store the raw window row into the layer's per-slot converted entry.
@@ -1891,6 +2402,7 @@ impl<B: MixtureGpu> Part<B> {
                 0,
             )?;
         }
+
         // Grouped output projection.
         let group_cols = q_dim / output_groups;
         let row_bytes = lw.output_a.row_bytes();
@@ -1913,34 +2425,687 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// Brings every picked expert of `layer` into a VRAM slot of the store,
-    /// reading from the RAM tier or the file synchronously. Returns once the
-    /// store has committed the upload and its table entry for every pick.
-    fn resolve_experts(&mut self, layer: usize, picks: &[u32]) -> Result<(), ModelError> {
-        if picks.is_empty() {
+    /// Opens a store step for a batch of rows, once per multi-row step (or
+    /// around a standalone call of [`Part::moe_routed_rows`]).
+    pub fn begin_expert_batch(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
+        if self.batch_step_open {
             return Ok(());
         }
-        let failed = self.store.stats().failed_reads;
-        self.store.routed(layer, picks).map_err(store_error)?;
-        let deadline = Instant::now() + STORE_WAIT;
-        loop {
-            self.store.poll().map_err(store_error)?;
-            if picks.iter().all(|&expert| self.store.in_vram(layer, expert)) {
-                return Ok(());
-            }
-            if self.store.stats().failed_reads > failed {
-                return Err(ModelError::Invalid(format!(
-                    "DeepSeek-V4.1 expert store: reading the experts of layer {layer} failed"
-                )));
-            }
-            if Instant::now() >= deadline {
-                return Err(ModelError::Invalid(format!(
-                    "DeepSeek-V4.1 expert store: timed out waiting for experts {picks:?} of \
-                     layer {layer}"
-                )));
-            }
-            std::thread::sleep(Duration::from_micros(100));
+        self.store.begin_step().map_err(store_error)?;
+        self.batch_step_open = true;
+        if let Err(error) = self.store.device_mut(0).fence(stream) {
+            self.batch_step_open = false;
+            let _ = self.store.end_step();
+            return Err(store_error(error));
         }
+        Ok(())
+    }
+
+    /// Closes the store step opened by [`Part::begin_expert_batch`].
+    pub fn end_expert_batch(&mut self) -> Result<(), ModelError> {
+        if !self.batch_step_open {
+            return Ok(());
+        }
+        self.batch_step_open = false;
+        self.store.end_step().map_err(store_error)
+    }
+
+    /// The store's counters, including the bytes read from the file into
+    /// staging for wide steps ([`StoreStats::transit_read_bytes`]) and the
+    /// expert reads those count.
+    pub fn expert_store_stats(&self) -> &StoreStats {
+        self.store.stats()
+    }
+
+    /// Reads the rows-form route record of `layer` from the device once and
+    /// returns the picks to the host. The caller has waited for the router's
+    /// kernels to finish, or lets this method's copy and synchronize do it.
+    pub fn read_expert_picks(
+        &mut self,
+        step: &StepContext<'_, B>,
+        shape: &ExpertShape,
+        rows: u32,
+        record: DevicePtr,
+    ) -> Result<BatchPicks, ModelError> {
+        let bytes = 16 + 8 * rows as usize * shape.top_k as usize;
+        let prefill = self.prefill.as_mut().ok_or_else(|| {
+            ModelError::Invalid(
+                "DeepSeek-V4.1 expert batch: no prefill scratch for a route record".into(),
+            )
+        })?;
+        if bytes > prefill.frame.record_bytes as usize || bytes > prefill.record_stage.len() {
+            return Err(ModelError::Invalid(format!(
+                "a route record of {bytes} bytes for {rows} rows of {} picks; the prefill staging \
+                 holds {}",
+                shape.top_k,
+                prefill.record_stage.len()
+            )));
+        }
+        // SAFETY: the pinned staging holds `bytes` and is not rewritten until
+        // this copy has been synchronized below; the record has at least the
+        // rows-form bytes the caller's router wrote.
+        unsafe {
+            step.stream.copy_to_host(prefill.record_stage.as_mut_ptr(), record, bytes)?;
+        }
+        step.stream.synchronize()?;
+        BatchPicks::from_record(
+            &prefill.record_stage[..bytes],
+            shape.top_k,
+            rows,
+            shape.n_experts as usize,
+        )
+        .map_err(ModelError::Invalid)
+    }
+
+    /// Prepares `rows` f32 rows at `x` in the f16 form the many-row expert
+    /// kernels read, in the part's batch scratch; returns that activation
+    /// pointer.
+    pub fn prepare_expert_activations(
+        &mut self,
+        step: &StepContext<'_, B>,
+        shape: &ExpertShape,
+        rows: u32,
+        x: DevicePtr,
+    ) -> Result<DevicePtr, ModelError> {
+        if rows == 0 || rows > self.max_rows {
+            return Err(ModelError::Invalid(format!(
+                "expert activations of {rows} rows; the part holds up to {}",
+                self.max_rows
+            )));
+        }
+        let bytes = shape.rows_activation_bytes(rows);
+        let frame = self.prefill.as_ref().map(|prefill| prefill.frame).ok_or_else(|| {
+            ModelError::Invalid(
+                "DeepSeek-V4.1 expert batch: no prefill scratch for the expert activations".into(),
+            )
+        })?;
+        if bytes > frame.act_prep_bytes {
+            return Err(ModelError::Invalid(format!(
+                "expert activations of {rows} rows take {bytes} bytes; the prefill scratch holds {}",
+                frame.act_prep_bytes
+            )));
+        }
+        let act = self.prefill_at(frame.act_prep);
+        // SAFETY: `x` is `rows` f32 rows of `n_embd` values (the caller's
+        // contract, as for `Kernels::prepare_prefill_activations`), the
+        // scratch holds the prepared form, and both live on the stream's
+        // device.
+        unsafe {
+            step.kernels.prepare_prefill_activations(
+                step.stream,
+                PrefillPath::F16,
+                x,
+                act,
+                shape.n_embd,
+                rows,
+            )?;
+        }
+        Ok(act)
+    }
+
+    /// Starts reading the experts a layer is expected to miss into staging
+    /// (as guesses), so that their reads overlap the compute before that
+    /// layer's router runs. A no-op on a store without transit.
+    pub fn prefetch_experts(&mut self, layer: usize, experts: &[u32]) -> Result<(), ModelError> {
+        if experts.is_empty() || layer >= self.config.n_layer {
+            return Ok(());
+        }
+        self.store.transit_guess(layer, experts, None).map_err(store_error)
+    }
+
+    /// Resolves the distinct picks of all rows of `layer` for a batch, from
+    /// the host picks (`picks`): a resident expert is read in place, a cold
+    /// one is read once from the file (or uploaded once from RAM) for all
+    /// rows and computed by [`Part::moe_routed_rows`].
+    ///
+    /// This is the clear boundary a layer-major prefill driver calls; it is
+    /// an alias of [`Part::moe_rows_from_x`] for callers that name the
+    /// resolution step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_experts_batch(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        rows: u32,
+        x: DevicePtr,
+        out: DevicePtr,
+        picks: &BatchPicks,
+        token: u32,
+    ) -> Result<(), ModelError> {
+        self.moe_rows_from_x(step, layer, rows, x, out, picks, token)
+    }
+
+    /// [`Part::moe_routed_rows`] from f32 rows at `x`: prepares their f16
+    /// activations in the batch scratch and calls it with `out` receiving the
+    /// routed experts' sum (the shared expert's contribution, or zero, must
+    /// already be in `out`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_rows_from_x(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        rows: u32,
+        x: DevicePtr,
+        out: DevicePtr,
+        picks: &BatchPicks,
+        token: u32,
+    ) -> Result<(), ModelError> {
+        let shape = self.layout.layers[layer].expert_shape;
+        let act = self.prepare_expert_activations(step, &shape, rows, x)?;
+        self.moe_routed_rows(step, layer, rows, act, out, picks, token)
+    }
+
+    /// [`Part::moe_routed_rows`] from a route record the router left on the
+    /// device. Reads the record to the host (one synchronize), then runs the
+    /// same path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_rows_from_record(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        rows: u32,
+        x: DevicePtr,
+        out: DevicePtr,
+        record: DevicePtr,
+        token: u32,
+    ) -> Result<(), ModelError> {
+        let shape = self.layout.layers[layer].expert_shape;
+        let picks = self.read_expert_picks(step, &shape, rows, record)?;
+        self.moe_rows_from_x(step, layer, rows, x, out, &picks, token)
+    }
+
+    /// Computes the routed experts of `layer` for `rows` rows as one chunk:
+    /// the picks of all rows are grouped by expert (the device's `plan_rows`
+    /// over one route record), an expert in a VRAM slot is read in place,
+    /// and an expert the tiers do not hold is read once from the file (or
+    /// uploaded once from RAM) for all rows and its contribution added to the
+    /// rows' fixed-point sums. `act` is the f16 form of `prepare_expert_activations`
+    /// for `shape.n_embd` values a row (the bytes of [`ExpertShape::rows_activation_bytes`]);
+    /// `out` is `rows` f32 rows of `shape.n_embd` values, with the shared
+    /// expert's contribution (or zero) already in it, and receives the routed
+    /// experts' sum through `rows_sum_fold`.
+    ///
+    /// With transit slots and staging configured (the store plans them for a
+    /// batch prefill model), a missing expert passes through staging into a
+    /// transit slot and is computed in rounds of half the transit pool while
+    /// the next experts upload, so the disk reads overlap the GPU's resident
+    /// round and the previous transit round; each cold expert is read once per
+    /// chunk and counted in [`StoreStats::transit_read_bytes`] and
+    /// [`StoreStats::transit_reads`]. Without transit the missing experts are
+    /// brought into the layer's VRAM slots in batches, each batch computed
+    /// before the next evicts it. A resident expert is never evicted for a
+    /// batch on the transit path.
+    ///
+    /// The caller normally opens one store step for the whole chunk with
+    /// [`Part::begin_expert_batch`] and closes it with [`Part::end_expert_batch`].
+    /// Called outside such a step, this method opens and closes one for this
+    /// layer alone.
+    ///
+    /// `--expert-prune` stays on the per-row path: the batch path refuses it
+    /// by name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_routed_rows(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        rows: u32,
+        act: DevicePtr,
+        out: DevicePtr,
+        picks: &BatchPicks,
+        token: u32,
+    ) -> Result<(), ModelError> {
+        let standalone = !self.batch_step_open;
+        if standalone {
+            self.begin_expert_batch(step.stream)?;
+        }
+        let result = self.moe_routed_rows_inner(step, layer, rows, act, out, picks, token);
+        if standalone {
+            let end = self.end_expert_batch();
+            return match result {
+                Ok(()) => end,
+                Err(error) => {
+                    let _ = end;
+                    Err(error)
+                }
+            };
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routed_rows_inner(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        rows: u32,
+        act: DevicePtr,
+        out: DevicePtr,
+        picks: &BatchPicks,
+        token: u32,
+    ) -> Result<(), ModelError> {
+        if layer >= self.config.n_layer {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: layer {layer} of {}",
+                self.config.n_layer
+            )));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > self.max_rows {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: {rows} rows; the part holds up to {}",
+                self.max_rows
+            )));
+        }
+        let shape = self.layout.layers[layer].expert_shape;
+        if picks.rows() != rows || picks.top_k() != shape.top_k {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: picks of {} rows of {} picks for {rows} rows of {}",
+                picks.rows(),
+                picks.top_k(),
+                shape.top_k
+            )));
+        }
+        shape
+            .check_rows()
+            .map_err(|error| ModelError::Invalid(format!("DeepSeek-V4.1 expert batch: {error}")))?;
+        let n_experts = shape.n_experts as usize;
+        let tile = B::ExpertRowKernels::tile_for(&shape, rows);
+        let frame = self.prefill.as_ref().map(|prefill| prefill.frame).ok_or_else(|| {
+            ModelError::Invalid(
+                "DeepSeek-V4.1 expert batch: no prefill scratch for the expert rows".into(),
+            )
+        })?;
+        let needed = [
+            shape.rows_activation_bytes(rows),
+            shape.rows_hidden_bytes(rows),
+            shape.rows_plan_bytes(rows, tile),
+            shape.rows_sum_bytes(rows),
+        ];
+        let have = [
+            frame.act_prep_bytes,
+            frame.expert_hidden_bytes,
+            frame.expert_plan_bytes,
+            frame.expert_sum_bytes,
+        ];
+        if needed.iter().zip(&have).any(|(need, have)| *need > *have) {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: {rows} rows need {needed:?} bytes of scratch; the \
+                 prefill scratch holds {have:?}"
+            )));
+        }
+        let addr_stride = frame.addresses_stride;
+        let addresses_bytes = addr_stride * BATCH_TABLES as u64;
+        let record = picks.record_bytes(token);
+        if record.len() as u64 > frame.record_bytes {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: a route record of {} bytes; the prefill scratch \
+                 holds {}",
+                record.len(),
+                frame.record_bytes
+            )));
+        }
+        {
+            let prefill = self.prefill.as_mut().expect("prefill scratch checked above");
+            if addresses_bytes > prefill.addresses_stage.len() as u64 {
+                return Err(ModelError::Invalid(format!(
+                    "DeepSeek-V4.1 expert batch: {addresses_bytes} bytes of address tables;                      the prefill staging holds {}",
+                    prefill.addresses_stage.len()
+                )));
+            }
+            prefill.record_stage[..record.len()].copy_from_slice(&record);
+            let record_ptr = prefill.scratch.ptr().offset(frame.record);
+            // SAFETY: the pinned staging holds `record.len()` bytes and is not
+            // rewritten until this step's record copy has run; the device
+            // record buffer holds at least as much.
+            unsafe {
+                step.stream.copy_from_host(
+                    record_ptr,
+                    prefill.record_stage.as_ptr(),
+                    record.len(),
+                )?;
+            }
+        }
+        let row_kernels = self.row_experts.clone();
+        let plan_ptr = self.prefill_at(frame.expert_plan);
+        let hidden_ptr = self.prefill_at(frame.expert_hidden);
+        let sum_ptr = self.prefill_at(frame.expert_sum);
+        let record_ptr = self.prefill_at(frame.record);
+        // SAFETY: the record, plan, activations and sums are this part's
+        // buffers on the stream's device, sized above for `rows` rows, and
+        // every launch below is enqueued on the same stream in order.
+        unsafe {
+            row_kernels.plan_rows(step.stream, &shape, rows, tile, record_ptr, plan_ptr, token)?;
+            step.stream.fill(sum_ptr, 0, shape.rows_sum_bytes(rows) as usize)?;
+        }
+
+        let (device, pool_index) = self.store.place(layer);
+        let (pool_base, pool_stride) = self.store.device(device).pool(pool_index);
+        let mut resident_table = vec![0u64; n_experts];
+        for expert in 0..shape.n_experts {
+            if self.store.beyond_range(layer, expert).is_some() {
+                continue;
+            }
+            if let Some(slot) = self.store.vram_slot(layer, expert) {
+                resident_table[expert as usize] =
+                    pool_base.as_raw() + u64::from(slot) * pool_stride;
+            }
+        }
+        let resident: Vec<u32> = picks
+            .distinct()
+            .iter()
+            .copied()
+            .filter(|&expert| resident_table[expert as usize] != 0)
+            .collect();
+        let missing: Vec<u32> = picks
+            .distinct()
+            .iter()
+            .copied()
+            .filter(|&expert| resident_table[expert as usize] == 0)
+            .collect();
+        let transit = self.store.transit_pool(layer).is_some() && self.store.staging_slots() > 0;
+        self.store.record_counts(layer, picks.counts(), 1.0);
+        self.store.route(layer, picks.distinct());
+        if transit && !missing.is_empty() {
+            // Start the cold reads before the resident round computes:
+            // the drive and the GPU then work side by side.
+            self.store.transit_want(layer, &missing).map_err(store_error)?;
+        }
+        let clamp_exp = self.config.swiglu_clamp_exp[layer];
+        let mut active: [Option<Vec<u32>>; BATCH_TABLES] = std::array::from_fn(|_| None);
+        if !resident.is_empty() {
+            self.enqueue_batch_round(
+                step,
+                layer,
+                rows,
+                &shape,
+                tile,
+                plan_ptr,
+                act,
+                hidden_ptr,
+                sum_ptr,
+                &resident_table,
+                0,
+                clamp_exp,
+                addr_stride,
+            )?;
+            // The resident round finishes before any transit round can release
+            // or adopt a member of this layer's tier.
+            self.batch_events[0].synchronize()?;
+            self.store.finished(layer, &resident);
+        }
+        if transit {
+            let (_, transit_stride, transit_slots) =
+                self.store.transit_pool(layer).ok_or_else(|| {
+                    ModelError::Invalid(format!(
+                        "DeepSeek-V4.1 expert batch: layer {layer} lost its transit pool"
+                    ))
+                })?;
+            let transit_pool = self.store.transit_pool(layer).expect("checked above").0;
+            let transit_base = self.store.device(device).pool(transit_pool).0.as_raw();
+            let batch = (transit_slots as usize / 2).max(1);
+            let failed = self.store.stats().failed_reads;
+            let deadline = Instant::now() + STORE_WAIT;
+            let mut wait = WAIT_FIRST;
+            let mut arrived: Vec<(u32, u32)> = Vec::new();
+            let mut table = vec![0u64; n_experts];
+            let mut computed = 0usize;
+            while computed < missing.len() {
+                let mut progressed = false;
+                for slot in 0..BATCH_TABLES {
+                    if retire_batch_slot(
+                        &mut self.store,
+                        &self.batch_events,
+                        layer,
+                        slot,
+                        &mut active,
+                        true,
+                    )? {
+                        progressed = true;
+                    }
+                }
+                self.store.poll().map_err(store_error)?;
+                if self.store.stats().failed_reads > failed {
+                    return Err(ModelError::Invalid(format!(
+                        "DeepSeek-V4.1 expert batch: reading the experts of layer {layer} failed"
+                    )));
+                }
+                self.store.transit_take(layer, &mut arrived);
+                let ready = arrived.len();
+                let moving = self.store.transit_moving(layer);
+                let take = if ready >= batch {
+                    batch
+                } else if moving == 0 {
+                    ready
+                } else {
+                    0
+                };
+                if take > 0 {
+                    let slot = loop {
+                        let mut free = None;
+                        for k in 0..BATCH_TABLES {
+                            retire_batch_slot(
+                                &mut self.store,
+                                &self.batch_events,
+                                layer,
+                                k,
+                                &mut active,
+                                true,
+                            )?;
+                            if active[k].is_none() {
+                                free = Some(k);
+                                break;
+                            }
+                        }
+                        if let Some(k) = free {
+                            break k;
+                        }
+                        self.store.poll().map_err(store_error)?;
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(ModelError::Invalid(format!(
+                                "DeepSeek-V4.1 expert batch: timed out freeing a transit table \
+                                 for layer {layer}"
+                            )));
+                        }
+                        sleep_for(wait.min(deadline.saturating_duration_since(now)));
+                        wait = next_wait(wait);
+                    };
+                    table.fill(0);
+                    let mut experts = Vec::with_capacity(take);
+                    for &(expert, transit_slot) in &arrived[..take] {
+                        table[expert as usize] =
+                            transit_base + u64::from(transit_slot) * transit_stride;
+                        experts.push(expert);
+                    }
+                    arrived.drain(..take);
+                    self.enqueue_batch_round(
+                        step,
+                        layer,
+                        rows,
+                        &shape,
+                        tile,
+                        plan_ptr,
+                        act,
+                        hidden_ptr,
+                        sum_ptr,
+                        &table,
+                        slot,
+                        clamp_exp,
+                        addr_stride,
+                    )?;
+                    active[slot] = Some(experts);
+                    computed += take;
+                    wait = WAIT_FIRST;
+                    continue;
+                }
+                if moving == 0 && arrived.is_empty() && self.store.transit_pending(layer) == 0 {
+                    return Err(ModelError::Invalid(format!(
+                        "DeepSeek-V4.1 expert batch: transit holds no more of layer {layer}'s \
+                         {} missing experts with {computed} computed",
+                        missing.len()
+                    )));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ModelError::Invalid(format!(
+                        "DeepSeek-V4.1 expert batch: timed out bringing the experts of layer \
+                         {layer} ({computed} of {} computed)",
+                        missing.len()
+                    )));
+                }
+                if !progressed {
+                    sleep_for(wait.min(deadline.saturating_duration_since(now)));
+                    wait = next_wait(wait);
+                } else {
+                    wait = WAIT_FIRST;
+                }
+            }
+            for slot in 0..BATCH_TABLES {
+                if let Some(experts) = active[slot].take() {
+                    self.batch_events[slot].synchronize()?;
+                    if !experts.is_empty() {
+                        self.store.transit_release(layer, &experts).map_err(store_error)?;
+                    }
+                }
+            }
+        } else {
+            if !missing.is_empty() {
+                let mut ordered = missing.clone();
+                ordered.sort_by_key(|&expert| (std::cmp::Reverse(picks.count_of(expert)), expert));
+                let room = self.store.slots(layer).0.max(1);
+                let deadline = Instant::now() + STORE_WAIT;
+                let mut table = vec![0u64; n_experts];
+                let mut at = 0;
+                while at < ordered.len() {
+                    let end = (at + room).min(ordered.len());
+                    let batch = ordered[at..end].to_vec();
+                    let failed = self.store.stats().failed_reads;
+                    self.store.routed(layer, &batch).map_err(store_error)?;
+                    batch_wait_store(&mut self.store, layer, &batch, failed, deadline)?;
+                    table.fill(0);
+                    for &expert in &batch {
+                        let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
+                            ModelError::Invalid(format!(
+                                "DeepSeek-V4.1 expert batch: expert {expert} of layer {layer} \
+                                 has no VRAM slot after resolving"
+                            ))
+                        })?;
+                        table[expert as usize] = pool_base.as_raw() + u64::from(slot) * pool_stride;
+                    }
+                    self.enqueue_batch_round(
+                        step,
+                        layer,
+                        rows,
+                        &shape,
+                        tile,
+                        plan_ptr,
+                        act,
+                        hidden_ptr,
+                        sum_ptr,
+                        &table,
+                        0,
+                        clamp_exp,
+                        addr_stride,
+                    )?;
+                    active[0] = Some(batch.clone());
+                    self.batch_events[0].synchronize()?;
+                    let done = active[0].take().expect("active just set");
+                    self.store.finished(layer, &done);
+                    at = end;
+                }
+            }
+        }
+        if self.store.transit_pool(layer).is_some() {
+            self.store.transit_forget(layer).map_err(store_error)?;
+        }
+        let factors = act.offset(shape.rows_activation_scales_offset(rows));
+        // SAFETY: the sum holds every round enqueued before this on the same
+        // stream, and `out` and `factors` have the bytes the fold reads.
+        unsafe {
+            row_kernels.rows_sum_fold(step.stream, &shape, rows, factors, out, sum_ptr)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_batch_round(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        rows: u32,
+        shape: &ExpertShape,
+        tile: u32,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
+        table: &[u64],
+        slot: usize,
+        lim: f32,
+        addr_stride: u64,
+    ) -> Result<(), ModelError> {
+        if slot >= BATCH_TABLES {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: address table {slot} of {BATCH_TABLES}"
+            )));
+        }
+        let offset = slot as u64 * addr_stride;
+        let bytes = table.len() * 8;
+        let frame = self.prefill.as_ref().map(|prefill| prefill.frame).ok_or_else(|| {
+            ModelError::Invalid(
+                "DeepSeek-V4.1 expert batch: no prefill scratch for the address tables".into(),
+            )
+        })?;
+        let table_bytes = frame.addresses_stride * BATCH_TABLES as u64;
+        if bytes as u64 > addr_stride
+            || offset + addr_stride > table_bytes
+            || table_bytes > self.prefill.as_ref().unwrap().addresses_stage.len() as u64
+        {
+            return Err(ModelError::Invalid(format!(
+                "DeepSeek-V4.1 expert batch: table {slot} of layer {layer} exceeds the prefill \
+                 address scratch"
+            )));
+        }
+        {
+            let prefill = self.prefill.as_mut().expect("prefill scratch checked above");
+            let stage = &mut prefill.addresses_stage
+                [offset as usize..offset as usize + addr_stride as usize];
+            stage.fill(0);
+            for (i, &address) in table.iter().enumerate() {
+                stage[8 * i..8 * i + 8].copy_from_slice(&address.to_le_bytes());
+            }
+            let addresses = prefill.scratch.ptr().offset(frame.addresses + offset);
+            // SAFETY: the pinned staging of this slot holds the table bytes and
+            // is not rewritten until this round's event (recorded below) has
+            // passed; the device table has the same room.
+            unsafe {
+                step.stream.copy_from_host(addresses, stage.as_ptr(), bytes)?;
+            }
+        }
+        let addresses = self.prefill_at(frame.addresses).offset(offset);
+        let row_kernels = self.row_experts.clone();
+        // SAFETY: `addresses` holds one address per expert of `shape` (zero
+        // for experts this round skips), the plan, activations, hidden values
+        // and sums live in this part's batch scratch, and every launch on the
+        // stream is ordered.
+        unsafe {
+            row_kernels.rows_experts_clamped(
+                step.stream,
+                shape,
+                rows,
+                tile,
+                addresses,
+                plan,
+                act,
+                hidden,
+                sum,
+                lim,
+            )?;
+            self.batch_events[slot].record(step.stream)?;
+        }
+        Ok(())
     }
 
     /// Scores the visible cells of `source_layer` with the indexer of `layer`,
@@ -2156,25 +3321,16 @@ impl<B: MixtureGpu> Part<B> {
         let clamp_exp = self.config.swiglu_clamp_exp[layer];
         let clamp_shexp = self.config.swiglu_clamp_shexp[layer];
         let router = self.layout.layers[layer].router;
-        let router_bias = self.layout.layers[layer].router_bias;
         let shared_gate = self.layout.layers[layer].shared_gate;
         let shared_up = self.layout.layers[layer].shared_up;
         let shared_down = self.layout.layers[layer].shared_down;
         let stream = step.stream;
         let act = self.at(self.frame.act);
         let logits = self.at(self.frame.router_logits);
-        let record = self.at(self.frame.route_record);
-        let hidden = self.at(self.frame.expert_hidden);
         let out = self.at(self.frame.moe_out);
-        let gate = self.at(self.frame.shared_gate);
-        let up = self.at(self.frame.shared_up);
-        let shared_out = self.at(self.frame.shared_out);
         let shared_act = self.at(self.frame.shared_act);
         let (device, pool_index) = self.store.place(layer);
-        let (table, pool) = {
-            let slots = self.store.device(device);
-            (slots.table(layer), slots.pool(pool_index).0)
-        };
+        let pool = self.store.device(device).pool(pool_index).0;
         // Routed experts add into the output, so it starts at zero.
         // SAFETY: `out` has room for one row of `n_embd` values; the router
         // weights and bias are in the dense arena and the slot table is the
@@ -2183,103 +3339,61 @@ impl<B: MixtureGpu> Part<B> {
             stream.fill(out, 0, n * 4)?;
             step.kernels.quantize_activations(stream, x, act, n as u32, 1)?;
         }
-        let mut route_record_bytes = Vec::new();
-        let (mut picks, ids, weights, mut n_groups) = if self.prune.is_none() {
-            // SAFETY: the router matrix, prepared activations and logits buffer
-            // are live device memory for this stream.
-            unsafe {
-                self.ds4.matvec_precise(
-                    stream,
-                    router.ty,
-                    self.mat(&router),
-                    act,
-                    logits,
-                    n as u32,
-                    self.config.experts.count as u32,
-                    1,
-                )?;
-            }
-            let logit_bytes = self.config.experts.count * 4;
-            // SAFETY: the pinned staging holds one f32 per expert and is not
-            // written until this copy has been synchronized.
-            unsafe {
-                stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
-            }
-            stream.synchronize()?;
-            let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| f32::from_le_bytes(*chunk))
+        // The router always runs the exact single-row product: it is cheap
+        // and its order of picks is what the expert tiers follow.
+        // SAFETY: the router matrix, prepared activations and logits buffer
+        // are live device memory for this stream.
+        unsafe {
+            self.ds4.matvec_precise(
+                stream,
+                router.ty,
+                self.mat(&router),
+                act,
+                logits,
+                n as u32,
+                self.config.experts.count as u32,
+                1,
+            )?;
+        }
+        let logit_bytes = self.config.experts.count * 4;
+        // SAFETY: the pinned staging holds one f32 per expert and is not
+        // written until this copy has been synchronized.
+        unsafe {
+            stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
+        }
+        stream.synchronize()?;
+        let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        let bias = &self.router_bias_host[layer];
+        let softplus = |x: f64| if x > 34.0 { x } else { x.exp().ln_1p() };
+        let scores: Vec<f32> =
+            logits_host.iter().map(|&logit| softplus(f64::from(logit)).sqrt() as f32).collect();
+        let biased: Vec<f32> = scores.iter().zip(bias).map(|(&score, &b)| score + b).collect();
+        let mut order: Vec<usize> = (0..self.config.experts.count).collect();
+        if self.route_prior > 0.0 {
+            let resident: Vec<bool> = (0..self.config.experts.count)
+                .map(|expert| self.store.in_vram(layer, expert as u32))
                 .collect();
-            let bias = &self.router_bias_host[layer];
-            let softplus = |x: f64| if x > 34.0 { x } else { x.exp().ln_1p() };
-            let scores: Vec<f32> =
-                logits_host.iter().map(|&logit| softplus(f64::from(logit)).sqrt() as f32).collect();
-            let biased: Vec<f32> = scores.iter().zip(bias).map(|(&score, &b)| score + b).collect();
-            let mut order: Vec<usize> = (0..self.config.experts.count).collect();
-            order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
-            let picked = &order[..shape.top_k as usize];
-            let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
-            let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
-            let weights: Vec<f32> = picked
-                .iter()
-                .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(weights_scale)) as f32)
-                .collect();
-            (ids.clone(), ids, weights, shape.top_k)
+            let score = |i: usize| biased[i] + if resident[i] { self.route_prior } else { 0.0 };
+            order.sort_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
         } else {
-            let token = step.record.step().wrapping_add(1).max(1);
-            // SAFETY: the caller's buffers and the dense/router pointers.
-            unsafe {
-                self.experts.route_sqrt_softplus(
-                    stream,
-                    &shape,
-                    self.mat(&router),
-                    act,
-                    logits,
-                    self.dense(router_bias),
-                    table,
-                    record,
-                    1,
-                    token,
-                    weights_scale,
-                )?;
-            }
-            stream.synchronize()?;
-            route_record_bytes.resize(shape.record_bytes(1) as usize, 0);
-            self.scratch.read(self.frame.route_record, &mut route_record_bytes)?;
-            let record_view =
-                RouteRecord::parse(&route_record_bytes, shape.top_k, 1).ok_or_else(|| {
-                    ModelError::Invalid(format!(
-                        "layer {layer}: the router left a route record the host cannot read"
-                    ))
-                })?;
-            let ids: Vec<u32> = record_view.ids(0).collect();
-            let weights: Vec<f32> = record_view.weights(0).collect();
-            let picks: Vec<u32> = record_view.groups().map(|group| group.expert).collect();
-            (picks, ids, weights, record_view.n_groups() as u32)
-        };
-        let pruned = if let Some(prune) = self.prune.as_ref() {
+            order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
+        }
+        let picked = &order[..shape.top_k as usize];
+        let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
+        let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
+        let weights: Vec<f32> = picked
+            .iter()
+            .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(weights_scale)) as f32)
+            .collect();
+        self.usage.record_routes(layer, &ids, &weights);
+        let mut prune_stats = None;
+        let (ids, weights) = if let Some(prune) = self.prune.as_ref() {
             let n_experts = self.config.experts.count;
-            if ids.len() != shape.top_k as usize || weights.len() != ids.len() {
-                return Err(ModelError::Invalid(format!(
-                    "layer {layer}: route record has {} ids and {} weights for top-{}",
-                    ids.len(),
-                    weights.len(),
-                    shape.top_k
-                )));
-            }
-            let mut logits_bytes = vec![0u8; n_experts * 4];
-            self.scratch.read(self.frame.router_logits, &mut logits_bytes)?;
-            let logits: Vec<f32> = logits_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| f32::from_le_bytes(*chunk))
-                .collect();
-            let bias = self.weights.read_f32(router_bias, n_experts)?;
-            let (scores, biased) = crate::deepseek41::prune::router_scores(&logits, &bias)
-                .map_err(ModelError::Invalid)?;
             let at = layer * n_experts;
             let mask = &prune.mask_bytes[at..at + n_experts];
             let row = crate::deepseek41::prune::prune_row(
@@ -2294,67 +3408,105 @@ impl<B: MixtureGpu> Part<B> {
                 weights_scale,
             )
             .map_err(ModelError::Invalid)?;
-            let groups = if row.touched > 0 {
-                Some(crate::deepseek41::prune::groups_of_row(&row).map_err(ModelError::Invalid)?)
-            } else {
-                None
-            };
-            Some((row, groups))
-        } else {
-            None
-        };
-        if let Some((row, groups)) = pruned {
-            if let Some(prune) = &mut self.prune {
-                prune.stats.picks += row.picks;
-                prune.stats.touched += row.touched;
-                prune.stats.stood_in += row.stood_in;
-            }
-            if let Some(groups) = groups {
-                let mut counts = vec![0u32; self.config.experts.count];
-                let mut any_left = false;
-                for id in &ids {
-                    if !groups.iter().any(|&(expert, _)| expert == *id) {
-                        counts[*id as usize] += 1;
-                        any_left = true;
+            prune_stats = Some((row.picks, row.touched, row.stood_in));
+            let mut out_ids: Vec<u32> = Vec::with_capacity(ids.len());
+            let mut out_weights: Vec<f32> = Vec::with_capacity(ids.len());
+            for computed in row.computed {
+                if let Some((expert, weight)) = computed {
+                    if let Some(index) = out_ids.iter().position(|&e| e == expert) {
+                        out_weights[index] += weight;
+                    } else {
+                        out_ids.push(expert);
+                        out_weights.push(weight);
                     }
                 }
-                if any_left {
-                    self.store.record_counts(layer, &counts, 1.0);
-                }
-                picks = groups.iter().map(|&(expert, _)| expert).collect();
-                n_groups = groups.len() as u32;
-                self.resolve_experts(layer, &picks)?;
-                {
-                    let store = &self.store;
-                    crate::deepseek41::prune::rewrite_record_groups(
-                        &mut route_record_bytes,
-                        shape.top_k,
-                        &groups,
-                        |expert| store.vram_slot(layer, expert),
-                    )
-                    .map_err(ModelError::Invalid)?;
-                }
-                self.scratch.write(self.frame.route_record, &route_record_bytes)?;
-            } else {
-                self.resolve_experts(layer, &picks)?;
             }
+            (out_ids, out_weights)
         } else {
-            self.resolve_experts(layer, &picks)?;
+            (ids, weights)
+        };
+        if let Some((picks, touched, stood_in)) = prune_stats
+            && let Some(prune) = &mut self.prune
+        {
+            prune.stats.picks += picks;
+            prune.stats.touched += touched;
+            prune.stats.stood_in += stood_in;
         }
-        if self.prune.is_none() {
-            let slot_bytes = shape.slot_bytes().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert shape has no slot"))
-            })?;
-            let up_offset = shape.up_offset().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert shape has no up offset"))
-            })?;
-            let down_offset = shape.down_offset().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
-            })?;
-            let gate = self.at(self.frame.shared_gate);
-            let up = self.at(self.frame.shared_up);
-            let down = self.at(self.frame.shared_out);
-            for (&expert, &weight) in ids.iter().zip(&weights) {
+        let mut picks = ids.clone();
+        picks.sort_unstable();
+        picks.dedup();
+        let failed_reads = self.store.stats().failed_reads;
+        let missing = if picks.is_empty() {
+            0
+        } else {
+            let missing = self.store.routed(layer, &picks).map_err(store_error)?;
+            if missing == 0 {
+                self.store.poll().map_err(store_error)?;
+            }
+            missing
+        };
+        let resident: Vec<u32> =
+            ids.iter().copied().filter(|&expert| self.store.in_vram(layer, expert)).collect();
+
+        let slot_bytes = shape.slot_bytes().ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: expert shape has no slot"))
+        })?;
+        let up_offset = shape.up_offset().ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: expert shape has no up offset"))
+        })?;
+        let down_offset = shape.down_offset().ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
+        })?;
+        let gate = self.at(self.frame.shared_gate);
+        let up = self.at(self.frame.shared_up);
+        let contrib_base = self.at(self.frame.moe_contrib);
+        let shared_result = self.at(self.frame.attn_out);
+        // The shared expert does not depend on the routed picks: enqueue it
+        // while the misses of the layer are on their way to VRAM, into a
+        // buffer the routed rounds do not use.
+        self.matvec(step, &shared_gate, x, gate)?;
+        self.matvec(step, &shared_up, x, up)?;
+        // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
+        // layout for `ff`, and shared_down reads it.
+        unsafe {
+            self.ds4.swiglu_clamp_quant(stream, gate, up, clamp_shexp, shared_act, ff as u32)?;
+            self.product_of_prepared(
+                step,
+                shared_down.ty,
+                self.mat(&shared_down),
+                shared_act,
+                shared_result,
+                ff as u32,
+                n as u32,
+            )?;
+        }
+        for pass in 0..2 {
+            if pass == 1 && missing > 0 {
+                let deadline = Instant::now() + STORE_WAIT;
+                loop {
+                    self.store.poll().map_err(store_error)?;
+                    if picks.iter().all(|&expert| self.store.in_vram(layer, expert)) {
+                        break;
+                    }
+                    if self.store.stats().failed_reads > failed_reads {
+                        return Err(ModelError::Invalid(format!(
+                            "DeepSeek-V4.1 expert store: reading the experts of layer {layer} failed"
+                        )));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ModelError::Invalid(format!(
+                            "DeepSeek-V4.1 expert store: timed out waiting for the experts of layer {layer}"
+                        )));
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            for (index, &expert) in ids.iter().enumerate() {
+                let is_resident = resident.contains(&expert);
+                if is_resident != (pass == 0) {
+                    continue;
+                }
                 let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
                     ModelError::Invalid(format!(
                         "layer {layer}: expert {expert} has no VRAM slot after resolving"
@@ -2364,6 +3516,7 @@ impl<B: MixtureGpu> Part<B> {
                 let gate_ptr = base;
                 let up_ptr = base.offset(up_offset);
                 let down_ptr = base.offset(down_offset);
+                let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
                 self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
                 self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
                 // SAFETY: gate and up hold `ff` f32 values and shared_act is the
@@ -2371,59 +3524,1706 @@ impl<B: MixtureGpu> Part<B> {
                 unsafe {
                     self.ds4
                         .swiglu_clamp_quant(stream, gate, up, clamp_exp, shared_act, ff as u32)?;
-                    self.ds4.matvec_precise(
-                        stream,
+                    self.product_of_prepared(
+                        step,
                         shape.down_ty,
                         down_ptr,
                         shared_act,
-                        down,
+                        contrib,
                         ff as u32,
                         n as u32,
-                        1,
                     )?;
-                    self.ds4.weighted_add_f32(stream, out, down, n as u32, weight)?;
                 }
             }
-        } else {
-            // SAFETY: every picked expert is in a VRAM slot of the store and its
-            // table entry is committed; the pool and table are the store's and
-            // stay fixed for the step.
-            unsafe {
-                self.experts.experts_clamped(
-                    stream,
-                    &shape,
-                    pool,
-                    table,
-                    None,
-                    record,
-                    act,
-                    hidden,
-                    out,
-                    None,
-                    1,
-                    Some(n_groups),
-                    clamp_exp,
+        }
+
+        // Add the routed contributions in pick order, whatever order the tiers
+        // let them be computed in, so a residency change cannot change the sum.
+        // SAFETY: every contribution was written before this code on the same
+        // stream, and out/shared_result are live scratch rows.
+        unsafe {
+            for (index, &weight) in weights.iter().enumerate() {
+                let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
+                self.ds4.weighted_add_f32(stream, out, contrib, n as u32, weight)?;
+            }
+            self.ds4.weighted_add_f32(stream, out, shared_result, n as u32, 1.0)?;
+        }
+        self.store.finished(layer, &picks);
+        Ok(())
+    }
+
+    fn prefill_at(&self, offset: u64) -> DevicePtr {
+        self.prefill
+            .as_ref()
+            .expect("the prefill scratch is open when the layer-major path runs")
+            .scratch
+            .ptr()
+            .offset(offset)
+    }
+
+    fn prefill_frame(&self) -> PrefillFrame {
+        self.prefill
+            .as_ref()
+            .expect("the prefill scratch is open when the layer-major path runs")
+            .frame
+    }
+
+    /// Whether every layer's full-work rows of these contiguous rows form a
+    /// suffix (the late-layer cone and wanted logits): the layer-major path
+    /// leans on that to keep every batched row range contiguous.
+    fn prefill_work_is_suffix(&self, metas: &[RowMeta]) -> bool {
+        let Some(late) = self.late else { return true };
+        for layer in 0..self.config.n_layer {
+            let mut seen_full = false;
+            for meta in metas {
+                let distance = if meta.wanted.is_some() { 0 } else { meta.distance };
+                let full = late.work(layer, distance, meta.replay) == LayerWork::Full;
+                if full {
+                    seen_full = true;
+                } else if seen_full {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The layer-major batched forward of a prompt chunk: every layer processes
+    /// all its rows together (dense projections in tiles, sparse attention in
+    /// sub-batches, routed experts sorted into one plan per layer).
+    fn enqueue_prefill_chunk(
+        &mut self,
+        step: &StepContext<'_, B>,
+        metas: &[RowMeta],
+    ) -> Result<(), ModelError> {
+        let pf = self.prefill_frame();
+        let n = self.config.n_embd as u32;
+        let hc = self.config.hyper_connection.count as u32;
+        let n_layer = self.config.n_layer;
+        let rows = metas.len() as u32;
+        let slot = metas[0].slot;
+        let stream = step.stream;
+
+        // The window table entries were written at open; copy the sequence's
+        // page table for the slot this chunk writes.
+        let table_bytes = self.table_stride as usize * 4;
+        let table_at = pf.attn_tables + u64::from(slot) * u64::from(self.table_stride) * 4;
+        // SAFETY: the slot's page table and the scratch copy have one table's
+        // entries.
+        unsafe {
+            stream.copy(
+                self.prefill_at(table_at),
+                step.tables.offset(u64::from(slot) * u64::from(self.table_stride) * 4),
+                table_bytes,
+            )?;
+            self.ds4.embed_streams(
+                stream,
+                self.embed_dev.ptr(),
+                self.prefill_at(pf.h),
+                rows,
+                n,
+                hc,
+            )?;
+            self.ds4.init_pre(stream, self.prefill_at(pf.pre), rows, hc)?;
+        }
+
+        let mut selected_cells: Vec<Vec<u32>> = vec![Vec::new(); rows as usize];
+        let mut selected_totals: Vec<u32> = vec![0; rows as usize];
+
+        for layer in 0..n_layer {
+            let lw = self.layout.layers[layer].clone();
+            let mut works = Vec::with_capacity(rows as usize);
+            for meta in metas {
+                let distance = if meta.wanted.is_some() { 0 } else { meta.distance };
+                let work = match self.late {
+                    Some(late) => late.work(layer, distance, meta.replay),
+                    None => LayerWork::Full,
+                };
+                works.push(work);
+            }
+            let mut full_start = rows as usize;
+            for r in (0..rows as usize).rev() {
+                if works[r] == LayerWork::Full {
+                    full_start = r;
+                } else {
+                    break;
+                }
+            }
+            let n_full = rows as usize - full_start;
+            let n_source = (0..full_start).filter(|&r| works[r] == LayerWork::SourceOnly).count();
+            if n_source != 0 && n_source != full_start {
+                return Err(ModelError::Invalid(format!(
+                    "layer {layer}: the source-only rows are not a prefix of the chunk"
+                )));
+            }
+            if n_full == 0 && n_source == 0 {
+                continue;
+            }
+            let active_start = if n_source > 0 { 0 } else { full_start };
+            let active_rows = rows as usize - active_start;
+            self.prefill_engram_layer(
+                step,
+                layer,
+                &lw,
+                active_start as u32,
+                active_rows as u32,
+                rows,
+            )?;
+            if n_source > 0 {
+                self.prefill_source_only_rows(step, layer, &lw, slot, metas, 0, n_source as u32)?;
+            }
+            if n_full > 0 {
+                self.prefill_layer_full(
+                    step,
+                    layer,
+                    &lw,
+                    slot,
+                    metas,
+                    full_start,
+                    n_full as u32,
+                    &mut selected_cells,
+                    &mut selected_totals,
                 )?;
             }
         }
-        // Shared expert with the layer's clamp, added without a scalar gate.
-        self.matvec(step, &shared_gate, x, gate)?;
-        self.matvec(step, &shared_up, x, up)?;
-        // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
-        // layout for `ff`, and shared_down reads it.
+        self.prefill_final_logits(step, metas)?;
+        Ok(())
+    }
+
+    fn prefill_rope_rows(
+        &self,
+        step: &StepContext<'_, B>,
+        compressed: bool,
+        positions: DevicePtr,
+        rows: u32,
+        indexer: bool,
+        table: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let a = &self.config.attention;
+        let s = &a.rope_scaling;
+        let stream = step.stream;
+        // SAFETY: positions holds `rows` u32 values and table `rows` rope rows.
         unsafe {
-            self.ds4.swiglu_clamp_quant(stream, gate, up, clamp_shexp, shared_act, ff as u32)?;
-            self.ds4.matvec_precise(
-                stream,
-                shared_down.ty,
-                self.mat(&shared_down),
-                shared_act,
-                shared_out,
-                ff as u32,
-                n as u32,
-                1,
+            if indexer {
+                self.ds4.indexer_rope_table(
+                    stream,
+                    positions,
+                    table,
+                    a.rope_dim as u32,
+                    rows,
+                    a.compress_rope_freq_base,
+                    s.factor,
+                    s.original_context as u32,
+                    s.beta_fast,
+                    s.beta_slow,
+                )?;
+            } else {
+                let (base, original_context) = if compressed {
+                    (a.compress_rope_freq_base, s.original_context as u32)
+                } else {
+                    (a.rope_freq_base, 0)
+                };
+                self.ds4.rope_table(
+                    stream,
+                    positions,
+                    table,
+                    a.rope_dim as u32,
+                    rows,
+                    base,
+                    s.factor,
+                    original_context,
+                    s.beta_fast,
+                    s.beta_slow,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_rows_raw(
+        &self,
+        step: &StepContext<'_, B>,
+        ty: GgmlType,
+        w: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        src: DevicePtr,
+        dst: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        if rows == 0 || n_in == 0 || n_out == 0 {
+            return Ok(());
+        }
+        let stream = step.stream;
+        if n_in.is_multiple_of(32) && step.kernels.has_prefill_path(ty, PrefillPath::F16) {
+            let pf = self.prefill_frame();
+            let act = self.prefill_at(pf.act_prep);
+            // SAFETY: the rows and the prepared buffer are live device memory
+            // for this stream.
+            unsafe {
+                step.kernels.prepare_prefill_activations(
+                    stream,
+                    PrefillPath::F16,
+                    src,
+                    act,
+                    n_in,
+                    rows,
+                )?;
+                step.kernels.matmul(
+                    stream,
+                    ty,
+                    PrefillPath::F16,
+                    w,
+                    act,
+                    dst,
+                    n_in,
+                    n_out,
+                    rows,
+                )?;
+            }
+            return Ok(());
+        }
+        // Narrow synthetic shapes (widths not a whole tile) use the exact
+        // single-row product row after row.
+        let row_bytes = u64::from(n_in) * 4;
+        let out_bytes = u64::from(n_out) * 4;
+        for r in 0..rows {
+            let x = src.offset(u64::from(r) * row_bytes);
+            let y = dst.offset(u64::from(r) * out_bytes);
+            self.matvec_raw(step, ty, w, n_in, n_out, x, y)?;
+        }
+        Ok(())
+    }
+
+    fn matmul_rows(
+        &self,
+        step: &StepContext<'_, B>,
+        m: &MatInfo,
+        src: DevicePtr,
+        dst: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        self.matmul_rows_raw(step, m.ty, self.mat(m), m.n_in, m.n_out, src, dst, rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_copy_strided(
+        &self,
+        step: &StepContext<'_, B>,
+        src: DevicePtr,
+        dst: DevicePtr,
+        rows: u32,
+        src_stride: u32,
+        src_at: u32,
+        width: u32,
+        dst_stride: u32,
+        dst_at: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller guarantees the column ranges live and disjoint
+        // where they must be.
+        unsafe {
+            self.ds4.copy_strided(
+                step.stream,
+                src,
+                dst,
+                rows,
+                src_stride,
+                src_at,
+                width,
+                dst_stride,
+                dst_at,
             )?;
-            self.ds4.weighted_add_f32(stream, out, shared_out, n as u32, 1.0)?;
+        }
+        Ok(())
+    }
+
+    fn prefill_engram_layer(
+        &mut self,
+        step: &StepContext<'_, B>,
+        _layer: usize,
+        lw: &crate::deepseek41::runtime::load::LayerLayout,
+        start: u32,
+        active_rows: u32,
+        total_rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some(ef) = &lw.engram else { return Ok(()) };
+        if active_rows == 0 {
+            return Ok(());
+        }
+        let e = self.config.engram.as_ref().expect("Engram layout with configuration");
+        let row_bytes = engram::row_bytes(e)
+            .map_err(|x| ModelError::Invalid(format!("Engram row size: {x}")))?;
+        let cols = e.cols();
+        let layer_bytes = cols * row_bytes;
+        let staged = self.engram_dev.as_ref().expect("Engram staging").ptr().offset(
+            (ef.layer_index as u64 * u64::from(total_rows) + u64::from(start)) * layer_bytes as u64,
+        );
+        let pf = self.prefill_frame();
+        let stream = step.stream;
+        let n = self.config.n_embd as u32;
+        let hc = self.config.hyper_connection.count as u32;
+        let eps = self.config.rms_eps;
+        let rows_out = self.prefill_at(pf.engram_rows);
+        let kv_out = self.prefill_at(pf.engram_kv);
+        // SAFETY: the staged rows hold `active_rows * cols` IQ4_NL rows and the
+        // outputs their dequantised values and projected keys/values.
+        unsafe {
+            self.ds4.engram_dequant(
+                stream,
+                staged,
+                rows_out,
+                active_rows * cols as u32,
+                row_bytes as u32,
+                e.row_dim as u32,
+                GgmlType::IQ4_NL,
+            )?;
+        }
+        self.matmul_rows(step, &ef.kv, rows_out, kv_out, active_rows)?;
+        // SAFETY: the residual streams at `start` and the projected Engram
+        // rows are contiguous and live.
+        unsafe {
+            self.ds4.engram_gate(
+                stream,
+                self.prefill_at(pf.h)
+                    .offset(u64::from(start) * u64::from(self.config.wide() as u32) * 4),
+                kv_out,
+                self.dense(ef.gate),
+                hc,
+                n,
+                active_rows,
+                eps,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_compress_ratio1(
+        &self,
+        step: &StepContext<'_, B>,
+        _layer: usize,
+        lw: &crate::deepseek41::runtime::load::LayerLayout,
+        x: DevicePtr,
+        positions: DevicePtr,
+        slot: u32,
+        p0: u32,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let comp = lw.compressor.ok_or_else(|| {
+            ModelError::Invalid(format!("layer {}: source layer has no compressor", _layer))
+        })?;
+        let a = &self.config.attention;
+        let head_dim = a.head_dim as u32;
+        let rope_dim = a.rope_dim as u32;
+        let eps = self.config.rms_eps;
+        let pf = self.prefill_frame();
+        let stream = step.stream;
+        let kv_proj = self.prefill_at(pf.compress_kv);
+        let latent = self.prefill_at(pf.latent);
+        self.matmul_rows(step, &comp.kv, x, kv_proj, rows)?;
+        // SAFETY: the projected rows and the latent scratch have `rows` rows of
+        // `head_dim` values.
+        unsafe {
+            self.ds4.compress_pool(
+                stream,
+                kv_proj,
+                DevicePtr::NULL,
+                self.dense(comp.norm),
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                1,
+                i64::from(p0),
+                rows,
+                head_dim,
+                eps,
+                latent,
+            )?;
+        }
+        let rope = self.prefill_at(pf.rope_table);
+        self.prefill_rope_rows(step, true, positions, rows, false, rope)?;
+        let indexer = lw.indexer.and_then(|ix| match (ix.k, ix.k_norm) {
+            (Some(k_mat), Some(k_norm)) => Some((k_mat, k_norm)),
+            _ => None,
+        });
+        let rope_idx = self.prefill_at(pf.rope_table2);
+        if indexer.is_some() {
+            let (k_mat, _) = indexer.expect("checked above");
+            let k_idx = self.prefill_at(pf.k_idx);
+            self.matmul_rows(step, &k_mat, latent, k_idx, rows)?;
+            self.prefill_rope_rows(step, true, positions, rows, true, rope_idx)?;
+        }
+        // SAFETY: the latent rows and rope table are live; finish rounds them
+        // to fp4. The indexer key is projected from the raw latent above.
+        unsafe {
+            self.ds4.finish_f32(
+                stream,
+                latent,
+                rows,
+                head_dim,
+                u64::from(head_dim),
+                None,
+                eps,
+                rope_dim,
+                1,
+                Some(rope),
+                false,
+                2,
+                false,
+                None,
+                0,
+            )?;
+        }
+        let source_layer = a.kv_source_of[_layer].unwrap_or(_layer);
+        let pool = self.source_pool(step.pages, source_layer).ok_or_else(|| {
+            ModelError::Invalid(format!("layer {source_layer}: no compressed K/V pool"))
+        })?;
+        if _layer == source_layer {
+            // SAFETY: the cells `p0..p0+rows` lie in the slot's page table and
+            // the source pool the table names.
+            unsafe {
+                self.ds4.store_entry_rows(
+                    stream,
+                    latent,
+                    rows,
+                    head_dim,
+                    u64::from(head_dim),
+                    None,
+                    p0,
+                    1,
+                    step.tables,
+                    slot * self.table_stride,
+                    None,
+                    pool,
+                    &self.geo,
+                )?;
+            }
+        }
+        if let Some((_, k_norm)) = indexer {
+            let k_idx = self.prefill_at(pf.k_idx);
+            let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
+                ModelError::Invalid(format!("layer {source_layer}: no indexer key pool"))
+            })?;
+            // SAFETY: the key rows, norm, rope table and key pool are live.
+            unsafe {
+                self.ds4.indexer_key_finish(
+                    stream,
+                    k_idx,
+                    self.dense(k_norm),
+                    rope_idx,
+                    self.key_tables.ptr(),
+                    key_pool,
+                    slot * self.table_stride,
+                    p0,
+                    rows,
+                    a.indexer.key_dim as u32,
+                    rope_dim,
+                    eps,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_compress_ratio2(
+        &self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        lw: &crate::deepseek41::runtime::load::LayerLayout,
+        x: DevicePtr,
+        rot_positions: DevicePtr,
+        metas: &[RowMeta],
+        meta_at: usize,
+        rows: u32,
+        slot: u32,
+    ) -> Result<(), ModelError> {
+        let comp = lw.compressor.ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: source layer has no compressor"))
+        })?;
+        let gate = comp.gate.ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: ratio 2 compressor has no gate"))
+        })?;
+        let a = &self.config.attention;
+        let n = self.config.n_embd as u32;
+        let head_dim = a.head_dim as u32;
+        let rope_dim = a.rope_dim as u32;
+        let eps = self.config.rms_eps;
+        let pf = self.prefill_frame();
+        let stream = step.stream;
+        let kv_proj = self.prefill_at(pf.compress_kv);
+        let gate_proj = self.prefill_at(pf.compress_gate);
+        self.matmul_rows(step, &comp.kv, x, kv_proj, rows)?;
+        self.matmul_rows(step, &gate, x, gate_proj, rows)?;
+        let rope = self.prefill_at(pf.rope_table);
+        self.prefill_rope_rows(step, true, rot_positions, rows, false, rope)?;
+        let rope_idx = self.prefill_at(pf.rope_table2);
+        if lw.indexer.is_some() {
+            self.prefill_rope_rows(step, true, rot_positions, rows, true, rope_idx)?;
+        }
+        let pair_kv = self.prefill_at(pf.compress_pair_kv);
+        let pair_gate = self.prefill_at(pf.compress_pair_gate);
+        let pair_latent = self.prefill_at(pf.compress_pair_latent);
+        let kv_state = self.prefill_at(pf.compress_kv_state);
+        let gate_state = self.prefill_at(pf.compress_gate_state);
+        let source = a.kv_source_of[layer].unwrap_or(layer);
+        let pool = if layer == source {
+            Some(self.source_pool(step.pages, source).ok_or_else(|| {
+                ModelError::Invalid(format!("layer {source}: no compressed K/V pool"))
+            })?)
+        } else {
+            None
+        };
+        let key_pool = if lw.indexer.is_some() {
+            Some(self.key_pool(step.pages, source).ok_or_else(|| {
+                ModelError::Invalid(format!("layer {source}: no indexer key pool"))
+            })?)
+        } else {
+            None
+        };
+        let row_bytes = head_dim as u64 * 4;
+        let half_bytes = (rope_dim / 2) as u64 * 8;
+        for i in 0..rows {
+            let pos = metas[meta_at + i as usize].pos;
+            let pending = self
+                .pending_ptr(slot, layer)
+                .ok_or_else(|| ModelError::Invalid(format!("layer {layer}: no pending buffer")))?;
+            if pos.is_multiple_of(2) {
+                // SAFETY: the pending buffer and the row of the projections
+                // hold `n_embd` f32 values.
+                unsafe {
+                    stream.copy(
+                        pending,
+                        x.offset(u64::from(i) * u64::from(n) * 4),
+                        n as usize * 4,
+                    )?;
+                }
+                continue;
+            }
+            let previous_here = i > 0 && metas[meta_at + i as usize - 1].pos.wrapping_add(1) == pos;
+            if previous_here {
+                // SAFETY: the previous row's projections are in the same
+                // buffers and the pair rows are disjoint.
+                unsafe {
+                    stream.copy(
+                        pair_kv,
+                        kv_proj.offset(u64::from(i - 1) * row_bytes),
+                        row_bytes as usize,
+                    )?;
+                    stream.copy(
+                        pair_gate,
+                        gate_proj.offset(u64::from(i - 1) * row_bytes),
+                        row_bytes as usize,
+                    )?;
+                }
+            } else {
+                self.matvec_raw(
+                    step,
+                    comp.kv.ty,
+                    self.mat(&comp.kv),
+                    n,
+                    head_dim,
+                    pending,
+                    pair_kv,
+                )?;
+                self.matvec_raw(step, gate.ty, self.mat(&gate), n, head_dim, pending, pair_gate)?;
+            }
+            // SAFETY: the pair buffer's second rows are disjoint from the first.
+            unsafe {
+                stream.copy(
+                    pair_kv.offset(row_bytes),
+                    kv_proj.offset(u64::from(i) * row_bytes),
+                    row_bytes as usize,
+                )?;
+                stream.copy(
+                    pair_gate.offset(row_bytes),
+                    gate_proj.offset(u64::from(i) * row_bytes),
+                    row_bytes as usize,
+                )?;
+                self.ds4.compress_pool(
+                    stream,
+                    pair_kv,
+                    pair_gate,
+                    self.dense(comp.norm),
+                    kv_state,
+                    gate_state,
+                    2,
+                    i64::from(pos - 1),
+                    2,
+                    head_dim,
+                    eps,
+                    pair_latent,
+                )?;
+                if let Some(ix) = lw.indexer
+                    && let Some(k_mat) = ix.k
+                {
+                    let k_idx = self.prefill_at(pf.k_idx);
+                    self.matvec_raw(
+                        step,
+                        k_mat.ty,
+                        self.mat(&k_mat),
+                        head_dim,
+                        a.indexer.key_dim as u32,
+                        pair_latent,
+                        k_idx,
+                    )?;
+                }
+                self.ds4.finish_f32(
+                    stream,
+                    pair_latent,
+                    1,
+                    head_dim,
+                    u64::from(head_dim),
+                    None,
+                    eps,
+                    rope_dim,
+                    1,
+                    Some(rope.offset(u64::from(i) * half_bytes)),
+                    false,
+                    2,
+                    false,
+                    None,
+                    0,
+                )?;
+            }
+            let cell = pos / 2;
+            if let Some(pool) = pool {
+                // SAFETY: the latent row is finished and the cell lies in the
+                // slot's page table.
+                unsafe {
+                    self.ds4.store_entry_rows(
+                        stream,
+                        pair_latent,
+                        1,
+                        head_dim,
+                        u64::from(head_dim),
+                        None,
+                        cell,
+                        0,
+                        step.tables,
+                        slot * self.table_stride,
+                        None,
+                        pool,
+                        &self.geo,
+                    )?;
+                }
+            }
+            if let Some(ix) = lw.indexer
+                && let (Some(k_norm), Some(key_pool)) = (ix.k_norm, key_pool)
+            {
+                let k_idx = self.prefill_at(pf.k_idx);
+                // SAFETY: one key row, its norm and the indexer rope row are
+                // live; the cell lies in the key pool table.
+                unsafe {
+                    self.ds4.indexer_key_finish(
+                        stream,
+                        k_idx,
+                        self.dense(k_norm),
+                        rope_idx.offset(u64::from(i) * half_bytes),
+                        self.key_tables.ptr(),
+                        key_pool,
+                        slot * self.table_stride,
+                        cell,
+                        1,
+                        a.indexer.key_dim as u32,
+                        rope_dim,
+                        eps,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_source_only_rows(
+        &self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        lw: &crate::deepseek41::runtime::load::LayerLayout,
+        slot: u32,
+        metas: &[RowMeta],
+        start: usize,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let n = self.config.n_embd as u32;
+        let hc = self.config.hyper_connection.count as u32;
+        let wide = self.config.wide() as u32;
+        let eps = self.config.rms_eps;
+        let ratio = self.config.attention.compress_ratios[layer];
+        let pf = self.prefill_frame();
+        let stream = step.stream;
+        let h = self.prefill_at(pf.h).offset(start as u64 * u64::from(wide) * 4);
+        let pre = self.prefill_at(pf.pre).offset(start as u64 * 8 * 4);
+        let x = self.prefill_at(pf.x);
+        // SAFETY: the rows of the residual streams, the pre gates and the
+        // normed output are contiguous.
+        unsafe {
+            self.ds4.hc_pre_norm(stream, h, pre, self.dense(lw.attn_norm), n, hc, rows, eps, x)?;
+        }
+        if ratio == 0 {
+            return Ok(());
+        }
+        if !self.config.attention.is_kv_source(layer) {
+            return Ok(());
+        }
+        let positions = self.positions_dev.ptr().offset(start as u64 * 4);
+        let rot = self.rot_dev.ptr().offset(start as u64 * 4);
+        if ratio == 1 {
+            let p0 = metas[start].pos;
+            self.prefill_compress_ratio1(step, layer, lw, x, positions, slot, p0, rows)?;
+        } else {
+            self.prefill_compress_ratio2(step, layer, lw, x, rot, metas, start, rows, slot)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_window_history(
+        &self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        slot: u32,
+        group_start: u32,
+        first_pos: u32,
+        pf: &PrefillFrame,
+    ) -> Result<(), ModelError> {
+        if first_pos <= group_start {
+            return Ok(());
+        }
+        let a = &self.config.attention;
+        let w = a.sliding_window as u32;
+        let hd = a.head_dim as u32;
+        let geo = &self.geo;
+        let rbk = geo.k.row_bytes(hd) as u64;
+        let rbv = geo.v.row_bytes(hd) as u64;
+        let k_rows_off = geo.k.mean_bytes(hd) as u64;
+        let v_mean_off = k_rows_off + u64::from(ENTRY_CELLS) * rbk;
+        let v_rows_off = v_mean_off + geo.v.mean_bytes(hd) as u64;
+        let entry_c = geo.converted_entry_bytes();
+        let state_base = self.window_pool_base(layer).offset(u64::from(slot) * self.slot_stride);
+        let scratch_base = self.prefill_at(pf.window_pool);
+        let stream = step.stream;
+        for p in group_start..first_pos {
+            let local = p - group_start;
+            let ring = p % w;
+            let tile = local / ENTRY_CELLS;
+            let cell = local % ENTRY_CELLS;
+            let dst_tile = scratch_base.offset(u64::from(tile) * entry_c);
+            // SAFETY: each row lies inside the layer's window entry and the
+            // scratch tile; source and destination do not overlap.
+            unsafe {
+                let src = state_base.offset(k_rows_off + u64::from(ring) * rbk);
+                let dst = dst_tile.offset(k_rows_off + u64::from(cell) * rbk);
+                stream.copy(dst, src, rbk as usize)?;
+                let src = state_base.offset(v_rows_off + u64::from(ring) * rbv);
+                let dst = dst_tile.offset(v_rows_off + u64::from(cell) * rbv);
+                stream.copy(dst, src, rbv as usize)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_layer_full(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        lw: &crate::deepseek41::runtime::load::LayerLayout,
+        slot: u32,
+        metas: &[RowMeta],
+        full_start: usize,
+        rows: u32,
+        selected_cells: &mut [Vec<u32>],
+        selected_totals: &mut [u32],
+    ) -> Result<(), ModelError> {
+        let config = self.config.clone();
+        let c = &config;
+        let a = &c.attention;
+        let n = c.n_embd as u32;
+        let hc = c.hyper_connection.count as u32;
+        let wide = c.wide() as u32;
+        let eps = c.rms_eps;
+        let hc_eps = c.hyper_connection.epsilon;
+        let sinkhorn = c.hyper_connection.sinkhorn_iterations as u32;
+        let n_mix = hc * (2 + hc);
+        let n_head = a.n_head as u32;
+        let head_dim = a.head_dim as u32;
+        let rope_dim = a.rope_dim as u32;
+        let q_lora_rank = a.q_lora_rank as u32;
+        let q_dim = n_head * head_dim;
+        let sliding_window = a.sliding_window as u32;
+        let output_groups = a.output_groups as u32;
+        let output_lora_rank = a.output_lora_rank as u32;
+        let group_cols = q_dim / output_groups;
+        let top_k = a.indexer.top_k as u32;
+        let indexer_heads = a.indexer.n_head as u32;
+        let indexer_key_dim = a.indexer.key_dim as u32;
+        let candidate_source = a.indexer.candidate_source_layer;
+        let candidate_top_blocks = a.indexer.candidate_top_k_blocks as u32;
+        let candidate_block = a.indexer.candidate_block_size as u32;
+        let ratio = a.compress_ratios[layer];
+        let is_kv_source = a.is_kv_source(layer);
+        let is_indexer_source = a.is_indexer_source(layer);
+        let source_layer = a.kv_source_of[layer].unwrap_or(layer);
+        let stream = step.stream;
+        let pf = self.prefill_frame();
+        let h_ptr = self.prefill_at(pf.h).offset(full_start as u64 * u64::from(wide) * 4);
+        let pre_ptr = self.prefill_at(pf.pre).offset(full_start as u64 * 8 * 4);
+        let positions = self.positions_dev.ptr().offset(full_start as u64 * 4);
+        let rot = self.rot_dev.ptr().offset(full_start as u64 * 4);
+        let mixes = self.prefill_at(pf.mixes);
+        let pre_a = self.prefill_at(pf.pre_a);
+        let post = self.prefill_at(pf.post);
+        let comb = self.prefill_at(pf.comb);
+        let x_ptr = self.prefill_at(pf.x);
+        let qr_ptr = self.prefill_at(pf.qr);
+        let qr_norm = self.prefill_at(pf.qr_norm);
+        let q_ptr = self.prefill_at(pf.q);
+        let kv_ptr = self.prefill_at(pf.kv);
+        let o_ptr = self.prefill_at(pf.o);
+        let joined_ptr = self.prefill_at(pf.joined);
+        let attn_out_ptr = self.prefill_at(pf.attn_out);
+        let group_in = self.prefill_at(pf.group_in);
+        let group_out = self.prefill_at(pf.group_out);
+        let moe_out = self.prefill_at(pf.moe_out);
+        let router_logits = self.prefill_at(pf.router_logits);
+        let record = self.prefill_at(pf.record);
+        let act_prep = self.prefill_at(pf.act_prep);
+        let act_shared = self.prefill_at(pf.act_shared);
+        let shared_gate_buf = self.prefill_at(pf.shared_gate);
+        let shared_up_buf = self.prefill_at(pf.shared_up);
+
+        // SAFETY: all scratch buffers are sized by `PrefillFrame` for `rows`
+        // rows; weights and dense pointers are live in the arena.
+        unsafe {
+            self.ds4.hc_mix(
+                stream,
+                h_ptr,
+                self.mat(&lw.hc_attn_fn),
+                wide,
+                n_mix,
+                rows,
+                eps,
+                mixes,
+            )?;
+            self.ds4.hc_split(
+                stream,
+                mixes,
+                self.dense(lw.hc_attn_scale),
+                self.dense(lw.hc_attn_base),
+                hc,
+                sinkhorn,
+                hc_eps,
+                rows,
+                pre_a,
+                post,
+                comb,
+            )?;
+            self.ds4.hc_pre_norm(
+                stream,
+                h_ptr,
+                pre_ptr,
+                self.dense(lw.attn_norm),
+                n,
+                hc,
+                rows,
+                eps,
+                x_ptr,
+            )?;
+        }
+
+        // Queries and shared K/V.
+        self.matmul_rows(step, &lw.q_a, x_ptr, qr_ptr, rows)?;
+        // SAFETY: `qr` and `qr_norm` hold one row of q_lora_rank values per row.
+        unsafe {
+            self.ds4.finish_f32(
+                stream,
+                qr_ptr,
+                rows,
+                q_lora_rank,
+                u64::from(q_lora_rank),
+                Some(self.dense(lw.q_a_norm)),
+                eps,
+                0,
+                1,
+                None,
+                false,
+                0,
+                false,
+                Some(qr_norm),
+                u64::from(q_lora_rank),
+            )?;
+        }
+        self.matmul_rows(step, &lw.q_b, qr_norm, q_ptr, rows)?;
+        let rope = self.prefill_at(pf.rope_table);
+        self.prefill_rope_rows(step, ratio > 0, positions, rows, false, rope)?;
+        // SAFETY: q has `rows * n_head` vectors of head_dim values and the
+        // rope table one row per token.
+        unsafe {
+            self.ds4.finish_f32(
+                stream,
+                q_ptr,
+                rows * n_head,
+                head_dim,
+                u64::from(head_dim),
+                None,
+                eps,
+                rope_dim,
+                n_head,
+                Some(rope),
+                false,
+                0,
+                false,
+                None,
+                0,
+            )?;
+        }
+
+        self.matmul_rows(step, &lw.kv, x_ptr, kv_ptr, rows)?;
+        // SAFETY: kv holds one vector per row.
+        unsafe {
+            self.ds4.finish_f32(
+                stream,
+                kv_ptr,
+                rows,
+                head_dim,
+                u64::from(head_dim),
+                Some(self.dense(lw.kv_a_norm)),
+                eps,
+                rope_dim,
+                1,
+                Some(rope),
+                false,
+                1,
+                false,
+                None,
+                0,
+            )?;
+        }
+
+        // The scratch window pool of this layer: history from the slot's ring,
+        // then every full row's raw row into the linear scratch and the ring.
+        let first_pos = metas[full_start].pos;
+        let group_start = first_pos.saturating_sub(sliding_window.saturating_sub(1));
+        self.prefill_window_history(step, layer, slot, group_start, first_pos, &pf)?;
+        let local_first = first_pos - group_start;
+        // SAFETY: the scratch pool has `window_tiles` entries and the table
+        // entries name them; the rows lie in the slot's page table.
+        unsafe {
+            self.ds4.store_entry_rows(
+                stream,
+                kv_ptr,
+                rows,
+                head_dim,
+                u64::from(head_dim),
+                None,
+                local_first,
+                1,
+                self.prefill_at(pf.attn_tables),
+                pf.win_store_table_base,
+                None,
+                self.prefill_at(pf.window_pool),
+                &self.geo,
+            )?;
+        }
+        {
+            let mut done = 0u32;
+            while done < rows {
+                let p = first_pos + done;
+                let run = (rows - done).min(sliding_window - (p % sliding_window));
+                // SAFETY: the ring cells of the run are contiguous and the
+                // source rows are in `kv`.
+                unsafe {
+                    self.ds4.store_entry_rows(
+                        stream,
+                        kv_ptr.offset(u64::from(done) * u64::from(head_dim) * 4),
+                        run,
+                        head_dim,
+                        u64::from(head_dim),
+                        None,
+                        p % sliding_window,
+                        1,
+                        self.window_tables.ptr(),
+                        slot,
+                        None,
+                        self.window_pool_base(layer),
+                        &self.geo,
+                    )?;
+                }
+                done += run;
+            }
+        }
+
+        // Compressor of a source layer.
+        if ratio > 0 && is_kv_source {
+            if ratio == 1 {
+                self.prefill_compress_ratio1(
+                    step, layer, lw, x_ptr, positions, slot, first_pos, rows,
+                )?;
+            } else {
+                self.prefill_compress_ratio2(
+                    step, layer, lw, x_ptr, rot, metas, full_start, rows, slot,
+                )?;
+            }
+        }
+
+        // Indexer query of an indexer source layer.
+        if ratio > 0 && is_indexer_source {
+            let ix = lw.indexer.ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: indexer source has no indexer weights"))
+            })?;
+            let iq = self.prefill_at(pf.iq);
+            let iw = self.prefill_at(pf.iw);
+            self.matmul_rows(step, &ix.q_b, qr_norm, iq, rows)?;
+            let rope_idx = self.prefill_at(pf.rope_table2);
+            self.prefill_rope_rows(step, true, positions, rows, true, rope_idx)?;
+            // SAFETY: the indexer queries and the rope table have `rows` rows.
+            unsafe {
+                self.ds4.indexer_query_finish(
+                    stream,
+                    iq,
+                    rope_idx,
+                    iq,
+                    rows,
+                    indexer_heads,
+                    indexer_key_dim,
+                    rope_dim,
+                )?;
+            }
+            self.matmul_rows(step, &ix.proj, x_ptr, iw, rows)?;
+        }
+
+        // Per-row visible cell counts and candidate block counts for the
+        // indexer selection.
+        let selection = self.selection;
+        let mut cells_vec = vec![0u32; rows as usize];
+        if ratio > 0 {
+            for j in 0..rows as usize {
+                let pos = metas[full_start + j].pos;
+                cells_vec[j] = select::visible_cells(pos, ratio);
+            }
+            {
+                let prefill = self.prefill.as_mut().unwrap();
+                let bytes = &mut prefill.n_cells_stage[..rows as usize * 4];
+                for (j, &cells) in cells_vec.iter().enumerate() {
+                    bytes[j * 4..j * 4 + 4].copy_from_slice(&cells.to_le_bytes());
+                }
+                let blocks = &mut prefill.n_blocks_stage[..rows as usize * 4];
+                for (j, &cells) in cells_vec.iter().enumerate() {
+                    let nb = cells.div_ceil(candidate_block.max(1));
+                    blocks[j * 4..j * 4 + 4].copy_from_slice(&nb.to_le_bytes());
+                }
+                // SAFETY: the pinned stages hold `rows` u32 values and the
+                // device arrays have room for them.
+                unsafe {
+                    stream.copy_from_host(
+                        prefill.scratch.ptr().offset(pf.n_cells),
+                        prefill.n_cells_stage.as_ptr(),
+                        rows as usize * 4,
+                    )?;
+                    stream.copy_from_host(
+                        prefill.scratch.ptr().offset(pf.n_blocks),
+                        prefill.n_blocks_stage.as_ptr(),
+                        rows as usize * 4,
+                    )?;
+                }
+            }
+        }
+
+        let cells_max_sub = |start: usize, end: usize| -> u32 {
+            cells_vec[start..end].iter().copied().max().unwrap_or(0)
+        };
+        let sub_rows = pf.sub_rows as usize;
+        let mut offset = 0usize;
+        while offset < rows as usize {
+            let sub = (rows as usize - offset).min(sub_rows);
+            let is_sub_indexer = ratio > 0 && is_indexer_source;
+            if is_sub_indexer {
+                if top_k == 0 {
+                    for j in 0..sub {
+                        let idx = full_start + offset + j;
+                        selected_cells[idx].clear();
+                        selected_totals[idx] = 0;
+                    }
+                } else {
+                    let cells_row = cells_vec[offset..offset + sub].to_vec();
+                    let max_cells = cells_max_sub(offset, offset + sub);
+                    let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
+                        ModelError::Invalid(format!("layer {source_layer}: no indexer key pool"))
+                    })?;
+                    let n_cells_ptr = self.prefill_at(pf.n_cells + offset as u64 * 4);
+                    let n_blocks_ptr = self.prefill_at(pf.n_blocks + offset as u64 * 4);
+                    let scores = self.prefill_at(pf.scores);
+                    let block_scores = self.prefill_at(pf.block_scores);
+                    let cells_dev = self.prefill_at(pf.select_cells);
+                    let counts_dev = self.prefill_at(pf.select_counts);
+                    let iq = self
+                        .prefill_at(pf.iq)
+                        .offset(offset as u64 * u64::from(indexer_heads * indexer_key_dim) * 4);
+                    let iw =
+                        self.prefill_at(pf.iw).offset(offset as u64 * u64::from(indexer_heads) * 4);
+                    let mask_base = self.prefill_at(pf.cand_mask);
+                    let mask_arg = (layer > candidate_source).then(|| {
+                        mask_base.offset(
+                            (full_start + offset) as u64 * u64::from(selection.mask_words) * 4,
+                        )
+                    });
+                    let wscale = (f64::from(indexer_key_dim).powf(-0.5)
+                        * f64::from(indexer_heads).powf(-0.5))
+                        as f32;
+                    // SAFETY: the selection scratch is sized for one sub-batch;
+                    // the key pool and key table hold the visible cells.
+                    unsafe {
+                        if max_cells > 0 {
+                            self.ds4.indexer_score(
+                                stream,
+                                iq,
+                                iw,
+                                wscale,
+                                key_pool,
+                                self.key_tables.ptr(),
+                                slot * self.table_stride,
+                                indexer_key_dim,
+                                indexer_heads,
+                                n_cells_ptr,
+                                mask_arg,
+                                candidate_block,
+                                selection.mask_words,
+                                sub as u32,
+                                max_cells,
+                                scores,
+                                selection.score_stride,
+                            )?;
+                        }
+                        if layer == candidate_source {
+                            self.ds4.candidate_max(
+                                stream,
+                                scores,
+                                n_cells_ptr,
+                                block_scores,
+                                sub as u32,
+                                selection.score_stride,
+                                selection.max_blocks,
+                                candidate_block,
+                            )?;
+                            self.ds4.candidate_blocks(
+                                stream,
+                                block_scores,
+                                n_blocks_ptr,
+                                mask_base.offset(
+                                    (full_start + offset) as u64
+                                        * u64::from(selection.mask_words)
+                                        * 4,
+                                ),
+                                sub as u32,
+                                selection.max_blocks,
+                                candidate_top_blocks,
+                                selection.mask_words,
+                            )?;
+                        }
+                        self.ds4.select_cells(
+                            stream,
+                            scores,
+                            n_cells_ptr,
+                            cells_dev,
+                            counts_dev,
+                            sub as u32,
+                            selection.score_stride,
+                            top_k,
+                            selection.cell_stride,
+                        )?;
+                    }
+                    let cell_bytes = selection.cell_stride as usize * 4;
+                    let counts_bytes = sub * 4;
+                    let cells_bytes = sub * cell_bytes;
+                    {
+                        let prefill = self.prefill.as_mut().unwrap();
+                        // SAFETY: the pinned stages hold the copied counts and
+                        // cells.
+                        unsafe {
+                            stream.copy_to_host(
+                                prefill.select_counts_stage.as_mut_ptr(),
+                                counts_dev,
+                                counts_bytes,
+                            )?;
+                            stream.copy_to_host(
+                                prefill.select_cells_stage.as_mut_ptr(),
+                                cells_dev,
+                                cells_bytes,
+                            )?;
+                        }
+                    }
+                    stream.synchronize()?;
+                    {
+                        let prefill = self.prefill.as_ref().unwrap();
+                        for j in 0..sub {
+                            let count = u32::from_le_bytes(
+                                prefill.select_counts_stage[j * 4..j * 4 + 4].try_into().unwrap(),
+                            );
+                            let cells_row_j = cells_row[j];
+                            if count > top_k || count > cells_row_j {
+                                return Err(ModelError::Invalid(format!(
+                                    "layer {layer}: indexer selected {count} cells of at most {top_k} top-k and {cells_row_j} visible"
+                                )));
+                            }
+                            let mut chosen = Vec::with_capacity(count as usize);
+                            for c in 0..count as usize {
+                                let at = j * cell_bytes + c * 4;
+                                let cell = u32::from_le_bytes(
+                                    prefill.select_cells_stage[at..at + 4].try_into().unwrap(),
+                                );
+                                if cell >= cells_row_j {
+                                    return Err(ModelError::Invalid(format!(
+                                        "layer {layer}: selected cell {cell} is beyond the {cells_row_j} visible cells"
+                                    )));
+                                }
+                                chosen.push(cell);
+                            }
+                            let total: u32 = chosen.len() as u32;
+                            let idx = full_start + offset + j;
+                            selected_cells[idx] = chosen;
+                            selected_totals[idx] = total;
+                        }
+                    }
+                    if cells_row.iter().all(|&n| n == 0) && layer == candidate_source {
+                        // Candidate mask rows of zero visible cells: zero the
+                        // masks so later layers see an empty mask.
+                        let bytes = sub as u64 * u64::from(selection.mask_words) * 4;
+                        // SAFETY: the mask buffer lies in the scratch.
+                        unsafe {
+                            stream.fill(
+                                mask_base.offset(
+                                    (full_start + offset) as u64
+                                        * u64::from(selection.mask_words)
+                                        * 4,
+                                ),
+                                0,
+                                bytes as usize,
+                            )?;
+                        }
+                    }
+                }
+            }
+            // Build the items, ranges, rows and row ids of this sub-batch.
+            let window_cap = sliding_window;
+            let attn_tables = self.prefill_at(pf.attn_tables);
+            let window_pool = self.prefill_at(pf.window_pool);
+            let comp_pool = if ratio > 0 && source_layer != usize::MAX {
+                self.source_pool(step.pages, source_layer)
+            } else {
+                None
+            };
+            let mut items: Vec<u8> = Vec::new();
+            let mut ranges_words: Vec<u32> = Vec::new();
+            let mut rows_bytes: Vec<u8> = Vec::new();
+            let mut row_ids: Vec<u32> = Vec::new();
+            let mut push_item = |table: u32,
+                                 row0: u32,
+                                 ranges_off: u32,
+                                 n_ranges: u32,
+                                 total: u32,
+                                 slot_piece: u32| {
+                let values = [
+                    table,
+                    row0,
+                    1,
+                    0,
+                    ranges_off,
+                    n_ranges,
+                    total,
+                    ITEM_CONVERTED,
+                    slot_piece,
+                    0,
+                    0,
+                    0,
+                ];
+                for value in values {
+                    items.extend_from_slice(&value.to_le_bytes());
+                }
+            };
+            for j in 0..sub {
+                let idx = full_start + offset + j;
+                let pos = metas[idx].pos;
+                let win_start_pos = pos.saturating_sub(window_cap.saturating_sub(1));
+                let local_start = win_start_pos - group_start;
+                let win_rows = (pos + 1).min(window_cap);
+                let local_end = local_start + win_rows;
+                let range_off = ranges_words.len() as u32;
+                ranges_words.extend([local_start, local_end, 0]);
+                let item_0 = row_ids.len() as u32;
+                row_ids.push(j as u32);
+                push_item(pf.win_far_table_base, item_0, range_off, 1, win_rows, 0);
+                let cells = if ratio > 0 { select::visible_cells(pos, ratio) } else { 0 };
+                let need_comp = ratio > 0 && cells > 0 && top_k > 0;
+                let n_slots = if need_comp {
+                    let chosen = &selected_cells[idx];
+                    if chosen.is_empty() || selected_totals[idx] == 0 {
+                        return Err(ModelError::Invalid(format!(
+                            "layer {layer}: compressed attention at position {pos} has no indexer selection"
+                        )));
+                    }
+                    let (cell_ranges, total) = select::cell_ranges(chosen);
+                    let range_off = ranges_words.len() as u32;
+                    for range in &cell_ranges {
+                        ranges_words.extend([range.start, range.end, range.before]);
+                    }
+                    let item_1 = row_ids.len() as u32;
+                    row_ids.push(j as u32);
+                    push_item(
+                        slot * self.table_stride,
+                        item_1,
+                        range_off,
+                        cell_ranges.len() as u32,
+                        total,
+                        1,
+                    );
+                    2u32
+                } else {
+                    1u32
+                };
+                rows_bytes.extend_from_slice(&(slot * self.table_stride).to_le_bytes());
+                rows_bytes.extend_from_slice(&pos.to_le_bytes());
+                rows_bytes.extend_from_slice(&((j as u32) * 2).to_le_bytes());
+                rows_bytes.extend_from_slice(&n_slots.to_le_bytes());
+            }
+
+            let range_bytes: Vec<u8> =
+                ranges_words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let row_id_bytes: Vec<u8> =
+                row_ids.iter().flat_map(|word| word.to_le_bytes()).collect();
+            {
+                let prefill = self.prefill.as_mut().unwrap();
+                prefill.items_stage[..items.len()].copy_from_slice(&items);
+                prefill.ranges_stage[..range_bytes.len()].copy_from_slice(&range_bytes);
+                prefill.rows_stage[..rows_bytes.len()].copy_from_slice(&rows_bytes);
+                prefill.row_ids_stage[..row_id_bytes.len()].copy_from_slice(&row_id_bytes);
+                // SAFETY: the pinned stages hold the bytes copied and the
+                // device buffers are sized for a full sub-batch.
+                unsafe {
+                    stream.copy_from_host(
+                        prefill.scratch.ptr().offset(pf.items),
+                        prefill.items_stage.as_ptr(),
+                        items.len(),
+                    )?;
+                    stream.copy_from_host(
+                        prefill.scratch.ptr().offset(pf.ranges),
+                        prefill.ranges_stage.as_ptr(),
+                        range_bytes.len(),
+                    )?;
+                    stream.copy_from_host(
+                        prefill.scratch.ptr().offset(pf.attn_rows),
+                        prefill.rows_stage.as_ptr(),
+                        rows_bytes.len(),
+                    )?;
+                    stream.copy_from_host(
+                        prefill.scratch.ptr().offset(pf.row_ids),
+                        prefill.row_ids_stage.as_ptr(),
+                        row_id_bytes.len(),
+                    )?;
+                }
+            }
+            let n_items = (items.len() / 48) as u32;
+
+            let q_sub = q_ptr.offset(offset as u64 * u64::from(q_dim) * 4);
+            let o_sub = o_ptr.offset(offset as u64 * u64::from(q_dim) * 4);
+            let positions_sub = positions.offset(offset as u64 * 4);
+            // SAFETY: the items, ranges, rows, row ids and states are sized
+            // for this sub-batch; the pools and tables hold the cells.
+            unsafe {
+                self.ds4.sparse_attn(
+                    stream,
+                    &self.geo,
+                    self.prefill_at(pf.items),
+                    self.prefill_at(pf.ranges),
+                    self.prefill_at(pf.attn_rows),
+                    self.prefill_at(pf.row_ids),
+                    n_items,
+                    attn_tables,
+                    DevicePtr::NULL,
+                    comp_pool.unwrap_or(window_pool),
+                    window_pool,
+                    DevicePtr::NULL,
+                    DevicePtr::NULL,
+                    q_sub,
+                    self.prefill_at(pf.attn_acc),
+                    self.prefill_at(pf.attn_lse),
+                    1.0 / (head_dim as f32).sqrt(),
+                )?;
+                self.ds4.attn_merge(
+                    stream,
+                    self.prefill_at(pf.attn_rows),
+                    self.prefill_at(pf.attn_acc),
+                    self.prefill_at(pf.attn_lse),
+                    self.dense(lw.attn_sinks),
+                    sub as u32,
+                    n_head,
+                    head_dim,
+                    o_sub,
+                )?;
+                let freqs =
+                    if ratio > 0 { self.rope_freq_comp.ptr() } else { self.rope_freq_window.ptr() };
+                self.ds4.attn_finish(
+                    stream,
+                    o_sub,
+                    positions_sub,
+                    freqs,
+                    sub as u32,
+                    n_head,
+                    head_dim,
+                )?;
+                // The item stages and the attention buffers are reused by the
+                // next sub-batch; the pinned metadata must not be overwritten
+                // before its copy has run.
+                stream.synchronize()?;
+            }
+
+            offset += sub;
+        }
+
+        // Grouped output projection.
+        for g in 0..output_groups {
+            if group_cols == q_dim {
+                self.prefill_copy_strided(
+                    step, o_ptr, group_in, rows, q_dim, 0, group_cols, group_cols, 0,
+                )?;
+            } else {
+                self.prefill_copy_strided(
+                    step,
+                    o_ptr,
+                    group_in,
+                    rows,
+                    q_dim,
+                    g * group_cols,
+                    group_cols,
+                    group_cols,
+                    0,
+                )?;
+            }
+            let row_bytes = lw.output_a.row_bytes();
+            let weight = self.mat(&lw.output_a).offset(u64::from(g * output_lora_rank) * row_bytes);
+            self.matmul_rows_raw(
+                step,
+                lw.output_a.ty,
+                weight,
+                group_cols,
+                output_lora_rank,
+                group_in,
+                group_out,
+                rows,
+            )?;
+            self.prefill_copy_strided(
+                step,
+                group_out,
+                joined_ptr,
+                rows,
+                output_lora_rank,
+                0,
+                output_lora_rank,
+                output_groups * output_lora_rank,
+                g * output_lora_rank,
+            )?;
+        }
+        self.matmul_rows(step, &lw.output_b, joined_ptr, attn_out_ptr, rows)?;
+
+        // SAFETY: attention output and residual streams are live.
+        unsafe {
+            self.ds4.hc_post(stream, attn_out_ptr, h_ptr, post, comb, n, hc, rows, h_ptr)?;
+            self.ds4.hc_mix(
+                stream,
+                h_ptr,
+                self.mat(&lw.hc_ffn_fn),
+                wide,
+                n_mix,
+                rows,
+                eps,
+                mixes,
+            )?;
+            self.ds4.hc_split(
+                stream,
+                mixes,
+                self.dense(lw.hc_ffn_scale),
+                self.dense(lw.hc_ffn_base),
+                hc,
+                sinkhorn,
+                hc_eps,
+                rows,
+                pre_ptr,
+                post,
+                comb,
+            )?;
+            self.ds4.hc_pre_norm(
+                stream,
+                h_ptr,
+                pre_a,
+                self.dense(lw.ffn_norm),
+                n,
+                hc,
+                rows,
+                eps,
+                x_ptr,
+            )?;
+        }
+
+        // Router and shared expert.
+        let shape = lw.expert_shape;
+        let ff = c.experts.ff as u32;
+        let weights_scale = c.experts.weights_scale;
+        let clamp_shexp = c.swiglu_clamp_shexp[layer];
+        // SAFETY: the activations have `rows` rows of `n_embd` values.
+        unsafe {
+            step.kernels.prepare_prefill_activations(
+                stream,
+                PrefillPath::Int8,
+                x_ptr,
+                act_prep,
+                n,
+                rows,
+            )?;
+            self.experts.logits_rows(
+                stream,
+                &shape,
+                self.mat(&lw.router),
+                act_prep,
+                router_logits,
+                rows,
+            )?;
+            self.experts.pick_rows_into_sqrt_softplus(
+                stream,
+                &shape,
+                router_logits,
+                self.dense(lw.router_bias),
+                record,
+                rows,
+                0,
+                rows,
+                weights_scale,
+            )?;
+        }
+        let picks = self.read_expert_picks(step, &shape, rows, record)?;
+        self.usage.record_routes(layer, picks.ids(), picks.weights());
+        // SAFETY: the routed experts' f16 input is the same prepared form the
+        // shared expert reads; the activations and matrices are live.
+        unsafe {
+            step.kernels.prepare_prefill_activations(
+                stream,
+                PrefillPath::F16,
+                x_ptr,
+                act_prep,
+                n,
+                rows,
+            )?;
+        }
+        // Shared expert: gate and up from the prepared input, clamped SwiGLU
+        // to the f16 layout, then down into the layer's output.
+        // SAFETY: the prepared rows and matrices are live.
+        unsafe {
+            step.kernels.matmul(
+                stream,
+                lw.shared_gate.ty,
+                PrefillPath::F16,
+                self.mat(&lw.shared_gate),
+                act_prep,
+                shared_gate_buf,
+                n,
+                ff,
+                rows,
+            )?;
+            step.kernels.matmul(
+                stream,
+                lw.shared_up.ty,
+                PrefillPath::F16,
+                self.mat(&lw.shared_up),
+                act_prep,
+                shared_up_buf,
+                n,
+                ff,
+                rows,
+            )?;
+            self.ds4.swiglu_clamp_f16(
+                stream,
+                shared_gate_buf,
+                shared_up_buf,
+                clamp_shexp,
+                act_shared,
+                rows,
+                ff,
+            )?;
+            step.kernels.matmul(
+                stream,
+                lw.shared_down.ty,
+                PrefillPath::F16,
+                self.mat(&lw.shared_down),
+                act_shared,
+                moe_out,
+                ff,
+                n,
+                rows,
+            )?;
+        }
+        let token = step.record.step().wrapping_add(1).max(1);
+        self.moe_routed_rows(step, layer, rows, act_prep, moe_out, &picks, token)?;
+        // SAFETY: the routed experts' fixed-point sums were added into the
+        // layer's output, and the residual update reads live rows.
+        unsafe {
+            self.ds4.hc_post(stream, moe_out, h_ptr, post, comb, n, hc, rows, h_ptr)?;
+        }
+
+        let _ = (h_ptr, q_ptr);
+        Ok(())
+    }
+
+    fn prefill_final_logits(
+        &self,
+        step: &StepContext<'_, B>,
+        metas: &[RowMeta],
+    ) -> Result<(), ModelError> {
+        let c = &self.config;
+        let n = c.n_embd as u32;
+        let hc = c.hyper_connection.count as u32;
+        let wide = c.wide() as u32;
+        let eps = c.rms_eps;
+        let pf = self.prefill_frame();
+        let stream = step.stream;
+        let mut wanted: Vec<(u32, usize)> = metas
+            .iter()
+            .enumerate()
+            .filter_map(|(r, meta)| meta.wanted.map(|ordinal| (ordinal, r)))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        wanted.sort_by_key(|&(ordinal, _)| ordinal);
+        let logit_rows = self.logit_rows;
+        if wanted.len() > logit_rows as usize {
+            return Err(ModelError::Invalid(format!(
+                "{} rows want logits, the part holds {logit_rows}",
+                wanted.len()
+            )));
+        }
+        for &(ordinal, r) in &wanted {
+            let h = self.prefill_at(pf.h).offset(r as u64 * u64::from(wide) * 4);
+            let pre = self.prefill_at(pf.pre).offset(r as u64 * 8 * 4);
+            let x = self.at(self.frame.x);
+            // SAFETY: the row is in the residual streams and the single-row
+            // scratch is free on the decode frame.
+            unsafe {
+                self.ds4.hc_pre_norm(
+                    stream,
+                    h,
+                    pre,
+                    self.dense(self.layout.output_norm),
+                    n,
+                    hc,
+                    1,
+                    eps,
+                    x,
+                )?;
+            }
+            let logits = self
+                .at(self.frame.logits)
+                .offset(u64::from(ordinal) * u64::from(c.n_vocab as u32) * 4);
+            self.matvec_exact(step, &self.layout.output, x, logits)?;
         }
         Ok(())
     }
@@ -2612,6 +5412,12 @@ impl<B: MixtureGpu> Part<B> {
                 Err(ModelError::Invalid("a checkpoint is no page".into()))
             }
         }
+    }
+}
+
+impl<B: MixtureGpu> Drop for Part<B> {
+    fn drop(&mut self) {
+        self.usage.save_now();
     }
 }
 

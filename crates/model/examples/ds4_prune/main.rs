@@ -6,7 +6,7 @@
 //! ```text
 //! ds4_prune calibrate --model MODEL.gguf --texts english.txt,german.txt,code.txt \
 //!     --tokens 1024 --out cal.bin [--threads 12]
-//! ds4_prune near --model MODEL.gguf --calibration cal.bin --out TABLE_DIR \
+//! ds4_prune near --model MODEL.gguf --calibration cal.bin [--out TABLE_DIR | --dir DIR] \
 //!     [--count 16] [--candidates 48] [--rows 16] [--threads 12] \
 //!     [--layers 0..40]
 //! ```
@@ -14,7 +14,8 @@
 //! `--model` may be a full model's first GGUF part or a `ds4_slice` of it;
 //! the table is keyed by the model's profile key, so put it in the server's
 //! profile directory (`--cache` or `~/.cache/ares`) beside the usage profile:
-//! `--expert-prune similar:RANK` reads `<profile-key>.near` there. The real
+//! `--expert-prune similar:RANK` reads `<profile-key>.near` there. Without
+//! `--out` or `--dir`, `near` writes into the default profile directory. The real
 //! model's 40 x 384 experts take a long time on the CPU; calibrate on a slice
 //! or fewer rows/texts first. Nothing here opens VRAM or loads expert weights
 //! beyond decoding one matrix row at a time, and the calibration file is
@@ -43,6 +44,7 @@ struct Args {
     texts: Vec<String>,
     tokens: usize,
     out: Option<PathBuf>,
+    dir: Option<PathBuf>,
     calibration: Option<PathBuf>,
     count: usize,
     candidates: usize,
@@ -80,6 +82,7 @@ where
         texts: Vec::new(),
         tokens: 1024,
         out: None,
+        dir: None,
         calibration: None,
         count: DEFAULT_COUNT,
         candidates: DEFAULT_CANDIDATES,
@@ -106,6 +109,7 @@ where
                 parsed.tokens = value()?.parse().map_err(|_| "--tokens is not a number")?
             }
             "--out" => parsed.out = Some(PathBuf::from(value()?)),
+            "--dir" => parsed.dir = Some(PathBuf::from(value()?)),
             "--calibration" => parsed.calibration = Some(PathBuf::from(value()?)),
             "--count" => parsed.count = value()?.parse().map_err(|_| "--count is not a number")?,
             "--candidates" => {
@@ -133,13 +137,16 @@ where
             if parsed.out.is_none() {
                 return Err("calibrate needs --out FILE".into());
             }
+            if parsed.dir.is_some() {
+                return Err("calibrate takes --out FILE, not --dir".into());
+            }
         }
         "near" => {
             if parsed.calibration.is_none() {
                 return Err("near needs --calibration FILE".into());
             }
-            if parsed.out.is_none() {
-                return Err("near needs --out DIR".into());
+            if parsed.out.is_some() && parsed.dir.is_some() {
+                return Err("name one of --out and --dir, not both".into());
             }
         }
         _ => {}
@@ -183,9 +190,27 @@ fn calibrate(
     Ok(())
 }
 
+/// The cache directory the server keeps its profiles in.
+fn default_profile_dir() -> Option<PathBuf> {
+    if let Some(xdg) =
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+    {
+        return Some(xdg.join("ares"));
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache").join("ares"))
+}
+
 fn near(args: &Args, gguf: &Gguf, config: &Config, weights: &Weights<'_>) -> Result<(), AnyError> {
     let calibration_path = args.calibration.clone().ok_or("--calibration FILE is needed")?;
-    let out = args.out.clone().ok_or("--out DIR is needed")?;
+    let out = match (&args.out, &args.dir) {
+        (Some(out), None) | (None, Some(out)) => out.clone(),
+        (Some(_), Some(_)) => return Err("name one of --out and --dir, not both".into()),
+        (None, None) => {
+            default_profile_dir().ok_or("--out DIR is needed: no $XDG_CACHE_HOME or $HOME")?
+        }
+    };
     let layers = args.layers.map(|(a, b)| a..b).unwrap_or(0..config.n_layer);
     let calibration = Calibration::read(&calibration_path, config, layers.clone())?;
     let layout = plan_layout(config, weights)?;
@@ -263,6 +288,21 @@ mod tests {
         let error =
             parse_args(["near", "--model", "m.gguf"].into_iter().map(str::to_owned)).unwrap_err();
         assert!(error.contains("--calibration"), "{error}");
+        let with_dir = parse_args(
+            ["near", "--model", "m.gguf", "--calibration", "c", "--dir", "tables"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(with_dir.dir, Some(PathBuf::from("tables")));
+        assert_eq!(with_dir.out, None);
+        let both = parse_args(
+            ["near", "--model", "m.gguf", "--calibration", "c", "--out", "a", "--dir", "b"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap_err();
+        assert!(both.contains("not both"), "{both}");
         let error = parse_args(
             ["near", "--model", "m.gguf", "--calibration", "c", "--out", "o", "--layers", "3..1"]
                 .into_iter()

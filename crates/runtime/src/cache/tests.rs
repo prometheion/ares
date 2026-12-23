@@ -16,7 +16,12 @@ fn cache(places: u64) -> Cache {
     };
     Cache::new(
         "m",
-        &PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 },
+        &PrefixCache {
+            replay_needs_checkpoint: false,
+            checkpoint_bytes: vec![100],
+            tails_per_slot: None,
+            chunk_bytes: 0,
+        },
         None,
         &config,
     )
@@ -277,7 +282,12 @@ fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
 fn a_model_that_keeps_state_per_tail_limits_the_tails_per_slot() {
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, max_slots: 2, ..RuntimeConfig::default() };
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: Some(1), chunk_bytes: 0 };
+    let spec = PrefixCache {
+        replay_needs_checkpoint: false,
+        checkpoint_bytes: vec![100],
+        tails_per_slot: Some(1),
+        chunk_bytes: 0,
+    };
     let mut cache = Cache::new("m", &spec, None, &config);
     let mut pool = PagePool::new(16, PER_PAGE);
     let root = ChainHash::root(b"m");
@@ -299,7 +309,12 @@ fn a_model_that_keeps_state_per_tail_limits_the_tails_per_slot() {
     assert_eq!(dropped.iter().filter(|d| d.is_some()).count(), 1);
 
     // No limit without the model asking for one.
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
+    let spec = PrefixCache {
+        replay_needs_checkpoint: false,
+        checkpoint_bytes: vec![100],
+        tails_per_slot: None,
+        chunk_bytes: 0,
+    };
     let mut cache = Cache::new("m", &spec, None, &config);
     for i in 0..3u32 {
         let mut seq = Sequence::new();
@@ -397,8 +412,12 @@ impl Following {
             }),
             ..RuntimeConfig::default()
         };
-        let spec =
-            PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
+        let spec = PrefixCache {
+            replay_needs_checkpoint: false,
+            checkpoint_bytes: vec![STATE],
+            tails_per_slot: None,
+            chunk_bytes: 0,
+        };
         let mut cache = Cache::new("m", &spec, Some(&durable), &config).with_ram(Some(ram.clone()));
         assert!(cache.ssd_problem.is_none(), "{:?}", cache.ssd_problem);
         let mut pool = PagePool::new(64, PER_PAGE);
@@ -595,7 +614,12 @@ fn the_cache_keeps_its_floor_when_the_machine_has_no_room() {
     // the place of one.
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 400, ..RuntimeConfig::default() };
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
+    let spec = PrefixCache {
+        replay_needs_checkpoint: false,
+        checkpoint_bytes: vec![100],
+        tails_per_slot: None,
+        chunk_bytes: 0,
+    };
     let mut plain = Cache::new("m", &spec, None, &config).with_ram(Some(f.ram.clone()));
     assert_eq!(f.ram.cache_allowance(), 200, "two places");
     let hashes = three_pages(&mut plain, &mut f.pool);
@@ -1847,6 +1871,7 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // over two cards, about 19 MiB, while the cache kept a chunk of three places on each card).
     const MIB: u64 = 1 << 20;
     let spec = PrefixCache {
+        replay_needs_checkpoint: false,
         checkpoint_bytes: vec![10 * MIB, 9 * MIB],
         tails_per_slot: None,
         chunk_bytes: 32 * MIB,
@@ -1865,7 +1890,11 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     assert_eq!(cache.place_floor, spec.floor_bytes());
     // A place of more than half a chunk is locked alone, and so is every place without
     // chunks.
-    let alone = PrefixCache { checkpoint_bytes: vec![17 * MIB, 0], ..spec.clone() };
+    let alone = PrefixCache {
+        replay_needs_checkpoint: false,
+        checkpoint_bytes: vec![17 * MIB, 0],
+        ..spec.clone()
+    };
     assert_eq!(alone.floor_bytes(), 2 * 17 * MIB);
     let unchunked = PrefixCache { chunk_bytes: 0, ..spec };
     assert_eq!(unchunked.floor_bytes(), 2 * 19 * MIB);
@@ -1881,7 +1910,12 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
     let _places = ram.place_chunks(None, 100, 64, 400);
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
+    let spec = PrefixCache {
+        replay_needs_checkpoint: false,
+        checkpoint_bytes: vec![100],
+        tails_per_slot: None,
+        chunk_bytes: 400,
+    };
     let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
     // Places 0 to 9 taken, then 2, 5 and 6 given back: the floor's chunk of places 0 and 1,
     // and chunks 2-5 and 6-9, each with places in use.
@@ -1996,4 +2030,21 @@ fn far_pages_behind_a_near_page_do_not_keep_the_cache_busy() {
     assert_eq!(f.cache.far_waiting(&f.pool).0, 0, "nothing the trim can take waits for the drive");
     assert!(!f.cache.busy(), "the cache stays busy for nothing");
     assert!(pages.iter().all(|page| f.pool.refcount(*page) == 1), "X's pages stay where they are");
+}
+#[test]
+fn a_model_that_needs_a_boundary_checkpoint_computes_a_partial_prefix_fresh() {
+    let mut pool = PagePool::new(8, PER_PAGE);
+    let mut cache = cache(4);
+    let _ = three_pages(&mut cache, &mut pool);
+    let tokens: Vec<u64> = (0..12).collect();
+    let chain = cache.chain(&tokens);
+    let probe = cache.probe(&mut pool, None, &chain, &tokens);
+    assert_eq!(probe.resume.cached_cells, 8);
+    assert_eq!(probe.resume.replay, 0..8);
+    cache.replay_needs_checkpoint = true;
+    let probe = cache.probe(&mut pool, None, &chain, &tokens);
+    assert_eq!(probe.resume.cached_cells, 0);
+    assert!(probe.found.pages.is_empty());
+    assert_eq!(probe.resume.replay, 0..0);
+    assert_eq!(probe.resume.compute, 0..12);
 }

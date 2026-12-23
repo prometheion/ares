@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use ares_gguf::Gguf;
-use ares_gpu::{Cuda, Gpu, MAX_BATCH};
+use ares_gpu::{Cuda, Gpu};
 use ares_runtime::expert_store::ExpertProfile;
 use ares_runtime::{
     DeviceContext, Durable, FLOOR_PLACES, FarPages, LinkSpec, Model, ModelError, PrefixCache,
@@ -20,21 +20,30 @@ use crate::chat::ModelText;
 use crate::deepseek41::config::Config;
 use crate::deepseek41::runtime::device::DeepSeek41Device;
 use crate::deepseek41::runtime::engram;
-use crate::deepseek41::runtime::frame::LAYER_STAGE_BYTES;
+use crate::deepseek41::runtime::frame::{LAYER_STAGE_BYTES, PrefillFrame};
 use crate::deepseek41::runtime::load::{LayoutPlan, plan_layout};
 use crate::deepseek41::runtime::part::Part;
 use crate::deepseek41::runtime::placement::{self, Placement, RamReservations};
 use crate::deepseek41::runtime::select;
 use crate::deepseek41::runtime::state::{self, DeviceCheckpointLayout};
+use crate::deepseek41::runtime::usage::{Log, Usage};
 use crate::deepseek41::weights::Weights;
-use crate::mixture::{PruneSetup, prune_mask_bytes};
+use crate::mixture::PruneSetup;
 use crate::pipeline::model::text_half;
+
+/// The chunk of prompt rows a layer-major prefill step takes by default.
+pub const PREFILL_CHUNK_ROWS: u32 = 1024;
+
+/// The most rows a single step may hold (the chunk a layer-major prefill
+/// receives; larger prompts are cut into chunks by the conductor).
+pub const PREFILL_MAX_ROWS: u32 = 2048;
 
 /// What the caller sets when opening a minimal `deepseek41` model.
 #[derive(Clone, Debug)]
 pub struct DeepSeek41Options {
-    /// The most rows of a step (at most [`MAX_BATCH`]; rows run one after the
-    /// other on the stream).
+    /// The most rows of a step (at most [`PREFILL_MAX_ROWS`]): a decode step
+    /// of one row runs on the exact single-row path, a prompt chunk of more
+    /// rows on the layer-major batched path.
     pub max_rows: u32,
     /// The most sequence slots the part reserves state for.
     pub max_slots: u32,
@@ -73,7 +82,7 @@ pub struct DeepSeek41Options {
 impl Default for DeepSeek41Options {
     fn default() -> Self {
         Self {
-            max_rows: MAX_BATCH,
+            max_rows: PREFILL_CHUNK_ROWS,
             max_slots: 1,
             row_cache: 16 << 20,
             vram_bytes: None,
@@ -112,6 +121,7 @@ pub struct DeepSeek41<B: Gpu = Cuda> {
     rows: Arc<HostTable>,
     pinned_ram: u64,
     row_cache_report: Arc<engram::RowCacheReport>,
+    usage: Usage,
     marker: PhantomData<B>,
 }
 
@@ -195,9 +205,9 @@ impl<B: Gpu> DeepSeek41<B> {
     ) -> Result<Self, OpenError> {
         let gguf = Arc::new(gguf);
         let config = Config::from_gguf(&gguf)?;
-        if opts.max_rows == 0 || opts.max_rows > MAX_BATCH {
+        if opts.max_rows == 0 || opts.max_rows > PREFILL_MAX_ROWS {
             return Err(OpenError::Choice(format!(
-                "max_rows {} is outside 1..={MAX_BATCH} (the decode expert kernels take at most {MAX_BATCH} rows)",
+                "max_rows {} is outside 1..={PREFILL_MAX_ROWS} (the layer-major prefill takes at most {PREFILL_MAX_ROWS} rows in one step)",
                 opts.max_rows
             )));
         }
@@ -229,24 +239,26 @@ impl<B: Gpu> DeepSeek41<B> {
             e.layers.len() as u64 * (e.cols() as u64 * engram::row_bytes(e).unwrap_or(0) as u64)
         });
         let selection = select::selection_layout(&config, context);
+        let prefill_pinned = if max_rows > 1 {
+            PrefillFrame::new(&config, &layout.layers[0].expert_shape, max_rows, max_slots, context)
+                .map_err(OpenError::Model)?
+                .pinned_bytes
+        } else {
+            0
+        };
         let staging = max_rows as u64 * config.n_embd as u64 * 4
             + max_rows as u64 * config.n_layer as u64 * LAYER_STAGE_BYTES as u64
             + max_rows as u64 * engram_row_bytes
             + key_bytes
             + max_rows as u64 * 4 * 2
-            + selection.pinned_bytes;
+            + selection.pinned_bytes
+            + prefill_pinned;
         let engram_base = engram::most_bytes(config.engram.as_ref(), 0, max_rows);
         let store_control =
             placement::store_pinned_control_bytes(config.n_layer, config.experts.count);
-        let prune_mask = if opts.expert_prune.is_some() {
-            prune_mask_bytes(config.n_layer, config.experts.count)
-        } else {
-            0
-        };
         let fixed_pinned = staging
             .checked_add(engram_base)
             .and_then(|bytes| bytes.checked_add(store_control))
-            .and_then(|bytes| bytes.checked_add(prune_mask))
             .ok_or_else(|| {
                 OpenError::Choice("the model's pinned staging overflows 64 bits".into())
             })?;
@@ -257,6 +269,8 @@ impl<B: Gpu> DeepSeek41<B> {
         let pinned_ram = placement.pinned_ram();
         let report = Arc::new(engram::RowCacheReport::new());
         report.prepare(placement.row_cache, placement.row_cache_requested);
+        let usage =
+            Usage::open(None, placement.profile_key, opts.profile.as_ref(), Arc::new(|_| {}));
         let mut opts = opts;
         opts.row_cache = placement.row_cache;
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
@@ -272,6 +286,7 @@ impl<B: Gpu> DeepSeek41<B> {
             rows,
             pinned_ram,
             row_cache_report: report,
+            usage,
             marker: PhantomData,
         })
     }
@@ -281,6 +296,28 @@ impl<B: Gpu> DeepSeek41<B> {
     pub fn with_chat_options(mut self, options: ChatOptions) -> Self {
         self.text.set_chat_options(options);
         self
+    }
+
+    /// Keeps the usage profile of the model's experts in `dir`: the profile
+    /// already read (or an empty one) is updated from the routers' picks while
+    /// the model serves, written at most once a minute and when the model is
+    /// dropped. `log` gets the lines the owner should hear of (a profile that
+    /// cannot be written).
+    pub fn with_usage_profile(mut self, dir: &std::path::Path, log: Log) -> Self {
+        let seed = self.usage.profile();
+        self.usage =
+            Usage::open(Some(dir.to_owned()), self.placement.profile_key, Some(&seed), log);
+        self
+    }
+
+    /// The usage profile as it is now, with the picks the model served.
+    pub fn expert_profile(&self) -> ExpertProfile {
+        self.usage.profile()
+    }
+
+    /// Writes the usage profile now if it has changes since the last write.
+    pub fn save_profile(&self) -> Option<Result<std::path::PathBuf, String>> {
+        self.usage.save_now()
     }
 
     /// Everything besides the tokens that changes the bytes of a page or of a
@@ -350,16 +387,37 @@ impl Model for DeepSeek41<Cuda> {
         true
     }
 
+    fn measuring(&self, on: bool) {
+        self.usage.set_measuring(on);
+    }
+
     fn max_rows(&self) -> u32 {
         self.opts.max_rows
     }
 
     fn own_rows(&self) -> u32 {
-        self.opts.max_rows
+        // Decode steps carry one row per sequence (the model has no drafters);
+        // the layer-major prompt chunk is the wide step, sized up to max_rows.
+        self.opts.max_slots.max(1)
     }
 
     fn prompt_rows(&self) -> u32 {
         self.opts.max_rows
+    }
+
+    fn pauses_wide_steps(&self) -> bool {
+        true
+    }
+
+    fn wide_step_rows(&self, max_rows: u32, _generating: u32) -> u32 {
+        // The layer-major scratch is kept in PrefillFrame, not lent from the
+        // expert slots, so a prompt chunk keeps its full width beside rounds.
+        max_rows
+    }
+
+    fn passes_read_the_drive(&self) -> bool {
+        self.placement.vram_bytes.saturating_add(self.placement.ram_tier_bytes)
+            < self.layout.expert_bytes
     }
 
     fn logit_rows(&self) -> u32 {
@@ -392,7 +450,9 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
-        Some(crate::pipeline::model::prefix_cache(std::slice::from_ref(&self.declared)))
+        let mut spec = crate::pipeline::model::prefix_cache(std::slice::from_ref(&self.declared));
+        spec.replay_needs_checkpoint = true;
+        Some(spec)
     }
 
     fn durable(&self, cells_per_page: u32) -> Option<Durable> {
@@ -425,6 +485,7 @@ impl Model for DeepSeek41<Cuda> {
             &self.layout,
             &self.placement,
             &self.opts,
+            &self.usage,
             self.context,
             &self.rows,
             &self.row_cache_report,

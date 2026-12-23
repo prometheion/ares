@@ -889,6 +889,7 @@ mod tests {
         assert_eq!(load.parallel, Some(3));
         assert_eq!(load.kv, Some((CacheFormat::F16, CacheFormat::F16)));
         assert_eq!(load.ram, Some(12 << 30));
+        assert_eq!(run(&["--model=m", "--ram", "50G"]).model.load.ram, Some(50 << 30));
         assert_eq!(load.drafters, Some(Vec::new()));
         assert_eq!(load.window, Some(12));
         assert_eq!(

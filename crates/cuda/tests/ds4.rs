@@ -24,9 +24,11 @@
 use ares_core::GgmlType;
 use ares_cuda::{
     DeepSeek41Kernels, Device, DeviceBuffer, DevicePtr, ExpertKernels, ExpertRowKernels,
-    ExpertShape, Kernels, LayerKernels, PrefillPath, RouteRecord, RowsPlan, Stream,
+    ExpertShape, Kernels, LayerKernels, MAX_PRECISE_BATCH, PrefillPath, RouteRecord, RowsPlan,
+    Stream,
 };
 use ares_quant::act;
+use common::blocks::{TYPES, random_blocks};
 use common::{Rng, bytes_f32, f32_bytes, gpus, rel_max};
 
 mod common;
@@ -288,7 +290,7 @@ fn hyper_connections_match_reference() {
     assert!(rel(&got_post, &want_post) <= 1e-4);
     assert!(rel(&got_comb, &want_comb) <= 1e-4);
 
-    let mix_from_want = gpu.floats(&want_mixes);
+    let mix_from_want = gpu.floats(&want_pre);
     let weight_vals = values(dim, 5);
     let weight = gpu.floats(&weight_vals);
     let x = gpu.empty(rows * dim);
@@ -314,7 +316,7 @@ fn hyper_connections_match_reference() {
         for e in 0..dim {
             let mut v = 0.0;
             for s in 0..hc {
-                v += f64::from(want_mixes[r * 32 + s]) * f64::from(h_vals[r * hcdim + s * dim + e]);
+                v += f64::from(want_pre[r * 8 + s]) * f64::from(h_vals[r * hcdim + s * dim + e]);
             }
             mixed[e] = v;
         }
@@ -5394,4 +5396,115 @@ fn engram_gate_matches_reference() {
     assert!(error <= 1e-5, "near-zero dot: rel_max {error:.3e}");
     assert_eq!(gpu.read(&kv, (hc + 1) * dim), kv_vals, "kv was modified");
     assert_eq!(gpu.read(&w, hc * dim), w_vals, "gate weights were modified");
+}
+
+/// `matvec_precise` over many activation rows decodes each output row once and
+/// reuses it, and every row of the batch has the exact bits of a one-row launch
+/// on that row, for every weight type. Also checks the accepted batch range.
+#[test]
+fn precise_matvec_batch_matches_one_row_launches_bit_for_bit() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x6d76_6261_7463_6831);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for ty in TYPES {
+            let bv = ty.block_values() as usize;
+            let n_in = if bv == 1 { 128 } else { bv };
+            let n_out = 5usize;
+            let w = random_blocks(&mut rng, ty, n_out * (n_in / bv));
+            let dw = ds4_rfs_bytes(&gpu, &w);
+            let batches: &[usize] = if matches!(ty, GgmlType::Q4_K) {
+                &[2, 11, MAX_PRECISE_BATCH as usize]
+            } else {
+                &[2, 11]
+            };
+            for &n_batch in batches {
+                let x: Vec<f32> = (0..n_in * n_batch).map(|_| rng.activation()).collect();
+                let q = act::quantize(&x);
+                let dq = ds4_rfs_bytes(&gpu, &q);
+                let dy = DeviceBuffer::new(device, (n_batch * n_out * 4).max(16) as u64).unwrap();
+                dy.write(0, &vec![0xFFu8; n_batch * n_out * 4]).unwrap();
+                // SAFETY: the buffers were sized for these shapes just above.
+                unsafe {
+                    gpu.kernels
+                        .matvec_precise(
+                            &gpu.stream,
+                            ty,
+                            dw.ptr(),
+                            dq.ptr(),
+                            dy.ptr(),
+                            n_in as u32,
+                            n_out as u32,
+                            n_batch as u32,
+                        )
+                        .unwrap();
+                }
+                let got = gpu.read(&dy, n_batch * n_out);
+                let dqr =
+                    DeviceBuffer::new(device, act::Layout::of(n_in as u64).bytes.max(16)).unwrap();
+                let dyr = DeviceBuffer::new(device, (n_out * 4).max(16) as u64).unwrap();
+                dyr.write(0, &vec![0xFFu8; n_out * 4]).unwrap();
+                for b in 0..n_batch {
+                    let q_row = act::quantize(&x[b * n_in..(b + 1) * n_in]);
+                    dqr.write(0, &q_row).unwrap();
+                    // SAFETY: the buffers were sized for one row of this shape.
+                    unsafe {
+                        gpu.kernels
+                            .matvec_precise(
+                                &gpu.stream,
+                                ty,
+                                dw.ptr(),
+                                dqr.ptr(),
+                                dyr.ptr(),
+                                n_in as u32,
+                                n_out as u32,
+                                1,
+                            )
+                            .unwrap();
+                    }
+                    let got_row = gpu.read(&dyr, n_out);
+                    for r in 0..n_out {
+                        assert_eq!(
+                            got[b * n_out + r].to_bits(),
+                            got_row[r].to_bits(),
+                            "{ty}, {n_batch} rows, row {b}, output {r}"
+                        );
+                    }
+                }
+            }
+        }
+        let word = ds4_rfs_bytes(&gpu, &[0u8; 16]);
+        let y = ds4_rfs_bytes(&gpu, &[0u8; 16]);
+        // SAFETY: the pointers are valid for the calls that fail validation; no launch runs.
+        unsafe {
+            assert!(
+                gpu.kernels
+                    .matvec_precise(
+                        &gpu.stream,
+                        GgmlType::F32,
+                        word.ptr(),
+                        word.ptr(),
+                        y.ptr(),
+                        32,
+                        1,
+                        0,
+                    )
+                    .is_err()
+            );
+            assert!(
+                gpu.kernels
+                    .matvec_precise(
+                        &gpu.stream,
+                        GgmlType::F32,
+                        word.ptr(),
+                        word.ptr(),
+                        y.ptr(),
+                        32,
+                        1,
+                        MAX_PRECISE_BATCH + 1,
+                    )
+                    .is_err()
+            );
+        }
+    }
 }

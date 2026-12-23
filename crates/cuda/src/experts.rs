@@ -1340,6 +1340,61 @@ impl ExpertKernels {
         unsafe { self.pick.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 
+    /// [`ExpertKernels::pick_rows_into`] for the DeepSeek-V4.1 router: per
+    /// row `score = sqrt(softplus(logit))`, `biased = score + bias`, the
+    /// `top_k` experts with the largest biased score (equal values: lower index
+    /// first), and the weights `score / (sum + 1e-20) * route_scale`. The ids
+    /// and weights of the `n_rows` rows are written at row offset `row0` of a
+    /// record of `record_rows` rows; the logits are overwritten with each
+    /// expert's weight for its row (as the other pick kernels do).
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launches have run: `logits`
+    /// `n_rows * n_experts` f32, `bias` `n_experts` f32, `record`
+    /// `16 + 8 * record_rows * top_k` bytes; none overlaps another and all are
+    /// 4-byte aligned.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn pick_rows_into_sqrt_softplus(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        row0: u32,
+        record_rows: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        shape.check()?;
+        if n_rows == 0 {
+            return Err(invalid("expert kernels", "a pick of no rows".into()));
+        }
+        if row0.checked_add(n_rows).is_none_or(|end| end > record_rows) {
+            return Err(invalid(
+                "expert kernels",
+                format!("rows {row0}..+{n_rows} of a record of {record_rows} rows"),
+            ));
+        }
+        check_align("router logits", logits, 4)?;
+        check_align("router bias", bias, 4)?;
+        check_align("route record", record, 4)?;
+        let args = Args::new()
+            .ptr(logits)
+            .ptr(bias)
+            .ptr(record)
+            .u32(shape.n_experts)
+            .u32(shape.top_k)
+            .f32(route_scale)
+            .u32(n_rows)
+            .u32(row0)
+            .u32(record_rows);
+        let threads = shape.n_experts.next_multiple_of(32);
+        // SAFETY: the argument list matches ares_expert_pick_sqrt_softplus.
+        unsafe { self.pick_sqrt_softplus.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
+    }
+
     /// Computes the experts a route record names for the rows it was routed
     /// from and adds, for every row, the sum of its experts' outputs times
     /// their weights to the row's `n_embd` values at `out`.

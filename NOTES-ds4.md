@@ -481,3 +481,74 @@ claves en `/tmp/ds4-mapping-report.md`.
   Merge directo viable con 5 conflictos + ajustes mecánicos (compilación OK en
   copia, `merge-resolution.patch`); se decide mantener `ds4/port` separada
   hasta cerrar optimización y mergear justo antes del PR.
+
+
+## Huecos de prefill: perfil, poda, eventos y --ram 50G (2026-12-23)
+
+- Bucle de perfil de expertos DS4: `runtime/usage.rs` mantiene un
+  `ExpertProfile` en caliente con las rutas (ids y pesos del router) de cada
+  fila/capa, decae el calor cada 32 filas y lo escribe atomicamente al
+  directorio de perfiles (`--cache`, `$XDG_CACHE_HOME/ares` o `~/.cache/ares`)
+  cada 60 s y al descargar el modelo (`Drop` de `Part`). El perfil cargado
+  (`--profile`/`DeepSeek41Options::profile`) siembra el perfil y los tiers; el
+  archivo de perfil no es page-locked y no cambia el reparto de `--ram`.
+- `ds4_prune` genera la tabla `.near` con `calibrate` + `near`; `near` acepta
+  `--dir` y, sin `--out`/`--dir`, escribe en el directorio de perfiles por
+  defecto. El formato `ARESNEAR` se prueba de ida y vuelta contra
+  `validate_setup` y el servidor carga la tabla con la misma clave.
+- `load/deepseek41.rs` emite `load_plan`, `load_formats`, `load_estimate` y
+  `device_loaded` con campos JSON (pesos, estado, cuota de K/V por 1000 tokens,
+  slots de expertos, RAM reservada, tomado/libre, ms de carga).
+- Programacion host de prefill: en `Part::enqueue` todas las filas del paso
+  comparten un `store.begin_step/end_step`, las copias pinned/positions/embed
+  se hacen una vez por paso, `store.finished` libera los picks de cada capa de
+  la fila y las lecturas de Engram contiguas por slot se piden en un solo
+  lote; el `stream.synchronize` queda uno por paso. El bucle layer-major de
+  kernels no se toca.
+- `--ram 50G` se parsea como 50 GiB (`53 687 091 200 B`) y el plan lo respeta
+  sin tope de 32 GiB (`--cache-size` 32G es solo el tope del store SSD).
+  Esperado con UD-IQ1_S en la 2080 Ti: VRAM ~18.6-18.9 GiB (densos ~6.15 +
+  slots ~12.4), RSS ~51-54 GiB con ~48 GiB de tier RAM (row-cache 1 GiB;
+  ~48.4 GiB con 256 MiB) mas buffers/ejecutor/estado; quedan ~45-50 GiB de
+  expertos y los 103 GiB de Engram en SSD.
+
+
+## Investigación de inestabilidad de salida y caché (2026-12-23)
+
+- Reproducción: prompts raw `/v1/completions` con `temperature=0` daban a veces
+  texto coherente y a veces bucles (`## 2.2.2.2...`). Con caché de prefijo,
+  `cached_tokens=9, replayed=9` reproducía las filas por la ruta decode mientras
+  leía páginas K/V escritas por la ruta batch: estado híbrido y salida distinta
+  de la petición fresca.
+- Bugs corregidos:
+  - `prefill_compress_ratio1/2` calculaban la clave del indexer desde el latente
+    ya rotado y cuantizado a fp4; ahora se proyecta desde el latente crudo.
+  - El batch no abría/protegía los picks en el store ni llamaba
+    `transit_forget(layer)`; se añadió `ExpertStore::route`, se sincroniza la
+    ronda residente antes de liberar/transitar y se limpian entradas/guesses.
+  - Eliminado el prefetch obsoleto (`last_missing[layer+1]` del chunk anterior).
+  - El decode acumulaba expertos en orden residente→subidos, dependiente de la
+    residencia; ahora cada pick escribe en `Frame::moe_contrib` y se suma en
+    orden de picks. `--expert-prune`/route prior quedan fuera del batch.
+  - La cabeza de salida usa siempre el producto exacto f64 (`matvec_exact`).
+  - Caché: `PrefixCache::replay_needs_checkpoint` (activo en DeepSeek41) hace
+    que un prefijo parcial sin checkpoint exacto se recalcule desde cero en vez
+    de reproducir filas por la ruta decode; con checkpoint al final del prefijo
+    (conversaciones multi-turno) sí se restaura (`replayed_tokens=0`).
+- Precision vs calidad (2080 Ti 22 GB, UD-IQ1_S, crudo):
+  - default q8 (`ARES_DS4_EXACT` sin definir): ~7-9 tok/s decode, pero algunos
+    prompts crudos EN/DE caen en bucles.
+  - `ARES_DS4_EXACT=2` (productos f32 exactos, `matvec_exact`): ~4.5-4.8 tok/s
+    decode; 10/10 prompts EN/DE/FR/código coherentes; fresco y repetido
+    coinciden bit a bit con el fallback de caché; segundo turno restaura caché
+    (26 tokens, replay 0) y responde coherente.
+  - `ARES_DS4_EXACT=1` (f64): ~3 tok/s.
+  - Batch rows=1 es ~437 ms/paso (no sirve para decode); batch prefill sigue
+    siendo la ruta rápida (objetivo >=100 tok/s).
+- Memoria: se probó `--ram 53G` (52.59 GiB tier RAM); con `--vram 20.8G` solo
+  quedaban ~377 MiB VRAM al cargar y avisos de presión; sin `--vram` la reserva
+  automática deja ~1.8 GiB VRAM. En tarjeta modificada conviene no forzar el
+  límite de VRAM. Host con 62.7 GiB: 53G deja ~2.4 GiB disponibles y zram swap
+  activo.
+- Tests: `cargo test -p ares-model --lib deepseek41::runtime::` 62 OK;
+  `cargo test -p ares-runtime --lib cache::` 57 OK + test nuevo de fallback.

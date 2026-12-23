@@ -21,7 +21,7 @@
 //! row cache never makes the plan exceed the limit.
 
 use ares_gguf::Gguf;
-use ares_gpu::{ExpertShape, FarExpert};
+use ares_gpu::{ExpertShape, FarExpert, MAX_BATCH};
 use ares_io::ExpertMap;
 use ares_runtime::expert_store::{LayerSpec, PIECE, ProfileKey, StoreConfig, ram_matrix_bytes};
 
@@ -262,6 +262,12 @@ pub struct Placement {
     pub reserved: RamReservations,
     /// The key of the expert usage profile for this model file and shape.
     pub profile_key: ProfileKey,
+    /// Whether the model reads prompt chunks wider than one decode step
+    /// ([`MAX_BATCH`] rows): the store plans VRAM transit slots and host
+    /// staging slots for the many-row expert path, carved from the existing
+    /// VRAM and RAM budgets. False for a decode-only model, which keeps every
+    /// slot of its tiers.
+    pub batch_prefill: bool,
 }
 
 impl Placement {
@@ -303,7 +309,7 @@ impl Placement {
             ));
         }
         let row_cache = if config.engram.is_some() { opts.row_cache } else { 0 };
-        Self::plan_with(
+        Self::plan_with_batch(
             &shapes,
             config.experts.count,
             config.experts.used,
@@ -314,6 +320,7 @@ impl Placement {
             fixed_pinned,
             reserved,
             key,
+            opts.max_rows > MAX_BATCH,
         )
     }
 
@@ -333,7 +340,7 @@ impl Placement {
     ) -> Result<Self, OpenError> {
         let requested = usize::try_from(row_cache)
             .map_err(|_| OpenError::Choice("the Engram row cache does not fit in memory".into()))?;
-        Self::plan_with(
+        Self::plan_with_batch(
             shapes,
             n_experts,
             used,
@@ -344,6 +351,7 @@ impl Placement {
             fixed_pinned,
             RamReservations::default(),
             profile_key,
+            false,
         )
     }
 
@@ -361,6 +369,35 @@ impl Placement {
         fixed_pinned: u64,
         reserved: RamReservations,
         profile_key: ProfileKey,
+    ) -> Result<Self, OpenError> {
+        Self::plan_with_batch(
+            shapes,
+            n_experts,
+            used,
+            vram,
+            ram,
+            row_cache,
+            block,
+            fixed_pinned,
+            reserved,
+            profile_key,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_with_batch(
+        shapes: &[ExpertShape],
+        n_experts: usize,
+        used: usize,
+        vram: Option<u64>,
+        ram: Option<u64>,
+        row_cache: usize,
+        block: usize,
+        fixed_pinned: u64,
+        reserved: RamReservations,
+        profile_key: ProfileKey,
+        batch_prefill: bool,
     ) -> Result<Self, OpenError> {
         if shapes.is_empty() || n_experts == 0 || used == 0 || used > n_experts {
             return Err(OpenError::Choice(format!(
@@ -438,7 +475,14 @@ impl Placement {
                 })?)
                 .ok_or_else(|| OpenError::Choice("RAM tier need overflows".into()))?;
         }
-        let useful_ram = useful_ram.max(min_ram);
+        let staging = if batch_prefill { batch_staging_floor(shapes, block) } else { 0 };
+        let min_ram = min_ram
+            .checked_add(staging)
+            .ok_or_else(|| OpenError::Choice("the RAM tier floor overflows 64 bits".into()))?;
+        let useful_ram = useful_ram
+            .checked_add(staging)
+            .ok_or_else(|| OpenError::Choice("the RAM tier need overflows 64 bits".into()))?
+            .max(min_ram);
         let choice = plan_ram(RamShares {
             limit: ram,
             fixed_pinned,
@@ -477,16 +521,42 @@ impl Placement {
             block,
             reserved,
             profile_key,
+            batch_prefill,
         })
     }
 
     /// The store's configuration for this plan: one row a step, `top_k` picks,
-    /// no free VRAM slots between rows, and the planned tiers.
+    /// no free VRAM slots between rows, and the planned tiers. A batch prefill
+    /// model also gets a few transit slots in VRAM (twice a row's picks when
+    /// the budget has room above the VRAM floor) and host staging slots
+    /// (twice the reads one drive takes at once), both inside the existing
+    /// budgets; a decode model gets neither and keeps every tier slot.
     pub fn store_config(&self) -> StoreConfig {
         let mut config =
             StoreConfig::new(STEP_ROWS, self.top_k, vec![self.vram_bytes], self.ram_tier_bytes);
         config.vram_reserve = VRAM_RESERVE;
         config.ram_piece = LAYOUT_PIECE;
+        if self.batch_prefill {
+            let max_slot = self.shapes.iter().filter_map(|shape| shape.slot_bytes()).max();
+            let floor = Self::vram_floor_bytes(&self.shapes, self.top_k as usize).unwrap_or(0);
+            let spare = self.vram_bytes.saturating_sub(floor);
+            let wanted = (2 * self.top_k).max(2) as u64;
+            let transit = match max_slot {
+                Some(bytes) if bytes > 0 => (spare / bytes).min(wanted) as u32,
+                _ => 0,
+            };
+            let stage_bytes =
+                self.shapes.iter().filter_map(|shape| ram_slot_stride(shape, self.block)).max();
+            let round: u64 =
+                self.shapes.iter().filter_map(|shape| ram_slot_stride(shape, self.block)).sum();
+            let room =
+                self.ram_tier_bytes.saturating_sub(2 * round) / stage_bytes.unwrap_or(1).max(1);
+            let staging = (batch_staging_slots() as u64).min(room).min(u32::MAX as u64) as u32;
+            if transit >= 2 && staging >= 2 {
+                config.transit_slots = vec![transit];
+                config.staging_slots = staging;
+            }
+        }
         config
     }
 
@@ -512,6 +582,20 @@ impl Placement {
             sum.checked_add(stride.checked_mul(RAM_SLOTS_PER_LAYER as u64)?)
         })
     }
+}
+
+/// Staging slots of the batch expert path: twice the reads one drive takes at
+/// once ([`ares_io::Config`]'s default queue depth, three matrices an expert),
+/// at least two so a read and the one behind it overlap.
+fn batch_staging_slots() -> u32 {
+    (2 * ares_io::Config::default().queue_depth.div_ceil(3)).max(2) as u32
+}
+
+/// Bytes of the RAM floor of the batch expert path's staging for `shapes`:
+/// [`batch_staging_slots`] slots of the largest layer's RAM slot.
+fn batch_staging_floor(shapes: &[ExpertShape], block: usize) -> u64 {
+    let stage = shapes.iter().filter_map(|shape| ram_slot_stride(shape, block)).max().unwrap_or(0);
+    (batch_staging_slots() as u64).saturating_mul(stage)
 }
 
 /// Bytes of one expert's slot in the RAM tier of `shape`, for reads in `block`
@@ -815,6 +899,40 @@ mod tests {
         assert_eq!(placement.ram_limit, None);
         assert_eq!(placement.row_cache, 16 << 20);
         assert_eq!(placement.ram_tier_bytes, Placement::ram_floor_bytes(&shapes, 4096).unwrap());
+    }
+
+    #[test]
+    fn a_batch_prefill_placement_carves_transit_and_staging_from_its_budgets() {
+        let (gguf, _keep) = TempGguf::new(4, false);
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        drop(weights);
+        let shapes: Vec<ExpertShape> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let block = file_block(&gguf);
+        let slot = shapes[0].slot_bytes().unwrap();
+        let floor = Placement::vram_floor_bytes(&shapes, config.experts.used).unwrap();
+        let opts = DeepSeek41Options {
+            max_rows: MAX_BATCH + 1,
+            vram_bytes: Some(floor + 6 * slot),
+            ram_bytes: Some(32 << 20),
+            row_cache: 0,
+            ..Default::default()
+        };
+        let placement = Placement::new(&gguf, &config, &layout, &opts, block, 0).unwrap();
+        assert!(placement.batch_prefill);
+        let store = placement.store_config();
+        assert_eq!(store.transit_slots.len(), 1);
+        assert!(store.transit_slots[0] >= 2);
+        assert!(store.staging_slots >= 2);
+        let map = expert_map(&gguf, config.n_layer).unwrap();
+        let reader = ares_io::Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
+        let plan = StorePlan::new(store, &map, &reader, &placement.layers, None).unwrap();
+        let (transit, staging) = plan.transit_slots(0);
+        assert!(transit >= 2 && staging >= 2);
+        assert!(plan.vram_bytes(0) <= placement.vram_bytes);
+        assert!(plan.ram_bytes() as u64 <= placement.ram_reserved_bytes);
+        assert!(placement.pinned_ram() <= opts.ram_bytes.unwrap());
     }
 
     #[test]
@@ -1179,6 +1297,38 @@ mod tests {
         assert_eq!(choice.row_cache_room, None);
         assert_eq!(choice.tier_bytes, 400u64 << 20);
         assert_eq!(choice.pinned, fixed + requested as u64 + choice.tier_reserved);
+    }
+
+    #[test]
+    fn a_fifty_gib_ram_limit_keeps_the_tier_above_32_gib() {
+        let shapes = real_shapes();
+        let floor = Placement::ram_floor_bytes(&shapes, 4096).unwrap();
+        let limit = 50u64 << 30;
+        let fixed = 512u64 << 20;
+        let reserved = RamReservations {
+            executor: 64 << 20,
+            sequence: 170 << 20,
+            prompt_cache: 64 << 20,
+            prompt_cache_transit: 16 << 20,
+        };
+        let placement = Placement::plan_with(
+            &shapes,
+            384,
+            6,
+            Some(12u64 << 30),
+            Some(limit),
+            1usize << 30,
+            4096,
+            fixed,
+            reserved,
+            test_key(&shapes),
+        )
+        .unwrap();
+        assert_eq!(placement.ram_limit, Some(limit));
+        assert_eq!(placement.row_cache, 1usize << 30);
+        assert!(placement.ram_tier_bytes > 32u64 << 30, "{}", placement.ram_tier_bytes);
+        assert!(placement.ram_tier_bytes >= floor);
+        assert!(placement.pinned_ram() + reserved.total().unwrap() <= limit);
     }
 
     #[test]

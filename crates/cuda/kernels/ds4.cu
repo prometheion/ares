@@ -109,6 +109,108 @@ ARES_DS4_MV_PRECISE(f32, 0)
 ARES_DS4_MV_PRECISE(f16, 1)
 ARES_DS4_MV_PRECISE(bf16, 30)
 
+// y[b][row] = W[row] . x[b] for `n_batch` activation rows (1 < n_batch <= 1024)
+// with each output row's weights decoded once into shared memory and reused for
+// every row. Grid n_out, block 256 (8 warps), dynamic shared memory
+// `n_in * sizeof(float)` bytes (the decoded row in f32).
+//
+// The arithmetic and the order of the sums are those of one-row launches:
+// after decoding, each warp takes groups of up to ARES_DS4_MV_BATCH_ROWS batch
+// rows, a lane accumulates `e = lane, lane + 32, ...` in double, and the
+// reduction is ares_ds4_warp_sum_d. Thus y[b * n_out + row] is the same f32
+// bits as `matvec_precise` with n_batch = 1 on row b. The f32 weight value in
+// shared memory is the value T::value returns (the same decoder), so the product
+// and its rounding do not change. No f64 array is materialised: each lane keeps
+// one f64 accumulator per row of its group (4 doubles, 8 registers).
+static constexpr uint32_t ARES_DS4_MV_BATCH_ROWS = 4;
+
+template <uint32_t TY>
+static __device__ __forceinline__ void ares_ds4_mv_precise_batch(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+    using T = AresWeight<TY>;
+    extern __shared__ __align__(16) uint8_t ares_ds4_mv_smem[];
+    float* __restrict__ shared_w = reinterpret_cast<float*>(ares_ds4_mv_smem);
+    const uint32_t row = blockIdx.x;
+    if (row >= n_out) return;
+    const float* __restrict__ x =
+        reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
+    const size_t row_bytes = static_cast<size_t>(n_in / T::VALUES) * T::BYTES;
+    const uint8_t* wrow = w + static_cast<size_t>(row) * row_bytes;
+    for (uint32_t e = threadIdx.x; e < n_in; e += blockDim.x) {
+        shared_w[e] = T::value(wrow, e);
+    }
+    __syncthreads();
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n_warps = blockDim.x >> 5;
+    for (uint32_t b0 = warp * ARES_DS4_MV_BATCH_ROWS; b0 < n_batch;
+         b0 += n_warps * ARES_DS4_MV_BATCH_ROWS) {
+        const uint32_t remaining = n_batch - b0;
+        const uint32_t count = remaining < ARES_DS4_MV_BATCH_ROWS ? remaining : ARES_DS4_MV_BATCH_ROWS;
+        const float* xrow[ARES_DS4_MV_BATCH_ROWS];
+#pragma unroll
+        for (uint32_t j = 0; j < ARES_DS4_MV_BATCH_ROWS; ++j) {
+            const uint32_t b = b0 + j < n_batch - 1 ? b0 + j : n_batch - 1;
+            xrow[j] = x + static_cast<size_t>(b) * n_in;
+        }
+        double acc[ARES_DS4_MV_BATCH_ROWS];
+#pragma unroll
+        for (uint32_t j = 0; j < ARES_DS4_MV_BATCH_ROWS; ++j) {
+            acc[j] = 0.0;
+        }
+        for (uint32_t e = lane; e < n_in; e += 32u) {
+            const double wv = static_cast<double>(shared_w[e]);
+#pragma unroll
+            for (uint32_t j = 0; j < ARES_DS4_MV_BATCH_ROWS; ++j) {
+                acc[j] += wv * static_cast<double>(xrow[j][e]);
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < ARES_DS4_MV_BATCH_ROWS; ++j) {
+            const double total = ares_ds4_warp_sum_d(acc[j]);
+            if (j < count && lane == 0u) {
+                y[static_cast<size_t>(b0 + j) * n_out + row] = static_cast<float>(total);
+            }
+        }
+    }
+}
+
+#define ARES_DS4_MV_PRECISE_BATCH(NAME, TY)                                                   \
+    extern "C" __global__ void __launch_bounds__(256) ares_ds4_mv_precise_batch_##NAME(       \
+        const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out,          \
+        uint32_t n_batch) {                                                                    \
+        ares_ds4_mv_precise_batch<TY>(w, aq, y, n_in, n_out, n_batch);                          \
+    }
+ARES_DS4_MV_PRECISE_BATCH(q4_K, 12)
+ARES_DS4_MV_PRECISE_BATCH(q5_K, 13)
+ARES_DS4_MV_PRECISE_BATCH(q6_K, 14)
+ARES_DS4_MV_PRECISE_BATCH(q3_K, 11)
+ARES_DS4_MV_PRECISE_BATCH(q2_K, 10)
+ARES_DS4_MV_PRECISE_BATCH(iq4_xs, 23)
+ARES_DS4_MV_PRECISE_BATCH(iq4_nl, 20)
+ARES_DS4_MV_PRECISE_BATCH(iq3_s, 21)
+ARES_DS4_MV_PRECISE_BATCH(iq3_xxs, 18)
+ARES_DS4_MV_PRECISE_BATCH(iq2_s, 22)
+ARES_DS4_MV_PRECISE_BATCH(iq2_xs, 17)
+ARES_DS4_MV_PRECISE_BATCH(iq2_xxs, 16)
+ARES_DS4_MV_PRECISE_BATCH(iq1_s, 19)
+ARES_DS4_MV_PRECISE_BATCH(iq1_m, 29)
+ARES_DS4_MV_PRECISE_BATCH(q8_0, 8)
+ARES_DS4_MV_PRECISE_BATCH(q4_0, 2)
+ARES_DS4_MV_PRECISE_BATCH(q4_1, 3)
+ARES_DS4_MV_PRECISE_BATCH(q5_0, 6)
+ARES_DS4_MV_PRECISE_BATCH(q5_1, 7)
+ARES_DS4_MV_PRECISE_BATCH(tq1_0, 34)
+ARES_DS4_MV_PRECISE_BATCH(tq2_0, 35)
+ARES_DS4_MV_PRECISE_BATCH(mxfp4, 39)
+ARES_DS4_MV_PRECISE_BATCH(nvfp4, 40)
+ARES_DS4_MV_PRECISE_BATCH(q1_0, 41)
+ARES_DS4_MV_PRECISE_BATCH(q2_0, 42)
+ARES_DS4_MV_PRECISE_BATCH(f32, 0)
+ARES_DS4_MV_PRECISE_BATCH(f16, 1)
+ARES_DS4_MV_PRECISE_BATCH(bf16, 30)
+
 static __device__ __forceinline__ float ares_ds4_silu_exact(float x) {
     return static_cast<float>(static_cast<double>(x) / (1.0 + exp(-static_cast<double>(x))));
 }
@@ -259,7 +361,7 @@ ARES_KERNEL ares_ds4_hc_split(const float* mixes, const float* scale, const floa
     }
 }
 
-// x[row * dim + e] = rmsnorm(sum_s mix[s] * h[(row * hc + s) * dim + e], weight)[e],
+// x[row * dim + e] = rmsnorm(sum_s mix[row * 8 + s] * h[(row * hc + s) * dim + e], weight)[e],
 // where weight may be absent. Grid rows, 1024 threads.
 ARES_KERNEL ares_ds4_hc_pre_norm(const float* h, const float* mix, const float* weight,
                                  uint32_t dim, uint32_t hc, uint32_t rows, float eps, float* x) {
@@ -268,7 +370,7 @@ ARES_KERNEL ares_ds4_hc_pre_norm(const float* h, const float* mix, const float* 
     if (r >= rows) return;
     float* out = x + uint64_t(r) * dim;
     const float* row = h + uint64_t(r) * hc * dim;
-    const float* p = mix + uint64_t(r) * 32;
+    const float* p = mix + uint64_t(r) * 8;
     float local[8];
     double ss = 0.0;
     uint32_t count = 0;
@@ -2218,4 +2320,21 @@ ARES_KERNEL ares_ds4_weighted_add_f32(float* out, const float* x, uint32_t n, fl
         out[i] = static_cast<float>(static_cast<double>(out[i]) +
                                     static_cast<double>(weight) * static_cast<double>(x[i]));
     }
+}
+
+// Copies `width` values of each of `rows` rows from column `src_at` of a
+// source stride to column `dst_at` of a destination stride:
+//   dst[r * dst_stride + dst_at + c] = src[r * src_stride + src_at + c]
+// Grid ceil(rows * width / 256), 256 threads. Used by the batched prefill for
+// the grouped attention output projection and the row gathers.
+ARES_KERNEL ares_ds4_copy_strided(const float* src, float* dst, uint32_t rows,
+                                  uint32_t src_stride, uint32_t src_at, uint32_t width,
+                                  uint32_t dst_stride, uint32_t dst_at) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t total = static_cast<uint64_t>(rows) * width;
+    if (idx >= total || width == 0) return;
+    const uint32_t r = static_cast<uint32_t>(idx / width);
+    const uint32_t c = static_cast<uint32_t>(idx % width);
+    dst[static_cast<uint64_t>(r) * dst_stride + dst_at + c] =
+        src[static_cast<uint64_t>(r) * src_stride + src_at + c];
 }

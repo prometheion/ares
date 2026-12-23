@@ -1821,7 +1821,7 @@ impl Conductor {
         // Next to other prompts while nobody generates, the prompt the planner reads
         // first is read so, alone and as wide as a prompt read alone; the others wait
         // for it, and it pauses only when a request arrives.
-        let wide_rows = if generating > 0 { self.max_rows / 2 } else { self.max_rows };
+        let wide_rows = self.model.wide_step_rows(self.max_rows, generating);
         let wide = Limits {
             max_rows: wide_rows,
             prefill_rows_with_windows: wide_rows,

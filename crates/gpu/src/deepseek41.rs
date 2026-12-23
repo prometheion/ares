@@ -352,7 +352,13 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         n_head: u32,
         dim: u32,
     ) -> Result<()>;
-    /// As `ares_cuda::DeepSeek41Kernels::matvec_precise`.
+    /// As `ares_cuda::DeepSeek41Kernels::matvec_precise`: `y[b * n_out + row]` is
+    /// `W[row] . x[b]` for `1..=MAX_PRECISE_BATCH` activation rows in the prepared
+    /// layout of `quantize_activations` (`n_batch * n_in` codes, the `(d, s)`
+    /// pairs, then the f32 copy `x` at `ares_act_x_offset(n_batch * n_in)`, row `b`
+    /// at `x + b * n_in`), accumulated in f64 and written as f32. Row `b` of a
+    /// batch is bit for bit a one-row launch on that row; `n_batch == 1` keeps
+    /// the one-row kernel.
     unsafe fn matvec_precise(
         &self,
         stream: &B::Stream,
@@ -419,5 +425,18 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         x: DevicePtr,
         n: u32,
         weight: f32,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::copy_strided`.
+    unsafe fn copy_strided(
+        &self,
+        stream: &B::Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        rows: u32,
+        src_stride: u32,
+        src_at: u32,
+        width: u32,
+        dst_stride: u32,
+        dst_at: u32,
     ) -> Result<()>;
 }

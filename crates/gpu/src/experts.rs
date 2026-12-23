@@ -154,6 +154,22 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         row0: u32,
         record_rows: u32,
     ) -> Result<()>;
+    /// As `ares_cuda::ExpertKernels::pick_rows_into_sqrt_softplus`: the
+    /// DeepSeek-V4.1 router's picks and weights into a record of
+    /// `record_rows` rows at row offset `row0`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pick_rows_into_sqrt_softplus(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        row0: u32,
+        record_rows: u32,
+        route_scale: f32,
+    ) -> Result<()>;
     unsafe fn experts(
         &self,
         stream: &B::Stream,

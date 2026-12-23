@@ -3543,6 +3543,10 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
         match *self {}
     }
 
+    /// DeepSeek-V4.1 kernels are CUDA-only; `load` refuses this type by name,
+    /// so the Vulkan stub is unreachable. Its signature keeps the batch contract
+    /// of `ares_cuda::DeepSeek41Kernels::matvec_precise` (`n_batch` rows, f32
+    /// copy at `ares_act_x_offset(n_batch * n_in)`).
     unsafe fn matvec_precise(
         &self,
         _: &Stream,
@@ -3617,6 +3621,21 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
         _: DevicePtr,
         _: u32,
         _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn copy_strided(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
     ) -> Result<()> {
         match *self {}
     }
