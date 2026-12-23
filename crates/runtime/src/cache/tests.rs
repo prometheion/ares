@@ -2296,8 +2296,9 @@ fn the_anchor_of_the_newest_turn_is_kept_like_its_end_until_a_later_turn_has_a_d
     // The next turn often parts inside the reply: then it resumes from the anchor, and the end
     // is no use to it. A drive that was behind got the end alone, and after a restart such a
     // conversation was replayed from its root (review of #482).
-    for later in [false, true] {
-        let mut f = Following::with(&format!("anchor-{later}"), true, 8 * STATE + 64 * PAGE);
+    for (later, in_ram) in [(false, true), (true, true), (false, false), (true, false)] {
+        let tag = format!("anchor-{later}-{in_ram}");
+        let mut f = Following::with(&tag, true, 8 * STATE + 64 * PAGE);
         let mut devices = Devices::default();
         let prior = f.hashes[2];
         let anchor = tail_of(&mut f, prior, &[12, 13], 1, false);
@@ -2310,7 +2311,9 @@ fn the_anchor_of_the_newest_turn_is_kept_like_its_end_until_a_later_turn_has_a_d
             written(&mut f.cache);
             page
         });
-        f.all_into_ram(&mut devices);
+        if in_ram {
+            f.all_into_ram(&mut devices);
+        }
         assert_eq!([anchor, end].map(|hash| f.cache.spared(hash)), [later; 2]);
         f.cache.ssd.as_mut().unwrap().short();
         f.cache.drain(&mut f.pool, &mut devices);

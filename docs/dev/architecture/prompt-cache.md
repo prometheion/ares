@@ -206,9 +206,9 @@ writer, those it has not begun are taken back unwritten (`Cache::give_way`).
 
 A drive that keeps up gets what it always got: the checkpoints it could be spared too, for a turn
 asked again. What was not written and is still in RAM or on the devices when the engine ends is
-written then, so a restart finds the conversations; only the spared checkpoints that gathered in
-RAM are left out when the drive was behind in the last 8 minutes, or the stop would wait for
-gigabytes of them.
+written then, so a restart finds the conversations. Only when the drive was behind in the last 8
+minutes are the spared checkpoints left out: the stop would wait for gigabytes of them, and the
+pages, which are written after the checkpoints, would miss its limit of 120 s.
 
 The log says once when the drive falls behind. `/metrics` has the time the steps waited
 (`ares_cache_ssd_behind_wait_nanoseconds_total`) and what was dropped for the drive

@@ -901,14 +901,17 @@ impl Cache {
         // record is not in its place yet and is not written; the conductor
         // runs the saves that wait (a request's end state) in a record of
         // their own before the drain (#81), so none waits here. A drive that
-        // did not keep up lately is spared those of RAM whose conversation
-        // resumes from a deeper one: they gather in RAM while it is behind,
-        // and the stop would wait for gigabytes of them (#482).
+        // did not keep up lately is spared those whose conversation resumes
+        // from a deeper one ([`Cache::spared`]): the stop would wait for
+        // gigabytes of them, and the pages, which come after them, would miss
+        // [`DRAIN_LIMIT`] (#482).
+        let tails = self.index.cached_tails();
         let mut spared = HashSet::new();
         if self.ssd.as_mut().is_some_and(Ssd::slow) {
-            let held = |cache: &Self, hash| cache.in_ram.as_ref()?.get(hash)?.checkpoint;
-            for hash in order.iter().copied() {
-                if held(self, hash).is_some() && self.spared(hash) {
+            let on_cards = cards.iter().filter(|page| page.checkpoint.is_some());
+            let on_cards = on_cards.map(|page| page.hash).chain(tails.iter().map(|tail| tail.hash));
+            for hash in order.iter().copied().chain(on_cards) {
+                if self.holds_checkpoint(hash) && self.spared(hash) {
                     spared.insert(hash);
                 }
             }
@@ -920,9 +923,7 @@ impl Cache {
             let held = entry.and_then(|entry| entry.checkpoint);
             let due = held.filter(|h| h.at_stop && !h.stored && saved(self, h.place));
             if due.is_some() && spared.contains(hash) {
-                let ssd = self.ssd.as_mut().expect("checked above");
-                ssd.counters.states_skipped += 1;
-                ssd.counters.states_behind += 1;
+                self.state_lost(*hash, true);
             } else if due.is_some() {
                 self.clean(Item::Checkpoint, *hash);
                 self.settle_leaving(pool, exec);
@@ -935,6 +936,10 @@ impl Cache {
                 && let Some(mut out) =
                     self.stop_out(id.0 as u32, page.hash, page.parent, page.depth)
             {
+                if spared.contains(&page.hash) {
+                    self.state_lost(page.hash, true);
+                    continue;
+                }
                 out.keep = true;
                 self.ssd.as_mut().expect("checked above").queue(Kind::State, page.hash);
                 self.states_out.push(out);
@@ -943,7 +948,6 @@ impl Cache {
         }
         // And the states at the ends of the devices' tails (an anchor at the
         // end of a message, a request's end), one deeper than their pages.
-        let tails = self.index.cached_tails();
         let min_cells = self.ssd.as_ref().map_or(0, |ssd| ssd.min_cells());
         for tail in &tails {
             // A tail of a text shorter than the level's least, counted by its
@@ -961,6 +965,10 @@ impl Cache {
                 continue;
             }
             if let Some(mut out) = self.stop_out(place, tail.hash, tail.prior, tail.depth + 1) {
+                if spared.contains(&tail.hash) {
+                    self.state_lost(tail.hash, true);
+                    continue;
+                }
                 out.keep = true;
                 self.ssd.as_mut().expect("checked above").queue(Kind::State, tail.hash);
                 self.states_out.push(out);
