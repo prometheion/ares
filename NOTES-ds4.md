@@ -406,3 +406,13 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Limitaciones: sin A/B alternante formal ni decode a 32K (coste de horas);
   `--expert-prune router` y `similar` sin probar; chat/DSML en modelo completo
   sin probar; Vulkan fuera de alcance.
+
+
+## Corrección Ares: shared de atención Turing (2026-12-23)
+
+- `a_row_of_a_window_has_the_bits_it_has_alone` fallaba en la 2080 Ti con
+  `CUDA_ERROR_ILLEGAL_ADDRESS` (sanitizer: lectura shared fuera de rango en
+  `ares_attn_d256_s8`). Causa: `smem_bytes` reservaba 8 filas de pesos para un
+  `NVW==1` mientras `ldmatrix.x2` direcciona 16 filas (lanes 16..31).
+- `AttnShape::smem_bytes` redondea el buffer de pesos a `pv >= 2`; el test pasa.
+  Suite `ares-cuda --test attention`: 14/14 OK (265 s).

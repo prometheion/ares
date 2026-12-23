@@ -234,6 +234,16 @@ impl AttnShape {
             16 * mt
         };
         let me = if rows <= 16 { 32 } else { 4 };
+        // A swapped tile of one set of 8 vectors still gives `ldmatrix.x2` the
+        // addresses of a second set (lanes 16..31), so the weights buffer holds
+        // two sets there.
+        let pvw = if nvw == 0 {
+            0
+        } else if nvw < 2 {
+            2
+        } else {
+            nvw
+        };
         (rows + 2 * chunk) * (head_dim + 8) * 2
             + 4 * self.rawcap(head_dim, turing)
             + 3 * chunk * 3 * 4
@@ -241,7 +251,7 @@ impl AttnShape {
             + rows * 4
             + rows * me * 4
             + 16
-            + mt * cg * nvw * 8 * 24 * 2
+            + mt * cg * pvw * 8 * 24 * 2
             + 64
     }
 
