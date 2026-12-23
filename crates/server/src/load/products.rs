@@ -233,19 +233,18 @@ pub(crate) fn layouts_line(layouts: &LayoutReport) -> String {
 
 /// The log's line of what the DFlash drafter's load measured for its matrices in the device
 /// layout on one device, without its number: the types whose kernels it measured itself (the
-/// model's own are kept) and the shapes whose few-row launches it looked up or measured.
+/// model's own are kept) and how many shapes the matrices have.
 pub(crate) fn dflash_layouts_line(load: &LayoutLoad) -> String {
     let tables = if load.tables.is_empty() {
         "no kernel table of its own (the model's measured every type it has)".to_owned()
     } else {
         format!(
-            "kernels of the device layout above a decode step's rows: {}",
+            "kernels of the device layout measured: {}",
             join(load.tables.iter().map(table_text), ", ")
         )
     };
     format!(
-        "DFlash drafter: {} matrices in the device layout, {} shapes whose few-row launches were \
-         measured or kept from the model's; {tables}; {:.0} ms",
+        "DFlash drafter: {} matrices in the device layout, {} shapes; {tables}; {:.0} ms",
         load.matrices,
         load.shapes,
         load.took.as_secs_f64() * 1000.0
@@ -428,7 +427,7 @@ mod tests {
         );
     }
 
-    /// The drafter's load line says which types it measured and which shapes it planned.
+    /// The drafter's load line says which types it measured and how many shapes it has.
     #[test]
     fn the_drafters_layouts_are_told_in_a_line() {
         use ares_gpu::{LayoutBucket, LayoutKernelSummary};
@@ -451,16 +450,14 @@ mod tests {
         };
         assert_eq!(
             dflash_layouts_line(&measured),
-            "DFlash drafter: 40 matrices in the device layout, 7 shapes whose few-row launches \
-             were measured or kept from the model's; kernels of the device layout above a decode \
-             step's rows: q6_K tile above (f32 sums, 0.500 ms); 63 ms"
+            "DFlash drafter: 40 matrices in the device layout, 7 shapes; kernels of the device \
+             layout measured: q6_K tile above (f32 sums, 0.500 ms); 63 ms"
         );
         let kept = LayoutLoad { tables: Vec::new(), ..measured };
         assert_eq!(
             dflash_layouts_line(&kept),
-            "DFlash drafter: 40 matrices in the device layout, 7 shapes whose few-row launches \
-             were measured or kept from the model's; no kernel table of its own (the model's \
-             measured every type it has); 63 ms"
+            "DFlash drafter: 40 matrices in the device layout, 7 shapes; no kernel table of its \
+             own (the model's measured every type it has); 63 ms"
         );
     }
 
