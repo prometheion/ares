@@ -608,9 +608,17 @@ about 25 minutes. Each of the three loads is measured by `acceptance::speed` (fo
 thousand tokens and the answers, at most 90 s of them), as on CUDA, where the 35B's three loads took
 307 s in all ([two-cards.md](two-cards.md)); on Vulkan every miss is uploaded or computed on the
 CPU, so a mixture whose experts come from the drive pays far more for it. The verdict is kept, and
-`--draft-device` skips the measurement. Since then the
-measurement ends within five minutes ([the
-architecture](../architecture/speculation.md#on-a-device-of-its-own)): the same first load with `--ram
-10G` was up after 223 s (2026-12-22 23:58, `gpu.sh shared`, load 13 to 38), 77 s of them the Q2 write,
-110 s the drafter's own measurement and 32 s the one of its device, which was given up since the
-least that tells would have taken about 170 s where it may take 60; the next load was up in 32.5 s.
+`--draft-device` skips the measurement.
+
+Since then the measurement ends within five minutes ([the
+architecture](../architecture/speculation.md#on-a-device-of-its-own)). With the drafter's own choice
+kept from a load before (2026-12-23, `gpu.sh shared`, load 9 to 11, `--context 8192 --parallel 1`):
+
+| model, model's card and free card | the measurement | verdict | up after |
+| --- | --- | --- | ---: |
+| Qwen4 35B-A3B Q6_K, `--ram 16G`, CUDA, RTX 4070 and RTX 3060 | 160 s, six answers of 64 tokens a load | on the 3060: answers +10.4 % (+2.4 % at the least) and +24.3 % (+14.6 %) | 219 s |
+| Flash-Next IQ2_XS, `--ram 10G`, Vulkan, the same cards | given up after 60 s, in the first of the three | beside the head | 90 s |
+
+The next load of Flash-Next, which reads the verdict, was up in 32.5 s. Its first load with an empty
+models directory, the Q2 write (77 s) and the drafter's own measurement (110 s) included, was up in
+223 s, with 32 s for the device's (a version before, which estimated the time).
